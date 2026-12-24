@@ -166,9 +166,10 @@ findings, and a `done` note.
 
 A question the pinned specification, Core or the issue does not settle; a check failing
 for a reason outside the task; a refused action. Stop that task: comment `[…] Blocked:`
-with the question or the output (quote the rule's text), add `blocked`, send a
-`blocked` note, take the next task. Never work around a refusal. Never settle a language
-question yourself.
+with the question or the output (quote the rule's text), add `blocked` (`needs-owner`
+instead where only the owner can decide the question, ROLE-29), send a `blocked` note,
+take the next task. Never work around a refusal. Never settle a language question
+yourself.
 
 ## 5. Keep out of everything you write
 

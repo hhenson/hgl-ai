@@ -4,8 +4,8 @@ use super::{
     retry, rows, shown, unread,
 };
 use crate::{
-    MAX_JSON,
-    http::{Method, Request},
+    MAX_JSON, PAGE_LIMIT,
+    http::{self, Method, Request},
     sha_at,
 };
 use hgl_ai_kit::hub::is_repo;
@@ -183,65 +183,158 @@ impl Ready<'_> {
         Ok(Live { base, allowed })
     }
 
-    // v2 read_branch_pulls. Forgejo cannot filter by head branch. Include
-    // closed PRs: a closed result after a lost response still spent the key.
-    pub(super) async fn branch_pr(&self) -> Result<Option<u64>> {
-        let full = self.repo.full(&self.repo.repo);
-        let pulls = self
-            .repo
-            .list(
-                "pull requests by branch",
-                &format!("{}/pulls?state=all", self.api()?),
-            )
-            .await
-            .map_err(|_| unread("the list of pull requests"))?;
-        let mut found = None;
-        for pull in pulls {
-            if pull["head"]["ref"]
-                .as_str()
-                .ok_or_else(|| unread("the list of pull requests"))?
-                != self.work.branch
+    /// The pull request of the branch. `known`: its number, where the claim has one.
+    // Forgejo answers by base and head at once, for a pull request of any state,
+    // but names one of several. The list has the others, also those to another
+    // base. The branch had none before its task, and none beside the claim's own
+    // when that was made, so the list is read only back to there (hgl-ai#4211).
+    pub(super) async fn branch_pr(&self, known: Option<u64>) -> Result<Option<u64>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let path = format!("{pulls}/{}/{}", self.base, self.work.branch);
+        let mut found = self.own_pull(&path).await?;
+        if let Some(known) = known {
+            if found.is_none() {
+                found = self.own_pull(&format!("{pulls}/{known}")).await?;
+            }
+            if let Some(other) = found.filter(|&number| number != known) {
+                return Err(self.two(known, other));
+            }
+        }
+        // Issues and pull requests are numbered in one row.
+        let after = known.unwrap_or(self.work.issue);
+        for pull in &self.pulls_after(&pulls, after).await? {
+            let Some(number) = self.own(pull)? else {
+                continue;
+            };
+            if let Some(first) = found.replace(number)
+                && first != number
             {
-                continue;
-            }
-            // A deleted fork can leave its branch name in the PR history.
-            let repo = &pull["head"]["repo"];
-            if repo.is_null() {
-                continue;
-            }
-            let name = repo["full_name"]
-                .as_str()
-                .filter(|name| {
-                    name.split_once('/')
-                        .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
-                })
-                .ok_or_else(|| unread("the list of pull requests"))?;
-            if !name.eq_ignore_ascii_case(&full) {
-                continue;
-            }
-            let number = pull["number"]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| unread("the list of pull requests"))?;
-            let branch = &self.work.branch;
-            if pull["state"] != "open" {
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
-                    ),
-                ));
-            }
-            if let Some(first) = found.replace(number) {
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "branch {branch} has two pull requests, #{first} and #{number}: close the foreign one"
-                    ),
-                ));
+                return Err(self.two(first, number));
             }
         }
         Ok(found)
+    }
+
+    /// Those of any state with a higher number than `after`, newest first. One
+    /// that is made during the read moves the others to later pages: go on after
+    /// the last one taken.
+    async fn pulls_after(&self, pulls: &str, after: u64) -> Result<Vec<Value>> {
+        let unusable = || unread("the list of the newest pull requests");
+        let mut found = Vec::new();
+        let mut last: Option<u64> = None;
+        let mut repeated: Option<u64> = None;
+        let mut size: Option<usize> = None;
+        let mut newest: Option<usize> = None;
+        let first = self
+            .repo
+            .url(&format!("{pulls}?state=all&limit={PAGE_LIMIT}"));
+        for page in 1..=http::MAX_PAGES {
+            let url = match page {
+                1 => first.clone(),
+                _ => format!("{first}&page={page}"),
+            };
+            let reply = self
+                .repo
+                .fetch(&url, http::JSON, MAX_JSON, "newest pull requests")
+                .await
+                .map_err(|_| unusable())?
+                .ok_or_else(unusable)?;
+            let total = reply
+                .header("x-total-count")
+                .and_then(|count| count.trim().parse::<usize>().ok())
+                .ok_or_else(unusable)?;
+            let size = *size.get_or_insert(total);
+            match newest.replace(total) {
+                Some(old) if old > total => return Err(unusable()),
+                Some(old) if old < total => repeated = last,
+                _ => (),
+            }
+            let rows: Vec<Value> = serde_json::from_str(&reply.body).map_err(|_| unusable())?;
+            if rows.is_empty() && size > 0 {
+                return Err(unusable());
+            }
+            for row in rows {
+                let number = row["number"].as_u64().ok_or_else(unusable)?;
+                if let Some(seen) = repeated {
+                    if number < seen {
+                        return Err(unusable());
+                    }
+                    if number == seen {
+                        repeated = None;
+                    }
+                    continue;
+                }
+                if number <= after {
+                    return Ok(found);
+                }
+                if last.replace(number).is_some_and(|last| last <= number) {
+                    return Err(unusable());
+                }
+                found.push(row);
+            }
+            if found.len() >= size {
+                return Ok(found);
+            }
+        }
+        Err(unusable())
+    }
+
+    /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
+    async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
+        let pull = self
+            .repo
+            .get_opt("pull request by branch", path, MAX_JSON)
+            .await
+            .map_err(|_| unread("the branch's pull request"))?;
+        pull.map_or(Ok(None), |pull| self.own(&pull))
+    }
+
+    /// Its number, if it is of the branch in this repository. A closed one is
+    /// refused: after a lost response it still spent the claim.
+    fn own(&self, pull: &Value) -> Result<Option<u64>> {
+        let unusable = || unread("the branch's pull request");
+        let branch = &self.work.branch;
+        if pull["head"]["ref"].as_str().ok_or_else(unusable)? != branch {
+            return Ok(None);
+        }
+        // A deleted fork can leave its branch name in the PR history.
+        let repo = &pull["head"]["repo"];
+        if repo.is_null() {
+            return Ok(None);
+        }
+        let name = repo["full_name"]
+            .as_str()
+            .filter(|name| {
+                name.split_once('/')
+                    .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
+            })
+            .ok_or_else(unusable)?;
+        if !name.eq_ignore_ascii_case(&self.repo.full(&self.repo.repo)) {
+            return Ok(None);
+        }
+        let number = pull["number"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(unusable)?;
+        if pull["state"] != "open" {
+            return Err(refuse(
+                Cause::Branch,
+                format!(
+                    "pull request #{number} of branch {branch} is closed, and a branch and a task have one: the operator has to open it again on the forge, then send a new Ready, or make a new issue for the work"
+                ),
+            ));
+        }
+        Ok(Some(number))
+    }
+
+    fn two(&self, first: u64, second: u64) -> Stop {
+        refuse(
+            Cause::Branch,
+            format!(
+                "branch {} has two pull requests, #{first} and #{second}: close the foreign one",
+                self.work.branch
+            ),
+        )
     }
 
     // v2 open_pull_request, always to the configured base. No model text

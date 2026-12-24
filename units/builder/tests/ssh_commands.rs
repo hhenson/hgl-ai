@@ -105,8 +105,7 @@ impl Remote {
     }
 
     async fn lane(&self) -> Lane {
-        let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"contracts":"unused",
-            "tree":"unused","checks":"unused","toolchain":"example","remote":{
+        let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"tree":"unused","checks":"unused","toolchain":"example","remote":{
                 "alias":self.root,"root":self.root,"platform":"linux","arch":"x86_64",
                 "dialect":"sh","ssh":support("session-ssh"),"tree":self.path("tree"),
                 "checks":self.path("checks"),"cap":self.path("cap")}});

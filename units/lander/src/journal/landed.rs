@@ -5,14 +5,30 @@ use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// The id of the event of a merge, whoever made it.
+pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{repo}\0{pr}\0{merge}")));
+    format!("merged-{}", &digest[..24])
+}
+
 impl Record {
     pub fn landed_id(&self) -> String {
-        let key = format!("{}\0{}\0{}", self.ask.repo, self.ask.pr, self.staged.merge);
-        let digest = format!("{:x}", Sha256::digest(key));
-        format!("merged-{}", &digest[..24])
+        landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
+        if let Some(over) = &self.over {
+            return self.stated(json!({
+                "units":over.units,
+                "mark":"override",
+                "override":{
+                    "request":self.ask.request,
+                    "by":over.by,
+                    "reason":over.reason,
+                    "unmet":over.unmet
+                }
+            }));
+        }
         let review = self.landed_review()?;
         let platforms = &self.unit.platforms;
         ensure!(
@@ -24,24 +40,27 @@ impl Record {
                     == platforms.len(),
             "invalid gate platforms"
         );
-        // Nothing is deployed from the unit `repository`.
+        // Nothing is deployed from `repository`, the kit or the contracts. The other
+        // targets of the kit's gate are proofs (`Record::proofs`) and did not change.
         let deployed: Vec<_> = [&self.unit]
             .into_iter()
-            .filter(|u| u.unit != crate::plan::REPOSITORY)
+            .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
-        let s = &self.staged;
-        let mut body = json!({
-            "merge": {
-                "merge_commit":s.merge,
-                "resulting_main":s.merge,
-                "previous_main":s.main
-            },
-            "units":deployed,
-            "mark":"rules"
-        });
+        let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
             body["review"] = review;
         }
+        self.stated(body)
+    }
+
+    /// The event with this body, and the merge.
+    fn stated(&self, mut body: Value) -> Result<Draft> {
+        let s = &self.staged;
+        body["merge"] = json!({
+            "merge_commit":s.merge,
+            "resulting_main":s.merge,
+            "previous_main":s.main
+        });
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -85,11 +104,61 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    /// The record of a request with a repository and an ID of the greatest length.
+    #[test]
+    fn the_command_past_an_attempt_stays_whole_in_a_status_line() {
+        let ask = LandAsk {
+            repo: "r".repeat(100),
+            pr: 1_234_567,
+            head: "a".repeat(40),
+            issue: None,
+            asked_at: Time::UNIX_EPOCH,
+            request: "i".repeat(160),
+            revision: 12_345,
+            under_way: true,
+        };
+        let id = "0123456789abcdef".repeat(2);
+        let record = Record {
+            nonce: id.clone(),
+            ask,
+            staged: Staged {
+                pr: 1_234_567,
+                main: "b".repeat(40),
+                head: "a".repeat(40),
+                tree: "c".repeat(40),
+                merge: "d".repeat(40),
+            },
+            primary: id.clone(),
+            mark: "e".repeat(40),
+            state: State::Landed,
+            unit: GateUnit {
+                unit: "tree".into(),
+                platforms: Vec::new(),
+            },
+            proofs: Vec::new(),
+            read: None,
+            over: None,
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Waived { tier: 1 },
+            },
+        };
+        for why in ["no answer", &"a long reason ".repeat(60)] {
+            let said = record.stuck(why, &id).to_string();
+            assert!(said.len() <= crate::standing::LINE, "{said}");
+            assert!(said.starts_with(&why[..9]), "{said}");
+            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            assert!(said.ends_with(&end), "{said}");
+            // The command shows it whole too.
+            assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
+        }
+    }
 
     #[test]
     fn original_receipts_match_the_two_stage_contract() -> Result<()> {
@@ -113,7 +182,7 @@ mod tests {
             carry: Carry::Exact,
         };
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
-        let record = Record {
+        let mut record = Record {
             nonce: "n-0001".into(),
             ask: LandAsk {
                 repo: "demo".into(),
@@ -139,9 +208,12 @@ mod tests {
             mark: "c".repeat(40),
             state: State::Landed,
             unit: GateUnit {
-                unit: "contracts".into(),
+                unit: "tree".into(),
                 platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
             },
+            proofs: Vec::new(),
+            read: None,
+            over: None,
             review: Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
@@ -158,12 +230,43 @@ mod tests {
         let draft = record.landed()?;
         assert_eq!(draft.id, Some(expected.env.id));
         assert_eq!(draft.about, expected.env.about);
-        assert_eq!(draft.body, expected.body);
+        // The example names the contracts there. This lander names units alone.
+        let mut body = expected.body;
+        body["units"][0]["unit"] = json!("tree");
+        assert_eq!(draft.body, body);
         // As evt.lander.landed.v1.examples/ok/repository.json has it.
-        let mut record = record;
-        record.unit.unit = "repository".into();
+        for target in ["repository", "kit", "contracts"] {
+            record.unit.unit = target.into();
+            record.validate("demo")?;
+            assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
+        }
+        // The other proofs of the kit's gate are no release artifacts.
+        let proof = |unit: &str, platform: &str| Proved {
+            unit: unit.into(),
+            platform: platform.into(),
+            build: 7,
+            verdict: 8,
+            records: [("doc.builder.build.x".to_owned(), 1)].into(),
+        };
+        record.unit.unit = "kit".into();
+        record.proofs = vec![
+            proof("kit", "linux-x86_64"),
+            proof("kit", "macos-arm64"),
+            proof("tree", "linux-x86_64"),
+        ];
         record.validate("demo")?;
         assert_eq!(record.landed()?.body["units"], json!([]));
+        // Each once, and none of the changed target left out.
+        let whole = record.proofs.clone();
+        for gone in [0, 1] {
+            record.proofs = whole.clone();
+            record.proofs.remove(gone);
+            assert!(record.validate("demo").is_err());
+        }
+        record.proofs = whole.clone();
+        record.proofs.push(whole[2].clone());
+        assert!(record.validate("demo").is_err());
+        record.proofs = whole;
 
         // A review that the settings waive leaves the event without one.
         let judged = record.review.clone();
@@ -177,6 +280,22 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
+        // An override has its own mark and record, and no review.
+        let mut forced = record.clone();
+        let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});
+        forced.proofs = Vec::new();
+        forced.over = Some(crate::journal::Over {
+            by: "operator".into(),
+            reason: "the builder is down".into(),
+            unmet: vec![line.clone()],
+            units: vec![],
+        });
+        forced.validate("demo")?;
+        let body = forced.landed()?.body;
+        assert_eq!(body["mark"], "override");
+        assert_eq!(body["override"]["request"], "land");
+        assert_eq!(body["override"]["unmet"], json!([line]));
+        assert!(body.get("review").is_none());
         record.review = judged.clone().waived(0);
         assert!(record.validate("demo").is_err());
         for revision in [None, Some(0)] {

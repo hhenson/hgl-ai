@@ -10,9 +10,10 @@ use crate::utc_now_stamp;
 pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+mod failed;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
-mod peaks;
+pub(crate) mod peaks;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -54,6 +55,8 @@ pub struct Options {
     pub times: u32,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The runs whose measured peaks count for the steps of this one ([`peaks::scope`]).
+    pub measured_as: String,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     /// The build's own plan of these steps, in place of the run's scope.
@@ -67,6 +70,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
+    /// What a failed step shows of its output.
+    pub failed: crate::config::Failed,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }

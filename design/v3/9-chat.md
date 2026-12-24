@@ -401,7 +401,7 @@ deputy must be able to.
 | Watch builds, hosts and accounts, act on faults | `doc.usage.account`, the `again` requests, `req.bridge.run` | Unit **watcher**, whose `evt.watcher.stall` is a contract only so far. The load of a machine and whether a service runs (hgl-ai#3888); `wakes`; a stall for an account near its end | Stage `instead`, row by row |
 | Accounts and pace | The accounts and the mix in the rules | Nothing. A login still needs a person to sign in | The owner widens that act |
 | Update the fleet's own programs | **deploy** rolls by rule; `req.deploy.roll` | Nothing | The owner widens that act |
-| Releases | The card of unit **release**, at the owner's tag | The unit itself. A request, and a tap with the passkey that stands for the tag | A decision of its own |
+| Releases | The card of unit **release**: a release with every proof there goes out by itself | The unit itself. Where a yes is needed, a tap with the passkey | A decision of its own |
 | Overrides | `req.<unit>.override`, the operator's alone | On purpose: no right for a role | A decision of its own, the last one |
 | Work on the host itself | **install**'s scripts | On purpose: needs sudo | It stays with a person |
 

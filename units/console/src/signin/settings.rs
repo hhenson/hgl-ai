@@ -30,7 +30,8 @@ pub struct Figures {
     /// Minutes for which a started sign-in or enrolment stays valid, and after a sign-in
     /// by a passkey in which another one can be added.
     pub pending_minutes: u32,
-    /// How many started sign-ins of a kind are kept at most. One more ends the oldest.
+    /// How many enrolments are kept at most, and how many used links of a provider. One
+    /// more ends the oldest.
     pub pending_most: u32,
     /// Seconds in which a provider answers.
     pub provider_seconds: u32,

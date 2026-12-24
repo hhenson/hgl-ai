@@ -1,8 +1,8 @@
 //! Scripted hub, no processes. Drive the same handler as the service.
 use hgl_ai_kit::{Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub};
-use hgl_ai_state::{Projector, command};
+use hgl_ai_state::{Projector, command, program::Program};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsString, sync::Arc};
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -51,7 +51,11 @@ async fn picture(c: &Ctx) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for key in c.hub.doc_keys("doc.state.").await.unwrap() {
         // The second is the kit's, which every service writes: no fold makes it.
-        if key.starts_with("doc.state.event.") || key.starts_with("doc.state.alive.") {
+        // The last is the saved picture, which is no projection.
+        if ["event.", "alive.", "picture."]
+            .iter()
+            .any(|own| key.starts_with(&format!("doc.state.{own}")))
+        {
             continue;
         }
         let d = c.hub.doc_get(&key).await.unwrap().unwrap();
@@ -1144,6 +1148,348 @@ async fn owner_wait_outlives_a_later_block_on_a_closed_question() {
                 assert_eq!(task["state"]["detail"], detail);
             }
         }
+    }
+}
+
+/// A writer's turn whose commit was refused, and the role's word on it.
+fn refused_turn() -> [Value; 4] {
+    let [taken, start, mut end] = worker_turn("assign", "coordinator");
+    let mut refused = example("evt.roles.blocked.v1", "commit-refused");
+    refused["body"]["commit_refused"]["turn"] = start["body"]["id"].clone();
+    end["body"]["id"] = start["body"]["id"].clone();
+    end["body"]["outcome"] = json!("blocked");
+    end["body"]["forge_has"] = json!(false);
+    end["body"].as_object_mut().unwrap().remove("end_head");
+    [taken, start, refused, end]
+}
+
+fn assert_waits(task: &Value, on: &str, detail: &str) {
+    let state = &task["state"];
+    assert_eq!(state["name"], "WAITING", "{state}");
+    assert_eq!(state["for"], on, "{state}");
+    let shown = state["detail"].as_str().unwrap_or_default();
+    assert!(shown.contains(detail), "{state}");
+}
+
+/// hgl-ai#4243: hgl-ai#3645 and hgl-ai#3767 stood at a push that could not come.
+#[tokio::test]
+async fn a_refused_commit_waits_for_a_change_and_never_for_a_push() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let [taken, start, refused, end] = refused_turn();
+    // The bridge states no `forge_has` for a round end that ran alone.
+    let mut alone = example("evt.bridge.turn.v2", "no-model-round-end-alone");
+    alone["body"]["outcome"] = json!("blocked");
+    let mut owing = alone.clone();
+    owing["body"]["forge_has"] = json!(false);
+    // The coordinator tells the controller of each block of a worker.
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    apply(&p, &c, taken, 1).await;
+    apply(&p, &c, start, 2).await;
+    apply(&p, &c, refused, 3).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    for (at, event) in [(4, end), (5, escalate), (6, alone), (7, owing)] {
+        // The same from a warm fold and from a replay.
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, event.clone(), at).await;
+            let task = get(&c, key).await;
+            assert_waits(&task, "change", "home-path at src/report.rs:84");
+            assert_waits(&task, "change", "leftover-file at src/report.rs.orig");
+        }
+    }
+    let mut again = park();
+    again["body"]["rule"] = json!("commit-refused");
+    again["body"]["for"] = json!("change");
+    let reason = "commit refused again: home-path at src/report.rs:84";
+    again["body"]["reason"] = json!(reason);
+    apply(&p, &c, again, 8).await;
+    assert_waits(&get(&c, key).await, "change", reason);
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_shown_also_when_its_turn_ended_first() {
+    for outcome in ["blocked", "failed"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, mut refused, mut end] = refused_turn();
+        // The role leaves none out before it has listed ten.
+        let hit = refused["body"]["commit_refused"]["at"][0].clone();
+        refused["body"]["commit_refused"]["at"] = json!(vec![hit; 10]);
+        refused["body"]["commit_refused"]["omitted"] = json!(3);
+        end["body"]["outcome"] = json!(outcome);
+        if outcome == "failed" {
+            end["body"]["phase"] = json!("failed");
+            end["body"]["ending"] = json!({"kind":"crashed","why":"the run broke"});
+        }
+        for (i, event) in [taken, start, end].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "change");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, refused.clone(), 4).await;
+            let task = get(&c, "task.demo.12").await;
+            let shown = "commit refused at 13 places: home-path at src/report.rs:84";
+            assert_waits(&task, "change", shown);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_commit_ends_its_wait_when_its_round_end_is_done() {
+    for told in [true, false] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, refused, end] = refused_turn();
+        let mut done = example("evt.bridge.turn.v2", "round-end-done");
+        let other = done.clone();
+        done["body"]["id"] = end["body"]["id"].clone();
+        done["body"]["from_turn"] = json!("event-4");
+        apply(&p, &c, taken, 1).await;
+        apply(&p, &c, start, 2).await;
+        if told {
+            apply(&p, &c, refused, 3).await;
+        }
+        apply(&p, &c, end, 4).await;
+        apply(&p, &c, other, 5).await;
+        assert_waits(&get(&c, "task.demo.12").await, "change", "commit refused");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, done.clone(), 6).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task["state"]["name"], "QUEUED");
+            assert!(task.get("waits").is_none());
+        }
+    }
+}
+
+/// Another Git process held up the commit: there is no head to push yet.
+#[tokio::test]
+async fn a_commit_that_was_put_off_waits_with_its_reason() {
+    let why = "no commit: another git process holds the checkout";
+    for (outcome, error, detail) in [
+        ("busy", Some(why), why),
+        ("busy", None, "work not committed"),
+        ("failed", None, why),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, _, mut end] = refused_turn();
+        end["body"]["outcome"] = json!(outcome);
+        if outcome == "failed" {
+            end["body"]["phase"] = json!("failed");
+            end["body"]["ending"] = json!({"kind":"crashed","why":why});
+        }
+        if let Some(error) = error {
+            end["body"]["error"] = json!(error);
+        }
+        let mut done = example("evt.bridge.turn.v2", "round-end-done");
+        done["body"]["id"] = end["body"]["id"].clone();
+        done["body"]["from_turn"] = json!("event-3");
+        for (i, event) in [taken, start, end].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_waits(&get(&c, "task.demo.12").await, "change", detail);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, done.clone(), 4).await;
+            assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+/// The bridge runs that round end alone, and no commit was tried before.
+#[tokio::test]
+async fn a_turn_cut_short_by_a_restart_waits_for_its_push() {
+    let (_, c) = context();
+    let end = example("evt.bridge.turn.v2", "failed-restart");
+    apply(&Projector::default(), &c, end, 1).await;
+    assert_waits(&get(&c, "task.demo.17").await, "push", "round end");
+}
+
+/// The next writer's turn, which gets no further than the round end that `debt` owes.
+fn next_refused_turn(debt: &str, at: &str) -> [Value; 3] {
+    let [mut taken, mut start, mut end] = worker_turn("assign", "coordinator");
+    taken["body"]["note"] = json!("note-0008-7c1e");
+    for turn in [&mut start, &mut end] {
+        turn["body"]["id"] = json!(format!("{at}-host-a-impl-demo-1-2"));
+        turn["body"]["started_at"] = json!(at);
+        turn["body"]["from_turn"] = json!(debt);
+        turn["body"]["notes"][0]["id"] = json!("note-0008-7c1e");
+        turn["body"]["notes"][0]["seq"] = json!(115930);
+    }
+    start["body"]["note"]["seq"] = json!(115930);
+    end["body"]["trigger"][0]["seq"] = json!(115930);
+    end["body"]["ended_at"] = json!(at);
+    end["body"]["outcome"] = json!("blocked");
+    end["body"]["error"] = json!("no commit: hygiene: home-path at src/report.rs:84");
+    for field in ["end_head", "forge_has"] {
+        end["body"].as_object_mut().unwrap().remove(field);
+    }
+    [taken, start, end]
+}
+
+/// The role sends no second event where the next writer meets the same refusal.
+#[tokio::test]
+async fn a_refusal_that_the_next_turn_meets_again_keeps_its_reason() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let first = refused_turn();
+    let mut done = example("evt.bridge.turn.v2", "round-end-done");
+    done["body"]["id"] = first[3]["body"]["id"].clone();
+    done["body"]["from_turn"] = json!("event-4");
+    let [taken, start, end] = next_refused_turn("event-4", "20261219T091000Z");
+    let events = first.into_iter().chain([taken, start]);
+    for (i, event) in events.enumerate() {
+        apply(&p, &c, event, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, end.clone(), 7).await;
+        let task = get(&c, key).await;
+        assert_waits(&task, "change", "home-path at src/report.rs:84");
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, done.clone(), 8).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+    }
+}
+
+/// The same event for the task of the example `failed-restart`.
+fn of_the_cut_task(mut event: Value) -> Value {
+    event["env"]["about"]["issue"] = json!(17);
+    for part in ["seat", "target", "task"] {
+        if event["body"][part].is_object() {
+            event["body"][part]["issue"] = json!(17);
+        }
+    }
+    let triggers = event["body"].get_mut("trigger");
+    for trigger in triggers.and_then(Value::as_array_mut).into_iter().flatten() {
+        trigger["issue"] = json!(17);
+    }
+    event
+}
+
+/// The bridge's run of the round end that the cut turn owes, by its end at place 1.
+fn alone_after_restart() -> Value {
+    let mut alone = of_the_cut_task(example("evt.bridge.turn.v2", "no-model-round-end-alone"));
+    alone["body"]["id"] = json!("20261219T123701Z-host-a-impl-demo-17-1-2");
+    alone["body"]["started_at"] = json!("20261219T123701Z");
+    alone["body"]["ended_at"] = json!("20261219T123702Z");
+    alone["body"]["from_turn"] = json!("event-1");
+    alone
+}
+
+fn cut_round_end_done(cut: &Value) -> Value {
+    let mut done = of_the_cut_task(example("evt.bridge.turn.v2", "round-end-done"));
+    done["body"]["id"] = cut["body"]["id"].clone();
+    done["body"]["from_turn"] = json!("event-1");
+    done
+}
+
+/// The turn that the restart cut short said nothing of a refusal.
+#[tokio::test]
+async fn a_refusal_after_a_restart_is_never_shown_as_a_push() {
+    let key = "task.demo.17";
+    let detail = "home-path at src/report.rs:84";
+    for ran_alone in [true, false] {
+        for told in [true, false] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let cut = example("evt.bridge.turn.v2", "failed-restart");
+            let done = cut_round_end_done(&cut);
+            apply(&p, &c, cut, 1).await;
+            assert_waits(&get(&c, key).await, "push", "round end");
+            if ran_alone {
+                let mut alone = alone_after_restart();
+                alone["body"]["outcome"] = json!("blocked");
+                alone["body"]["error"] = json!(format!("no commit: hygiene: {detail}"));
+                for handler in [&p, &Projector::default()] {
+                    apply(handler, &c, alone.clone(), 2).await;
+                    assert_waits(&get(&c, key).await, "change", detail);
+                }
+            }
+            let next = next_refused_turn("event-1", "20261219T124000Z");
+            let [taken, start, end] = next.map(of_the_cut_task);
+            let mut refused = of_the_cut_task(example("evt.roles.blocked.v1", "commit-refused"));
+            refused["body"]["commit_refused"]["turn"] = start["body"]["id"].clone();
+            apply(&p, &c, taken, 3).await;
+            apply(&p, &c, start, 4).await;
+            if told {
+                apply(&p, &c, refused, 5).await;
+            }
+            assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), 6).await;
+                assert_waits(&get(&c, key).await, "change", detail);
+            }
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, done.clone(), 7).await;
+                assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_round_end_that_fails_after_a_restart_gives_its_reason() {
+    let key = "task.demo.17";
+    let why = "the work is in the checkout and not committed";
+    for (ending, on, detail) in [
+        (json!({"kind":"crashed","why":why}), "change", why),
+        // The bridge runs that one again.
+        (json!({"kind":"restart"}), "push", "round end"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let cut = example("evt.bridge.turn.v2", "failed-restart");
+        let done = cut_round_end_done(&cut);
+        let mut alone = alone_after_restart();
+        alone["body"]["phase"] = json!("failed");
+        alone["body"]["outcome"] = json!("failed");
+        alone["body"]["ending"] = ending;
+        apply(&p, &c, cut, 1).await;
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, alone.clone(), 2).await;
+            assert_waits(&get(&c, key).await, on, detail);
+        }
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, done.clone(), 3).await;
+            assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+/// The model can report a block in the turn whose commit is then refused.
+#[tokio::test]
+async fn a_refused_commit_is_shown_again_after_the_owners_answer() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let [taken, start, refused, end] = refused_turn();
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    let mut second = escalate.clone();
+    second["body"]["trigger"] = json!(4);
+    let events = [taken, start, blocked, refused, end, escalate, second];
+    for (i, event) in events.into_iter().enumerate() {
+        apply(&p, &c, event, i as u64 + 1).await;
+        if i >= 4 {
+            assert_eq!(get(&c, key).await["state"]["for"], "owner");
+        }
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, answer.clone(), 8).await;
+        let task = get(&c, key).await;
+        assert_waits(&task, "change", "home-path at src/report.rs:84");
     }
 }
 
@@ -2988,20 +3334,48 @@ async fn a_reopened_issue_is_queued_by_the_labels_it_kept() {
     assert!(get(&c, key).await.get("queue").is_none());
 }
 
-// The forge reports an open issue again when it starts. That is no reopen.
+// hgl-ai#3711: the coordinator starts no task whose row has `landed`.
 #[tokio::test]
-async fn an_issue_that_a_landing_left_open_is_not_queued_again() {
-    let (_, c) = context();
-    let p = Projector::default();
+async fn a_landed_issue_that_is_reopened_is_queued_with_no_landing() {
+    let landing = || {
+        let mut landed = example("evt.lander.landed.v1", "by-rules");
+        landed["env"]["about"]["repo"] = json!("hgl-ai");
+        landed["env"]["about"]["issue"] = json!(2385);
+        landed
+    };
+    let issue = |name| example("evt.forge.issue.v1", name);
     let key = "task.hgl-ai.2385";
-    apply(&p, &c, example("evt.forge.issue.v1", "labelled"), 1).await;
-    let mut landed = example("evt.lander.landed.v1", "by-rules");
-    landed["env"]["about"]["repo"] = json!("hgl-ai");
-    landed["env"]["about"]["issue"] = json!(2385);
-    apply(&p, &c, landed, 2).await;
-    assert_eq!(get(&c, key).await["landed"]["place"], 2);
-    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 3).await;
-    assert!(get(&c, key).await.get("queue").is_none());
+    // The landing and the closure can come in either order. The forge states no
+    // closure of an issue that was closed and reopened while its adaptor was away.
+    for ends in [
+        vec![landing(), issue("closed")],
+        vec![issue("closed"), landing()],
+        vec![landing()],
+    ] {
+        let closed = ends.len() == 2;
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, issue("labelled"), 1).await;
+        let queue = get(&c, key).await["queue"].clone();
+        assert!(queue.is_object());
+        for (event, seq) in ends.into_iter().zip(2..) {
+            apply(&p, &c, event, seq).await;
+        }
+        let task = get(&c, key).await;
+        assert!(task["landed"].is_object());
+        assert_eq!(task.get("closed_at").is_some(), closed);
+        assert!(task.get("queue").is_none());
+        apply(&p, &c, issue("opened"), 4).await;
+        let task = get(&c, key).await;
+        assert!(task.get("landed").is_none() && task.get("closed_at").is_none());
+        assert_eq!(task["queue"], queue);
+        assert_eq!(task["state"]["name"], "QUEUED");
+        // The next landing counts as before.
+        apply(&p, &c, landing(), 5).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["landed"]["place"], 5);
+        assert!(task.get("queue").is_none());
+    }
 }
 
 #[tokio::test]
@@ -3429,6 +3803,198 @@ async fn topic_opened_before_control_retains_its_first_observation() {
             json!([{"task":{"repo":"demo","issue":12},"since":first}])
         );
     }
+}
+
+const DEPUTY: &str = "seat.control.deputy";
+
+fn deputy_seat(state: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "idle-deputy");
+    v["body"]["state"] = json!(state);
+    v
+}
+
+/// The reading of the deputy's login, with one full window.
+fn deputy_login(resets_at: &str) -> Value {
+    let mut v = example("evt.bridge.account.v1", "spent");
+    v["env"]["time"] = json!("20261223T160200Z");
+    v["body"]["login"] = json!("claude-b");
+    v["body"]["buckets"][0]["resets_at"] = json!(resets_at);
+    v["body"]["exhaustion"][0]["resets_at"] = json!(resets_at);
+    v
+}
+
+#[tokio::test]
+async fn the_deputys_turn_is_shown_from_its_start_to_its_end() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 1).await;
+    let busy = get(&c, DEPUTY).await;
+    assert_eq!(busy["parts"], json!({"kind":"control","name":"deputy"}));
+    assert_eq!(busy["role"], "deputy");
+    assert_eq!(busy["model"], "model-b");
+    assert_eq!(busy["state"], "busy");
+    assert_eq!(busy["turn"]["started_at"], "20261223T160000Z");
+
+    apply(&p, &c, example("evt.bridge.turn.v2", "ended-deputy"), 2).await;
+    let ended = get(&c, DEPUTY).await;
+    assert_eq!(ended["state"], "idle");
+    assert!(ended.get("turn").is_none());
+
+    let idle = deputy_seat("idle");
+    apply(&p, &c, idle.clone(), 3).await;
+    let seat = get(&c, DEPUTY).await;
+    assert_eq!(seat["state"], "idle");
+    assert_eq!(seat["activity"], idle["body"]["activity"]);
+    assert!(seat.get("waits").is_none());
+
+    // Status lists the seat with its host. No task has a row by it.
+    let status = command::run(c.hub.as_ref(), &["status".into()])
+        .await
+        .unwrap();
+    assert_eq!(status.value["seats"][0]["role"], "deputy");
+    assert_eq!(status.value["seats"][0]["host"], "host-a");
+    for key in picture(&c).await.keys() {
+        assert!(!key.starts_with("doc.state.task."), "{key}");
+        assert!(!key.starts_with("doc.state.timeline."), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 1).await;
+    let first = get(&c, DEPUTY).await;
+    assert_eq!(first["state"], "limited");
+    assert_eq!(first["waits"]["on"], "seat");
+    assert_eq!(first["waits"]["detail"], "account claude-b");
+
+    // Another host's login of that name says nothing of this one.
+    clock.advance(chrono::Duration::minutes(1));
+    let mut other = deputy_login("20261223T170000Z");
+    other["env"]["sender"] = json!("bridge.host-b");
+    other["body"]["host"] = json!("host-b");
+    apply(&p, &c, other, 2).await;
+    assert_eq!(get(&c, DEPUTY).await, first);
+
+    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
+    let timed = json!({
+        "on":"seat",
+        "since":first["waits"]["since"],
+        "detail":"account claude-b: all 5h is spent, resets at 20261223T190000Z",
+    });
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+    // The next beat keeps the time and the start, also after a restart.
+    apply(&p, &c, deputy_seat("limited"), 4).await;
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 5).await;
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+
+    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 6).await;
+    assert!(get(&c, DEPUTY).await.get("waits").is_none());
+    // A reading alone starts no wait.
+    apply(&p, &c, deputy_login("20261223T200000Z"), 7).await;
+    assert!(get(&c, DEPUTY).await.get("waits").is_none());
+}
+
+#[tokio::test]
+async fn a_wait_for_an_account_names_the_fullest_window_and_its_reset() {
+    let window = |scope: &str, window: &str, used: f64, resets_at: Option<&str>| {
+        let mut v = json!({"scope":scope,"window":window,"used_pct":used});
+        if let Some(at) = resets_at {
+            v["resets_at"] = json!(at);
+        }
+        v
+    };
+    let soon = Some("20261223T190000Z");
+    let late = Some("20261226T090000Z");
+    let past = Some("20261223T150000Z");
+    for (buckets, detail) in [
+        // The bridge can stop a seat at a limit of the rules, below 100%.
+        (
+            vec![
+                window("all", "5h", 20.0, soon),
+                window("all", "week", 95.5, late),
+            ],
+            "account claude-b: all week is 95.5% used, resets at 20261226T090000Z",
+        ),
+        // The time is the named window's own, not the end of the wait.
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("all", "week", 95.0, late),
+            ],
+            "account claude-b: all 5h is spent, resets at 20261223T190000Z",
+        ),
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("model-b", "week", 100.0, late),
+            ],
+            "account claude-b: model-b week is spent, resets at 20261226T090000Z",
+        ),
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("model-b", "week", 100.0, None),
+            ],
+            "account claude-b: model-b week is spent, reset not known",
+        ),
+        // Another model's window does not bar the seat.
+        (
+            vec![
+                window("all", "5h", 40.0, soon),
+                window("model-c", "week", 100.0, late),
+            ],
+            "account claude-b: all 5h is 40% used, resets at 20261223T190000Z",
+        ),
+        // A window whose reset has passed is over.
+        (vec![window("all", "5h", 100.0, past)], "account claude-b"),
+    ] {
+        let mut reading = deputy_login("20261223T190000Z");
+        let body = reading["body"].as_object_mut().unwrap();
+        body.remove("exhaustion");
+        body["buckets"] = json!(buckets);
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, reading, 1).await;
+        apply(&p, &c, deputy_seat("limited"), 2).await;
+        assert_eq!(get(&c, DEPUTY).await["waits"]["detail"], detail);
+    }
+    // A spent window keeps its reset when a newer figure of it has none.
+    let mut reading = deputy_login("20261223T190000Z");
+    reading["body"]["buckets"] = json!([window("all", "5h", 3.0, None)]);
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, reading, 1).await;
+    apply(&p, &c, deputy_seat("limited"), 2).await;
+    assert_eq!(
+        get(&c, DEPUTY).await["waits"]["detail"],
+        "account claude-b: all 5h is spent, resets at 20261223T190000Z"
+    );
+}
+
+#[tokio::test]
+async fn the_deputys_hold_replaces_its_wait_for_an_account() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 1).await;
+    let mut held = deputy_seat("held");
+    held["body"]["held"] = json!({"id":4,"reason":"restart host-a","queued":1,"rules":81});
+    apply(&p, &c, held, 2).await;
+    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
+    let seat = get(&c, DEPUTY).await;
+    assert_eq!(seat["held"]["id"], 4);
+    assert_eq!(seat["waits"]["on"], "hold");
+    assert_eq!(seat["waits"]["detail"], "restart host-a");
+    apply(&p, &c, deputy_seat("idle"), 4).await;
+    let seat = get(&c, DEPUTY).await;
+    assert!(seat.get("waits").is_none() && seat.get("held").is_none());
 }
 
 #[tokio::test]
@@ -4135,8 +4701,16 @@ async fn rebuild_decision_survives_repeated_target_failures() {
     }
 }
 
+#[path = "support/late.rs"]
+mod late;
 #[path = "support/rejection.rs"]
 mod rejection;
+#[path = "support/saved.rs"]
+mod saved;
+#[path = "support/whole.rs"]
+mod whole;
+#[path = "support/wire_cut.rs"]
+mod wire_cut;
 
 #[tokio::test]
 async fn connected_rejection_cannot_refuse_an_installed_rebuild() {
@@ -6762,10 +7336,14 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
         assert_eq!(done.value["repeated"] == true, repeated);
         assert_eq!(get(&c, "pr.hgl-ai.2410").await, row.value);
     }
-    let missing = ["override", "rebuild", "task.none.1", "--reason", "x"];
-    let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
-    assert_eq!(exit_code_for(&refused), EXIT_FAIL);
-    assert!(refused.to_string().contains("no events for that key"));
+    // The last two are targets of the second version of the request alone.
+    for key in ["task.none.1", "thread.none.1", "timeline.none.1"] {
+        let missing = ["override", "rebuild", key, "--reason", "x"];
+        let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
+        assert_eq!(exit_code_for(&refused), EXIT_FAIL);
+        let why = refused.to_string();
+        assert!(why.contains("no events for that key"), "{why}");
+    }
     service.stop().await.unwrap();
 
     // Nothing below is sent.
@@ -6781,7 +7359,7 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
                 "state",
                 "override",
                 "rebuild",
-                "thread.a.1",
+                "thread.a.1.2",
                 "--reason",
                 "y",
             ],
@@ -7036,6 +7614,132 @@ async fn a_held_landing_goes_before_a_gate_that_was_not_run() {
     assert_eq!(pr["waits"]["result"], "not-run");
 }
 
+// The coordinator's word on the report at this place, which it does not act on.
+fn not_run_decision(task: (&str, u64), trigger: u64, reason: &str) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "not-acted");
+    v["env"]["about"] = json!({"repo":task.0,"issue":task.1});
+    v["body"]["trigger"] = json!(trigger);
+    v["body"]["rule"] = json!("not-run");
+    v["body"]["action"] = json!("park");
+    v["body"]["reason"] = json!(reason);
+    v
+}
+
+#[tokio::test]
+async fn a_workers_wait_says_that_its_build_was_not_run() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.7";
+    let report = example("evt.builder.not_run.v1", "ready-worker");
+    let why = "nothing runs: build b-1 was not run (no builder); it is asked for again";
+    let task = ("demo", 7);
+    apply(&p, &c, report.clone(), 1).await;
+    let before = get(&c, key).await["state"].clone();
+    assert_eq!(before["detail"], report["body"]["reason"]);
+    // The word on another report is not of this wait.
+    apply(&p, &c, not_run_decision(task, 9, "nothing runs: other"), 2).await;
+    assert_eq!(get(&c, key).await["state"], before);
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, not_run_decision(task, 1, why), 3).await;
+        let row = get(&c, key).await;
+        assert_eq!(row["state"]["for"], "build");
+        assert_eq!(row["state"]["detail"], why);
+        assert_eq!(row["waits"]["detail"], why);
+        // The same wait goes on.
+        assert_eq!(row["state"]["since"], before["since"]);
+        assert_eq!(row["state"]["place"], before["place"]);
+    }
+    let shown = command::run(c.hub.as_ref(), &args(&["status", "demo#7"]))
+        .await
+        .unwrap();
+    assert!(shown.text.contains(why), "{}", shown.text);
+    // A newer report begins the wait anew, and an old word cannot return.
+    let mut newer = report;
+    newer["body"]["id"] = json!("20261220-110000-ab0099");
+    newer["body"]["reason"] = json!("the disk is full");
+    apply(&p, &c, newer, 4).await;
+    apply(&p, &c, not_run_decision(task, 1, why), 5).await;
+    assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
+}
+
+#[tokio::test]
+async fn a_landing_says_that_its_gate_was_not_run() {
+    for platform in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.17";
+        let status = landing_status("not_ready", &[("gate", "missing", "not asked")]);
+        let about = status["env"]["about"].clone();
+        let mut link = forge_pr_at("opened", &"a".repeat(40));
+        link["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, link, 1).await;
+        let mut refused = example("evt.lander.refused.v1", "not-run");
+        refused["env"]["about"] = about.clone();
+        refused["body"]["main"] = status["body"]["main"].clone();
+        refused["body"]["line"] = json!("demo#18: build not run: no builder BLOCKED");
+        if platform {
+            // The gate's own report gives the task a wait of its own.
+            let mut gate = example("evt.builder.not_run.v1", "no-builder");
+            gate["env"]["about"] = about;
+            gate["body"]["repo"] = json!("demo");
+            gate["body"]["head"] = status["body"]["head"].clone();
+            gate["body"]["base_sha"] = status["body"]["main"].clone();
+            apply(&p, &c, gate, 2).await;
+        }
+        apply(&p, &c, refused.clone(), 3).await;
+        let state = get(&c, key).await["state"].clone();
+        assert_eq!(state["for"], "build");
+        assert_eq!(state["detail"], refused["body"]["line"]);
+        let why = "nothing runs: the gate was not run (no builder); it is asked for again";
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, not_run_decision(("demo", 17), 3, why), 4).await;
+            let state = get(&c, key).await["state"].clone();
+            assert_eq!(state["for"], "build");
+            assert_eq!(state["detail"], why);
+        }
+        // The lander's next status ends that wait, and the old word with it.
+        let hold = landing_status("not_ready", &[("holds", "fails", HELD)]);
+        apply(&p, &c, hold, 5).await;
+        apply(&p, &c, not_run_decision(("demo", 17), 3, why), 6).await;
+        assert_eq!(get(&c, key).await["state"]["detail"], HELD_DETAIL);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_landing_names_a_clash_with_main() {
+    let clash = "demo#18: the head conflicts with main CONFLICT";
+    let long = format!("{clash} {}", "x".repeat(300));
+    let other = "demo#18: not landed BLOCKED";
+    for (kind, failure, line, detail) in [
+        ("CONFLICT", "blocked", clash, clash),
+        ("CONFLICT", "blocked", long.as_str(), clash),
+        ("BLOCKED", "blocked", other, "blocked"),
+        ("BLOCKED", "unresolved", other, "unresolved"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let head = "a".repeat(40);
+        let mut link = forge_pr_at("opened", &head);
+        link["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, link, 1).await;
+        let mut refused = example("evt.lander.refused.v1", "unresolved");
+        refused["env"]["about"] = json!({"repo":"demo","pr":18,"head":head});
+        refused["body"]["kind"] = json!(kind);
+        refused["body"]["failure"] = json!(failure);
+        refused["body"]["line"] = json!(line);
+        apply(&p, &c, refused, 2).await;
+        let state = get(&c, "task.demo.17").await["state"].clone();
+        assert_eq!(state["for"], "change");
+        let shown = state["detail"].as_str().unwrap();
+        if line.len() > 200 {
+            assert!(shown.starts_with(detail), "{shown}");
+            assert!(shown.len() <= 200, "{shown}");
+        } else {
+            assert_eq!(shown, detail);
+        }
+    }
+}
+
 // A close as the bridge states it: the first turn admits the closure, and a
 // run again names no note in either half.
 fn close_turn(topic: bool, kind: &str, phase: &str, run: u64, again: bool) -> Value {
@@ -7187,4 +7891,566 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
         end["body"]["notes"][0]["seq"] = json!(115931);
         refuse(&p, &c, end, 4, "second admission").await;
     }
+}
+
+fn park_for(cause: &str) -> Value {
+    let mut v = park();
+    v["body"]["for"] = json!(cause);
+    v
+}
+
+// hgl-ai#3880: a task that waits for a free place asks the owner nothing.
+#[tokio::test]
+async fn a_park_waits_for_the_cause_that_it_states() {
+    for (cause, shown) in [
+        (None, "owner"),
+        (Some("owner"), "owner"),
+        (Some("room"), "room"),
+        (Some("allowance"), "allowance"),
+        (Some("family"), "family"),
+        (Some("review"), "review"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, cause.map_or_else(park, park_for), 1).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["state"]["name"], "WAITING");
+        assert_eq!(task["state"]["for"], shown);
+        assert_eq!(task["state"]["detail"], "waiting for a dependency");
+        assert_eq!(task["waits"]["on"], shown);
+        let rows = get(&c, "timeline.demo.12").await["rows"].clone();
+        assert_eq!(rows[0]["change"]["for"], shown);
+        // What ends the wait does not depend on its cause.
+        let mut unblock = park();
+        unblock["body"]["action"] = json!("unblock");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, unblock.clone(), 2).await;
+            assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_park_for_a_review_outlives_a_change_of_the_pull_request() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut opened = forge_pr_at("opened", &"a".repeat(40));
+    opened["env"]["about"]["issue"] = json!(12);
+    apply(&p, &c, opened, 1).await;
+    apply(&p, &c, park_for("review"), 2).await;
+    let push = forge_pr_at("synchronized", &"b".repeat(40));
+    apply(&p, &c, push, 3).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["pr"]["head"], "b".repeat(40));
+    assert_eq!(task["state"]["for"], "review");
+    assert_eq!(task["state"]["place"], 2);
+}
+
+#[tokio::test]
+async fn a_blocked_turn_waits_for_the_owner_despite_a_park_for_room() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let [taken, start, mut end] = worker_turn("assign", "coordinator");
+    end["body"]["outcome"] = json!("blocked");
+    apply(&p, &c, taken, 1).await;
+    apply(&p, &c, start, 2).await;
+    apply(&p, &c, park_for("room"), 3).await;
+    apply(&p, &c, end, 4).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+}
+
+#[tokio::test]
+async fn a_task_shows_the_headline_of_its_newest_ready_that_states_one() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let first = example("evt.roles.ready.v1", "with-headline");
+    let mut plain = first.clone();
+    plain["body"].as_object_mut().unwrap().remove("headline");
+    let mut newest = first.clone();
+    newest["body"]["headline"] = json!("The page no longer hides a task.");
+    apply(&p, &c, plain.clone(), 1).await;
+    assert!(get(&c, key).await.get("headline").is_none());
+    for (seq, event, shown) in [
+        (2, &first, &first),
+        (3, &plain, &first),
+        (4, &newest, &newest),
+    ] {
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, event.clone(), seq).await;
+            assert_eq!(get(&c, key).await["headline"], shown["body"]["headline"]);
+        }
+    }
+}
+
+fn labelled(names: &[&str]) -> Value {
+    let mut v = example("evt.forge.issue.v1", "labelled");
+    v["env"]["about"]["repo"] = json!("demo");
+    v["body"]["number"] = json!(12);
+    v["body"]["names"] = json!(names);
+    v["body"]["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    v
+}
+
+fn usual_row<'a>(doc: &'a Value, on: &str, unit: Option<&str>) -> Option<&'a Value> {
+    let mut found = doc["rows"].as_array().unwrap().iter().filter(|r| {
+        r["state"] == "WAITING" && r["for"] == on && r.get("unit").and_then(Value::as_str) == unit
+    });
+    let row = found.next();
+    assert!(found.next().is_none(), "two rows of {on} {unit:?}");
+    row
+}
+
+// Each round waits for room, then for the owner. The other task of the
+// repository has no unit label.
+#[tokio::test]
+async fn usual_times_are_the_median_of_each_step_and_unit() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let names = ["ready", "unit:console", "unit:Not A Unit"];
+    apply(&p, &c, labelled(&names), 1).await;
+    apply(&p, &c, park_for("room"), 2).await;
+    let mut seq = 2;
+    for minutes in [10, 30, 20, 60] {
+        clock.advance(chrono::Duration::minutes(minutes));
+        apply(&p, &c, park_for("owner"), seq + 1).await;
+        clock.advance(chrono::Duration::minutes(1));
+        // The same wait with another reason is no new step.
+        let mut again = park_for("owner");
+        again["body"]["reason"] = json!("another reason");
+        apply(&p, &c, again, seq + 2).await;
+        clock.advance(chrono::Duration::minutes(1));
+        apply(&p, &c, park_for("room"), seq + 3).await;
+        seq += 3;
+    }
+    let mut other = park_for("room");
+    other["env"]["about"]["issue"] = json!(13);
+    apply(&p, &c, other.clone(), seq + 1).await;
+    clock.advance(chrono::Duration::minutes(40));
+    other["body"]["for"] = json!("hold");
+    apply(&p, &c, other, seq + 2).await;
+
+    let doc = get(&c, "usual.demo").await;
+    assert_eq!(doc["repo"], "demo");
+    assert_eq!(doc["folded"]["place"], seq + 2);
+    let all = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(all["recent_s"], json!([600, 1800, 1200, 3600, 2400]));
+    assert_eq!(all["usual_s"], 1800);
+    assert_eq!(all["count"], 5);
+    let unit = usual_row(&doc, "room", Some("console")).unwrap();
+    assert_eq!(unit["recent_s"], json!([600, 1800, 1200, 3600]));
+    assert_eq!(unit["usual_s"], 1500, "the mean of the middle two");
+    let owner = usual_row(&doc, "owner", None).unwrap();
+    assert_eq!(owner["recent_s"], json!([120, 120, 120, 120]));
+    assert!(usual_row(&doc, "hold", None).is_none(), "it still goes on");
+    let units = doc["rows"].as_array().unwrap().iter();
+    assert!(
+        units
+            .filter_map(|r| r["unit"].as_str())
+            .all(|u| u == "console")
+    );
+
+    let shown = command::run(c.hub.as_ref(), &args(&["get", "usual.demo"]))
+        .await
+        .unwrap();
+    assert_eq!(shown.value["value"], doc);
+    // A replay reads the times that the index kept, not the present time.
+    let saved = c
+        .hub
+        .doc_get("doc.state.usual.demo")
+        .await
+        .unwrap()
+        .unwrap();
+    c.hub
+        .doc_update(
+            "doc.state.usual.demo",
+            json!({"repo":"demo","folded":doc["folded"],"rows":[]}),
+            saved.revision,
+        )
+        .await
+        .unwrap();
+    clock.advance(chrono::Duration::hours(5));
+    // A delivery again restores the picture from the index.
+    let mut last = park_for("hold");
+    last["env"]["about"]["issue"] = json!(13);
+    apply(&Projector::default(), &c, last, seq + 2).await;
+    assert_eq!(get(&c, "usual.demo").await, doc);
+}
+
+#[tokio::test]
+async fn usual_times_keep_the_last_fifty() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    apply(&p, &c, park_for("room"), 1).await;
+    for n in 0..52_u64 {
+        clock.advance(chrono::Duration::seconds(n as i64));
+        apply(&p, &c, park_for("owner"), 2 * n + 2).await;
+        apply(&p, &c, park_for("room"), 2 * n + 3).await;
+    }
+    let doc = get(&c, "usual.demo").await;
+    let row = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(row["count"], 50);
+    assert_eq!(row["recent_s"], json!((2..52).collect::<Vec<_>>()));
+    assert_eq!(row["usual_s"], 26);
+}
+
+// State can be down while events come. It then handles them together.
+#[tokio::test]
+async fn a_backlog_keeps_the_times_at_which_the_hub_took_its_events() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let first = c.hub.clock().now();
+    let taken = |v: Value, seq: u64, hours: i64| {
+        let mut m = msg(v, seq);
+        m.place = m
+            .place
+            .with_accepted_at(first + chrono::Duration::hours(hours));
+        m
+    };
+    let parked = taken(park_for("room"), 1, 0);
+    let asked = taken(park_for("owner"), 2, 1);
+    let parked_again = taken(park_for("room"), 3, 3);
+    clock.advance(chrono::Duration::hours(9));
+    let p = Projector::default();
+    assert_eq!(p.handle(&c, &parked).await, Handled::Done);
+    assert_eq!(p.handle(&c, &asked).await, Handled::Done);
+    let doc = get(&c, "usual.demo").await;
+    let room = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(room["recent_s"], json!([3600]));
+    let since = hgl_ai_kit::clock::utc_stamp(first + chrono::Duration::hours(1));
+    assert_eq!(get(&c, "task.demo.12").await["state"]["since"], since);
+    // An interrupted event keeps its time for the restart that finishes it.
+    bus.cut("doc.state.task.demo.12", 0);
+    assert!(matches!(
+        p.handle(&c, &parked_again).await,
+        Handled::Stuck(_)
+    ));
+    clock.advance(chrono::Duration::hours(9));
+    let restarted = Projector::default();
+    assert_eq!(restarted.handle(&c, &parked_again).await, Handled::Done);
+    let doc = get(&c, "usual.demo").await;
+    let owner = usual_row(&doc, "owner", None).unwrap();
+    assert_eq!(owner["recent_s"], json!([7200]));
+    let room = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(room["recent_s"], json!([3600]));
+}
+
+/// The program as a caller with this environment runs it: exit code, output and error. Its
+/// host file does not exist, so a run that reads it fails.
+async fn program(env: &BTreeMap<OsString, OsString>, line: &[&str]) -> (i32, String, String) {
+    use hgl_ai_kit::command::{parse, run_parsed};
+    let mut line = args(line);
+    line.extend(args(&["--host-file", "no-such-host-file.toml"]));
+    let env = env.clone();
+    // It has a runtime of its own, and the played relay answers on this one.
+    let run = move || {
+        let mut ctx = parse(&line, &mut std::io::empty()).unwrap();
+        ctx.env = env;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let stdin = &mut std::io::empty();
+        let code = run_parsed(&Program, &line, Ok(ctx), stdin, &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    };
+    tokio::task::spawn_blocking(run).await.unwrap()
+}
+
+// hgl-ai#3672: a control seat's turn has its bridge's relay and no host file.
+#[tokio::test]
+async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
+    use hgl_ai_kit::{Hub, command::EXIT_FAIL, testing::relay::PlayedRelay};
+    let (bus, c) = context();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"queue_priority":["hgl-ai"]}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    for (seq, (id, name)) in (1..).zip([
+        ("evt.forge.issue.v1", "labelled"),
+        ("evt.bridge.host.v1", "host"),
+        ("evt.bridge.seat.v1", "idle"),
+        ("override-record.v1", "merge-done"),
+    ]) {
+        apply(&p, &c, example(id, name), seq).await;
+    }
+    let bridge = Arc::new(bus.connect("bridge.host-a"));
+    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &[])
+        .await
+        .unwrap();
+    let turn = relay.env();
+
+    let lines: [&[&str]; 3] = [
+        &["status"],
+        &["status", "hgl-ai#2385"],
+        &["state", "get", "task.hgl-ai.2385"],
+    ];
+    for line in lines {
+        let hub = command::run(c.hub.as_ref(), &args(line)).await.unwrap();
+        let asked = relay.exchanges().len();
+        let (code, out, err) = program(&turn, line).await;
+        assert_eq!((code, &*err), (0, ""), "{line:?}");
+        assert_eq!(out, format!("{}\n", hub.text.trim_end()), "{line:?}");
+        assert!(relay.exchanges().len() > asked, "{line:?}");
+        let (code, out, err) = program(&turn, &[line, &["--json"]].concat()).await;
+        assert_eq!((code, &*err), (0, ""), "{line:?}");
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out, hub.value, "{line:?}");
+    }
+
+    let rebuild = [
+        "state",
+        "override",
+        "rebuild",
+        "task.hgl-ai.2385",
+        "--reason",
+        "a bad row",
+    ];
+    let (code, out, err) = program(&turn, &rebuild).await;
+    assert_eq!((code, &*out), (EXIT_FAIL, ""));
+    assert!(err.contains("may not send req.state.override"), "{err}");
+    assert!(bus.stored().is_empty());
+
+    // Without a relay the host file names the hub, and for the service always.
+    let asked = relay.exchanges().len();
+    for (env, line) in [(&BTreeMap::new(), "status"), (&turn, "serve")] {
+        let (code, _, err) = program(env, &[line]).await;
+        assert_eq!(code, EXIT_FAIL, "{line}");
+        assert!(err.contains("no-such-host-file.toml"), "{line}: {err}");
+    }
+    assert_eq!(relay.exchanges().len(), asked);
+}
+
+/// An event as the hub took it at `at`, a compact stamp.
+fn taken_at(v: Value, seq: u64, at: &str) -> Message {
+    let mut m = msg(v, seq);
+    let at = hgl_ai_kit::clock::parse_stamp(at).unwrap();
+    m.place = m.place.with_accepted_at(at);
+    m
+}
+
+#[tokio::test]
+async fn a_day_has_a_line_of_each_kind() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut release = example("evt.release.published.v1", "published");
+    release["env"]["about"] = json!({"repo":"demo"});
+    // Issue 12 has a headline, 17 only its title, and 1007 neither.
+    let mut headline = example("evt.lander.landed.v1", "review-two-stages");
+    let mut title = headline.clone();
+    headline["env"]["about"]["issue"] = json!(12);
+    title["env"]["about"]["issue"] = json!(17);
+    title["env"]["about"]["pr"] = json!(35);
+    let mut secret = example("evt.rules.changed.v1", "repo-cap");
+    secret["body"]["reason"] = json!("two\nlines, token=abcdefghijklmnop");
+    let ready = example("evt.roles.ready.v1", "with-headline");
+    let events = [
+        ready.clone(),
+        example("evt.forge.issue.v1", "opened-with-text"),
+        release,
+        headline,
+        title,
+        example("evt.lander.landed.v1", "by-rules"),
+        example("evt.deploy.rolled.v1", "rolled"),
+        example("evt.deploy.rolled_back.v1", "complete-over-marked"),
+        example("evt.rules.changed.v1", "repo-cap"),
+        secret,
+    ];
+    for (seq, v) in (1..).zip(events) {
+        let m = taken_at(v, seq, &format!("20261218T0100{seq:02}Z"));
+        assert_eq!(p.handle(&c, &m).await, Handled::Done, "place {seq}");
+    }
+    let doc = get(&c, "day.2026-12-18").await;
+    assert_eq!(doc["day"], "2026-12-18");
+    assert_eq!(doc["folded"], json!({"id":"event-10","place":10}));
+    assert!(doc.get("cut").is_none());
+    assert_eq!(
+        doc["lines"],
+        json!([
+            {"at":"20261218T010003Z","kind":"release","text":"demo 2026.12.12",
+             "repo":"demo","version":"2026.12.12"},
+            {"at":"20261218T010004Z","kind":"landing","text":ready["body"]["headline"],
+             "repo":"demo","issue":12,"pr":34},
+            {"at":"20261218T010005Z","kind":"landing","text":"Preserve newlines",
+             "repo":"demo","issue":17,"pr":35},
+            {"at":"20261218T010006Z","kind":"landing","text":"hgl-ai PR #365",
+             "repo":"hgl-ai","issue":1007,"pr":365},
+            {"at":"20261218T010007Z","kind":"deploy","text":"bridge a1b2c3d rolled on host-a",
+             "unit":"bridge","version":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+             "hosts":["host-a"]},
+            {"at":"20261218T010008Z","kind":"deploy",
+             "text":"builder 3c4d5e6 rolled back to another build of it on host-a: \
+                health: hub check failed",
+             "unit":"builder","version":"3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+             "hosts":["host-a"]},
+            {"at":"20261218T010009Z","kind":"rule",
+             "text":"fleet.open_prs.hgl-ai: hgl-ai may have 6 open pull requests",
+             "key":"fleet.open_prs.hgl-ai","revision":45,"thread":"q-48e3329e"},
+            {"at":"20261218T010010Z","kind":"rule",
+             "text":"fleet.open_prs.hgl-ai: two lines, [redacted]",
+             "key":"fleet.open_prs.hgl-ai","revision":45,"thread":"q-48e3329e"},
+        ])
+    );
+    let shown = command::run(c.hub.as_ref(), &args(&["get", "day.2026-12-18"]))
+        .await
+        .unwrap();
+    assert_eq!(shown.value["value"], doc);
+}
+
+#[tokio::test]
+async fn a_unit_rolled_on_three_hosts_is_one_line_and_so_is_an_event_given_twice() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut seq = 0;
+    for host in ["host-a", "host-b", "host-c"] {
+        let mut v = example("evt.deploy.rolled.v1", "rolled");
+        v["body"]["host"] = json!(host);
+        seq += 1;
+        for handler in [&p, &p, &Projector::default()] {
+            apply(handler, &c, v.clone(), seq).await;
+        }
+    }
+    let day = get(&c, "day.2026-12-18").await;
+    let lines = day["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["hosts"], json!(["host-a", "host-b", "host-c"]));
+    assert_eq!(lines[0]["text"], "bridge a1b2c3d rolled on 3 hosts");
+
+    let mut back = example("evt.deploy.rolled_back.v1", "rolled-back");
+    back["body"]["host"] = json!("host-c");
+    apply(&p, &c, back, 4).await;
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(day["lines"][0]["hosts"], json!(["host-a", "host-b"]));
+    assert_eq!(
+        day["lines"][0]["text"],
+        "bridge a1b2c3d rolled on 2 hosts; rolled back on host-c: health: hub check failed"
+    );
+
+    // A landing given twice, also after a restart.
+    let landed = example("evt.lander.landed.v1", "by-owner");
+    for handler in [&p, &p, &Projector::default()] {
+        apply(handler, &c, landed.clone(), 5).await;
+    }
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(day["lines"][1]["text"], "hgl-ai PR #2411");
+    assert!(day["lines"][1].get("issue").is_none());
+}
+
+#[tokio::test]
+async fn a_host_stands_on_the_line_of_the_one_version_that_it_has() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let back = example("evt.deploy.rolled_back.v1", "rolled-back");
+    let newer = example("evt.deploy.rolled.v1", "rolled");
+    let mut older = newer.clone();
+    older["body"]["version"] = back["body"]["prior"].clone();
+    let mut elsewhere = older.clone();
+    elsewhere["body"]["host"] = json!("host-b");
+    // Another unit on the same host is left alone.
+    let other = example("evt.deploy.rolled.v1", "rolled-by-override");
+    let seen = [
+        (older, json!([["host-a"]])),
+        (elsewhere, json!([["host-a", "host-b"]])),
+        (other, json!([["host-a", "host-b"], ["host-a"]])),
+        (newer.clone(), json!([["host-b"], ["host-a"], ["host-a"]])),
+        (back, json!([["host-b", "host-a"], ["host-a"], []])),
+        (newer, json!([["host-b"], ["host-a"], ["host-a"]])),
+    ];
+    let mut texts = Vec::new();
+    for (seq, (v, hosts)) in (1..).zip(seen) {
+        apply(&p, &c, v, seq).await;
+        let day = get(&c, "day.2026-12-18").await;
+        let lines = day["lines"].as_array().unwrap();
+        let shown: Vec<_> = lines.iter().map(|l| l["hosts"].clone()).collect();
+        assert_eq!(json!(shown), hosts, "place {seq}");
+        texts = lines.iter().map(|l| l["text"].clone()).collect();
+    }
+    // The text keeps where each was rolled that day.
+    assert_eq!(texts[0], "bridge 9f8e7d6 rolled on 2 hosts");
+    assert_eq!(
+        texts[2],
+        "bridge a1b2c3d rolled on host-a; was rolled back on host-a: health: hub check failed"
+    );
+}
+
+#[tokio::test]
+async fn midnight_in_utc_by_the_time_of_the_hub_parts_two_days() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let v = example("evt.deploy.rolled.v1", "rolled");
+    for (seq, at) in [(1, "20261217T235959Z"), (2, "20261218T000000Z")] {
+        assert_eq!(
+            p.handle(&c, &taken_at(v.clone(), seq, at)).await,
+            Handled::Done
+        );
+    }
+    for (day, seq, at) in [
+        ("2026-12-17", 1, "20261217T235959Z"),
+        ("2026-12-18", 2, "20261218T000000Z"),
+    ] {
+        let doc = get(&c, &format!("day.{day}")).await;
+        assert_eq!(doc["folded"]["place"], seq);
+        assert_eq!(doc["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["lines"][0]["at"], at);
+    }
+}
+
+// A restart folds the index again. A day whose events can be gone stays.
+#[tokio::test]
+async fn a_restart_repairs_a_recent_day_and_leaves_an_older_one() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let rolled = example("evt.deploy.rolled.v1", "rolled");
+    let p = Projector::default();
+    apply(&p, &c, rolled.clone(), 1).await;
+    let good = get(&c, "day.2026-12-18").await;
+    let mut damaged = good.clone();
+    damaged["lines"] = json!([]);
+    let damage = async || {
+        let key = "doc.state.day.2026-12-18";
+        let at = c.hub.doc_get(key).await.unwrap().unwrap().revision;
+        c.hub.doc_update(key, damaged.clone(), at).await.unwrap();
+    };
+    damage().await;
+    clock.advance(chrono::Duration::days(14));
+    apply(&Projector::default(), &c, rolled.clone(), 1).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, good);
+    damage().await;
+    clock.advance(chrono::Duration::seconds(1));
+    apply(&Projector::default(), &c, rolled, 1).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, damaged);
+}
+
+#[tokio::test]
+async fn a_day_whose_only_event_is_skipped_is_withdrawn_until_it_is_given_again() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.deploy.rolled.v1", "rolled"), 1).await;
+    let good = get(&c, "day.2026-12-18").await;
+    let mut v = example("override-record.v1", "skip-done");
+    v["body"]["item"]["id"] = json!("event-1");
+    v["body"]["aside"] = json!("event-1");
+    apply(&p, &c, v.clone(), 2).await;
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"], json!([]));
+    assert_eq!(day["withdrawn"], true);
+    v["body"]["way"] = json!("unskip");
+    v["body"]["request"] = json!("give-again");
+    apply(&p, &c, v, 3).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, good);
 }

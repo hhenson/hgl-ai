@@ -25,10 +25,11 @@ pub fn check_reason(reason: &str) -> Result<()> {
 /// Who may ask for a change of a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asker {
-    /// The owner's channels: console and slack.
+    /// Unit owner, for a change that the owner tapped for.
     Owner,
     /// The operator's command line.
     Operator,
+    /// The controller, and unit owner without a tap.
     Controller,
 }
 use Asker::{Controller, Operator, Owner};
@@ -37,12 +38,19 @@ use Asker::{Controller, Operator, Owner};
 /// is set by [`ANYONE`]. To let another asker set a key, add it to the key's row.
 /// In a row `*` is one name of a map. Its key holds more than that field, so such a row
 /// limits only the field.
-const SETTERS: [(&str, &[Asker]); 11] = [
+const SETTERS: [(&str, &[Asker]); 15] = [
     ("runbook", &[Owner, Operator]),
     ("seat", &[Owner, Operator]),
     ("context", &[Owner, Operator]),
     ("screen_rules", &[Owner, Operator]),
     ("review", &[Owner, Operator]),
+    // Its menu, and its limits for a day (hgl-ai#3954).
+    ("deputy", &[Owner, Operator]),
+    // What the deputy may have done (hgl-ai#3965).
+    ("powers", &[Owner, Operator]),
+    // What every later turn loads, and what wakes the deputy (design page 9).
+    ("ways", &[Owner, Operator]),
+    ("wakes", &[Owner, Operator]),
     // The controller reads the builder's figures and asks for a change (hgl-ai#3211).
     ("builder", &[Owner, Operator]),
     ("accounts.*.host", &[Owner, Operator]),
@@ -53,9 +61,28 @@ const SETTERS: [(&str, &[Asker]); 11] = [
 ];
 const ANYONE: &[Asker] = &[Owner, Operator, Controller];
 
-fn asker(m: &Message) -> Option<Asker> {
-    match m.env.sender.as_str() {
-        "console" | "slack" => Some(Owner),
+/// The rows of [`SETTERS`], for the tests to try each.
+#[cfg(test)]
+pub fn rows() -> impl Iterator<Item = &'static str> {
+    SETTERS.iter().map(|(row, _)| *row)
+}
+
+/// Unit owner asked without a tap for what needs one.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} needs a tap by the owner")]
+pub struct NeedsTap(String);
+
+/// Whose rights a request has. This alone judges by `tapped`, which only unit owner may
+/// send: [`plan`] just records it.
+fn asker(m: &Message) -> Result<Option<Asker>> {
+    let tapped = m.body.get("tapped");
+    ensure!(
+        tapped.is_none() || m.env.sender == "owner",
+        "tapped is taken from unit owner only"
+    );
+    Ok(match m.env.sender.as_str() {
+        "owner" if tapped == Some(&Value::Bool(true)) => Some(Owner),
+        "owner" => Some(Controller),
         "operator" => Some(Operator),
         sender
             if sender.strip_prefix("bridge.").is_some_and(hub::is_host)
@@ -68,19 +95,22 @@ fn asker(m: &Message) -> Option<Asker> {
             Some(Controller)
         }
         _ => None,
-    }
+    })
 }
 
 /// The name a controller's change is recorded under: its seat's, whatever its body says.
-/// Any other sender's `by` is its body's.
+/// Any other sender's `by` is its body's, unit owner's too.
 fn controller_name(m: &Message) -> Option<String> {
-    let seat = m.env.from_seat().filter(|_| asker(m) == Some(Controller))?;
+    if m.env.sender == "owner" || !matches!(asker(m), Ok(Some(Controller))) {
+        return None;
+    }
+    let seat = m.env.from_seat()?;
     Some(single_line(&seat.written(), MAX_BY))
 }
 
-/// The owner's channels and the operator's command line.
+/// The owner, by a tap, and the operator's command line.
 pub fn owner(m: &Message) -> bool {
-    matches!(asker(m), Some(Owner | Operator))
+    matches!(asker(m), Ok(Some(Owner | Operator)))
 }
 
 /// Who may set `key`, a request's key.
@@ -94,7 +124,12 @@ fn setters(key: &str) -> &'static [Asker] {
         .map_or(ANYONE, |(_, who)| who)
 }
 
-fn refusal(key: &str, who: &[Asker]) -> String {
+/// Why `m` may not set `key`, which only `who` may. The owner may set every key, so unit
+/// owner is refused only for want of a tap.
+fn refusal(m: &Message, key: &str, who: &[Asker]) -> anyhow::Error {
+    if m.env.sender == "owner" {
+        return NeedsTap(key.into()).into();
+    }
     let who: Vec<_> = who
         .iter()
         .map(|a| match a {
@@ -103,7 +138,7 @@ fn refusal(key: &str, who: &[Asker]) -> String {
             Controller => "the controller",
         })
         .collect();
-    format!("only {} may set {key}", who.join(" and "))
+    anyhow::anyhow!("only {} may set {key}", who.join(" and "))
 }
 
 pub fn check_attribution(b: &Value) -> Result<()> {
@@ -118,6 +153,7 @@ pub fn check_attribution(b: &Value) -> Result<()> {
 pub fn authorize(m: &Message) -> Result<()> {
     let b = &m.body;
     check_attribution(b)?;
+    let who = asker(m)?;
     let key = b["key"].as_str().unwrap_or_default();
     if m.env.sender == "deploy" {
         let v = &b["value"];
@@ -133,9 +169,11 @@ pub fn authorize(m: &Message) -> Result<()> {
         );
         return Ok(());
     }
-    let who = asker(m).context("sender may not change rules")?;
+    let who = who.context("sender may not change rules")?;
     let may = setters(key);
-    ensure!(may.contains(&who), refusal(key, may));
+    if !may.contains(&who) {
+        return Err(refusal(m, key, may));
+    }
     Ok(())
 }
 
@@ -377,13 +415,12 @@ fn field(v: &Value, path: &str) -> Value {
 /// Field edits, whole-section replacements and reverts must leave what their asker may
 /// not set as it was, as its readers see it.
 pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
-    let asker = asker(m);
+    let asker = asker(m)?;
     for (row, may) in SETTERS {
         let allowed = asker.is_some_and(|a| may.contains(&a));
-        ensure!(
-            allowed || view(row, old) == view(row, doc),
-            refusal(row, may)
-        );
+        if !allowed && view(row, old) != view(row, doc) {
+            return Err(refusal(m, row, may));
+        }
     }
     Ok(())
 }
@@ -404,6 +441,9 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     }
     if let Some(t) = b.get("thread") {
         event["thread"] = t.clone();
+    }
+    if b["tapped"] == true {
+        event["tapped"] = json!(true);
     }
     if key.is_none() || key == Some(KEY) {
         let changes = restore(old, &mut doc, name)?;

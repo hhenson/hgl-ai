@@ -4,6 +4,7 @@ use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
 use local::{Helper, Image, Inspection, Report};
+use marker::{Marker, OWN};
 use proof::{Flight, Proof};
 
 use std::time::Duration;
@@ -30,6 +31,9 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
+const CUT_OFF: &str = "interrupted install";
+/// The least time for an agent to see its new program and end: a few of its looks.
+const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -74,7 +78,12 @@ impl<'h> Store<'h> {
                 // Its order can have ended before the settings lost the unit.
                 let record = self.host.units.get(unit);
                 let over = record.is_some_and(|r| r.completed.as_deref() == Some(f.id()));
-                ensure!(over, "unknown unit");
+                ensure!(
+                    over,
+                    "unknown unit {unit}: the settings lost it while order {} is under way, \
+                     so put it back until that has ended",
+                    f.id()
+                );
                 return Ok(None);
             };
             self.apply(p, options, schemas, local).await?;
@@ -112,6 +121,11 @@ impl<'h> Store<'h> {
             store: self,
             record,
             local,
+            marker: options
+                .agent
+                .as_ref()
+                .filter(|_| *unit == OWN)
+                .map(|agent| Marker::beside(&agent.lock)),
             flight: f,
             ended,
             plan: p,
@@ -224,6 +238,12 @@ impl Host {
         Ok(())
     }
 
+    /// No order for deploy itself is open. A `broken` one is.
+    fn own_is_idle(&self) -> bool {
+        let own = self.units.get(OWN);
+        own.is_none_or(|r| r.state == State::Idle)
+    }
+
     /// A unit that the settings no longer hold loses its version, as another can be
     /// installed before it comes back. Its journal and what failed stay. So does all of
     /// it while the service still has to read how its last order ended.
@@ -265,6 +285,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
     host.take_units(&units.collect(), &options.host, &plan)
         .await?;
+    // An older agent leaves the marker, and a crash of this one must not go by it.
+    let marker = Marker::beside(&cfg.lock);
+    if host.own_is_idle() {
+        marker.tidy();
+    }
     // The save below stores the limits.
     let _ = host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
@@ -295,6 +320,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
+        if store.host.own_is_idle() && marker.there() {
+            marker.tidy();
+        }
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
@@ -321,6 +349,8 @@ struct Deployer<'a, 'h> {
     store: &'a mut Store<'h>,
     record: Record,
     local: &'a dyn Helper,
+    /// For a roll of deploy itself.
+    marker: Option<Marker>,
     flight: &'a Flight,
     /// The service ended it while this host was gone: give it up.
     ended: bool,
@@ -519,6 +549,9 @@ impl Deployer<'_, '_> {
         if self.record.state == State::Broken {
             return self.mend().await;
         }
+        if self.record.cancelling.as_deref() == Some(id) {
+            return self.cancelled().await;
+        }
         if self.record.pending.is_some() {
             return self.notify().await;
         }
@@ -623,20 +656,54 @@ impl Deployer<'_, '_> {
             Ok(_) => {}
         }
         self.before_wait().await?;
+        if let Some(marker) = &self.marker
+            && let Err(e) = marker.write(&main.stamp())
+        {
+            return self
+                .cancel(&format!("cannot note the roll: {e}"), false)
+                .await;
+        }
         let _ = self.local.install().await;
         self.reconcile(true).await
+    }
+
+    /// Before an order for deploy itself ends. If the marker cannot go, the order stays
+    /// open for the next round. An error here would end the agent, and with the marker
+    /// there that alone puts the version before back.
+    fn unmarked(&self) -> bool {
+        let marker = self.marker.as_ref();
+        let removed = marker.map_or(Ok(()), |m| self.local.unmark(m.path()));
+        if let Err(e) = &removed {
+            tracing::warn!(error = %e, "the order stays open: cannot remove the marker");
+        }
+        removed.is_ok()
     }
 
     // Nothing is installed. An interrupted order can be given again.
     async fn cancel(&mut self, why: &str, interrupted: bool) -> Result<()> {
         self.record.reason = Some(why.chars().take(200).collect());
+        self.record.interrupted = interrupted.then(|| self.flight.id().into());
+        self.cancelled().await
+    }
+
+    // What `cancel` decided stays, however many rounds the marker takes.
+    async fn cancelled(&mut self) -> Result<()> {
+        self.record.cancelling = Some(self.flight.id().into());
+        if !self.unmarked() {
+            return self.save().await;
+        }
+        self.cancelled_unmarked().await
+    }
+
+    async fn cancelled_unmarked(&mut self) -> Result<()> {
+        self.record.cancelling = None;
         self.record.journal.finish("not installed");
         self.record.completed = Some(self.flight.id().into());
-        self.record.interrupted = interrupted.then(|| self.flight.id().into());
         self.record.work = None;
         self.enter(State::Idle).await
     }
 
+    // The marker stays: what is installed can be a version that does not start.
     async fn halt(&mut self, why: &str) -> Result<()> {
         self.record.reason = Some(why.into());
         self.record.journal.finish("broken");
@@ -654,6 +721,11 @@ impl Deployer<'_, '_> {
             return Ok(());
         }
         let found = self.repaired().await?;
+        // Before the answer is noted, as that is asked for once. So the ends below must not
+        // try it again: a failure there would leave the unit broken with its answer spent.
+        if found.is_ok() && !self.unmarked() {
+            return self.save().await;
+        }
         let refused = found.as_ref().err().cloned();
         self.record.repair = Some(end::Repair { request, refused });
         let Ok((installed, previous)) = found else {
@@ -680,10 +752,11 @@ impl Deployer<'_, '_> {
             self.record.reason = Some(why.clone());
         }
         if main_in || fell_back {
-            return self.finish(!main_in).await;
+            return self.finish_unmarked(!main_in).await;
         }
-        let why = self.record.reason.clone();
-        self.cancel(why.as_deref().unwrap_or(ENDED), false).await
+        self.record.reason.get_or_insert_with(|| ENDED.into());
+        self.record.interrupted = None;
+        self.cancelled_unmarked().await
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
@@ -767,7 +840,16 @@ impl Deployer<'_, '_> {
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
-                self.record.reason = Some("incomplete transaction".into());
+                let installing = matches!(self.record.state, State::Checking | State::Installing);
+                if installing && !just_invoked {
+                    // A stop of the agent or a reboot cut the helper off, and nothing has
+                    // judged the version. `restore` keeps to this also after a restart.
+                    self.record.withdrawn = true;
+                    self.record.reason = Some(CUT_OFF.into());
+                    self.record.interrupted = Some(self.flight.id().into());
+                } else {
+                    self.record.reason = Some("incomplete transaction".into());
+                }
             }
             Inspection::Complete {
                 installed,
@@ -799,6 +881,14 @@ impl Deployer<'_, '_> {
                     }
                     self.before_wait().await?;
                     match self.healthy(&main).await {
+                        // The proof of an agent is that it starts. This one ends once it
+                        // sees the new file, and the new one goes on from here.
+                        Some(true) if self.marker.is_some() && !self.local.runs_here() => {
+                            if self.in_stage() < self.health_budget().max(OWN_END) {
+                                return self.save().await;
+                            }
+                            self.record.reason = Some("the new agent did not start".into());
+                        }
                         Some(true) => {
                             self.before_wait().await?;
                             self.local.settle(true).await?;
@@ -815,6 +905,20 @@ impl Deployer<'_, '_> {
                 installed,
                 previous,
             } if reverting && installed == base && previous.as_ref() == Some(&main) => {
+                return self.restore(true).await;
+            }
+            // The new agent did not start, and the service that reads the marker put this
+            // version back.
+            Inspection::Complete {
+                installed,
+                previous,
+            } if self.marker.is_some()
+                && self.record.state == State::Verifying
+                && installed == base
+                && previous.as_ref() == Some(&main) =>
+            {
+                self.record.reason = Some("the new agent did not start".into());
+                self.mark_failed();
                 return self.restore(true).await;
             }
             Inspection::Complete { installed, .. }
@@ -890,7 +994,13 @@ impl Deployer<'_, '_> {
         let (_, base) = self.change();
         self.before_wait().await?;
         match self.healthy(&base).await {
-            Some(true) if self.record.withdrawn => self.cancel(ENDED, false).await,
+            Some(true) if self.record.withdrawn => {
+                let cut_off = self.record.interrupted.as_deref() == Some(self.flight.id());
+                match cut_off && !self.ended {
+                    true => self.cancel(CUT_OFF, true).await,
+                    false => self.cancel(ENDED, false).await,
+                }
+            }
             Some(true) => self.finish(true).await,
             None => self.save().await,
             Some(false) => {
@@ -1026,9 +1136,18 @@ impl Deployer<'_, '_> {
         why
     }
 
+    // Unlike a refusal, this is judged again while the marker is there: a crash of the
+    // new agent then still puts the version before back.
+    async fn finish(&mut self, restored: bool) -> Result<()> {
+        if !self.unmarked() {
+            return self.save().await;
+        }
+        self.finish_unmarked(restored).await
+    }
+
     // Commit an outbox entry before either publication. Reuse the same id
     // after a crash, including a lost reply from the rules unit.
-    async fn finish(&mut self, restored: bool) -> Result<()> {
+    async fn finish_unmarked(&mut self, restored: bool) -> Result<()> {
         let op = self.flight.op();
         if restored {
             let why = self.mark_failed();

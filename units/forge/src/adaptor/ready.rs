@@ -5,7 +5,7 @@ use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
 use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use axum::http::StatusCode;
 use hgl_ai_kit::{
-    About, Doc, Handled, Hub, Message, Revision,
+    About, Doc, Handled, Hub, Message, Revision, Time,
     hub::{Seat, is_host, is_id, is_repo, new_id},
 };
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ mod refused;
 mod rows;
 mod worker;
 pub(super) use claims::Claims;
-pub(super) use queue::{Queues, checks, handle, workers};
+pub(super) use queue::{Held, Queues, checks, handle, held_key, leased, workers};
 pub use refusals::Figures;
 pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
@@ -105,6 +105,9 @@ struct Intent {
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
+    /// When the create was sent last. None also in a claim from before this was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<Time>,
 }
 
 impl Intent {
@@ -112,6 +115,7 @@ impl Intent {
     // Retry an interrupted reset only at the original claim revision.
     async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
         self.unsent = true;
+        self.sent = None;
         let reset = json!(self);
         loop {
             match hub.doc_update(key, reset.clone(), claim).await {
@@ -211,7 +215,7 @@ impl Stop {
         }
     }
 
-    fn why(self) -> String {
+    pub(super) fn why(self) -> String {
         match self {
             Self::Refused(refusal) => refusal.line,
             Self::Unpublished(why) | Self::Stuck(why) => why,
@@ -248,7 +252,7 @@ fn unread(what: &str) -> Stop {
 fn failed(status: StatusCode, what: &str, branch: &str) -> Stop {
     match status {
         sync::NO_PUSH => retry(format_args!(
-            "the repository's activity feed was read to its end and has no push of branch {branch}. \
+            "the repository's activity feed has no push of branch {branch}, back to the start of its task. \
              The adaptor's user may not be allowed to see the pusher's activity: an account that is \
              `private` or hides its activity is left out. Set it to `limited`, or let it show its activity"
         )),
@@ -277,8 +281,12 @@ fn shown(text: &str, quoted: usize) -> String {
     line.escape_debug().to_string()
 }
 
-/// Its host.
-fn check(msg: &Message, quoted: usize) -> Result<&str> {
+/// Who sends a Ready: the role, and the role of its worker seat.
+const SENDERS: [(&str, &str); 2] = [("implementor", IMPL), ("pin-updater", "pin")];
+const IMPL: &str = "impl";
+
+/// Its host, and the role of the worker seat that it must come from.
+fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
     let host = msg.env.sender.strip_prefix("bridge.");
     let Some(host) = host.filter(|host| is_host(host)) else {
         return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
@@ -293,12 +301,13 @@ fn check(msg: &Message, quoted: usize) -> Result<&str> {
     {
         return Err(reject("the message is no valid evt.roles.ready.v1"));
     }
-    if msg.env.role.as_deref() != Some("implementor") {
+    let role = msg.env.role.as_deref();
+    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
         return Err(refuse(
             Cause::Unbound,
-            "the Ready is not from an implementor",
+            "the Ready is not from an implementor or a pin updater",
         ));
-    }
+    };
     if let Some(branch) = msg.body.get("branch")
         && !branch.as_str().is_some_and(branch_ok)
     {
@@ -330,7 +339,7 @@ fn check(msg: &Message, quoted: usize) -> Result<&str> {
             return Err(wrong());
         }
     }
-    Ok(host)
+    Ok((host, worker))
 }
 
 // Keep only checked routing fields. A queued Ready must never go to another
@@ -342,11 +351,19 @@ struct Work {
     issue: u64,
     /// Whose bridge sent it.
     host: String,
+    /// The role of the worker seat that sent it. One queued before pin updaters
+    /// sent any has none.
+    #[serde(default = "implementor")]
+    worker: String,
     branch: String,
     assignment: String,
     id: String,
     head: String,
     pr: Option<u64>,
+}
+
+fn implementor() -> String {
+    IMPL.into()
 }
 
 impl Work {
@@ -406,13 +423,22 @@ async fn checked(
     attempt: Attempt,
 ) -> Result<Work> {
     let quoted = ingress.refusals.quoted();
-    let host = check(msg, quoted)?.to_owned();
+    let (host, sender) = check(msg, quoted)?;
     let nameless = || reject("the Ready does not name its repository, issue and full head");
     let about = msg.env.about.as_ref().ok_or_else(nameless)?;
     let repo = about.repo.as_ref().ok_or_else(nameless)?;
     let issue = about.issue.filter(|&i| i > 0).ok_or_else(nameless)?;
     let head = about.head.as_deref().filter(|s| exact_commit(s));
     let head = head.ok_or_else(nameless)?;
+    if ingress.rows.followed().has(repo) {
+        return Err(refuse(
+            Cause::NotServed,
+            format!(
+                "v3 only follows {}, by the landing settings: no Ready is taken there",
+                shown(repo, quoted)
+            ),
+        ));
+    }
     let Some(row) = ingress.rows.of(repo) else {
         return Err(refuse(
             Cause::NotServed,
@@ -433,12 +459,12 @@ async fn checked(
     }
     let worker = msg.env.seat_parts.as_ref().map(|parts| &parts.seat);
     if !matches!(worker, Some(Seat::Worker { role, repo: of, issue: task })
-        if role == "impl" && of == repo && *task == issue)
+        if role == sender && of == repo && *task == issue)
     {
         return Err(refuse(
             Cause::Unbound,
             format!(
-                "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
+                "the Ready's seat_parts do not name {sender}-{}#{issue}, the task's worker",
                 shown(repo, quoted)
             ),
         ));
@@ -477,7 +503,8 @@ async fn checked(
     let mut work = Work {
         repo: repo.clone(),
         issue,
-        host,
+        host: host.to_owned(),
+        worker: sender.to_owned(),
         branch,
         assignment: String::new(),
         id: msg.env.id.clone(),
@@ -706,9 +733,15 @@ async fn publish(
     let key = binding_key(name, issue);
     let _task = ingress.turns.of(&key).await;
     // A Ready whose row has left the settings has no authority to go on. It
-    // waits for the row or a skip.
+    // waits for the row or a skip, as does one whose repository is only followed now.
     let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
-        return Err(Stop::Stuck(queue::NO_ROW.into()));
+        let followed = ingress.rows.followed().has(name);
+        let why = if followed {
+            queue::FOLLOWED
+        } else {
+            queue::NO_ROW
+        };
+        return Err(Stop::Stuck(why.into()));
     };
     if work.assignment != assignment_id(ingress, work, row.writer_id) {
         return Err(refuse(
@@ -753,7 +786,7 @@ async fn publish(
                     return Err(refuse(
                         Cause::Branch,
                         format!(
-                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to act, another branch does not help",
+                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
                             intent.branch
                         ),
                     ));
@@ -799,6 +832,7 @@ async fn publish(
                 confirmed_head: None,
                 empty_opening: None,
                 tips: Vec::new(),
+                sent: None,
             };
             ingress.claims.is_free(&key, &intent)?;
             (intent, None)
@@ -808,6 +842,8 @@ async fn publish(
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
     let known = intent.pr.or(intent.created);
+    // The answer to the create was lost, and it has made nothing: send it again.
+    let mut again = false;
     let tracking = if !intent.unsent && intent.pr.is_none() {
         let tip = provider::tip(repo, &work.branch, Cause::Moved).await?;
         if intent.tips.last() != Some(&tip) {
@@ -819,17 +855,40 @@ async fn publish(
                     .map_err(|_| hub_away())?,
             );
         }
-        let pr = ready
-            .branch_pr()
-            .await?
-            .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?;
-        if pr == issue {
-            return Err(own_number(pr));
+        let found = ready.branch_pr(known).await?;
+        if let Some(pr) = found {
+            if pr == issue {
+                return Err(own_number(pr));
+            }
+            if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
+                return Err(other_pr(pr, own));
+            }
+        } else if let Some(own) = known {
+            return Err(retry(format_args!(
+                "the forge does not show pull request #{own} yet. If it was deleted there, make \
+                 a new issue for the work"
+            )));
+        } else {
+            let now = hub.clock().now();
+            let settle_s = ingress.writes.settle_s();
+            let settle = chrono::Duration::seconds(settle_s.into());
+            if intent.sent.is_none() {
+                // A claim from before the time was saved. It counts from now.
+                intent.sent = Some(now);
+                let prior = revision.ok_or_else(hub_away)?;
+                hub.doc_update(&key, json!(intent), prior)
+                    .await
+                    .map_err(|_| hub_away())?;
+            }
+            if intent.sent.is_none_or(|sent| now - sent < settle) {
+                return Err(retry(format_args!(
+                    "the forge does not show the pull request yet. Its creation is sent again \
+                     {settle_s} seconds after the last try"
+                )));
+            }
+            again = true;
         }
-        if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
-            return Err(other_pr(pr, own));
-        }
-        Some(pr)
+        found
     } else {
         known
     };
@@ -897,14 +956,17 @@ async fn publish(
     record::check_binding(hub, name, issue, head, &files)
         .map_err(|e| publication_error(e, &work.branch))?;
 
-    let existing = ready.branch_pr().await?;
+    let existing = ready.branch_pr(tracking).await?;
     let (number, revision) = match revision {
-        // An empty all-states listing cannot prove non-creation.
-        Some(r) if !intent.unsent => (
-            existing.ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+        // No answer of the forge can prove non-creation. Only time does.
+        Some(r) if !intent.unsent && !again => (
+            existing.ok_or_else(|| retry("the forge does not show the pull request yet"))?,
             r,
         ),
         prior => {
+            if again && existing.is_some() {
+                return Err(retry("the pull request has appeared on the forge just now"));
+            }
             if let Some(pr) = existing {
                 return Err(refuse(
                     Cause::Branch,
@@ -938,6 +1000,11 @@ async fn publish(
                 }
             };
             intent.unsent = false;
+            intent.sent = Some(hub.clock().now());
+            if again {
+                // The branch had no pull request while it was at these.
+                intent.tips.clear();
+            }
             let claim = hub
                 .doc_update(&key, json!(intent), available)
                 .await
@@ -948,6 +1015,14 @@ async fn publish(
                     return Err(retry(
                         "the answer to the creation of the pull request was lost",
                     ));
+                }
+                // The first one can still have come between. The claim stays spent, so
+                // the next attempt looks for it before it sends anything.
+                Err(provider::OpenFailure::NotCreated(reason)) if again => {
+                    return Err(retry(format_args!(
+                        "the creation of the pull request was sent again: {}",
+                        reason.why()
+                    )));
                 }
                 Err(provider::OpenFailure::NotCreated(reason)) => {
                     if let Stop::Refused(why) = &reason {
@@ -972,9 +1047,9 @@ async fn publish(
             }
             (
                 ready
-                    .branch_pr()
+                    .branch_pr(intent.created)
                     .await?
-                    .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+                    .ok_or_else(|| retry("the forge does not show the pull request yet"))?,
                 saved,
             )
         }

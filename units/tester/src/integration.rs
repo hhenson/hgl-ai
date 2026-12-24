@@ -67,10 +67,7 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     doc
 }
 fn lane(dir: &Path) -> Lane {
-    let contracts = dir.join("contracts");
-    Examples::write(&contracts);
-    let cfg =
-        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":contracts})).unwrap();
+    let cfg = serde_json::from_value(json!({"host":"test-a","root":dir})).unwrap();
     Lane::new(cfg).unwrap()
 }
 fn worker(dir: &Path) -> Worker {
@@ -110,10 +107,7 @@ async fn a_build_larger_than_the_tester_takes_is_refused_by_size_and_limit() {
     let e = Examples::new();
     let p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let contracts = dir.path().join("contracts");
-    Examples::write(&contracts);
-    let cfg = json!({"host":"test-a","root":dir.path(),"contracts":contracts,
-        "build_artifacts_gib":1});
+    let cfg = json!({"host":"test-a","root":dir.path(),"build_artifacts_gib":1});
     let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
     let ctx = Ctx {
         unit: "tester".into(),
@@ -414,6 +408,9 @@ artifacts=["left/*.xml","right/*.xml"]
 [[step]]
 name="changed"
 run="tests/check change"
+[[step]]
+name="plain"
+run="tests/check plain"
 "#;
     let program = r#"#!/bin/sh
 set -eu
@@ -438,6 +435,12 @@ collision)
 change)
     echo "$HGL_AI_BUILD_DIR" >"$marks/change"
     exit 126 ;;
+plain)
+    echo 'test good ... ok'
+    echo 'test bad ... FAILED'
+    echo '---- bad stdout ----'
+    echo 'token=hiddenbody 41 is not 42'
+    exit 101 ;;
 esac
 "#
     .replace("MARKS", &marks.path().display().to_string());
@@ -487,6 +490,15 @@ esac
         );
         assert!(!shared.to_string().contains("hidden"));
         assert!(shared.to_string().contains("[redacted]"));
+        // The recipe does not say what these two print.
+        let of = |step: &str| {
+            let failures = shared["tests"]["failures"].as_array().unwrap();
+            failures.iter().find(|f| f["step"] == step).unwrap()
+        };
+        assert_eq!(of("plain")["name"], "bad");
+        let message = of("plain")["message"].as_str().unwrap();
+        assert!(message.ends_with("[redacted] 41 is not 42"), "{message}");
+        assert_eq!(of("changed")["name"], "changed");
     }
     // The next run starts without the marks of this one.
     std::fs::remove_dir_all(marks.path()).unwrap();

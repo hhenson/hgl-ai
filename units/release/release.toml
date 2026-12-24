@@ -1,0 +1,200 @@
+# The release list, read as file.release.release.v1: what this unit releases, what it only
+# syncs, and nothing else. A repository that is not here is never pushed. The order between
+# repositories comes from the commits, never from the order here.
+#
+# No `platform` or `package` rows yet: GitHub's workflows build what is published, and the
+# builder packs a unit's artifact into this one for each row that names it (hgl-ai#4358).
+
+# --- Only synced ----------------------------------------------------------------------
+# Every other repository that the forge holds as a copy of one on GitHub. Each repository
+# below that is released is synced too, by its `[[release]]`. A sync goes only to a
+# repository that is on GitHub already: none is created, and none changes its visibility.
+[[sync]]
+repo = "hgl_spec"
+
+[[sync]]
+repo = "hgl_core"
+
+[[sync]]
+repo = "hgraph_spec"
+
+[[sync]]
+repo = "hgraph_spec_audit"
+
+[[sync]]
+repo = "hgraph_std"
+
+[[sync]]
+repo = "hgl-runtime"
+
+[[sync]]
+repo = "hgl-project"
+
+# The tap changes on GitHub first.
+[[sync]]
+repo = "homebrew-hgraph"
+from = "github"
+
+# --- hgraph ---------------------------------------------------------------------------
+[[release]]
+repo = "hgraph"
+cut = "main"
+rehearsal = "branch"
+pypi = ["hgraph", "hgraph-analytics", "hgraph-kafka", "hgraph-persistence", "hgraph-web"]
+prepare = { every_days = 7 }
+proof = [
+  { platform = "macos-arm64" },
+  { platform = "windows-x86_64", status = "windows" },
+]
+
+[release.version]
+scheme = "semver"
+tag = "{version}"
+next = "tag"
+sources = []
+
+[release.trigger]
+kind = "tag"
+workflows = ["Build, test, and publish Python distributions"]
+timeout = "180m"
+
+# --- hgl-compiler ---------------------------------------------------------------------
+[[release]]
+repo = "hgl-compiler"
+cut = "version-landing"
+note = "docs/releases/{version}.md"
+rehearsal = "branch"
+needs = [{ repo = "hgraph", path = "HGRAPH_TAG", names = "release" }]
+prepare = { after = "hgraph" }
+
+[release.version]
+scheme = "year.month.count"
+tag = "{version}"
+next = "file"
+sources = [{ kind = "cargo-workspace", path = "Cargo.toml" }]
+
+[release.trigger]
+kind = "tag"
+workflows = ["Release bundles"]
+timeout = "180m"
+
+[[release.target]]
+name = "assets"
+kind = "github-release"
+assets = ["hgl-{version}-{target}.tar.gz", "hgl-debug-{version}-{target}.tar.gz"]
+targets = ["macos-arm64", "linux-x86_64"]
+checksums = "sha256"
+
+[[release.target]]
+name = "tap-hgl"
+kind = "homebrew-tap"
+repo = "homebrew-hgraph"
+formula = "hgl"
+flow = "workflow-pr"
+merge = true
+
+[[release.target]]
+name = "tap-hgl-debug"
+kind = "homebrew-tap"
+repo = "homebrew-hgraph"
+formula = "hgl-debug"
+flow = "workflow-pr"
+merge = true
+
+# --- hgl_jetbrains_plugin -------------------------------------------------------------
+# Its version comes from an adapter, `gradle-properties`. Its workflow starts when the
+# GitHub release is made, and can be tried on a tag alone.
+[[release]]
+repo = "hgl_jetbrains_plugin"
+cut = "before-version-landing"
+note = "docs/release-notes/{version}.md"
+rehearsal = "tag"
+github_release = true
+needs = [{ repo = "hgl-compiler", path = "tools/test-compiler.pin", names = "commit" }]
+prepare = { after = "hgl-compiler" }
+
+[release.version]
+source = "gradle-properties"
+scheme = "year.month.count"
+tag = "{version}"
+path = "gradle.properties"
+key = "pluginVersion"
+
+[release.trigger]
+kind = "none"
+workflows = ["Marketplace release"]
+timeout = "45m"
+
+[[release.target]]
+name = "assets"
+kind = "github-release"
+assets = ["hgl-jetbrains-plugin-{version}.zip"]
+checksums = "sha256"
+
+[[release.target]]
+name = "marketplace"
+kind = "jetbrains-marketplace"
+
+# --- hgl_std --------------------------------------------------------------------------
+# No workflow: the tag is what is published.
+[[release]]
+repo = "hgl_std"
+cut = "main"
+rehearsal = "none"
+needs = [{ repo = "hgl-compiler", path = "hgl.toml", key = "library.compiler", names = "release" }]
+prepare = { after = "hgl-compiler" }
+
+[release.version]
+scheme = "year.month.count"
+tag = "{version}"
+next = "tag"
+sources = []
+
+[release.trigger]
+kind = "none"
+timeout = "10m"
+
+# --- hgl-ai ---------------------------------------------------------------------------
+[[release]]
+repo = "hgl-ai"
+cut = "version-landing"
+rehearsal = "branch"
+prepare = { every_days = 7 }
+proof = [{ platform = "linux-arm64" }]
+
+[release.version]
+scheme = "year.month.count"
+tag = "{version}"
+next = "file"
+sources = [
+  { kind = "cargo-workspace", path = "Cargo.toml" },
+  { kind = "cargo-lock", path = "Cargo.lock", packages = [
+    "hgl-ai", "hgl-ai-bridge", "hgl-ai-build", "hgl-ai-build-client", "hgl-ai-bus", "hgl-ai-cap",
+    "hgl-ai-ci", "hgl-ai-config", "hgl-ai-console", "hgl-ai-forge", "hgl-ai-gh", "hgl-ai-install",
+    "hgl-ai-lan", "hgl-ai-notify", "hgl-ai-output", "hgl-ai-owner", "hgl-ai-proto", "hgl-ai-release", "hgl-ai-roles",
+    "hgl-ai-slack", "hgl-ai-seatbelt", "hgl-ai-seats", "hgl-ai-test-hub", "hgl-ai-tree", "hgl-ai-usage",
+    "hgl-ai-watchers",
+  ] },
+  { kind = "toml-key", path = "containers/versions.toml", key = "hgl_ai" },
+]
+
+[release.trigger]
+kind = "tag"
+workflows = ["Release"]
+timeout = "110m"
+
+[[release.target]]
+name = "assets"
+kind = "github-release"
+assets = ["hgl-ai-{version}-{target}.tar.gz"]
+companions = ["sigstore.json"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
+checksums = "sha256"
+
+[[release.target]]
+name = "tap-hgl-ai"
+kind = "homebrew-tap"
+repo = "homebrew-hgraph"
+formula = "hgl-ai"
+flow = "workflow-pr"
+merge = true

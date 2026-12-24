@@ -17,7 +17,7 @@ use tokio::{process::Command, sync::watch};
 pub struct Stop {
     on: watch::Sender<bool>,
     /// Names the host file with the waits.
-    env: Env,
+    pub(crate) env: Env,
 }
 
 // The environment may hold a credential.
@@ -37,7 +37,7 @@ impl Stop {
     pub fn set(&self, on: bool) {
         self.on.send_replace(on);
     }
-    async fn asked(&self) {
+    pub(crate) async fn asked(&self) {
         let _ = self.on.subscribe().wait_for(|on| *on).await;
     }
 }

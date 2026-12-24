@@ -62,7 +62,7 @@ async fn pending_reads_the_published_queue_across_lease_takeover() -> Result<()>
     );
     assert_eq!(
         run_ways(&program)?,
-        json!(["merge", "drop", "skip", "unskip"])
+        json!(["merge", "drop", "set-aside", "skip-merge", "skip", "unskip"])
     );
     let run = |args: &[&str], code: i32| -> Result<Value> {
         let out = Command::new(&program)

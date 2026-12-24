@@ -1,5 +1,5 @@
 use super::*;
-use kit::{Check, Ctx, Service, Unit};
+use kit::{Check, Ctx, Override, Service, Unit, WayOutcome};
 
 pub(super) struct RunRequest {
     pub msg: Message,
@@ -15,6 +15,8 @@ struct Inbox {
     accounts: accounts::Shown,
     load: load::Load,
     room: host::Room,
+    waiting: passed::Waiting,
+    ways: ways::Ways,
 }
 
 impl Drop for Inbox {
@@ -37,6 +39,7 @@ impl Unit for Inbox {
             self.programs.check(),
             self.load.check(),
             self.room.check(),
+            self.waiting.check(),
         ];
         checks.extend(self.accounts.checks());
         checks
@@ -50,6 +53,10 @@ impl Unit for Inbox {
             return Ok(None);
         }
         Ok(msg.body["host"].as_str().map(str::to_owned))
+    }
+
+    async fn way_or_later(&self, _: &Ctx, msg: &Message, ov: &Override) -> Option<WayOutcome> {
+        self.ways.go(msg, ov).await
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
@@ -158,8 +165,14 @@ pub(super) async fn start(
     {
         return Err(kit::HubError::Invalid("wrong host identity".into()));
     }
-    let contracts =
-        Contracts::open(std::slice::from_ref(&opts.contracts)).map_err(kit::HubError::Invalid)?;
+    let (contracts, senders) = match &opts.tree {
+        Some(dir) => (
+            Contracts::open(std::slice::from_ref(dir)),
+            Senders::read(dir),
+        ),
+        None => (Contracts::built(), Senders::built()),
+    };
+    let contracts = contracts.map_err(kit::HubError::Invalid)?;
     let shown = tuning::Shown::default();
     shown.set(opts.tuning, None);
     let link = outage::Link::new(hub.clone(), shown.clone());
@@ -168,7 +181,7 @@ pub(super) async fn start(
         contracts: Arc::new(Mutex::new(contracts)),
         publications: Default::default(),
         bound: Default::default(),
-        senders: Senders::read(&opts.contracts).map_err(kit::HubError::Invalid)?,
+        senders: senders.map_err(kit::HubError::Invalid)?,
         link: Some(link.clone()),
     };
     let (requests, rx) = mpsc::channel(16);
@@ -185,6 +198,8 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
+    let ways = ways::Ways::new(&bus, &opts, &shown);
+    let waiting = passed::Waiting::default();
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
@@ -205,6 +220,7 @@ pub(super) async fn start(
         turns: Turns::new(),
         drain,
         shown: shown.clone(),
+        waiting: waiting.clone(),
         accounts: reports,
     };
     let replay_bus = bus.clone();
@@ -222,6 +238,7 @@ pub(super) async fn start(
     });
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
+        .ways(&ways::WAYS)
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -233,6 +250,8 @@ pub(super) async fn start(
             accounts,
             load,
             room,
+            waiting,
+            ways,
         })
         .await?;
     Ok((running, link, stops))
@@ -396,6 +415,14 @@ impl Bridge {
                     .await?;
             }
             seat.beat(&bus, &self.state).await?;
+        }
+        if self.state.stopped {
+            for seat in self.seats.values_mut() {
+                seat.known.refuse(&bus).await?;
+            }
+            for bound in self.bound.values_mut() {
+                bound.refuse_delivers(&bus).await;
+            }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
         Ok(())
@@ -652,7 +679,8 @@ mod tests {
             host: PLAYED_HOST.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -660,12 +688,13 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(
-                Contracts::open(std::slice::from_ref(&opts.contracts)).unwrap(),
+                Contracts::open(&["../../contracts".into()]).unwrap(),
             )),
             publications: Default::default(),
             bound: Default::default(),
@@ -694,6 +723,7 @@ mod tests {
             .unwrap();
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts: opts.clone(),
@@ -864,7 +894,8 @@ mod tests {
             host: host.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -872,8 +903,9 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let bus = Bus {
             hub: p.connect(&format!("bridge.{host}")),
             contracts: Arc::new(Mutex::new(p.contracts)),
@@ -884,6 +916,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, host).await.unwrap(),
             opts,
@@ -1112,7 +1145,8 @@ mod tests {
             host: PLAYED_HOST.into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: "../../contracts".into(),
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -1120,8 +1154,9 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
-        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let p = Player::new(&["../../contracts".into()]).unwrap();
         let hub = p.connect(&p.identity("bridge"));
         let tester = p.connect(&p.identity("tester"));
         let coordinator = p.connect("coordinator");
@@ -1136,6 +1171,7 @@ mod tests {
         };
         let mut bridge = Bridge {
             shown: Default::default(),
+            waiting: Default::default(),
             accounts: Default::default(),
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
             opts,

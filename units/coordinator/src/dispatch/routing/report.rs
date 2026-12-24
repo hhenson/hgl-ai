@@ -1,14 +1,15 @@
 //! A bound worker that stands still (#3643): its turn ended with nothing open
 //! and no Ready in hand, a reviewer's with no receipt for its review (#3713),
-//! its turn failed, or it says that it is blocked. No later event starts it
-//! again, so the controller is told once for each event.
+//! its turn failed and is not run again (failed.rs), or it says that it is
+//! blocked. No later event starts it again, so the controller is told once for each event.
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
+use super::commit::{self, Next};
 use super::sendback::{Item, fit};
 use super::unserved::ESCALATION;
 use super::*;
-use crate::redact::quoted;
+use crate::{events::COMMIT_REFUSED, redact::quoted};
 use hgl_ai_kit::clock::parse_stamp;
 
 /// Kept until its note is out, or the worker's next turn starts.
@@ -25,7 +26,36 @@ pub(in crate::dispatch) struct Report {
     text: String,
     /// Its decision is out. The live service has no note for it yet.
     decided: bool,
+    /// The worker had its one more turn at this head, so the owner decides and
+    /// nobody is sent a note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owner: bool,
+    /// It is told once this turn's end gives the head that it is judged at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<Held>,
 }
+
+/// The turn in which a worker said that it is blocked.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    turn: String,
+    binding: u64,
+}
+
+/// Who is to act on what is told.
+pub(super) enum Decides {
+    /// The controller, who can give the worker one more turn.
+    Again(Seat),
+    /// The controller, or nobody if there is none.
+    Control(Option<Seat>),
+    /// The one more turn is used.
+    Owner,
+}
+
+/// The rules of a worker that stands still.
+pub(super) const WORKER_RULES: [&str; 3] = ["worker-stalled", "turn-failed", "worker-blocked"];
+
+const USED: &str = "the one more turn at this head is used, so the owner decides";
 
 /// What stopped the worker.
 enum Halt {
@@ -35,8 +65,25 @@ enum Halt {
         /// The head whose review a reviewer still owes.
         owed: Option<String>,
     },
-    Failed,
+    Failed {
+        /// How often its request went out again before this turn.
+        tries: usize,
+    },
+    /// Its turn ended `prep-failed`, and does not go out again.
+    Unprepared {
+        /// How many in a row.
+        times: usize,
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
+    /// A person or the controller ended its turn.
+    Settled {
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     Blocked,
+    /// Its commit was refused again after the send-back.
+    Refused,
 }
 
 fn halt(m: &Message) -> Option<(Worker, Halt)> {
@@ -49,6 +96,8 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         return None;
     }
     let halt = match b["phase"].as_str()? {
+        // It has no `idle`, which only a clean turn gets (#4419).
+        "ended" if failed::prep_failed(b) => Halt::Failed { tries: 0 },
         "ended" => {
             let refused = b.get("idle")?["refused"].as_array();
             let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -61,8 +110,9 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
                 owed: None,
             }
         }
-        // The account's limit is not the worker's fault, nor the task's.
-        "failed" if b["outcome"] != "quota" => Halt::Failed,
+        // The account's limit is not the worker's fault, nor the task's. Its
+        // request goes out again by itself (quota.rs).
+        "failed" if b["outcome"] != "quota" => Halt::Failed { tries: 0 },
         _ => return None,
     };
     Some((serde_json::from_value(b["seat"].clone()).ok()?, halt))
@@ -101,7 +151,7 @@ fn turn_at(doc: &Value, m: &Message) -> Option<String> {
 impl Row {
     /// Whether the implementor's Ready at this head waits for review, signoff
     /// or landing. One that was sent back does not.
-    fn in_hand(&self, head: Option<&str>) -> bool {
+    pub(super) fn in_hand(&self, head: Option<&str>) -> bool {
         if self.review.awaits_record() {
             return true;
         }
@@ -109,7 +159,10 @@ impl Row {
             return false;
         };
         let back = self.routing.sendback.as_ref().is_some_and(|o| {
-            o.intent.action == "sendback" && o.intent.head == head && self.visits(o)
+            o.intent.action == "sendback"
+                && o.intent.head == head
+                && self.visits(o)
+                && !self.withdrawn(&o.intent)
         });
         // One that went to the controller is still reviewed if its PR is open.
         let refused = self.refused_ready.as_ref().is_some_and(|r| {
@@ -118,28 +171,91 @@ impl Row {
         !back && !refused
     }
 
-    /// The head that this reviewer was asked to review, if that request stands,
-    /// its turn took it in and no receipt answers it. The turn can name a note
-    /// that the row does not have as sent yet, after a cut.
-    async fn owed_review(
+    /// Judge what waits for the end of this turn, which gives the head. A later
+    /// turn does as well: the end was lost.
+    fn judge_held(&mut self, m: &Message, served: bool, tuning: &Tuning) {
+        let b = &m.body;
+        for i in 0..self.reports.len() {
+            let r = &self.reports[i];
+            let Some(held) = &r.held else {
+                continue;
+            };
+            let same = b["id"] == held.turn.as_str();
+            let over = match b["phase"].as_str() {
+                Some("ended" | "failed") => same,
+                Some("started") => {
+                    !same && r.trigger < m.place.seq && b["seat"] == json!(r.worker.seat())
+                }
+                _ => false,
+            };
+            if !over {
+                continue;
+            }
+            let (trigger, worker, to) = (r.trigger, r.worker.clone(), r.to.clone());
+            let of = (held.binding, Some(held.turn.clone()));
+            let decides = self.stalled(trigger, &worker, of, to, served);
+            let r = &mut self.reports[i];
+            r.held = None;
+            if let Decides::Owner = decides {
+                r.pass_to_owner(tuning);
+            }
+        }
+    }
+
+    /// What starts the work again that this worker's last turn left. None if
+    /// it left nothing: the Ready is in hand, or no review is owed.
+    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+        if crate::worker::review(&worker.role) {
+            // An assign goes to the implementor alone.
+            let order = self.owed_review(hub, worker, &b["notes"]).await?;
+            let Task { repo, issue } = &self.task;
+            return Ok(order.map(|o| {
+                format!(
+                    "its review waits for `hgl-ai coordinator override step {repo}#{issue} \
+                     review --pr {} --head {} --reason TEXT`",
+                    o.intent.pr, o.intent.head
+                )
+            }));
+        }
+        let waits = worker.role == "impl" && !self.in_hand(self.end_head(b));
+        let Task { repo, issue } = &self.task;
+        Ok(waits.then(|| {
+            format!(
+                "the task waits for an assign or a note: \
+                 `hgl-ai coordinator override step {repo}#{issue} assign --reason TEXT`"
+            )
+        }))
+    }
+
+    /// The review requests to this reviewer that stand, the newest first.
+    pub(super) fn requests_of(&self, worker: &Worker) -> impl Iterator<Item = &Order> {
+        // A repeat of the request can be out before it takes its place.
+        let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
+        let orders = repeat.into_iter().chain(&self.routing.review);
+        orders.filter(move |o| {
+            let asked = o.intent.reviewer.as_ref().map(|(w, _)| w);
+            asked == Some(worker) && self.reviews_now(o)
+        })
+    }
+
+    /// The review request that this reviewer was given, if it stands, its turn
+    /// took it in and no receipt answers it. The turn can name a note that the
+    /// row does not have as sent yet, after a cut.
+    pub(super) async fn owed_review(
         &self,
         hub: &dyn Hub,
         worker: &Worker,
         notes: &Value,
-    ) -> Result<Option<String>> {
-        // A repeat of the request can be out before it takes its place.
-        let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
-        let mut orders = repeat.into_iter().chain(&self.routing.review);
-        let Some(order) = orders.find(|o| {
-            let asked = o.intent.reviewer.as_ref().map(|(w, _)| w);
+    ) -> Result<Option<&Order>> {
+        let Some(order) = self.requests_of(worker).find(|o| {
             let id = o.note_id();
             let mut taken = notes.as_array().into_iter().flatten();
-            asked == Some(worker) && self.reviews_now(o) && taken.any(|n| n["id"] == *id)
+            taken.any(|n| n["id"] == *id)
         }) else {
             return Ok(None);
         };
         let answered = self.answered(hub, order).await?;
-        Ok((!answered).then(|| order.intent.head.clone()))
+        Ok((!answered).then_some(order))
     }
 }
 
@@ -172,14 +288,35 @@ impl Halted {
                     refused,
                 )
             }
-            Halt::Failed => {
+            Halt::Settled { next } => {
+                let mut what = format!(
+                    "a person or the controller ended turn {turn} of {name}: it is not run again"
+                );
+                if let Some(next) = next {
+                    what += &format!(", and {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Unprepared { times, next } => {
+                let mut what = format!("turn {turn} of {name} ended prep-failed");
+                if times > 1 {
+                    what += &format!(", {times} in a row");
+                }
+                what += ": it is not run again";
+                if let Some(next) = next {
+                    what += &format!(". Repair the cause first, then {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
-                (
-                    "turn-failed",
-                    format!("turn {turn} of {name} failed, outcome {outcome}, ending {end}"),
-                    failure(b),
-                )
+                let mut what =
+                    format!("turn {turn} of {name} failed, outcome {outcome}, ending {end}");
+                if tries > 0 {
+                    what += &format!(", after {tries} new tries in a row");
+                }
+                ("turn-failed", what, failure(b))
             }
             Halt::Blocked => {
                 let turn = match turn_at(doc, m) {
@@ -192,6 +329,15 @@ impl Halted {
                     format!("{name} says {turn} that it is blocked"),
                     vec![("its words".to_owned(), words)],
                 )
+            }
+            Halt::Refused => {
+                let refused = &b["commit_refused"];
+                let turn = refused["turn"].as_str().unwrap_or_default();
+                let what = format!(
+                    "commit refused again: {}; {name} has to change these files (turn {turn})",
+                    commit::places(refused)
+                );
+                (COMMIT_REFUSED, what, Vec::new())
             }
         };
         Self {
@@ -206,7 +352,7 @@ impl Halted {
 }
 
 impl Report {
-    pub(super) fn new(halted: Halted, to: Option<Seat>, tuning: &Tuning) -> Self {
+    pub(super) fn new(halted: Halted, decides: Decides, tuning: &Tuning) -> Self {
         let Halted {
             trigger,
             rule,
@@ -222,10 +368,17 @@ impl Report {
             .map(|(k, v)| (k, single_line(&v, tuning.lander_text_bytes)))
             .collect();
         let at = head.as_ref().map(|h| format!(" at {h}"));
-        let title = format!(
+        let mut title = format!(
             "[coord] Escalated to controller: {repo}#{issue}{}.\n",
             at.unwrap_or_default()
         );
+        if let Decides::Again(_) = decides {
+            title += &format!(
+                "\n`hgl-ai coordinator again {} --reason TEXT` gives this worker one more turn, \
+                 once at this head.\n",
+                id(&worker.task, trigger)
+            );
+        }
         let what = single_line(&what, tuning.escalation_bytes);
         let item = Item {
             seq: trigger,
@@ -235,21 +388,40 @@ impl Report {
                 .map(|(k, v)| format!("\n{k}:\n\n{}", quoted(v, usize::MAX)))
                 .collect(),
         };
+        let owner = matches!(decides, Decides::Owner);
         let mut reason = what;
         for (k, v) in &said {
             reason += &format!("; {k}: {v}");
         }
-        Self {
+        let mut report = Self {
             trigger,
             rule: rule.into(),
             head,
-            to,
+            to: match decides {
+                Decides::Again(to) => Some(to),
+                Decides::Control(to) => to,
+                Decides::Owner => None,
+            },
+            owner: false,
+            held: None,
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
             worker,
             decided: false,
+        };
+        if owner {
+            report.pass_to_owner(tuning);
         }
+        report
+    }
+
+    fn pass_to_owner(&mut self, tuning: &Tuning) {
+        self.to = None;
+        self.owner = true;
+        // First, since a reader can cut the reason.
+        let reason = format!("{USED}: {}", self.reason);
+        self.reason = crate::redact::bound(reason, tuning.escalation_bytes);
     }
 
     pub(super) fn id(&self) -> String {
@@ -266,13 +438,23 @@ impl Report {
     }
 
     fn decision(&self) -> Draft {
+        if self.rule == COMMIT_REFUSED {
+            // The task waits for a change of the files, not for a person's word.
+            let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"park",
+                "for":"change","to":null,"reason":self.reason,"candidates":[],
+                "state":"applied"});
+            return Draft::new("evt.coordinator.decision", body)
+                .v(2)
+                .id(self.id())
+                .about(self.about());
+        }
         let to = match &self.to {
             Some(Seat::Control { name }) => Some(name),
             _ => None,
         };
         let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"escalate","to":to,
             "reason":self.reason,"candidates":[],
-            "state":if to.is_some() {"applied"} else {"not-acted"}});
+            "state":if to.is_some() || self.owner {"applied"} else {"not-acted"}});
         Draft::new("evt.coordinator.decision", body)
             .v(2)
             .id(self.id())
@@ -280,7 +462,7 @@ impl Report {
     }
 }
 
-fn id(task: &Task, trigger: u64) -> String {
+pub(super) fn id(task: &Task, trigger: u64) -> String {
     format!("halted-{trigger}-{}", crate::review::scope(task))
 }
 
@@ -294,12 +476,21 @@ impl Dispatch {
         m: &Message,
     ) -> Result<()> {
         let trigger = m.place.seq;
-        if m.body["phase"] == "started" {
+        let tuning = self.tuning.get();
+        let served = !self.landing.followed(&row.task.repo);
+        let started = m.body["phase"] == "started";
+        if started {
+            row.judge_held(m, served, &tuning);
             // It goes on, so a note that is still kept back says nothing new.
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
         }
+        row.one_more.observe(&row.task, m);
+        if !started {
+            row.judge_held(m, served, &tuning);
+        }
+        row.ended_clean(m)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
         };
@@ -308,20 +499,50 @@ impl Dispatch {
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
-        let bound = seats.workers.get(&worker);
-        if bound.is_none_or(|h| h.cleared || h.current.is_none()) {
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
+        let bound = seats.workers.get(&worker).filter(|h| !h.cleared);
+        let Some(binding) = bound.and_then(|h| Some(h.current.as_ref()?.number)) else {
             return Ok(());
+        };
+        if matches!(halt, Halt::Blocked)
+            && worker.role == "impl"
+            && m.body["commit_refused"].is_object()
+        {
+            match self.refused_commit(hub, row, m, &doc).await? {
+                Next::Handled => return Ok(()),
+                Next::Park => halt = Halt::Refused,
+                Next::Tell => (),
+            }
+        }
+        if let Halt::Failed { tries } = &mut halt {
+            if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
+                return Ok(());
+            }
+            let last = row.failures.get(&worker.role);
+            *tries = last.map_or(0, |f| f.tries);
+            if failed::prep_failed(&m.body) {
+                let times = last.map_or(0, |f| f.unprepared);
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Unprepared { times, next };
+            } else if failed::ended_on_purpose(&m.body) {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Settled { next };
+            }
         }
         if let Halt::Idle { owed, .. } = &mut halt
             && crate::worker::review(&worker.role)
         {
-            *owed = row.owed_review(hub, &worker, &m.body["notes"]).await?;
+            let order = row.owed_review(hub, &worker, &m.body["notes"]).await?;
+            *owed = order.map(|o| o.intent.head.clone());
             if owed.is_none() {
                 return Ok(());
             }
         } else if let Halt::Idle { .. } = halt {
             if row.in_hand(m.body["end_head"].as_str()) {
+                return Ok(());
+            }
+            // The builder's refusal of its Ready starts the next one.
+            if worker.role == "impl" && row.unbuilt.is_some() {
                 return Ok(());
             }
             // A note that this turn did not take in starts the next one. It
@@ -339,10 +560,31 @@ impl Dispatch {
         {
             return Ok(());
         }
-        let to = control(&rules(hub).await?, "controller");
-        let tuning = self.tuning.get();
+        let mut held = None;
+        let decides = if let Halt::Refused = halt {
+            Decides::Control(None)
+        } else {
+            let turn = match halt {
+                Halt::Blocked => turn_at(&doc, m),
+                _ => m.body["id"].as_str().map(str::to_owned),
+            };
+            let to = control(&rules(hub).await?, "controller");
+            // The turn can still move the head.
+            let waits = matches!(halt, Halt::Blocked);
+            if waits && row.one_more.waits_for_head(&worker, trigger) {
+                held = turn.clone().map(|turn| Held { turn, binding });
+            }
+            match to {
+                Some(to) if held.is_some() && served => Decides::Again(to),
+                to if held.is_some() => Decides::Control(to),
+                to => row.stalled(trigger, &worker, (binding, turn), to, served),
+            }
+        };
         let halted = Halted::read(m, worker, halt, &doc);
-        row.reports.push(Report::new(halted, to, &tuning));
+        row.reports.push(Report {
+            held,
+            ..Report::new(halted, decides, &tuning)
+        });
         Ok(())
     }
 
@@ -357,6 +599,10 @@ impl Dispatch {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
+            if report.held.is_some() && !over {
+                at += 1;
+                continue;
+            }
             if !report.decided {
                 let decision = report.decision();
                 if !over && published(hub, &decision, None).await?.is_none() {

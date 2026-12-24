@@ -227,6 +227,89 @@ async fn a_merge_waits_for_the_landers_record_in_any_order() {
     }
 }
 
+async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
+    let mut ask = crate::step::request(id, 12, json!({"step":"closed"}));
+    ask.body["item"]["repo"] = json!("demo");
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    service().way(ctx, &ask, &ov).await
+}
+
+/// With a cut, the same request finishes what its first try began (#4308).
+#[tokio::test]
+async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
+    for cut in [
+        None,
+        Some(("doc.coordinator.pool", 0)),
+        Some(("doc.coordinator.pool", 1)),
+        Some(("doc.coordinator.pool", 2)),
+        Some(("evt.coordinator.decision", 0)),
+        Some(("evt.coordinator.decision", 1)),
+    ] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        seats(&p).await;
+        play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        assert!(!ended(&ctx).await);
+        // What it waits for names the way past it.
+        let why = wait(&p);
+        assert!(why.contains("override step REPO#N closed"), "{why}");
+        if let Some((point, after)) = cut {
+            p.hub.cut(point, after);
+        }
+        let aside = crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+        assert_eq!(aside, ["the lander has no record of the merge of #40"]);
+        assert!(ended(&ctx).await, "{cut:?}");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        let closed = decisions(&p, "closed");
+        assert_eq!(closed.len(), 1, "{cut:?}");
+        assert_eq!(closed[0].body["state"], "applied");
+        assert_eq!(closed[0].body["override"], json!({"request":"ov-1"}));
+
+        // The lander records it after all: that corrects the end, and no seat
+        // hears of it twice.
+        play(&ctx, &landed(25, Some(12), Some(40))).await;
+        let landed = decisions(&p, "landed");
+        assert_eq!(landed.len(), 1, "{cut:?}");
+        assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
+        assert_eq!(landed[0].body["rule"], "task-end");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The coordinator stopped between the save of a review step and its decision.
+/// The operator's `closed` comes before the event is given again (#4435).
+#[tokio::test]
+async fn the_operators_end_supersedes_only_decisions_on_record() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+    let shut = issue(21, "issue-closed");
+    p.hub.cut("evt.coordinator.decision", 0);
+    let first = service().handle(&ctx, &shut).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    assert_eq!(one(&ctx).await.trigger, 21);
+    let place = |id: &str| {
+        let mut said = all(&p, "evt.coordinator.decision").into_iter();
+        said.find(|m| m.env.id == id).map(|m| m.place.seq)
+    };
+    assert_eq!(place("inputs-21"), None);
+
+    crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+    assert!(ended(&ctx).await);
+    let said = all(&p, "evt.coordinator.decision");
+    let end = said.iter().find(|m| m.body["supersedes"] == "inputs-21");
+    let end = end.expect("the end replaces the review decision");
+    let owed = place("inputs-21").expect("the review decision is on record");
+    assert!(owed < end.place.seq);
+    // The event given again adds nothing.
+    play(&ctx, &shut).await;
+    assert_eq!(all(&p, "evt.coordinator.decision").len(), said.len());
+    assert_eq!(decisions(&p, "closed").len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn an_issue_closed_with_no_landing_ends_once_its_pr_is_closed() {
     for pull_first in [true, false] {
@@ -367,7 +450,7 @@ async fn unanswered(p: &Player, ctx: &Ctx, m: &Message) -> Message {
         p.clock.set(request.env.until.unwrap());
         request
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     request
 }
 
@@ -497,34 +580,173 @@ async fn a_reopening_before_the_pr_ends_goes_on_in_the_same_lifetime() {
     assert!(answering.findings().is_empty());
 }
 
-#[tokio::test]
-async fn a_new_lifetime_says_that_its_worker_was_cleared() {
-    let (p, unit, ctx, labelled) = setup().await;
-    let answering = p.answer_requests(&unit).await;
-    play(&ctx, &labelled).await;
-    let request = all(&p, "req.bridge.bind").pop().unwrap();
-    bridge_wrote(&p, &request).await;
+/// A task with a worker whose issue was closed. Gives the worker, and what
+/// makes a later event of the issue.
+async fn taken_back(
+    p: &Player,
+    ctx: &Ctx,
+    labelled: &Message,
+) -> (Value, impl Fn(u64, &str) -> Message) {
+    play(ctx, labelled).await;
+    let request = all(p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(request.body["number"], 1);
+    assert!(request.body.get("again").is_none());
+    bridge_wrote(p, &request).await;
     let impl_ = request.body["worker"].clone();
-    let at = |seq, kind: &str| {
-        let mut m = labelled.clone();
+    let first = labelled.clone();
+    let at = move |seq, kind: &str| {
+        let mut m = first.clone();
         m.place.seq = seq;
         m.env.id = format!("event-{seq}");
         if kind != "labelled" {
             m.body = issue(seq, kind).body;
-            m.body["number"] = labelled.body["number"].clone();
+            m.body["number"] = first.body["number"].clone();
         }
         m
     };
-    play(&ctx, &at(20, "issue-closed")).await;
-    assert_eq!(told(&p, "note.closed"), [key(&impl_)]);
-    let doc = format!("doc.bridge.seat.{}", key(&impl_));
-    revise(&p, "bridge.host-b", &doc, |d| d["cleared"] = json!(true)).await;
-    play(&ctx, &at(21, "issue-opened")).await;
-    let again = at(22, "labelled");
+    play(ctx, &at(20, "issue-closed")).await;
+    assert_eq!(told(p, "note.closed"), [key(&impl_)]);
+    (impl_, at)
+}
+
+/// The bridge clears the worker. Gives the event that says so.
+async fn clear(p: &Player, seq: u64, worker: &Value) -> Message {
+    let doc = format!("doc.bridge.seat.{}", key(worker));
+    revise(p, "bridge.host-b", &doc, |d| d["cleared"] = json!(true)).await;
+    let mut m = event("bridge/evt.bridge.seat.v1.examples/ok/cleared-pending", seq);
+    m.body["seat"] = worker.clone();
+    m.body["task"] = json!({"repo":worker["repo"],"issue":worker["issue"]});
+    m
+}
+
+#[tokio::test]
+async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
+    for cleared_first in [true, false] {
+        let (p, unit, ctx, labelled) = setup().await;
+        let answering = p.answer_requests(&unit).await;
+        let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+        let binds = || all(&p, "req.bridge.bind");
+        if cleared_first {
+            let cleared = clear(&p, 21, &impl_).await;
+            play(&ctx, &cleared).await;
+        }
+        play(&ctx, &at(22, "issue-opened")).await;
+        assert_eq!(binds().len(), 1, "the issue has no new label yet");
+        let again = at(23, "labelled");
+        fold(&p, &again).await;
+        play(&ctx, &again).await;
+        if !cleared_first {
+            assert!(wait(&p).contains("yet to clear"), "{}", wait(&p));
+            // Room alone does not make the bridge take it.
+            play(&ctx, &at(23, "labelled")).await;
+            let rules = event("rules/evt.rules.changed.v1.examples/ok/set", 24);
+            play(&ctx, &rules).await;
+            assert_eq!(binds().len(), 1);
+            let cleared = clear(&p, 25, &impl_).await;
+            play(&ctx, &cleared).await;
+            play(&ctx, &cleared).await;
+        }
+        play(&ctx, &again).await;
+        assert_eq!(binds().len(), 2, "{cleared_first}");
+        let bind = binds().pop().unwrap();
+        assert_eq!(bind.body["worker"], impl_);
+        assert_eq!(bind.body["again"], true);
+        assert_eq!(bind.body["number"], 2);
+        assert_eq!(all(&p, "note.assign").len(), 2, "{cleared_first}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The document shows the worker cleared until the bridge has written the
+/// bind. That does not make the bind void.
+#[tokio::test]
+async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
+    let (p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    clear(&p, 21, &impl_).await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
+    fold(&p, &again).await;
+    drop(answering);
+    let d = service();
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
+        asked(&p, 2).await;
+        let request = all(&p, "req.bridge.bind").pop().unwrap();
+        p.clock.set(request.env.until.unwrap());
+    });
+    assert_eq!(outcome, Handled::Done);
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &again).await;
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[1].body, binds[2].body);
+    assert_eq!(binds[2].body["again"], true);
+    assert_eq!(binds[2].body["number"], 2);
+    assert_eq!(all(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// The next lifetime waits for the void, and no other event does (#4239).
+#[tokio::test]
+async fn an_issue_opened_again_waits_for_a_silent_bridge_in_the_list() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let landed = landed(20, Some(12), Some(40));
+    let opened = issue(30, "issue-opened");
+    for (n, event) in [(2, &landed), (3, &opened)] {
+        let d = service();
+        let (outcome, ()) = tokio::join!(d.handle(&ctx, event), async {
+            asked(&p, n).await;
+            let fence = all(&p, "req.bridge.bind").pop().unwrap();
+            assert_eq!(fence.body["void"], true);
+            p.clock.set(fence.env.until.unwrap());
+        });
+        assert_eq!(outcome, Handled::Done);
+        assert!(ended(&ctx).await);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+    seat(&p, request.body["worker"].clone(), |d| {
+        d["bindings"] = json!([]);
+        d["voided"] = json!([request.body["number"]]);
+    })
+    .await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert!(!ended(&ctx).await);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+/// Nothing else starts the task here, since N is 0.
+#[tokio::test]
+async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
+    use crate::step::{assign, refusal, request, set_aside, take};
+    let (p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(0)
+    })
+    .await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
     fold(&p, &again).await;
     play(&ctx, &again).await;
-    assert!(wait(&p).contains("cleared"), "{}", wait(&p));
-    assert_eq!(all(&p, "note.assign").len(), 1);
+    let number = labelled.body["number"].as_u64().unwrap();
+    let why = refusal(take(&ctx, &request("ov-1", number, assign())).await);
+    assert!(why.contains("yet to clear"), "{why}");
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+
+    clear(&p, 24, &impl_).await;
+    set_aside(take(&ctx, &request("ov-2", number, assign())).await);
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 2);
+    assert_eq!(binds[1].body["worker"], impl_);
+    assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["number"], 2);
+    assert_eq!(all(&p, "note.assign").len(), 2);
     assert!(answering.findings().is_empty());
 }
 
@@ -566,3 +788,55 @@ mod order;
 
 #[path = "closing_replay.rs"]
 mod replay;
+
+/// Its last number is not known, so the next lifetime waits (#4394).
+#[tokio::test]
+async fn a_reopening_waits_until_the_seat_document_can_be_read() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    let key = "doc.bridge.seat.worker.impl.demo.12";
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!("none")).await;
+    let opened = issue(30, "issue-opened");
+    for _ in 0..2 {
+        play(&ctx, &opened).await;
+        assert!(ended(&ctx).await);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert!(!ended(&ctx).await);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+/// The end is done. What came of the open bind is read once that can be.
+#[tokio::test]
+async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let bound = request.body["worker"].clone();
+    let doc = format!("doc.bridge.seat.{}", key(&bound));
+    seat(&p, bound, |d| {
+        d["bindings"] = json!([]);
+        d["voided"] = json!("none");
+    })
+    .await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.contains(&doc), "{detail}");
+
+    let number = &request.body["number"];
+    revise(&p, "bridge.host-b", &doc, |d| d["voided"] = json!([number])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let end = &pool.unwrap().value["row"]["closing"]["end"];
+    assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}

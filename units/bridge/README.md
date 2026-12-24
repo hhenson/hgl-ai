@@ -4,20 +4,25 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 
 ## The program
 
-`hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
-other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
+`hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`).
+`hgl-ai bridge override` is the operator's command for the [ways out](#ways-out). It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
 and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]` and, on
 the hub's host, `[hub_store]` (see the load of the machine):
 
-- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `host`, `roles` and `data_dir`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
   `bridge.<host>`;
 - `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`, for the
   account report below.
 
 An unknown key is refused. The staged files are the program, that file, the key,
-the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
-for each login's runtime. `roles` and the adaptors get the program's environment.
+the `roles` program, and a `seat-<runtime>` on `PATH` for each login's runtime.
+`roles` and the adaptors get the program's environment.
+
+The bridge checks with the contracts built into its own program (kit, "The
+contracts in the program"), so an old and a new bridge on one host each read their
+own. It reads no contracts directory. The key `contracts`, which install still
+writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
 second one ends at once. The boot that it states is the machine's, so a restart
@@ -30,8 +35,8 @@ the hub cannot be reached (exit 10).
 
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
-`req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host` and one check
-for each login. A missing `roles`
+`req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `notes` (the
+notes that are kept back) and one check for each login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
@@ -187,19 +192,19 @@ slow one delays no turn.
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
 `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
-It names `host`, the `roles` program, `data_dir` for the local seat lock
-and activity, and the `contracts` directory for schema checks. `adaptors`
+It names `host`, the `roles` program and `data_dir` for the local seat lock
+and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
-`played`, which no host file can set, answers a test's readings of a login in place
-of that program.
+No host file can set `played`, which answers a test's readings of a login in place
+of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
-force at most `load_every_s`), `hub_store_answer_bytes` (1048576) and `volume_wait_s`
-(5, in force at most `load_every_s`). The file is
+force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
+(5, in force at most `load_every_s`), `helper_report_s` (3600) and `tree_limit_s` (600). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -231,6 +236,64 @@ the program, ends at once in that error, for its manager to start it again: exit
 10 where the hub was away for longer than the lease. The error names the loop's
 own call that waited, not one of the service's beside it. An outage
 while the bridge still starts ends it in the same way.
+
+## Ways out
+
+`src/ways.rs` serves the ways of the card (`design/v3/3-contracts.md`, #4309), and
+`src/passed.rs` has the seat loop's side of a note's way. The operator's own `[hub]`
+sends a way, to any bridge; a tree's goes to the bridge of its host. `override` alone
+lists them. Without an answer the outcome is not known: ask again with the `--id` that
+the command prints.
+
+```
+hgl-ai bridge override deliver NOTE --at REVISION|none --reason TEXT [--thread ID] [--id ID]
+hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT ...
+hgl-ai bridge override move NOTE SEAT --at REVISION|none --reason TEXT ...
+hgl-ai bridge override tree remove TREE --reason TEXT ...
+hgl-ai bridge override tree set-branch TREE BRANCH --reason TEXT ...
+hgl-ai bridge override turns REPO#N --reason TEXT ...
+hgl-ai bridge override skip|unskip MESSAGE --reason TEXT ...
+```
+
+A note's way acts on its document at the revision `--at` (`none`: it has no document
+yet), and a refusal states the one that it has now. `notes` is the health check of that
+name: it lists each note that is kept back, why, and its `--at`. In the table a command
+without its group is one of these.
+
+| What stalls | Where it shows | The way past it |
+| --- | --- | --- |
+| A dispatch hold | `evt.bridge.seat` `held`, `notes` | `hgl-ai hold clear`, or `deliver` one note |
+| A login is spent, signed out, or its reading is too old | `held`, `notes`, the login's check | It ends at the reset or the sign-in, or `deliver` one note |
+| The bridge answered `stopped` to a restart hold | `stopped`, `notes` | Restart the host. `drop` and `move` still go; `deliver` is refused |
+| The rules cannot be read | `held`, `notes` | Correct them: `hgl-ai rules`. No note passes them |
+| A note whose turn can never start, or would be a wrong one | `notes`, or its refusal | `drop`, or `move` |
+| A note's document cannot be read | `notes` | `drop`. The document is kept with the note |
+| The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; its notes are listed nowhere yet (hgl-ai#4379) | `drop` or `move`, by any bridge |
+| A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
+| The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
+| A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `req.bridge.run`, which no command sends yet (hgl-ai#4388) |
+| A wait for a helper's report | `waiting` | It ends by itself after `helper_report_s` |
+| A turn that does not end | `busy` | Its limits in roles, or `req.bridge.run` as above |
+| The tree is busy, or a round end is owed | `waiting`, the turn's `forge_has` | None is needed: it is tried again, the debt each `debt_retry_s` |
+| A Ready that a faulty release test keeps back | the task's status | `ready` is refused until roles can run it (hgl-ai#4378). Ask the test again |
+| A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
+| A reader's chain of a task's turns has a gap | the lander's status | `turns` |
+| A seat's document or the drain record cannot be read | the bridge ends with the error | **None yet**: it needs a contract (hgl-ai#4387) |
+| A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
+| The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
+
+- `deliver` leaves a row in the note's document. The seat's bridge reads the documents of
+  the notes that wait at each beat and lets that one note past the hold and the login, once.
+  The turn claims the revision that has the row, so one that a move or a drop refused starts
+  nothing.
+- `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end.
+- `move` takes a control seat of the rules or a worker of the note's task. It sends that
+  seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
+  acknowledged once the note has its end. The ask that it answers leaves that seat's
+  list by the same proof as an admission there: a reply whose work was replaced ends no
+  wait. Until that is settled the request is asked again. A note of the coordinator is refused: `drop` it, then
+  `hgl-ai coordinator override step`.
+- `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`.
 
 ## Notes that wait
 
@@ -277,7 +340,8 @@ read, and every write is guarded by its revision.
   The topics are those that the seats served here list, tracked or not, and
   an idle one counts as it is though its desk moved.
   A worker's own waits hold its recovery, its notes and the tree until the
-  answer of each or its task's closure is here: one answered build starts no
+  answer of each, its task's closure, or an `assign` for work that is over
+  without a result is here: one answered build starts no
   turn under another. An ask goes only at its note's guarded admission, so
   other notes wait behind it, also after a restart. The turn's reservation
   saves the ids of the asks that its note ends (`answers`), so a restart or a
@@ -407,7 +471,7 @@ published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`.
 
-Not here yet: `full` and `replay`, `bridge status`.
+Not here yet: `full` and `replay`, `bridge status` (hgl-ai#4379).
 
 ## Source and changes
 
@@ -546,6 +610,18 @@ check reads every build or run record, and is made only for an attempt after the
 first. The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.
+
+Work that was stopped or not run gives no reply. Once every try at it has ended so,
+and none is under way, an `assign` to the worker ends the wait and starts its turn
+(hgl-ai#4213), whether it came before that end or after. Until then the note waits
+as any other. The records are read again just before the note is claimed.
+
+A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
+again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends
+its asker `note.report.v2`, once for each ask, which says that no report came and
+whether a helper is bound to the task. It ends the wait and starts the asker's turn.
+An ask that is still a draft, or whose report is already queued here, is left alone.
+A report that comes later starts a turn as any other note does.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).

@@ -444,7 +444,8 @@ fn another_users_adaptor_runs_through_installs_helper() {
         host: PLAYED_HOST.into(),
         roles: "roles".into(),
         data_dir: "data".into(),
-        contracts: "contracts".into(),
+        staged: None,
+        tree: None,
         models: Default::default(),
         adaptors: Default::default(),
         tuning: Default::default(),
@@ -452,6 +453,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
         logins: Default::default(),
         file: None,
         played: None,
+        played_tree: None,
     };
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(

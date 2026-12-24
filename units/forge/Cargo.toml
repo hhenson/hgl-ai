@@ -17,7 +17,7 @@ hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 hex = "0.4"
 hmac = "0.12"
 libc = "0.2"
@@ -30,6 +30,7 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "sync", "net", "time", "signal"] }
 tracing = "0.1"
+unicode-normalization = "0.1"
 url = "2"
 async-nats = { version = "0.42", default-features = false }
 

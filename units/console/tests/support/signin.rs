@@ -359,12 +359,8 @@ jwks_url = "{base}/keys/google"
 
     /// Serve the console on loopback; returns its base URL.
     pub async fn serve(&self) -> String {
-        self.serve_on(&MemoryHub::scripted().0).await
-    }
-
-    /// [`Self::serve`], with the console on `hub`.
-    pub async fn serve_on(&self, hub: &MemoryHub) -> String {
-        let live = Arc::new(Live::at(self.file.clone()));
+        let top = self.dir.path().canonicalize().unwrap();
+        let live = Arc::new(Live::below(&top, self.file.clone()));
         assert!(
             !live.check().detail.contains("; in force"),
             "{:?}",
@@ -375,7 +371,7 @@ jwks_url = "{base}/keys/google"
         let app = Arc::new(App {
             address,
             feed: Arc::new(Feed::default()),
-            hub: Arc::new(hub.connect("console")) as Arc<dyn Hub>,
+            hub: Arc::new(MemoryHub::scripted().0.connect("console")) as Arc<dyn Hub>,
             auth: Arc::new(Auth::new(live.clone(), Arc::new(UtcClock)).unwrap()),
             live,
         });
@@ -396,7 +392,7 @@ pub struct Browser {
     /// The ticket to register a passkey with.
     pub ticket: String,
     /// Cookies of other services of the host name, sent before the console's.
-    pub others: &'static [u8],
+    pub others: Vec<u8>,
 }
 
 impl Browser {
@@ -411,7 +407,7 @@ impl Browser {
             jar: BTreeMap::new(),
             key: None,
             ticket: String::new(),
-            others: b"",
+            others: Vec::new(),
         }
     }
 
@@ -426,7 +422,7 @@ impl Browser {
 
     /// `request` with the cookies and the page key, and the answer once it is kept.
     async fn ask(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
-        let mut cookies = self.others.to_vec();
+        let mut cookies = self.others.clone();
         cookies.extend(self.cookie_header().bytes());
         let mut request = request.header("cookie", cookies);
         if let Some(key) = &self.key {
@@ -543,13 +539,17 @@ pub async fn sign_in(b: &mut Browser, key: &mut SoftPasskey) -> reqwest::Respons
         .post_json("/auth/passkey/login/start", &serde_json::json!({}))
         .await;
     assert_eq!(r.status(), 200);
-    let rcr: RequestChallengeResponse = r.json().await.unwrap();
-    let cred = key.do_authentication(origin_url(), rcr).unwrap();
-    b.post_json(
-        "/auth/passkey/login/finish",
-        &serde_json::to_value(&cred).unwrap(),
-    )
-    .await
+    let (ask, started) = challenge(r).await;
+    let cred = key.do_authentication(origin_url(), ask).unwrap();
+    let answer = serde_json::json!({ "started": started, "credential": cred });
+    b.post_json("/auth/passkey/login/finish", &answer).await
+}
+
+/// The challenge of a started sign-in, and what goes back with its answer.
+pub async fn challenge(r: reqwest::Response) -> (RequestChallengeResponse, String) {
+    let said: serde_json::Value = r.json().await.unwrap();
+    let started = said["started"].as_str().unwrap().to_owned();
+    (serde_json::from_value(said).unwrap(), started)
 }
 
 /// GitHub's round trip: start, then the provider sends the browser back with `code`.

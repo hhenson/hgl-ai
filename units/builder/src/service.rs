@@ -24,9 +24,13 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+mod gone;
 mod inventory;
 mod landing;
+pub(crate) use landing::{CLAIMS, claim_doc};
 mod owner;
+#[cfg(test)]
+pub(crate) use owner::replace;
 pub(crate) use owner::waits_doc;
 mod progress;
 use progress::{Row, cut_short, waits_no_more};
@@ -621,6 +625,9 @@ impl Worker {
         if let Some(stamp) = &job.stamp {
             r["stamp"] = stamp.clone().into();
         }
+        if let Some(files) = &job.files {
+            r["files"] = json!(files);
+        }
         r["recipe_rev"] = job.meta.recipe_rev.into();
         if let Some(base) = &job.meta.base_sha {
             r["base_sha"] = base.clone().into();
@@ -784,7 +791,7 @@ impl Worker {
         }
     }
     /// After the last build: a successor runs already, and has only the shared file to
-    /// learn these peaks from. A next start finds them in the saved summaries.
+    /// learn these peaks from. A next start finds them in the hub's records too.
     pub async fn share_peaks(&self, h: &dyn Hub) {
         let share = async || {
             let lane = self.lane.clone();
@@ -797,6 +804,10 @@ impl Worker {
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        // Before any build starts, so that its steps reserve what former ones used.
+        if let Some(pool) = self.lane.pool() {
+            pool.learn(&records(h.as_ref()).await?, &self.lane.cfg.host);
+        }
         if h.host().is_some() {
             self.share_placements(h.as_ref(), None).await?;
         }
@@ -808,26 +819,16 @@ impl Worker {
             if d.value["host"] != self.lane.cfg.host {
                 continue;
             }
-            let id = field(&d.value, "id")?;
-            if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact"
-            {
-                self.refresh_presence(h.as_ref(), id).await?;
-            }
-            if let Some(next) = d.value["replaced"]["by"].as_str()
-                && h.doc_get(&key(next)).await?.is_none()
-            {
-                self.submit(h.clone(), d.value["replacement"].clone())
-                    .await?;
-            }
-            let id = id.to_owned();
-            let d = self.claim_record(h.as_ref(), d).await?;
-            let id = id.as_str();
-            if d.value["status"] == "queued" {
-                self.dispatch(h.clone(), id.into());
-            } else {
-                // Before its result can be published, as deploy acts on that.
-                stamping.extend(self.replace_unstamped(h.as_ref(), id, &stamping).await?);
-                self.recover(h.as_ref(), id, None).await?;
+            if let Err(error) = self.reconcile_run(&h, d, &mut stamping).await {
+                if is_away(&error) {
+                    return Err(error);
+                }
+                ensure!(self.leads(h.as_ref()).await?, "successor took over");
+                // One record that cannot be settled must not keep the others waiting.
+                let id = name.strip_prefix(PREFIX).unwrap_or(&name);
+                tracing::error!(%id, %error,
+                    "cannot settle a build of a former start; if it is pending, \
+                     `hgl-ai build override end {id} --reason TEXT` ends it");
             }
         }
         // A release packs the others' new work.
@@ -842,6 +843,29 @@ impl Worker {
             owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.resume_landings(h.as_ref()).await
+    }
+    /// Settle the build `d` of this host, which a former start left.
+    async fn reconcile_run(&self, h: &Bus, d: Doc, stamping: &mut Vec<Value>) -> Result<()> {
+        let id = field(&d.value, "id")?;
+        if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact" {
+            self.refresh_presence(h.as_ref(), id).await?;
+        }
+        if let Some(next) = d.value["replaced"]["by"].as_str()
+            && h.doc_get(&key(next)).await?.is_none()
+        {
+            self.submit(h.clone(), d.value["replacement"].clone())
+                .await?;
+        }
+        let id = id.to_owned();
+        let d = self.claim_record(h.as_ref(), d).await?;
+        if d.value["status"] == "queued" {
+            self.dispatch(h.clone(), id);
+        } else {
+            // Before its result can be published, as deploy acts on that.
+            stamping.extend(self.replace_unstamped(h.as_ref(), &id, stamping).await?);
+            self.recover(h.as_ref(), &id, None).await?;
+        }
+        Ok(())
     }
     /// A builder from before the commit stamp left this pass, whose program deploy could
     /// never verify (hgl-ai#3507). Replace it as `fresh` does, so that deploy refuses it
@@ -895,8 +919,16 @@ impl Worker {
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
             self.check_owner(&d.value)?;
-            if !d.value["taking_tree"].is_null() && self.free_owned(id).await? {
-                d.value.as_object_mut().unwrap().remove("taking_tree");
+            if !d.value["taking_tree"].is_null() {
+                match self.free_owned(id).await {
+                    Ok(true) => {
+                        d.value.as_object_mut().unwrap().remove("taking_tree");
+                    }
+                    Ok(false) => {}
+                    // The build ends all the same, and the checkout is kept: it is tried
+                    // again (`waits.kept_retry`).
+                    Err(error) => tracing::warn!(%id, %error, "cannot free a checkout yet"),
+                }
             }
             cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
@@ -937,36 +969,50 @@ impl Worker {
         publish(h, &d.value).await
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        let d = self.stop(h, id).await?;
-        ensure!(!judged(&d.value), "already built");
+        let d = get(h, id).await?;
+        let d = if d.value["host"] == self.lane.cfg.host {
+            self.stop(h, id).await?
+        } else {
+            self.end_of_gone(h, d).await?
+        };
+        ensure!(
+            !judged(&d.value),
+            "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
+        );
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
     async fn stop(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let mut updates = h.doc_watch(&key(id)).await?;
-        let cancel = self.active.lock().unwrap().get(id).cloned();
-        let d = get(h, id).await?;
-        ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
-        if !pending(&d.value) {
-            return Ok(d);
-        }
-        cancel.context("builder unavailable")?.cancel();
         let mut finished = self.finished.subscribe();
         loop {
-            // Nothing here writes its end any more: its last write has failed, or is there.
-            if !self.active.lock().unwrap().contains_key(id) {
-                let d = get(h, id).await?;
-                ensure!(!self.fenced.is_cancelled(), "successor took over");
-                ensure!(!pending(&d.value), "builder unavailable");
+            let cancel = self.active.lock().unwrap().get(id).cloned();
+            if let Some(cancel) = &cancel {
+                cancel.cancel();
+            }
+            let d = get(h, id).await?;
+            ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
+            if !pending(&d.value) {
                 return Ok(d);
             }
-            let doc = tokio::select! {
-                doc = updates.next() => doc.context("builder unavailable")??,
-                _ = finished.changed() => continue,
+            ensure!(!self.fenced.is_cancelled(), "successor took over");
+            if cancel.is_none() {
+                // Nothing here writes its end: its last write has failed, or no job had it.
+                match self.end_lost(h, id).await? {
+                    Some(ended) => return Ok(ended),
+                    // A job may have started since.
+                    None => continue,
+                }
+            }
+            tokio::select! {
+                doc = updates.next() => {
+                    let doc = doc.context("builder unavailable")??;
+                    if !pending(&doc.value) {
+                        return Ok(doc);
+                    }
+                }
+                _ = finished.changed() => {}
                 _ = cancelled(&self.fenced) => bail!("successor took over"),
-            };
-            if !pending(&doc.value) {
-                return Ok(doc);
             }
         }
     }
@@ -1192,6 +1238,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "replaced",
         "replacement",
         "stamp",
+        "files",
         "removed",
         "gone",
     ] {
@@ -1431,8 +1478,10 @@ impl Worker {
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
         ensure!(
-            leader.value["host"] == self.lane.cfg.host || (way == "again" && place_retry(old)),
-            "different builder"
+            leader.value["host"] == self.lane.cfg.host
+                || (way == "again" && self.placed_anew(h.as_ref(), old).await?),
+            "the builder of {} has this work; if it will not come back, ask for a new build",
+            field(&leader.value, "host")?
         );
         if way == "without" {
             r["without"] = field(&m.body, "value")?.into();
@@ -1451,7 +1500,11 @@ impl Worker {
         }
         match way {
             "fresh" => {
-                ensure!(judged(old), "no result to replace");
+                ensure!(
+                    judged(old),
+                    "no result to replace; `hgl-ai build again {}` asks for one",
+                    field(old, "id")?
+                );
                 r["replaces"] = leader.value["id"].clone();
                 if leader.value["replaced"].is_null() {
                     leader.value["replaced"] = json!({"by":id,"override":m.env.id});
@@ -1461,7 +1514,8 @@ impl Worker {
                 } else {
                     ensure!(
                         leader.value["replaced"]["override"] == m.env.id,
-                        "already replaced"
+                        "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
+                        leader.value["replaced"]["by"].as_str().unwrap_or("another")
                     );
                 }
             }
@@ -1625,7 +1679,7 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
-                if !place_retry(&doc.value) {
+                if !self.placed_anew(h.as_ref(), &doc.value).await? {
                     self.owner_here(h.as_ref(), m).await?;
                 }
                 self.again(h, m, &doc.value, "again").await
@@ -1744,7 +1798,8 @@ impl Worker {
                 // Wait for no build here: the service takes one request at a
                 // time, so the `end` of that build would wait behind this one.
                 let _guard = self.main_tree.try_acquire().context(
-                    "a build has or waits for the main tree; activate again after it, or end it",
+                    "a build has or waits for the main tree: `hgl-ai build list` shows it. Activate \
+                     again after it, or end it with `hgl-ai build override end BUILD --reason TEXT`",
                 )?;
                 tokio::task::spawn_blocking(move || admin.refresh(&of, &name)).await??;
                 if h.host().is_some() {
@@ -1754,6 +1809,15 @@ impl Worker {
             }
             way => {
                 let id = field(item, "id")?;
+                if way == "end"
+                    && h.doc_get(&key(id)).await?.is_none()
+                    && let Some(ended) = self.end_claim(&h, id).await?
+                    && !pending(&ended.value)
+                {
+                    change.revision = Some(ended.revision.0);
+                    change.after = Some(ended.value);
+                    return Ok(change);
+                }
                 let d = get(h.as_ref(), id).await?;
                 change.before = Some(d.value.clone());
                 if way == "end" {

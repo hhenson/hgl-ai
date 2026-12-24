@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "override.state.v2: the body of req.state.override for the ways on state's card. skip and unskip are every service's, in common's override.v1. v2 adds two targets to v1's (hgl-ai#2651), whose pattern is closed: a task's thread and its timeline. `rebuild` names the bare key and restores the whole thread or timeline with all its parts, so a key with a part number is refused. For these two the record's (override-record.v1) `before` and `after` list the parts and hold no text: for each part its key, revision, bytes and SHA-256, whether it is withdrawn, and for a timeline its number of rows.",
+  "properties": {
+    "way": {
+      "const": "rebuild",
+      "description": "rebuild KEY (rewrite a record): one document is folded again from the events. v2 has state put and del (crates/hgl-ai/src/cmd/state.rs) and rewrites its tables each round."
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^doc\\.state\\.((task|pr|seat|host|unit)\\.[A-Za-z0-9_.=-]{1,160}|(thread|timeline)\\.[A-Za-z0-9_-]{1,160}\\.[1-9][0-9]{0,19})$",
+          "description": "The document's key (common's item id). A thread's or a timeline's is the bare key, with no part number."
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The operator's reason (common's override.v1)."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ]
+}

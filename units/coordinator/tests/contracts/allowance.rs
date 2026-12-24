@@ -58,6 +58,7 @@ async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
     }
     assert_eq!(assigned(&p), Vec::<u64>::new());
     assert_eq!(waiting(&ctx).await.len(), 2);
+    assert_eq!(super::room::waits_for(&p), ["allowance", "allowance"]);
     (p, unit, ctx, m)
 }
 
@@ -324,4 +325,133 @@ async fn a_full_n_leaves_no_task_waiting_for_an_allowance() {
     assert_eq!(assigned(&p), [2385, 77]);
     assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
     assert!(answering.findings().is_empty());
+}
+
+/// Each login of the rules, with its host.
+const LOGINS: [(&str, &str); 3] = [
+    ("host-a", "claude-a"),
+    ("host-a", "claude-b"),
+    ("host-b", "codex-b"),
+];
+
+async fn logins(ctx: &Ctx, seq: u64, signed_in: bool) {
+    for (n, (host, name)) in (seq..).zip(LOGINS) {
+        let m = read_login(n, host, name, signed_in);
+        assert_eq!(dispatch().handle(ctx, &m).await, Handled::Done);
+    }
+}
+
+fn kept(p: &Player) -> usize {
+    p.hub.stored().len()
+}
+
+/// The figures stay good throughout, and no guard names an account. Each event
+/// has a dispatch of its own, so all that is known comes from the hub.
+#[tokio::test]
+async fn logins_that_are_signed_out_get_no_worker_until_they_are_signed_in() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    let answering = p.answer_requests(&unit).await;
+    logins(&ctx, 10, false).await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for m in [&m, &other] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!((assigned(&p), binds(&p)), (vec![], 0));
+    assert_eq!(waiting(&ctx).await.len(), 2);
+    assert_eq!(super::room::waits_for(&p), ["owner", "owner"]);
+    let parked = p.hub.stored().pop().unwrap().decode().unwrap();
+    let why = parked.body["reason"].as_str().unwrap();
+    assert!(why.contains("claude-a: signed-out"), "{why}");
+
+    // The good figures wake nobody, and nor does another host's login.
+    let before = kept(&p);
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    for (n, (_, name)) in (20..).zip(LOGINS) {
+        let m = read_login(n, "host-z", name, true);
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    assert_eq!(kept(&p), before);
+
+    logins(&ctx, 30, true).await;
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+    // A later reading, and the same one again, say nothing new.
+    let before = kept(&p);
+    logins(&ctx, 40, true).await;
+    logins(&ctx, 30, true).await;
+    // One that has a worker keeps it.
+    logins(&ctx, 50, false).await;
+    assert_eq!(kept(&p), before);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_login_of_another_host_that_is_signed_out_changes_nothing() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    for (n, (_, name)) in (10..).zip(LOGINS) {
+        let m = read_login(n, "host-z", name, false);
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(answering.findings().is_empty());
+}
+
+/// The sign-in is on record before the room is offered.
+#[tokio::test]
+async fn a_cut_at_the_sign_in_still_offers_the_room() {
+    // Before and after the sign-in is kept, at the reservation, after the bind,
+    // at the note, and once the task has its worker.
+    for (point, after) in [
+        (WAITS, 0),
+        ("doc.coordinator.pool", 0),
+        ("evt.coordinator.decision", 0),
+        (IMPL_INBOX, 0),
+        (WAITS, 1),
+    ] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 1).await;
+        let answering = p.answer_requests(&unit).await;
+        logins(&ctx, 10, false).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        for (n, (host, name)) in (20..).zip(&LOGINS[..2]) {
+            let m = read_login(n, host, name, true);
+            assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        }
+        // No family is left for the review.
+        assert_eq!(assigned(&p), Vec::<u64>::new());
+        let last = read_login(22, LOGINS[2].0, LOGINS[2].1, true);
+        let mut d = dispatch();
+        if point == IMPL_INBOX {
+            // The hub in memory cuts no note.
+            d.notes = Arc::new(CutDelivery);
+        } else {
+            p.hub.cut(point, after);
+        }
+        let first = d.handle(&ctx, &last).await;
+        assert!(
+            matches!(first, Handled::Stuck(_)),
+            "{point} {after} {first:?}"
+        );
+        assert_eq!(dispatch().handle(&ctx, &last).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385], "{point} {after}");
+        assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The operator can set usage aside, but no turn starts under such a login.
+#[tokio::test]
+async fn a_step_binds_no_worker_to_a_login_that_is_signed_out() {
+    let (p, _, ctx, m) = spent(1, false).await;
+    logins(&ctx, 10, false).await;
+    let issue = m.body["number"].as_u64().unwrap();
+    let ask = super::step::request("ov-1", issue, super::step::assign());
+    let why = super::step::refusal(super::step::take(&ctx, &ask).await);
+    assert!(why.contains("signed-out"), "{why}");
+    assert_eq!(binds(&p), 0);
 }

@@ -2,6 +2,7 @@
 use crate::build::{BuildStatus, Summary, Tests};
 use crate::render::SHOWN;
 use crate::utc_now_stamp;
+use std::collections::HashMap;
 
 /// Bound on one message in the hub's copy.
 pub const HUB_MESSAGE: usize = 300;
@@ -15,11 +16,18 @@ pub fn portable(s: &Summary) -> Summary {
     copy
 }
 
-/// The hub's copy: the first [`SHOWN`] errors and failures, messages shortened.
+/// The hub's copy: the first [`SHOWN`] errors, messages shortened, and the first [`SHOWN`]
+/// failures of each step, so that no failed step hides another's. The driver has bounded
+/// their messages (`driver/failed.rs`).
 pub fn bounded(s: &Summary) -> Summary {
     let mut b = portable(s);
     b.errors.truncate(SHOWN);
-    b.tests.failures.truncate(SHOWN);
+    let mut of_step = HashMap::<String, usize>::new();
+    b.tests.failures.retain(|f| {
+        let n = of_step.entry(f.step.clone()).or_default();
+        *n += 1;
+        *n <= SHOWN
+    });
     let clean = |field: &mut String| {
         *field = crate::redact::single_line(field, HUB_MESSAGE);
     };
@@ -62,7 +70,7 @@ pub fn bounded(s: &Summary) -> Summary {
     for f in &mut b.tests.failures {
         clean(&mut f.step);
         clean(&mut f.name);
-        clean(&mut f.message);
+        f.message = crate::redact::lines(&f.message);
         source(&mut f.source);
     }
     for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {

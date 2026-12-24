@@ -1,5 +1,5 @@
 pub(in super::super) mod fault;
-mod stall;
+pub(super) mod stall;
 mod tasks;
 use super::recovery::two_repos;
 use super::*;

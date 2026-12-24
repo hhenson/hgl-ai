@@ -357,6 +357,32 @@ fn labels(issue: &Value) -> Result<Vec<u64>, StatusCode> {
     Ok(labels)
 }
 
+/// What a read of the forge says of one comment: that it was made, and its last
+/// edit if it had one. The recorder drops what it has published before.
+pub(super) fn existing_comment(
+    repo: &ForgejoForge,
+    number: u64,
+    pull: bool,
+    row: &Value,
+) -> Result<Vec<Event>, StatusCode> {
+    let at = |field: &str| row[field].as_str().and_then(timestamp);
+    let edited = matches!(
+        (at("created_at"), at("updated_at")),
+        (Some(made), Some(updated)) if made != updated
+    );
+    let mut events = Vec::new();
+    for action in ["created", "edited"] {
+        if action == "edited" && !edited {
+            continue;
+        }
+        let fact = comment_fact(action, number, row)?;
+        let mut found = event(repo, pull.then_some(number), None, fact)?;
+        found.comment = Some(row.clone());
+        events.push(found);
+    }
+    Ok(events)
+}
+
 fn comment_fact(action: &str, number: u64, value: &Value) -> Result<ForgeFact, StatusCode> {
     let comment = id(&value["id"])?;
     Ok(match action {

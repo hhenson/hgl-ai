@@ -105,7 +105,7 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
     }
 }
 
-fn application(role: &str) -> String {
+pub fn application(role: &str) -> String {
     let program = format!("%h/.local/share/hgl-v3/bin/{role}");
     let env = if role == "bridge" {
         "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
@@ -721,6 +721,9 @@ impl Plan {
                 c
             };
             users.push(c);
+        }
+        if present(&creds)? {
+            apart.extend(hub::never_here(layout, &p.home)?);
         }
         let keys = Keys {
             admin,

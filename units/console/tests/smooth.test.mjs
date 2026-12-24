@@ -17,7 +17,7 @@ const here = import.meta.dirname;
 const web = existsSync(join(here, "web")) ? join(here, "web") : join(here, "../web");
 const { pace } = await import(pathToFileURL(join(web, "smooth.js")));
 const program = browser();
-const options = { skip: program ? false : "there is no browser here" };
+const options = { skip: program ? false : "there is no browser that this run may start" };
 const chrome = program && start(program);
 after(() => chrome?.close());
 
@@ -210,6 +210,24 @@ test("an answer that is being written keeps its card, its text and the focus", o
   assert.deepEqual(await page.run(() => [box.isConnected, box === document.activeElement, box.value]), [true, true, "not before noon"]);
   await page.run(() => box.blur());
   await page.run(() => until(() => document.getElementById("option-a-q-2")));
+});
+
+test("what was written stays while an answer is not recorded, and goes with a sign-out", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(question("q-1", 9)));
+  await page.run(() => until(() => document.getElementById("option-a-q-1")));
+  await page.run(() => document.getElementById("option-a-q-1").click());
+  await page.run(() => document.getElementById("note-q-1").focus());
+  await page.type("not before noon");
+  await page.run(() => document.getElementById("send-q-1").click());
+  await page.run(() => until(() => document.querySelector(".failed")));
+  const kept = await page.run(() => [document.querySelector(".failed").textContent, document.getElementById("note-q-1").value, document.getElementById("send-q-1").disabled]);
+  assert.deepEqual(kept, ["▲ It is not recorded yet", "not before noon", false]);
+  assert.match(await page.run(() => sessionStorage.getItem("drafts")), /not before noon/);
+
+  await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
+  await page.run(() => until(() => !document.getElementById("send-q-1")));
+  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {

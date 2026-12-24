@@ -4,18 +4,18 @@ use crate::http::{Boxed, Request as Call, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-struct Stall {
+pub(in super::super) struct Stall {
     inner: Arc<dyn Transport>,
     /// The part of the URL that names the request to hold.
     path: &'static str,
     post: bool,
-    on: AtomicBool,
-    reached: Notify,
-    release: Notify,
+    pub on: AtomicBool,
+    pub reached: Notify,
+    pub release: Notify,
 }
 
 impl Stall {
-    fn over(ingress: &mut Arc<Ingress>, path: &'static str, post: bool) -> Arc<Self> {
+    pub fn over(ingress: &mut Arc<Ingress>, path: &'static str, post: bool) -> Arc<Self> {
         let repos = &mut Arc::get_mut(ingress).unwrap().repos;
         let repo = repos.values_mut().next().unwrap();
         let stall = Arc::new(Self {

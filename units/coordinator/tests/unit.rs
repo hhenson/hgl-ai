@@ -2,7 +2,12 @@
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
+#[path = "unit/accounts.rs"]
+mod accounts;
+#[path = "unit/cause.rs"]
+mod cause;
 #[path = "unit/review_failover.rs"]
 mod review_failover;
 
@@ -35,6 +40,7 @@ struct Fixture {
     rules: Rules,
     usage: Vec<UsageRecord>,
     snapshot: Snapshot,
+    signed_out: BTreeSet<Login>,
 }
 
 fn fixtures() -> Fixture {
@@ -67,6 +73,7 @@ fn fixtures() -> Fixture {
         .unwrap(),
         usage,
         snapshot: Snapshot::default(),
+        signed_out: BTreeSet::new(),
     }
 }
 
@@ -76,6 +83,7 @@ impl Fixture {
             rules: &self.rules,
             snapshot: &self.snapshot,
             usage: &self.usage,
+            signed_out: &self.signed_out,
             now: parse_stamp(NOW).unwrap(),
         }
     }
@@ -83,6 +91,7 @@ impl Fixture {
         self.pool()
             .recommend(&task(n).worker(role), CLASS, Request::Bind, None)
             .map(|p| p.binding)
+            .map_err(|refusal| refusal.why)
     }
     fn bound(&mut self, n: u64, role: &str, account: &str, model: &str) {
         self.snapshot
@@ -100,6 +109,27 @@ impl Fixture {
             "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
         }},"reservations":[]})).unwrap();
     }
+}
+
+/// Its last figures are fresh, and no guard names it.
+#[test]
+fn a_login_that_is_signed_out_gets_no_worker_whatever_its_figures_say() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    let out = |host: &str| {
+        BTreeSet::from([Login {
+            host: host.into(),
+            login: "a".into(),
+        }])
+    };
+    // The other host has a login of the same name.
+    f.signed_out = out("b");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("a"));
+    f.signed_out = out("a");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("b"));
+    f.rules.mix[0].models.truncate(1);
+    let why = f.select(1, "impl").unwrap_err();
+    assert!(why.contains("a: signed-out"), "{why}");
 }
 
 #[test]
@@ -181,12 +211,18 @@ fn a_pull_can_cover_only_one_task_and_exact_identity_wins() {
     f.snapshot.slots.extend([task(1), task(2)]);
     f.snapshot.task_prs.insert(task(1), 100);
     f.snapshot.task_prs.insert(task(2), 100);
-    assert_eq!(f.select(3, "impl").unwrap_err(), "cap reached: demo 2 of 2");
+    assert_eq!(
+        f.select(3, "impl").unwrap_err(),
+        "cap reached: demo 2 of 2 open pull requests, with the started tasks that have none yet"
+    );
 
     f.snapshot.slots = [task(100)].into();
     assert!(f.select(3, "impl").is_ok());
     f.snapshot.slots.insert(task(1));
-    assert_eq!(f.select(3, "impl").unwrap_err(), "cap reached: demo 2 of 2");
+    assert_eq!(
+        f.select(3, "impl").unwrap_err(),
+        "cap reached: demo 2 of 2 open pull requests, with the started tasks that have none yet"
+    );
 }
 
 #[test]
@@ -341,7 +377,8 @@ fn review_failover_counts_the_slot_it_is_about_to_free() {
     ]))
     .unwrap();
     for n in [2, 3] {
-        assert!(pick(&f, n, "review").unwrap_err().contains("account limit"));
+        let why = pick(&f, n, "review").unwrap_err().why;
+        assert!(why.contains("account limit"), "{why}");
     }
     let next = f
         .pool()
@@ -515,12 +552,175 @@ fn control_assignments_count_separately_from_their_seats_and_pins() {
         },
     );
     f.rules.tasks_in_hand = Some(1);
-    assert!(f.select(2, "impl").is_err());
+    assert!(f.select(2, "impl").is_ok());
     let pin = f.select(2, "pin").unwrap();
     assert_eq!((&pin.account, &pin.model), (&None, &None));
     f.snapshot.pending.insert(task(2).worker("pin"), pin);
-    assert_eq!(f.snapshot.in_hand().len(), 1);
+    assert!(f.snapshot.in_hand().is_empty());
     assert_eq!(f.select(3, "pin").unwrap().host, "b");
+}
+
+#[test]
+fn a_control_takes_a_place_only_with_a_worker_bound_or_about_to_be() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    f.rules.tasks_in_hand = Some(2);
+    f.rules.seat.push(Control {
+        name: "ctl".into(),
+        model: Some("balanced".into()),
+        ..Default::default()
+    });
+    for n in 1..=5 {
+        let work = f.snapshot.tasks.entry(task(n)).or_default();
+        work.control = Some("ctl".into());
+        work.class = Some(CLASS);
+    }
+    assert!(f.snapshot.in_hand().is_empty());
+    assert!(f.select(9, "impl").is_ok());
+
+    f.bound(1, "impl", "a", "balanced");
+    assert!(f.select(9, "impl").is_ok());
+    // A reviewer that is about to be bound is a worker of the task too.
+    let reviewer = Binding {
+        number: 1,
+        host: "c".into(),
+        account: Some("c".into()),
+        model: Some("frontier".into()),
+    };
+    f.snapshot
+        .pending
+        .insert(task(2).worker("review"), reviewer);
+    assert_eq!(f.snapshot.in_hand(), [task(1), task(2)].into());
+    assert_eq!(
+        f.select(9, "impl").unwrap_err(),
+        "tasks in hand: 2 of 2 (demo#1, demo#2)"
+    );
+
+    f.snapshot
+        .workers
+        .get_mut(&task(1).worker("impl"))
+        .unwrap()
+        .cleared = true;
+    assert_eq!(f.snapshot.in_hand(), [task(2)].into());
+    assert!(f.select(9, "impl").is_ok());
+}
+
+#[test]
+fn a_task_that_waits_for_the_owner_holds_no_place_until_its_answer_is_taken() {
+    let question = json!({"id":"q-0123abcd","kind":"question"});
+    let build = json!({"id":"ask-1","kind":"build","ref":"b-1"});
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    f.rules.tasks_in_hand = Some(1);
+    let seat = |f: &mut Fixture, asks: Value, turn: Value| {
+        f.snapshot
+            .seat(
+                json!({"seat":task(1).worker("impl").parts(),"asks":asks,"turn":turn,
+            "bindings":[{"number":1,"host":"a","account":"a","model":"balanced"}]}),
+            )
+            .unwrap();
+    };
+    f.snapshot.tasks.entry(task(1)).or_default().class = Some(CLASS);
+    let running = json!({"id":"turn-1"});
+    for (asks, turn, counts) in [
+        (json!([]), Value::Null, true),
+        // It still works in the turn that asked.
+        (json!([question]), running.clone(), true),
+        (json!([question, build]), Value::Null, true),
+        (json!([question]), Value::Null, false),
+        // The answer is there, and its turn runs.
+        (json!([]), running, true),
+    ] {
+        seat(&mut f, asks, turn);
+        assert_eq!(f.snapshot.in_hand().contains(&task(1)), counts);
+        let other = f.select(9, "impl");
+        if counts {
+            assert_eq!(other.unwrap_err(), "tasks in hand: 1 of 1 (demo#1)");
+        } else {
+            assert!(other.is_ok(), "{other:?}");
+        }
+        // It has its worker all the while, and gets no second one.
+        assert_eq!(f.select(1, "impl").unwrap_err(), "task already held");
+    }
+
+    // Its worker keeps its place on the account.
+    seat(&mut f, json!([question]), Value::Null);
+    f.rules.mix[0].models.truncate(1);
+    f.limit("a", 1);
+    let why = f.select(9, "impl").unwrap_err();
+    assert!(why.contains("a: account limit: 1 of 1 workers"), "{why}");
+
+    // Another worker of the task is about to work.
+    let reviewer = Binding {
+        number: 1,
+        host: "c".into(),
+        account: Some("c".into()),
+        model: Some("frontier".into()),
+    };
+    f.snapshot
+        .pending
+        .insert(task(1).worker("review"), reviewer);
+    assert_eq!(f.snapshot.in_hand(), [task(1)].into());
+}
+
+#[test]
+fn only_a_task_with_a_place_has_a_review_place_kept() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(2);
+    f.rules.mix[0].models.truncate(1);
+    f.rules.mix[1].models[0].accounts = vec!["c".into()];
+    f.rules.tasks_in_hand = Some(9);
+    f.limit("a", 9);
+    // One review at a time fits.
+    f.limit("c", 1);
+    f.bound(1, "impl", "a", "balanced");
+    let why = f.select(9, "impl").unwrap_err();
+    assert!(
+        why.contains("no room in limits") && why.contains("c has 0 of 1 workers"),
+        "{why}"
+    );
+
+    // It waits for the owner.
+    f.snapshot
+        .seat(json!({"seat":task(1).worker("impl").parts(),
+            "asks":[{"id":"q-0123abcd","kind":"question"}],
+            "bindings":[{"number":1,"host":"a","account":"a","model":"balanced"}]}))
+        .unwrap();
+    assert!(f.select(9, "impl").is_ok());
+    // Its own review can still be picked.
+    assert_eq!(f.select(1, "review").unwrap().host, "c");
+
+    // Blocked, with no worker.
+    f.snapshot.workers.clear();
+    for n in 1..=5 {
+        let work = f.snapshot.tasks.entry(task(n)).or_default();
+        work.control = Some("ctl".into());
+        work.class = Some(CLASS);
+    }
+    assert!(f.select(9, "impl").is_ok());
+}
+
+#[test]
+fn the_first_review_of_a_control_seats_task_leaves_the_final_its_only_account() {
+    let mut f = fixtures();
+    f.rules.seat.push(Control {
+        name: "ctl".into(),
+        model: Some("balanced".into()),
+        ..Default::default()
+    });
+    let work = f.snapshot.tasks.entry(task(1)).or_default();
+    work.control = Some("ctl".into());
+    work.class = Some(CLASS);
+    assert!(f.snapshot.in_hand().is_empty());
+    // With room for both, the first review takes the first account.
+    assert_eq!(f.select(1, "review").unwrap().host, "b");
+    // The final can go to `b` alone.
+    f.limit("b", 1);
+    f.limit("c", 1);
+    let first = f.select(1, "review").unwrap();
+    assert_eq!(first.host, "c");
+    f.snapshot.pending.insert(task(1).worker("review"), first);
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
 }
 
 #[test]
@@ -611,6 +811,56 @@ fn load_and_holders_follow_the_effective_handoff() {
     );
 }
 
+/// Each of these documents is refused as a whole (#4394).
+#[test]
+fn a_seat_document_that_cannot_be_read_still_takes_its_place() {
+    let bound = json!({"number":1,"host":"a","account":"a","model":"balanced"});
+    let turn = json!({"body":{"binding":1,"host":"a","account":"a","model":"balanced"}});
+    let other = task(9).worker("impl").parts();
+    let mut with_text = bound.clone();
+    with_text["number"] = json!("1");
+    for (bad, places) in [
+        (json!({"bindings":[bound],"voided":[1]}), 1),
+        (json!({"bindings":[bound],"turns":"none"}), 1),
+        (json!({"bindings":[with_text]}), 1),
+        (
+            json!({"bindings":[{"number":1,"host":"a"}],"turns":[turn]}),
+            1,
+        ),
+        (
+            json!({"bindings":[{"number":1,"host":"a","account":"a"}]}),
+            1,
+        ),
+        (
+            json!({"bindings":[bound],"voided":"none","cleared":true}),
+            0,
+        ),
+        (json!({"bindings":[],"voided":"none"}), 0),
+        // The key alone still names the worker.
+        (json!({"bindings":[bound],"seat":"none"}), 1),
+        (json!({"bindings":[bound],"seat":{"kind":"work"}}), 1),
+        (json!({"bindings":[bound],"seat":other}), 1),
+    ] {
+        let mut f = fixtures();
+        f.rules.mix.truncate(1);
+        f.limit("a", 1);
+        let w = task(1).worker("impl");
+        let mut doc = bad.clone();
+        if bad.get("seat").is_none() {
+            doc["seat"] = w.parts();
+            assert!(f.snapshot.clone().seat(doc.clone()).is_err(), "{bad}");
+        }
+        let key = format!("doc.bridge.seat.{}", w.seat().key().unwrap());
+        f.snapshot.take(&key, &doc);
+        assert_eq!(f.snapshot.in_hand().len(), places, "{bad}");
+        let host = if places == 1 { "b" } else { "a" };
+        assert_eq!(f.select(2, "impl").unwrap().host, host, "{bad}");
+        // The place in N is taken as well.
+        f.rules.tasks_in_hand = Some(1);
+        assert_eq!(f.select(2, "impl").is_err(), places == 1, "{bad}");
+    }
+}
+
 #[test]
 fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
     let mut f = fixtures();
@@ -625,7 +875,7 @@ fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
     });
     let rebind = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Rebind, Some("c"));
     f.snapshot.seat(seat.clone()).unwrap();
-    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+    assert!(rebind(&f).unwrap_err().why.contains("host required: b"));
 
     seat["bindings"][1]["left_work"] = json!("b");
     f.snapshot.seat(seat.clone()).unwrap();
@@ -641,7 +891,7 @@ fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
         .unwrap()
         .push(json!({"body":{"binding":3},"owed":{"host":"b"}}));
     f.snapshot.seat(seat).unwrap();
-    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+    assert!(rebind(&f).unwrap_err().why.contains("host required: b"));
 }
 
 #[test]
@@ -751,7 +1001,8 @@ fn an_open_ask_allows_failover_but_no_rebind_for_a_later_build() {
         .asks
         .insert("debug".into(), ["first".into()].into());
     let on_c = |f: &Fixture, request| f.pool().recommend(&helper, CLASS, request, Some("c"));
-    assert_eq!(on_c(&f, Request::Rebind).unwrap_err(), "earlier ask open");
+    let open = on_c(&f, Request::Rebind).unwrap_err();
+    assert_eq!(open.why, "earlier ask open");
     assert!(on_c(&f, Request::Failover).is_ok());
     f.snapshot.tasks.get_mut(&task(1)).unwrap().asks.clear();
     assert!(on_c(&f, Request::Rebind).is_ok());
@@ -772,11 +1023,11 @@ fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
         .unwrap();
     assert!(f.select(1, "review").is_err());
     f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
     f.rules.mix[1]
         .models
         .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
 }
 
 #[test]
@@ -796,7 +1047,7 @@ fn a_held_reviewer_still_needs_an_independent_family_after_failover() {
     .unwrap();
     let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Failover, None);
     // Neither a writer nor an offer without a configured account suffices.
-    assert!(pick(&f).unwrap_err().contains("independent"));
+    assert!(pick(&f).unwrap_err().why.contains("independent"));
     // The hold affects today's landing count, but c can review after release.
     f.rules.mix[1].models[2].accounts.push("c".into());
     assert_eq!(pick(&f).unwrap().binding.host, "b");
@@ -868,7 +1119,7 @@ fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
             .unwrap();
         f.rules.mix[0].models.remove(0);
         let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, request, None);
-        assert!(pick(&f).unwrap_err().contains("independent"));
+        assert!(pick(&f).unwrap_err().why.contains("independent"));
         f.rules.mix[0]
             .models
             .push(serde_json::from_value(offer("balanced", &["c"])).unwrap());
@@ -952,6 +1203,7 @@ fn a_window_without_a_threshold_still_needs_unused_allowance() {
             scope: "all".into(),
             window: "session".into(),
             used_pct: 100.,
+            resets_at: None,
         });
         assert!(f.select(1, "impl").is_err());
         f.usage[0].buckets.last_mut().unwrap().used_pct = 99.;
@@ -1164,6 +1416,7 @@ fn a_new_author_may_not_invalidate_a_bound_review() {
         f.pool()
             .recommend(&w, CLASS, Request::Failover, None)
             .unwrap_err()
+            .why
             .contains("independent")
     );
     f.rules.mix[0].models[0].accounts.push("c".into());

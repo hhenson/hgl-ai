@@ -28,7 +28,8 @@ env:
   ARTIFACT_LOCK: ${{ vars.ARTIFACT_LOCK || 'containers/versions.toml' }}
   CARGO_TERM_COLOR: always
   # The image tooling (hgl-ai-ci image) builds with CI's toolchain pin.
-  RUST_TOOLCHAIN: 1.98.1
+  # As rust-toolchain.toml names it; quoted, or YAML reads the number 1.1.
+  RUST_TOOLCHAIN: "1.100"
 
 permissions:
   contents: read

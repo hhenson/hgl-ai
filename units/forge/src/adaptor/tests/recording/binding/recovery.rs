@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn only_matching_structured_implementor_may_write() {
+async fn only_matching_structured_writer_may_write() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
@@ -127,8 +127,7 @@ async fn ready_requires_one_exact_branch_among_prefix_matches() {
 #[tokio::test(start_paused = true)]
 async fn deleted_forks_do_not_reserve_an_owned_branch() {
     let (bus, _) = MemoryHub::scripted();
-    let mut fork = pull(39, BRANCH);
-    fork["state"] = json!("closed");
+    let fork = pull(39, BRANCH);
     let state = Arc::new(StdMutex::new(Forge {
         pulls: vec![fork],
         ..Default::default()
@@ -164,15 +163,18 @@ async fn deleted_forks_do_not_reserve_an_owned_branch() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-// v2 forgejo_2b_branch_pulls B1-B3. Ready searches all states.
+// The forge finds a pull request to main by its branch. One to another base is
+// in the list only, here on its second page.
 #[tokio::test(start_paused = true)]
 async fn branch_lookup_needs_every_page_before_creation() {
     for fail in [false, true] {
         let (bus, _) = MemoryHub::scripted();
-        let mut fork = pull(39, BRANCH);
+        let mut fork = pull(41, BRANCH);
         fork["head"]["repo"]["full_name"] = json!("fork/demo");
+        let mut other = pull(40, BRANCH);
+        other["base"]["ref"] = json!("other");
         let state = Arc::new(StdMutex::new(Forge {
-            pulls: vec![fork, pull(40, BRANCH)],
+            pulls: vec![fork, other],
             paged: true,
             fail_page: fail,
             ..Default::default()
@@ -193,6 +195,99 @@ async fn branch_lookup_needs_every_page_before_creation() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+// It also reads a page for each 50 that are newer than the task or, once it has
+// one, than its own pull request.
+#[tokio::test(start_paused = true)]
+async fn a_ready_makes_as_many_reads_with_2000_older_pull_requests() {
+    const TASK: &str = "tasks/demo-5012";
+    let mut counts = Vec::new();
+    for (older, newer, pages) in [(0, 0, 1), (2000, 0, 1), (2000, 120, 3)] {
+        let (bus, _) = MemoryHub::scripted();
+        let mut forge = Forge {
+            task: Task {
+                issue: 5012,
+                branch: TASK,
+                pr: 5040,
+            },
+            ..Default::default()
+        };
+        forge.issue["number"] = json!(5012);
+        let numbers = (1000..1000 + older).chain(6000..6000 + newer);
+        forge.pulls.extend(numbers.map(|n| {
+            let mut pull = pull(n, &format!("other/{n}"));
+            pull["state"] = json!("closed");
+            pull
+        }));
+        let state = Arc::new(StdMutex::new(forge));
+        let service = start(&bus, &state);
+        bind(&bus, "demo", 5012, "host-a").await;
+        // The first looks before and after it opens the pull request.
+        for (id, looks) in [("first", 2), ("second", 1)] {
+            state.lock().unwrap().reads.clear();
+            let msg = taken::ready(&service, id, 5012, TASK, "host-a");
+            assert_eq!(apply(&service, &msg).await, Handled::Done);
+            let f = state.lock().unwrap();
+            let lists = f.reads.iter().filter(|path| path.starts_with("pulls?"));
+            assert_eq!(lists.count(), looks * pages, "{:?}", f.reads);
+            counts.push(f.reads.len());
+        }
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+    assert_eq!(counts[..2], counts[2..4]);
+    assert!(counts.iter().all(|&count| count < 100), "{counts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_made_during_the_lookup_does_not_end_it() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut forge = Forge {
+        change: Some(("pulls?state=all&limit=50&page=2", 1, |f| {
+            f.pulls.push(pull(200, "newer"));
+        })),
+        ..Default::default()
+    };
+    let others = (100..160).map(|n| pull(n, &format!("other/{n}")));
+    forge.pulls.extend(others);
+    let state = Arc::new(StdMutex::new(forge));
+    let service = start(&bus, &state);
+    assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+    assert!(state.lock().unwrap().change.is_none());
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_pull_request_of_the_branch_is_refused_in_any_state_and_to_any_base() {
+    for (base, closed) in [
+        ("main", true),
+        ("main", false),
+        ("other", true),
+        ("other", false),
+    ] {
+        let reason = if closed { "#41 of branch" } else { "#41" };
+        let mut foreign = pull(41, BRANCH);
+        foreign["base"]["ref"] = json!(base);
+        if closed {
+            foreign["state"] = json!("closed");
+        }
+        // Before the task has one, and beside its own, which the forge names first.
+        for own in [false, true] {
+            let (bus, _) = MemoryHub::scripted();
+            let state = Arc::new(StdMutex::new(Forge::default()));
+            let service = start(&bus, &state);
+            if own {
+                assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+            }
+            state.lock().unwrap().pulls.push(foreign.clone());
+            let outcome = apply(&service, &ready_note(&service)).await;
+            assert!(
+                matches!(&outcome, Handled::Refused(why) if why.contains(reason)),
+                "{base} {closed} {own}: {outcome:?}"
+            );
+            assert_eq!(state.lock().unwrap().posts, usize::from(own));
+        }
     }
 }
 

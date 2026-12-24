@@ -14,6 +14,7 @@ use hgl_ai_kit::Seat;
 use serde::{Deserialize, Serialize};
 
 use crate::Tuning;
+use crate::cause;
 use crate::redact::single_line;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_policy::{Exclusion, MainNeed, Path, Policy, PolicyDoc, Rule, Stage, When, glob};
@@ -925,10 +926,14 @@ pub(crate) fn alternatives_for<T>(
     receipts: &[Receipt],
     judgement: &Judgement,
     held: &Held,
-    mut pick: impl FnMut(&Path, usize, &mut dyn FnMut(&Receipt) -> Option<String>) -> Result<T, String>,
-) -> Result<T, String> {
+    mut pick: impl FnMut(
+        &Path,
+        usize,
+        &mut dyn FnMut(&Receipt) -> Option<String>,
+    ) -> Result<T, cause::Refusal>,
+) -> Result<T, cause::Refusal> {
     let Outcome::Stage { rule, path, .. } = &judgement.outcome else {
-        return Err(judgement.to_string());
+        return Err(judgement.to_string().into());
     };
     let tuning = &judgement.tuning;
     let policy = doc.rows().map_err(|f| f.text(tuning))?;
@@ -974,19 +979,25 @@ pub(crate) fn alternatives_for<T>(
             return Err(format!(
                 "rule {} path {} stage {}: review search limit of {} assignments reached",
                 rule.id, p.id, stage.id, tuning.review_search_limit
-            ));
+            )
+            .into());
         }
         match result {
             Ok(selected) => return Ok(selected),
-            Err(why) => attempts.push(format!(
-                "path {} stage {}: {}",
-                p.id,
-                stage.id,
-                reason(&why, tuning)
-            )),
+            Err(why) => {
+                attempts.push(why.told(|why| {
+                    format!("path {} stage {}: {}", p.id, stage.id, reason(&why, tuning))
+                }))
+            }
         }
     }
-    Err(format!("rule {}: {}", rule.id, attempts.join("; ")))
+    let texts: Vec<_> = attempts.iter().map(|r| r.why.clone()).collect();
+    let text = format!("rule {}: {}", rule.id, texts.join("; "));
+    // One path is enough.
+    Err(match cause::any(attempts) {
+        Some(first) => first.told(|_| text),
+        None => text.into(),
+    })
 }
 
 #[cfg(test)]

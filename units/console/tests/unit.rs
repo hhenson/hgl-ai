@@ -97,6 +97,7 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         assert_eq!(whole["status"]["landed_hours"], 168);
         assert_eq!(whole["status"]["draw_ms"], 1000);
         assert_eq!(whole["status"]["glide_ms"], 300);
+        assert_eq!(whole["status"]["weekday_days"], 6);
 
         let mut changed = building();
         changed["round"] = json!(2);

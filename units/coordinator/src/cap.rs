@@ -1,6 +1,6 @@
 //! Admission from routing/cap.rs and its pending reservations. The bridge owns
 //! binding history. Only the repository cap looks at open work in state.
-use crate::{Binding, Complexity, Pool, Risk, Worker};
+use crate::{Binding, Complexity, Pool, Refusal, Risk, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +47,16 @@ pub struct History {
     pub hosts: BTreeSet<String>,
     pub current: Option<Binding>,
     pub owed: Option<String>,
+    // It holds nothing: the bridge cleared it, or it is set aside.
     pub cleared: bool,
+    // The task was opened again since, so a cleared one can be bound anew.
+    pub(crate) again: bool,
+    // Of an earlier lifetime, and the bridge has yet to clear it.
+    pub(crate) set_aside: bool,
+    // It asked the owner, and no turn has taken the answer yet.
+    asks_owner: bool,
+    // A turn runs, or it waits for a build, a test run or a helper.
+    busy: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +94,13 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// Hosts whose bridge gave no answer to a bind of another task.
+    pub(crate) silent: BTreeSet<String>,
+    /// The tasks with a seat document that cannot be read, and why. Each goes
+    /// no further until it can. No other task waits for it.
+    pub(crate) unread: BTreeMap<Task, String>,
+    /// Every seat document that cannot be read, also one of no task.
+    pub(crate) faults: Vec<String>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
@@ -99,13 +115,72 @@ pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
 
 impl Snapshot {
     pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
-        let parts = doc["seat"].clone();
-        let seat: Seat = serde_json::from_value(doc)?;
+        self.read(&doc)
+    }
+
+    /// Take in the document with this key. One that cannot be read holds its
+    /// own task alone, and its worker still counts as far as it shows a place.
+    pub fn take(&mut self, key: &str, doc: &serde_json::Value) {
+        use hgl_ai_kit::Seat;
+        let named = key.strip_prefix("doc.bridge.seat.");
+        let named = named.and_then(|key| Seat::from_key(key).ok());
+        let parts = Seat::deserialize(&doc["seat"]).ok();
+        // The key says whose place it is. Other parts would hide that worker.
+        let read = match (&named, &parts) {
+            (Some(_), _) if parts != named => Err(anyhow::anyhow!(
+                "its seat is not the one that its key names"
+            )),
+            (None, None) => Err(anyhow::anyhow!("it names no seat")),
+            _ => self.read(doc),
+        };
+        if let Err(why) = read {
+            self.hold(key, doc, named.or(parts), &why);
+        }
+    }
+
+    fn hold(
+        &mut self,
+        key: &str,
+        doc: &serde_json::Value,
+        seat: Option<hgl_ai_kit::Seat>,
+        why: &anyhow::Error,
+    ) {
+        use hgl_ai_kit::Seat;
+        let why = format!("{key} cannot be read: {why}");
+        self.faults.push(why.clone());
+        // Its turns can name writers of any task. One bad turn hides no other.
+        for turn in doc["turns"].as_array().into_iter().flatten() {
+            let _ = self.record_turn(&turn["body"]);
+        }
+        let (task, role) = match seat {
+            Some(Seat::Worker { role, repo, issue }) => (Task { repo, issue }, Some(role)),
+            Some(Seat::Topic { repo, issue, .. }) => (Task { repo, issue }, None),
+            // It is of no task, and the rules count the control seats. The
+            // health check names it.
+            Some(Seat::Control { .. }) | None => return,
+        };
+        if let Some(role) = role {
+            self.workers.insert(task.worker(&role), shown(doc));
+        }
+        self.unread.entry(task).or_insert(why);
+    }
+
+    fn read(&mut self, doc: &serde_json::Value) -> anyhow::Result<()> {
+        let parts = &doc["seat"];
+        let seat = Seat::deserialize(doc)?;
         let mut history = History {
             cleared: seat.cleared,
             last_number: seat.voided.iter().copied().max().unwrap_or_default(),
+            busy: doc["turn"].is_object(),
             ..History::default()
         };
+        for ask in doc["asks"].as_array().into_iter().flatten() {
+            if ask["kind"] == "question" {
+                history.asks_owner = true;
+            } else {
+                history.busy = true;
+            }
+        }
         let bindings = seat.bindings.unwrap_or_default();
         for turn in seat.turns {
             self.record_turn(&turn["body"])?;
@@ -139,7 +214,7 @@ impl Snapshot {
         if parts["kind"] != "worker" {
             return Ok(());
         }
-        let worker: Worker = serde_json::from_value(parts)?;
+        let worker: Worker = serde_json::from_value(parts.clone())?;
         for entry in bindings {
             let b = entry.binding;
             history.last_number = history.last_number.max(b.number);
@@ -195,13 +270,17 @@ impl Snapshot {
     }
 
     /// A worker of an earlier lifetime holds nothing of this one. Its bridge
-    /// may not have cleared it yet.
-    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>) {
-        for (role, &last) in prior {
-            if let Some(h) = self.workers.get_mut(&task.worker(role))
-                && h.last_number <= last
+    /// may not have cleared it yet. `again`: this is not the task's first.
+    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>, again: bool) {
+        for (w, h) in self.workers.iter_mut().filter(|(w, _)| w.task == *task) {
+            h.again = again;
+            if !h.cleared
+                && prior
+                    .get(&w.role)
+                    .is_some_and(|last| h.last_number <= *last)
             {
                 h.cleared = true;
+                h.set_aside = true;
             }
         }
     }
@@ -213,31 +292,109 @@ impl Snapshot {
             .is_some_and(|asks| !asks.is_empty())
     }
 
+    /// The tasks that hold a place of `tasks_in_hand`: those with a worker,
+    /// but for one that only waits for the owner's answer.
     pub fn in_hand(&self) -> BTreeSet<Task> {
-        let controls = self
-            .tasks
-            .iter()
-            .filter(|(_, w)| w.control.is_some())
-            .map(|(t, _)| t);
+        let mut tasks = self.staffed();
+        tasks.retain(|t| !self.waits_for_owner(t));
+        tasks
+    }
+
+    /// Whether a worker of the task waits for the owner's answer while nothing
+    /// else of the task goes on. A worker whose document cannot be read is in
+    /// doubt, and so at work.
+    pub(crate) fn waits_for_owner(&self, task: &Task) -> bool {
+        let own = self.workers.iter();
+        let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
+        let mut asks = false;
+        for (w, h) in own {
+            if h.busy || self.ask_open(w) {
+                return false;
+            }
+            asks |= h.asks_owner;
+        }
+        asks && !self.pending.keys().any(|w| w.task == *task)
+    }
+
+    /// The tasks with a worker bound or about to be. The implementor's binding
+    /// counts. A task that a control seat works has none, so there any worker
+    /// but the pin updater's does.
+    pub(crate) fn staffed(&self) -> BTreeSet<Task> {
+        let control = |t: &Task| self.tasks.get(t).is_some_and(|w| w.control.is_some());
         let bound = self
             .workers
             .iter()
             .filter(|(_, h)| !h.cleared && h.current.is_some())
             .map(|(w, _)| w);
-        controls
-            .chain(
-                bound
-                    .chain(self.pending.keys())
-                    .filter(|w| w.role == "impl")
-                    .map(|w| &w.task),
-            )
+        bound
+            .chain(self.pending.keys())
+            .filter(|w| w.role == "impl" || (w.role != "pin" && control(&w.task)))
+            .map(|w| &w.task)
             .filter(|t| !self.ended(t))
             .cloned()
             .collect()
     }
 
+    /// Whether a pick for this task keeps room for its other reviews, though
+    /// the task may hold no place: it can wait for the owner, or a control seat
+    /// works it and no worker is bound yet. A pin update has none kept.
+    pub(crate) fn worked(&self, task: &Task) -> bool {
+        let control = self.tasks.get(task).is_some_and(|w| w.control.is_some());
+        control || self.staffed().contains(task)
+    }
+
+    /// Those of these tasks that can go on to land. A pick keeps no room for
+    /// the reviews of the others, which still hold the places they have.
+    pub(crate) fn readable(&self, mut tasks: BTreeSet<Task>) -> BTreeSet<Task> {
+        tasks.retain(|t| !self.unread.contains_key(t));
+        tasks
+    }
+
     pub(crate) fn ended(&self, task: &Task) -> bool {
         self.tasks.get(task).is_some_and(|w| w.ended)
+    }
+}
+
+/// What a document that cannot be read still shows of its worker's place. What
+/// is in doubt counts as taken.
+fn shown(doc: &serde_json::Value) -> History {
+    let list = |name: &str| doc[name].as_array().into_iter().flatten();
+    let number = |entry: &serde_json::Value| entry["number"].as_u64();
+    let garbled = !doc["bindings"].is_null() && !doc["bindings"].is_array();
+    let last = list("bindings")
+        .filter(|entry| entry["void"] != true)
+        .max_by_key(|entry| number(entry).unwrap_or(u64::MAX));
+    // The binding's own turns name its account as well.
+    let bound = last.and_then(number);
+    let turn = list("turns")
+        .map(|turn| &turn["body"])
+        .rfind(|body| bound.is_some() && body["binding"].as_u64() == bound);
+    let text = |field: &str| {
+        let own = last.and_then(|entry| entry[field].as_str());
+        let own = own.or_else(|| turn.and_then(|body| body[field].as_str()));
+        own.map(str::to_owned)
+    };
+    let current = (garbled || last.is_some()).then(|| Binding {
+        // Below any that is reserved, whose place then counts too.
+        number: bound.unwrap_or_default(),
+        host: text("host").unwrap_or_default(),
+        account: text("account"),
+        model: text("model"),
+    });
+    let numbers = list("bindings").map(|entry| number(entry).unwrap_or(u64::MAX));
+    let numbers = numbers.chain(list("voided").filter_map(serde_json::Value::as_u64));
+    let released = last.is_some_and(|entry| entry["released"] == true);
+    History {
+        last_number: numbers
+            .chain(garbled.then_some(u64::MAX))
+            .max()
+            .unwrap_or_default(),
+        observed: bound.filter(|_| !released),
+        hosts: current.iter().map(|b| b.host.clone()).collect(),
+        cleared: doc["cleared"] == true,
+        busy: true,
+        current,
+        ..History::default()
     }
 }
 
@@ -258,8 +415,11 @@ impl Counts {
     }
     pub(crate) fn bind(&mut self, b: &Binding) {
         *self.hosts.entry(b.host.clone()).or_default() += 1;
-        if let (Some(login), Some(model)) = (&b.account, &b.model) {
-            self.add(login, model);
+        match (&b.account, &b.model) {
+            (Some(login), Some(model)) => self.add(login, model),
+            // Of a document that cannot be read.
+            (Some(login), None) => *self.accounts.entry(login.clone()).or_default() += 1,
+            (None, _) => (),
         }
     }
     pub(crate) fn account(&self, login: &str) -> usize {
@@ -274,16 +434,23 @@ impl Counts {
 }
 
 impl Pool<'_> {
-    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+    /// The places that control seats hold. No end of a task frees them.
+    pub(crate) fn seats(&self) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
                 counts.add(account, model);
             }
         }
+        counts
+    }
+
+    /// The places taken, without those of a worker that is to be replaced.
+    pub(crate) fn counts(&self, replacing: Option<&Worker>, landed: &BTreeSet<Task>) -> Counts {
+        let mut counts = self.seats();
         let s = self.snapshot;
         for (w, h) in &s.workers {
-            if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
+            if Some(w) == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
                 continue;
             }
             let Some(b) = &h.current else { continue };
@@ -312,16 +479,22 @@ impl Pool<'_> {
         &self,
         task: &Task,
         active: &BTreeSet<Task>,
-    ) -> Result<(), String> {
-        if active.contains(task) {
-            return Err("task already held".into());
+    ) -> Result<(), Refusal> {
+        let staffed = self.snapshot.staffed();
+        if active.contains(task) || staffed.contains(task) {
+            return Err(Refusal::plain("task already held"));
         }
         let limit = self
             .rules
             .tasks_in_hand
-            .ok_or("no tasks_in_hand configured")?;
+            .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
         if active.len() >= limit {
-            return Err(format!("tasks in hand: {} of {limit}", active.len()));
+            let mut why = format!("tasks in hand: {} of {limit}", active.len());
+            if !active.is_empty() {
+                let names = active.iter().map(|t| format!("{}#{}", t.repo, t.issue));
+                why += &format!(" ({})", names.collect::<Vec<_>>().join(", "));
+            }
+            return Err(Refusal::limit(limit, why));
         }
         let repo = &task.repo;
         let Some(&limit) = self.rules.fleet.open_prs.get(repo) else {
@@ -332,7 +505,8 @@ impl Pool<'_> {
         // on only one side. Each pair consumes one task and one open PR.
         let mut pulls = s.pulls.get(repo).cloned().unwrap_or_default();
         let open = pulls.len();
-        let mut tasks: BTreeSet<_> = active
+        // One that waits for the owner keeps its pull request, or its claim to one.
+        let mut tasks: BTreeSet<_> = staffed
             .union(&s.slots)
             .filter(|t| t.repo == *repo && !s.ended(t) && !pulls.remove(&t.issue))
             .collect();
@@ -346,7 +520,11 @@ impl Pool<'_> {
         tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
         let count = open + tasks.len();
         if count >= limit {
-            return Err(format!("cap reached: {repo} {count} of {limit}"));
+            let why = format!(
+                "cap reached: {repo} {count} of {limit} open pull requests, \
+                 with the started tasks that have none yet"
+            );
+            return Err(Refusal::limit(limit, why));
         }
         Ok(())
     }

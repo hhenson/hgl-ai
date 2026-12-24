@@ -1,6 +1,21 @@
-//! The owner's answer: who may give one, what is sent of it, and what the page is told.
+//! The owner's answer: who may give one, what is sent of it, and what the page is told. The
+//! console's router is called in this process, on the hub's scripted clock: no socket.
+
+use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, Response},
+};
 use futures::StreamExt;
-use hgl_ai_console::schema;
+use hgl_ai_console::{
+    feed::Feed,
+    schema,
+    settings::Live,
+    signin::{Auth, PAGE_KEY_HEADER},
+    web::{self, App},
+};
 use hgl_ai_kit::{
     Hub, Message, ScriptedClock,
     hub::{
@@ -9,50 +24,166 @@ use hgl_ai_kit::{
     },
 };
 use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use webauthn_authenticator_rs::{WebauthnAuthenticator as _, softpasskey::SoftPasskey};
+use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
 
-#[path = "support/signin.rs"]
-mod common;
-use common::*;
-
+const ORIGIN: &str = "https://console.example.com:8444";
+const ADDRESS: &str = "127.0.0.1:1";
 const PATH: &str = "/api/threads/q-0123abcd/answer";
+/// The two users: the first has the handle `This Dude`, the second none.
+const USERS: [(&str, Uuid); 2] = [
+    ("owner@example.com", Uuid::from_u128(1)),
+    ("second@example.com", Uuid::from_u128(2)),
+];
+const FIRST: &str = "console:00000000-0000-0000-0000-000000000001";
+const SECOND: &str = "console:00000000-0000-0000-0000-000000000002";
+
+fn write(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The host file, with what `users` says of each user's handle.
+fn host_file(dir: &Path, handles: [&str; 2]) {
+    let [(first, _), (second, _)] = USERS;
+    let text = format!(
+        "[console]\nport = 0\nurl = {ORIGIN:?}\n[console.sign_in]\ndir = {:?}\nusers = [\n\
+         {{ email = {first:?}{} }},\n{{ email = {second:?}{} }},\n]\n",
+        dir.join("own"),
+        handles[0],
+        handles[1],
+    );
+    write(&dir.join("host.toml"), &text);
+}
+
+/// What a browser sends of a sign-in.
+#[derive(Clone, Default)]
+struct Reader {
+    cookie: Option<String>,
+    key: Option<String>,
+}
+
+impl Reader {
+    /// A post of `said` from the console's own page.
+    fn post(&self, path: &str, said: &Value) -> Request<Body> {
+        let mut request = Request::post(path)
+            .header("host", ADDRESS)
+            .header("origin", ORIGIN)
+            .header("content-type", "application/json");
+        if let Some(cookie) = &self.cookie {
+            request = request.header("cookie", cookie);
+        }
+        if let Some(key) = &self.key {
+            request = request.header(PAGE_KEY_HEADER, key);
+        }
+        request.body(Body::from(said.to_string())).unwrap()
+    }
+}
 
 /// The console on a hub in memory, with the test in the place of unit owner.
 struct Desk {
-    _dir: Harness,
-    base: String,
+    dir: tempfile::TempDir,
+    live: Arc<Live>,
+    router: Router,
     hub: MemoryHub,
     owner: MemoryClient,
     asked: Deliveries,
     clock: ScriptedClock,
+    /// The [`USERS`], each signed in with a passkey.
+    readers: [Reader; 2],
 }
 
 impl Desk {
     async fn new() -> Self {
-        let (pem, public) = apple_key();
-        let providers = Providers::start(public).await;
-        let h = Harness::new(&providers, &pem);
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        fs::create_dir(&own).unwrap();
+        for private in [dir.path(), &own] {
+            fs::set_permissions(private, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        host_file(dir.path(), [", handle = \"This Dude\"", ""]);
+        let origin = Url::parse(ORIGIN).unwrap();
+        let passkeys = WebauthnBuilder::new("console.example.com", &origin)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut stored = Vec::new();
+        let mut devices = USERS.map(|(email, id)| {
+            let mut device = SoftPasskey::new(true);
+            let (asks, started) = passkeys
+                .start_passkey_registration(id, email, email, None)
+                .unwrap();
+            let made = device.do_registration(origin.clone(), asks).unwrap();
+            let passkey = passkeys
+                .finish_passkey_registration(&made, &started)
+                .unwrap();
+            stored.push(json!({ "user": email, "uuid": id,
+                "passkeys": [{ "passkey": passkey, "added_at": "20261218T000000Z" }] }));
+            device
+        });
+        let stored = json!({ "users": stored }).to_string();
+        write(&own.join("passkeys.json"), &stored);
+
         let (hub, clock) = MemoryHub::scripted();
+        let top = dir.path().canonicalize().unwrap();
+        let live = Arc::new(Live::below(&top, top.join("host.toml")));
+        let auth = Arc::new(Auth::new(live.clone(), Arc::new(clock.clone())).unwrap());
+        let readers = devices.each_mut().map(|device| {
+            let (asks, login) = auth.login_start().unwrap();
+            let proof = device.do_authentication(origin.clone(), asks).unwrap();
+            let session = auth.login_finish(&login, &proof).unwrap();
+            let cookie = auth.session_cookie(&session).unwrap();
+            Reader {
+                cookie: Some(cookie.split(';').next().unwrap().to_owned()),
+                key: Some(auth.page_key(&session).unwrap()),
+            }
+        });
+        let router = web::router(Arc::new(App {
+            address: ADDRESS.parse().unwrap(),
+            feed: Arc::new(Feed::default()),
+            hub: Arc::new(hub.connect("console")) as Arc<dyn Hub>,
+            live: live.clone(),
+            auth,
+        }));
         let owner = hub.connect("owner");
         Self {
-            base: h.serve_on(&hub).await,
             asked: owner.requests("owner").await.unwrap(),
-            _dir: h,
+            dir,
+            live,
+            router,
             hub,
             owner,
             clock,
+            readers,
         }
     }
 
-    /// `post` as far as unit owner's request, which `reply` answers; without one, none comes; what the page
-    /// is told in the end, and the request.
+    /// The status of the console's answer to `request`, and the error that it tells.
+    fn told(&self, request: Request<Body>) -> impl Future<Output = (u16, String)> + use<> {
+        let router = self.router.clone();
+        async move {
+            let response: Response<Body> = router.oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let error = body["error"].as_str().unwrap_or_default();
+            // The page shows it as it is, and an apostrophe would come escaped.
+            assert!(!error.contains('\\'), "{error}");
+            (status, error.to_owned())
+        }
+    }
+
+    /// `request` as far as unit owner's own, which `reply` answers; without one, none comes.
+    /// What the page is told in the end, and what unit owner was asked.
     async fn asks(
         &mut self,
-        post: impl Future<Output = reqwest::Response>,
+        request: Request<Body>,
         reply: Option<Value>,
     ) -> (u16, String, Message) {
-        let mut post = std::pin::pin!(post);
+        let mut told = std::pin::pin!(self.told(request));
         let ask = tokio::select! {
-            r = &mut post => panic!("nothing was asked: {:?}", told(r).await),
+            told = &mut told => panic!("nothing was asked: {told:?}"),
             given = self.asked.next() => {
                 let given = given.unwrap().unwrap();
                 given.ack().await.unwrap();
@@ -67,74 +198,131 @@ impl Desk {
             // The wait ends by the hub's clock.
             None => self.clock.advance(chrono::Duration::seconds(16)),
         }
-        let (status, why) = told(post.await).await;
+        let (status, why) = told.await;
         (status, why, ask)
     }
 }
 
-async fn told(r: reqwest::Response) -> (u16, String) {
-    let status = r.status().as_u16();
-    let body: Value = r.json().await.unwrap();
-    let error = body["error"].as_str().unwrap_or_default();
-    (status, error.to_owned())
+fn done() -> Option<Value> {
+    Some(json!({ "state": "done", "value": { "id": "q-0123abcd" } }))
 }
 
 #[tokio::test]
 async fn only_a_signed_in_owner_on_our_own_page_answers() {
     let mut desk = Desk::new().await;
     desk.hub.only("req.owner.answer", &["console"]);
-    let (mut b, _) = signed_in(&desk.base).await;
-    let said = |option: &str| json!({ "choice": "option", "option": option });
+    let owner = desk.readers[0].clone();
+    let said = json!({ "choice": "option", "option": "a" });
 
-    let mut reader = Browser::new(&desk.base);
-    let nobody = reader.post_json(PATH, &said("a")).await;
-    assert_eq!(nobody.status(), 401);
+    let nobody = Reader::default();
+    assert_eq!(desk.told(nobody.post(PATH, &said)).await.0, 401);
     // A proxy of the network names a login in a header. It is nobody here.
-    let named = (reader.http.post(format!("{}{PATH}", desk.base)))
-        .header("origin", ORIGIN)
-        .header("tailscale-user-login", "owner@example.com")
-        .json(&said("b"))
-        .send();
-    assert_eq!(named.await.unwrap().status(), 401);
-    let sent = said("c");
-    let other = b.post_json_from(PATH, &sent, "https://other.example").await;
-    assert_eq!(other.status(), 403);
-    let r = b.cookies_alone().post_json(PATH, &said("d")).await;
-    assert_eq!(r.status(), 401, "a cookie goes to every port of the name");
-    let half = json!({ "choice": "maybe" });
-    assert_eq!(b.post_json(PATH, &half).await.status(), 400);
+    let mut named = nobody.post(PATH, &said);
+    let login = "owner@example.com".parse().unwrap();
+    named.headers_mut().insert("tailscale-user-login", login);
+    assert_eq!(desk.told(named).await.0, 401);
+    let mut other = owner.post(PATH, &said);
+    let site = "https://other.example".parse().unwrap();
+    other.headers_mut().insert("origin", site);
+    assert_eq!(desk.told(other).await.0, 403);
+    let cookie_alone = Reader {
+        key: None,
+        ..owner.clone()
+    };
+    let (status, _) = desk.told(cookie_alone.post(PATH, &said)).await;
+    assert_eq!(status, 401, "a cookie goes to every port of the name");
+    // The record would have no name to show but the email.
+    let (status, why) = desk.told(desk.readers[1].post(PATH, &said)).await;
+    assert_eq!((status, why.contains("no handle")), (403, true), "{why}");
 
     // The first request that unit owner gets is the one that was let through.
     let good = json!({ "choice": "option", "option": "e", "note": "but slowly", "text": " " });
-    let done = json!({ "state": "done", "value": { "id": "q-0123abcd" } });
-    let (status, why, ask) = desk.asks(b.post_json(PATH, &good), Some(done)).await;
+    let (status, why, ask) = desk.asks(owner.post(PATH, &good), done()).await;
     assert_eq!((status, why.as_str()), (200, ""));
     assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 1));
-    // The handle and never the email, since the record is read without a sign-in.
+    // Never the email, since the record is read without a sign-in.
     assert_eq!(
         ask.body,
         json!({ "type": "answer", "id": "q-0123abcd", "choice": "option", "option": "e",
-            "note": "but slowly", "user": "This Dude", "handle": "This Dude" })
+            "note": "but slowly", "user": FIRST, "handle": "This Dude" })
     );
     assert!(schema::accepts("req.owner.answer.v1", &ask.body));
 }
 
 #[tokio::test]
-async fn the_page_is_told_when_an_answer_is_refused_or_not_replied_to() {
+async fn what_is_no_answer_is_not_sent() {
     let mut desk = Desk::new().await;
-    let (mut b, _) = signed_in(&desk.base).await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let good = json!({ "choice": "reject" });
+    let long = |bytes: usize| json!({ "choice": "other", "text": "x".repeat(bytes) });
+    for (path, said, status) in [
+        (PATH, json!({ "choice": "maybe" }), 400),
+        // Only the operator's command line says that it relays.
+        (PATH, json!({ "choice": "reject", "relayed": true }), 422),
+        (PATH, json!({ "choice": "reject", "handle": "Two" }), 422),
+        // A conversation, and no id at all.
+        ("/api/threads/c-0123abcd/answer", good.clone(), 400),
+        ("/api/threads/q-1/answer", good.clone(), 400),
+        // More than the hub takes, and more than the console reads.
+        (PATH, long(1 << 20), 413),
+        (PATH, long(3 << 20), 413),
+    ] {
+        let (got, why) = desk.told(owner.post(path, &said)).await;
+        assert_eq!(
+            (got, why.contains("not sent")),
+            (status, true),
+            "{path}: {why}"
+        );
+    }
+    let (status, _, ask) = desk.asks(owner.post(PATH, &good), done()).await;
+    assert_eq!((status, &ask.body["choice"]), (200, &json!("reject")));
+}
+
+#[tokio::test]
+async fn the_record_tells_two_users_of_one_handle_apart() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let [first, second] = desk.readers.clone();
     let said = json!({ "choice": "reject" });
+    let (_, _, before) = desk.asks(first.post(PATH, &said), done()).await;
+
+    let handles = [", handle = \"Old Hand\"", ", handle = \"This Dude\""];
+    host_file(desk.dir.path(), handles);
+    desk.live.refresh();
+    let (_, _, renamed) = desk.asks(first.post(PATH, &said), done()).await;
+    let (_, _, heir) = desk.asks(second.post(PATH, &said), done()).await;
+    let who = |ask: &Message| [ask.body["user"].clone(), ask.body["handle"].clone()];
+    assert_eq!(who(&before), [FIRST, "This Dude"]);
+    assert_eq!(who(&renamed), [FIRST, "Old Hand"]);
+    assert_eq!(who(&heir), [SECOND, "This Dude"]);
+}
+
+#[tokio::test]
+async fn the_page_is_told_when_an_answer_is_not_recorded() {
+    let mut desk = Desk::new().await;
+    let owner = desk.readers[0].clone();
+    let post = || owner.post(PATH, &json!({ "choice": "reject" }));
 
     // Until its key has the right (units/install), nothing goes out.
-    let (status, why) = told(b.post_json(PATH, &said).await).await;
+    let (status, why) = desk.told(post()).await;
     assert_eq!((status, why.contains("not sent")), (502, true), "{why}");
     desk.hub.only("req.owner.answer", &["console"]);
 
     let refusal = json!({ "state": "refused", "reason": "only an open question is answered" });
-    let (status, why, first) = desk.asks(b.post_json(PATH, &said), Some(refusal)).await;
+    let (status, why, first) = desk.asks(post(), Some(refusal)).await;
     assert_eq!((status, why.contains("only an open")), (409, true), "{why}");
 
-    let (status, why, second) = desk.asks(b.post_json(PATH, &said), None).await;
+    // Unit owner has it, and can still refuse it.
+    let taken = json!({ "state": "accepted" });
+    let (status, why, _) = desk.asks(post(), Some(taken)).await;
+    assert_eq!((status, why.contains("not recorded")), (202, true), "{why}");
+
+    let odd = json!({ "state": "perhaps" });
+    let (status, why, _) = desk.asks(post(), Some(odd)).await;
+    assert_eq!((status, why.contains("not known")), (502, true), "{why}");
+
+    let (status, why, second) = desk.asks(post(), None).await;
     assert_eq!((status, why.contains("not known")), (504, true), "{why}");
     // The same words again are another try.
     assert_ne!(first.env.id, second.env.id);

@@ -27,6 +27,45 @@ refuse 'is not running alone' give install two 2
 give install-idle two 2
 has two 2
 [ "$("$helper" selection)" = a ]
+
+# Somebody starts a slot just as the helper has asked about it for the Nth time.
+start_after() {
+    echo "$1" > home/race
+    chown 1 home/race
+    mv systemctl whole
+    cat > systemctl <<SCRIPT
+#!/bin/sh
+$base/whole "\$@" || exit
+case "\$*" in
+    *'=UnitFileState --value v3-b.service')
+        read -r n < $base/home/race
+        echo \$((n - 1)) > $base/home/race
+        [ "\$n" != 1 ] || $base/real/systemctl --user start v3-a.service || : ;;
+esac
+SCRIPT
+    chmod 755 systemctl
+    umount /usr/bin/systemctl
+    mount --bind systemctl /usr/bin/systemctl
+}
+# After the first look it has the old program, and that stays the installed one.
+start_after 1
+refuse 'a service started meanwhile' give install-idle three 3
+uncut
+[ "$(cat home/race)" = 0 ]
+has two 2
+[ "$(cat home/a.runs)" = two ]
+ctl is-active --quiet v3-a.service
+ctl stop v3-a.service
+# After the second there is no program to start, and then only the new one.
+rm home/a.runs
+start_after 2
+give install-idle three 3
+uncut
+[ "$(cat home/race)" = 0 ]
+has three 3
+[ ! -e home/a.runs ]
+ctl stop v3-a.service
+give install-idle two 2
 ctl enable --now v3-a.service
 serves a two
 
@@ -71,10 +110,18 @@ ctl stop v3-a.service hold.service
 give install-idle six 6
 has six 6
 
+# Services that no roll could use.
+sed -i 's/^Type=.*/Type=exec/' "$units/v3-a.service"
+ctl daemon-reload
+refuse 'is not Type=notify' give install-idle seven 7
+sed -i "s|^Type=.*|Type=notify|; s|^ExecStart=.*|ExecStart=/usr/bin/true|" "$units/v3-a.service"
+ctl daemon-reload
+refuse "does not start $base/program" give install-idle seven 7
+
 # Without its services it is no pair.
 rm "$units/v3-a.service" "$units/v3-b.service"
 ctl daemon-reload
-refuse "$busy" give install-idle seven 7
+refuse 'is not loaded' give install-idle seven 7
 has six 6
 
 # A helper without a manager has no pair to fill.

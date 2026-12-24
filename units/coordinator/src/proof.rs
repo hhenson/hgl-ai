@@ -27,8 +27,8 @@ pub(crate) struct Proofs {
     // and other heads to be judged on their own evidence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_conflicts: BTreeSet<(u64, String)>,
-    // The EVT place that triggered each request NOTE. Its answer names the
-    // NOTE, so no copy of that answer can precede this place.
+    // The EVT place that triggered each review or signoff request NOTE. Its
+    // answer names the NOTE, so no copy of that answer can precede this place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     request_at: BTreeMap<u64, u64>,
     // EVT history read for this task, by the place each read starts after.
@@ -101,6 +101,10 @@ pub(crate) struct Seen {
     effort: Option<String>,
     account: Option<String>,
     request: Option<u64>,
+    // The request NOTE that a signoff answers. It only bounds the history to
+    // read: a signoff is still keyed by its original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoff_request: Option<u64>,
     verdict: String,
     evidence: String,
     base: Option<String>,
@@ -166,6 +170,8 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
 pub(crate) struct Objection {
     pub seq: u64,
     pub reviewer: String,
+    /// The reviewer's role, which names its stage.
+    pub role: String,
     pub model: String,
     pub summary: String,
 }
@@ -179,8 +185,22 @@ impl Seen {
                 .as_ref()
                 .map(Seat::written)
                 .unwrap_or_default(),
+            role: self.role().unwrap_or_default().to_owned(),
             model: single_line(&self.model, model_bytes),
             summary: self.evidence.clone(),
+        }
+    }
+
+    /// Its EVT place.
+    pub fn place(&self) -> u64 {
+        self.seq
+    }
+
+    /// The role of the worker that gave it.
+    pub fn role(&self) -> Option<&str> {
+        match &self.reviewer {
+            Some(Seat::Worker { role, .. }) => Some(role),
+            _ => None,
         }
     }
 
@@ -310,6 +330,7 @@ impl Seen {
             request: b["receipt_checkout"]["request"]
                 .as_u64()
                 .filter(|_| verified && !signoff),
+            signoff_request: b["request"].as_u64().filter(|_| signoff),
             verdict: text("verdict"),
             evidence: line(&text("evidence")),
             base: b["review_base"].as_str().map(str::to_owned),
@@ -321,6 +342,9 @@ pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     pub signed: bool,
+    /// A signoff at this head earns no credit, since EVT lost a place that
+    /// could hold an earlier copy.
+    pub signoff_unproved: bool,
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
@@ -343,6 +367,9 @@ impl Proofs {
             // `original` covers the whole evidence. The part kept differs
             // between exact copies once its setting has changed.
             copy.evidence.clone_from(&old.evidence);
+            // A row from before this field lacks it. `original` covers it too.
+            old.signoff_request = old.signoff_request.or(copy.signoff_request);
+            copy.signoff_request = old.signoff_request;
             let first = old.seq.min(copy.seq);
             copy.seq = old.seq;
             if old != &copy {
@@ -371,6 +398,7 @@ impl Proofs {
         let cutoff = s.revoked_before(settings)?;
         let from = s
             .request
+            .or(s.signoff_request)
             .and_then(|q| self.request_at.get(&q).copied())
             .unwrap_or(0);
         let done = self.history.get(&from);
@@ -423,6 +451,12 @@ impl Proofs {
         }
     }
 
+    /// A request NOTE went out, triggered by this EVT place.
+    pub fn requested(&mut self, seq: u64, trigger: u64) {
+        let at = self.request_at.entry(seq).or_insert(trigger);
+        *at = (*at).min(trigger);
+    }
+
     pub fn sent(
         &mut self,
         seq: u64,
@@ -432,8 +466,7 @@ impl Proofs {
         worker: &Worker,
         binding: &Binding,
     ) {
-        let at = self.request_at.entry(seq).or_insert(trigger);
-        *at = (*at).min(trigger);
+        self.requested(seq, trigger);
         let r = Request {
             visit,
             head: head.into(),
@@ -479,6 +512,9 @@ impl Proofs {
                 let history = snapshot.workers.entry(r.worker.clone()).or_default();
                 history.written.insert(r.binding.number, r.binding.clone());
                 history.current = Some(r.binding.clone());
+                // Bound in this lifetime, whatever the bridge cleared before.
+                history.cleared = false;
+                history.set_aside = false;
                 history.last_number = r.binding.number;
                 history.hosts.insert(r.binding.host.clone());
             }
@@ -612,6 +648,7 @@ impl Proofs {
         let mut last_finding = None;
         let mut earlier_finding = None;
         let mut signed_at = 0;
+        let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
         let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
@@ -655,8 +692,11 @@ impl Proofs {
             }
             // Without its history this could be a copy of a revoked original.
             // It earns no credit, but a finding still ends earlier credit.
-            let unproved = self.needs(id, s, settings).is_some();
+            let needs = self.needs(id, s, settings);
+            let here = s.head == c.head && s.seq > after;
+            let unproved = needs.is_some();
             if unproved && s.verdict != "findings" {
+                signoff_unproved |= here && s.signoff() && needs.is_some_and(|u| u.gap.is_some());
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));
@@ -667,7 +707,6 @@ impl Proofs {
             if answer.is_some_and(|key| revoked.contains(&key)) {
                 continue;
             }
-            let here = s.head == c.head && s.seq > after;
             // A verified checkout has one answer for this target, even if
             // our request or binding history cannot give that answer credit.
             if let Some(q) = s.request
@@ -792,6 +831,7 @@ impl Proofs {
             change,
             receipts,
             signed,
+            signoff_unproved,
             objections,
             open_finding,
             evidence: evidence.max(signed_at),
@@ -838,6 +878,53 @@ impl Checked<'_> {
             .max()
     }
 
+    /// The keys of the reviewers with a receipt on this PR, at any head.
+    pub fn reviewers(&self) -> BTreeSet<String> {
+        let seats = self.past.iter().filter_map(|s| s.reviewer.as_ref());
+        seats.filter_map(|seat| seat.key().ok()).collect()
+    }
+
+    /// Whether this reviewer has a receipt of this visit after that EVT place.
+    pub fn answered_after(&self, reviewer: &Seat, at: u64) -> bool {
+        let key = reviewer.key().ok();
+        self.receipts
+            .iter()
+            .any(|r| r.carry == Carry::Exact && r.seq > at && Some(&r.seat) == key.as_ref())
+    }
+
+    /// Whether this reviewer gave one of these findings under this binding.
+    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &BTreeSet<u64>) -> bool {
+        let mut mine = self.past.iter().filter(|s| findings.contains(&s.seq));
+        mine.any(|s| {
+            let request = s.request.and_then(|q| self.requests.get(&q));
+            s.reviewer.as_ref() == Some(reviewer) && request.is_some_and(|r| &r.binding == b)
+        })
+    }
+
+    /// The round in which this reviewer answers a dispute of these findings of
+    /// its own, at the head where it found them.
+    pub fn stamp_dispute(
+        &self,
+        reviewer: &Seat,
+        c: &Candidate,
+        task: &Task,
+        findings: &BTreeSet<u64>,
+    ) -> Value {
+        let mine = self
+            .past
+            .iter()
+            .filter(|s| s.reviewer.as_ref() == Some(reviewer));
+        let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
+        let disputed: Vec<_> = mine
+            .filter(|s| s.head == c.head && findings.contains(&s.seq))
+            .copied()
+            .collect();
+        match disputed.iter().max_by_key(|s| s.seq) {
+            Some(latest) => round(heads.len() + 1, latest, disputed.clone(), c, task),
+            None => json!({"round":1}),
+        }
+    }
+
     pub fn stamp(&self, reviewer: &Seat, c: &Candidate, task: &Task) -> Value {
         let mine = self
             .past
@@ -847,20 +934,22 @@ impl Checked<'_> {
         let Some(latest) = mine.max_by_key(|s| s.seq) else {
             return json!({"round":1});
         };
-        let mut findings: Vec<_> = self
-            .past
-            .iter()
-            .filter(|s| s.head == latest.head && s.verdict == "findings")
-            .collect();
-        findings.sort_by_key(|s| s.seq);
-        let findings: Vec<_> = findings
-            .iter()
-            .take(6) // note.review.v2 holds at most six.
-            .map(|s| {
-                json!({"seq":s.seq,"reviewer":s.reviewer,
-            "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})
-            })
-            .collect();
-        json!({"round":heads.len()+1,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
+        let found = self.past.iter().copied();
+        let found = found.filter(|s| s.head == latest.head && s.verdict == "findings");
+        round(heads.len() + 1, latest, found.collect(), c, task)
     }
+}
+
+/// A round after the first, with the findings that it is to check.
+fn round(n: usize, latest: &Seen, mut findings: Vec<&Seen>, c: &Candidate, task: &Task) -> Value {
+    findings.sort_by_key(|s| s.seq);
+    let findings: Vec<_> = findings
+        .iter()
+        .take(6) // note.review.v2 holds at most six.
+        .map(|s| {
+            json!({"seq":s.seq,"reviewer":s.reviewer,
+            "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})
+        })
+        .collect();
+    json!({"round":n,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
 }

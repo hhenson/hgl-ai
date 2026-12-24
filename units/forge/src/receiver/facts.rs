@@ -131,7 +131,7 @@ fn through(dir: &File) -> Result<PathBuf> {
     Ok(format!("/proc/self/fd/{fd}").into())
 }
 
-fn repository(db: &mut Database, cfg: &Config, id: u64) -> Result<PathBuf> {
+pub(super) fn repository(db: &mut Database, cfg: &Config, id: u64) -> Result<PathBuf> {
     let row: Option<Names> = db.row(&format!(
         "SELECT u.lower_name AS owner, r.lower_name AS name FROM repository r \
          JOIN user u ON u.id = r.owner_id WHERE r.id = {id};"
@@ -154,7 +154,8 @@ pub(super) fn bind(
     let version = version.context("the forge's tables have no version")?.n;
     ensure!(
         cfg.schema.contains(&version),
-        "the forge's tables are version {version}, which the settings do not allow"
+        "the forge's tables are version {version}, which the settings do not allow. Once this \
+         program is known to read them, add {version} to `schema` in [receiver]"
     );
     ensure!(
         repository(db, cfg, repo)? == dir,
@@ -195,7 +196,7 @@ pub(super) fn newest(log: &str, head: &str) -> Result<(String, i64)> {
     let last = log
         .lines()
         .next_back()
-        .context("the source branch's history is empty or expired")?;
+        .context("the source branch's history is empty or expired: push a new commit to it")?;
     ensure!(
         last.split(' ').nth(1) == Some(head),
         "the branch history does not end at the head"

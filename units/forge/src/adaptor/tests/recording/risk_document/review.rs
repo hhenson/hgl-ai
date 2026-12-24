@@ -772,7 +772,7 @@ async fn a_row_that_was_left_out_has_no_order_where_a_reference_leads_since() {
             w.items.insert(place(MORE), Item::default());
             w.item(41).moved = Some(place(MORE));
             if !read {
-                w.down.push("owner/more/issues/6/timeline?limit=50");
+                w.down.push("owner/more/issues/6/timeline?page=0");
             }
         });
         added_and_removed(&rig, MORE, 299);

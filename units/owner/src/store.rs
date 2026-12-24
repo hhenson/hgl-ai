@@ -12,6 +12,9 @@
 //! says is fixed in the pending document before the record is written, since the record then
 //! no longer shows what a correction changed.
 //!
+//! The owner's tap on a proposal is an input too, and its steps are the gate's
+//! ([`crate::gate`]).
+//!
 //! Words of the terminal are recorded on the thread of their day, and that is all: they have
 //! no event and no note.
 
@@ -25,18 +28,23 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
+    gate,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
         parse_issue,
     },
     redact::redact,
+    release::{Cut, RELEASE, Release, YES},
 };
 
 pub const RULES: &str = "doc.rules.rules";
 pub const ANSWER: &str = "evt.owner.answer";
 pub const SAID: &str = "evt.owner.said";
-const DECIDED: &str = "evt.owner.decided";
+pub const RELEASE_QUESTION: &str = "evt.release.question";
+/// The deputy's role, and its name where its section of the rules states none.
+pub(crate) const DEPUTY: &str = "deputy";
+pub(crate) const DECIDED: &str = "evt.owner.decided";
 pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
 pub const OPENED: &str = "doc.owner.opened.";
@@ -50,7 +58,7 @@ const DECISION: &str = "doc.owner.decision.";
 const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
-const NOTE: &str = "doc.owner.note.";
+pub(crate) const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
 pub const ENVELOPE_ROOM: usize = 4096;
 
@@ -71,6 +79,9 @@ pub struct Opened {
     pub by: String,
     /// The seat that its notes go to, by its parts: a written name can name two.
     pub seat: Seat,
+    /// It is the deputy's thread, whatever the rules say later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deputy: bool,
     /// The task that the notes and events of the thread name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
@@ -80,6 +91,10 @@ pub struct Opened {
     /// A thread of v2: the digest of what came in ([`crate::import`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<String>,
+    /// Unit release asked, about this version and commit. `seat` is then its name, and no
+    /// note goes there: it reads the event of the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Cut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,30 +115,40 @@ struct Dropped {
 
 /// The owner's words that a note carries: the bridge says what became of it by its id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Carried {
-    thread: String,
-    message: String,
+pub(crate) struct Carried {
+    pub thread: String,
+    pub message: String,
     /// They are the thread's answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    answer: bool,
+    pub answer: bool,
+    /// The row of the menu that the deputy is to answer with; `None`: the menu's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The proposal that passed them on: what became of the note goes there, and not on the
+    /// owner's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
 }
 
-fn encode<T: Serialize>(v: &T) -> Value {
+pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
     to_value(v).expect("a record is JSON")
 }
 
-fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
     let name = doc.name;
     serde_json::from_value(doc.value)
         .map_err(|e| HubError::Invalid(format!("{name} cannot be read: {e}")).into())
 }
 
-async fn read<T: serde::de::DeserializeOwned>(hub: &dyn Hub, name: &str) -> Result<Option<T>> {
+pub(crate) async fn read<T: serde::de::DeserializeOwned>(
+    hub: &dyn Hub,
+    name: &str,
+) -> Result<Option<T>> {
     hub.doc_get(name).await?.map(decode).transpose()
 }
 
 /// `false`: it was there.
-async fn create<T: Serialize>(hub: &dyn Hub, name: &str, value: &T) -> Result<bool> {
+pub(crate) async fn create<T: Serialize>(hub: &dyn Hub, name: &str, value: &T) -> Result<bool> {
     match hub.doc_create(name, encode(value)).await {
         Ok(_) => Ok(true),
         Err(HubError::Conflict { .. }) => Ok(false),
@@ -153,7 +178,7 @@ pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread
     Ok(Some((decode(doc)?, revision)))
 }
 
-async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
+pub(crate) async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
     Ok(opened_at(hub, id).await?.map(|(how, _)| how))
 }
 
@@ -243,6 +268,7 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             };
             if let Some(there) = &there {
                 whole.message.body.clone_from(&there.message.body);
+                whole.message.links.clone_from(&there.message.links);
             }
             if there.as_ref() == Some(&whole) {
                 break;
@@ -257,6 +283,9 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+    for p in &left.proposals {
+        gate::keep(hub, id, p).await?;
     }
     if let Some(a) = &left.answer {
         create(hub, &format!("{ANSWERED}{id}"), a).await?;
@@ -302,6 +331,29 @@ async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> 
     }
 }
 
+/// Whether the seat that sent `msg` may speak in the thread that `how` opened: in the
+/// deputy's the deputy alone answers. It is known by its role, which its bridge stamps, so
+/// also under a new name. In the thread of a release its unit alone speaks, and it speaks in
+/// no other. [`question`] also hears a seat to which a question of the deputy's thread was
+/// passed ([`gate::passed_to`]).
+fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Refused> {
+    let unit = msg.env.kind == RELEASE_QUESTION;
+    if how.is_some_and(|how| how.release.is_some() != unit) {
+        return Err(refuse(match unit {
+            true => "the thread is no question of unit release",
+            false => "in the question of a release its unit alone speaks",
+        }));
+    }
+    if how.is_none_or(|how| !how.deputy) || msg.env.role.as_deref() == Some(DEPUTY) {
+        return Ok(());
+    }
+    let from = msg.env.from_seat().map(|seat| seat.written());
+    Err(refuse(format!(
+        "in the deputy's thread the deputy alone answers, not {}",
+        from.unwrap_or_default()
+    )))
+}
+
 /// Fold `ev` into the record of its thread, once.
 pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Recorded> {
     let name = format!("{THREAD}{}", ev.thread);
@@ -330,6 +382,11 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             None => None,
         };
         let mut after = fold(base.as_ref(), ev, seat)?;
+        // It has no issue that would name its repository.
+        if let Some(how) = opened.as_ref().filter(|how| how.release.is_some()) {
+            let repo = how.about.as_ref().and_then(|about| about.repo.clone());
+            after.projects.extend(repo);
+        }
         if let (Some(base), Some(of)) = (&base, revision)
             && let Some(event) = decided(hub, ev, base, &after).await?
         {
@@ -366,6 +423,7 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
     Ok(match (kept, whole) {
         (Some(m), Some(whole)) => Some(model::Message {
             body: whole.message.body,
+            links: whole.message.links,
             ..m.clone()
         }),
         (Some(m), None) => Some(m.clone()),
@@ -376,7 +434,7 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 
 /// The body of `evt.owner.decided` for `ev`, which makes `after` of `base`; `None` where
 /// `ev` is no decision. Refused where it names a message or a decision that is not there.
-async fn decided(
+pub(crate) async fn decided(
     hub: &dyn Hub,
     ev: &Event,
     base: &Thread,
@@ -608,7 +666,8 @@ pub async fn find_projects(hub: &dyn Hub) -> Result<()> {
 
 // ---- The agents' words ----
 
-/// Record an `evt.roles.question`, whose body its contract accepts.
+/// Record an `evt.roles.question` or an `evt.release.question`, whose body its contract
+/// accepts.
 pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
     let env = &msg.env;
     let about = env.about.as_ref();
@@ -616,8 +675,29 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         .and_then(|a| a.ask.clone())
         .ok_or_else(|| refuse("it names no thread"))?;
     check_id(&thread).map_err(refuse)?;
-    let seat = env.from_seat().ok_or_else(|| refuse("it names no seat"))?;
-    let body: Body = serde_json::from_value(msg.body.clone()).map_err(|e| refuse(e.to_string()))?;
+    let seat = match env.kind == RELEASE_QUESTION {
+        true => Seat::Control {
+            name: RELEASE.into(),
+        },
+        false => env.from_seat().ok_or_else(|| refuse("it names no seat"))?,
+    };
+    let mut body: Body =
+        serde_json::from_value(msg.body.clone()).map_err(|e| refuse(e.to_string()))?;
+    if let Body::Message { model, .. } = &mut body {
+        model.clone_from(&env.model);
+    }
+    let mut release = None;
+    if let Body::Ask(ask) = &mut body
+        && env.kind == RELEASE_QUESTION
+    {
+        let asked = Release::of(&msg.body, ask)?;
+        // Its parts come first: the record cuts a long text at its end.
+        ask.context = match ask.context.trim() {
+            "" => asked.text(),
+            given => format!("{}\n\n{given}", asked.text()),
+        };
+        release = Some(asked.cut);
+    }
     let ev = Event {
         thread,
         id: env.id.clone(),
@@ -631,14 +711,30 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         let how = Opened {
             by: ev.id.clone(),
             seat,
+            deputy: env.role.as_deref() == Some(DEPUTY),
             about: task(about),
             ask: Some(ask.clone()),
             import: None,
+            release,
         };
         if !create(hub, &format!("{OPENED}{}", ev.thread), &how).await?
-            && opened(hub, &ev.thread).await?.map(|o| o.by).as_ref() != Some(&ev.id)
+            && let Some(there) = opened(hub, &ev.thread).await?
+            && there.by != ev.id
         {
-            return Err(refuse(format!("thread {} exists", ev.thread)).into());
+            // Unit release asks again after a restart, under the same thread.
+            let same = how.release.is_some() && there.release == how.release;
+            return match thread_doc(hub, &ev.thread).await? {
+                Some((t, _)) if same && (t.is_open() || t.answer.is_some()) => Ok(()),
+                _ => Err(refuse(format!("thread {} exists", ev.thread)).into()),
+            };
+        }
+    }
+    let how = opened(hub, &ev.thread).await?;
+    if let Err(why) = may_speak(how.as_ref(), msg) {
+        // In no thread but the deputy's: a release's stays its unit's alone.
+        let deputys = how.is_some_and(|how| how.deputy);
+        if !deputys || !gate::passed_to(hub, &ev.thread, msg).await? {
+            return Err(why.into());
         }
     }
     record(hub, &ev, limits).await.map(|_| ())
@@ -646,25 +742,59 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
 
 // ---- The owner's words ----
 
-/// The control seat of the rules that a conversation goes to: the one that is asked for,
-/// where its role is the controller's or the architect's, or else the controller's.
-pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<Seat> {
+/// The deputy's name in the rules `rules`; `None` where they have no deputy.
+pub(crate) fn deputy_name(rules: &Value) -> Option<&str> {
+    let deputy = rules.get("deputy")?;
+    Some(deputy["name"].as_str().unwrap_or(DEPUTY))
+}
+
+/// The seat that the notes of a thread go to: the one that it was opened with, or the deputy
+/// under the name that it has now.
+async fn seat_now(hub: &dyn Hub, how: &Opened) -> Result<Seat> {
+    if how.deputy
+        && let Some(rules) = hub.doc_get(RULES).await?
+        && let Some(name) = deputy_name(&rules.value)
+    {
+        return Ok(Seat::Control { name: name.into() });
+    }
+    Ok(how.seat.clone())
+}
+
+/// The roles of `seat` in the rules that the owner can talk to.
+const ADDRESSED: [&str; 3] = ["controller", "architect", "designer"];
+
+/// The control seat that a conversation goes to, and whether it is the deputy. The one that
+/// is asked for: the deputy, or one whose role is of [`ADDRESSED`]. With none asked for the
+/// deputy, or the controller's where the rules have no section `deputy`.
+pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<(Seat, bool)> {
     let rules = hub.doc_get(RULES).await?;
     let rules = rules.ok_or_else(|| refuse("the rules are not there, so no seat is known"))?;
+    if let Some(name) =
+        deputy_name(&rules.value).filter(|name| wanted.is_none_or(|wanted| wanted == *name))
+    {
+        return Ok((Seat::Control { name: name.into() }, true));
+    }
     let rows = rules.value["seat"].as_array().cloned().unwrap_or_default();
     let found = rows.iter().find(|row| match wanted {
-        Some(name) => {
-            row["name"] == name && (row["role"] == "controller" || row["role"] == "architect")
-        }
+        Some(name) => row["name"] == name && ADDRESSED.iter().any(|role| row["role"] == *role),
         None => row["role"] == "controller",
     });
     match found.and_then(|row| row["name"].as_str()) {
-        Some(name) => Ok(Seat::Control { name: name.into() }),
-        None if wanted.is_some() => {
-            Err(refuse("conversations address the controller or architect").into())
-        }
+        Some(name) => Ok((Seat::Control { name: name.into() }, false)),
+        None if wanted.is_some() => Err(refuse(
+            "conversations address the deputy, the controller, the architect or a designer",
+        )
+        .into()),
         None => Err(refuse("the rules have no controller seat").into()),
     }
+}
+
+/// The rows of the deputy's menu of models by their names; none where there is no deputy.
+async fn menu(hub: &dyn Hub) -> Result<Vec<String>> {
+    let rules = hub.doc_get(RULES).await?;
+    let models = rules.and_then(|r| r.value["deputy"]["models"].as_object().cloned());
+    let models = models.unwrap_or_default().into_iter();
+    Ok(models.map(|(name, _)| name).collect())
 }
 
 /// The id of the conversation that `by` opens, and whether it is opened.
@@ -690,6 +820,9 @@ struct Input {
 
 async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let bad = |e: serde_json::Error| refuse(e.to_string());
+    if msg.body["type"] == "act" {
+        return Err(refuse("the plain button of a page is not taken here yet").into());
+    }
     let body: Body = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     let mut signed: Signed = serde_json::from_value(msg.body.clone()).map_err(bad)?;
     signed.via = match msg.env.sender.as_str() {
@@ -698,6 +831,15 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         OPERATOR => Some(Via::Terminal),
         _ => None,
     };
+    // v1 has no such field, so there it is one that nobody knows.
+    if msg.env.v > 1
+        && let Some(session) = msg.body["session"].as_str()
+    {
+        if signed.via != Some(Via::Page) {
+            return Err(refuse("only the page has a session that a passkey opened").into());
+        }
+        signed.session = Some(session.to_owned());
+    }
     // The hub lets the faces and the operator alone ask. The operator only relays, and a
     // face has the owner before it.
     match (msg.env.sender == OPERATOR, signed.relayed) {
@@ -707,6 +849,9 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         (false, true) => return Err(refuse("only the operator relays the owner's words").into()),
         _ => {}
     }
+    if matches!(body, Body::Accept { .. }) {
+        gate::proved(msg)?;
+    }
     let id = &msg.env.id;
     let mut sender = Sender::Owner(signed.clone());
     let (thread, opening) = match &body {
@@ -714,9 +859,11 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
             (thread, true) => (thread, None),
             (thread, false) => {
                 let about = issue.as_deref().and_then(parse_issue);
+                let (seat, deputy) = conversation_seat(hub, seat.as_deref()).await?;
                 let how = Opened {
                     by: id.clone(),
-                    seat: conversation_seat(hub, seat.as_deref()).await?,
+                    seat,
+                    deputy,
                     about: about.map(|(repo, issue)| About {
                         repo: Some(repo),
                         issue: Some(issue),
@@ -724,6 +871,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                     }),
                     ask: None,
                     import: None,
+                    release: None,
                 };
                 (thread, Some(how))
             }
@@ -743,9 +891,11 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                 seat: Seat::Control {
                     name: OPERATOR.into(),
                 },
+                deputy: false,
                 about: None,
                 ask: None,
                 import: None,
+                release: None,
             };
             (thread, (!there).then_some(how))
         }
@@ -795,9 +945,36 @@ fn fitting(
     }
 }
 
-/// Whether the input can be taken, before anything is written: the fold, what a decision
-/// names, and the note's size (v2's `owner_event`).
+/// Whether the thread that `how` opened takes these words of the owner. A release's question
+/// takes a yes from the page alone, in a session that a passkey opened: with any other it would
+/// be answered, and nothing would go out. It takes no message, which nobody would be told of.
+fn may_answer(how: &Opened, i: &Input) -> std::result::Result<(), Refused> {
+    let Some(cut) = &how.release else {
+        return Ok(());
+    };
+    match &i.ev.body {
+        Body::Answer {
+            choice: Choice::Option,
+            option: Some(option),
+            ..
+        } if option == YES && i.signed.session.is_none() => Err(refuse(format!(
+            "a yes to release {} counts only from the console's page, signed in with a passkey: \
+             the question stays open, tap it there",
+            cut.version
+        ))),
+        Body::OwnerMessage { .. } => Err(refuse(
+            "unit release asks this and reads no message: answer it, or start a conversation",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the input can be taken, before anything is written: the fold, who may answer, the
+/// model, what a decision names, and the note's size (v2's `owner_event`).
 async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
+    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
+        return gate::may_tap(hub, &i.ev.thread, proposal, &i.ev.id).await;
+    }
     let old = thread_doc(hub, &i.ev.thread).await?.map(|(t, _)| t);
     if let Some(t) = &old
         && has(hub, t, &i.ev.id).await?
@@ -817,6 +994,19 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
     };
     let seat = opened.as_ref().map(|o| o.seat.written());
     let next = fold(old.as_ref(), &i.ev, seat.as_deref().unwrap_or_default())?;
+    if let Some(how) = &opened {
+        may_answer(how, i)?;
+    }
+    if let Some(model) = i.ev.body.model() {
+        let rows = menu(hub).await?;
+        if !rows.iter().any(|row| row == model) {
+            let why = match rows.is_empty() {
+                true => "the rules have no menu of models".to_owned(),
+                false => format!("the menu has {}", rows.join(", ")),
+            };
+            return Err(refuse(format!("no model {model:?}: {why}")).into());
+        }
+    }
     if let Some(old) = &old {
         decided(hub, &i.ev, old, &next).await?;
     }
@@ -937,6 +1127,20 @@ async fn finish(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> 
 async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
     let i = input(hub, msg).await?;
     let thread = i.ev.thread.clone();
+    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
+        let user = i.signed.user.clone().filter(|user| !user.is_empty());
+        let tap = gate::Tap {
+            request: i.ev.id.clone(),
+            user,
+            accept: matches!(i.ev.body, Body::Accept { .. }),
+        };
+        let repeated = gate::tap(hub, &thread, proposal, &tap, limits).await?;
+        return Ok(Taken {
+            thread,
+            repeated,
+            decision: None,
+        });
+    }
     if let Some(how) = &i.opening
         && !create(hub, &format!("{OPENED}{thread}"), how).await?
         && opened(hub, &thread).await?.map(|o| o.by).as_ref() != Some(&how.by)
@@ -959,15 +1163,28 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
     let Some((kind, body)) = event_body(&i, &recorded.after) else {
         return Ok(taken);
     };
-    // Before the event, and so before its note: what becomes of the note finds the words.
     let event = derived("event", &i.ev.id);
+    // The message's choice, or else the thread's. The menu can have lost the row since: then
+    // its default answers.
+    let chosen = i.ev.body.model().or(recorded.after.model.as_deref());
+    let model = match chosen {
+        Some(row) if kind == SAID && how.as_ref().is_some_and(|how| how.deputy) => {
+            menu(hub).await?.into_iter().find(|there| there == row)
+        }
+        _ => None,
+    };
+    // Before the event, and so before its note: what becomes of the note finds the words.
     let carried = Carried {
         thread: taken.thread.clone(),
         message: i.ev.id.clone(),
         answer: kind == ANSWER,
+        model,
+        proposal: None,
     };
     let note = derived("note", &event);
-    create(hub, &format!("{NOTE}{note}"), &carried).await?;
+    if how.as_ref().is_none_or(|how| how.release.is_none()) {
+        create(hub, &format!("{NOTE}{note}"), &carried).await?;
+    }
     let mut draft = Draft::new(kind, body).id(event);
     if let Some(about) = how.and_then(|o| o.about) {
         draft = draft.about(about);
@@ -978,7 +1195,7 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
 }
 
 /// The record's `seq`: its place in the events' stream once the owner's event has one.
-async fn placed(hub: &dyn Hub, id: &str, seq: u64) -> Result<()> {
+pub(crate) async fn placed(hub: &dyn Hub, id: &str, seq: u64) -> Result<()> {
     while let Some((mut t, revision)) = thread_doc(hub, id).await? {
         if t.seq >= seq {
             break;
@@ -1017,9 +1234,10 @@ fn event_body(i: &Input, t: &Thread) -> Option<(&'static str, Value)> {
             set("option", taken);
             set("text", (*choice == Choice::Other).then_some(text.as_str()));
             set("note", Some(note));
+            set("session", i.signed.session.as_deref());
             ANSWER
         }
-        Body::OwnerMessage { body } => {
+        Body::OwnerMessage { body, .. } => {
             set("type", Some("owner_message"));
             set("body", Some(body));
             SAID
@@ -1042,13 +1260,17 @@ fn event_body(i: &Input, t: &Thread) -> Option<(&'static str, Value)> {
     Some((kind, b))
 }
 
-/// Send the note that carries the unit's own event `msg` to the thread's seat.
+/// Send the note that carries the unit's own event `msg` to the thread's seat. Unit release
+/// reads the event itself.
 pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
     let invalid = |why: String| Error::Hub(HubError::Invalid(why));
     let id = msg.body["id"].as_str().unwrap_or_default();
     let (Some((t, _)), Some(how)) = (thread_doc(hub, id).await?, opened(hub, id).await?) else {
         return Err(invalid(format!("there is no thread {id}")));
     };
+    if how.release.is_some() {
+        return Ok(());
+    }
     let mut t = with_question(t, Some(&how));
     let body: Body =
         serde_json::from_value(msg.body.clone()).map_err(|e| invalid(e.to_string()))?;
@@ -1091,17 +1313,28 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
     if let Some(by) = &signed.handle {
         note["by"] = json!(by);
     }
+    let id = derived("note", &msg.env.id);
+    if !answer {
+        note["thread"] = json!(t.id);
+        // It is written before the event.
+        if let Some(carried) = read::<Carried>(hub, &format!("{NOTE}{id}")).await? {
+            note["message"] = json!(carried.message);
+            if let Some(model) = carried.model {
+                note["model"] = json!(model);
+            }
+        }
+    }
     let mut about = how.about.clone();
     if answer {
         // The asker's bridge ends its wait by it.
         about.get_or_insert_default().ask = Some(t.id.clone());
     }
     let kind = if answer { "note.answer" } else { "note.said" };
-    let mut draft = Draft::new(kind, note).id(derived("note", &msg.env.id));
+    let mut draft = Draft::new(kind, note).id(id);
     if let Some(about) = about {
         draft = draft.about(about);
     }
-    hub.send_note_to(&how.seat, draft).await?;
+    hub.send_note_to(&seat_now(hub, &how).await?, draft).await?;
     Ok(())
 }
 
@@ -1137,6 +1370,10 @@ pub async fn ended(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let Some(carried) = read::<Carried>(hub, &format!("{NOTE}{note}")).await? else {
         return Ok(());
     };
+    if let Some(proposal) = &carried.proposal {
+        let at = utc_stamp(msg.env.time);
+        return gate::note_ended(hub, &carried.thread, proposal, &fate, &at).await;
+    }
     while !mark(hub, &carried, &fate).await? {}
     Ok(())
 }
@@ -1181,7 +1418,7 @@ async fn mark(hub: &dyn Hub, of: &Carried, fate: &Fate) -> Result<bool> {
 }
 
 /// `false`: another write was first.
-fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
+pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
     match done {
         Ok(_) => Ok(true),
         Err(HubError::Conflict { .. }) => Ok(false),
@@ -1244,6 +1481,8 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
         .sort_by(|a, b| (&a.at, &a.id).cmp(&(&b.at, &b.id)));
     t.changes
         .sort_by_key(|c| (c.at.clone(), c.revision, c.id.clone()));
+    // Of one second, those that the record has dropped came first.
+    t.proposals.sort_by(|a, b| a.at.cmp(&b.at));
     Ok(Some(t))
 }
 
@@ -1262,7 +1501,10 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
             .iter_mut()
             .find(|m| id.is_some() && m.id.as_ref() == id);
         match (kept, whole.n) {
-            (Some(m), _) => m.body = whole.message.body,
+            (Some(m), _) => {
+                m.body = whole.message.body;
+                m.links = whole.message.links;
+            }
             (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),
             // Of an event that was refused in the end.
             _ => {}
@@ -1283,6 +1525,7 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         let there = there.filter(|c| t.changes.iter().all(|kept| kept.id != c.id));
         t.changes.extend(there);
     }
+    gate::whole(hub, &mut t).await?;
     dropped.sort_by_key(|(n, _)| *n);
     t.older -= dropped.len() as u64;
     let kept = std::mem::take(&mut t.messages);
@@ -1329,6 +1572,7 @@ mod tests {
             day: None,
             decisions: vec![],
             changes: vec![],
+            proposals: vec![],
             seq: 1,
             older: 0,
             cut: false,

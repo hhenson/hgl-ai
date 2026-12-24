@@ -2,3 +2,8 @@
 # req.release.health and req.release.override are in contracts/common/hub.toml.
 unit = "release"
 identity = "release"
+
+[[request]]
+name = "req.release.run"
+senders = ["operator"]
+note = "Nothing is published by it. The owner's yes comes by evt.owner.answer."

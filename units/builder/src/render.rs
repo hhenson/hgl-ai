@@ -258,6 +258,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(c) = st.cpu_ms {
             let _ = write!(line, " cpu {}", ms(c));
         }
+        if let Some(reserved) = st.reserved_bytes {
+            let _ = write!(line, " reserved {}", size(reserved));
+        }
         match (st.peak_bytes, st.cap_bytes) {
             (Some(p), Some(c)) => {
                 let _ = write!(line, " peak {}/{}", size(p), size(c));

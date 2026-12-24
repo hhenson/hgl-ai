@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings, step, why};
+use hgl_ai_coordinator::{Dispatch, Live, Settings, one_more, step, why};
 use hgl_ai_kit::{
     Service, UtcClock, command,
     hub::nats::NatsHub,
@@ -37,6 +37,16 @@ impl command::Command for Coordinator {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if let Some(asked) = one_more::asked(ctx)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    // A turn has its relay, and may have no host file.
+                    let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
+                    one_more::send(hub.as_ref(), asked).await
+                });
+        }
         let step = step::asked(ctx)?;
         let asked = match step {
             Some(_) => None,
@@ -78,12 +88,13 @@ async fn serve(path: PathBuf) -> Result<()> {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
-        tuning: Live::at(path),
+        tuning: Live::at(path.clone()),
     };
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path)) => match never {},
         watched = hgl_ai_coordinator::watch(hub) => {
             watched?;
             anyhow::bail!("the wait watch ended");

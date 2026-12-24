@@ -1,5 +1,8 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
+use super::{
+    Delivery, ForgejoForge, Ingress, decisions, find, landings, live, receipts, record, risk, sync,
+    sync::Origin, tiers, write,
+};
 use crate::{
     Error, MAX_JSON, Result,
     fact::{Event, ForgeFact},
@@ -20,11 +23,16 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
+        checks.push(self.0.rows.followed().check());
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
+        checks.push(self.0.decisions.check());
+        checks.push(self.0.writes.check());
+        checks.push(self.0.receipts.check());
+        checks.push(self.0.find.check());
         checks
     }
 
@@ -36,10 +44,25 @@ impl Unit for Reader {
         if msg.env.kind == landings::SUBJECT {
             return landings::handle(&self.0, hub, msg).await;
         }
+        if [decisions::DECIDED, decisions::ANSWER].contains(&msg.env.kind.as_str()) {
+            return decisions::handle(&self.0, hub, msg).await;
+        }
+        if msg.env.kind == receipts::SUBJECT {
+            return receipts::handle(&self.0, hub, msg).await;
+        }
         super::ready::handle(&self.0, hub, msg).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind == find::REQUEST {
+            return self.0.find.answer(ctx.hub.clock().as_ref(), msg).await;
+        }
+        if msg.env.kind == live::REQUEST {
+            return live::answer(&self.0, ctx.hub.as_ref(), msg).await;
+        }
+        if msg.env.kind == write::KIND {
+            return write::answer(&self.0, ctx.hub.as_ref(), msg).await;
+        }
         if risk::Kind::of(&msg.env.kind).is_none() {
             return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
         }
@@ -79,13 +102,31 @@ impl Unit for Reader {
                 }
                 done
             }
-            Err(_) => false,
+            Err(status) => {
+                return WayOutcome::Refused(format!(
+                    "could not read {}#{number} on the forge or state it: {}. Repair what the \
+                     health check names and ask again with a new request",
+                    repo.repo,
+                    cause(status)
+                ));
+            }
         };
         if done {
             WayOutcome::Done(Changed::default())
         } else {
             WayOutcome::Refused("could not read or publish the forge record".into())
         }
+    }
+}
+
+/// Why an explicit read did not end, for the operator.
+fn cause(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::LOCKED => "an unskip of it has yet to finish",
+        StatusCode::PAYLOAD_TOO_LARGE => "it is larger than a message of the hub: shorten it there",
+        sync::NO_PUSH => "the activity feed has no push of its branch",
+        StatusCode::BAD_GATEWAY => "the forge gave no usable answer",
+        _ => "its record on the hub is not usable",
     }
 }
 
@@ -457,7 +498,8 @@ impl Ingress {
             return Err(fail);
         }
         let pull = issue["pull_request"].is_object();
-        let (item, kind) = if pull {
+        let comments = issue["comments"].clone();
+        let (mut item, kind) = if pull {
             (
                 self.live_pull(hub, repo, number).await?,
                 Delivery::PullRequest,
@@ -485,6 +527,8 @@ impl Ingress {
                 .ok_or(fail)?;
             return Ok((vec![merged], Value::Null));
         }
+        // The issue's row counts the comments of a pull request too.
+        item["comments"] = comments;
         let mut payload = json!({"action":action,"number":number,"repository":{"full_name":repo.full(&repo.repo)}});
         payload[if pull { "pull_request" } else { "issue" }] = item;
         let mut facts = self
@@ -540,6 +584,18 @@ impl Ingress {
         if matches!(payload["action"].as_str(), Some("opened" | "reopened"))
             && matches!(kind, Delivery::Issue | Delivery::PullRequest)
         {
+            // Before the labels, which can start the work on the issue.
+            match self.comments(repo, kind, payload, subscriptions).await {
+                Ok(comments) => facts.extend(comments),
+                // The forge need not send this delivery again. Record it, and
+                // read the item again for its comments.
+                Err(_) if subscriptions.is_some() => {
+                    let number = kind.number(payload)?;
+                    tracing::warn!(repo=%repo.repo, number, "deferring the comments");
+                    self.defer(repo, number);
+                }
+                Err(status) => return Err(status),
+            }
             let label = if matches!(kind, Delivery::Issue) {
                 Delivery::IssueLabel
             } else {
@@ -551,6 +607,39 @@ impl Ingress {
         }
         super::threads::observe(self, repo, kind, payload, &observed.reviews, &mut facts).await?;
         Ok(facts)
+    }
+
+    // The comments that the item has already, oldest first (hgl-ai#4079). A
+    // webhook brings each later one, so only a read or a reopening asks for
+    // them: a closed item is in no scan. Inline review comments are not listed.
+    async fn comments(
+        &self,
+        repo: &ForgejoForge,
+        kind: Delivery,
+        payload: &Value,
+        subscriptions: Option<&[String]>,
+    ) -> std::result::Result<Vec<Event>, StatusCode> {
+        let fail = StatusCode::BAD_GATEWAY;
+        let pull = matches!(kind, Delivery::PullRequest);
+        let item = &payload[if pull { "pull_request" } else { "issue" }];
+        let wanted = subscriptions.is_none_or(|subs| {
+            payload["action"] == "reopened" && Delivery::Comment { pull }.in_scope(None, subs)
+        });
+        // Forgejo always gives the count.
+        if !wanted || item["comments"].as_u64().is_none_or(|count| count == 0) {
+            return Ok(vec![]);
+        }
+        let number = kind.number(payload)?;
+        let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
+        let path = format!("{api}/issues/{number}/comments");
+        let mut rows = repo.list("issue comments", &path).await.map_err(|_| fail)?;
+        rows.sort_by_key(|row| row["id"].as_u64());
+        let mut events = Vec::new();
+        for row in &rows {
+            let found = super::normalize::existing_comment(repo, number, pull, row);
+            events.extend(found.map_err(|_| fail)?);
+        }
+        Ok(events)
     }
 
     // All callers hold the PR lock. Save the live head before timeline,

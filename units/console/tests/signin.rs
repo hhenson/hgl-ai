@@ -368,6 +368,43 @@ async fn an_earlier_cookie_set_again_hides_no_sign_in() {
     }
 }
 
+/// It can do the same with the cookies of a sign-in that was begun and left (hgl-ai#4100).
+#[tokio::test]
+async fn the_cookies_of_an_earlier_start_stop_no_sign_in() {
+    let (_p, _h, base) = setup().await;
+    let (_, mut device) = signed_in(&base).await;
+    let mut b = Browser::new(&base);
+    b.get("/auth/github").await;
+    let start = "/auth/passkey/login/start";
+    b.post_json(start, &serde_json::json!({})).await;
+    let (flow, login) = (&b.jar["hgl_v3_flow"], &b.jar["hgl_v3_login"]);
+    let earlier = format!("hgl_v3_flow={flow}; hgl_v3_login={login}; ");
+    // Sent before the console's own, as with a longer path.
+    b.others = earlier.into_bytes();
+
+    assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+    assert_eq!(github(&mut b, "good-hhenson").await.status(), 200);
+    let r = google(&mut b, "owner@example.com", "").await;
+    assert_eq!(r.status(), 200);
+    let r = b.get("/auth/apple").await;
+    let q = query(r.headers()["location"].to_str().unwrap());
+    let code = format!("good:relay@privaterelay.example.com:{}", q["nonce"]);
+    let form = [("code", code.as_str()), ("state", q["state"].as_str())];
+    let r = b.post_form("/auth/apple/callback", &form, None).await;
+    assert_eq!(r.status(), 200);
+
+    // Alone they finish none that began later.
+    let r = b.post_json(start, &serde_json::json!({})).await;
+    let (ask, started) = challenge(r).await;
+    use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+    let answer = device.do_authentication(origin_url(), ask).unwrap();
+    let answer = serde_json::json!({ "started": started, "credential": answer });
+    b.jar.remove("hgl_v3_login");
+    let r = b.post_json("/auth/passkey/login/finish", &answer).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("expired"));
+}
+
 /// The page may have v2's host name, so v2's cookies reach it (hgl-ai#3931). They get into no
 /// answer, no request to a provider, no file and no log, whatever its level.
 #[tokio::test]
@@ -385,7 +422,7 @@ async fn the_cookies_of_other_services_go_nowhere() {
     let (p, h, base) = setup().await;
     let mut b = Browser::new(&base);
     // One is not ASCII, which must not hide the console's own.
-    b.others = b"hgl_session=STRANGE; hgl_flow=STRANGE; caf\xe9=STRANGE\xe9; ";
+    b.others = b"hgl_session=STRANGE; hgl_flow=STRANGE; caf\xe9=STRANGE\xe9; ".to_vec();
     let mut device = SoftPasskey::new(true);
     let mut answers = vec![
         github(&mut b, "good-hhenson").await,
@@ -415,7 +452,13 @@ async fn the_cookies_of_other_services_go_nowhere() {
         answers.push(b.post_json(path, &nothing).await);
     }
     let not_us = b.http.get(&base).header("host", "other.example");
-    answers.push(not_us.header("cookie", b.others).send().await.unwrap());
+    answers.push(
+        not_us
+            .header("cookie", b.others.clone())
+            .send()
+            .await
+            .unwrap(),
+    );
     assert_eq!(answers.last().unwrap().status(), 421);
     let form = [("code", "a"), ("state", "b")];
     answers.push(b.post_form("/auth/apple/callback", &form, None).await);
@@ -536,8 +579,9 @@ async fn a_passkeys_answer_made_on_another_port_is_refused() {
     let mut b = Browser::new(&base);
     let start = "/auth/passkey/login/start";
     let r = b.post_json(start, &serde_json::json!({})).await;
-    let ask: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
-    let answer = serde_json::to_value(device.do_authentication(there(), ask).unwrap()).unwrap();
+    let (ask, started) = challenge(r).await;
+    let answer = device.do_authentication(there(), ask).unwrap();
+    let answer = serde_json::json!({ "started": started, "credential": answer });
     let r = b.post_json("/auth/passkey/login/finish", &answer).await;
     assert_eq!(r.status(), 400);
     assert!(r.text().await.unwrap().contains("not accepted"));
@@ -572,13 +616,12 @@ async fn a_passkey_of_the_same_host_on_another_port_signs_in() {
     let r = b
         .post_json_from(start, &serde_json::json!({}), origin)
         .await;
-    let rcr: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
+    let (rcr, started) = challenge(r).await;
     use webauthn_authenticator_rs::WebauthnAuthenticator as _;
     let at = webauthn_rs::prelude::Url::parse(origin).unwrap();
     let cred = key.do_authentication(at, rcr).unwrap();
-    let r = b
-        .post_json_from(finish, &serde_json::to_value(&cred).unwrap(), origin)
-        .await;
+    let answer = serde_json::json!({ "started": started, "credential": cred });
+    let r = b.post_json_from(finish, &answer, origin).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 }
 
@@ -676,12 +719,15 @@ async fn refusals() {
         ))
         .await;
     assert_eq!(r.status(), 400);
-    let r = b
-        .get(&format!(
-            "/auth/github/callback?code=good-hhenson&state={state}"
-        ))
-        .await;
-    assert_eq!(r.status(), 400, "the flow was spent by the first attempt");
+    // Which does not end it for the browser that started it. That one uses it once.
+    for status in [200, 400] {
+        let r = b
+            .get(&format!(
+                "/auth/github/callback?code=good-hhenson&state={state}"
+            ))
+            .await;
+        assert_eq!(r.status(), status);
+    }
     let r = b
         .get("/auth/github/callback?code=good-hhenson&state=forged")
         .await;

@@ -14,8 +14,10 @@ mod overrides;
 mod planned;
 mod progress;
 mod rehearsals;
+mod reopened;
 mod replay;
 mod requests;
+mod reserve;
 mod sdk;
 mod stated;
 mod stop;
@@ -237,7 +239,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     // operation is available, even during restart and task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
-            "host":"test-a", "root":dir.path(), "contracts":e.roots()[0],
+            "host":"test-a", "root":dir.path(),
             "tree":dir.path().join("unavailable")
         }))
         .unwrap();
@@ -339,7 +341,8 @@ async fn committed_fresh_survives_failed_creation_in_service_and_recovery() {
         let mut other = ov.clone();
         other["env"]["id"] = "another-fresh".into();
         let rejected = ask(&mut p, &mut service, "override.tester.v2", &other).await;
-        assert_eq!(rejected, Reply::refused("already replaced"));
+        let why = rejected.reason.unwrap();
+        assert!(why.starts_with("already replaced by "), "{why}");
         // No other request can take the committed id while create is pending.
         let mut collision = fixture(&p, "req.tester.run.v1", "custom-nightly.json");
         collision["body"]["repo"] = "demo".into();

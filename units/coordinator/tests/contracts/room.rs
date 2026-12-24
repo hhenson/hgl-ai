@@ -58,6 +58,14 @@ fn parked(p: &Player) -> usize {
     sent.filter(|m| m.body["action"] == "park").count()
 }
 
+/// What each park says that its task waits for, in order.
+pub(super) fn waits_for(p: &Player) -> Vec<Value> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["action"] == "park")
+        .map(|m| m.body["for"].clone())
+        .collect()
+}
+
 /// N is 1: the first task has its worker, and two more were refused.
 pub(super) async fn full() -> (Player, UnitToml, Ctx, Message) {
     full_with("hgl-ai").await
@@ -77,6 +85,7 @@ pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
         assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
     }
     assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
+    assert_eq!(waits_for(&p), ["room", "room"]);
     assert!(answering.findings().is_empty());
     (p, unit, ctx, m)
 }
@@ -103,6 +112,12 @@ pub(super) async fn roomy(p: &Player, n: u64) {
 async fn an_end_admits_the_task_that_has_waited_longest() {
     for landed in [true, false] {
         let (mut p, unit, ctx, m) = full().await;
+        // `coordinator why` shows this reason, with the task that has the place.
+        let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+        for park in sent.filter(|m| m.body["action"] == "park") {
+            let why = park.body["reason"].as_str().unwrap();
+            assert!(why.contains("tasks in hand: 1 of 1 (hgl-ai#2385)"), "{why}");
+        }
         let answering = p.answer_requests(&unit).await;
         let end = end(&m, 9, landed);
         assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
@@ -124,6 +139,101 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The owner's rule of 2026-12-24 (#4401). The bridge starts the turn of the
+/// answer by itself, so the task is in hand again at once.
+#[tokio::test]
+async fn a_task_that_waits_for_the_owner_lends_its_place_until_the_answer() {
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut binding = bind_requests(&p)[0].body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding],
+        "asks":[{"id":"q-0123abcd","kind":"question"}]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+    // The turn that asked is over.
+    let mut over = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    over["body"]["seat"] = worker;
+    over["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    over["env"]["about"] = over["body"]["task"].clone();
+    let over = serde_json::to_vec(&over).unwrap();
+    let over = Message::decode(&over, Place::new("EVT", 9)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &over).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 77]);
+    }
+
+    // The answer is there. The first task works again beside the second.
+    let running = example("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d["asks"] = json!([]);
+        d["turn"] = running["turn"].clone();
+    })
+    .await;
+    // So the end of the second makes no room for the third.
+    let mut second = end(&m, 12, false);
+    second.body["number"] = json!(77);
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77]);
+    // Neither is lost: the first still ends, and the third then starts.
+    let first = end(&m, 13, false);
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert!(answering.findings().is_empty());
+}
+
+/// The first refusal says `room`, which keeps the task from the owner. Once
+/// that is not what it waits for, it must say so (#3886).
+#[tokio::test]
+async fn a_waiting_task_says_once_that_it_needs_the_owner_now() {
+    let (mut p, unit, ctx, _) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(0);
+        }
+    })
+    .await;
+    let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let e = serde_json::to_vec(&e).unwrap();
+    for seq in [10, 10, 11] {
+        let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        changed.env.id = format!("rules-{seq}");
+        assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        assert_eq!(waits_for(&p), ["room", "room", "owner", "owner"], "{seq}");
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Other rules can change what a task waits for while N stays full.
+#[tokio::test]
+async fn a_full_n_does_not_keep_an_old_word() {
+    let (mut p, unit, ctx, _) = full().await;
+    let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let e = serde_json::to_vec(&e).unwrap();
+    let mut want = vec!["room", "room"];
+    for (seq, workers, word) in [(10, 0, "owner"), (11, 9, "room"), (12, 9, "")] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+                a["workers"] = json!(workers);
+            }
+        })
+        .await;
+        if !word.is_empty() {
+            want.extend([word, word]);
+        }
+        let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        changed.env.id = format!("rules-{seq}");
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(waits_for(&p), want, "{seq}");
+        }
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -179,6 +289,8 @@ async fn a_bridge_that_refuses_the_freed_room_leaves_it_to_the_next_task() {
     assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
     // Both were tried and each refusal is on record.
     assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 4));
+    // The bridge's reason is a text, so its parks state no word.
+    assert_eq!(waits_for(&p)[2..], [Value::Null, Value::Null]);
     drop(answering);
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
     let _answering = p.answer_requests(&unit).await;
@@ -302,4 +414,277 @@ async fn a_cut_before_a_refusal_is_on_record_asks_for_no_second_bind() {
     let next = end(&m, 10, true);
     assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77]);
+}
+
+/// The first of two tasks gets a worker whose bridge is silent (#4239).
+#[tokio::test]
+async fn a_silent_bridge_holds_back_only_the_task_that_it_was_asked_for() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx, m) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+    })
+    .await;
+    let binds = || {
+        let mut all = bind_requests(&p);
+        all.retain(|b| b.body["worker"]["issue"] == 77);
+        all
+    };
+    let first = end(&m, 9, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &first, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    let why = "hgl-ai#77: the bridge of host-a did not answer the bind of impl";
+    assert!(detail.contains(why), "{detail}");
+
+    // Later room asks no second time before the bind is due.
+    let next = end(&m, 10, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &next, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds().len(), 1);
+
+    // Still silent when it is due, and then back.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &due, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!((binds().len(), assigned(&p).len()), (2, 2));
+    assert_eq!(open_binds(&ctx).await.0, Level::Warn);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    let asked = binds();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|b| b.body == asked[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A new label's own bind has no answer. The next label is served.
+#[tokio::test]
+async fn a_label_whose_bind_has_no_answer_is_done_and_the_next_task_starts() {
+    let (p, _, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for m in [&m, &other] {
+        assert_eq!(
+            with_silence(dispatch(), &p, &ctx, m, "host-a").await,
+            Handled::Done
+        );
+    }
+    assert_eq!(assigned(&p), [77]);
+}
+
+/// The event is delivered again after the wake for its bind went out.
+#[tokio::test]
+async fn an_event_that_comes_again_leaves_its_bind_a_wake_for_the_next_try() {
+    let (p, unit, ctx, m) = setup().await;
+    let outcome = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let early = binds_due(&p, &ctx, 1).await.remove(0);
+    // The second delivery asks before that wake is read, which then asks nothing.
+    for m in [&m, &early] {
+        let outcome = with_silence(dispatch(), &p, &ctx, m, "host-a").await;
+        assert_eq!(outcome, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), 2);
+    }
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    assert_eq!(due.body["trigger"], early.body["trigger"]);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+}
+
+/// Every account that can take the two tasks is on the silent host.
+#[tokio::test]
+async fn a_silent_host_takes_one_place_and_the_rest_wait_until_it_answers() {
+    let (mut p, unit, ctx, m) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        for row in r["mix"].as_array_mut().unwrap() {
+            if row["role"] == "impl" {
+                row["models"].as_array_mut().unwrap().truncate(1);
+            }
+        }
+    })
+    .await;
+    let before = bind_requests(&p).len();
+    let first = end(&m, 9, true);
+    let outcome = with_silence(dispatch(), &p, &ctx, &first, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let asked = bind_requests(&p);
+    assert_eq!(asked.len(), before + 1);
+    assert_eq!(asked[before].body["worker"]["issue"], 77);
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let mut parks = sent.filter(|m| m.body["action"] == "park");
+    let park = parks.next_back().unwrap();
+    assert_eq!(park.env.about.unwrap().issue, Some(66));
+    assert_eq!(park.body["for"], "hold");
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("the bridge of host-a does not answer"),
+        "{why}"
+    );
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Only the reply was lost: the bridge wrote the bind and says so.
+#[tokio::test]
+async fn a_bind_that_the_bridge_states_late_is_finished_by_its_event() {
+    let (p, unit, ctx, m) = setup().await;
+    let outcome = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let mut binding = bind_requests(&p)[0].body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+    let mut bound = example("bridge/evt.bridge.seat.v1.examples/ok/bound.json");
+    bound["body"]["seat"] = worker;
+    bound["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    let bound = Message::decode(&serde_json::to_vec(&bound).unwrap(), Place::new("EVT", 9));
+    let bound = bound.unwrap();
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &bound).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST]);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+}
+
+/// The worker's document as its bridge wrote it, with this put in.
+async fn seat_doc(p: &Player, issue: u64, bindings: Value, with: Value) -> String {
+    let key = format!("doc.bridge.seat.worker.impl.hgl-ai.{issue}");
+    let mut doc = json!({"seat":{"kind":"worker","role":"impl","repo":"hgl-ai","issue":issue},
+        "repo":"hgl-ai","issue":issue,"bindings":bindings});
+    for (name, value) in with.as_object().unwrap() {
+        doc[name] = value.clone();
+    }
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
+    key
+}
+
+/// The bad document's place still counts, and other tasks go on (#4394).
+#[tokio::test]
+async fn a_seat_document_that_cannot_be_read_stops_no_other_task() {
+    for bad in [
+        json!({"voided":[1]}),
+        json!({"turns":"none"}),
+        json!({"bindings":"none"}),
+        json!({"seat":"none"}),
+    ] {
+        let (mut p, unit, ctx, _) = full().await;
+        let mut binding = bind_requests(&p)[0].body.clone();
+        binding.as_object_mut().unwrap().remove("worker");
+        let key = seat_doc(&p, FIRST, json!([binding]), bad.clone()).await;
+        let before = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+        let answering = p.answer_requests(&unit).await;
+        let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+        let e = serde_json::to_vec(&e).unwrap();
+        for (seq, n, want) in [
+            (10, 1, vec![FIRST]),
+            (11, 2, vec![FIRST, 77]),
+            (12, 3, vec![FIRST, 77, 66]),
+        ] {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["tasks_in_hand"] = json!(n);
+            })
+            .await;
+            let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+            changed.env.id = format!("rules-{seq}");
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(assigned(&p), want, "{bad}");
+        }
+        assert_eq!(ctx.hub.doc_get(&key).await.unwrap(), Some(before));
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// Its own event is done too, or it would hold back all that follow it.
+#[tokio::test]
+async fn a_task_with_a_bad_seat_document_starts_once_it_can_be_read() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 3).await;
+    let answering = p.answer_requests(&unit).await;
+    let key = seat_doc(&p, 77, json!([]), json!({"voided":"none"})).await;
+    let held = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    let other = label(&p, &m, 3, ("hgl-ai", 66)).await;
+    for m in [&m, &held, &other] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    let why = format!("hgl-ai#77: {key} cannot be read");
+    assert!(detail.contains(&why), "{detail}");
+    let since = detail.split(": ").next().unwrap().to_owned();
+
+    // A try that finds it as bad keeps the entry, with the time of the first.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.starts_with(&since), "{detail}, not {since}");
+    assert_eq!(assigned(&p), [FIRST, 66]);
+
+    revise(&p, "bridge.host-a", &key, |doc| doc["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A control seat's document is of no task, so nothing waits that names it.
+#[tokio::test]
+async fn the_health_check_names_a_bad_document_of_no_task() {
+    use hgl_ai_kit::Level;
+    let (p, _, ctx, _) = setup().await;
+    let check = async || {
+        let checks = dispatch().checks(&ctx).await;
+        let check = checks.into_iter().find(|c| c.name == "seat-documents");
+        let check = check.unwrap();
+        (check.level, check.detail)
+    };
+    assert_eq!(check().await.0, Level::Ok);
+    let key = "doc.bridge.seat.control.architect";
+    let bridge = p.connect("bridge.host-a");
+    let doc = json!({"seat":{"kind":"control","name":"architect"},"turns":"none"});
+    bridge.doc_create(key, doc).await.unwrap();
+    let (level, detail) = check().await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains(key), "{detail}");
 }

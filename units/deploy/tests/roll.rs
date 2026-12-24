@@ -38,6 +38,8 @@ mod inputs;
 mod landings;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/marker.rs"]
+mod marker;
 #[path = "roll/overrides.rs"]
 mod overrides;
 #[path = "roll/platforms.rs"]
@@ -129,7 +131,8 @@ impl Fleet {
             memory: None,
             clients: clients
                 .into_iter()
-                .map(|h| (h.identity().to_string(), h))
+                // By unit: one with an identity for each host has the name before the dot.
+                .map(|h| (h.identity().split('.').next().unwrap().to_owned(), h))
                 .collect(),
             opts,
             schemas: Schemas::open(root).unwrap(),
@@ -539,6 +542,12 @@ struct Fake {
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
+    // The agent still runs the program that this helper replaced.
+    replaced: bool,
+    // For each removal of the marker, if the disk then fails to take it. Later ones work.
+    unsynced: Mutex<Vec<bool>>,
+    // The install gives up halfway.
+    halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
 }
@@ -562,6 +571,9 @@ impl Fake {
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
+            replaced: false,
+            unsynced: Mutex::new(vec![]),
+            halfway: false,
             unsettled: Mutex::new(0),
         }
     }
@@ -622,6 +634,13 @@ impl Helper for Fake {
         else {
             unreachable!()
         };
+        if self.halfway {
+            *self.image.lock().unwrap() = Inspection::Incomplete {
+                candidate: previous.unwrap(),
+                prior: installed,
+            };
+            anyhow::bail!("no space");
+        }
         *self.image.lock().unwrap() = Inspection::Complete {
             installed: previous.unwrap(),
             previous: Some(installed),
@@ -630,6 +649,18 @@ impl Helper for Fake {
     }
     fn install_in_flight(&self) -> Result<bool> {
         Ok(self.busy)
+    }
+    fn runs_here(&self) -> bool {
+        !self.replaced
+    }
+    fn unmark(&self, marker: &std::path::Path) -> Result<()> {
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut plan = self.unsynced.lock().unwrap();
+        anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
+        Ok(())
     }
     async fn rollback(&self) -> Result<()> {
         self.log("rollback");
@@ -925,7 +956,8 @@ async fn deploy_program_on_jetstream() {
 async fn dependent_recovery_on_jetstream() {
     // The live service is the sole writer of the plan. Use a current
     // input here and exercise restored snapshots on the scripted hub.
-    jetstream(async |f| {
+    // An override goes to the builder of the host that made the build.
+    jetstream_on("lab1", None, async |f| {
         f.seed_with_package(
             "tester",
             Some(json!([{
@@ -975,9 +1007,24 @@ async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
 
 #[cfg(feature = "integration")]
 async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
+    jetstream_on("demo", set, story).await;
+}
+
+/// `host` has the played builder and tester, where their rows give each host its own.
+#[cfg(feature = "integration")]
+async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
-    let ids = [IDS.as_slice(), &["operator"]].concat();
+    let per_host = |id: &str| layout.units.iter().any(|u| u.unit == id && u.per_host);
+    let ids: Vec<_> = IDS
+        .iter()
+        .chain(&["operator"])
+        .map(|id| match per_host(id) {
+            true => format!("{id}.{host}"),
+            false => id.to_string(),
+        })
+        .collect();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
     let hub = LaidOut::start(&layout, &ids).await;
     let mut clients = vec![];
     for id in ids {
@@ -1343,21 +1390,54 @@ async fn ambiguous_incomplete_slot_never_authorizes_rollback() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn restart_after_each_file_switch_only_verifies_the_active_set() {
+async fn a_restart_within_the_install_takes_it_back_and_the_version_did_not_fail() {
     let (f, running) = memory().await;
     let (p, local) = interrupted(&f).await;
     let (candidate, prior) = pair();
     *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
-    let ((), _) = tokio::join!(
-        async { f.apply(&p, &local).await.unwrap() },
-        f.answer("rules", "req.rules.set", json!({"changed":2}))
-    );
+    tokio::select! {
+        ended = f.apply(&p, &local) => ended.unwrap(),
+        _ = f.answer("rules", "req.rules.set", json!({"changed":1})) => panic!("pinned"),
+    }
     f.apply(&p, &local).await.unwrap();
-    assert_eq!(f.report().await["units"]["builder"]["installed"], OLD);
+    let record = f.report().await["units"]["builder"].clone();
+    assert_eq!(record["installed"], OLD);
+    assert_eq!(record["reason"], "interrupted install");
+    assert_eq!(
+        (&record["failed"], &record["failed_builds"]),
+        (&json!({}), &json!([]))
+    );
+    // Else the other unit goes first now.
+    f.pin(&["deploy"]).await;
+    assert!(f.tick().await.flight.is_none());
+    let retry = f.tick().await;
+    assert_ne!(retry.flight.as_ref().unwrap().id(), p.flight.unwrap().id());
+    f.apply(&retry, &local).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["installed"], MAIN);
     assert_eq!(
         *local.calls.lock().unwrap(),
-        ["check", "install", "rollback", "health"]
+        [
+            "check", "install", "rollback", "health", "check", "install", "health"
+        ]
     );
+    running.stop().await.unwrap();
+}
+
+/// The helper itself gave up, so the next order would end the same way.
+#[tokio::test(start_paused = true)]
+async fn an_install_that_fails_halfway_is_a_failed_version() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let mut local = Fake::new(false);
+    local.halfway = true;
+    let ((), pin) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["reason"], "incomplete transaction");
+    let record = f.report().await["units"]["builder"].clone();
+    assert_eq!(record["failed"][MAIN], "incomplete transaction");
     running.stop().await.unwrap();
 }
 
@@ -1659,15 +1739,14 @@ async fn idle_with_identified_incomplete_slots_restores_the_journal_pair() {
     let local = Fake::new(false);
     let (candidate, prior) = pair();
     *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
-    let (result, pin) = tokio::join!(
-        f.apply(&p, &local),
-        f.answer("rules", "req.rules.set", json!({"changed":1}))
-    );
-    result.unwrap();
-    assert_eq!(pin.body["value"]["build"], BASE);
+    tokio::select! {
+        ended = f.apply(&p, &local) => ended.unwrap(),
+        _ = f.answer("rules", "req.rules.set", json!({"changed":1})) => panic!("pinned"),
+    }
     let report = f.report().await;
     assert_eq!(report["units"]["builder"]["installed"], OLD);
     assert_eq!(report["units"]["builder"]["state"], "idle");
+    assert_eq!(report["units"]["builder"]["failed_builds"], json!([]));
     assert_eq!(*local.calls.lock().unwrap(), ["rollback", "health"]);
     running.stop().await.unwrap();
 }
@@ -1777,15 +1856,7 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
         *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
         *local.unavailable.lock().unwrap() = (attempts, after_rollback);
         let stuck = attempts == usize::MAX;
-        if stuck {
-            f.apply(&p, &local).await.unwrap();
-        } else {
-            let (result, _) = tokio::join!(
-                f.apply(&p, &local),
-                f.answer("rules", "req.rules.set", json!({"changed":1}))
-            );
-            result.unwrap();
-        }
+        f.apply(&p, &local).await.unwrap();
         let r = f.report().await;
         let record = &r["units"]["builder"];
         assert_eq!(record["state"], if stuck { "broken" } else { "idle" });
@@ -4209,6 +4280,6 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
     );
     assert_eq!(
         deploy.doc_get(HOST).await.unwrap().unwrap().value["restarts"]["0"]["Rebooting"],
-        BOOT
+        format!("{BOOT} its-id")
     );
 }

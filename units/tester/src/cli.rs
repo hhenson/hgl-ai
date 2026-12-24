@@ -4,7 +4,7 @@ use crate::{
     build::{check_build_id, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
-    service::{Tester, Worker, records},
+    service::{Tester, Worker, records, way_out},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,6 +20,13 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{sync::Arc, task::Poll};
 pub struct Test;
+/// `test override` alone. `skip` and `unskip` are the kit's.
+const WAYS: &str = "\
+end RUN [--host HOST]    end it as not run; HOST: a tester that acts for one that is gone
+fresh RUN [--host HOST]  run its tests again and replace its verdict; HOST: as for end
+skip MESSAGE             set aside a message that the tester cannot get past
+unskip MESSAGE           give it to the tester again
+Each takes --reason TEXT [--thread THREAD] [--id ID].";
 impl Command for Test {
     fn unit(&self) -> &str {
         "tester"
@@ -51,7 +58,7 @@ impl Command for Test {
         let (cmd, args) = args.split_first().context("expected test command")?;
         if cmd == "override" && args.is_empty() && ctx.request.is_none() {
             let ways = [Tester::WAYS, &[SKIP, UNSKIP]].concat();
-            return Ok(Done::new(json!(ways), ways.join("\n")));
+            return Ok(Done::new(json!(ways), WAYS));
         }
         if cmd == "recipe" && args.len() == 1 {
             let r = crate::Recipe::parse(&crate::recipe::read(args[0].as_ref())?)?;
@@ -112,8 +119,7 @@ pub(crate) async fn serve(
     cfg: Settings,
     mut stops: impl Stream<Item = ()> + Unpin,
 ) -> Result<Done> {
-    let contracts =
-        Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
+    let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
     let path = cfg.root.join("tester.lock");
     let mut lock = FileLock::try_lock(&path)?;
@@ -209,30 +215,43 @@ fn override_id(value: &str) -> Result<&str> {
     Ok(value)
 }
 
-fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Option<&str>)> {
+/// What the operator says of the request of an override, beside its body.
+#[derive(Debug, Default, PartialEq)]
+struct Asked<'a> {
+    /// The id of the request that is asked again.
+    id: Option<&'a str>,
+    /// The tester that is to act for the run's own.
+    host: Option<&'a str>,
+}
+
+fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Asked<'_>)> {
+    let mut asked = Asked::default();
     // A request file supplies the entire body. Only the envelope ID can
     // accompany it, so a retry preserves every field of the original ask.
     if let Some(body) = request {
-        let id = match args {
+        asked.id = match args {
             [] => None,
             [flag, value] if flag == "--id" => Some(override_id(value)?),
             _ => bail!("override --request FILE [--id ID]"),
         };
-        return Ok((body, id));
+        return Ok((body, asked));
     }
     let [way, item, rest @ ..] = args else {
-        bail!("override WAY ITEM --reason REASON [--thread THREAD] [--id ID]")
+        bail!("override WAY ITEM --reason TEXT\n{WAYS}")
     };
     let mut b = json!({"way":way,"item":{"id":item}});
-    let mut request_id = None;
     let mut tail = rest;
     while let [flag, value, rest @ ..] = tail {
         match flag.as_str() {
             "--reason" => b["reason"] = value.clone().into(),
             "--thread" => b["thread"] = value.clone().into(),
             "--id" => {
-                ensure!(request_id.is_none(), "duplicate --id");
-                request_id = Some(override_id(value)?);
+                ensure!(asked.id.is_none(), "duplicate --id");
+                asked.id = Some(override_id(value)?);
+            }
+            "--host" if matches!(way.as_str(), "end" | "fresh") => {
+                ensure!(hgl_ai_kit::hub::is_host(value), "invalid --host");
+                asked.host = Some(value);
             }
             _ => bail!("unexpected option {flag}"),
         }
@@ -242,10 +261,11 @@ fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Opti
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
-    Ok((b, request_id))
+    Ok((b, asked))
 }
 /// The host of the run that `end` or `fresh` names. The kit passes no override
-/// on, so it goes to the owner at once. The other ways are of a message.
+/// on, so it goes to the owner at once. The other ways are of a message. A run with no
+/// record can be one that `fresh` promised, which any tester can look up.
 async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     if !matches!(body["way"].as_str(), Some("end" | "fresh")) {
         return Ok(None);
@@ -253,7 +273,9 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     let id = body["item"]["id"].as_str().context("missing run id")?;
     check_build_id(id)?;
     let run = h.doc_get(&format!("doc.tester.run.{id}")).await?;
-    let run = run.context("unknown run")?.value;
+    let Some(run) = run.map(|d| d.value) else {
+        return Ok(None);
+    };
     let host = run["host"].as_str().context("run names no host")?;
     ensure!(hgl_ai_kit::hub::is_host(host), "run names no valid host");
     Ok(Some(host.to_owned()))
@@ -278,19 +300,24 @@ pub(crate) async fn client(
         "status" => {
             let id = args.first().context("status RUN")?;
             check_build_id(id)?;
-            let r = h
+            let mut r = h
                 .doc_get(&format!("doc.tester.run.{id}"))
                 .await?
                 .context("unknown run")?
                 .value;
             let s = serde_json::from_value(r.clone())?;
-            Ok(Done::new(r, crate::summary::render(&s)))
+            let mut text = crate::summary::render(&s);
+            if let Some(way) = way_out(&r) {
+                text = format!("{}\nway out: {way}\n", text.trim_end());
+                r["way_out"] = way.into();
+            }
+            Ok(Done::new(r, text))
         }
         "run" | "again" | "log" | "override" => {
-            let (mut b, request_id) = if cmd == "override" {
+            let (mut b, asked) = if cmd == "override" {
                 override_args(args, request)?
             } else {
-                (request.unwrap_or_else(|| json!({})), None)
+                (request.unwrap_or_else(|| json!({})), Asked::default())
             };
             ensure!(b.is_object(), "expected a request object");
             let mut args = if cmd == "override" {
@@ -336,10 +363,12 @@ pub(crate) async fn client(
             }
             let version = if cmd == "override" { 2 } else { 1 };
             let mut draft = Draft::new(format!("req.tester.{cmd}"), b).v(version);
-            if let Some(id) = request_id {
+            if let Some(id) = asked.id {
                 draft = draft.id(id);
             }
-            if cmd == "override"
+            if let Some(host) = asked.host {
+                draft = draft.host(host);
+            } else if cmd == "override"
                 && let Some(host) = override_host(h, &draft.body).await?
             {
                 draft = draft.host(host);
@@ -349,6 +378,11 @@ pub(crate) async fn client(
                 .await?
             {
                 Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
+                Answer::NoAnswer { id } if cmd == "override" => bail!(
+                    "outcome unknown for {id}: ask again with --id {id}. If that tester will \
+                     not come back, take it out of [tester.peers] on the host of another one, \
+                     and send a new request with --host of that one"
+                ),
                 Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
             };
             ensure!(
@@ -388,5 +422,89 @@ fn bare_override_lists_ways_without_a_hub() {
     let done = Test.run(&ctx).unwrap();
     let ways = ["end", "fresh", "skip", "unskip"];
     assert_eq!(done.value, json!(ways));
-    assert_eq!(done.text.lines().collect::<Vec<_>>(), ways);
+    let first = |line: &str| line.split(' ').next().unwrap().to_owned();
+    let shown: Vec<_> = done.text.lines().map(first).collect();
+    assert_eq!(shown[..4], ways);
+}
+
+#[test]
+fn an_override_can_name_the_tester_that_acts() {
+    let parse = |args: &str| {
+        let args: Vec<_> = args.split(' ').map(str::to_owned).collect();
+        let (b, asked) = override_args(&args, None)?;
+        Ok::<_, anyhow::Error>((
+            b,
+            asked.id.map(str::to_owned),
+            asked.host.map(str::to_owned),
+        ))
+    };
+    let run = "20261218-181500-6e7f80";
+    let (b, id, host) = parse(&format!("end {run} --host test-b --reason gone --id o-1")).unwrap();
+    assert_eq!(b, json!({"way":"end","item":{"id":run},"reason":"gone"}));
+    assert_eq!(
+        (id.as_deref(), host.as_deref()),
+        (Some("o-1"), Some("test-b"))
+    );
+    assert!(parse(&format!("end {run} --host Test --reason gone")).is_err());
+    assert!(parse("skip m-1 --host test-b --reason gone").is_err());
+}
+
+#[tokio::test]
+async fn status_names_the_command_that_gets_past_the_state() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let tester = hub.connect("tester");
+    let run = include_str!(
+        "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
+    );
+    let first = "20261218-181500-000000";
+    let waits = format!("waits for test run {first} of the same build");
+    for (n, (edit, way)) in [
+        (
+            json!({"status":"running"}),
+            Some("override end 20261218-181500-000000"),
+        ),
+        (
+            json!({"status":"queued"}),
+            Some("override end 20261218-181500-000001"),
+        ),
+        (
+            json!({"status":"queued","reason":waits}),
+            Some("override end 20261218-181500-000000"),
+        ),
+        (
+            json!({"status":"not-run"}),
+            Some("again 20261218-181500-000003"),
+        ),
+        (
+            json!({"status":"fail"}),
+            Some("override fresh 20261218-181500-000004"),
+        ),
+        (
+            json!({"status":"fail","replaced":{"by":first}}),
+            Some("again 20261218-181500-000005"),
+        ),
+        (json!({"status":"pass"}), None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row: Value = serde_json::from_str(run).unwrap();
+        let id = format!("20261218-181500-00000{n}");
+        row["id"] = id.clone().into();
+        for (k, v) in edit.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        let name = format!("doc.tester.run.{id}");
+        tester.doc_create(&name, row).await.unwrap();
+        let shown = client(&tester, "status", &[id], None).await.unwrap();
+        let said = shown.value["way_out"].as_str();
+        assert_eq!(said.is_some(), way.is_some(), "{edit}");
+        if let (Some(said), Some(way)) = (said, way) {
+            assert!(
+                said.starts_with(&format!("hgl-ai test {way}")),
+                "{edit}: {said}"
+            );
+            assert!(shown.text.ends_with(&format!("\nway out: {said}\n")));
+        }
+    }
 }

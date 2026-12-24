@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "evt-0018-7c1e",
+    "kind": "evt.roles.blocked",
+    "v": 1,
+    "time": "20261224T083400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "text": "The commit was refused.\n",
+    "commit_refused": {
+      "turn": "20261224T080000Z-host-a-impl-demo-12-1-3",
+      "at": [
+        {
+          "path": "src/report.rs",
+          "line": 84
+        }
+      ]
+    }
+  }
+}
