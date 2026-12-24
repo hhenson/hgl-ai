@@ -405,10 +405,12 @@ and writes no handoff.
   not say `spent`, `stop` or `signed-out` of it for the model, and the check before a turn
   passes. That document's other causes are of a worker's place, or are looked at here (holds,
   the age of a reading). Without the document the bridge's own readings decide.
-- **With no free account the note waits,** and only the notes that have one pass it. A later
-  note of its thread whose row is free gives it that row. The seat's document says so in
-  `waits`: `model` (the row), `notes`, `for`, and `until` where it is known. The seat is
-  `limited` where only allowances are spent, else `held`. It is looked at again at each step of
+- **With no free account the note waits,** and the notes after it wait behind it, over all
+  threads. The last later note that names a model (of whatever thread, and not by the default)
+  picks for it: where that row is free, the note goes on with it. An operator's `deliver` alone
+  passes it. The seat's document says so in `waits`, the first note's cause first: `model` (the
+  row), `notes`, `for`, and `until` where it is known. The seat is `limited` where the first
+  one waits for spent allowances alone, else `held`. It is looked at again at each step of
   the loop, so at the latest at the next beat.
 - **A hold** on the fleet, or one that names no seat, leaves it out. One on its host, its role,
   the seat or an account holds it, and a restart hold as every seat. One on a task does not: the
@@ -416,16 +418,19 @@ and writes no handoff.
 - **No session is kept.** `sessions` in the document lists what the turns left, from before
   each turn starts. `seat-<runtime> forget` ends it after the turn, under the number 1 by which
   roles names a session with no topic, and no turn starts meanwhile. One that fails, or takes
-  more than `usage_limit_s`, holds nothing up and is asked again at the next beat.
+  more than `usage_limit_s`, is asked again at the next beat. Until it is done that account
+  takes no turn, which would be in the same session; the others do.
 - **The request** has `owner_thread`, read just before the admission, and `since`, the start of
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
-  published nothing, its end leaves `again` in the document, and the note has one more turn,
-  first in its place. The note's own end stays the first turn. Otherwise the row of the end has
+  published nothing, its end leaves a row for the note in `again` of the document, and the
+  note has one more turn, in its place. The note's own end stays the first turn. Otherwise the row of the end has
   `died`, an `evt.bridge.note` that is published with it: `ended` by that turn, with a `reason`.
-  `spoke` is written in the turn before a role event but `run` goes out, so a turn whose words
-  may have gone out does not run again, also after a restart.
-- It may not send `req.forge.write`, `req.builder.run` or `req.tester.run`.
+  `spoke` in the turn has the ids of its events that are out or still go: each is written with
+  the event's draft, which a restart sends, and taken out if the hub refuses the event.
+- **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
+  for a log, and nothing else. The bridge writes the id of the turn's note into each of its
+  messages, and refuses one of any role in which the role wrote an id.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
@@ -547,7 +552,7 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`. The deputy's: `waits`, `sessions`, `again`, in a turn
-`spoke`, `again` and `since`, and in a decided one `died`.
+`spoke` and `again`, and in a decided one `died`.
 
 Not here yet: `full` and `replay`, `bridge status` (hgl-ai#4379).
 
@@ -609,7 +614,7 @@ uncertain outcome leaves the draft for recovery.
   these is refused. A document that is not there is answered `missing`.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
-- The deputy sends no `req.forge.write`, `req.builder.run` or `req.tester.run`.
+- The deputy sends less than the others (see "The deputy").
 - Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
   only (`create_issue`), in its task's repository and with `unit:*` labels alone.
   The bridge puts a first line in its text that names the role, task and seat

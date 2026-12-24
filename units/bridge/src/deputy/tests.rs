@@ -83,10 +83,36 @@ fn a_note_takes_its_row_or_the_menus_default() {
     let plain = said(json!({"text":"x","thread":"../other"}));
     assert_eq!(row_of(&rules, &plain), "quick");
     assert_eq!(thread_of(&plain), None);
+    assert_eq!(named(&rules, &deep), Some("deep"));
+    assert_eq!(named(&rules, &plain), None);
     // The menu lost the row since the owner chose it.
     let menu = rules["deputy"]["models"].as_object_mut().unwrap();
     menu.remove("deep");
     assert_eq!(row_of(&rules, &deep), "quick");
+    assert_eq!(named(&rules, &deep), None);
+}
+
+#[test]
+fn each_note_that_is_to_run_again_keeps_its_own_row() {
+    let mut doc = json!({});
+    let row = |note: &str| json!({"note":note,"turn":format!("turn-{note}")});
+    owe(&mut doc, row("a"));
+    owe(&mut doc, row("b"));
+    assert!(pay(&mut doc, "b") && !pay(&mut doc, "b"));
+    assert_eq!(owed(&doc, "a"), Some(&row("a")));
+    assert!(pay(&mut doc, "a"));
+    assert_eq!(doc, json!({}));
+}
+
+#[test]
+fn an_event_that_the_hub_refused_was_not_said() {
+    let mut turn = json!({});
+    unsaid(&mut turn, "one");
+    assert_eq!(turn, json!({}));
+    says(&mut turn, "one");
+    says(&mut turn, "two");
+    unsaid(&mut turn, "one");
+    assert_eq!(turn["spoke"], json!(["two"]));
 }
 
 #[test]
@@ -136,12 +162,12 @@ fn a_turn_that_dies_runs_again_once_and_only_where_it_said_nothing() {
         turn
     };
     let crashed = TurnOut::failed("crashed");
-    let Some(Died::Again(row)) = died(&turn(json!({"since":NOW})), &crashed).unwrap() else {
+    let Some(Died::Again(row)) = died(&turn(json!({})), &crashed).unwrap() else {
         panic!("not again")
     };
-    assert_eq!(row, json!({"note":"note","turn":id,"since":NOW}));
+    assert_eq!(row, json!({"note":"note","turn":id}));
     for (extra, why) in [
-        (json!({"spoke":true}), "after it had published"),
+        (json!({"spoke":["event"]}), "after it had published"),
         (json!({"again":row}), "died twice"),
     ] {
         let Some(Died::Over(notice)) = died(&turn(extra), &crashed).unwrap() else {

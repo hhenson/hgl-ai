@@ -244,27 +244,30 @@ async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
     let why = row["for"].as_str().unwrap();
     assert!(why.contains("login login: ") && why.contains("login spare: "));
     w.seat_is("limited").await;
-    // Another thread's note has an account, and does not wait behind it.
-    let passes = w.said("passes", OTHER, Some("deep")).await;
-    w.h.ack(&passes).await;
-    assert!(!w.acked(&waits));
+    // The notes keep their order, over all threads.
+    let behind = w.said("behind", OTHER, None).await;
+    w.waits(&["waits", "behind"]).await;
+    w.beats(1).await;
+    assert!(!w.acked(&waits) && !w.acked(&behind));
 
     // It goes on by itself.
     w.accounts(spent(&[("login", "model-a", late.as_str())]))
         .await;
     w.beats(1).await;
     w.h.ack(&waits).await;
+    w.h.ack(&behind).await;
     let runs = w.roles.runs();
-    assert_eq!(notes_of(&runs), ["first", "passes", "waits"]);
-    assert_eq!(runs[2]["binding"]["account"], "spare");
+    assert_eq!(notes_of(&runs), ["first", "waits", "behind"]);
+    assert_eq!(runs[1]["binding"]["account"], "spare");
     w.until(DEPUTY, |d| d.get("waits").is_none()).await;
     running.stop().await.unwrap();
     w.check();
 }
 
-/// The later note names a model that is free: its thread's notes run in their order.
+/// The last later note that names a model decides, of whatever thread, and the notes run in
+/// their order. A later note that names none picks nothing.
 #[tokio::test(start_paused = true)]
-async fn a_waiting_note_goes_on_with_the_model_of_a_later_one_in_its_thread() {
+async fn a_waiting_note_goes_on_with_the_model_that_a_later_one_names() {
     let mut w = chat(chat_rules()).await;
     let late = w.hours(5);
     let both = [
@@ -275,7 +278,7 @@ async fn a_waiting_note_goes_on_with_the_model_of_a_later_one_in_its_thread() {
     let running = w.start().await;
     let first = w.said("first", CHAT, Some("quick")).await;
     w.waits(&["first"]).await;
-    let second = w.said("second", CHAT, Some("deep")).await;
+    let second = w.said("second", OTHER, Some("deep")).await;
     w.h.ack(&first).await;
     w.h.ack(&second).await;
     let runs = w.roles.runs();
@@ -283,6 +286,25 @@ async fn a_waiting_note_goes_on_with_the_model_of_a_later_one_in_its_thread() {
     for run in &runs {
         assert_eq!(run["binding"]["account"], "other");
     }
+
+    // Now the default is free and the other is not.
+    w.accounts(spent(&[("other", "model-b", late.as_str())]))
+        .await;
+    let third = w.said("third", CHAT, Some("deep")).await;
+    w.waits(&["third"]).await;
+    let fourth = w.said("fourth", CHAT, None).await;
+    let behind = |d: &Value| d["waits"][1]["notes"] == json!(["fourth"]);
+    let doc = w.until(DEPUTY, behind).await;
+    assert_eq!(doc["waits"][1]["for"], "a note before it waits");
+    w.beats(1).await;
+    assert!(!w.acked(&third) && !w.acked(&fourth));
+    let fifth = w.said("fifth", CHAT, Some("quick")).await;
+    for place in [&third, &fourth, &fifth] {
+        w.h.ack(place).await;
+    }
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs)[2..], ["third", "fourth", "fifth"]);
+    assert_eq!(runs[2]["binding"]["account"], "login");
     running.stop().await.unwrap();
     w.check();
 }
@@ -298,6 +320,32 @@ async fn an_account_that_is_signed_out_is_passed_over() {
     let first = w.said("first", CHAT, None).await;
     w.h.ack(&first).await;
     assert_eq!(w.roles.runs()[0]["binding"]["account"], "spare");
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Point 5: while the session of the turn before is there, its account takes no turn.
+#[tokio::test(start_paused = true)]
+async fn an_account_whose_session_is_not_forgotten_takes_no_turn() {
+    let mut rules = chat_rules();
+    rules["deputy"]["models"]["quick"]["accounts"] = json!(["login"]);
+    let mut w = chat(rules).await;
+    w.adaptor.answer(1, json!("not an answer"));
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    let second = w.said("second", CHAT, None).await;
+    let row = w.waits(&["second"]).await;
+    let why = row["for"].as_str().unwrap();
+    assert!(why.contains("the last session is not forgotten"), "{why}");
+    assert!(!w.acked(&second));
+    assert_eq!((w.roles.runs().len(), w.adaptor.runs().len()), (1, 1));
+    // The next beat asks again.
+    w.beats(1).await;
+    w.h.ack(&second).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["first", "second"]);
+    assert!(w.adaptor.runs().len() >= 2);
     running.stop().await.unwrap();
     w.check();
 }
@@ -344,6 +392,10 @@ async fn a_turn_that_dies_in_silence_runs_once_more() {
     assert_eq!(notes_of(&runs), ["first", "first"]);
     assert_ne!(runs[0]["turn_id"], runs[1]["turn_id"]);
     assert_eq!((w.turns("failed").len(), w.turns("ended").len()), (1, 1));
+    // The seat's last turn is the one that died.
+    let died = w.turns("failed").remove(0).body;
+    assert!(runs[0].get("since").is_none());
+    assert_eq!(runs[1]["since"], died["started_at"]);
     // The note has the one end that its first turn wrote.
     let note = w.h.doc("doc.bridge.note.first").await;
     assert_eq!(note["end"]["turn"], runs[0]["turn_id"]);
@@ -387,6 +439,30 @@ async fn a_turn_that_dies_twice_or_after_it_spoke_is_stated() {
         running.stop().await.unwrap();
         w.check();
     }
+}
+
+/// The bridge alone names the note that a message answers. One that the role names goes
+/// nowhere, so the turn that dies of it has published nothing.
+#[tokio::test(start_paused = true)]
+async fn a_message_names_the_note_of_its_turn_by_the_bridges_word() {
+    let mut w = chat(chat_rules()).await;
+    let mut claims = message("Yes.");
+    claims["body"]["note"] = json!("another");
+    let mut answer = quiet();
+    answer["messages"] = json!([claims]);
+    w.roles.answer(1, answer.clone());
+    answer["messages"] = json!([message("Yes.")]);
+    w.roles.answers(answer);
+    let running = w.start().await;
+    let first = w.said("first", CHAT, None).await;
+    w.h.ack(&first).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    let sent = w.h.events("evt.roles.question");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["note"], "first");
+    assert!(w.unanswered().is_empty());
+    running.stop().await.unwrap();
+    w.check();
 }
 
 #[tokio::test(start_paused = true)]

@@ -65,16 +65,16 @@ fn bindings_of(cfg: &SeatConfig, rules: &Value, row: &str) -> Vec<Result<SeatCon
     list(offer, "accounts").iter().map(bind).collect()
 }
 
-/// The row of the menu that a note names, else the default: the menu can have lost the row
-/// since the owner chose it.
+/// The row of the menu that a note names, where the menu still has it.
+fn named<'a>(rules: &Value, msg: &'a Message) -> Option<&'a str> {
+    let row = msg.body["model"].as_str()?;
+    rules["deputy"]["models"].get(row).map(|_| row)
+}
+
+/// The row of the menu for a note: the one that it names, else the default.
 fn row_of(rules: &Value, msg: &Message) -> String {
-    let section = &rules["deputy"];
-    let named = msg.body["model"].as_str();
-    named
-        .filter(|row| section["models"].get(row).is_some())
-        .or(section["default"].as_str())
-        .unwrap_or_default()
-        .into()
+    let default = || rules["deputy"]["default"].as_str().unwrap_or_default();
+    named(rules, msg).unwrap_or_else(default).into()
 }
 
 /// The thread that a note's words are in.
@@ -143,7 +143,7 @@ fn blocked(state: &RunState, cfg: &SeatConfig, accounts: &Value, now: Time) -> O
         accounts::Bar::Not(why) => (Some(why), false),
     };
     let login = cfg.binding["account"].as_str().unwrap_or_default();
-    let resets = state.logins.resets(login, &cfg.binding["model"], now);
+    let resets = state.logins.resets(login, &cfg.binding, &state.rules, now);
     Some(Block {
         why,
         until: resets.filter(|_| spent).map(utc_stamp),
@@ -163,21 +163,42 @@ pub(super) struct Offer {
     spent: bool,
 }
 
-fn offer(state: &RunState, cfg: &SeatConfig, row: &str, accounts: &Value, now: Time) -> Offer {
+/// What a look at the accounts goes by.
+struct Look<'a> {
+    state: &'a RunState,
+    /// The coordinator's document.
+    accounts: Value,
+    /// The accounts that still have a session of a turn before, by a failed `forget`. A
+    /// turn there would be in that session, also one that a `deliver` starts.
+    left: Vec<Value>,
+    now: Time,
+}
+
+fn offer(look: &Look, cfg: &SeatConfig, row: &str) -> Offer {
     let mut found = Offer {
         spent: true,
         ..Default::default()
     };
     let mut whys: Vec<String> = Vec::new();
-    for bound in bindings_of(cfg, &state.rules, row) {
+    for bound in bindings_of(cfg, &look.state.rules, row) {
         let block = match bound {
             Err(why) => Block {
                 why: Some(why),
                 until: None,
                 spent: false,
             },
+            Ok(cfg) if look.left.contains(&cfg.binding["account"]) => {
+                let login = cfg.binding["account"].as_str().unwrap_or_default();
+                Block {
+                    why: Some(format!(
+                        "login {login}: the last session is not forgotten yet"
+                    )),
+                    until: None,
+                    spent: false,
+                }
+            }
             Ok(cfg) => {
-                let Some(block) = blocked(state, &cfg, accounts, now) else {
+                let Some(block) = blocked(look.state, &cfg, &look.accounts, look.now) else {
                     return Offer {
                         cfg: Some(cfg),
                         free: true,
@@ -214,7 +235,7 @@ fn offer(state: &RunState, cfg: &SeatConfig, row: &str, accounts: &Value, now: T
     found
 }
 
-/// The notes of one row of the menu that wait for an account.
+/// The notes of one row of the menu that wait for one cause.
 struct Wait {
     row: String,
     notes: Vec<String>,
@@ -240,12 +261,15 @@ pub(super) struct Desk {
     pub running: Option<Value>,
     /// What each note that waits here can have now, by its id.
     offers: BTreeMap<String, Offer>,
+    /// The cause of the first note that waits comes first.
     waits: Vec<Wait>,
     /// The adaptor forgets the sessions of the turns before. No turn starts meanwhile:
     /// it could have the same session.
     pub forgetting: bool,
     /// It could not. It is asked again at the next beat or after the next turn.
     failed: bool,
+    /// The last try failed, so an account can still have a session of a turn before.
+    stuck: bool,
 }
 
 impl Desk {
@@ -278,7 +302,7 @@ impl Desk {
         }
         match self.waits.first() {
             None => ("idle", None),
-            Some(_) if self.waits.iter().all(|wait| wait.spent) => ("limited", None),
+            Some(wait) if wait.spent => ("limited", None),
             Some(wait) => ("held", Some(json!({"reason":wait.why,"queued":queued}))),
         }
     }
@@ -294,6 +318,7 @@ impl Desk {
 
     pub fn forgot(&mut self, name: &str, done: Result<()>) {
         self.forgetting = false;
+        self.stuck = done.is_err();
         if let Err(error) = done {
             tracing::warn!("a session of {name} is still to be forgotten: {error:#}");
             self.failed = true;
@@ -320,15 +345,16 @@ impl SeatRt {
     }
 
     /// Look which notes have an account now, and state in the seat's document what the
-    /// others wait for. A note that has none goes on under the choice of a later note of
-    /// its thread, the newest first: the owner picked another model since.
+    /// others wait for. A note that has none goes on with the model that the last later note
+    /// names, of whatever thread: so the notes keep their order, and one that waits holds up
+    /// the others only while the owner has picked no other model.
     pub(super) async fn choose(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         let messages = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
         let notes: Vec<_> = messages
             .filter(|msg| !self.known.stays(msg))
             .map(|msg| {
-                let thread = thread_of(msg).map(str::to_owned);
-                (msg.env.id.clone(), thread, row_of(&state.rules, msg))
+                let picked = named(&state.rules, msg).is_some();
+                (msg.env.id.clone(), row_of(&state.rules, msg), picked)
             })
             .collect();
         let accounts = if notes.is_empty() {
@@ -336,38 +362,46 @@ impl SeatRt {
         } else {
             coordinated(bus).await?
         };
-        let now = bus.hub.clock().now();
+        let look = Look {
+            state,
+            accounts,
+            left: self.unforgotten().await,
+            now: bus.hub.clock().now(),
+        };
         let mut rows = BTreeMap::new();
-        for (_, _, row) in &notes {
+        for (_, row, _) in &notes {
             rows.entry(row.as_str())
-                .or_insert_with(|| offer(state, &self.cfg, row, &accounts, now));
+                .or_insert_with(|| offer(&look, &self.cfg, row));
         }
-        let mut waits: BTreeMap<&str, Wait> = BTreeMap::new();
+        let mut waits: Vec<Wait> = Vec::new();
         let mut offers = BTreeMap::new();
-        for (i, (id, thread, row)) in notes.iter().enumerate() {
-            let own = &rows[row.as_str()];
-            let mut later = notes[i + 1..].iter().rev();
-            let other = later
-                .find(|(_, of, row)| thread.is_some() && of == thread && rows[row.as_str()].free)
-                .filter(|_| !own.free && own.why.is_some());
-            if let Some((_, _, row)) = other {
-                offers.insert(id.clone(), rows[row.as_str()].clone());
+        for (i, (id, row, _)) in notes.iter().enumerate() {
+            let mut offer = &rows[row.as_str()];
+            // Not while the first reading of its own account is out.
+            if !offer.free && offer.why.is_some() {
+                let last = notes[i + 1..].iter().rev().find(|(_, _, picked)| *picked);
+                let other = last.map(|(_, row, _)| &rows[row.as_str()]);
+                offer = other.filter(|other| other.free).unwrap_or(offer);
+            }
+            offers.insert(id.clone(), offer.clone());
+            let why = match &offer.why {
+                Some(why) => why.as_str(),
+                None if offer.free && !waits.is_empty() => "a note before it waits",
+                None => continue,
+            };
+            if let Some(wait) = waits.iter_mut().find(|w| w.row == *row && w.why == why) {
+                wait.notes.push(id.clone());
                 continue;
             }
-            offers.insert(id.clone(), own.clone());
-            let Some(why) = own.why.as_ref().filter(|_| !own.free) else {
-                continue;
-            };
-            let wait = waits.entry(row).or_insert_with(|| Wait {
+            waits.push(Wait {
                 row: row.clone(),
-                notes: Vec::new(),
-                why: why.clone(),
-                until: own.until.clone(),
-                spent: own.spent,
+                notes: vec![id.clone()],
+                why: why.into(),
+                until: offer.until.clone(),
+                spent: offer.spent,
             });
-            wait.notes.push(id.clone());
         }
-        self.desk.waits = waits.into_values().collect();
+        self.desk.waits = waits;
         self.desk.offers = offers;
         let stated: Vec<_> = self.desk.waits.iter().map(Wait::stated).collect();
         let mut doc = bus.record(&self.doc).await?;
@@ -384,9 +418,30 @@ impl SeatRt {
         Ok(())
     }
 
+    /// The accounts here that still have a session of a turn before. The one of the turn
+    /// that runs is not over yet.
+    async fn unforgotten(&mut self) -> Vec<Value> {
+        if !self.desk.stuck {
+            return Vec::new();
+        }
+        let runs = self
+            .desk
+            .running
+            .as_ref()
+            .map(|binding| &binding["account"]);
+        let doc = self.doc.lock().await;
+        list(&doc.value, "sessions")
+            .iter()
+            .filter(|session| session["host"] == self.cfg.binding["host"])
+            .map(|session| &session["account"])
+            .filter(|account| runs != Some(*account))
+            .cloned()
+            .collect()
+    }
+
     /// Whether the note runs again: its first turn died and had published nothing.
     pub(super) async fn runs_again(&mut self, note: &str) -> bool {
-        is(&self.cfg) && self.doc.lock().await.value["again"]["note"] == note
+        is(&self.cfg) && owed(&self.doc.lock().await.value, note).is_some()
     }
 }
 
@@ -402,15 +457,49 @@ async fn coordinated(bus: &Bus) -> Result<Value> {
     Ok(read.map_or(Value::Null, |doc| doc.value))
 }
 
-/// Give the turn on `msg` the thread's record as it is now, and when the turn before began.
-/// `value`: the seat's document. `again`: its row, where the note runs for the second time.
-pub(super) async fn complete(
-    bus: &Bus,
-    job: &mut Job,
-    msg: &Message,
-    value: &Value,
-    again: Option<&Value>,
-) -> Result<()> {
+/// The row of a note whose first turn died, in the seat's document `value`.
+pub(super) fn owed<'a>(value: &'a Value, note: &str) -> Option<&'a Value> {
+    list(value, "again").iter().find(|row| row["note"] == note)
+}
+
+/// Keep the row of a note that is to run again. The ones of other notes stay.
+pub(super) fn owe(next: &mut Value, row: Value) {
+    let mut rows = list(next, "again").to_vec();
+    rows.push(row);
+    next["again"] = json!(rows);
+}
+
+/// Take the row of the note, whose second turn starts, out of the document's next value.
+/// False: it had none.
+pub(super) fn pay(next: &mut Value, note: &str) -> bool {
+    let had = owed(next, note).is_some();
+    let mut rows = list(next, "again").to_vec();
+    rows.retain(|row| row["note"] != note);
+    if !rows.is_empty() {
+        next["again"] = json!(rows);
+    } else if let Some(fields) = next.as_object_mut() {
+        fields.remove("again");
+    }
+    had
+}
+
+/// Note in the turn that the event `id` of it goes out.
+pub(super) fn says(turn: &mut Value, id: &str) {
+    let mut said = list(turn, "spoke").to_vec();
+    said.push(json!(id));
+    turn["spoke"] = json!(said);
+}
+
+/// The hub refused the event `id`, so it never goes out.
+pub(super) fn unsaid(turn: &mut Value, id: &str) {
+    if let Some(said) = turn.get_mut("spoke").and_then(Value::as_array_mut) {
+        said.retain(|event| event != id);
+    }
+}
+
+/// Give the turn on `msg` the thread's record as it is now, and when the seat's last turn
+/// began. `value`: the seat's document.
+pub(super) async fn complete(bus: &Bus, job: &mut Job, msg: &Message, value: &Value) -> Result<()> {
     if let Some(thread) = thread_of(msg) {
         let name = format!("doc.owner.thread.{thread}");
         match bus.hub.doc_get(&name).await? {
@@ -421,18 +510,11 @@ pub(super) async fn complete(
             None => tracing::warn!("{name} is not there: the turn goes without it"),
         }
     }
-    let since = match again {
-        // The turn that died told nobody of what it was told.
-        Some(row) => row.get("since"),
-        None => list(value, "turns")
-            .last()
-            .and_then(|end| end["body"].get("started_at")),
-    };
-    if let Some(since) = since {
+    let last = list(value, "turns").last();
+    if let Some(since) = last.and_then(|end| end["body"].get("started_at")) {
         job.request["since"] = since.clone();
-        job.turn["since"] = since.clone();
     }
-    if let Some(row) = again {
+    if let Some(row) = owed(value, &msg.env.id) {
         job.turn["again"] = row.clone();
     }
     Ok(())
@@ -459,7 +541,7 @@ pub(super) enum Died {
 }
 
 /// Whether `turn` died by its result `out`, and what follows. One that a person ended did
-/// not. `spoke` is in the turn before anything of it goes out.
+/// not. `spoke` has the events of the turn that are out or still go.
 pub(super) fn died(turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
     let ended = out
         .ending
@@ -468,12 +550,9 @@ pub(super) fn died(turn: &Value, out: &TurnOut) -> Result<Option<Died>> {
     if turn["start"]["role"] != ROLE || out.outcome == "clean" || ended {
         return Ok(None);
     }
-    let spoke = turn["spoke"] == true;
+    let spoke = !list(turn, "spoke").is_empty();
     if !spoke && turn.get("again").is_none() {
-        let mut row = json!({"note":turn["notes"][0],"turn":turn["id"]});
-        if let Some(since) = turn.get("since") {
-            row["since"] = since.clone();
-        }
+        let row = json!({"note":turn["notes"][0],"turn":turn["id"]});
         return Ok(Some(Died::Again(row)));
     }
     let mut notice = completion::ended_notice(turn)?.context("no notice")?;

@@ -17,6 +17,8 @@ mod filter;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod metadata;
+#[cfg(target_os = "linux")]
 pub(crate) use linux::Refusal;
 #[cfg(target_os = "linux")]
 pub use linux::{STEP, confine_and_exec};

@@ -380,7 +380,8 @@ impl SeatRt {
             publish_owed(bus, &mut doc).await?;
         }
         let sends = doc.value.get("events").is_some();
-        let again = doc.value["again"]["note"].clone();
+        let note = run.delivery.as_ref().and_then(|d| d.message.as_ref().ok());
+        let again = note.is_some_and(|msg| deputy::owed(&doc.value, &msg.env.id).is_some());
         drop(doc);
         self.done = None;
         self.renewed = false;
@@ -388,7 +389,7 @@ impl SeatRt {
         self.activity.turn_ended(bus.hub.clock().now());
         self.desk.running = None;
         let delivery = run.delivery.context("no note")?;
-        if delivery.message.as_ref().is_ok_and(|m| again == m.env.id) {
+        if again {
             held::queue(&mut self.pending, delivery);
         } else {
             delivery.ack().await?;
@@ -454,7 +455,7 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
     let mut end =
         json!({"id":turn["end_id"],"body":event,"model_ran":out.model_ran,"published":false});
     match deputy::died(&turn, out)? {
-        Some(deputy::Died::Again(row)) => next["again"] = row,
+        Some(deputy::Died::Again(row)) => deputy::owe(&mut next, row),
         Some(deputy::Died::Over(notice)) => {
             bus.check("evt.bridge.note.v1", &notice)?;
             end["died"] = notice;

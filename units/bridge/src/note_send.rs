@@ -66,9 +66,17 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         role,
         "implementor" | "reviewer" | "debugger" | "test-writer" | "pin-updater"
     );
+    // It writes in a thread and reads. What it wants done goes through unit owner's gate.
+    if role == deputy::ROLE {
+        return match kind {
+            "evt.roles.run" => Some(2),
+            "evt.roles.question" | "req.forge.find" | "req.builder.log" | "req.tester.log" => {
+                Some(1)
+            }
+            _ => None,
+        };
+    }
     match kind {
-        // What the deputy wants done goes through unit owner's gate.
-        "req.forge.write" | "req.builder.run" | "req.tester.run" if role == deputy::ROLE => None,
         "evt.roles.ready" if matches!(role, "implementor" | "pin-updater") => Some(1),
         "evt.roles.receipt" if role == "reviewer" => Some(2),
         "note.report" if matches!(role, "debugger" | "test-writer") => Some(1),
@@ -371,17 +379,12 @@ impl Handler {
         Ok(())
     }
 
-    /// Note in the deputy's turn that words of it go out, before they do: once they may
-    /// have, a turn that dies does not run again.
-    async fn speaks(&self) -> Result<()> {
-        let mut doc = self.bus.record(&self.doc).await?;
-        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
-        if doc.value["turn"]["spoke"] == true {
-            return Ok(());
-        }
-        let mut next = doc.value.clone();
-        next["turn"]["spoke"] = json!(true);
-        doc.save(&self.bus, next).await
+    /// The note that started the turn.
+    async fn started_by(&self) -> Result<Value> {
+        let doc = self.bus.record(&self.doc).await?;
+        let turn = &doc.value["turn"];
+        ensure!(turn["id"] == self.turn, "turn ended");
+        Ok(turn["notes"][0].clone())
     }
 
     pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
@@ -484,6 +487,13 @@ impl Handler {
         if kind == "evt.roles.question" {
             let thread = about.ask.as_deref().context("missing thread")?;
             ensure!(is_thread(thread, &body["type"]), "invalid thread");
+            ensure!(
+                body.get("note").is_none(),
+                "only the bridge names the note that started the turn"
+            );
+            if deputy::is(&self.cfg) && body["type"] == "message" {
+                body["note"] = self.started_by().await?;
+            }
         }
         if kind == "evt.roles.run" {
             // Roles names the binding of a worker's or a topic's usage.
@@ -565,10 +575,6 @@ impl Handler {
         self.bus
             .check(&format!("{kind}.v{v}"), &body)
             .with_context(|| format!("the body breaks the contract {kind}.v{v}"))?;
-        // Usage says nothing to anybody.
-        if deputy::is(&self.cfg) && kind.starts_with("evt.roles.") && kind != "evt.roles.run" {
-            self.speaks().await?;
-        }
         let row = if let Some(ask) = ask {
             let key = if ask == "question" {
                 about.ask.as_deref().context("missing thread")?
@@ -890,7 +896,13 @@ mod relay_tests {
         }
         assert_eq!(version("triage", "req.forge.find"), Some(2));
         assert_eq!(version("triage", "req.forge.write"), Some(3));
-        for kind in ["req.forge.write", "req.builder.run", "req.tester.run"] {
+        for kind in [
+            "req.forge.write",
+            "req.builder.run",
+            "req.tester.run",
+            "evt.roles.asked",
+            "evt.roles.done",
+        ] {
             assert_eq!(version(deputy::ROLE, kind), None, "{kind}");
         }
         assert_eq!(version(deputy::ROLE, "req.forge.find"), Some(1));
@@ -1811,6 +1823,33 @@ mod relay_tests {
             assert_eq!(saved["asks"][0], other);
             assert_eq!(hub.stored().len(), 1);
         }
+    }
+
+    /// The turn's mark is written with the draft and goes with it, and the bridge names the
+    /// note that a message answers.
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_has_spoken_only_where_its_event_goes_out() {
+        let (_, mut handler) = relay(deputy::ROLE);
+        let (hub, _) = MemoryHub::scripted();
+        hub.unit("bridge", "bridge", true);
+        handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+        handler.doc.lock().await.value["serving"] = json!("first");
+        let mut message = question();
+        message["body"] = json!({"type":"message","text":"Yes.","note":"another"});
+        assert!(handler.send(&message).await.is_err());
+        let value = handler.doc.lock().await.value.clone();
+        assert!(value["turn"].get("spoke").is_none());
+
+        message["body"].as_object_mut().unwrap().remove("note");
+        assert!(handler.send(&message).await.is_err());
+        let value = handler.doc.lock().await.value.clone();
+        assert_eq!(value["turn"]["spoke"], json!([]));
+
+        hub.grant("bridge", "evt.roles.>");
+        let sent = handler.send(&message).await.unwrap();
+        let value = handler.doc.lock().await.value.clone();
+        assert_eq!(value["turn"]["spoke"], json!([sent["id"]]));
+        assert_eq!(hub.stored()[0].decode().unwrap().body["note"], "one");
     }
 
     async fn interrupted_refusal() -> (MemoryHub, Handler, String, String) {

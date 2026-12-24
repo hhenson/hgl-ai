@@ -680,7 +680,6 @@ impl SeatRt {
                 // The deputy's, for what follows its turn.
                 turn.remove("spoke");
                 turn.remove("again");
-                turn.remove("since");
             }
             "busy"
         } else if self.retiring {
@@ -754,6 +753,8 @@ impl SeatRt {
         // it cannot block another task in the same admission pass.
         let mut i = 0;
         let mut stays = BTreeMap::new();
+        // A note of the deputy waits, and those after it with it.
+        let mut behind = false;
         let (key, old, mut note, found) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
@@ -762,7 +763,7 @@ impl SeatRt {
             let topic = self.topic_of(msg)?;
             let offer = self.desk.offer(&msg.env.id);
             let kept = if deputy {
-                !offer.free
+                behind || !offer.free
             } else {
                 state.holding(&self.cfg, &task(msg)).is_some()
                     || (topic.is_none()
@@ -776,6 +777,7 @@ impl SeatRt {
                 || (kept && !self.known.delivers(msg))
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
+                behind |= !self.known.stays(msg);
                 i += 1;
                 continue;
             }
@@ -820,6 +822,7 @@ impl SeatRt {
             // The claim replaces this revision, so what lets the note past the
             // hold is read in it too.
             if kept && !old.as_ref().is_some_and(|old| ways::delivers(&old.value)) {
+                behind = true;
                 i += 1;
                 continue;
             }
@@ -834,7 +837,7 @@ impl SeatRt {
                     i += 1;
                     continue;
                 }
-                let again = deputy && own["again"]["note"] == msg.env.id;
+                let again = deputy && deputy::owed(&own, &msg.env.id).is_some();
                 if old.value.get("end").is_some() && !again {
                     d.ack().await?;
                     self.pending.remove(i);
@@ -874,14 +877,11 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
-        let again = before.get("again").filter(|row| row["note"] == msg.env.id);
+        let mut again = false;
         if deputy {
-            deputy::complete(bus, &mut job, msg, &before, again).await?;
+            deputy::complete(bus, &mut job, msg, &before).await?;
             deputy::leaves(&mut next, &cfg.binding);
-        }
-        let again = again.is_some();
-        if again {
-            next.as_object_mut().context("no seat")?.remove("again");
+            again = deputy::pay(&mut next, &msg.env.id);
         }
         next["turn"] = job.turn.clone();
         next["turn"]["answers"] = replies::ends(&doc.name, &before, msg, found.as_ref());
