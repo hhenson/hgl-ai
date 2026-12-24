@@ -315,3 +315,38 @@ async fn health_says_what_ends_a_wait_before_the_attempt() {
     running.stop().await.unwrap();
     drop(workers);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_that_this_version_cannot_read_can_be_skipped() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked", "behind"]).await;
+    // As another version could have saved it.
+    let slot = format!("{}.0", cursor("demo"));
+    let doc = hub.doc_get(&slot).await.unwrap().unwrap();
+    assert_eq!(doc.value["id"], "blocked");
+    let other = json!({"id":"blocked","shape":"of another version"});
+    hub.doc_update(&slot, other, doc.revision).await.unwrap();
+    state.lock().unwrap().unavailable = false;
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    let workers = ready::workers(&ingress);
+    while !held.next().await.unwrap().unwrap().value["why"]
+        .as_str()
+        .is_some_and(|why| why.contains("another version"))
+    {}
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    let fix = checks[0]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("`hgl-ai forge override skip blocked --reason TEXT`"),
+        "{fix}"
+    );
+    assert_eq!(bound(&bus), 0);
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    past(&hub, "behind").await;
+    assert_eq!(bound(&bus), 1);
+    running.stop().await.unwrap();
+    drop(workers);
+}

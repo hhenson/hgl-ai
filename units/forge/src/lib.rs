@@ -14,6 +14,7 @@ pub mod receiver;
 mod redact;
 mod schema;
 mod text;
+pub mod way;
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]

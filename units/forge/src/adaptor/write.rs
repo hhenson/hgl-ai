@@ -132,6 +132,11 @@ impl Writes {
         }
     }
 
+    /// So long a write with no answer can still arrive.
+    pub fn settle_s(&self) -> u32 {
+        self.figures.now().0.settle_s
+    }
+
     /// A place in the lane's queue, taken now. To drop it gives it back.
     fn turn(&self, name: String) -> Turn {
         let mut lanes = self.lanes.lock().unwrap();

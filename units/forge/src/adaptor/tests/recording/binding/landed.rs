@@ -1,7 +1,7 @@
 //! What has landed is closed on the forge (#3695).
 use super::skip::fault::FailReads;
 use super::*;
-use hgl_ai_kit::Clock;
+use hgl_ai_kit::{Answer, Clock};
 use tokio::task::JoinHandle;
 
 const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -754,4 +754,54 @@ async fn a_landing_whose_document_is_gone_holds_nothing_out_of_the_scan() {
     assert_eq!(rig.states(), ["open", "open"]);
     let read: Vec<_> = rig.ingress.deferred.items().keys().cloned().collect();
     assert_eq!(read, [("demo".into(), 12), ("demo".into(), 40)]);
+}
+
+async fn ask(bus: &MemoryHub, way: &str) -> Value {
+    let operator = bus.connect("operator");
+    let until = operator.clock().now() + chrono::Duration::minutes(5);
+    let body = json!({"way":way,"item":{"id":"merged-1"},"reason":"the forge refuses it"});
+    let request = Draft::new("req.forge.override", body);
+    let Answer::Reply(reply) = operator.request(request, until).await.unwrap() else {
+        panic!("missing {way} reply")
+    };
+    reply.body["state"].clone()
+}
+
+/// The forge refuses the comment each time, so the issue is read by no scan.
+#[tokio::test(start_paused = true)]
+async fn a_skip_ends_a_landing_that_the_forge_refuses_and_an_unskip_closes_it() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    rig.bus.only("req.forge.*", &["operator"]);
+    let hub = rig.ingress.hub.clone();
+    let now = hub.clock().now();
+    let service = Service::new(ROLE, "test", hub).boot(now, None).started(now);
+    let service = service.consume(&[landings::SUBJECT]);
+    let running = service.start(read::Reader(rig.ingress.clone())).await;
+    let mut running = running.unwrap();
+    let lander = rig.bus.connect("lander");
+    lander.publish(event(Some(12))).await.unwrap();
+    running.wait(|s| !s.handled.is_empty()).await;
+    rig.forge(|f| f.write_answers = vec![Some(403), Some(403)]);
+    rig.go();
+    rig.idle().await;
+    let trouble = rig.trouble();
+    assert!(trouble.contains("(landing merged-1)"), "{trouble}");
+    let fix = rig.ingress.landings.check().fix.unwrap();
+    assert!(fix.contains("hgl-ai forge override skip"), "{fix}");
+    assert!(rig.ingress.landings.holds("demo", 12));
+
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert!(!rig.ingress.landings.holds("demo", 12));
+    assert_eq!(rig.trouble(), LEFT);
+    assert_eq!(rig.states(), ["open", "open"]);
+    // It stays so after a start, and without the forge's leave.
+    rig.stop();
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.states(), ["open", "open"]);
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.comments().len(), 1);
+    running.stop().await.unwrap();
 }
