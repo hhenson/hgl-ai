@@ -3,6 +3,7 @@
 //! that is not valid leaves the last good ones in force, and the health check
 //! `settings` shows those.
 use super::*;
+use kit::hub::nats::ACK_WAIT;
 use tokio::sync::watch;
 
 const BEAT_S: u32 = 30;
@@ -42,7 +43,8 @@ pub struct Tuning {
     /// replies apart. A later one is read again when a turn takes it.
     pub held_notes: u32,
     /// A note returned at a stop comes again after this, by when the stopping
-    /// process no longer pulls it.
+    /// process no longer pulls it. At most the hub's wait for an acknowledgement:
+    /// the next start keeps the notes' order for that long.
     pub return_after_s: u32,
     /// The load of this machine is read and written this often.
     pub load_every_s: u32,
@@ -129,6 +131,12 @@ impl Tuning {
             format!("{key} is 0")
         } else if self.hub_retry_s > BEAT_S {
             format!("hub_retry_s is over {BEAT_S}, the beat")
+        } else if self.return_after() > ACK_WAIT {
+            // The next start keeps the order of what came before it for no longer.
+            format!(
+                "return_after_s is over {}, the hub's wait for an acknowledgement",
+                ACK_WAIT.as_secs()
+            )
         } else if self.load_every_s > self.load_history_every_s {
             "load_every_s is over load_history_every_s, so a row would have no sample".into()
         } else if self.load_history_s.div_ceil(self.load_history_every_s) > load::MOST_ROWS {
@@ -278,12 +286,16 @@ mod tests {
         let most = "load_every_s=1\nload_history_every_s=60\nload_history_s=17280";
         let set = read(&format!("[bridge.tuning]\n{most}\n")).unwrap();
         assert_eq!(set.load_history_s, 288 * 60);
+        let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
+        assert_eq!(set.return_after_s, 300);
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
             "quiet_beats='x'",
             "hub_retry_s=0",
             "hub_retry_s=31",
+            "return_after_s=0",
+            "return_after_s=301",
             "quite_beats=3",
             "load_every_s=0",
             "load_every_s=601",

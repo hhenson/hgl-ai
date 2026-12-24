@@ -934,6 +934,7 @@ async fn every_proposal_is_kept() {
 const LAND: &str = "req.lander.land";
 const ROLL: &str = "req.deploy.roll";
 const BUILD: &str = "req.builder.again";
+const TEST: &str = "req.tester.again";
 const RUN: &str = "req.bridge.run";
 const TURN: &str = "20261223T150000Z-host-a-impl-demo-12-1-1";
 
@@ -956,6 +957,11 @@ fn deploy(id: &str, version: &str) -> Value {
 fn again(id: &str) -> Value {
     json!({ "id": id, "act": "again", "sentence": "Build it again.",
         "request": { "kind": BUILD, "body": { "id": "20261223-150102-7f3a01" } } })
+}
+
+fn test_again(id: &str) -> Value {
+    json!({ "id": id, "act": "again", "sentence": "Test it again.",
+        "request": { "kind": TEST, "body": { "id": "20261223-151500-7f3a04" } } })
 }
 
 fn end_run(id: &str, action: &str) -> Value {
@@ -1020,6 +1026,27 @@ impl Gate {
             all.any(|w| w.name == name && w.value["out"]["ask"]["taken"].is_string())
         };
         self.fleet.bus.until(is).await;
+    }
+
+    /// Wait until the card of `id`, which is on its way, says why it has no end.
+    async fn says(&self, id: &str) -> String {
+        let name = format!("doc.owner.thread.{}", self.thread);
+        let is = |h: &MemoryHub| {
+            let last = h.writes().into_iter().rfind(|w| w.name == name);
+            last.is_some_and(|w| named(&w.value, id).is_some_and(|p| p["reason"].is_string()))
+        };
+        self.fleet.bus.until(is).await;
+        let p = self.proposal(id).await;
+        assert_eq!(p["state"], "doing", "{p}");
+        p["reason"].as_str().unwrap().to_owned()
+    }
+
+    /// The owner's request `id` once more, as after a stop before its reply.
+    async fn again(&self, id: &str) -> store::Result<store::Outcome> {
+        let all = self.fleet.sent_requests();
+        let msg = all.iter().find(|m| m.env.id == id).unwrap();
+        let limits = Live::default().refresh().limits();
+        store::take(self.fleet.owner().as_ref(), msg, &limits, None).await
     }
 
     async fn presses(&self, who: &str, id: &str, act: Value, with: Value) -> Reply {
@@ -1231,6 +1258,11 @@ async fn a_moved_head_is_shown_again() {
     assert!(refusal(&refused).contains("the head has moved"));
     assert_eq!(gate.proposal("p-2").await["state"], "replaced");
     assert!(gate.fleet.sent(LAND).is_empty() && gate.fleet.pending().await.is_empty());
+    // The same tap after a stop that lost its reply is not answered as done.
+    let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
+        panic!("taken")
+    };
+    assert!(why.0.contains("nothing was asked"), "{}", why.0);
 
     let t = gate.fleet.thread(&gate.thread).await;
     let card = t["proposals"].as_array().unwrap().last().unwrap().clone();
@@ -1251,19 +1283,24 @@ async fn a_moved_head_is_shown_again() {
 #[tokio::test]
 async fn a_roll_ends_with_its_hosts() {
     let (old, new) = (commit('a'), commit('b'));
-    for back in [false, true] {
-        let mut gate = Gate::acts("tap").await;
+    for (back, asked) in [(false, "tap"), (true, "tap"), (false, "at_once")] {
+        let mut gate = Gate::acts(asked).await;
         gate.proposes(deploy("p-0", &new)).await;
         assert!(why(&gate.proposal("p-0").await).contains("no host"));
         gate.runs("host-a", &old).await;
         gate.runs("host-b", &old).await;
         gate.answers("deploy", |_| Some(Reply::accepted()));
-        gate.proposes(deploy("p-1", &new)).await;
+        let note = gate.note.clone();
+        gate.proposes(of(deploy("p-1", &new), &note)).await;
         assert_eq!(
             gate.proposal("p-1").await["shows"],
             json!({ "unit": "bridge", "now": old, "then": new })
         );
-        gate.accepts("t-1", "p-1").await;
+        if asked == "tap" {
+            assert_eq!(gate.proposal("p-1").await["state"], "waiting");
+            assert!(gate.fleet.sent(ROLL).is_empty());
+            gate.accepts("t-1", "p-1").await;
+        }
         let body = gate.asked(ROLL, 1).await.remove(0).2;
         assert_eq!(
             body,
@@ -1289,7 +1326,9 @@ async fn a_roll_ends_with_its_hosts() {
             continue;
         }
         gate.tells("deploy", "evt.deploy.rolled", None, last).await;
-        assert_eq!(gate.proposal("p-1").await["state"], "done");
+        let p = gate.proposal("p-1").await;
+        let by = if asked == "tap" { "tap" } else { "table" };
+        assert_eq!((&p["state"], &p["by"]), (&json!("done"), &json!(by)));
         let t = gate.fleet.thread(&gate.thread).await;
         assert_eq!(
             t["changes"][0]["what"],
@@ -1365,7 +1404,64 @@ async fn a_build_runs_again_and_a_run_is_ended() {
     assert_eq!(what(1), format!("Ended the run {TURN}"));
 }
 
-/// With no answer in time the card says that, and nothing goes out much later.
+/// Each of them at a tap and at once, a test run too.
+#[tokio::test]
+async fn the_acts_with_no_event_go_by_tap_and_by_table() {
+    for asked in ["tap", "at_once"] {
+        let mut gate = Gate::acts(asked).await;
+        for unit in ["builder", "tester"] {
+            gate.answers(unit, |_| {
+                let mut reply = Reply::accepted();
+                reply.value = Some(json!({ "id": "20261224-080000-7f3a02" }));
+                Some(reply)
+            });
+        }
+        gate.answers("bridge.host-b", |_| Some(Reply::done()));
+        let note = gate.note.clone();
+        let by = if asked == "tap" { "tap" } else { "table" };
+        for (id, act, kind, what) in [
+            (
+                "p-1",
+                again("p-1"),
+                BUILD,
+                "Build 20261223-150102-7f3a01 runs again as 20261224-080000-7f3a02".to_owned(),
+            ),
+            (
+                "p-2",
+                test_again("p-2"),
+                TEST,
+                "Test run 20261223-151500-7f3a04 runs again as 20261224-080000-7f3a02".to_owned(),
+            ),
+            (
+                "p-3",
+                end_run("p-3", "end"),
+                RUN,
+                format!("Ended the run {TURN}"),
+            ),
+        ] {
+            gate.proposes(of(act, &note)).await;
+            if asked == "tap" {
+                assert_eq!(gate.proposal(id).await["state"], "waiting");
+                assert!(gate.fleet.sent(kind).is_empty());
+                gate.accepts(&format!("t-{id}"), id).await;
+            }
+            assert_eq!(gate.becomes(id, "done").await["by"], by, "{kind}");
+            let t = gate.fleet.thread(&gate.thread).await;
+            assert_eq!(
+                t["changes"].as_array().unwrap().last().unwrap()["what"],
+                what
+            );
+            assert_eq!(gate.fleet.sent(kind).len(), 1);
+        }
+        let (_, env, body) = gate.fleet.sent(TEST).remove(0);
+        assert_eq!(
+            (&env["v"], &body),
+            (&json!(1), &json!({ "id": "20261223-151500-7f3a04" }))
+        );
+    }
+}
+
+/// With no answer in time an act that has no event ends, and the card says why.
 #[tokio::test]
 async fn an_unanswered_request_ends() {
     let mut gate = Gate::acts("tap").await;
@@ -1376,6 +1472,134 @@ async fn an_unanswered_request_ends() {
     gate.fleet.clock.advance(Duration::seconds(61));
     let p = gate.becomes("p-1", "refused").await;
     assert!(why(&p).contains("unit builder gave no answer"));
+}
+
+/// A landing with no answer in time may have been taken, so its event still ends it.
+#[tokio::test]
+async fn an_unanswered_landing_is_still_heard() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |_| None);
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.asked(LAND, 1).await;
+    gate.fleet.clock.advance(Duration::seconds(61));
+    let said = gate.says("p-1").await;
+    assert!(said.contains("unit lander gave no answer"), "{said}");
+    assert!(said.contains("still waited for"), "{said}");
+    gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+        .await;
+    let p = gate.proposal("p-1").await;
+    assert_eq!((&p["state"], &p["reason"]), (&json!("done"), &Value::Null));
+    assert!(leftovers(&gate.fleet).await.is_empty());
+}
+
+/// A request that the unit got too late did nothing there, and is not sent again.
+#[tokio::test]
+async fn a_request_that_came_too_late_ends() {
+    let mut gate = Gate::acts("tap").await;
+    gate.runs("host-a", &commit('a')).await;
+    gate.answers("deploy", |_| {
+        Some(Reply::refused("late: received after its until"))
+    });
+    gate.proposes(deploy("p-1", &commit('b'))).await;
+    gate.accepts("t-1", "p-1").await;
+    let p = gate.becomes("p-1", "refused").await;
+    assert!(why(&p).contains("unit deploy got the request too late"));
+    assert_eq!(gate.fleet.sent(ROLL).len(), 1);
+}
+
+/// An accepted act whose event never comes is named by the health check, and the owner can end
+/// the wait. What its event says after that changes nothing.
+#[tokio::test]
+async fn the_owner_ends_the_wait_for_an_event() {
+    let mut gate = Gate::acts("tap").await;
+    let head = commit('a');
+    gate.head(&head).await;
+    gate.answers("lander", |m| Some(queued(&m.env.id)));
+    gate.proposes(land("p-1", &head)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.taken("p-1").await;
+    let (_, detail) = gate.fleet.check("h-1", "proposals").await;
+    let name = format!("{}.p-1", gate.thread);
+    assert!(
+        detail.contains("1 accepted and waiting") && detail.contains(&name),
+        "{detail}"
+    );
+    assert!(refusal(&gate.accepts("t-2", "p-1").await).contains("it is doing"));
+
+    let page = json!({ "session": "ses-1", "user": "github:owner-login" });
+    let done = gate
+        .taps("console", "t-3", "decline", "p-1", page.clone())
+        .await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let p = gate.proposal("p-1").await;
+    assert_eq!(p["state"], "declined");
+    assert!(p["reason"].as_str().unwrap().contains("not taken back"));
+    assert!(leftovers(&gate.fleet).await.is_empty());
+    let same = gate.again("t-3").await;
+    assert!(matches!(same, Ok(store::Outcome::Taken(t)) if t.repeated));
+    let other = gate.taps("console", "t-4", "decline", "p-1", page).await;
+    assert!(refusal(&other).contains("declined"));
+    let (_, detail) = gate.fleet.check("h-2", "proposals").await;
+    assert!(detail.contains("has its end"), "{detail}");
+
+    gate.tells("lander", "evt.lander.landed", Some(&head), landed())
+        .await;
+    assert_eq!(gate.proposal("p-1").await, p);
+}
+
+/// The head moves between the checks of a button and its request: the card is shown again, and
+/// the same button after a stop is not answered as done.
+#[tokio::test]
+async fn a_button_whose_head_moves_asks_nothing() {
+    let gate = Gate::acts("tap").await;
+    let (old, new) = (commit('a'), commit('b'));
+    gate.head(&old).await;
+    let id = hgl_ai_owner::model::derived("button", "b-1");
+    let point = format!("create:doc.owner.proposed.{}.{id}", gate.thread);
+    let held = gate.fleet.bus.gate(&point);
+    let here = json!({ "session": "ses-1", "id": gate.thread });
+    let pressed = gate.presses("console", "b-1", land("", &old), here);
+    let moves = async {
+        held.reached().await;
+        gate.head(&new).await;
+        held.open();
+    };
+    let (refused, ()) = tokio::join!(pressed, moves);
+    assert!(refusal(&refused).contains("the head has moved"));
+    assert_eq!(gate.proposal(&id).await["state"], "replaced");
+    let t = gate.fleet.thread(&gate.thread).await;
+    let card = t["proposals"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&card["state"], &card["shows"]["head"]),
+        (&json!("waiting"), &json!(new))
+    );
+    let Err(store::Error::Refused(why)) = gate.again("b-1").await else {
+        panic!("taken")
+    };
+    assert!(why.0.contains("nothing was asked"), "{}", why.0);
+    assert!(gate.fleet.sent(LAND).is_empty());
+}
+
+/// A task that a plain button files links the thread that it got.
+#[tokio::test]
+async fn a_buttons_task_links_its_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("host.toml");
+    let text = "[owner]\nconsole_url = \"https://console.example/\"\n";
+    std::fs::write(&path, text).unwrap();
+    let gate = Gate::with(Live::at(&path)).await;
+    let page = json!({ "session": "ses-1" });
+    let done = gate.presses("console", "b-1", task(""), page).await;
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let thread = done.value.unwrap()["id"].as_str().unwrap().to_owned();
+    let body = gate.writes(1).await[0].2["body"].clone();
+    let first = format!(
+        "Written by the owner, from [thread {thread}](<https://console.example/t/{thread}>)."
+    );
+    assert!(body.as_str().unwrap().starts_with(&first), "{body}");
 }
 
 /// A plain button counts as the tap: from the page in a session of a passkey, and with a

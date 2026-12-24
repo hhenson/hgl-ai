@@ -91,7 +91,8 @@ impl Drop for Following {
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     let index = Arc::new(Index::new(hub.clock().now()));
     let ready = async {
-        store::resume(hub.as_ref(), &live.refresh().limits()).await?;
+        let limits = live.refresh().limits();
+        store::resume(hub.as_ref(), &limits, live.console().as_deref()).await?;
         store::find_projects(hub.as_ref()).await?;
         index.load(hub.as_ref()).await
     };
@@ -139,7 +140,8 @@ impl Owner {
 
     async fn resume(&self, hub: &dyn Hub) -> store::Result<()> {
         if self.unfinished.load(Ordering::Relaxed) {
-            store::resume(hub, &self.live.refresh().limits()).await?;
+            let limits = self.live.refresh().limits();
+            store::resume(hub, &limits, self.live.console().as_deref()).await?;
             self.unfinished.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -213,7 +215,7 @@ impl Unit for Owner {
             Err(e) => Check::warn("controller", e.to_string(), "see hgl-ai rules show"),
         };
         let [search, texts] = self.index.checks(self.live.refresh().slow());
-        let acts = self.work.check();
+        let acts = self.work.check(hub).await;
         vec![self.live.check(), inputs, seat, acts, search, texts]
     }
 
@@ -234,7 +236,12 @@ impl Unit for Owner {
             QUESTION | RELEASE_QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
-            LANDED | NOT_LANDED | ROLLED | ROLLED_BACK => gate::came(hub, msg, &limits).await,
+            LANDED | NOT_LANDED | ROLLED | ROLLED_BACK => {
+                let done = gate::came(hub, msg, &limits).await;
+                // One that has its end now is no longer late.
+                self.work.wake();
+                done
+            }
             PROPOSED => {
                 let console = self.live.console();
                 let done = gate::proposed(hub, msg, &limits, console.as_deref()).await;
@@ -274,7 +281,8 @@ impl Unit for Owner {
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
-        let taken = store::take(hub, msg, &self.live.refresh().limits()).await;
+        let limits = self.live.refresh().limits();
+        let taken = store::take(hub, msg, &limits, self.live.console().as_deref()).await;
         self.work.wake();
         match taken {
             Ok(Outcome::Taken(taken)) => done(taken),

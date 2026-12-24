@@ -998,9 +998,10 @@ fn may_answer(how: &Opened, i: &Input) -> std::result::Result<(), Refused> {
 
 /// Whether the input can be taken, before anything is written: the fold, who may answer, the
 /// model, what a decision names, and the note's size (v2's `owner_event`).
-async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
+async fn check(hub: &dyn Hub, i: &Input, limits: &Limits, console: Option<&str>) -> Result<()> {
     if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
-        return gate::may_tap(hub, &i.ev.thread, proposal, &i.ev.id).await;
+        let accept = matches!(i.ev.body, Body::Accept { .. });
+        return gate::may_tap(hub, &i.ev.thread, proposal, &i.ev.id, accept).await;
     }
     let old = thread_doc(hub, &i.ev.thread).await?.map(|(t, _)| t);
     if let Some(t) = &old
@@ -1018,7 +1019,7 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
             Some(t) => t,
             None => fold(None, &i.ev, seat.as_deref().unwrap_or_default())?,
         };
-        return gate::may_press(hub, &t, &button, limits).await;
+        return gate::may_press(hub, &t, &button, limits, console).await;
     }
     if matches!(i.ev.body, Body::Start { .. }) && old.is_some() {
         return Ok(());
@@ -1102,18 +1103,24 @@ pub fn masked(mut body: Value) -> std::result::Result<Value, Refused> {
     Ok(body)
 }
 
-/// Take one `req.owner.answer`. An `Err` of the hub: nothing is known to be written.
-pub async fn take(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Outcome> {
+/// Take one `req.owner.answer`. An `Err` of the hub: nothing is known to be written. `console` is
+/// the console's address.
+pub async fn take(
+    hub: &dyn Hub,
+    msg: &Message,
+    limits: &Limits,
+    console: Option<&str>,
+) -> Result<Outcome> {
     let mut msg = msg.clone();
     if msg.body["type"] == "record" {
         msg.body = masked(msg.body)?;
     }
     let msg = &msg;
     let i = input(hub, msg).await?;
-    check(hub, &i, limits).await?;
+    check(hub, &i, limits, console).await?;
     let pending = json!({ "message": msg.to_json(), "place": msg.place });
     create(hub, &pending_name(&msg.env.id), &pending).await?;
-    match finish(hub, msg, limits).await {
+    match finish(hub, msg, limits, console).await {
         Ok(taken) => Ok(Outcome::Taken(taken)),
         Err(Error::Hub(e)) => Ok(Outcome::Unfinished(e)),
         Err(e) => Err(e),
@@ -1131,7 +1138,7 @@ pub async fn pending(hub: &dyn Hub) -> Result<Vec<String>> {
 
 /// Go on with the inputs that a stop or a lost hub left between their steps. One that
 /// cannot go on stays, for the health check to name, and holds up no other.
-pub async fn resume(hub: &dyn Hub, limits: &Limits) -> Result<()> {
+pub async fn resume(hub: &dyn Hub, limits: &Limits, console: Option<&str>) -> Result<()> {
     for name in pending(hub).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
@@ -1141,7 +1148,7 @@ pub async fn resume(hub: &dyn Hub, limits: &Limits) -> Result<()> {
             .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
         let msg = Message::decode(bytes.as_bytes(), place)
             .map_err(|e| HubError::Invalid(format!("{name}: {e}")))?;
-        match finish(hub, &msg, limits).await {
+        match finish(hub, &msg, limits, console).await {
             Ok(taken) => tracing::info!(thread = taken.thread, "an unfinished input is recorded"),
             // The thread moved on before it was recorded.
             Err(Error::Refused(why)) => {
@@ -1158,8 +1165,13 @@ pub async fn resume(hub: &dyn Hub, limits: &Limits) -> Result<()> {
 
 /// The steps of an input, each done once however often this runs; then its pending
 /// document goes. A refusal is before the first of them.
-async fn finish(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
-    let done = steps(hub, msg, limits).await;
+async fn finish(
+    hub: &dyn Hub,
+    msg: &Message,
+    limits: &Limits,
+    console: Option<&str>,
+) -> Result<Taken> {
+    let done = steps(hub, msg, limits, console).await;
     if !matches!(done, Err(Error::Hub(_))) {
         let name = pending_name(&msg.env.id);
         if let Some(doc) = hub.doc_get(&name).await? {
@@ -1172,7 +1184,12 @@ async fn finish(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> 
     done
 }
 
-async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
+async fn steps(
+    hub: &dyn Hub,
+    msg: &Message,
+    limits: &Limits,
+    console: Option<&str>,
+) -> Result<Taken> {
     let i = input(hub, msg).await?;
     let thread = i.ev.thread.clone();
     if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
@@ -1199,7 +1216,7 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
         if thread_doc(hub, &thread).await?.is_none() {
             record(hub, &i.ev, limits).await?;
         }
-        let repeated = gate::press(hub, &thread, &button, limits).await?;
+        let repeated = gate::press(hub, &thread, &button, limits, console).await?;
         return Ok(Taken {
             thread,
             repeated,

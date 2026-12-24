@@ -116,7 +116,8 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   another act waits for one. A refusal that says only that the outcome is not known (`undecided`) is
   no end: the act stays `doing`, and the same write goes out again after `act_wait_seconds`, under
   the same key, so it is made once. That is a new request with an id of its own, since the hub drops
-  an id that it has seen and gives its old reply again. With no reply at all the id stays. The health check `proposals` warns of it.
+  an id that it has seen and gives its old reply again. With no reply at all the id stays. The
+  health check `proposals` warns of it.
 - **The key and `first_attempt`** of a write are the unit's, not the model's. A task's text begins
   with who wrote it and its thread, as a link where `[owner] console_url` is set.
 - **The card of a priority** has `now`, whether the issue has it. It has no title: `doc.state.task`
@@ -130,7 +131,8 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   and the thread as the owner's word: builds that the proposal names are left out.
 - **The head** is the card's. Where `doc.state.pr` has another by the time of the tap, nothing is
   asked, the tap is refused with the reason, and a new card with the new head replaces the old one.
-  A pull request that is not known there is refused.
+  The same tap, when it comes again, is refused too. A pull request that is not known there is
+  refused.
 - **The title** on the card is that of the pull request's task: no document has its own.
 - **`deploy`** shows the version now (a list, where the hosts differ) and then. `prior` goes along
   where all hosts have one version. An order to one host is refused.
@@ -139,19 +141,26 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
   head, or with the `evt.lander.refused` of that ask that has no `retry`. `deploy` ends once
   `evt.deploy.rolled` came from each host that had another version, or with the first
   `evt.deploy.rolled_back`. Until then the act is `doing`, also over a restart.
-- **No answer** within `act_wait_seconds` ends it as refused, and the reason says that the outcome is
-  not known. A fault of the lander (`again` in its reply) and a request that came too late are asked
-  again under a new id.
-- **Not heard of:** an ask that the operator drops at the lander, and a roll that unit deploy gives up
-  after it accepted it, have no event that is read here. Such a card stays `doing`.
+- **No answer** within `act_wait_seconds`: the outcome is not known, and the card says so. `again` and
+  `end_run` end with that, as refused. `land` and `deploy` stay `doing`, since their event can still
+  come, and are asked again under the same id. A fault of the lander (`again` in its reply) is
+  asked again under a new id. A request that the unit got too late did nothing there, and ends as
+  refused.
+- **Not heard of:** no event that is read here tells of an ask that the operator drops at the lander,
+  of one that an ask for a newer head replaces there, or of a roll that unit deploy gives up after it
+  accepted it. Such a card stays `doing`, and counts as open. The health check `proposals` lists each
+  act that was accepted and has no end.
+- **The way out:** `decline` of a landing or a roll that is `doing` ends the wait: the card is
+  `declined`. The request is not taken back, and what its event says later is not recorded on the
+  card.
 
 ### A plain button
 
 `act` of `req.owner.answer.v2` is a proposal that has had its tap, with a sentence of the unit's own.
 It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
 let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
-it names no thread it gets a conversation of its own, and no seat gets a note of it. A button for a
-rule is refused for now.
+it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
+comment that it files links that thread. A button for a rule is refused for now.
 
 ## Search
 
