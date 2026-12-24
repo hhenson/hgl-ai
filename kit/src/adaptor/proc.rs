@@ -487,6 +487,51 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
     }
 }
 
+/// The fields of `/proc/PID/stat` from the third, `state`, on. The line is `pid (comm)
+/// state ppid pgrp ...`; the name may hold spaces, parentheses and bytes that are no UTF-8
+/// (the kernel cuts it at a length, in the middle of a character), so it is read as bytes
+/// up to the last `)`, and the numeric fields as ASCII.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_fields(line: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let end = line.iter().rposition(|b| *b == b')')? + 1;
+    Some(
+        line[end..]
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|f| !f.is_empty()),
+    )
+}
+
+fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+/// The 22nd field of a `stat` line, `starttime`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_started(line: &[u8]) -> Option<u64> {
+    number(stat_fields(line)?.nth(19)?)
+}
+
+/// `(state, ppid, pgrp)` of a `stat` line.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_state(line: &[u8]) -> Option<(char, i32, i32)> {
+    let mut f = stat_fields(line)?;
+    let state = char::from(*f.next()?.first()?);
+    Some((state, number(f.next()?)?, number(f.next()?)?))
+}
+
+/// The real uid on the `Uid:` line of `/proc/PID/status`, read from bytes as the name above
+/// it need not be UTF-8.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn status_uid(status: &[u8]) -> Option<u32> {
+    let line = status
+        .split(|b| *b == b'\n')
+        .find_map(|l| l.strip_prefix(b"Uid:"))?;
+    number(
+        line.split(|b| b.is_ascii_whitespace())
+            .find(|f| !f.is_empty())?,
+    )
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     //! The group and the marker's carriers, from `/proc`.
@@ -560,26 +605,20 @@ mod imp {
         std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
     }
 
-    /// The fields of `/proc/PID/stat` from the third, `state`, on.
-    fn fields(pid: i32) -> Option<String> {
-        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens.
-        Some(s[s.rfind(')')? + 1..].to_owned())
+    /// The bytes of `/proc/PID/stat`: the task name in it need not be UTF-8, as where the
+    /// kernel cut it in the middle of a character.
+    fn raw_stat(pid: i32) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/stat")).ok()
     }
 
     /// The 22nd field, `starttime`.
     pub(super) fn started(pid: i32) -> Option<u64> {
-        fields(pid)?.split_whitespace().nth(19)?.parse().ok()
+        super::stat_started(&raw_stat(pid)?)
     }
 
     /// `(state, ppid, pgrp)`.
     fn stat(pid: i32) -> Option<(char, i32, i32)> {
-        let rest = fields(pid)?;
-        let mut f = rest.split_whitespace();
-        let state = f.next()?.chars().next()?;
-        let ppid = f.next()?.parse().ok()?;
-        let pgrp = f.next()?.parse().ok()?;
-        Some((state, ppid, pgrp))
+        super::stat_state(&raw_stat(pid)?)
     }
 
     /// Whether `pid` is a zombie or gone.
@@ -607,16 +646,14 @@ mod imp {
     fn may_be_since(since: Option<&Since>, pid: i32) -> bool {
         // SAFETY: getuid(2) only returns a number.
         let me = unsafe { libc::getuid() };
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let uid = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next());
+        let status = std::fs::read(format!("/proc/{pid}/status")).unwrap_or_default();
+        let uid = super::status_uid(&status);
         let no_older = |run: &Since| {
             started(pid)
                 .is_some_and(|p| p > run.tick || (p == run.tick && !run.before.contains(&pid)))
         };
         since.is_some_and(no_older)
-            && uid.is_some_and(|u| u.parse() == Ok(me))
+            && uid == Some(me)
             && group_of(&pid.to_string()) == group_of("self")
             // The environment of one that has ended cannot be read either.
             && stat(pid).is_some_and(|(s, _, _)| s != 'Z' && s != 'X')
@@ -661,8 +698,19 @@ mod imp {
         None
     }
 
-    /// Whether `pid` is a zombie or gone.
-    pub(super) fn ended(pid: i32) -> bool {
+    /// What libproc says of a process.
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Lookup {
+        /// Its state: a zombie, or not.
+        Found { zombie: bool },
+        /// No such process.
+        Gone,
+        /// The lookup is refused, as under the single-user Seatbelt profile
+        /// (`process-info-pidinfo`, hgl-ai#407): it says nothing of the process.
+        Denied,
+    }
+
+    pub(super) fn lookup(pid: i32) -> Lookup {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
         // The argument 1 makes the call answer for a zombie too.
@@ -672,7 +720,45 @@ mod imp {
             let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, to, size);
             (n, info.assume_init())
         };
-        n != size || info.pbi_status == libc::SZOMB
+        if n == size {
+            return Lookup::Found {
+                zombie: info.pbi_status == libc::SZOMB,
+            };
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Lookup::Gone,
+            _ => Lookup::Denied,
+        }
+    }
+
+    /// Whether `pid`, a child of this process, has ended and is not collected yet: `waitid`
+    /// with `WNOWAIT` leaves it to be collected by whoever waits for it. `None` for one
+    /// that is not a child, of which it says nothing.
+    pub(super) fn uncollected_child(pid: i32) -> Option<bool> {
+        // SAFETY: a zeroed siginfo_t is valid and waitid only writes it.
+        let (waited, info) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            let waited = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags);
+            (waited, info)
+        };
+        (waited == 0).then_some(info.si_pid == pid)
+    }
+
+    /// Whether `pid`, which answers signal 0, is a zombie. A refused lookup is not an end:
+    /// of a child of this process `waitid` tells a zombie, and what no call can tell is
+    /// taken to run.
+    pub(super) fn ended(pid: i32) -> bool {
+        match lookup(pid) {
+            Lookup::Found { zombie } => zombie,
+            Lookup::Gone => true,
+            Lookup::Denied => ended_unseen(pid),
+        }
+    }
+
+    /// [`ended`] where the lookup is refused.
+    pub(super) fn ended_unseen(pid: i32) -> bool {
+        uncollected_child(pid).unwrap_or(false)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
@@ -772,6 +858,28 @@ fn read_tail(mut r: impl Read, masker: &Masker) -> String {
 pub mod testing {
     use super::{CmdSpec, Limits};
 
+    /// What the libproc lookup says of `pid` on macOS: `running`, `zombie`, `gone` or
+    /// `denied`.
+    #[cfg(target_os = "macos")]
+    pub fn lookup(pid: i32) -> &'static str {
+        use super::imp::Lookup;
+        match super::imp::lookup(pid) {
+            Lookup::Found { zombie: false } => "running",
+            Lookup::Found { zombie: true } => "zombie",
+            Lookup::Gone => "gone",
+            Lookup::Denied => "denied",
+        }
+    }
+
+    /// [`super::alive`] as it is where the lookup is refused (the single-user Seatbelt
+    /// profile): signal 0, and for a child of this process `waitid`.
+    #[cfg(target_os = "macos")]
+    pub fn alive_when_lookup_is_denied(pid: i32) -> bool {
+        // SAFETY: signal 0 checks existence only.
+        let answers = unsafe { libc::kill(pid, 0) } == 0;
+        answers && !super::imp::ended_unseen(pid)
+    }
+
     /// A value of `HGL_AI_TURN` unique per process and per call: `reap` kills every
     /// process carrying a run's marker, so a fixed one lets two test runs on one host
     /// kill each other's children (hgl-ai#77, hgl-ai#72).
@@ -850,6 +958,43 @@ mod tests {
         for key in &keys[4..] {
             assert_eq!(edits[std::ffi::OsStr::new(key)], Some("caller".as_ref()));
         }
+    }
+
+    const REST: &[u8] = b" S 1 77 78 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 9999 123 456\n";
+
+    /// hgl-ai#3195: a name cut in the middle of its last character, or one with spaces and
+    /// parentheses, hides neither the numeric fields nor the state.
+    #[test]
+    fn a_task_name_that_is_no_utf8_or_has_parentheses_hides_no_field() {
+        let names: [&[u8]; 4] = [
+            b"plain",
+            // "\u{20ac}" is E2 82 AC; the last byte is cut off.
+            b"helper-\xe2\x82",
+            b"a) S 2 3 (b c",
+            b"\xff\xfe) (\xe2",
+        ];
+        for name in names {
+            let mut line = b"4242 (".to_vec();
+            line.extend_from_slice(name);
+            line.extend_from_slice(b")");
+            line.extend_from_slice(REST);
+            assert_eq!(stat_state(&line), Some(('S', 1, 77)), "{name:?}");
+            assert_eq!(stat_started(&line), Some(9999), "{name:?}");
+        }
+        assert_eq!(stat_state(b"4242 (x"), None);
+        assert_eq!(stat_state(b"4242 (x) S 1"), None);
+        assert_eq!(stat_started(b"4242 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn the_uid_is_read_from_bytes_whatever_the_name_holds() {
+        let mut status =
+            b"Name:\thelper-\xe2\x82\nUmask:\t0022\nUid:\t1000\t1000\t1000\t1000\n".to_vec();
+        assert_eq!(status_uid(&status), Some(1000));
+        status.extend_from_slice(b"Gid:\t5\t5\t5\t5\n");
+        assert_eq!(status_uid(&status), Some(1000));
+        assert_eq!(status_uid(b"Name:\t\xff\n"), None);
+        assert_eq!(status_uid(b"Uid:\tx\n"), None);
     }
 
     /// The login directory overrides any inherited directory.

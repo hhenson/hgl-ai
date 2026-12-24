@@ -23,7 +23,8 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs::"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && tests/integration --skip kept:: --skip pairs::"
+env = { HGL_INSTALL_TEST_BINARY = "./hgl-ai-install" }
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
 
@@ -31,7 +32,8 @@ time = "20m"
 # mount namespace, which only Linux has.
 [[step]]
 name = "integration-podman"
-run = "cd units/install && tests/unit mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration kept::"
+run = "cd units/install && tests/unit mounted:: && tests/integration kept::"
+env = { HGL_INSTALL_TEST_BINARY = "./hgl-ai-install" }
 platforms = ["linux"]
 needs = ["step:contracts", "tool:podman", "tool:nats-server"]
 time = "10m"

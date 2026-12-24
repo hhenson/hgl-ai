@@ -12,7 +12,7 @@ time = "5m"
 
 [[step]]
 name = "clippy"
-run = "cargo clippy --all-targets --locked -- -D warnings"
+run = "cargo clippy --all-targets --locked -- -D warnings && cargo clippy --all-targets --all-features --locked -- -D warnings"
 parser = "cargo"
 needs = ["tool:cargo", "step:fmt"]
 time = "30m"

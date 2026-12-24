@@ -21,17 +21,18 @@ pub struct Waits {
     /// The cut that is proven, and since when.
     pub cut: String,
     pub since: String,
-    /// The landing that closed an issue of this run: the cut is there or later.
+    /// The landing that closed an issue of this run, or the newest one when a blocker was
+    /// closed by hand: the cut is there or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     pub causes: Vec<Cause>,
     /// How many issues each cause has had, by its key.
     pub filed: BTreeMap<String, u64>,
-    /// The issue of each landing that had no review, by the key of its cause. It has no
-    /// second one, whatever becomes of the first.
-    #[serde(default)]
-    pub reviews: BTreeMap<String, u64>,
     pub notes: Vec<Note>,
+    /// The issues to comment on. Each stays until the forge adaptor has answered, also once
+    /// the run has gone on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<u64>,
 }
 
 /// One thing that is missing, which a change or an answer of the agents mends.
@@ -49,6 +50,14 @@ pub struct Cause {
     pub asked: Option<Asked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
+    /// Of a blocker: the newest landing when it was last seen open. The closing by that one or
+    /// by one before it, whenever it is heard of, is no answer to it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_at: Option<String>,
+    /// Of a blocker: the forge said that it was opened, and it was not seen open since. Which
+    /// landings came before that is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -69,7 +78,7 @@ pub struct Ended {
 #[serde(rename_all = "snake_case")]
 pub enum How {
     Closed,
-    /// Its label was taken off.
+    /// It is a blocker no more, by its labels or its title. It can still be open.
     Unlabelled,
     /// It is not in the forge's answer, and no event has said why yet.
     Gone,
@@ -131,10 +140,10 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
 }
 
 impl Held {
-    /// Write what has changed, over the revision that was read.
-    pub async fn save(&mut self, hub: &dyn Hub) -> Result<()> {
+    /// Write what has changed, over the revision that was read. Whether anything had.
+    pub async fn save(&mut self, hub: &dyn Hub) -> Result<bool> {
         let revision = match &self.saved {
-            Some((saved, _)) if *saved == self.waits => return Ok(()),
+            Some((saved, _)) if *saved == self.waits => return Ok(false),
             Some((_, revision)) => {
                 hub.doc_update(&self.key, json!(self.waits), *revision)
                     .await?
@@ -142,6 +151,6 @@ impl Held {
             None => hub.doc_create(&self.key, json!(self.waits)).await?,
         };
         self.saved = Some((self.waits.clone(), revision));
-        Ok(())
+        Ok(true)
     }
 }

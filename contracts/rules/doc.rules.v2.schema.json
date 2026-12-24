@@ -1148,7 +1148,7 @@
         },
         "step_unmeasured_gib": {
           "type": "object",
-          "description": "Added (hgl-ai#4474): what a step without a measured run reserves where its recipe sets no `memcap_gb`, in GiB. At most the limit of such a step. Never off.",
+          "description": "Added (hgl-ai#4474): what a step without a measured run reserves where its recipe sets neither `memcap_gb` nor `memory_per_job_mib`, in GiB. With `memory_per_job_mib` alone it reserves that times its jobs. At most the limit of such a step. Never off.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 1,
@@ -1175,7 +1175,7 @@
         },
         "step_min_jobs": {
           "type": "object",
-          "description": "The least jobs of a step whose recipe sets no min_jobs.",
+          "description": "The least jobs of a step whose recipe sets no min_jobs. Where the recipe has `memory_per_job_mib`, free memory can still give fewer, at least one.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1243,6 +1243,102 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 1048576
+          }
+        },
+        "step_wait_report_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#3249): how far a memory figure of the pool moves, in GiB, before a waiting build writes its record again. Default 4. 0: each figure that moved counts; a look at which none moved still writes nothing.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536
+          }
+        },
+        "step_wait_report_cores": {
+          "type": "object",
+          "description": "Added (hgl-ai#3249): the same for the idle cores. Default 16. 0: each figure that moved counts; a look at which none moved still writes nothing.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        }
+      }
+    },
+    "tester": {
+      "type": "object",
+      "description": "Added (hgl-ai#3199): the figures of the tester's step admission rules that replace those of a host's own file, by figure and by the host of the tester. One is set by `tester.<figure>.<host>`. Each has the name, the range and the meaning of 0 that it has in `builder`. A host that is not named keeps its own file's figure.",
+      "properties": {
+        "step_pool_gib": {
+          "type": "object",
+          "description": "The size of the step pool in GiB, at most what the reserve leaves. 0: only the reserve bounds it.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536
+          }
+        },
+        "step_reserve_gib": {
+          "type": "object",
+          "description": "Memory in GiB that the host keeps outside the pool.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65536
+          }
+        },
+        "step_backfill_seconds": {
+          "type": "object",
+          "description": "How long smaller requests may pass a waiting one. 0: always.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "step_min_jobs": {
+          "type": "object",
+          "description": "The least jobs of a step whose recipe sets no min_jobs.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1024
+          }
+        },
+        "step_peak_runs": {
+          "type": "object",
+          "description": "The measured runs, passed or failed, whose peaks count as recent. 0: a step reserves as before its first measured run.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "step_peak_margin_percent": {
+          "type": "object",
+          "description": "Added to the highest recent peak of a step to give what it reserves, in percent of the peak. The tester refuses more than 1000 itself.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "step_peak_margin_mib": {
+          "type": "object",
+          "description": "The least that is added to that peak, in MiB.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "step_unmeasured_gib": {
+          "type": "object",
+          "description": "What a step without a measured run reserves where its recipe sets no `memcap_gb`, in GiB. At most the limit of such a step. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
           }
         }
       }
@@ -1912,6 +2008,12 @@
           "type": "string",
           "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
           "description": "Added (the watcher card: a seat that waits on a build or a test run that was not run, or a pull request whose gate was not run, doc.state.pr waits). No v2 value."
+        },
+        "not_run_tries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Added (hgl-ai#4031): how often the coordinator asks again for work that was not run, a gate or a worker's build or test run, before it tells the controller. The first wait is `not_run_wait`, and each later one is twice as long. 0: never again by itself. The coordinator reads `[coordinator.tuning] not_run_tries` (default 3) until it reads this row."
         },
         "forge_aside": {
           "type": "string",

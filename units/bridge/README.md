@@ -199,7 +199,7 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
@@ -210,6 +210,10 @@ read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
+A worker or a topic that is bound here states what it does now at once when that
+changes, and again after `state_beats` beats without a change (hgl-ai#4679). No reader
+takes the repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A
+control seat states its own at each beat.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -634,8 +638,10 @@ Work that was stopped or not run gives no reply. Once every try at it has ended 
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. The records are read again just before the note is claimed.
-A reused result whose source a `fresh` replaced counts as no result
-(hgl-ai#4635). The note then waits until the attempt that takes over is written.
+A result that a `fresh` replaced, or whose reused source it replaced, counts as no
+result (hgl-ai#4635). The note then waits until the attempt that takes over for this
+ask is written: the `fresh` build itself, or after another asker's `fresh` the build
+that the builder's `answer_again` asks for, known by its id, or one asked for later.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

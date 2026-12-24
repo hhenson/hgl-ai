@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::Duration;
 use hgl_ai_kit::{
     Ctx, Hub, Message, Reply, Running, Service, Unit,
     clock::utc_stamp,
@@ -26,6 +27,8 @@ pub struct Fleet {
     /// Each body that asked for a build, also one that was asked again.
     pub asked: Arc<Mutex<Vec<Value>>>,
     count: Arc<Mutex<u64>>,
+    /// How far the clocks behind new ids are behind the unit's.
+    pub behind: Arc<Mutex<Duration>>,
 }
 
 #[async_trait]
@@ -63,16 +66,18 @@ impl Fleet {
             tester: bench.bus.connect("tester.test-a"),
             asked: Arc::default(),
             count: Arc::default(),
+            behind: Arc::new(Mutex::new(Duration::zero())),
         };
         let hub = Arc::new(bench.bus.connect("builder.build-a"));
         let service = Service::new("builder", "0.1.0", hub).start(fleet.clone());
         (fleet, service.await.unwrap())
     }
 
-    fn next(&self) -> u64 {
+    fn next(&self, bench: &Bench) -> String {
         let mut count = self.count.lock().unwrap();
         *count += 1;
-        *count
+        let at = bench.now() - *self.behind.lock().unwrap();
+        format!("{}-{:06x}", at.format("%Y%m%d-%H%M%S"), *count)
     }
 
     async fn put(&self, hub: &MemoryClient, key: &str, value: Value) {
@@ -98,13 +103,24 @@ impl Fleet {
             .await;
     }
 
-    /// Another build for the same asker, as `build again` and `fresh` make one.
+    /// `fresh` of a build that is judged: each names the other.
+    pub async fn fresh(&self, bench: &Bench, id: &str) -> String {
+        let new = self.again(bench, id).await;
+        let by = json!({ "by": new, "override": "fresh" });
+        self.change(&self.builder, &format!("doc.builder.build.{id}"), |old| {
+            old["replaced"] = by;
+        })
+        .await;
+        self.change(&self.builder, &format!("doc.builder.build.{new}"), |new| {
+            new["replaces"] = json!(id);
+        })
+        .await;
+        new
+    }
+
+    /// Another build for the same asker, as `build again` makes one.
     pub async fn again(&self, bench: &Bench, id: &str) -> String {
-        let new = format!(
-            "{}-{:06x}",
-            bench.now().format("%Y%m%d-%H%M%S"),
-            self.next()
-        );
+        let new = self.next(bench);
         let mut build = self.build(id).await;
         build["id"] = json!(new);
         build["status"] = json!("queued");
@@ -116,11 +132,7 @@ impl Fleet {
 
     /// The record of the tests of a build, which passed but for what `with` says. Its id.
     pub async fn tested(&self, bench: &Bench, id: &str, with: impl FnOnce(&mut Value)) -> String {
-        let run_id = format!(
-            "{}-{:06x}",
-            bench.now().format("%Y%m%d-%H%M%S"),
-            self.next()
-        );
+        let run_id = self.next(bench);
         let build = self.build(id).await;
         let mut run = example("tester/doc.tester.run.v2.examples/ok/release-replaced.json");
         run.as_object_mut().unwrap().remove("replaced");
@@ -148,9 +160,13 @@ impl Fleet {
     /// The run's record is changed, as `fresh` marks one.
     pub async fn change_run(&self, id: &str, with: impl FnOnce(&mut Value)) {
         let key = format!("doc.tester.run.{id}");
-        let mut run = self.tester.doc_get(&key).await.unwrap().unwrap().value;
-        with(&mut run);
-        self.put(&self.tester, &key, run).await;
+        self.change(&self.tester, &key, with).await;
+    }
+
+    async fn change(&self, hub: &MemoryClient, key: &str, with: impl FnOnce(&mut Value)) {
+        let mut record = hub.doc_get(key).await.unwrap().unwrap().value;
+        with(&mut record);
+        self.put(hub, key, record).await;
     }
 }
 
@@ -182,10 +198,11 @@ pub fn landed(pr: u64, commit: &str, issue: Option<u64>) -> Value {
     whole
 }
 
-/// A reviewer's receipt for a head.
-pub fn receipt(pr: u64, head: &str, verdict: &str) -> Value {
+/// A reviewer's receipt for the head of a pull request, for the task `issue`.
+pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
+    let head = head(pr);
     let mut whole = example("roles/evt.roles.receipt.v2.examples/ok/v3-effort-of-its-turn.json");
-    whole["env"]["about"] = json!({ "repo": "hgraph", "issue": 12, "pr": pr, "head": head });
+    whole["env"]["about"] = json!({ "repo": "hgraph", "issue": issue, "pr": pr, "head": head });
     whole["env"]["seat_parts"]["repo"] = json!("hgraph");
     let body = &mut whole["body"];
     body["reviewer"]["repo"] = json!("hgraph");

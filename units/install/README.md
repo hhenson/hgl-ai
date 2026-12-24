@@ -536,6 +536,9 @@ proxy are yours to check before the command, which cannot see them (#4030):
 - **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
   never gives that name to a console under the hub's login, where agents run. The console
   takes other services' cookies off each request before it reads one.
+- **One service for each login:** the command refuses the login or the home of the release, and
+  `install release` those of the console, before any change (#4646). Each would write its own
+  `host.toml` over the other's.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
@@ -625,6 +628,13 @@ key is this App's: the unit's own proof is #4349.
   that names someone else, unless its pattern begins with a letter that no release tag has, and
   a second rule with the pattern of its own. A
   tag that v2 or a person pushes there must come from `owner` from then on.
+- **A forge user of its own.** Each user that `install release` and `install landing` make has
+  its role in its email address, `NAME@ROLE.v3.invalid`. Both refuse a user of another role
+  before any change, since who has its token would get the new rights (#4646). A user of an
+  earlier version has `NAME@v3.invalid`. `install release` refuses that: name another user, or,
+  if it is the release's alone, set the address to `NAME@release.v3.invalid` on the forge.
+  `install landing` takes it, unless a tag protection names it or the forge does not show the
+  tag protections of each repository that it sees.
 - **No other `main`:** the `main` of every repository where the user may write must be protected
   with a push and a merge whitelist, and only the tap's names it. After the right to write the
   command asks the forge, as this user, whether it could move `main`. If so it takes the right
@@ -1322,8 +1332,9 @@ within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts th
 back, before systemd starts it again. If that is cut off, the next failure repeats it. A run that
 began with the program before says nothing of the new one, so its failure puts nothing back. It acts
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` and note that version (#4088,
-PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+before it installed it. Its first program here must say `READY=1` and write that marker
+(#4088, PR #4194). One that does not write it ends the order before the new agent runs, and
+ends broken on a version that was put back: nothing is put back if the next version does not
 start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install

@@ -198,7 +198,7 @@
         ],
         "properties": {
           "name": {
-            "description": "Open list: `version`, `needs`, `proof`, `reviews`, `blockers`, `sync`, `rehearsal`, `question`, `recheck`, `tag`, `github-release`, `workflow`, `tap`, `forge-tag`, `event`; a reader takes any other as \"other\". A check after publication is `check-` and the name of the list's target, or `check-pypi`.",
+            "description": "Open list: `version`, `needs`, `proof`, `reviews`, `blockers`, `sync`, `rehearsal`, `question`, `recheck`, `tag`, `github-release`, `workflow`, `tap`, `forge-tag`, `event`; a reader takes any other as \"other\". A check after publication is `check-` and the name of the list's target, or `check-pypi` for the list's `pypi`. No two steps have one name, and `settle` can name each check: `file.release.release` bounds a target's name for both.",
             "type": "string",
             "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
           },

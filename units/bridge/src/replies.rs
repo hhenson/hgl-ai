@@ -5,6 +5,7 @@
 use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The hub identities of the builder and the tester, as their hub.toml files
@@ -549,34 +550,55 @@ async fn attempts(
             found.push(doc.value);
         }
     }
-    let written = |by: &Value| found.iter().any(|r| r["id"] == *by);
-    let mut replaced = found.iter().filter_map(|r| r.get("replaced"));
-    if !replaced.all(|r| written(&r["by"])) {
-        return Ok(Vec::new());
-    }
-    found.retain(|r| r.get("replaced").is_none());
-    let (mut current, mut successors) = (Vec::new(), Vec::new());
-    for r in found {
-        if let Some(from) = r["reused"]["from"].as_str()
-            && let Some(source) = record(bus, of, from).await?
-            && let Some(by) = source["replaced"]["by"].as_str()
+    let (mut current, mut gone) = (Vec::new(), Vec::new());
+    for r in &found {
+        let mut replaced = r.get("replaced").cloned();
+        if replaced.is_none()
+            && let Some(from) = r["reused"]["from"].as_str()
         {
-            successors.push(by.to_owned());
-        } else {
-            current.push(r);
+            let source = record(bus, of, from).await?;
+            replaced = source.and_then(|s| s.get("replaced").cloned());
+        }
+        match replaced {
+            Some(replaced) => gone.push((&r["id"], replaced)),
+            None => current.push(r.clone()),
         }
     }
-    // The `fresh` may be another asker's. The attempt that then takes over here
-    // is asked by the same override, so its id is of the same second or later.
-    let taken_over = |by: &String| {
-        let since = made(by.as_str());
-        let id = |r: &Value| r["id"].as_str().and_then(made);
-        current.iter().any(|r| id(r) >= since)
-    };
-    if !successors.iter().all(taken_over) {
-        return Ok(Vec::new());
+    for (old, replaced) in gone {
+        let by = replaced["by"].as_str().context("replaced by no work")?;
+        let Some(fresh) = record(bus, of, by).await? else {
+            return Ok(Vec::new());
+        };
+        // Another asker's `fresh` gives no reply here. This ask's own answer is
+        // made by the same override, or was asked for after it.
+        let others = !ours(&fresh);
+        let answer = replaced["override"]
+            .as_str()
+            .zip(old.as_str())
+            .and_then(|(request, old)| answer_id(by, request, old));
+        let taken_over = found.iter().any(|r| {
+            let id = r["id"].as_str().unwrap_or_default();
+            id == by
+                || (others
+                    && r["id"] != *old
+                    && (answer.as_deref() == Some(id) || made(id) > made(by)))
+        });
+        if !taken_over {
+            return Ok(Vec::new());
+        }
     }
     Ok(current)
+}
+
+/// The id under which the builder asks again for `old`, whose result the `fresh`
+/// override `request` replaced by `by` for another asker: `next_id` in the
+/// builder's `answer_again`. Were that rule to change, no attempt would have
+/// this id, and the wait would stay.
+fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
+    let second = by.get(.."20261217-000000".len())?;
+    let hash = Sha256::digest(format!("{request}:fresh-\"{old}\""));
+    let hash = u64::from_be_bytes(hash[..8].try_into().ok()?) >> 1;
+    Some(format!("{second}-{:06x}", hash & 0xff_ffff))
 }
 
 /// What a record and a summary both state is equal.
