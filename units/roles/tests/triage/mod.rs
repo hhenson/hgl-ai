@@ -194,7 +194,9 @@ fn a_pass_finds_and_writes_through_its_bridge() {
         let (find, write) = ("req.forge.find.v2", "req.forge.write.v3");
         let (found, written) = ("forge-find-result.v2", "forge-write-result.v2");
         let mut label_gone = example(written, "label-added");
+        // A key names one write, so the removal has its own.
         label_gone["op"] = json!("remove_label");
+        label_gone["key"] = json!("tri-1:2385:risk-gone");
         for (id, name, op, result, value) in [
             (find, "list", None, found, example(found, "list")),
             (find, "issue", None, found, example(found, "issue")),
@@ -240,6 +242,7 @@ fn a_pass_finds_and_writes_through_its_bridge() {
             }
             if let Some(op) = op {
                 whole["body"]["op"] = json!(op);
+                whole["body"]["key"] = value["key"].clone();
             }
             let body = whole["body"].take();
             let stream = held.ask(send(whole["env"]["kind"].as_str().unwrap(), body));
@@ -250,7 +253,11 @@ fn a_pass_finds_and_writes_through_its_bridge() {
                 let errors = check(id, value);
                 assert!(errors.is_empty(), "{id} {name}: {errors:?}");
             }
-            let ok = json!({"id":"req-0101-7c1e","state":"accepted","value":value});
+            if id == write {
+                assert_eq!(value["key"], whole["body"]["key"], "{name}");
+                assert_eq!(value["op"], whole["body"]["op"], "{name}");
+            }
+            let ok = json!({"id":"req-0101-7c1e","state":"done","value":value});
             let reply = json!({ "ok": ok }).to_string();
             taken.answer(&reply);
             assert_eq!(answer(stream), format!("{reply}\n"));
