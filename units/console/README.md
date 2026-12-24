@@ -266,7 +266,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 ## The owner's answer
 
 `POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`):
-`req.owner.answer` to unit owner, which checks and records it. The card then shows the record.
+`req.owner.answer.v2` to unit owner, which checks and records it. The card then shows the record.
 
 - **What was tapped is what is sent:** the option by its label, also the recommended one;
   none of them; or the owner's own words. A note can go with the first two. An answer is
@@ -274,6 +274,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **Under the handle, never the email,** since the record is read without a sign-in. A user
   without a handle cannot answer. Beside it, `user` is `console:<uuid>`: the random id of the
   user in `passkeys.json`. It stays when the host file gives the handle to somebody else.
+- **With the passkey session,** by a name that opens nothing (`Session::name`). Unit owner takes
+  a yes to a release only with one (hgl-ai#4666).
 - **Once:** unit owner takes one answer to an open question. Each try is a request of its
   own, so one that got no reply within `answer_seconds` is safe to send again.
 - **Recorded** is only what unit owner replied `done` to. After `accepted` it has the answer
@@ -326,7 +328,7 @@ takes one out, each with one tap.
 
 ## The owner's tap
 
-`POST api/threads/<id>/proposals/<proposal>/accept`, `decline` or `back`, as an answer goes, but in
+`POST api/threads/<id>/proposals/<proposal>/accept`, `decline` or `back`, as an answer goes, in
 `req.owner.answer.v2` (`src/tap.rs`, `web/tap.js`).
 
 - **What was seen is what is let through.** The tap says what the card had. The page compares it

@@ -290,14 +290,44 @@ async fn only_a_signed_in_owner_on_our_own_page_answers() {
     let good = json!({ "choice": "option", "option": "e", "note": "but slowly", "text": " " });
     let (status, why, ask) = desk.asks(owner.post(PATH, &good), done()).await;
     assert_eq!((status, why.as_str()), (200, ""));
-    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 1));
+    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 2));
+    let session = desk.session();
     // Never the email, since the record is read without a sign-in.
     assert_eq!(
         ask.body,
         json!({ "type": "answer", "id": "q-0123abcd", "choice": "option", "option": "e",
-            "note": "but slowly", "user": FIRST, "handle": "This Dude" })
+            "note": "but slowly", "user": FIRST, "handle": "This Dude", "session": session })
     );
-    assert!(schema::accepts("req.owner.answer.v1", &ask.body));
+    assert!(schema::accepts("req.owner.answer.v2", &ask.body));
+}
+
+/// Each option of unit release's question goes as unit owner's rule for a yes wants it: from the
+/// sender `console`, by v2, with a session. That unit's own test of the rule is
+/// `a_yes_counts_from_the_page_alone`.
+#[tokio::test]
+async fn a_yes_to_a_release_has_what_unit_owner_asks_of_it() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let name = "release/evt.release.question.v1.examples/ok/ask.json";
+    let question: Value = serde_json::from_str(&inputs::CONTRACTS[name]).unwrap();
+    let options = question["body"]["options"].as_array().unwrap();
+    assert!(options.iter().any(|o| o["label"] == "yes"));
+    let path = format!(
+        "/api/threads/{}/answer",
+        question["env"]["about"]["ask"].as_str().unwrap()
+    );
+    for option in options {
+        let said = json!({ "choice": "option", "option": option["label"] });
+        let (status, why, ask) = desk.asks(owner.post(&path, &said), done()).await;
+        assert_eq!((status, why.as_str()), (200, ""));
+        assert_eq!((ask.env.sender.as_str(), ask.env.v), ("console", 2));
+        assert_eq!(ask.body["option"], option["label"]);
+        assert_eq!(ask.body["session"], json!(desk.session()));
+    }
+    // The page cannot name a session itself.
+    let claimed = json!({ "choice": "option", "option": "yes", "session": "ses-1" });
+    assert_eq!(desk.told(owner.post(&path, &claimed)).await.0, 422);
 }
 
 #[tokio::test]
