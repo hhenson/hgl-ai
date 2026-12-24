@@ -964,6 +964,9 @@ if they name none. After the last try
 one `escalate` tells the controller which build or run it was, why it was not
 run and the command that asks for it by hand. The figures are read at each
 event, so a change needs no restart, and a wait that has begun keeps its time.
+If the number of tries drops during a worker's wait and none is left at its end,
+the controller is told then and nothing is sent. A request that is already out
+is still settled.
 
 `doc.coordinator.asks` (landings) and `doc.coordinator.reruns` (workers) hold
 the time of each next try. A watcher publishes a `land-again` or `run-again`
