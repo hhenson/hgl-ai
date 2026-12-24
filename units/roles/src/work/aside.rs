@@ -80,8 +80,7 @@ impl<'a> Aside<'a> {
     /// That of the tree at `dir`; `begun` is what an undo that did not end had journaled.
     pub(super) fn new(src: &'a Path, dir: &Path, begun: Option<Prints>) -> Result<Aside<'a>> {
         let opened = |path: &Path| {
-            let flags = dir_flags().difference(OFlags::NOFOLLOW);
-            open(path, flags, Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
+            open(path, dir_flags(), Mode::empty()).map_err(|e| TreeError::io(path, e.into()))
         };
         let (root, tree, at) = (opened(src)?, opened(dir)?, dir.join(HELD));
         let held = if begun.is_some() {
@@ -199,6 +198,20 @@ impl<'a> Aside<'a> {
             }
         }
         Ok(late)
+    }
+
+    /// Those of `paths` where the checkout has something else than a directory.
+    pub(super) fn taken<'p>(
+        &self,
+        paths: impl Iterator<Item = &'p Vec<u8>>,
+    ) -> Result<BTreeSet<Vec<u8>>> {
+        let mut taken = BTreeSet::new();
+        for p in paths {
+            if self.now(p)?.is_some_and(|print| print != DIRECTORY) {
+                taken.insert(p.clone());
+            }
+        }
+        Ok(taken)
     }
 
     /// Put what is here of `paths` back where nothing took its place. Else it goes if it is
@@ -331,6 +344,26 @@ mod tests {
                 assert_eq!(fs::read_to_string(&held).unwrap(), text);
             }
         }
+    }
+
+    #[test]
+    fn a_checkout_that_became_a_link_is_not_opened() {
+        let (tree, src, paths) = tree();
+        let mut aside = Aside::new(&src, tree.path(), None).unwrap();
+        aside.look(&paths).unwrap();
+        assert!(aside.take(&paths).unwrap().is_empty());
+        fs::rename(&src, tree.path().join("moved")).unwrap();
+        symlink("outside", &src).unwrap();
+
+        let begun = Some(aside.prints.clone());
+        assert!(Aside::new(&src, tree.path(), begun.clone()).is_err());
+        let linked = tree.path().join("linked");
+        symlink(tree.path(), &linked).unwrap();
+        assert!(Aside::new(&tree.path().join("moved"), &linked, begun).is_err());
+        let outside = fs::read_dir(tree.path().join("outside")).unwrap();
+        assert_eq!(outside.count(), 0);
+        let held = tree.path().join(HELD).join(name_of(b"dir/item"));
+        assert_eq!(fs::read_to_string(held).unwrap(), "merged\n");
     }
 
     #[test]

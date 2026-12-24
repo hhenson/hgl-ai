@@ -1135,19 +1135,23 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert!(why.ends_with("it was not undone: both.txt"), "{why}");
     e.write("both.txt", &conflict);
 
-    // Whoever has a file open can write to it after it was moved.
+    // Whoever has a file open can write to it after it was moved, or make it anew.
     let write = format!(
         "for f in '{}'/*; do if [ \"$(cat \"$f\")\" = theirs ]; then echo mine >\"$f\"; fi; done\n",
         e.dir.join("undo").display()
     );
-    e.at("checkout-index", &write);
-    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
-    assert!(why.ends_with("not wholly undone: added.txt"), "{why}");
-    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
-    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
-    assert_eq!(std::fs::read_to_string(&added).unwrap(), "mine\n");
-    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
-    e.write("added.txt", "theirs\n");
+    let anew = format!("echo mine >'{}'\n", added.display());
+    for script in [write, anew] {
+        e.write("both.txt", &conflict);
+        e.at("checkout-index", &script);
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with("not wholly undone: added.txt"), "{why}");
+        let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+        assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+        assert_eq!(std::fs::read_to_string(&added).unwrap(), "mine\n");
+        assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+        e.write("added.txt", "theirs\n");
+    }
 
     // Nobody stages anything between the checks and the new index.
     let late = format!(

@@ -2566,8 +2566,10 @@ impl Trees {
                 return Err(e);
             }
             // Whoever had one open can have written to it until now.
-            let late = aside.discard(&changed)?;
+            let mut late = aside.discard(&changed)?;
             aside.give_back(&touched)?;
+            // Nor may another file have come where HEAD has none.
+            late.extend(aside.taken(touched.iter().filter(|p| !home.contains_key(*p)))?);
             if !late.is_empty() {
                 return Err(TreeError::Invalid(format!(
                     "somebody changed files of a merge of main while the role undid it, and it is not wholly undone: {}",
