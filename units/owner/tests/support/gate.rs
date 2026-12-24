@@ -63,7 +63,7 @@ impl Gate {
         Self::with(Live::default()).await
     }
 
-    async fn with(live: Live) -> Self {
+    pub(super) async fn with(live: Live) -> Self {
         let fleet = Fleet::new().await;
         fleet.give_deputy(None, &["quick"]).await;
         fleet.table(powers()).await;

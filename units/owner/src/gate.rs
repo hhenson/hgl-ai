@@ -413,7 +413,11 @@ pub(crate) async fn keep(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<()
     let name = proposed_name(thread, &p.id);
     while let Some(doc) = hub.doc_get(&name).await? {
         let revision = doc.revision;
-        let mut s: Proposed = decode(doc)?;
+        // One that cannot be read is never begun again, and keeps nobody from the thread.
+        let Ok(mut s) = decode::<Proposed>(doc) else {
+            tracing::warn!(act = name, "the end of a dropped card is not kept");
+            break;
+        };
         if s.last.as_ref() == Some(p) {
             break;
         }
@@ -1225,13 +1229,19 @@ async fn dropped(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
     Ok(s.and_then(|s| s.last).is_some_and(|p| p.state.ended()))
 }
 
-/// The ids under `prefix` of `t` that its record has no card for.
-async fn cardless(hub: &dyn Hub, prefix: &str, t: &Thread) -> Result<Vec<String>> {
-    let of = format!("{prefix}{}.", t.id);
+/// The ids under `prefix` of the thread.
+async fn ids(hub: &dyn Hub, prefix: &str, thread: &str) -> Result<Vec<String>> {
+    let of = format!("{prefix}{thread}.");
     let names = hub.doc_keys(&of).await?;
     let ids = names.iter().filter_map(|name| name.strip_prefix(&of));
-    let ids = ids.filter(|id| t.proposal(id).is_none());
     Ok(ids.map(str::to_owned).collect())
+}
+
+/// The ids under `prefix` of `t` that its record has no card for.
+async fn cardless(hub: &dyn Hub, prefix: &str, t: &Thread) -> Result<Vec<String>> {
+    let mut ids = ids(hub, prefix, &t.id).await?;
+    ids.retain(|id| t.proposal(id).is_none());
+    Ok(ids)
 }
 
 /// Whether the operator's close `request` has a proposal or an act of `t` to end that the record
@@ -1248,19 +1258,32 @@ pub(crate) async fn has_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result
             return Ok(true);
         }
     }
+    // Its act can be cleared up since.
+    for id in cardless(hub, GONE, t).await? {
+        let gone = read::<Gone>(hub, &format!("{GONE}{}.{id}", t.id)).await?;
+        if gone.is_some_and(|gone| gone.closed_by == request) {
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
 /// End each proposal that `t`, as the operator's close `request` leaves it, has no card for: it
-/// was lost, or is not recorded yet. This comes before the record is written, so once that is
-/// there nothing brings such a proposal back or sends its act. Whether there is one beside the
-/// record.
+/// was lost, or is not recorded yet. And keep the end of each act whose proposal is gone, also
+/// where the record has its card, which it can drop later. This comes before the record is
+/// written, so once that is there nothing brings such a proposal back or sends its act. Whether
+/// there is an end beside the record.
 pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result<bool> {
     let mut any = false;
     for id in cardless(hub, PROPOSED, t).await? {
         any |= lost(hub, t, &id, request).await?;
     }
-    for id in cardless(hub, DOING, t).await? {
+    let cut_off = |p: &Proposal| p.state == ProposalState::Closed && p.reason.is_some();
+    let mut acts: BTreeSet<_> = ids(hub, DOING, &t.id).await?.into_iter().collect();
+    acts.retain(|id| t.proposal(id).is_none_or(cut_off));
+    let cards = t.proposals.iter().filter(|p| cut_off(p));
+    acts.extend(cards.map(|p| p.id.clone()));
+    for id in acts {
         if known(hub, &t.id, &id).await?.is_none() {
             let gone = Gone {
                 at: t.updated_at.clone(),
@@ -1567,6 +1590,7 @@ pub(crate) async fn may_tap(
     let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
     let t = thread_doc(hub, thread).await?.map(|(t, _)| t);
     let (Some(s), Some(t)) = (s, t) else {
+        not_gone(hub, thread, id).await?;
         return Err(refuse(format!("no proposal {id} in {thread}")).into());
     };
     let own = Some(&tap.request);

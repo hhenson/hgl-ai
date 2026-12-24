@@ -470,13 +470,20 @@ fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Ref
     )))
 }
 
+/// The record that the operator's close writes over, as the hub has it.
+struct Raw {
+    value: Value,
+    /// It cannot be read, so it was mended.
+    broken: bool,
+}
+
 /// The record that `ev` is folded into. For the operator's close one that cannot be read is
-/// mended, and is then given as the hub has it too.
+/// mended, and each is given as the hub has it too.
 async fn at_hand(
     hub: &dyn Hub,
     ev: &Event,
     opened: Option<&Opened>,
-) -> Result<Option<(Thread, Revision, Option<Value>)>> {
+) -> Result<Option<(Thread, Revision, Option<Raw>)>> {
     if !matches!(ev.body, Body::Closed { .. }) {
         let there = thread_doc(hub, &ev.thread).await?;
         return Ok(there.map(|(t, revision)| (t, revision, None)));
@@ -484,13 +491,12 @@ async fn at_hand(
     let Some(doc) = hub.doc_get(&format!("{THREAD}{}", ev.thread)).await? else {
         return Ok(None);
     };
-    Ok(Some(match mend::readable(&doc.value, &ev.thread) {
-        Some(t) => (t, doc.revision, None),
-        None => {
-            let t = mend::mended(&ev.thread, &doc.value, opened, &ev.at)?;
-            (t, doc.revision, Some(doc.value))
-        }
-    }))
+    let (t, broken) = match mend::readable(&doc.value, &ev.thread) {
+        Some(t) => (t, false),
+        None => (mend::mended(&ev.thread, &doc.value, opened, &ev.at)?, true),
+    };
+    let value = doc.value;
+    Ok(Some((t, doc.revision, Some(Raw { value, broken }))))
 }
 
 /// `<request>`: what the operator's close `request` writes ([`Closing`]).
@@ -499,6 +505,9 @@ const CLOSING: &str = "doc.owner.closing.";
 const CLOSED_OVER: &str = "doc.owner.closed-over.";
 /// `<request>`: the kit's own record of an override.
 const OVERRIDE: &str = "doc.owner.override.";
+
+/// How many revisions after its [`Closing`] a close looks for its own write, at most.
+const NEAR: u64 = 32;
 
 /// The rewrite of a close, written down before it is done. So the close can still say what it
 /// changed where the answer to its write was lost, or a stop came before the override's record.
@@ -513,7 +522,7 @@ struct Closing {
 pub struct Closed {
     pub before: Option<Value>,
     pub after: Thread,
-    /// `None`: later writes have pushed it out of the hub's history.
+    /// `None`: it is not found any more, after later writes.
     pub revision: Option<u64>,
     /// The thread as it is now.
     pub now: Thread,
@@ -572,9 +581,9 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
     } = record(hub, ev, limits).await?;
     let there = match before {
         Some(_) => None,
-        None => read::<Closing>(hub, &format!("{CLOSING}{}", ev.id)).await?,
+        None => hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?,
     };
-    let Some(closing) = there else {
+    let Some(there) = there else {
         return Ok(Closed {
             before,
             after: now.clone(),
@@ -582,14 +591,20 @@ pub async fn close_thread(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<
             now,
         });
     };
+    let written_down = there.revision;
+    let closing: Closing = decode(there)?;
     let over = hub.doc_get(&format!("{CLOSED_OVER}{}", ev.id)).await?;
-    // The first revision of the record after the one that it was written over.
-    let name = format!("{THREAD}{}", ev.thread);
-    let mut at = None;
-    for n in closing.of + 1..=revision.0 {
-        if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
-            at = (doc.value == encode(&closing.after)).then_some(n);
-            break;
+    let mut at = (now == closing.after).then_some(revision.0);
+    if at.is_none() {
+        // The record is written right after `closing`, and the bucket counts them together. So
+        // what was written in it before does not count here.
+        let name = format!("{THREAD}{}", ev.thread);
+        let last = revision.0.min(written_down.0 + NEAR);
+        for n in written_down.0 + 1..=last {
+            if let Some(doc) = hub.doc_get_at(&name, Revision(n)).await? {
+                at = (doc.value == encode(&closing.after)).then_some(n);
+                break;
+            }
         }
     }
     Ok(Closed {
@@ -615,16 +630,17 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
     let seat = seat.as_deref().unwrap_or_default();
     loop {
         let mut ev = ev.clone();
-        let mut unread = None;
+        let mut raw = None;
         let old = at_hand(hub, &ev, opened.as_ref()).await?;
-        let old = old.map(|(t, revision, raw)| {
-            unread = raw;
+        let old = old.map(|(t, revision, there)| {
+            raw = there;
             (t, revision)
         });
         if let Body::Closed { mended, .. } = &mut ev.body {
+            let broken = raw.as_ref().is_some_and(|raw| raw.broken);
             *mended = match &old {
-                Some((t, _)) if unread.is_none() => gate::has_lost(hub, t, &ev.id).await?,
-                _ => unread.is_some(),
+                Some((t, _)) if !broken => gate::has_lost(hub, t, &ev.id).await?,
+                _ => broken,
             };
         }
         let ev = &ev;
@@ -644,7 +660,8 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             Some((t, revision)) => (Some(t), Some(revision)),
             None => (None, None),
         };
-        let before = unread.or_else(|| base.as_ref().map(encode));
+        let before = raw.map(|raw| raw.value);
+        let before = before.or_else(|| base.as_ref().map(encode));
         let before = before.unwrap_or(Value::Null);
         let base = match base {
             Some(t) => Some(self::base(hub, t, ev, opened.as_ref()).await?),
@@ -661,14 +678,15 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
-        keep(hub, &ev.thread, &after.bound(limits), revision).await?;
-        if matches!(ev.body, Body::Closed { .. }) {
+        let close = matches!(ev.body, Body::Closed { .. });
+        if close {
             // The thread is then shown with what is beside its record.
             let beside = gate::end_lost(hub, &after, &ev.id).await?;
             after.cut |= beside;
-            if let Some(of) = revision {
-                after = closing(hub, &ev.id, of, &before, after).await?;
-            }
+        }
+        keep(hub, &ev.thread, &after.bound(limits), revision).await?;
+        if let Some(of) = revision.filter(|_| close) {
+            after = closing(hub, &ev.id, of, &before, after).await?;
         }
         let written = match revision {
             Some(r) => hub.doc_update(&name, encode(&after), r).await,
