@@ -531,14 +531,16 @@ counts no more. A change of the policy keeps the request.
 The read holds by two events of one bridge that is not revoked:
 
 - `evt.roles.done` of that topic, role `designer`, whose `about` has the task,
-  `pr`, `head` and `step` of the request. If it names a `note`, it is this one.
+  `pr`, `head` and `step` of the request, and the ID of its note as `ask`. The
+  note's text asks for these, and the lander requires the same. If it names a
+  `note`, it is this one.
 - the clean end of the turn whose `notes` has the request's note, at a later
   EVT place than the done.
 
 | The designer | Next |
 | --- | --- |
 | has not finished | wait |
-| sends `evt.roles.blocked` with the same `about` | `escalate` with its text, unless a later done of the same turn lifts it |
+| sends `evt.roles.blocked` with the same `about`, `ask` or not | `escalate` with its text, unless a later done of the same turn lifts it |
 | ends the turn without that done, or the turn fails | `escalate` |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
@@ -564,13 +566,21 @@ designer's topic turn and send that `about`.
 The lander gives a change one gate, by the rows `units` of the landing settings.
 The coordinator reads the same rows for the whole comparison and asks for no
 landing if it finds no gate: no path, a path that no row covers, two targets, a
-reserved name under `units/`, the unit `release`, or a target without a row that
-has platforms. One
+reserved name under `units/`, or a target without a row that has platforms. The
+unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. The lander still refuses both, whatever rows there are (#2695). Add
-the row for `kit` or for `contracts` only when the lander has that gate: with an
-earlier row an ask goes out that the lander refuses.
+of its name. Nothing else here forbids them. Add the row for `kit` or for
+`contracts` only when the builder can pack it (#2689), and for `contracts` also
+when roles can send the designer's read (#2692): with an earlier row an ask ends
+or waits for good (`units/lander/README.md`).
+
+Add the row for `release` only once the lander can gate that unit (#4358). Until
+then a change to `units/release/` with a row waits for good: the lander refuses
+nothing, line 1 of its `evt.lander.status` is `missing` with `no packed inputs
+for the release unit`, and no `escalate` follows here. Without the row the
+`area-unserved` above tells the controller.
+
 The settings are read at the start, so restart the coordinator after a change.
 
 ## Send-backs
