@@ -1240,7 +1240,8 @@ its own (`of`). The console's requests are always named: its row is there, and n
 send one yet (#3931). A version of it that runs lacks them too.
 
 What the operator may ask of every unit is in the common file of each version. Such a right goes
-with the last version held that has it.
+with the last version held that has it. While the files of a held version are not known, or lack
+the common one, those that the hub has stay. An older installer brings none back then either.
 
 `install prepare` names the left-out rights, and `install apply` gives them. Once `rights` has
 run, apply takes the rights of each unit whose files are held from those and not from its own

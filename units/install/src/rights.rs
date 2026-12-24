@@ -697,12 +697,15 @@ impl Record {
             };
             out.units.insert(unit.clone(), given);
         }
-        if all_known {
+        // Those of `base` count only while no files are held, as in `expected`: later they
+        // could bring back one that went.
+        if !self.held.is_empty() {
             out.asks.retain(|name| !is_common(name));
-        } else {
-            common.extend(before.asks.iter().filter(|n| is_common(n)).cloned());
+            if !all_known {
+                common.extend(before.asks.iter().filter(|n| is_common(n)).cloned());
+            }
+            out.asks.extend(common);
         }
-        out.asks.extend(common);
         Ok((out, left))
     }
 

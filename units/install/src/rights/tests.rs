@@ -431,6 +431,27 @@ fn a_right_of_the_operators_to_ask_every_unit_goes_with_the_last_version() {
         assert_eq!(record.expected(&layout(&new)), record.layout());
         record.apply(&layout(&new)).unwrap();
     }
+    // Nor does it where nobody gave the files of a version.
+    let unknown = || request(&[("state", &[2, 3])], &[]);
+    record.give(unknown()).unwrap();
+    record.apply(&layout(&new)).unwrap();
+    assert!(!may(&record, OPERATOR, name) && may(&record, OPERATOR, "req.*.health"));
+    assert_eq!(record.expected(&layout(&new)), record.layout());
+}
+
+#[test]
+fn a_right_of_the_operators_that_the_hub_has_stays_only_while_a_version_may_need_it() {
+    let name = "req.*.inspect";
+    let (old, new) = (files(&[]), files(&[("common", &asks(name, &["operator"]))]));
+    // No version is held: the hub gets what the person's installer has.
+    let mut none = record(&new);
+    none.apply(&layout(&old)).unwrap();
+    assert!(!may(&none, OPERATOR, name) && may(&none, OPERATOR, "req.*.health"));
+    // One whose files nobody gave may need it.
+    let mut unknown = record(&new);
+    unknown.give(request(&[("state", &[1])], &[])).unwrap();
+    unknown.apply(&layout(&old)).unwrap();
+    assert!(may(&unknown, OPERATOR, name));
 }
 
 #[test]

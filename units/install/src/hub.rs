@@ -13,7 +13,7 @@ use hgl_ai_kit::{
         is_host,
         nats::{self, NatsHub, REPLIES, REQUESTS},
     },
-    testing::layout::{DUPLICATE_WINDOW, Layout, MAX_AGE, MAX_PAYLOAD},
+    testing::layout::{DUPLICATE_WINDOW, Layout, MAX_AGE, MAX_PAYLOAD, local_subject},
 };
 use sha2::{Digest, Sha256};
 
@@ -473,6 +473,14 @@ pub fn keys(conf: &str) -> BTreeSet<(&str, &str)> {
     found.collect()
 }
 
+/// Whether an import of `wide` does all that one of `narrow` does. Both have to go by their own
+/// names, or both by names under the API's prefix: `$JS.>` has every subject of `$JS.API.>` at
+/// the hub, and none of the names that a unit calls those by.
+pub fn carries(wide: &str, narrow: &str) -> bool {
+    let renamed = |subject: &str| local_subject(subject) != subject;
+    covers(wide, narrow) && renamed(wide) == renamed(narrow)
+}
+
 /// `accounts` without each import that is within another of the same account: both would carry
 /// a message to the hub. The hub exports a subject and lets a key publish it all the same.
 fn single_imports(accounts: &str) -> String {
@@ -492,7 +500,8 @@ fn single_imports(accounts: &str) -> String {
         for (line, subject) in block {
             let within = subject.as_ref().is_some_and(|s| {
                 let mut others = block.iter().filter_map(|(_, o)| o.as_ref());
-                others.any(|o| o != s && covers(o, s) && streams.contains(o) == streams.contains(s))
+                others
+                    .any(|o| o != s && carries(o, s) && streams.contains(o) == streams.contains(s))
             });
             if !within {
                 out.push_str(line);
