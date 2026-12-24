@@ -143,7 +143,7 @@ impl Request {
         );
         let owner = api.get(&format!("/users/{}", self.owner))?;
         owner.with_context(|| format!("the forge has no user {}", self.owner))?;
-        let there = api.made(&self.user, false)?;
+        let there = api.made(&self.user, Role::Release, false)?;
         report!(
             "forge user {name}: {}",
             match (there, self.user.has_token) {
@@ -262,8 +262,8 @@ impl Request {
 
     fn grant(&self, sys: &dyn System, api: &Api) -> Result<()> {
         let name = &self.user.name;
-        if !api.made(&self.user, false)? {
-            self.door.make(sys, name)?;
+        if !api.made(&self.user, Role::Release, false)? {
+            self.door.make(sys, name, Role::Release)?;
         }
         for repo in self.too_much(api)? {
             api.permission(&repo, name, "read")?;
@@ -532,7 +532,8 @@ mod tests {
                 } else {
                     assert!(line.contains(" --restricted"), "{line}");
                     let name = name.unwrap();
-                    let user = json!({"email": format!("{name}@v3.invalid"),
+                    let at = cmd.args.iter().position(|a| a == "--email").unwrap();
+                    let user = json!({"email": cmd.args[at + 1],
                         "is_admin": false, "restricted": true});
                     self.users.borrow_mut().insert(name, user);
                     String::new()
@@ -630,6 +631,36 @@ mod tests {
         assert!(forge.writes.borrow().is_empty(), "{:?}", forge.writes);
         step(&forge, &r, Step::Close).unwrap();
         assert!(forge.admins.borrow().is_empty() && !r.door.admin_token.exists());
+    }
+
+    /// The credentials of the workers would push release tags and the tap (hgl-ai#4646).
+    #[test]
+    fn a_user_of_the_workers_gets_and_loses_nothing() {
+        for (mail, why) in [
+            ("v3-worker@worker.v3.invalid", "is v3's worker, so"),
+            ("v3-worker@lander.v3.invalid", "is v3's lander, so"),
+            // An earlier version marked all alike.
+            ("v3-worker@v3.invalid", "does not say what it was made for"),
+        ] {
+            let (_dir, forge, mut r) = setup();
+            r.user.name = "v3-worker".into();
+            let user = json!({"email": mail, "is_admin": false, "restricted": true});
+            forge.users.borrow_mut().insert("v3-worker".into(), user);
+            let own = [(("o/work".into(), "v3-worker".into()), "write".into())];
+            forge.members.replace(own.clone().into());
+            for at in [Step::Check, Step::Grant] {
+                let said = step(&forge, &r, at).unwrap_err();
+                assert!(said.contains(why), "{said}");
+                assert!(forge.writes.borrow().is_empty(), "{said}");
+            }
+            assert_eq!(*forge.members.borrow(), own.into());
+        }
+        // Once it says that it is the release's, the run goes on.
+        let (_dir, forge, r) = setup();
+        let user = json!({"email": "v3-release@release.v3.invalid", "restricted": true});
+        forge.users.borrow_mut().insert("v3-release".into(), user);
+        step(&forge, &r, Step::Check).unwrap();
+        step(&forge, &r, Step::Grant).unwrap();
     }
 
     #[test]

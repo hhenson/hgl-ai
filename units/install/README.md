@@ -625,6 +625,12 @@ key is this App's: the unit's own proof is #4349.
   that names someone else, unless its pattern begins with a letter that no release tag has, and
   a second rule with the pattern of its own. A
   tag that v2 or a person pushes there must come from `owner` from then on.
+- **A forge user of its own.** Each user that `install release` and `install landing` make has
+  its role in its email address, `NAME@ROLE.v3.invalid`. Both refuse a user of another role
+  before any change, since who has its token would get the new rights (#4646). A user of an
+  earlier version has `NAME@v3.invalid`. `install release` refuses that: name another user, or,
+  if it is the release's alone, set the address to `NAME@release.v3.invalid` on the forge.
+  `install landing` takes it, unless a tag protection names it.
 - **No other `main`:** the `main` of every repository where the user may write must be protected
   with a push and a merge whitelist, and only the tap's names it. After the right to write the
   command asks the forge, as this user, whether it could move `main`. If so it takes the right

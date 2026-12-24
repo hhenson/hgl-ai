@@ -22,6 +22,34 @@ pub mod release;
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
 
+/// What a forge user of v3 is for. The domain of its address says so, `ROLE.v3.invalid`, so
+/// that no command gives the rights of one role to the user, and so the tokens, of another
+/// (hgl-ai#4646). One made before that has the bare domain.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Lander,
+    Adaptor,
+    Worker,
+    Release,
+}
+
+impl Role {
+    const ALL: [Role; 4] = [Role::Lander, Role::Adaptor, Role::Worker, Role::Release];
+
+    fn name(self) -> &'static str {
+        match self {
+            Role::Lander => "lander",
+            Role::Adaptor => "adaptor",
+            Role::Worker => "worker",
+            Role::Release => "release",
+        }
+    }
+
+    fn mail(self, user: &str) -> String {
+        format!("{user}@{}.{MAIL}", self.name())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
@@ -231,9 +259,9 @@ impl<'a> Api<'a> {
         }
     }
 
-    /// True if the user is there. It must be one that this program made. Where a run only
-    /// takes rights away, one that sees too much is no reason to stop.
-    fn made(&self, user: &User, only_less: bool) -> Result<bool> {
+    /// True if the user is there. It must be one that this program made for `role`. Where a
+    /// run only takes rights away, one that sees too much is no reason to stop.
+    fn made(&self, user: &User, role: Role, only_less: bool) -> Result<bool> {
         let name = &user.name;
         let Some(found) = self.get(&format!("/users/{name}"))? else {
             ensure!(
@@ -242,16 +270,62 @@ impl<'a> Api<'a> {
             );
             return Ok(false);
         };
+        let mail = found["email"].as_str().unwrap_or_default();
+        let of = Role::ALL.into_iter().find(|of| mail == of.mail(name));
+        let earlier = mail == format!("{name}@{MAIL}");
         ensure!(
-            found["email"] == format!("{name}@{MAIL}") && found["is_admin"] != true,
+            (of.is_some() || earlier) && found["is_admin"] != true,
             "the forge user {name} was not made by this command. v3 needs users of its own"
         );
+        if let Some(of) = of {
+            ensure!(
+                of == role,
+                "the forge user {name} is v3's {}, so it cannot be its {} too: whoever has a \
+                 token of the one would get the rights of the other. Name another user",
+                of.name(),
+                role.name()
+            );
+        }
         ensure!(
             only_less || found["restricted"] == true,
             "the forge user {name} is not restricted any more, so it sees more than it is \
              given. Restrict it again on the forge"
         );
+        if earlier && role == Role::Release {
+            // Nothing on the forge tells it from the workers', whose tokens agents have.
+            bail!(
+                "the forge user {name} is of an earlier version, and the forge does not say \
+                 what it was made for. Name another user. Only if it was made by install \
+                 release and no other v3 service has a token of it, set its email address on \
+                 the forge to {} instead",
+                role.mail(name)
+            );
+        }
+        if earlier && !only_less {
+            self.makes_no_tags(name)?;
+        }
         Ok(true)
+    }
+
+    /// Refuse `name` where a protection lets it make tags: that is the right of the unit
+    /// release, whose user an earlier version did not mark.
+    fn makes_no_tags(&self, name: &str) -> Result<()> {
+        let all = self.visible_to(Some(name))?;
+        let all = all.context("the forge does not say what its user may see")?;
+        for repo in all.keys() {
+            let rules = self.get(&format!("/repos/{repo}/tag_protections"))?;
+            for rule in rules.iter().filter_map(Value::as_array).flatten() {
+                let users = listed(rule, "whitelist_usernames");
+                ensure!(
+                    !users.iter().any(|n| same(n, name)),
+                    "the tag protection {} of {repo} names {name}, as it does the user of the \
+                     unit release. If {name} is that user, name another one here. Else take it \
+                     off that protection",
+                    rule["name_pattern"]
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The protection of `main`, and its path.
@@ -580,13 +654,13 @@ impl Door {
 
     /// Make a user. Restricted: it sees no repository that it is not given. Nobody
     /// learns the password, which this output holds.
-    fn make(&self, sys: &dyn System, name: &str) -> Result<()> {
+    fn make(&self, sys: &dyn System, name: &str, role: Role) -> Result<()> {
         let out = sys.run(&self.admin(&[
             "create",
             "--username",
             name,
             "--email",
-            &format!("{name}@{MAIL}"),
+            &role.mail(name),
             "--random-password",
             "--must-change-password=false",
             "--restricted",
@@ -749,6 +823,14 @@ impl Door {
 impl Request {
     fn all_users(&self) -> [&User; 3] {
         [&self.lander, &self.adaptor, &self.worker]
+    }
+
+    fn all_roles(&self) -> [(&User, Role); 3] {
+        [
+            (&self.lander, Role::Lander),
+            (&self.adaptor, Role::Adaptor),
+            (&self.worker, Role::Worker),
+        ]
     }
 
     fn sql(&self, sys: &dyn System, query: &str) -> Result<Vec<Vec<String>>> {
@@ -993,8 +1075,8 @@ impl Request {
             !same(a, b) && !same(b, c) && !same(c, a),
             "the lander, the adaptor and the workers need three users"
         );
-        for user in self.all_users() {
-            let there = api.made(user, false)?;
+        for (user, role) in self.all_roles() {
+            let there = api.made(user, role, false)?;
             report!(
                 "forge user {}: {}",
                 user.name,
@@ -1056,11 +1138,18 @@ impl Request {
     }
 
     fn users(&self, sys: &dyn System, api: &Api) -> Result<()> {
+        // Whose each is, before any of them gets a right.
+        let mut missing = vec![];
+        for (user, role) in self.all_roles() {
+            if !api.made(user, role, false)? {
+                missing.push((&user.name, role));
+            }
+        }
+        for (name, role) in missing {
+            self.door.make(sys, name, role)?;
+        }
         for user in self.all_users() {
             let name = &user.name;
-            if !api.made(user, false)? {
-                self.door.make(sys, name)?;
-            }
             for repo in &user.repositories {
                 let writes = user.writes.contains(repo);
                 api.permission(repo, name, if writes { "write" } else { "read" })?;
@@ -1297,7 +1386,7 @@ impl Request {
             Step::Undo => {
                 for repo in &self.lander.repositories {
                     self.allow(&api, repo, false)?;
-                    if api.made(&self.lander, true)? {
+                    if api.made(&self.lander, Role::Lander, true)? {
                         api.permission(repo, &self.lander.name, "read")?;
                     }
                 }
@@ -1347,6 +1436,8 @@ mod tests {
         tokens: RefCell<Vec<(u64, &'static str, &'static str)>>,
         /// The names of those of the workers' own user.
         own: RefCell<Vec<&'static str>>,
+        /// Who may make the release tags.
+        tags: RefCell<Vec<&'static str>>,
     }
 
     const TEMP: &str = "hgl-v3-tmp-1";
@@ -1364,6 +1455,16 @@ mod tests {
                     false if self.refuse.get() == "forget" => (200, Value::Null),
                     false => (401, Value::Null),
                 };
+            }
+            if path == "/repos/search" {
+                let all = json!([{"full_name": "o/one", "permissions": {}}]);
+                let first = query.ends_with("page=1");
+                return (200, json!({"data": if first { all } else { json!([]) }}));
+            }
+            if path == "/repos/o/one/tag_protections" {
+                let rule = json!({"name_pattern": "/^v?[0-9]/",
+                    "whitelist_usernames": *self.tags.borrow()});
+                return (200, json!([rule]));
             }
             if path == "/repos/o/one/branches/main" {
                 return (200, json!({"commit": {"id": "c1"}}));
@@ -1557,6 +1658,7 @@ mod tests {
             refuse: Default::default(),
             tokens: Default::default(),
             own: Default::default(),
+            tags: Default::default(),
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
@@ -1656,6 +1758,56 @@ mod tests {
         assert_eq!(forge.rule.borrow()["required_approvals"], 1);
         assert_eq!(r.issue(&forge, "v3-lander", "t").unwrap(), "abc123");
         assert!(r.issue(&forge, "v2", "t").is_err());
+    }
+
+    /// Whoever has a token of the one would get the rights of the other (hgl-ai#4646).
+    #[test]
+    fn a_user_of_another_role_is_refused_before_any_change() {
+        let user = |mail: String| json!({"email": mail, "is_admin": false, "restricted": true});
+        let names = ["v3-lander", "v3-forge", "v3-worker"];
+        for (at, name) in names.into_iter().enumerate() {
+            for of in Role::ALL {
+                let (_dir, forge, r) = setup();
+                let there = user(of.mail(name));
+                forge.users.borrow_mut().insert(name.into(), there);
+                for step in [Step::Check, Step::Users] {
+                    let said = Request { step, ..r.clone() }.run(&forge);
+                    if of == r.all_roles()[at].1 {
+                        said.unwrap();
+                        continue;
+                    }
+                    let why = format!("{:#}", said.unwrap_err());
+                    let is = format!("{name} is v3's {}, so it cannot", of.name());
+                    assert!(why.contains(&is), "{why}");
+                    assert!(forge.writes.borrow().is_empty(), "{why}");
+                    assert_eq!(forge.users.borrow().len(), 1, "{why}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn users_of_an_earlier_version_stay_unless_one_makes_release_tags() {
+        let (_dir, forge, r) = setup();
+        let at = |step: Step| Request { step, ..r.clone() }.run(&forge);
+        for name in ["v3-lander", "v3-forge", "v3-worker"] {
+            let there = json!({"email": format!("{name}@{MAIL}"), "restricted": true});
+            forge.users.borrow_mut().insert(name.into(), there);
+        }
+        forge.tags.replace(vec!["owner", "V3-Worker"]);
+        for step in [Step::Check, Step::Users] {
+            let why = format!("{:#}", at(step).unwrap_err());
+            assert!(why.contains("of o/one names v3-worker"), "{why}");
+            assert!(forge.writes.borrow().is_empty());
+        }
+        forge.tags.replace(vec!["owner", "v3-release"]);
+        at(Step::Check).unwrap();
+        at(Step::Users).unwrap();
+        at(Step::Allow).unwrap();
+        // An undo only takes away, so it asks for less.
+        forge.tags.replace(vec!["v3-lander"]);
+        at(Step::Undo).unwrap();
+        assert_eq!(forge.members.borrow()["v3-lander"], "read");
     }
 
     #[test]
