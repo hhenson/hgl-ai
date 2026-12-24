@@ -9,7 +9,7 @@ use hgl_ai_kit::{
     Answer, Draft, Hub, Reply,
     clock::whole_second_up,
     command::{Ctx, Done, Usage},
-    hub::{is_id, is_repo},
+    hub::is_repo,
     settings::parse_duration,
     way::State,
 };
@@ -197,14 +197,16 @@ pub async fn sync(hub: &dyn Hub, repo: &str, wait: Duration) -> Result<Done> {
 }
 
 /// Ask the service to take the open run past its stop, or to end it. It names the run that is
-/// there now, so that a request which comes late acts on no other.
+/// there now and its version, so that a request which comes late acts on no other.
 pub async fn act(hub: &dyn Hub, act: &Act) -> Result<Done> {
-    let mut body = json!({ "action": act.action, "repo": act.repo });
-    let doc = run::of(hub, &act.repo).await?;
-    let id = doc.as_ref().and_then(|doc| doc.value["id"].as_str());
+    let repo = &act.repo;
+    let Some(doc) = run::of(hub, repo).await? else {
+        bail!("{repo} has no run");
+    };
+    let own = run::version_of(&doc.value);
+    let mut body = json!({ "action": act.action, "repo": repo, "run": run::handle(&doc) });
     for (key, word) in [
-        ("run", id.filter(|id| is_id(id))),
-        ("version", act.version.as_deref()),
+        ("version", act.version.as_deref().or(own)),
         ("reason", act.reason.as_deref()),
     ] {
         if let Some(word) = word {

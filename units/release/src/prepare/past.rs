@@ -2,9 +2,10 @@
 //! `req.release.run` (hgl-ai#4783, from hgl-ai#4357). Each writes the run's document alone, by
 //! the revision that it read. None of them goes to GitHub, moves a tag or answers a question.
 //!
-//! A request can come twice. What it was for is written down before it acts, in
-//! `doc.release.acted.REPO`, which no other unit reads: the same request then finishes that, or
-//! says that it is done, and never acts on a later run or a later stop.
+//! A request can come twice, also with others between and after a restart. What each was for is
+//! written down before it acts, in `doc.release.acted.ID`, and then what came of it, a refusal
+//! too: the same request finishes that or says it again, and never acts on a later run or a
+//! later stop. No other unit reads it. It stays, as the kit's own claim of the request does.
 
 use anyhow::Result;
 use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision, key_token};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use super::{Preparer, Started};
 use crate::{
     redact::line,
-    run::{self, Doc, Run},
+    run::{self, Doc, Run, State},
 };
 
 /// What the operator asks for.
@@ -32,43 +33,109 @@ pub struct Asked<'a> {
     /// The request's own id.
     pub id: &'a str,
     pub repo: &'a str,
-    /// The run that the sender read.
+    /// The run that the sender read, by [`run::handle`], and its version there.
     pub run: Option<&'a str>,
+    pub version: Option<&'a str>,
     pub reason: Option<&'a str>,
     pub act: Act<'a>,
 }
 
-/// The last request that acted on a run of the repository.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// What a request was for, and what came of it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Acted {
-    request: String,
-    /// The run's id and its stop, as its document had them.
+    repo: String,
+    /// The run's id and its stop, as its document had them at `revision`.
     run: Value,
     stop: Value,
+    revision: Option<Revision>,
+    came: Came,
 }
 
-fn key(repo: &str) -> Result<String> {
-    let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-    Ok(format!("doc.release.acted.{repo}"))
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Came {
+    /// It may have acted.
+    Open,
+    Done,
+    Refused(String),
 }
 
-/// The record. One that cannot be read is written over.
-async fn acted(hub: &dyn Hub, key: &str) -> Result<(Option<Acted>, Option<Revision>)> {
-    let doc = hub.doc_get(key).await?;
-    let revision = doc.as_ref().map(|doc| doc.revision);
-    let acted = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
-    Ok((acted, revision))
+impl Acted {
+    fn new(repo: &str, doc: Option<&Doc>, came: Came) -> Self {
+        let part = |key: &str| doc.map_or(Value::Null, |doc| doc.value[key].clone());
+        Self {
+            repo: repo.to_owned(),
+            run: part("id"),
+            stop: part("stop"),
+            revision: doc.map(|doc| doc.revision),
+            came,
+        }
+    }
+
+    /// Whether the run still waits for what the request is to do. One that has stopped
+    /// meanwhile is still the one to end.
+    fn waits(&self, act: Act<'_>, doc: &Doc) -> bool {
+        let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
+        let same = !self.run.is_null()
+            && self.run == doc.value["id"]
+            && (act != Act::Again || self.stop == doc.value["stop"]);
+        !over && (same || self.revision == Some(doc.revision))
+    }
+
+    /// Whether the run that it was for ended in another way than it asked for.
+    fn missed(&self, act: Act<'_>, doc: &Doc) -> Option<String> {
+        let repo = &self.repo;
+        match (act, &doc.run) {
+            (Act::Abandon(version), Ok(run))
+                if !run.abandoned.iter().any(|a| a.version == version) =>
+            {
+                Some(format!(
+                    "the run of {repo} that it was for is over, and {version} is not abandoned"
+                ))
+            }
+            (Act::Withdraw, Ok(run))
+                if self.run == run.id.as_str()
+                    && !matches!(run.state, State::Withdrawn | State::Abandoned) =>
+            {
+                Some(over(repo, run))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn over(repo: &str, run: &Run) -> String {
+    let state = run.state.word();
+    format!("{repo} has no open run: the last one is {state}")
+}
+
+/// The record of one request, for its next write.
+struct Record {
+    key: String,
+    revision: Option<Revision>,
+}
+
+impl Record {
+    async fn put(&mut self, hub: &dyn Hub, acted: &Acted) -> Result<()> {
+        let value = json!(acted);
+        self.revision = Some(match self.revision {
+            Some(revision) => hub.doc_update(&self.key, value, revision).await?,
+            None => hub.doc_create(&self.key, value).await?,
+        });
+        Ok(())
+    }
 }
 
 /// What can be read of a run's document, as a run that is open: all of one that reads, and of
-/// another each part that the contract takes. The numbers that were abandoned are looked at one
-/// by one, since none of them may be used again.
+/// another each part that the contract takes. Each number that was abandoned and can be read is
+/// kept, since none of them may be used again.
 fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
     if doc.run.is_ok() {
         return doc.value.clone();
     }
     let mut out = json!({ "repo": repo, "id": id, "state": "preparing", "started_at": now });
     let raw = &doc.value;
+    let mut kept = Vec::new();
     // Another repository's says nothing of this one.
     let other = raw["repo"].as_str().is_some_and(|of| of != repo);
     let mut take = |key: &str, value: Value| {
@@ -82,20 +149,54 @@ fn mended(repo: &str, doc: &Doc, id: &str, now: &str) -> Value {
         match (key.as_str(), value.as_array()) {
             ("repo" | "state", _) => {}
             ("abandoned", Some(numbers)) => {
-                let reads = |number: &&Value| {
-                    let mut with = json!({
-                        "repo": repo, "id": id, "state": "preparing", "started_at": now,
-                    });
-                    with["abandoned"] = json!([number]);
-                    Run::read(with).is_ok()
-                };
-                let kept: Vec<_> = numbers.iter().filter(reads).cloned().collect();
-                take(key, json!(kept));
+                kept = numbers
+                    .iter()
+                    .filter_map(|n| number(repo, n, now))
+                    .collect();
             }
             _ => take(key, value.clone()),
         }
     }
+    // Its own, where it was abandoned and the list lost it.
+    if !other
+        && raw["state"] == "abandoned"
+        && let Some(version) = run::version_of(raw)
+        && !kept.iter().any(|n: &Value| n["version"] == version)
+    {
+        let own = json!({
+            "version": version, "at": raw["ended_at"], "commit": raw["commit"],
+            "reason": raw["reason"],
+        });
+        kept.extend(number(repo, &own, now));
+    }
+    if !kept.is_empty() {
+        out["abandoned"] = json!(kept);
+    }
     out
+}
+
+/// A number that was abandoned, whatever else its row has lost. `None`: the version itself
+/// cannot be read.
+fn number(repo: &str, raw: &Value, now: &str) -> Option<Value> {
+    let reads = |number: &Value| {
+        Run::read(json!({
+            "repo": repo, "id": "any", "state": "preparing", "started_at": now,
+            "abandoned": [number],
+        }))
+        .is_ok()
+    };
+    let mut kept = json!({ "version": raw["version"], "at": now });
+    if !reads(&kept) {
+        return None;
+    }
+    for (key, value) in raw.as_object().into_iter().flatten() {
+        let mut with = kept.clone();
+        with[key] = value.clone();
+        if reads(&with) {
+            kept = with;
+        }
+    }
+    Some(kept)
 }
 
 impl Preparer {
@@ -104,86 +205,143 @@ impl Preparer {
     pub async fn act(&self, asked: &Asked<'_>) -> Result<Started> {
         let _busy = self.busy.lock().await;
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
-        let no = |why: String| Ok(Started::No(why));
-        if let Err(why) = self.released(repo) {
-            return no(why);
-        }
-        let Some(doc) = run::of(hub, repo).await? else {
-            return no(format!("{repo} has no run"));
+        let id = key_token(asked.id).map_err(anyhow::Error::msg)?;
+        let mut record = Record {
+            key: format!("doc.release.acted.{id}"),
+            revision: None,
         };
-        let key = key(repo)?;
-        let (before, revision) = acted(hub, &key).await?;
-        let new = Acted {
-            request: asked.id.to_owned(),
-            run: doc.value["id"].clone(),
-            stop: doc.value["stop"].clone(),
-        };
-        let over = doc.run.as_ref().is_ok_and(|run| run.state.over());
-        let before = before.filter(|before| before.request == asked.id);
-        let twice = before.is_some();
-        let same = before.is_some_and(|before| {
-            // A run that has stopped meanwhile is still the one to end.
-            before.run == new.run && (asked.act != Act::Again || before.stop == new.stop)
-        });
-        if twice && (over || !same) {
-            // It was done before its answer was lost.
-            self.wake();
-            return Ok(Started::Yes);
-        }
-        let at = utc_stamp(self.now());
-        let mut value = mended(repo, &doc, asked.id, &at);
-        if let Err(why) = may(asked, &doc, &value) {
-            return no(why);
-        }
-        match asked.act {
-            Act::Again => goes_on(&mut value, &at),
-            Act::Withdraw => ends(&mut value, "withdrawn", asked, &doc, &at),
-            Act::Abandon(version) => {
-                let mut number = json!({ "version": version, "at": at });
-                for (key, word) in [
-                    ("commit", value["commit"].as_str()),
-                    ("reason", asked.reason),
-                ] {
-                    if let Some(word) = word {
-                        number[key] = json!(word);
-                    }
-                }
-                value["version"] = json!(version);
-                let mut numbers = value["abandoned"].as_array().cloned().unwrap_or_default();
-                numbers.retain(|n| n["version"] != version);
-                numbers.push(number);
-                value["abandoned"] = json!(numbers);
-                ends(&mut value, "abandoned", asked, &doc, &at);
+        let mut before = None;
+        if let Some(doc) = hub.doc_get(&record.key).await? {
+            record.revision = Some(doc.revision);
+            let Ok(acted) = serde_json::from_value::<Acted>(doc.value) else {
+                return Ok(Started::No(format!(
+                    "{}, what this request was for, cannot be read",
+                    record.key
+                )));
+            };
+            match acted.came {
+                Came::Open => before = Some(acted),
+                Came::Done => return Ok(Started::Yes),
+                Came::Refused(why) => return Ok(Started::No(why)),
             }
         }
-        Run::read(value.clone())?;
-        if !twice {
-            match revision {
-                Some(revision) => hub.doc_update(&key, json!(new), revision).await?,
-                None => hub.doc_create(&key, json!(new)).await?,
-            };
+        let doc = match self.released(repo) {
+            Ok(_) => run::of(hub, repo)
+                .await?
+                .ok_or_else(|| format!("{repo} has no run")),
+            Err(why) => Err(why),
+        };
+        let at = utc_stamp(self.now());
+        // The run as it is to be. `None`: that was done before the answer was lost.
+        let next = match &doc {
+            Err(why) => Err(why.clone()),
+            Ok(doc) => match &before {
+                Some(before) if !before.waits(asked.act, doc) => {
+                    before.missed(asked.act, doc).map_or(Ok(None), Err)
+                }
+                _ => acted_on(asked, doc, &at).map(Some),
+            },
+        };
+        let doc = doc.ok();
+        let mut acted = before
+            .clone()
+            .unwrap_or_else(|| Acted::new(repo, doc.as_ref(), Came::Open));
+        let next = match next {
+            Ok(next) => next,
+            Err(why) => {
+                let why = line(&why);
+                acted.came = Came::Refused(why.clone());
+                record.put(hub, &acted).await?;
+                return Ok(Started::No(why));
+            }
+        };
+        if let (Some(value), Some(doc)) = (next, &doc) {
+            Run::read(value.clone())?;
+            if before.is_none() {
+                record.put(hub, &acted).await?;
+            }
+            hub.doc_update(&run::key(repo)?, value, doc.revision)
+                .await?;
+            tracing::info!(%repo, id = %asked.id, act = ?asked.act, "by the operator");
         }
-        hub.doc_update(&run::key(repo)?, value, doc.revision)
-            .await?;
-        tracing::info!(%repo, id = %asked.id, act = ?asked.act, "by the operator");
         self.wake();
+        acted.came = Came::Done;
+        // It is done. Without this the same request finds that by the run's document.
+        if let Err(e) = record.put(hub, &acted).await {
+            tracing::warn!(id = %asked.id, why = %line(&format!("{e:#}")), "not written: done");
+        }
         Ok(Started::Yes)
     }
 }
 
-/// Whether the run is in the state that the command is for. An error says why not. `value` is
-/// what can be read of it.
-fn may(asked: &Asked<'_>, doc: &Doc, value: &Value) -> Result<(), String> {
+/// The run once the request has acted on it. An error says why it may not.
+fn acted_on(asked: &Asked<'_>, doc: &Doc, at: &str) -> Result<Value, String> {
+    let mut value = mended(asked.repo, doc, asked.id, at);
+    may(asked, doc)?;
+    // Whoever reads the run sees it, in each place.
+    let reason = asked.reason.map(line);
+    match asked.act {
+        Act::Again => goes_on(&mut value, at),
+        Act::Withdraw => ends(&mut value, "withdrawn", reason, doc, at),
+        Act::Abandon(version) => {
+            let mut number = json!({ "version": version, "at": at });
+            for (key, word) in [
+                ("commit", value["commit"].as_str()),
+                ("reason", reason.as_deref()),
+            ] {
+                if let Some(word) = word {
+                    number[key] = json!(word);
+                }
+            }
+            value["version"] = json!(version);
+            let mut numbers = value["abandoned"].as_array().cloned().unwrap_or_default();
+            numbers.retain(|n| n["version"] != version);
+            numbers.push(number);
+            value["abandoned"] = json!(numbers);
+            ends(&mut value, "abandoned", reason, doc, at);
+        }
+    }
+    Ok(value)
+}
+
+/// Whether the run is the one that the sender read, in the state that the command is for. An
+/// error says why not.
+fn may(asked: &Asked<'_>, doc: &Doc) -> Result<(), String> {
     let repo = asked.repo;
-    let id = doc.value["id"].as_str();
-    if let Some(run) = asked.run.filter(|run| id != Some(run)) {
-        return Err(format!("the run of {repo} is not {run} any more"));
+    let own = run::handle(doc);
+    match asked.run {
+        Some(run) if run != own => {
+            return Err(format!("the run of {repo} is not {run} any more"));
+        }
+        // Another can have come in its place, and nothing would show it.
+        None if run::id_of(&doc.value).is_none() => {
+            return Err(format!(
+                "the run of {repo} has no id that can be read, so the request has to name it as \
+                 {own}. `{}` does",
+                run::way_past(repo, &doc.value)
+            ));
+        }
+        _ => {}
     }
     if let Ok(run) = &doc.run
         && run.state.over()
     {
-        let state = run.state.word();
-        return Err(format!("{repo} has no open run: the last one is {state}"));
+        return Err(over(repo, run));
+    }
+    let version = match asked.act {
+        Act::Abandon(version) => Some(version),
+        _ => asked.version,
+    };
+    let lost = doc.run.is_err() && matches!(asked.act, Act::Abandon(_));
+    match (version, run::version_of(&doc.value)) {
+        (Some(version), Some(own)) if own != version => {
+            return Err(format!("the run of {repo} is for {own}"));
+        }
+        // The operator names the one that is lost.
+        (Some(_), None) if !lost => {
+            return Err(format!("the run of {repo} has no version yet"));
+        }
+        _ => {}
     }
     match (asked.act, &doc.run) {
         (Act::Again, Err(e)) => Err(format!(
@@ -197,11 +355,6 @@ fn may(asked: &Asked<'_>, doc: &Doc, value: &Value) -> Result<(), String> {
             "the run of {repo} may have its tag: `{}` ends it",
             run::way_past(repo, &doc.value)
         )),
-        (Act::Abandon(version), _) => match value["version"].as_str() {
-            Some(own) if own != version => Err(format!("the run of {repo} is for {own}")),
-            None if doc.run.is_ok() => Err(format!("the run of {repo} has no version yet")),
-            _ => Ok(()),
-        },
         _ => Ok(()),
     }
 }
@@ -221,8 +374,7 @@ fn goes_on(value: &mut Value, at: &str) {
     }
 }
 
-fn ends(value: &mut Value, state: &str, asked: &Asked<'_>, doc: &Doc, at: &str) {
-    let given = asked.reason.map(line);
+fn ends(value: &mut Value, state: &str, given: Option<String>, doc: &Doc, at: &str) {
     let reason = match &doc.run {
         Ok(_) => given,
         Err(_) => {

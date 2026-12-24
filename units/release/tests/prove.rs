@@ -4,7 +4,9 @@
 use std::cell::Cell;
 
 use chrono::{Duration, SecondsFormat};
-use hgl_ai_kit::{Draft, Handled, Hub, Running, clock::utc_stamp, hub::HubError};
+use hgl_ai_kit::{
+    Draft, Handled, Hub, Running, clock::utc_stamp, command::WithValue, hub::HubError,
+};
 use hgl_ai_release::{
     prepare::{Act, Asked, Started},
     service, status,
@@ -2917,6 +2919,7 @@ async fn end(case: &Case) {
         id: "end-1",
         repo: "hgraph",
         run: Some("ask-1"),
+        version: None,
         reason: None,
         act: Act::Withdraw,
     };
@@ -2925,7 +2928,7 @@ async fn end(case: &Case) {
 }
 
 /// What the run waits for, or what is known of a landing, cannot be read. The run stops with
-/// the command that ends it, and the next one takes the document away and goes on.
+/// the command that ends it, and the next one begins without what is lost and goes on.
 #[tokio::test]
 async fn a_document_that_cannot_be_read_stops_only_its_run() {
     for key in ["doc.release.waits.hgraph", "doc.release.landing.hgraph.3"] {
@@ -2969,6 +2972,127 @@ async fn a_proven_run_stops_where_a_review_cannot_be_read() {
     case.bench.prepare("hgraph", "ask-2").await;
     case.unheard().await;
     assert_eq!(case.reviews().len(), 1);
+}
+
+/// What a proven run waits for cannot be read: neither `status` nor an alert says that every
+/// check holds. Once it can be read, that is said again.
+#[tokio::test]
+async fn a_proven_run_whose_waits_cannot_be_read_is_not_called_ready() {
+    let case = Case::new().await;
+    case.bench
+        .settings(&format!("stop_wait = \"1m\"\n{SETTINGS}"));
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let key = "doc.release.waits.hgraph";
+    let unit = case.bench.unit();
+    let good = unit.doc_get(key).await.unwrap().unwrap();
+    let bad = json!({ "run": 1 });
+    unit.doc_update(key, bad, good.revision).await.unwrap();
+    for _ in 0..2 {
+        case.look().await;
+        case.bench.clock.advance(Duration::minutes(2));
+    }
+    assert_eq!(case.bench.causes(), ["unread waits"]);
+    let command = "hgl-ai release withdraw hgraph";
+    assert_eq!(case.bench.alerts()[0].2["command"], command);
+    let operator = case.bench.bus.connect("operator");
+    let shown = status::status(&operator, &case.bench.list, &Ok(Vec::new())).await;
+    let shown = shown.unwrap_err();
+    let shown: &WithValue = shown.downcast_ref().unwrap();
+    let text = &shown.text;
+    assert!(text.contains(&format!("    {command}\n")), "{text}");
+    assert!(text.contains(key), "{text}");
+    assert!(!text.contains("Every check holds"), "{text}");
+    let stops = shown.value["releases"][0]["stops"].as_array().unwrap();
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["step"], "waits");
+
+    let old = unit.doc_get(key).await.unwrap().unwrap();
+    unit.doc_update(key, good.value, old.revision)
+        .await
+        .unwrap();
+    assert!(case.status().await.contains("Every check holds"));
+}
+
+/// The row of a landing that has its issue is damaged. The next run keeps the issue, however
+/// much of the row is left, files no second one, and asks for the review again. The issue's
+/// events still come to the row.
+#[tokio::test]
+async fn a_damaged_row_keeps_the_issue_that_asks_for_the_review() {
+    const ROW: &str = "doc.release.landing.hgraph.4";
+    const OF: &str = "doc.release.asked.hgraph.800";
+    let spoils: [fn(&mut Value); 5] = [
+        |row| row["verdicts"] = json!([{ "clean": true }]),
+        |row| row["asked"]["commit"] = json!(7),
+        |row| (row["asked"], row["landed"]) = (json!("lost"), json!(1)),
+        |row| (row["asked"], row["filing"]) = (Value::Null, json!(1)),
+        |row| *row = json!("lost"),
+    ];
+    for (n, spoil) in spoils.into_iter().enumerate() {
+        let case = unreviewed().await;
+        let whole = landing(&case).await;
+        let unit = case.bench.unit();
+        let old = unit.doc_get(ROW).await.unwrap().unwrap();
+        let mut bad = whole.clone();
+        spoil(&mut bad);
+        unit.doc_update(ROW, bad, old.revision).await.unwrap();
+        end(&case).await;
+        case.bench.clock.advance(Duration::minutes(1));
+        case.bench.prepare("hgraph", "ask-2").await;
+        case.unheard().await;
+        assert_eq!(case.reviews().len(), 1, "{n}");
+        let row = landing(&case).await;
+        assert_eq!(row["asked"], whole["asked"], "{n}");
+        let of = unit.doc_get(OF).await.unwrap().unwrap();
+        assert_eq!(of.value["row"], ROW, "{n}");
+        let text = case.status().await;
+        assert!(text.contains("Its issue is hgraph#800"), "{n}: {text}");
+        // Nothing passed by the damage, and a receipt for that issue does pass it.
+        assert_eq!(states(&case.look().await)[1], "open", "{n}");
+        case.receipt(receipt(4, 800, "clean")).await;
+        assert_eq!(states(&case.look().await)[1], "done", "{n}");
+    }
+}
+
+/// An older clean receipt does not count where a later one of the same row is lost.
+#[tokio::test]
+async fn a_damaged_receipt_leaves_no_older_one_to_count() {
+    const ROW: &str = "doc.release.landing.hgraph.4";
+    let case = unreviewed().await;
+    case.receipt(receipt(4, 800, "clean")).await;
+    let unit = case.bench.unit();
+    let old = unit.doc_get(ROW).await.unwrap().unwrap();
+    let mut bad = old.value.clone();
+    let receipts = bad["verdicts"].as_array_mut().unwrap();
+    receipts.push(json!({ "clean": false }));
+    unit.doc_update(ROW, bad, old.revision).await.unwrap();
+    let before = case.bench.reviews.taken().len();
+    end(&case).await;
+    case.bench.clock.advance(Duration::minutes(1));
+    let run = case.bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(states(&run)[1], "open");
+    assert_eq!(case.bench.reviews.taken().len(), before + 1);
+}
+
+/// The issue in a damaged row is another landing's by the document that sends its events.
+#[tokio::test]
+async fn a_damaged_row_takes_no_issue_of_another() {
+    const ROW: &str = "doc.release.landing.hgraph.3";
+    let case = unreviewed().await;
+    let unit = case.bench.unit();
+    let old = unit.doc_get(ROW).await.unwrap().unwrap();
+    let mut bad = old.value.clone();
+    bad["asked"] = json!({ "commit": case.first, "issue": 800 });
+    bad["verdicts"] = json!(1);
+    unit.doc_update(ROW, bad, old.revision).await.unwrap();
+    end(&case).await;
+    case.bench.prepare("hgraph", "ask-2").await;
+    let row = unit.doc_get(ROW).await.unwrap().unwrap().value;
+    assert_eq!(row["landed"], old.value["landed"]);
+    assert!(row["asked"].is_null(), "{row}");
+    let of = unit.doc_get("doc.release.asked.hgraph.800").await;
+    let of = of.unwrap().unwrap().value;
+    assert_eq!(of["row"], "doc.release.landing.hgraph.4");
 }
 
 /// A run that is over leaves rows behind. The next one takes away what is out, and what never

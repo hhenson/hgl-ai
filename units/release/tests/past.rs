@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use chrono::Duration;
-use hgl_ai_kit::{Draft, Hub, clock::utc_stamp, command::Ctx, hub::HubError};
+use hgl_ai_kit::{Draft, Hub, clock::utc_stamp, command::Ctx, hub::HubError, way::Check};
 use hgl_ai_release::{
     command::{self, Cmd},
     prepare::{Act, Asked, Started},
-    service, status,
+    run, service, status,
     way::{self, Order},
 };
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ mod world;
 use world::{Bench, step};
 
 const RUN: &str = "doc.release.run.hgraph";
-const ACTED: &str = "doc.release.acted.hgraph";
+const ACTED: &str = "doc.release.acted.act-1";
 
 /// hgraph with 0.9.41 out and a landing since.
 fn hgraph() -> Bench {
@@ -53,6 +53,7 @@ fn asked<'a>(id: &'a str, act: Act<'a>) -> Asked<'a> {
         id,
         repo: "hgraph",
         run: None,
+        version: None,
         reason: Some("by the test"),
         act,
     }
@@ -138,6 +139,51 @@ async fn a_request_that_comes_twice_acts_once() {
     assert_eq!(bench.run("hgraph").await["state"], "preparing");
 }
 
+/// Others came between, and the unit starts anew each time: neither what was done nor what was
+/// refused is done to a later stop.
+#[tokio::test]
+async fn a_request_that_comes_again_after_others_acts_on_no_later_stop() {
+    let bench = stopped().await;
+    bench.world.down(Some("no route"));
+    let stops = async || {
+        for _ in 0..2 {
+            bench.preparer().advance_all().await;
+            bench.clock.advance(Duration::minutes(1));
+        }
+        let run = bench.run("hgraph").await;
+        assert!(run["stop"].is_object());
+        run
+    };
+    does(&bench, "again-1", Act::Again).await;
+    let early = refuses(&bench, &asked("again-0", Act::Again)).await;
+    stops().await;
+    does(&bench, "again-2", Act::Again).await;
+    let third = stops().await;
+    for id in ["again-1", "again-2"] {
+        does(&bench, id, Act::Again).await;
+        assert_eq!(bench.run("hgraph").await, third, "{id}");
+    }
+    let why = refuses(&bench, &asked("again-0", Act::Again)).await;
+    assert_eq!(why, early);
+    assert_eq!(bench.run("hgraph").await, third);
+}
+
+/// A request was cut off before it acted, and another ended the run: it does not say that it
+/// did what it did not.
+#[tokio::test]
+async fn a_request_that_was_overtaken_says_what_became_of_the_run() {
+    let bench = stopped().await;
+    bench.bus.cut(RUN, 0);
+    let act = Act::Abandon("0.9.42");
+    let error = bench.preparer().act(&asked("act-1", act)).await;
+    assert!(error.unwrap_err().is::<HubError>());
+    does(&bench, "end-1", Act::Withdraw).await;
+    for _ in 0..2 {
+        let why = refuses(&bench, &asked("act-1", act)).await;
+        assert!(why.contains("0.9.42 is not abandoned"), "{why}");
+    }
+}
+
 /// The hub goes away at each write of a request, and the request comes again after a restart.
 #[tokio::test]
 async fn a_request_that_is_cut_off_anywhere_is_finished_by_the_next_try() {
@@ -158,6 +204,13 @@ async fn a_request_that_is_cut_off_anywhere_is_finished_by_the_next_try() {
             assert_eq!(run["state"], state, "{act:?} {key}");
             assert_eq!(run["stop"].is_null(), act == Act::Again, "{act:?} {key}");
         }
+        // It was done, and only that could not be written.
+        let bench = stopped().await;
+        bench.bus.cut(ACTED, 1);
+        let _ = bench.preparer().act(&asked("act-1", act)).await;
+        let run = bench.run("hgraph").await;
+        does(&bench, "act-1", act).await;
+        assert_eq!(bench.run("hgraph").await, run, "{act:?}");
     }
 }
 
@@ -216,6 +269,48 @@ async fn an_abandoned_number_is_passed_over_by_the_next_run() {
     let next = bench.prepare("hgraph", "ask-2").await;
     assert_eq!(next["version"], "0.9.43");
     assert_eq!(next["abandoned"], run["abandoned"]);
+}
+
+/// The request names the version that its sender read. The run can have another by now, under
+/// the same id, once its cut has moved.
+#[tokio::test]
+async fn a_request_for_another_version_of_the_run_is_refused() {
+    let bench = stopped().await;
+    let before = bench.run("hgraph").await;
+    for (id, act) in [("act-1", Act::Again), ("act-2", Act::Withdraw)] {
+        let other = Asked {
+            run: Some("ask-1"),
+            version: Some("0.9.41"),
+            ..asked(id, act)
+        };
+        let why = refuses(&bench, &other).await;
+        assert!(why.contains("is for 0.9.42"), "{why}");
+    }
+    assert_eq!(bench.run("hgraph").await, before);
+    let own = Asked {
+        version: Some("0.9.42"),
+        ..asked("act-3", Act::Withdraw)
+    };
+    let went = bench.preparer().act(&own).await.unwrap();
+    assert_eq!(went, Started::Yes);
+}
+
+/// The reason is another's text: what is secret in it is in no part of the run, nor in the next.
+#[tokio::test]
+async fn a_reason_is_masked_wherever_the_run_has_it() {
+    let bench = stopped().await;
+    let act = Asked {
+        reason: Some("It failed with DB_PASSWORD=hunter2"),
+        ..asked("end-1", Act::Abandon("0.9.42"))
+    };
+    let went = bench.preparer().act(&act).await.unwrap();
+    assert_eq!(went, Started::Yes);
+    let run = bench.run("hgraph").await;
+    let masked = "It failed with [redacted]";
+    assert_eq!(run["reason"], masked);
+    assert_eq!(run["abandoned"][0]["reason"], masked);
+    let next = bench.prepare("hgraph", "ask-2").await;
+    assert!(!next.to_string().contains("hunter2"), "{next}");
 }
 
 /// A question that is open ends with its run.
@@ -307,9 +402,54 @@ async fn an_unreadable_run_that_may_have_its_tag_is_abandoned() {
         why.contains("`hgl-ai release abandon hgraph VERSION`"),
         "{why}"
     );
-    does(&bench, "end-2", Act::Abandon("0.9.42")).await;
+    // It has no id either: a request has to name what it read, and nothing else.
+    let why = refuses(&bench, &asked("end-2", Act::Abandon("0.9.42"))).await;
+    assert!(why.contains("has to name it"), "{why}");
+    let doc = run::of(&bench.unit(), "hgraph").await.unwrap().unwrap();
+    let read = run::handle(&doc);
+    spoil(&bench, RUN, doc.value).await;
+    let named = |id, run| Asked {
+        run: Some(run),
+        ..asked(id, Act::Abandon("0.9.42"))
+    };
+    let why = refuses(&bench, &named("end-3", &read)).await;
+    assert!(why.contains("any more"), "{why}");
+    let doc = run::of(&bench.unit(), "hgraph").await.unwrap().unwrap();
+    let read = run::handle(&doc);
+    for _ in 0..2 {
+        let went = bench.preparer().act(&named("end-4", &read)).await.unwrap();
+        assert_eq!(went, Started::Yes);
+    }
     let next = bench.prepare("hgraph", "ask-2").await;
     assert_eq!(next["version"], "0.9.43");
+}
+
+/// No number that was abandoned is given again, whatever else its row or the run has lost.
+#[tokio::test]
+async fn an_abandoned_number_outlives_what_was_lost_with_it() {
+    let of = |state: &str, abandoned: Value| {
+        json!({
+            "repo": "hgraph", "id": "ask-1", "state": state, "started_at": 7,
+            "version": "0.9.42", "ended_at": "20261220T000000Z", "abandoned": abandoned,
+        })
+    };
+    let row = json!([{ "version": "0.9.42", "at": "yesterday", "commit": 7, "reason": "late" }]);
+    for (bad, reason) in [
+        (of("withdrawn", row), json!("late")),
+        (of("abandoned", json!([{ "version": 7 }])), Value::Null),
+        (of("abandoned", json!("lost")), Value::Null),
+    ] {
+        let bench = stopped().await;
+        spoil(&bench, RUN, bad).await;
+        does(&bench, "end-1", Act::Withdraw).await;
+        let run = bench.run("hgraph").await;
+        let kept = &run["abandoned"];
+        assert_eq!(kept.as_array().unwrap().len(), 1, "{kept}");
+        assert_eq!(kept[0]["version"], "0.9.42");
+        assert_eq!(kept[0]["reason"], reason);
+        let next = bench.prepare("hgraph", "ask-2").await;
+        assert_eq!(next["version"], "0.9.43");
+    }
 }
 
 // --- What no run's document says ------------------------------------------------------------
@@ -365,6 +505,29 @@ async fn status_names_what_only_the_service_knows() {
     assert!(!show().await.contains("stop at run"));
 }
 
+/// A tick could not start a run, and the operator then prepared one: nothing says any more that
+/// none could be started, also by what the service said before.
+#[tokio::test]
+async fn a_run_that_was_started_by_hand_ends_what_kept_the_tick_from_it() {
+    let bench = hgraph();
+    std::fs::write(bench.file(), "[release.prepare]\nserves = [\"hgraph\"]\n").unwrap();
+    let unit = bench.preparer();
+    bench.clock.advance(Duration::days(30));
+    bench.world.down(Some("no route"));
+    assert_eq!(unit.start_due("tick-1").await.len(), 1);
+    let of = |checks: &[Check]| checks.iter().any(|c| c.name == "start-hgraph");
+    let before = unit.checks();
+    assert!(of(&before));
+    bench.world.down(None);
+    let started = unit.start("hgraph", "ask-1", None).await.unwrap();
+    assert_eq!(started, Started::Yes);
+    assert!(!of(&unit.checks()));
+    let operator = bench.bus.connect("operator");
+    let done = status::status(&operator, &bench.list, &Ok(before)).await;
+    let text = done.unwrap().text;
+    assert!(!text.contains("no run could be started"), "{text}");
+}
+
 // --- The commands, by the service ---------------------------------------------------------
 
 #[tokio::test]
@@ -392,6 +555,23 @@ async fn the_commands_take_a_run_past_its_stop() {
             last.value["stop"].is_null() && !last.value["needs"].is_null()
         })
         .await;
+    // Without a run there is nothing to name, and none is asked for.
+    let none = command::Act {
+        repo: "hgl-compiler".into(),
+        ..act("withdraw", None)
+    };
+    let refused = command::act(&operator, &none).await.unwrap_err();
+    assert_eq!(refused.to_string(), "hgl-compiler has no run");
+    let asked = || {
+        let stored = bench.bus.stored().into_iter();
+        let mut asked = stored.filter(|m| m.subject.starts_with("req.release.run"));
+        asked.next_back().unwrap().decode().unwrap().body
+    };
+    assert_eq!(asked()["action"], "again");
+    assert_eq!(
+        (&asked()["run"], &asked()["version"]),
+        (&json!("ask-1"), &json!("0.9.42"))
+    );
     let ends = act("abandon", Some("0.9.42"));
     let done = command::act(&operator, &ends).await.unwrap();
     assert!(

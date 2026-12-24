@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
+    cut,
     list::{List, Names},
     prepare::{IDLE, START, waits_of},
     redact::line,
@@ -49,6 +50,8 @@ pub enum Alert {
     Need(Need),
     /// The commit of the landing.
     NoReceipt(String),
+    /// A document of the run that cannot be read, which `of` names.
+    Unread(&'static str),
     /// Another cause, and what it names. It may go by itself.
     Other {
         cause: String,
@@ -87,8 +90,8 @@ pub fn unread_run(repo: &str, value: &Value, why: &anyhow::Error) -> Stall {
 }
 
 /// Every stop of a run: the one that it recorded, then what it waits for. A run that is
-/// over has none.
-pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
+/// over has none. `waits`: an error is why they cannot be read.
+pub fn stalls(run: &Run, waits: &Result<Waits>, list: &List) -> Vec<Stall> {
     if run.state.over() {
         return Vec::new();
     }
@@ -128,17 +131,19 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
             };
             let own = &run.repo;
             let ends = format!("hgl-ai release withdraw {own}");
+            let then = list.release(own).and_then(cut::moves);
+            let then = then.unwrap_or_default();
             let stall = if listed {
                 let what = format!(
-                    "{what} If it never will be, land another one in its place: `{ends}` then \
-                     lets the next `prepare` cut there."
+                    "{what} If it never will be, land another one in its place{then}: `{ends}` \
+                     then lets the next `prepare` cut there."
                 );
                 let command = format!("hgl-ai release {verb} {repo}");
                 Stall::new("needs", what, Some(command))
             } else {
                 let what = format!(
                     "{what} The release list does not send {repo} to GitHub. Land another one in \
-                     its place. The command then lets the next `prepare` cut there."
+                     its place{then}. The command then lets the next `prepare` cut there."
                 );
                 Stall::new("needs", what, Some(ends))
             };
@@ -148,6 +153,24 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     if run.state != State::Preparing {
         return out;
     }
+    let none = Waits::default();
+    let waits = match waits {
+        Ok(waits) => waits,
+        // Nobody knows then what holds the run, also where every step is done.
+        Err(why) => {
+            let ends = format!("hgl-ai release withdraw {}", run.repo);
+            // The run may have stopped at that already.
+            if run.stop.as_ref().and_then(|stop| stop.command.as_ref()) != Some(&ends) {
+                let what = format!(
+                    "What the run waits for is not known: {why:#}. The command ends the run, and \
+                     the next `prepare` begins anew."
+                );
+                let stall = Stall::new("waits", what, Some(ends));
+                out.push(stall.alert(Some(Alert::Unread("waits"))));
+            }
+            &none
+        }
+    };
     let publish = run.commit.as_ref().map(|c| {
         let repo = &run.repo;
         format!("hgl-ai release override publish {repo} {c} --reason REASON")
@@ -374,13 +397,17 @@ fn sync_of(repo: &str, synced: &Synced) -> (String, Value, Option<Stall>) {
 }
 
 /// What the service says of the runs of one repository that their documents do not: that none
-/// could be started, or that the settings do not name it.
-fn started(repo: &str, synced: &Synced) -> Vec<Stall> {
+/// could be started, or that the settings do not name it. Of one that is `open` the first is
+/// from before it: another run is not tried beside it.
+fn started(repo: &str, open: bool, synced: &Synced) -> Vec<Stall> {
     let checks = synced.iter().flatten().filter(|c| c.level != Level::Ok);
     let of = |check: &Check| {
         let named = |prefix: &str| check.name.strip_prefix(prefix) == Some(repo);
         let step = [(START, "start"), (IDLE, "run")];
-        let (_, step) = step.into_iter().find(|(prefix, _)| named(prefix))?;
+        let (prefix, step) = step.into_iter().find(|(prefix, _)| named(prefix))?;
+        if open && prefix == START {
+            return None;
+        }
         Some(Stall::new(step, &check.detail, check.fix.clone()))
     };
     checks.filter_map(of).collect()
@@ -412,6 +439,7 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
         let released = list.release(&repo).is_some();
         let listed = released || list.synced(&repo).is_some();
         let mut row = json!({ "repo": repo, "listed": listed, "run": Value::Null, "stops": [] });
+        let mut open = false;
         write!(text, "{}: ", line(&repo)).unwrap();
         if !listed {
             text.push_str("(not in the release list) ");
@@ -426,14 +454,15 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
             }) => {
                 // The run is shown without them where they cannot be read.
                 let waits = match waits_of(hub, &run).await {
-                    Ok(waits) => waits,
                     Err(e) if e.is::<HubError>() => return Err(e),
                     Err(e) => {
                         writeln!(text, "what it waits for cannot be read: {e:#}").unwrap();
                         unread.push(repo.clone());
-                        Waits::default()
+                        Err(e)
                     }
+                    waits => waits,
                 };
+                open = !run.state.over();
                 let stops = stalls(&run, &waits, list);
                 text.push_str(&describe(&run));
                 text.push_str(&render(&stops));
@@ -451,7 +480,7 @@ pub async fn status(hub: &dyn Hub, list: &List, synced: &Synced) -> Result<Done>
                 unread.push(repo.clone());
             }
         }
-        let stops = started(&repo, synced);
+        let stops = started(&repo, open, synced);
         text.push_str(&render(&stops));
         let shown = row["stops"].as_array_mut().expect("an array");
         shown.extend(stops.iter().map(|stop| json!(stop)));

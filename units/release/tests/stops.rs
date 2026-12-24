@@ -41,6 +41,7 @@ async fn again(bench: &Bench) {
         id: &new_id(),
         repo: "hgraph",
         run: None,
+        version: None,
         reason: None,
         act: Act::Again,
     };

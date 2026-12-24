@@ -185,6 +185,7 @@ impl Unit for Release {
                 id: &msg.env.id,
                 repo,
                 run: word("run"),
+                version: word("version"),
                 reason: word("reason"),
                 act,
             };

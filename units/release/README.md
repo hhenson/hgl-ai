@@ -86,15 +86,23 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 | `withdraw REPO` | An open run that cannot have its tag yet | The run is over. The next `prepare` begins anew, at a new cut. The issues that it filed stay open |
 | `abandon REPO VERSION` | An open run for that version | The run is over, and no run takes the number again. No tag is moved |
 
-- **Each names the run** that was there when the command was given, and is refused where another
-  is there by then. A request that comes twice acts once: what it is for is in
-  `doc.release.acted.REPO` before it acts.
+- **Each names the run** that was there when the command was given and its version, and is
+  refused where the run or its version is another by then. Without a run nothing is asked for.
+  A run whose id cannot be read is named `unread-REVISION`, by its document; a request that
+  names none is refused there.
+- **A request that comes twice acts once,** also with others between: what it is for is in
+  `doc.release.acted.ID` before it acts, and then what came of it, a refusal too. That stays, as
+  the kit's own claim of each request does.
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, and
   `withdraw` ends it, or `abandon` where its tag may be there. Each part that the contract takes
-  is kept, and each abandoned number that can be read.
+  is kept, and each abandoned number that can be read, whatever else its row or the run lost.
 - **What a run waits for, or the row of a landing, that cannot be read** stops the run with
-  `withdraw`. The next run takes that document away when it starts. A landing without its row
-  counts as one without a review, so it is asked for and nothing passes by it.
+  `withdraw`; where every check held, the first is a stop of its own, `waits`. The next run takes
+  the first away when it starts. Of the row it keeps each part that can be read, and the issue
+  that asks for the review also by `doc.release.asked.REPO.ISSUE`, so no second one is filed. If
+  one receipt cannot be read, none of the row counts: the review is asked for again.
+- **A need that never comes** is mended by another cut. With a version file that takes a new
+  version too, since the cut is where the version landed: the same one gives the same cut.
 - **No way yet:** a landing that no receipt can name waits for `override publish`
   (hgl-ai#4357). Where it is not known which landing a tag of GitHub stands for, no run starts.
 
@@ -276,7 +284,7 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `no_receipt` | The landed commit | Once its issue is there | It is overridden, or out of the range |
 | `need` | Repository and version or commit | After `stop_wait` | It is there |
 | `setting`, `unread` | The setting, label or read | After `stop_wait` | A look finds it there |
-| `unread` | `run` | At once | The run is ended |
+| `unread` | `run`, `waits` | At once | The run is ended, or it can be read |
 | `not_served` | `rehearsal` | After `stop_wait` | The run is ended, or a later version goes on |
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
@@ -396,7 +404,8 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | --- | --- |
 | What the run recorded as `stop` | Its own; or that a person has to put something right first |
 | The issue for the version is open | `hgl-ai release withdraw REPO` |
-| A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be |
+| A needed release is not out | `hgl-ai release prepare` for that repository; `withdraw` where it never will be, once another is named and, with a version file, a new version has landed |
+| What the run waits for cannot be read | `hgl-ai release withdraw REPO` |
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository; `withdraw` where the list does not send it there |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open; each with its issue | `hgl-ai release override publish REPO COMMIT` |

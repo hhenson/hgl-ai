@@ -9,6 +9,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -181,6 +182,16 @@ impl Preparer {
     /// Start a run of `repo` for the message `id`. `version`: the one that the operator
     /// named. An error is a read that failed, and nothing was written.
     pub async fn start(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
+        let started = self.start_one(repo, id, version).await;
+        if matches!(started, Ok(Started::Yes)) {
+            // Whoever started it, what kept an earlier try from it is past.
+            let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+            trouble.remove(repo);
+        }
+        started
+    }
+
+    async fn start_one(&self, repo: &str, id: &str, version: Option<&str>) -> Result<Started> {
         let _busy = self.busy.lock().await;
         let no = |why: String| Ok(Started::No(why));
         let r = match self.released(repo) {
@@ -281,7 +292,7 @@ impl Preparer {
         let key = run::key(repo)?;
         // The earlier run is over. What it left that cannot be read would stop this one too.
         waits::clear(self.hub.as_ref(), repo).await?;
-        reviews::clear(self.hub.as_ref(), repo).await?;
+        reviews::clear(self.hub.as_ref(), repo, &view.line).await?;
         match &earlier {
             None => self.hub.doc_create(&key, doc).await?,
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
@@ -535,13 +546,11 @@ impl Preparer {
             Err(e) => return self.tell_unread(repo, &doc.value, &e).await,
         };
         let waits = match waits_of(hub, &run).await {
-            Ok(waits) => Some(waits),
             Err(e) if e.is::<HubError>() => return Err(e),
-            // What only they say is not known, so nothing of it begins or ends.
-            Err(_) => None,
+            waits => waits,
         };
-        let known = waits.is_some();
-        let waits = waits.unwrap_or_default();
+        // Of those that cannot be read, nothing that only they say begins or ends.
+        let known = waits.is_ok();
         let mut met = Vec::new();
         for stall in status::stalls(&run, &waits, &self.list) {
             let Some(alert) = stall.alert else { continue };
@@ -565,6 +574,7 @@ impl Preparer {
                     ("stopped".to_owned(), None, When::Now)
                 }
                 Alert::NotRun(of) => ("not_run".to_owned(), Some(of), now),
+                Alert::Unread(of) => ("unread".to_owned(), Some(of.to_owned()), now),
                 Alert::NoReceipt(commit) => ("no_receipt".to_owned(), Some(commit), now),
                 Alert::Other { cause, of, kept } => {
                     let when = if kept { When::Held } else { later };
@@ -822,7 +832,13 @@ impl Preparer {
         let until = until.unwrap_or_else(|| whole_second_up(now + figures.retry_for));
         let mut reason = line(&format!("{error:#}"));
         let command = match error.is::<Wrong>() {
-            true => "withdraw",
+            true => {
+                let entry = self.list.release(&repo).filter(|_| name == "needs");
+                if let Some(then) = entry.and_then(cut::moves) {
+                    write!(reason, ". Land the mend{then}").unwrap();
+                }
+                "withdraw"
+            }
             false if now >= until => {
                 reason.push_str(" (tried until the limit)");
                 "again"
