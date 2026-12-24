@@ -229,7 +229,8 @@ async fn reply_to(
     ask: &str,
     body: &Value,
 ) -> Place {
-    let about = serde_json::from_value(json!({"repo":"demo","issue":12,"ask":ask})).unwrap();
+    let about = json!({"repo":"demo","issue":12,"ask":ask,"head":body["head"]});
+    let about = serde_json::from_value(about).unwrap();
     let note = Draft::new(kind, body.clone()).id(id).about(about);
     let hub = h.p.connect(&h.p.identity(from));
     let to = serde_json::from_value(to.clone()).unwrap();
@@ -1189,7 +1190,7 @@ async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
         waiting(&h, json!([row, held()])).await;
         let running = h.start().await;
         h.state("waiting", None).await;
-        let about = json!({"repo":"demo","issue":12,"ask":"ask-a"});
+        let about = json!({"repo":"demo","issue":12,"ask":"ask-a","head":body["head"]});
         let mut places = Vec::new();
         for (id, sender) in [("other-host", "other"), ("of-a", host)] {
             let note = Draft::new(kind, body.clone())

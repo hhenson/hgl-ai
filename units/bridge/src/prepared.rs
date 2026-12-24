@@ -414,7 +414,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let seat = json!({"kind":"worker","role":role,"repo":"demo","issue":12});

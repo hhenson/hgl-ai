@@ -15,11 +15,15 @@ const ANY_TREE: &str = "*";
 /// One record per bound document in this process, so its writers take turns.
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
-pub(super) struct Documents(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>);
+pub(super) struct Documents {
+    open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
+    /// What the builder's and the tester's records are of, for the replies to asks.
+    pub kin: replies::Kin,
+}
 
 impl Documents {
     pub fn open(&self, name: &str) -> Document {
-        let mut open = self.0.lock().unwrap();
+        let mut open = self.open.lock().unwrap();
         if let Some(doc) = open.get(name).and_then(Weak::upgrade) {
             return doc;
         }
@@ -1846,7 +1850,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let name = "worker.impl.demo.12";
@@ -1912,7 +1915,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let task = json!({"repo":"demo","issue":12});
@@ -1957,7 +1959,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let host = bus.host().unwrap().to_owned();
@@ -2051,7 +2052,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let worker = Seat::Worker {

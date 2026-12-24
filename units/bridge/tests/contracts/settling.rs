@@ -137,6 +137,9 @@ impl Hub for Lossy {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }

@@ -7,34 +7,165 @@ use bindings::list;
 use kit::testing::layout::Layout;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path};
+use tokio::sync::{Notify, watch};
 
-/// Which request or event each record of the builder and the tester is of, by the
-/// record's name. A record states it from its first write on and never changes it, so
-/// each is read once for it, and a retry that stays unproven reads no history again.
+/// Which request or event each record of the builder and the tester is of. A record
+/// states it from its first write on and never changes it. A bridge that serves seats
+/// follows the records in a task of its own ([`follow`]), and a look that comes before
+/// the index holds what it needs proves nothing yet. Any other reader has no seat to
+/// hold up, and its look reads the records itself.
+#[derive(Default)]
 pub(super) struct Kin {
-    known: Mutex<BTreeMap<String, String>>,
-    /// How many records one look reads for it. The seat loop waits for the look, so a
-    /// long history is learned over several.
-    reads: usize,
+    known: Mutex<Known>,
+    /// Counts the looks that found too little: a watch that ended is opened again then.
+    looks: watch::Sender<u64>,
+    /// The index has moved on since such a look.
+    moved: Notify,
 }
 
-impl Default for Kin {
-    fn default() -> Self {
-        Self {
-            known: Default::default(),
-            reads: 256,
+#[derive(Default)]
+struct Known {
+    followed: bool,
+    /// By the prefix of the records.
+    of: BTreeMap<String, Index>,
+}
+
+#[derive(Default)]
+struct Index {
+    /// What each record is of, by its name, and the names by that.
+    names: BTreeMap<String, String>,
+    kin: BTreeMap<String, BTreeSet<String>>,
+    /// The newest revision here. The hub gives the records in the order of their writes.
+    through: u64,
+    /// Every record from before the watch is here.
+    whole: bool,
+    awaited: bool,
+}
+
+impl Index {
+    fn take(&mut self, name: &str, kin: Option<String>) {
+        if self.names.get(name) == kin.as_ref() {
+            return;
         }
+        if let Some(old) = self.names.remove(name)
+            && let Some(names) = self.kin.get_mut(&old)
+        {
+            names.remove(name);
+        }
+        if let Some(kin) = kin {
+            self.kin.entry(kin.clone()).or_default().insert(name.into());
+            self.names.insert(name.into(), kin);
+        }
+    }
+
+    fn of(&self, kin: &str) -> Vec<String> {
+        let names = self.kin.get(kin).into_iter().flatten();
+        names.cloned().collect()
     }
 }
 
 impl Kin {
-    /// For a reader that holds up no seat: one look reads all.
-    pub fn whole() -> Self {
-        Self {
-            reads: usize::MAX,
-            ..Self::default()
+    /// Waits until the index has moved on since a look that found too little.
+    pub async fn moved(&self) {
+        self.moved.notified().await;
+    }
+
+    fn change(&self, of: &str, change: impl FnOnce(&mut Index)) {
+        let mut known = self.known.lock().unwrap();
+        let index = known.of.entry(of.into()).or_default();
+        change(index);
+        if index.whole && std::mem::take(&mut index.awaited) {
+            self.moved.notify_one();
         }
     }
+
+    /// The names of the records that are of `kin`. None: the index does not hold every
+    /// record that was written up to the revision `at`.
+    fn followed(&self, of: &str, kin: &str, at: u64) -> Option<Vec<String>> {
+        let mut known = self.known.lock().unwrap();
+        let index = known.of.entry(of.into()).or_default();
+        if index.whole && index.through >= at {
+            return Some(index.of(kin));
+        }
+        index.awaited = true;
+        drop(known);
+        self.looks.send_modify(|n| *n += 1);
+        None
+    }
+
+    /// The same for a reader that follows nothing. Each record is read once for it.
+    async fn listed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
+        for name in bus.hub.doc_keys(of).await? {
+            let known = |index: &Index| index.names.contains_key(&name);
+            if self.known.lock().unwrap().of.get(of).is_some_and(known) {
+                continue;
+            }
+            if let Some(doc) = bus.hub.doc_get(&name).await? {
+                self.change(of, |index| index.take(&name, Some(kin_of(&doc.value))));
+            }
+        }
+        let known = self.known.lock().unwrap();
+        Ok(known.of.get(of).map(|i| i.of(kin)).unwrap_or_default())
+    }
+}
+
+/// The task that keeps the index. It ends with this.
+pub(super) struct Follower(tokio::task::JoinHandle<()>);
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Keep the index of `bus` from here on, beside whoever looks.
+pub(super) fn follow(bus: &Bus) -> Follower {
+    bus.bound.kin.known.lock().unwrap().followed = true;
+    let bus = bus.direct();
+    Follower(tokio::spawn(async move {
+        tokio::join!(keep(&bus, BUILDS), keep(&bus, RUNS));
+    }))
+}
+
+async fn keep(bus: &Bus, of: &str) {
+    let kin = &bus.bound.kin;
+    let mut looks = kin.looks.subscribe();
+    loop {
+        looks.borrow_and_update();
+        if let Err(error) = learn(bus, of).await {
+            tracing::warn!("the records under {of} are not followed: {error:#}");
+        }
+        // The next look that needs them asks for them again.
+        kin.change(of, |index| {
+            *index = Index {
+                awaited: index.awaited,
+                ..Default::default()
+            };
+        });
+        if looks.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Follow the records under `of` until the hub ends the watch.
+async fn learn(bus: &Bus, of: &str) -> Result<()> {
+    let kin = &bus.bound.kin;
+    let mut records = bus.hub.doc_watch_all(of).await?;
+    // Listed once the watch is open, so it gives each of these.
+    let mut missing: BTreeSet<String> = bus.hub.doc_keys(of).await?.into_iter().collect();
+    kin.change(of, |index| index.whole = missing.is_empty());
+    while let Some(doc) = records.next().await {
+        let doc = doc?;
+        missing.remove(&doc.name);
+        let own = (!doc.is_deleted()).then(|| kin_of(&doc.value));
+        kin.change(of, |index| {
+            index.take(&doc.name, own);
+            index.through = index.through.max(doc.revision.0);
+            index.whole = missing.is_empty();
+        });
+    }
+    anyhow::bail!("the watch ended")
 }
 
 /// The hub identities of the builder and the tester, as their hub.toml files
@@ -244,13 +375,14 @@ fn of_its_task(value: &Value, ask: &Value, msg: &Message) -> bool {
     }
 }
 
-/// Whether `msg` is a report that cites the open helper ask `ask`. Until it is proven,
-/// or the ask is over, it starts no turn.
+/// Whether `msg` is a report that cites the open helper ask `ask`, in its envelope or in
+/// its body. Until it is proven, for which both have to, or the ask is over, it starts no
+/// turn.
 fn cites(ask: &Value, msg: &Message) -> bool {
     let cited = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
     matches!(ask["kind"].as_str(), Some("debug" | "tests"))
         && msg.env.kind == "note.report"
-        && cited.is_some_and(|id| ask["id"] == id)
+        && (cited.is_some_and(|id| ask["id"] == id) || msg.body["ask"] == ask["id"])
 }
 
 /// Whether `msg` states a task, or a part of one, that is not `task`.
@@ -262,12 +394,15 @@ fn elsewhere(task: &Value, msg: &Message) -> bool {
         || about.issue.is_some_and(|i| task["issue"] != i)
 }
 
-/// The tester states the head of its run in the envelope too, and both are one.
-fn one_head(msg: &Message) -> bool {
+/// The tester states the head of its run in the envelope too, and both are one. Roles
+/// makes no Ready of a pass without the two (units/roles/src/note_checks.rs, `check_pass`).
+fn one_head(ask: &Value, msg: &Message) -> bool {
+    let body = &msg.body;
+    let ready = [ask, body].iter().any(|of| of["purpose"] == "ready");
     let about = msg.env.about.as_ref().and_then(|a| a.head.as_deref());
-    match (about, msg.body["head"].as_str()) {
+    match (about, body["head"].as_str()) {
         (Some(about), Some(body)) => about == body,
-        _ => true,
+        _ => !(ready && body["kind"] == "release" && body["status"] == "pass"),
     }
 }
 
@@ -323,7 +458,7 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
             by.host("builder", &env.sender).is_some() && built(ask, &msg.body)
         }
         ("build" | "test", "note.test") => {
-            by.host("tester", &env.sender).is_some() && tested(ask, &msg.body) && one_head(msg)
+            by.host("tester", &env.sender).is_some() && tested(ask, &msg.body) && one_head(ask, msg)
         }
         _ => false,
     }
@@ -405,6 +540,10 @@ async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
             || !asked.env.sender.starts_with("bridge.")
             || !from_seat(&asked.env, value)
             || !same_task(&asked.env, ask)
+            || elsewhere(&dispatch::ask_task(value, ask), &asked)
+            || ask["role"]
+                .as_str()
+                .is_some_and(|role| asked.env.role.as_deref() != Some(role))
             || asked.body["ask"] != ask["kind"]
         {
             return Ok(None);
@@ -489,10 +628,31 @@ fn original_task(record: &Value) -> Value {
     json!({"repo":about["repo"],"issue":about["issue"]})
 }
 
+/// The role in which a control seat or a topic asked: as its row keeps it, or for an
+/// older row as the start of the turn that asked says. None: neither is there.
+async fn asking_role(bus: &Bus, value: &Value, ask: &Value) -> Result<Option<String>> {
+    let kept = [&ask["role"], &ask["request"]["role"]];
+    if let Some(role) = kept.iter().find_map(|role| role.as_str()) {
+        return Ok(Some(role.into()));
+    }
+    let Some(turn) = ask["turn"].as_str().filter(|id| kit::hub::is_id(id)) else {
+        return Ok(None);
+    };
+    let start = bus.hub.fetch(turn).await?.filter(|event| {
+        event.env.kind == "evt.bridge.turn"
+            && from_bridge(&event.env.sender)
+            && event.body["phase"] == "started"
+            && event.body["id"] == turn
+            && event.body["seat"] == value["seat"]
+    });
+    Ok(start.and_then(|event| event.body["role"].as_str().map(str::to_owned)))
+}
+
 /// The record's original request is the seat's ask: of its kind, through a bridge, in
-/// the seat's role and for its task, with no other seat to notify. The document of a
-/// control seat or a topic does not say the role, so there one has only to be stated.
-fn asked_by(record: &Value, of: &str, value: &Value, ask: &Value) -> bool {
+/// the seat's role and for its task, with no other seat to notify. `asker` is the role of
+/// a control seat or a topic, whose document does not say it ([`asking_role`]). Where that
+/// is not known, a role has only to be stated.
+fn asked_by(record: &Value, of: &str, value: &Value, ask: &Value, asker: Option<&str>) -> bool {
     let (request, task) = (&record["asked"]["request"], original_task(record));
     let Ok(env) = serde_json::from_value::<kit::hub::Envelope>(request["env"].clone()) else {
         return false;
@@ -504,7 +664,7 @@ fn asked_by(record: &Value, of: &str, value: &Value, ask: &Value) -> bool {
     };
     let role = match value["seat"]["role"].as_str() {
         Some(worker) => env.role.as_deref() == Some(seat::role(worker)),
-        None => env.role.is_some(),
+        None => env.role.is_some() && asker.is_none_or(|role| env.role.as_deref() == Some(role)),
     };
     let own = dispatch::ask_task(value, &Value::Null);
     ask["id"] == env.id.as_str()
@@ -536,36 +696,70 @@ async fn succeeds(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<b
 }
 
 /// Whether `work` can have taken over from `origin`: itself, the work that `replaced.by`
-/// leads to, or an attempt after one on that way that has no result in force. No record
-/// links a build that was made again by hand, so [`sole`] decides between those.
+/// leads to, or an attempt after one on that way that has no result in force. Where
+/// another asker's `fresh` took the place, the way goes on with the attempt that was made
+/// again from the replaced one for this ask. No record links a build that was made again
+/// by hand, so [`sole`] decides between those.
 async fn follows(bus: &Bus, of: &str, origin: &Value, work: &Value) -> Result<bool> {
-    let request = &origin["asked"]["request"];
-    if work["asked"]["request"] != *request {
+    if work["asked"] != origin["asked"] {
         return Ok(false);
     }
     let mut seen = BTreeSet::new();
-    let mut at = origin.clone();
-    while at["id"] != work["id"] {
-        let Some(replaced) = replacement(bus, of, &at).await? else {
-            return Ok(without_result(&at));
-        };
-        let Some(by) = replaced["by"].as_str() else {
-            return Ok(false);
-        };
-        // The successor is known before it is written. Until then nothing else is it.
-        let Some(next) = record(bus, of, by).await? else {
-            return Ok(false);
-        };
-        if next["asked"]["request"] != *request {
-            // Another asker's `fresh`: this ask is answered by an attempt made again.
+    let mut next = vec![origin.clone()];
+    while let Some(at) = next.pop() {
+        if at["id"] == work["id"] {
             return Ok(true);
         }
-        if !seen.insert(by.to_owned()) {
-            return Ok(false);
+        if !seen.insert(at["id"].to_string()) {
+            continue;
         }
-        at = next;
+        let Some(replaced) = replacement(bus, of, &at).await? else {
+            if without_result(&at) {
+                return Ok(true);
+            }
+            continue;
+        };
+        // The successor is known before it is written. Until then nothing else is it.
+        let Some(by) = replaced["by"].as_str() else {
+            continue;
+        };
+        let Some(fresh) = record(bus, of, by).await? else {
+            continue;
+        };
+        if fresh["asked"] == at["asked"] {
+            next.push(fresh);
+            continue;
+        }
+        let tries = kindred(bus, of, work).await?;
+        // Two attempts at this ask can have had the one result. It is asked again for one
+        // of them, which answers for both.
+        let mut gone = vec![(at["id"].clone(), replaced.clone())];
+        for other in &tries {
+            if let Some(replaced) = replacement(bus, of, other).await?
+                && replaced["by"] == by
+            {
+                gone.push((other["id"].clone(), replaced));
+            }
+        }
+        let again = |r: &Value| gone.iter().any(|(old, why)| made_from(of, why, old, r));
+        next.extend(tries.iter().filter(|r| again(r)).cloned());
     }
-    Ok(true)
+    Ok(false)
+}
+
+/// Whether `r` was made again from `old`, whose result `replaced` says another asker's
+/// `fresh` took the place of. A run names that one, and is made again from a result only
+/// once that is replaced. A build has only its id, which the builder makes from the
+/// override. No clock proves the order.
+fn made_from(of: &str, replaced: &Value, old: &Value, r: &Value) -> bool {
+    if of != BUILDS {
+        return r["retry_of"] == *old;
+    }
+    let made = [&replaced["by"], &replaced["override"], old].map(Value::as_str);
+    let [Some(by), Some(request), Some(old)] = made else {
+        return false;
+    };
+    answer_id(by, request, old).is_some_and(|id| r["id"] == id)
 }
 
 /// What replaced `work`, or the work that it states the result of.
@@ -580,8 +774,9 @@ async fn replacement(bus: &Bus, of: &str, work: &Value) -> Result<Option<Value>>
     Ok(source.and_then(|source| source.get("replaced").cloned()))
 }
 
-/// The request, or the ask and the build of the event, that `asked` names.
-fn kin(asked: &Value) -> String {
+/// The request, or the ask and the build of the event, that `record` is of.
+fn kin_of(record: &Value) -> String {
+    let asked = &record["asked"];
     let (ask, work) = match asked.get("request") {
         Some(request) => (&request["env"]["id"], &request["body"]["id"]),
         None => (&asked["event"]["ask"], &asked["event"]["build"]),
@@ -589,70 +784,52 @@ fn kin(asked: &Value) -> String {
     format!("{ask} {work}")
 }
 
-/// The records of what `asked` names, as they are now. An id starts with the second in
-/// which its work was asked for, by the clock of the host that asked: records an hour
-/// older than the first work are not read. None: the history is not all known yet, and
-/// the next look goes on from here ([`Kin`]).
-async fn kindred(bus: &Bus, of: &str, asked: &Value) -> Result<Option<Vec<Value>>> {
-    const SECOND: &str = "%Y%m%d-%H%M%S";
-    let made = |id: &str| {
-        let second = id.get(.."20261217-000000".len())?;
-        chrono::NaiveDateTime::parse_from_str(second, SECOND).ok()
-    };
-    let first = match asked.get("request") {
-        Some(request) => &request["body"]["id"],
-        None => &asked["event"]["build"],
-    };
-    let from = made(first.as_str().unwrap_or_default());
-    let from = from.map(|at| at - chrono::Duration::hours(1));
-    let (index, key) = (&bus.kin.known, kin(asked));
-    let mut names = bus.hub.doc_keys(of).await?;
-    {
-        let listed: BTreeSet<&String> = names.iter().collect();
-        let mut known = index.lock().unwrap();
-        known.retain(|name, _| !name.starts_with(of) || listed.contains(name));
-    }
-    names.retain(|name| made(name.strip_prefix(of).unwrap_or_default()) >= from);
-    let (mut left, mut found) = (bus.kin.reads, Vec::new());
-    for name in names {
-        let known = index.lock().unwrap().get(&name).cloned();
-        match &known {
-            Some(known) if *known != key => continue,
-            Some(_) => {}
-            None if left == 0 => return Ok(None),
-            None => left -= 1,
-        }
-        let Some(doc) = bus.hub.doc_get(&name).await? else {
-            continue;
+/// The records of all that was tried at what `work` was asked, as they are now. No id and
+/// no clock says which these are, only what each record states. An error: not all of them
+/// are known yet, up to the newest write of `work` ([`Kin`]).
+async fn kindred(bus: &Bus, of: &str, work: &Value) -> Result<Vec<Value>> {
+    let (index, key) = (&bus.bound.kin, kin_of(work));
+    let followed = index.known.lock().unwrap().followed;
+    let names = if followed {
+        let newest = match work["id"].as_str() {
+            Some(id) => bus.hub.doc_get(&format!("{of}{id}")).await?,
+            None => None,
         };
-        let own = kin(&doc.value["asked"]);
-        if own == key {
-            found.push(doc.value);
-        }
-        if known.is_none() {
-            index.lock().unwrap().insert(name, own);
-        }
+        let at = newest.map_or(0, |doc| doc.revision.0);
+        let names = index.followed(of, &key, at);
+        names.with_context(|| format!("the history under {of} is not all read yet"))?
+    } else {
+        index.listed(bus, of, &key).await?
+    };
+    let mut found = Vec::new();
+    for name in names {
+        let doc = bus.hub.doc_get(&name).await?;
+        found.extend(doc.map(|doc| doc.value).filter(|r| kin_of(r) == key));
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 /// Whether no other finished attempt at what `work` was asked is in force with a
 /// result of its own. Two retries of one stopped attempt leave neither current,
-/// whichever note comes first, and so do two runs of one event. False too while the
-/// history is not all known ([`kindred`]).
+/// whichever note comes first, and so do two runs of one event. An event has no first run
+/// that the wait names, so there each run that was replaced has to lead to `work` as well.
 async fn sole(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
     let result = |r: &Value| {
         let id = r["reused"]["from"].as_str().or(r["id"].as_str());
         id.map(str::to_owned)
     };
-    let Some(others) = kindred(bus, of, &work["asked"]).await? else {
-        return Ok(false);
-    };
-    for other in others {
-        if other["asked"] == work["asked"]
-            && matches!(other["status"].as_str(), Some("pass" | "fail"))
-            && result(&other) != result(work)
-            && in_force(bus, of, &other).await?
+    let automatic = work["asked"].get("event").is_some();
+    let others = kindred(bus, of, work).await?;
+    for other in others.iter().filter(|r| r["asked"] == work["asked"]) {
+        if automatic
+            && replacement(bus, of, other).await?.is_some()
+            && !follows(bus, of, other, work).await?
+        {
+            return Ok(false);
+        }
+        if matches!(other["status"].as_str(), Some("pass" | "fail"))
+            && result(other) != result(work)
+            && in_force(bus, of, other).await?
         {
             return Ok(false);
         }
@@ -712,9 +889,7 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
     };
     let request = &first["asked"]["request"];
     let ours = |r: &Value| r["asked"]["request"] == *request;
-    let Some(tries) = attempts(bus, of, &first["asked"], ours).await? else {
-        return Ok(false);
-    };
+    let tries = attempts(bus, of, &first, ours).await?;
     let mut passed = tries.iter().filter(|r| !without_result(r));
     let Some(build) = passed.next() else {
         return Ok(!tries.is_empty());
@@ -730,30 +905,25 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
         return Ok(false);
     }
     let id = build["id"].as_str().context("missing build id")?;
-    let tested = json!({"event":{"ask":ask["id"],"build":id}});
+    let tested = json!({"asked":{"event":{"ask":ask["id"],"build":id}}});
     let ours = |r: &Value| {
         let event = &r["asked"]["event"];
         event["ask"] == ask["id"] && event["build"] == id
     };
-    let Some(runs) = attempts(bus, RUNS, &tested, ours).await? else {
-        return Ok(false);
-    };
+    let runs = attempts(bus, RUNS, &tested, ours).await?;
     Ok(!runs.is_empty() && runs.iter().all(without_result))
 }
 
-/// The records of the work that `asked` names and `ours` takes, less those that a
+/// The records of what `work` was asked that `ours` takes, less those that a
 /// `fresh` replaced, or whose reused result it replaced. An empty list where an
-/// attempt that takes over from one of these is not written yet. None: the history
-/// is not all known yet ([`kindred`]).
+/// attempt that takes over from one of these is not written yet.
 async fn attempts(
     bus: &Bus,
     of: &str,
-    asked: &Value,
+    work: &Value,
     ours: impl Fn(&Value) -> bool,
-) -> Result<Option<Vec<Value>>> {
-    let Some(mut found) = kindred(bus, of, asked).await? else {
-        return Ok(None);
-    };
+) -> Result<Vec<Value>> {
+    let mut found = kindred(bus, of, work).await?;
     found.retain(&ours);
     let (mut current, mut gone) = (Vec::new(), Vec::new());
     for r in &found {
@@ -765,33 +935,23 @@ async fn attempts(
     for (_, replaced) in &gone {
         let by = replaced["by"].as_str().context("replaced by no work")?;
         let Some(fresh) = record(bus, of, by).await? else {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         };
         // Another asker's `fresh` gives no reply here: an attempt that was made
-        // again from `old` does. A run names that one, and is made again from a
-        // result only once that is replaced. A build has only its id, which the
-        // builder makes from the override. No clock proves the order.
+        // again from the replaced one does.
         let others = !ours(&fresh);
-        let made_from = |r: &Value, old: &Value| match of {
-            BUILDS => replaced["override"]
-                .as_str()
-                .zip(old.as_str())
-                .and_then(|(request, old)| answer_id(by, request, old))
-                .is_some_and(|id| r["id"] == id),
-            _ => r["retry_of"] == *old,
-        };
         // Two attempts at this ask can have had the one result. It is asked
         // again for one of them, which answers for both.
         let again = |r: &Value| {
             gone.iter()
-                .any(|(old, other)| other["by"] == by && made_from(r, old))
+                .any(|(old, other)| other["by"] == by && made_from(of, other, old, r))
         };
         let taken_over = found.iter().any(|r| r["id"] == by || (others && again(r)));
         if !taken_over {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         }
     }
-    Ok(Some(current))
+    Ok(current)
 }
 
 /// The id under which the builder asks again for `old`, whose result the `fresh`
@@ -805,31 +965,20 @@ fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
     Some(format!("{second}-{:06x}", hash & 0xff_ffff))
 }
 
-/// What a record and a summary both state is equal.
+/// What a record and a summary both state is equal. What the record leaves out has the
+/// value that its plan has then, and a summary that states it states that one.
 fn agrees(record: &Value, body: &Value) -> bool {
-    const STATED: [&str; 16] = [
-        "id",
-        "repo",
-        "head",
-        "base_sha",
-        "host",
-        "platform",
-        "arch",
-        "status",
-        "kind",
-        "build",
-        "builder",
-        "purpose",
-        "unit",
-        "steps",
-        "tests",
-        "worktree_trigger",
+    const STATED: [&str; 15] = [
+        "id", "repo", "head", "base_sha", "host", "platform", "arch", "status", "kind", "build",
+        "builder", "purpose", "unit", "steps", "tests",
     ];
     let equal = |key: &&str| match (record.get(*key), body.get(*key)) {
         (Some(kept), Some(stated)) => kept == stated,
         _ => true,
     };
-    STATED.iter().all(equal) && (body.get("times").is_none() || same_times(record, body))
+    STATED.iter().all(equal)
+        && (body.get("times").is_none() || same_times(record, body))
+        && (body.get("worktree_trigger").is_none() || trigger(record) == trigger(body))
 }
 
 /// What a run restates of its build and of the plan that was asked: an
@@ -906,7 +1055,8 @@ async fn origin(
     let Some(origin) = record(bus, of, id).await? else {
         return Ok(None);
     };
-    if !asked_by(&origin, of, value, ask) {
+    let asker = asking_role(bus, value, ask).await?;
+    if !asked_by(&origin, of, value, ask, asker.as_deref()) {
         return Ok(None);
     }
     let Some(first) = origin["asked"]["request"]["body"]["id"].as_str() else {
@@ -1007,11 +1157,21 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         }
         (first, build_id)
     };
-    // The ask's row may name no task. Its request does.
-    if elsewhere(&original_task(&first), msg) {
+    // The ask's row may name no task. Its request does. Roles takes no result for a worker
+    // or a topic without the whole task (units/roles/src/replies.rs, `check_in`).
+    let task = original_task(&first);
+    let request = first["asked"]["request"]["body"].clone();
+    let bound = matches!(value["seat"]["kind"].as_str(), Some("worker" | "topic"));
+    let of_task = |of: &Value| {
+        let same = |key: &str| of.get(key).is_none_or(|stated| *stated == task[key]);
+        same("repo") && same("issue")
+    };
+    if elsewhere(&task, msg)
+        || (bound && dispatch::task(msg) != task)
+        || ![&request, body, &build].into_iter().all(of_task)
+    {
         return Ok(None);
     }
-    let request = first["asked"]["request"]["body"].clone();
     // The seat's own word of the artifacts that it asked for, absence included. An
     // older row has none.
     if !direct && ask.get("expected").is_some() && ask.get("for") != request.get("for") {
@@ -1021,7 +1181,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
     let selector = build["asked"]["request"]["body"].get("for");
     if let Some(run) = &run {
         let event = &run["asked"]["event"];
-        if !restates(run, if direct { &request } else { event }, &build) {
+        let builder = body.get("builder");
+        if !restates(run, if direct { &request } else { event }, &build)
+            || builder.is_some_and(|host| *host != build["host"])
+        {
             return Ok(None);
         }
         if !direct
@@ -1514,7 +1677,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         // The bridge reads none of the builder's records.
@@ -1565,7 +1727,6 @@ mod tests {
                     publications: Default::default(),
                     bound: Default::default(),
                     senders: Default::default(),
-                    kin: Default::default(),
                     link: None,
                 },
             }
@@ -1653,6 +1814,16 @@ mod tests {
         })
     }
 
+    fn topic() -> Value {
+        json!({"kind":"topic","name":"desk","repo":"demo","issue":12})
+    }
+
+    /// `msg` with its envelope and its body as `change` makes them.
+    fn sent(msg: &Message, change: impl FnOnce(&mut Value)) -> Message {
+        let bytes = serde_json::to_vec(&changed(&msg.to_json(), change)).unwrap();
+        Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
+    }
+
     /// The service's note of `record`, of the task `about`.
     fn told(record: &Value, about: Value) -> Message {
         let test = record.get("kind").is_some();
@@ -1676,7 +1847,10 @@ mod tests {
     }
 
     fn of(record: &Value) -> Message {
-        told(record, about())
+        told(
+            record,
+            changed(&about(), |a| a["head"] = record["head"].clone()),
+        )
     }
 
     /// The tester's retry keeps the request, with the id of the first run in it. A wait
@@ -1784,14 +1958,14 @@ mod tests {
             env.insert("seat_parts".into(), seat.clone());
             env.insert("role".into(), json!("implementor"));
         });
-        assert!(asked_by(&good, BUILDS, &value, &ask));
-        assert!(!asked_by(&good, RUNS, &value, &ask));
+        assert!(asked_by(&good, BUILDS, &value, &ask, None));
+        assert!(!asked_by(&good, RUNS, &value, &ask, None));
         for (key, other) in [
             ("role", json!("reviewer")),
             ("about", json!({"repo":"demo","issue":13})),
         ] {
             let bad = changed(&good, |b| b["asked"]["request"]["env"][key] = other);
-            assert!(!asked_by(&bad, BUILDS, &value, &ask), "{key}");
+            assert!(!asked_by(&bad, BUILDS, &value, &ask, None), "{key}");
         }
     }
 
@@ -1829,7 +2003,24 @@ mod tests {
             rig.put(RUNS, &kept).await;
             assert_eq!(rig.proves(&ask, &of(&said)).await, None, "{key}");
         }
+        // What the run leaves out is its plan's and its build's.
+        let bare = changed(&good, |r| {
+            r.as_object_mut().unwrap().remove("builder");
+        });
+        rig.put(RUNS, &bare).await;
+        for (key, stated, taken) in [
+            ("worktree_trigger", "full", true),
+            ("worktree_trigger", "nightly", false),
+            ("builder", "build-a", true),
+            ("builder", "build-b", false),
+        ] {
+            let said = changed(&bare, |r| r[key] = json!(stated));
+            let found = rig.proves(&ask, &of(&said)).await;
+            assert_eq!(found.is_some(), taken, "{key} {stated}");
+        }
         rig.put(RUNS, &good).await;
+        // Roles makes no Ready of a pass whose envelope states no head.
+        assert_eq!(rig.proves(&ask, &told(&good, about())).await, None);
         let head = "2222222222222222222222222222222222222222";
         for (head, taken) in [(H1, true), (head, false)] {
             let about = changed(&about(), |a| a["head"] = json!(head));
@@ -1852,34 +2043,221 @@ mod tests {
         assert!(rig.proves(&ask, &of(&good)).await.is_some());
     }
 
-    /// One look reads a part of a long history, and the next goes on from there.
+    /// A run that replaced another run of its event comes before any that did not.
     #[tokio::test(start_paused = true)]
-    async fn a_long_history_is_read_over_several_looks_and_once() {
-        let mut rig = Rig::new();
-        rig.bus.kin = Arc::new(Kin {
-            known: Default::default(),
-            reads: 2,
+    async fn a_stray_run_of_an_event_does_not_pass_a_replacement() {
+        let rig = Rig::new();
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST,"purpose":"ready",
+            "expected":"release","head":H1});
+        rig.put(BUILDS, &ready_build()).await;
+        let first = "20261217-003000-dddddd";
+        let old = changed(&release(first), |r| {
+            r["replaced"] = json!({"by":LATER,"override":"override-1"});
         });
+        rig.put(RUNS, &old).await;
+        let stray = release(STRAY);
+        rig.put(RUNS, &stray).await;
+        assert_eq!(rig.proves(&ask, &of(&stray)).await, None, "not written");
+        for (status, taken) in [("running", false), ("stopped", true)] {
+            let next = changed(&release(LATER), |r| r["status"] = json!(status));
+            rig.put(RUNS, &next).await;
+            let found = rig.proves(&ask, &of(&stray)).await;
+            assert_eq!(found.is_some(), taken, "{status}");
+        }
+        let gone = changed(&stray, |r| r["status"] = json!("stopped"));
+        rig.put(RUNS, &gone).await;
+        let next = release(LATER);
+        rig.put(RUNS, &next).await;
+        assert!(rig.proves(&ask, &of(&next)).await.is_some());
+    }
+
+    /// Another asker's `fresh` took the place of the work. The attempt that the builder
+    /// or the tester then makes again for this ask answers it, and no other does.
+    #[tokio::test(start_paused = true)]
+    async fn after_anothers_fresh_only_the_attempt_made_again_answers() {
+        for of_runs in [false, true] {
+            let rig = Rig::new();
+            rig.put(BUILDS, &build(FIRST, "iterate")).await;
+            let (of_kind, origin) = if of_runs {
+                (RUNS, "20261217-003000-dddddd")
+            } else {
+                (BUILDS, FIRST)
+            };
+            let made = |id: &str| match of_runs {
+                true => direct(id, origin),
+                false => build(id, "iterate"),
+            };
+            let kind = if of_runs { "test" } else { "build" };
+            let ask = json!({"id":"ask-a","kind":kind,"ref":origin});
+            let old = changed(&made(origin), |r| {
+                r["replaced"] = json!({"by":LATER,"override":"override-1"});
+            });
+            rig.put(of_kind, &old).await;
+            let others = changed(&made(LATER), |r| {
+                r["asked"]["request"]["env"]["id"] = json!("ask-z");
+                r["asked"]["request"]["body"]["id"] = json!(LATER);
+            });
+            rig.put(of_kind, &others).await;
+            let stray = made(STRAY);
+            rig.put(of_kind, &stray).await;
+            assert_eq!(rig.proves(&ask, &of(&stray)).await, None, "{kind}");
+            let again = answer_id(LATER, "override-1", origin).unwrap();
+            let again = |status: &str| {
+                changed(&made(&again), |r| {
+                    r["status"] = json!(status);
+                    if of_runs {
+                        r["retry_of"] = json!(origin);
+                    }
+                })
+            };
+            rig.put(of_kind, &again("running")).await;
+            assert_eq!(rig.proves(&ask, &of(&stray)).await, None, "{kind}");
+            let gone = changed(&stray, |r| r["status"] = json!("stopped"));
+            rig.put(of_kind, &gone).await;
+            let passed = again("pass");
+            rig.put(of_kind, &passed).await;
+            let found = rig.proves(&ask, &of(&passed)).await;
+            assert_eq!(found, Some(passed["id"].clone()), "{kind}");
+        }
+    }
+
+    /// The id of an attempt says nothing of when it was made.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_with_an_older_id_competes_too() {
+        let rig = Rig::new();
         let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
         let stopped = changed(&build(FIRST, "iterate"), |b| b["status"] = json!("stopped"));
         rig.put(BUILDS, &stopped).await;
         let retry = build(LATER, "iterate");
         rig.put(BUILDS, &retry).await;
-        for n in 0..3 {
-            let other = changed(
-                &build(&format!("20261217-000001-00000{n}"), "iterate"),
-                |b| {
-                    b["asked"]["request"]["env"]["id"] = json!(format!("ask-{n}"));
-                },
-            );
-            rig.put(BUILDS, &other).await;
+        assert!(rig.proves(&ask, &of(&retry)).await.is_some());
+        rig.put(BUILDS, &build("20261201-000000-eeeeee", "iterate"))
+            .await;
+        assert_eq!(rig.proves(&ask, &of(&retry)).await, None);
+    }
+
+    /// Where the records are followed, no look reads the history. One that comes before
+    /// the index is as new as its work proves nothing, and the loop hears of the rest.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_waits_for_the_index_that_is_kept_beside_it() {
+        let rig = Rig::new();
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let stopped = changed(&build(FIRST, "iterate"), |b| b["status"] = json!("stopped"));
+        rig.put(BUILDS, &stopped).await;
+        let retry = build(LATER, "iterate");
+        rig.put(BUILDS, &retry).await;
+        let _index = follow(&rig.bus);
+        let (desk, note) = (desk(), of(&retry));
+        let look = || prove(&rig.bus, &desk, &ask, &note);
+        assert!(look().await.is_err(), "nothing is read yet");
+        rig.bus.bound.kin.moved().await;
+        assert!(look().await.unwrap().is_some());
+        // Another attempt, and then a write of the work itself, which the index has to
+        // have reached.
+        rig.put(BUILDS, &build(STRAY, "iterate")).await;
+        rig.put(BUILDS, &retry).await;
+        let found = loop {
+            match look().await {
+                Ok(found) => break found,
+                Err(_) => rig.bus.bound.kin.moved().await,
+            }
+        };
+        assert_eq!(found, None);
+    }
+
+    /// A worker's or a topic's result states the whole task, as roles requires, and its
+    /// records are of that repository and issue throughout.
+    #[tokio::test(start_paused = true)]
+    async fn a_topics_result_states_its_whole_task() {
+        let rig = Rig::new();
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        let value = json!({"seat":topic()});
+        let good = changed(&build(FIRST, "iterate"), |b| {
+            b.as_object_mut().unwrap().remove("notify");
+            b["notify_parts"] = topic();
+            let env = b["asked"]["request"]["env"].as_object_mut().unwrap();
+            env.remove("seat");
+            env.insert("seat_parts".into(), topic());
+        });
+        let proven = async |record: &Value, about: Value| {
+            rig.put(BUILDS, record).await;
+            let note = sent(&told(record, about), |m| {
+                m["env"].as_object_mut().unwrap().remove("to");
+                m["env"]["to_parts"] = topic();
+            });
+            let found = prove(&rig.bus, &value, &ask, &note).await;
+            found.unwrap().is_some()
+        };
+        assert!(proven(&good, about()).await);
+        assert!(!proven(&good, json!({"ask":"ask-a"})).await);
+        assert!(!proven(&good, json!({"repo":"demo","ask":"ask-a"})).await);
+        let foreign = changed(&good, |b| {
+            b["repo"] = json!("other");
+            b["asked"]["request"]["body"]["repo"] = json!("other");
+        });
+        assert!(!proven(&foreign, about()).await);
+        let issue = changed(&good, |b| {
+            b["asked"]["request"]["body"]["issue"] = json!(13);
+        });
+        assert!(!proven(&issue, about()).await);
+    }
+
+    /// A control seat's role is in the row, or for an older one in the start of its turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_in_the_role_that_asked() {
+        let rig = Rig::new();
+        let good = build(FIRST, "iterate");
+        rig.put(BUILDS, &good).await;
+        let turn = |n: u32| format!("20261217T000000Z-host-desk-1-{n}");
+        for (n, role) in [(1, "designer"), (2, "reviewer")] {
+            let body = json!({"id":turn(n),"phase":"started","role":role,
+                "seat":desk()["seat"]});
+            let start = Draft::new("evt.bridge.turn", body).v(2).id(turn(n));
+            rig.bus.hub.publish(start).await.unwrap();
         }
-        let mut looks = Vec::new();
-        for _ in 0..3 {
-            looks.push(rig.proves(&ask, &of(&retry)).await.is_some());
+        for (key, stated, taken) in [
+            ("role", json!("designer"), true),
+            ("role", json!("reviewer"), false),
+            ("request", json!({"role":"reviewer"}), false),
+            ("turn", json!(turn(1)), true),
+            ("turn", json!(turn(2)), false),
+            // The hub let that start go.
+            ("turn", json!(turn(3)), true),
+        ] {
+            let mut ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+            ask[key] = stated.clone();
+            let found = rig.proves(&ask, &of(&good)).await;
+            assert_eq!(found.is_some(), taken, "{key} {stated}");
         }
-        assert_eq!(looks, [false, false, true]);
-        assert_eq!(rig.bus.kin.known.lock().unwrap().len(), 5);
+    }
+
+    /// The row of a topic that names neither task nor work: the event that asked is of
+    /// the topic's own task.
+    #[tokio::test(start_paused = true)]
+    async fn the_event_that_asked_is_of_the_topics_task() {
+        let rig = Rig::new();
+        let value = json!({"seat":topic()});
+        let run = "20261218-170500-9c2e41";
+        for (id, issue) in [("ask-a", 12), ("ask-b", 13)] {
+            let body = json!({"ask":"debug","run":run,"text":"Investigate"});
+            let about = serde_json::from_value(json!({"repo":"demo","issue":issue})).unwrap();
+            let seat = serde_json::from_value(topic()).unwrap();
+            let event = Draft::new("evt.roles.asked", body)
+                .id(id)
+                .from_parts(seat, "designer")
+                .about(about);
+            rig.bus.hub.publish(event).await.unwrap();
+            let env = json!({"id":"n-1","kind":"note.report","v":1,"time":"20261218T000000Z",
+                "sender":"bridge.two","role":"debugger","to_parts":topic(),
+                "seat_parts":{"kind":"worker","role":"debug","repo":"demo","issue":12},
+                "about":{"repo":"demo","issue":12,"ask":id}});
+            let body = json!({"of":"debug","ask":id,"run":run,"text":"Cause: a race."});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            let msg = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+            let ask = json!({"id":id,"kind":"debug"});
+            let found = prove(&rig.bus, &value, &ask, &msg).await.unwrap();
+            assert_eq!(found.is_some(), issue == 12, "{issue}");
+        }
     }
 
     /// A report that cites an open ask starts no turn before its event proves it, and
@@ -1913,6 +2291,12 @@ mod tests {
         rig.bus.hub.publish(event).await.unwrap();
         assert_eq!(looked(12).await, Some(true));
         assert_eq!(looked(13).await, None, "another task's helper");
+        // One citation without the other holds the report too, and proves nothing.
+        for cited in [json!(null), json!("ask-z")] {
+            let half = sent(&report(12), |m| m["env"]["about"]["ask"] = cited.clone());
+            let found = admit(&rig.bus, (OF, &value), None, &half).await;
+            assert!(matches!(found, Ok(None)), "{cited}");
+        }
         // Once the ask is over, a report is a note as any other.
         let found = admit(&rig.bus, (OF, &desk()), None, &report(12)).await;
         assert!(matches!(found, Ok(Some(None))));

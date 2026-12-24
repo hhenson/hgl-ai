@@ -174,7 +174,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let (b, c) = (client("second"), client("third"));

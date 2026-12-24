@@ -187,7 +187,6 @@ pub(super) async fn start(
         publications: Default::default(),
         bound: Default::default(),
         senders: senders.map_err(kit::HubError::Invalid)?,
-        kin: Default::default(),
         link: Some(link.clone()),
     };
     let (requests, rx) = mpsc::channel(16);
@@ -230,7 +229,10 @@ pub(super) async fn start(
     let replay_bus = bus.clone();
     let (stops, stopped) = mpsc::channel(1);
     let serving = link.serving();
+    // Beside the loop: a long history must not hold up a lease.
+    let index = replies::follow(&bus);
     let task = tokio::spawn(async move {
+        let _index = index;
         let result = tokio::select! {
             result = bridge.serve_inbox(rules, rx, stopped) => result,
             result = requests::serve_replays(replay_bus) => result,
@@ -794,7 +796,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
@@ -876,7 +877,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let ask = || {
@@ -975,7 +975,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let key = "doc.bridge.seat.control.desk";
@@ -1050,7 +1049,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let cfg = SeatConfig {
@@ -1192,7 +1190,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let mut bridge = Bridge {
@@ -1353,7 +1350,6 @@ mod tests {
             bound: Default::default(),
             contracts: bridge.bus.contracts.clone(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let live = successor.hub.doc_get(key).await.unwrap().unwrap();
@@ -1451,7 +1447,6 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let mut bridge = Bridge {

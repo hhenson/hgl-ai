@@ -691,13 +691,17 @@ addressed to the exact seat, and agrees with the request and with the builder's
 or the tester's record of the work. A reply that the bridge cannot prove stays
 queued and the wait stays. So does a report that cites an open ask for a helper: it
 starts no turn before it is proven or the wait is over, at the latest by `helper_report_s`.
+A report cites the ask in `about.ask` or in its body, and only one that does in both is
+proven. A release pass of a Ready build needs `about.head` too, as roles does.
 
 The saved request has to be the seat's own: its kind, a bridge as sender, the worker's
 role, the task and any `notify`. A reply that states another task than the request does
-ends no wait, also where the ask's row names none. The document of a control seat or a
-topic does not say its role, so there the request has only to state one.
+ends no wait, also where the ask's row names none, and a worker's or a topic's result
+states the whole task. The work is of the task's repository throughout. The role of a
+control seat or a topic is in the ask's row, or for an older row in the start of the turn
+that asked. Where the hub has neither, the request has only to state one.
 
-An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
+An ask's row keeps `role`, `expected` (`build`, `release` or `custom`), `for` and
 `of_build`; roles does not see them. A successful build that awaits tests keeps
 its wait. A row from before has none of these and is checked against the saved
 request in the record. An admitting turn keeps `claim` until the wait is
@@ -715,11 +719,13 @@ revisions, so one text is written once: a try again takes the record that is the
 A retry or a `fresh` answers for the ask only where it is the one finished
 attempt in force at the same request: two finished retries are both held, and so are
 two runs of one event. Where the work was replaced, the attempt has to be the one that
-`replaced.by` leads to, or one made after that. An ask's `ref` can be a later attempt
+`replaced.by` leads to, or one made after that. Where that is another asker's `fresh`, it
+has to be the one made again from the replaced work for this ask. An ask's `ref` can be a later attempt
 than its request names, where the records lead from the one to the other.
-To find the attempts, the bridge reads each build or run record once for what it was
-asked, and keeps that in memory. One look reads at most 256 that it does not know, so
-that a long history does not hold up the seats: until all are known the reply waits.
+To find the attempts, a task beside the seat loop follows the build and run records and
+keeps in memory what each was asked for, whatever its id says of its age. A look reads
+again only the records of its ask. Until the index has the whole history and the newest
+write of the work, the reply waits, and the loop looks again once it has.
 The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.

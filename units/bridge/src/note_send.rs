@@ -584,6 +584,8 @@ impl Handler {
                 row["ref"] = reference.clone();
             }
             replies::plan(&mut row, ask, &body);
+            // Private, as the plan is: the reply has to be to a request in this role.
+            row["role"] = json!(self.cfg.role);
             about.ask = Some(key.to_owned());
             if kind.starts_with("req.") {
                 row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
@@ -904,7 +906,6 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let cfg = SeatConfig {
@@ -942,7 +943,6 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let host = kit::testing::player::PLAYED_HOST;
@@ -2088,7 +2088,6 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         fill_legacy_seat(&handler).await;
@@ -2171,7 +2170,6 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let sender = &handler.bus;
@@ -2595,7 +2593,6 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
-            kin: Default::default(),
             link: None,
         };
         let mut cfg = handler.cfg.clone();

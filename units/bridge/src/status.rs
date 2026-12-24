@@ -856,7 +856,6 @@ pub(super) async fn look(hub: &Arc<dyn Hub>, contracts: Contracts) -> Result<Don
         publications: Default::default(),
         bound: Default::default(),
         senders: Senders::built().map_err(anyhow::Error::msg)?,
-        kin: Arc::new(replies::Kin::whole()),
         link: None,
     };
     let feed = feed::read(&**hub, &FEED.map(String::from)).await?;
