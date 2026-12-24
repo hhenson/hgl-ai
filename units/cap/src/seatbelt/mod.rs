@@ -718,7 +718,8 @@ mod tests {
         let granted = |home: &Path| {
             let root = tempfile::tempdir().unwrap();
             let mut run = fixture(root.path(), Role::BuilderStep, Mode::MultiUser);
-            let before = run.params.len();
+            // Only what `toolchain` adds: the fixture's profile holds writes already.
+            let (before, at) = (run.params.len(), run.profile.len());
             run.toolchain(home).unwrap();
             let plain = home.join("toolchain");
             let seen = plain.canonicalize().ok();
@@ -727,13 +728,14 @@ mod tests {
                 .iter()
                 .skip(before)
                 .any(|(_, v)| Some(PathBuf::from(v)) == seen);
-            (hit, run.profile)
+            (hit, run.profile[at..].to_string())
         };
         let home = tempfile::tempdir().unwrap();
         assert!(!granted(home.path()).0);
         fs::create_dir_all(home.path().join("toolchain/bin")).unwrap();
         let (hit, profile) = granted(home.path());
         assert!(hit);
+        assert!(profile.contains("file-read*"), "{profile}");
         assert!(!profile.contains("file-write*"), "{profile}");
         let other = tempfile::tempdir().unwrap();
         fs::create_dir(other.path().join("real")).unwrap();
