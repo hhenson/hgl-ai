@@ -432,6 +432,8 @@ struct RunState {
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    /// The documents of seats that are not served here and left sessions here ([`deputy`]).
+    left_behind: std::collections::BTreeSet<String>,
     /// The seats that are held as their documents cannot be read. A worker followed
     /// here and a served seat's topics keep their own.
     unread: BTreeMap<String, seat::Unread>,

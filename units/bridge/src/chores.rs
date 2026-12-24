@@ -73,6 +73,13 @@ impl Bridge {
     /// A failure of the chore, or of what follows it, is this seat's alone and
     /// does not end the loop of them all. The chore comes again after a beat.
     pub(super) async fn finish_chore(&mut self, name: &str, done: Result<()>) {
+        if name.starts_with(dispatch::CONTROL) {
+            if let Err(error) = done {
+                tracing::warn!("a session of {name} is still to be forgotten: {error:#}");
+                self.state.left_behind.insert(name.into());
+            }
+            return;
+        }
         if let Some(seat) = self.seats.get_mut(name) {
             seat.desk.forgot(name, done);
             return;

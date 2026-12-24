@@ -601,6 +601,56 @@ async fn a_seat_that_is_gone_still_states_that_its_turn_died() {
     w.check();
 }
 
+/// The seat was retired, and its last draft went out. Stops came before what follows was
+/// decided, or before that was stated. Nothing but the journal says whose it is then. The
+/// session that its turn left is forgotten too.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_retirement_leaves_nothing_open() {
+    for decided in [false, true] {
+        let mut w = chat(worker_rules()).await;
+        let id = format!("20261217T000000Z-{PLAYED_HOST}-deputy-1");
+        let seat = json!({"kind":"control","name":"deputy"});
+        let end = json!({"phase":"failed","id":id,"host":PLAYED_HOST,"seat":seat,
+            "role":"deputy","family":"gpt","can_write":false,"notes":[{"id":"one"}],
+            "started_at":"20261217T000000Z","ended_at":"20261217T000000Z","duration_ms":0,
+            "outcome":"failed","ending":{"kind":"restart"}});
+        let notice = json!({"note":"one","seat":seat,"kind":"note.said","sender":"owner",
+            "state":"ended","end":"turn","turn":id,"reason":"why"});
+        let session = json!({"host":PLAYED_HOST,"account":"login","runtime":"codex"});
+        let mut value = json!({"seat":seat,"asks":[],"topics":[],"sessions":[session],
+            "turns":[{"id":"end","body":end,"model_ran":false,"published":true}]});
+        if decided {
+            value["turns"][0]["died"] = notice.clone();
+            value["turns"][0]["untold"] = json!(true);
+        } else {
+            value["undecided"] =
+                json!([{"note":"one","turn":id,"events":["sent"],"notice":notice}]);
+        }
+        let writer = w.h.p.connect(&w.h.p.identity("bridge"));
+        writer.doc_create(DEPUTY, value).await.unwrap();
+        let journal = json!({"retirement":{"host":PLAYED_HOST,"revision":0}});
+        let name = "doc.bridge.recovery.deputy";
+        writer.doc_create(name, journal).await.unwrap();
+
+        let running = w.start().await;
+        w.until(DEPUTY, |d| {
+            d["turns"][0].get("died").is_some()
+                && d["turns"][0].get("untold").is_none()
+                && d.get("undecided").is_none()
+                && d.get("sessions").is_none()
+        })
+        .await;
+        assert_eq!(w.unanswered(), [notice]);
+        // The end was confirmed before, and is not stated again.
+        assert!(w.turns("failed").is_empty());
+        let forgotten = json!({"account":"login","binding":{"seat":seat,"number":1}});
+        assert_eq!(w.adaptor.runs(), [forgotten]);
+        assert!(w.h.doc(DEPUTY).await.get("serving").is_none());
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
 /// Without the section there is no seat, and taking it out ends the one there is.
 #[tokio::test(start_paused = true)]
 async fn rules_without_the_section_start_no_seat() {

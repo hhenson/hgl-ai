@@ -421,7 +421,9 @@ and writes no handoff.
   each turn starts. `seat-<runtime> forget` ends it after the turn, under the number 1 by which
   roles names a session with no topic, and no turn starts meanwhile. One that fails, or takes
   more than `usage_limit_s`, is asked again at the next beat. Until it is done that account
-  takes no turn, which would be in the same session; the others do.
+  takes no turn, which would be in the same session; the others do. Where the seat is served
+  here no more, this host still ends the sessions that it has, and takes them out of the
+  document unless another host serves it.
 - **The request** has `owner_thread`, read just before the admission, and `since`, the start of
   the turn before. A thread that is not there, or is not by its contract, is left out.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
@@ -434,7 +436,8 @@ and writes no handoff.
   turn that dies while all of them are drafts leaves a row in `undecided`: its note waits until
   the drafts are settled. With every one refused the note runs again; else the end gets its
   `died`, and `untold` until that is published. A seat that is served no more settles this
-  before its release.
+  before its release, also after a stop in between: `doc.bridge.recovery.<seat>` says whose
+  that is.
 - **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
   for a log, and nothing else. The bridge writes the id of the turn's note into each of its
   messages, and refuses one of any role in which the role wrote an id.

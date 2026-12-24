@@ -26,7 +26,7 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
             }
         }
-        Ok(())
+        self.forget_left_behind().await
     }
 
     async fn recover_seat(&mut self, bus: &Bus, key: &str) -> Result<()> {
@@ -40,7 +40,10 @@ impl Bridge {
         let pending = old.value["events"]
             .as_array()
             .is_some_and(|events| !events.is_empty());
-        let journal = if pending {
+        self.left_behind(key, &old.value);
+        // A stop between the last replay and the release leaves no holder and no event. The
+        // journal alone says then who is to settle what they left open.
+        let journal = if pending || deputy::open(&old.value) {
             recovery::read(bus, key).await?
         } else {
             recovery::Journal::default()

@@ -482,6 +482,9 @@ impl Bridge {
         if live.value["serving"] != self.opts.host {
             return Ok(());
         }
+        if !deputy::sessions_on(&live.value, &self.opts.host).is_empty() {
+            self.state.left_behind.insert(doc.name.clone());
+        }
         let name = &seat.cfg.name;
         if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {
             self.state.retiring_docs.push(doc.name.clone());

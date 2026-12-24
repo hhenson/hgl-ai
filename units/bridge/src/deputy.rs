@@ -695,10 +695,34 @@ pub(super) fn died(value: &Value, turn: &Value, out: &TurnOut) -> Result<Option<
     Ok(Some(Died::Over(notice)))
 }
 
+/// Whether something of a deputy's death is still to be decided or stated.
+pub(super) fn open(value: &Value) -> bool {
+    !list(value, "undecided").is_empty()
+        || list(value, "turns").iter().any(|end| end["untold"] == true)
+}
+
+/// The sessions on `host` that the turns of a seat left.
+pub(super) fn sessions_on(value: &Value, host: &str) -> Vec<Value> {
+    let sessions = list(value, "sessions").iter();
+    sessions.filter(|s| s["host"] == host).cloned().collect()
+}
+
+/// The document's value with the sessions that are gone taken out.
+fn without(value: &Value, gone: &[Value]) -> Result<Value> {
+    let mut next = value.clone();
+    let mut kept = list(&next, "sessions").to_vec();
+    kept.retain(|session| !gone.contains(session));
+    if kept.is_empty() {
+        next.as_object_mut().context("no seat")?.remove("sessions");
+    } else {
+        next["sessions"] = json!(kept);
+    }
+    Ok(next)
+}
+
 /// Has the adaptors forget the sessions of a seat's ended turns.
 struct Forget {
     bus: Bus,
-    doc: Document,
     seat: Value,
     sessions: Vec<Value>,
     adaptors: BTreeMap<String, PathBuf>,
@@ -706,12 +730,13 @@ struct Forget {
 }
 
 impl Forget {
-    async fn run(self) -> Result<()> {
+    /// Gives those that are gone, and why another is not.
+    async fn ask(&self) -> (Vec<Value>, Result<()>) {
         let mut left = Ok(());
         let mut gone = Vec::new();
         let clock = self.bus.hub.clock();
         for session in &self.sessions {
-            let runtime = session["runtime"].as_str().context("no runtime")?;
+            let runtime = session["runtime"].as_str().unwrap_or_default();
             // A seat without a topic has no number, and roles names its session by 1.
             let request = json!({"account":session["account"],
                 "binding":{"seat":self.seat,"number":1}});
@@ -723,30 +748,57 @@ impl Forget {
                 }
             };
             match done {
-                Ok(()) => gone.push(session),
+                Ok(()) => gone.push(session.clone()),
                 Err(error) => left = Err(error),
             }
         }
+        (gone, left)
+    }
+
+    /// For the seat that is served here, whose record is `doc`.
+    async fn served(self, doc: Document) -> Result<()> {
+        let (gone, left) = self.ask().await;
         if !gone.is_empty() {
-            let mut doc = self.bus.record(&self.doc).await?;
-            let mut next = doc.value.clone();
-            let mut kept = list(&next, "sessions").to_vec();
-            kept.retain(|session| !gone.contains(&session));
-            if kept.is_empty() {
-                next.as_object_mut().context("no seat")?.remove("sessions");
-            } else {
-                next["sessions"] = json!(kept);
-            }
+            let mut doc = self.bus.record(&doc).await?;
+            let next = without(&doc.value, &gone)?;
             doc.save(&self.bus, next).await?;
+        }
+        left
+    }
+
+    /// For a seat that this host serves no more. The lock keeps it from being served here
+    /// meanwhile. Another host that serves it has the document to itself.
+    async fn retired(self, name: String, _lock: FileLock) -> Result<()> {
+        let (gone, left) = self.ask().await;
+        while !gone.is_empty() {
+            let mut doc = Record::unknown(&name);
+            seat::read(&self.bus, &mut doc).await?;
+            if doc.revision.is_none() || doc.value.get("serving").is_some() {
+                break;
+            }
+            let next = without(&doc.value, &gone)?;
+            if doc.save_if_current(&self.bus, next).await? {
+                break;
+            }
         }
         left
     }
 }
 
 impl Bridge {
+    fn forget(&self, seat: Value, sessions: Vec<Value>) -> Forget {
+        Forget {
+            bus: self.bus.clone(),
+            seat,
+            sessions,
+            adaptors: self.opts.adaptors.clone(),
+            limit: chrono::Duration::seconds(self.state.tuning.usage_limit_s.into()),
+        }
+    }
+
     /// Once a turn of the deputy is over, end its session before the next one starts.
     pub(super) async fn forget_sessions(&mut self) {
-        let host = &self.opts.host;
+        let mut left = Vec::new();
         for (name, seat) in &mut self.seats {
             if !is(&seat.cfg)
                 || seat.held.is_some()
@@ -756,28 +808,53 @@ impl Bridge {
             {
                 continue;
             }
-            let value = seat.doc.lock().await.value.clone();
-            let here = |session: &&Value| session["host"] == host.as_str();
-            let sessions: Vec<_> = list(&value, "sessions")
-                .iter()
-                .filter(here)
-                .cloned()
-                .collect();
+            let sessions = sessions_on(&seat.doc.lock().await.value, &self.opts.host);
+            if !sessions.is_empty() {
+                seat.desk.forgetting = true;
+                left.push((name.clone(), seat.cfg.seat(), seat.doc.clone(), sessions));
+            }
+        }
+        for (name, seat, doc, sessions) in left {
+            let forget = self.forget(seat, sessions);
+            self.chores
+                .spawn(async move { (name, forget.served(doc).await) });
+        }
+    }
+
+    /// Remember a seat that is not served here and has sessions here, as its document says.
+    pub(super) fn left_behind(&mut self, key: &str, value: &Value) {
+        if !sessions_on(value, &self.opts.host).is_empty() {
+            self.state.left_behind.insert(key.into());
+        }
+    }
+
+    /// End the sessions that seats left here which this host serves no more. One that fails
+    /// is asked again at a beat, and keeps no host from its restart.
+    pub(super) async fn forget_left_behind(&mut self) -> Result<()> {
+        for key in std::mem::take(&mut self.state.left_behind) {
+            let name = seat::name_of(&key).to_owned();
+            // Served here again, it ends them itself.
+            if self.seats.contains_key(&name) {
+                continue;
+            }
+            let path = self.opts.data_dir.join("seats");
+            let Some(lock) = FileLock::try_exclusive(&path.join(format!("{name}.lock")))? else {
+                self.state.left_behind.insert(key);
+                continue;
+            };
+            let Ok(Some(doc)) = self.bus.hub.doc_get(&key).await else {
+                self.state.left_behind.insert(key);
+                continue;
+            };
+            let sessions = sessions_on(&doc.value, &self.opts.host);
             if sessions.is_empty() {
                 continue;
             }
-            seat.desk.forgetting = true;
-            let forget = Forget {
-                bus: self.bus.clone(),
-                doc: seat.doc.clone(),
-                seat: seat.cfg.seat(),
-                sessions,
-                adaptors: self.opts.adaptors.clone(),
-                limit: chrono::Duration::seconds(self.state.tuning.usage_limit_s.into()),
-            };
-            let name = name.clone();
-            self.chores.spawn(async move { (name, forget.run().await) });
+            let forget = self.forget(json!(seat::parts(&name)?), sessions);
+            self.chores
+                .spawn(async move { (key, forget.retired(name, lock).await) });
         }
+        Ok(())
     }
 }
 
