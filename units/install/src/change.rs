@@ -7,7 +7,7 @@ use hgl_ai_kit::{hub::nats::IDENTITY_MARK, testing::layout::local_subject};
 
 use crate::{
     conf::{Value, parse},
-    hub::APART,
+    hub::{APART, carries},
 };
 
 /// What keeps a change from being a reload.
@@ -17,6 +17,8 @@ pub struct Change {
     pub lost: Vec<String>,
     /// Each setting that a running server does not take.
     pub settings: Vec<String>,
+    /// Among `lost` is a key or a whole account.
+    pub ends: bool,
 }
 
 impl Change {
@@ -200,9 +202,23 @@ pub fn between(old: &str, new: &str) -> Result<Change> {
         }
         let now = items(is, "imports");
         for import in items(was, "imports") {
-            if !now.contains(&import) {
-                let subject = import.get("service").and_then(|s| s.get("subject"));
-                lost.right(name, subject.and_then(Value::as_str).unwrap_or("?"));
+            let subject = |import: &Value| {
+                let service = import.get("service").and_then(|s| s.get("subject"));
+                let subject = service.and_then(Value::as_str);
+                subject.unwrap_or("?").to_owned()
+            };
+            // The unit calls the subject by the name that `carries` takes it to have.
+            let usual = |import: &Value| {
+                let subject = subject(import);
+                let to = import.get("to").and_then(Value::as_str);
+                to.unwrap_or(&subject) == local_subject(&subject)
+            };
+            let was = subject(import);
+            // A wider import takes the place of one within it (`hub::single_imports`).
+            let wider = |i: &&Value| usual(i) && carries(&subject(i), &was);
+            let carried = usual(import) && now.iter().any(wider);
+            if !now.contains(&import) && !carried {
+                lost.right(name, &was);
             }
         }
         let [was, is] = [was, is].map(|account| items(account, "users"));
@@ -248,10 +264,12 @@ pub fn between(old: &str, new: &str) -> Result<Change> {
     }
     let list = |set: BTreeSet<String>| set.into_iter().collect::<Vec<_>>().join(", ");
     let named = lost.subjects.into_iter();
+    let ends = !whole.is_empty();
     whole.extend(named.map(|(subject, whose)| format!("{subject} ({})", list(whose))));
     Ok(Change {
         lost: whole,
         settings,
+        ends,
     })
 }
 
@@ -260,9 +278,12 @@ mod tests {
     use super::*;
     use crate::{
         Profile,
-        hub::{Keys, contracts, next, principals},
+        hub::{Keys, Next, contracts, principals},
     };
-    use hgl_ai_kit::{hub::cred::Credential, testing::layout::Layout};
+    use hgl_ai_kit::{
+        hub::cred::Credential,
+        testing::layout::{Access, AccessRow, Layout, Target},
+    };
     use std::path::Path;
 
     fn keys(layout: &Layout, hosts: &[&str]) -> Keys {
@@ -284,6 +305,10 @@ mod tests {
              file_mib=256\n",
         )
         .unwrap()
+    }
+
+    fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
+        crate::hub::next(old, conf, earlier, false)
     }
 
     fn render(keys: &Keys, layout: &Layout, p: &Profile) -> String {
@@ -312,6 +337,44 @@ mod tests {
         assert_eq!(health.count(), 2, "{:?}", change.lost);
         assert!(!between(&less, &full).unwrap().only_adds());
         assert!(between(&full, &full).unwrap().only_adds());
+    }
+
+    #[test]
+    fn an_import_gives_way_only_to_one_that_keeps_its_local_name() {
+        let layout = contracts().unwrap();
+        let (keys, p) = (keys(&layout, &["one"]), profile());
+        let old = render(&keys, &layout, &p);
+        let mut more = layout.clone();
+        let rules = more.units.iter_mut().find(|u| u.unit == "rules").unwrap();
+        rules.access.push(AccessRow {
+            target: Target::Subjects {
+                subject: "$JS.>".into(),
+            },
+            access: Access::W,
+        });
+        let full = render(&keys, &more, &p);
+        let (head, account) = full.split_once("\n  \"rules\" {").unwrap();
+        let (account, _) = account.split_once("\n  }").unwrap();
+        let import = |subject: &str| format!("account: HUB, subject: \"{subject}\" }}");
+        assert!(account.contains(&import("$JS.>")));
+        // One goes by its own name, as the wider one does, and one does not.
+        assert!(!account.contains(&import("$JS.ACK.EVT.>")));
+        let info = "$JS.API.STREAM.INFO.EVT";
+        let to = ", to: \"JS.HUB.API.STREAM.INFO.EVT\"";
+        assert!(account.contains(&(import(info) + to)));
+        assert!(between(&old, &full).unwrap().only_adds());
+
+        let lost = [format!("{info} (rules)")];
+        let with = |other: &str| {
+            let account = account.replacen(&(import(info) + to), other, 1);
+            let tail = &full[head.len() + "\n  \"rules\" {".len()..];
+            let (_, rest) = tail.split_once("\n  }").unwrap();
+            format!("{head}\n  \"rules\" {{{account}\n  }}{rest}")
+        };
+        let without = with(&import("evt.other"));
+        assert_eq!(between(&old, &without).unwrap().lost, lost);
+        let renamed = with(&(import(info) + ", to: \"elsewhere\""));
+        assert_eq!(between(&old, &renamed).unwrap().lost, lost);
     }
 
     #[test]
