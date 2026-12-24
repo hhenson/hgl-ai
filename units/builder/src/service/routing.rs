@@ -362,7 +362,7 @@ impl Worker {
             // must fail while the only builder with all of them is away.
             if b["unit"] == "release" && !gone.is_empty() {
                 let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
-                if self.prefer_packages(b, &mut all, &saved, &packages, &none)?
+                if self.prefer_packages(b, &mut all, &saved, &packages, &none, true)?
                     && !all.iter().any(live)
                 {
                     return Ok(Placement::away(&all, &why));
@@ -374,7 +374,9 @@ impl Worker {
                     true => none,
                     false => self.coming_packages(h, b, &packages, &saved).await?,
                 };
-                missing = !self.prefer_packages(b, &mut rows, &saved, &packages, &coming)?;
+                let affinity = !matches!(target, Target::Passed(_));
+                missing =
+                    !self.prefer_packages(b, &mut rows, &saved, &packages, &coming, affinity)?;
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
@@ -438,7 +440,8 @@ impl Worker {
 
     /// Keep the rows with the most of the packages. `coming`: the pending builds of other
     /// commits that make one of them. Their builder counts as having it, so that one host
-    /// has all the packages of consecutive commits for the release.
+    /// has all the packages of consecutive commits for the release. `affinity`: of rows with
+    /// equally many, keep those with the most built at the commit of `b` itself.
     fn prefer_packages(
         &self,
         b: &Value,
@@ -446,6 +449,7 @@ impl Worker {
         saved: &[Value],
         packages: &Value,
         coming: &BTreeSet<String>,
+        affinity: bool,
     ) -> Result<bool> {
         let head = field(b, "head")?;
         // Keep artifacts together, but never guess a release's inputs
@@ -511,7 +515,9 @@ impl Worker {
                 // Unrelated historical artifacts must not override the load policy.
                 available.clear();
             }
-            scores.insert(row.label.clone(), (current.len(), available.len()));
+            let all = current.union(&available).count();
+            let same = if affinity { current.len() } else { 0 };
+            scores.insert(row.label.clone(), (all, same));
         }
         let Some(best) = scores.values().copied().max() else {
             return Ok(false);

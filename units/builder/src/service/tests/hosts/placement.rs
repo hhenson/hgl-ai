@@ -475,6 +475,75 @@ async fn stale_package_evidence_is_corrected_only_at_the_owner_after_routing() {
     assert!(h.doc_get(&key(THIRD)).await.unwrap().is_none());
 }
 
+fn package(id: &str, host: &str, unit: &str, version: &str, status: &str) -> Value {
+    let mut row = record(id, status);
+    row["purpose"] = "artifact".into();
+    row["host"] = host.into();
+    row["unit"] = unit.into();
+    row["version"] = version.into();
+    row["package_present"] = (status == "pass").into();
+    row
+}
+
+/// A request for the package `next` at `head`, which the kit passed to the first host.
+async fn passed(h: &dyn Hub, id: &str, head: &str) -> Message {
+    let route = "doc.builder.request-host.req.builder.run.passed";
+    let to = json!({"host":LINUX,"passed":true});
+    h.doc_create(route, to).await.unwrap();
+    let mut ask = gate();
+    ask.env.id = "passed".into();
+    ask.env.sender = "operator".into();
+    ask.env.host = Some(LINUX.into());
+    ask.body = json!({"id":id,"repo":"demo","unit":"next","head":head,
+        "purpose":"artifact","platform":"linux","arch":"x86_64"});
+    ask
+}
+
+/// This builder has two packages from earlier commits, and the peer has finished some at
+/// the requested one. The number of packages decides, not the commit they were built at.
+#[tokio::test(start_paused = true)]
+async fn fewer_packages_of_the_same_commit_do_not_take_a_passed_request() {
+    let (old, head) = ("b".repeat(40), "a".repeat(40));
+    // How many the peer has, whom a new request goes to, and whether this one is refused.
+    for (peers, chosen, better) in [(1, LINUX, false), (2, MAC, false), (3, MAC, true)] {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let _b = Site::new(&memory, MAC).await;
+        let worker = pair(&a, "x86_64").await;
+        // An accepted build stays queued.
+        a.control("draining").await;
+        let h = a.h.as_ref();
+        let root = &worker.lane.cfg.root;
+        let exact = root.join("placement").join(&head);
+        fs::create_dir_all(&exact).unwrap();
+        let list = json!({"linux-x86_64":{"demo":old,"extra":old,"one":head,"two":head,
+            "three":head,"next":head}});
+        fs::write(exact.join("packages.json"), list.to_string()).unwrap();
+        for (id, unit) in [(FIRST, "demo"), (SECOND, "extra")] {
+            fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
+            let mut row = package(id, LINUX, unit, &old, "pass");
+            row["head"] = old.clone().into();
+            h.doc_create(&key(id), row).await.unwrap();
+        }
+        for (n, unit) in ["one", "two", "three"].iter().enumerate().take(peers) {
+            let id = format!("20261218-163500-4c2b0{n}");
+            let mut row = package(&id, MAC, unit, &head, "pass");
+            row["head"] = head.clone().into();
+            h.doc_create(&key(&id), row).await.unwrap();
+        }
+        let id = "20261218-163500-4c2a22";
+        let ask = passed(h, id, &head).await;
+        let anew = worker.select(h, &ask.body, None, None).await.unwrap();
+        assert_eq!(anew.as_deref(), Some(chosen), "{peers}");
+        let answer = worker.request(a.h.clone(), &ask).await;
+        assert_eq!(answer.is_err(), better, "{peers}");
+        let saved = h.doc_get(&key(id)).await.unwrap();
+        assert_eq!(saved.is_none(), better, "{peers}");
+        worker.quiesce();
+        worker.drained().await;
+    }
+}
+
 /// Both have the package `demo` when the request is passed on. What the peer has or makes
 /// of the package `extra` by its admission decides, with the recipe known here or not. An
 /// SDK that the peer lacks keeps the request here while the recipe is not known.
@@ -512,15 +581,6 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
                 fs::write(exact.join("next"), recipe).unwrap();
             }
             fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
-            let package = |id: &str, host: &str, unit: &str, version: &str, status: &str| {
-                let mut row = record(id, status);
-                row["purpose"] = "artifact".into();
-                row["host"] = host.into();
-                row["unit"] = unit.into();
-                row["version"] = version.into();
-                row["package_present"] = (status == "pass").into();
-                row
-            };
             for (id, host) in [(FIRST, LINUX), (SECOND, MAC)] {
                 let row = package(id, host, "demo", &version, "pass");
                 h.doc_create(&key(id), row).await.unwrap();
@@ -529,16 +589,8 @@ async fn a_passed_artifact_request_goes_by_the_packages_at_its_admission() {
                 let row = package(THIRD, MAC, "extra", made, status);
                 h.doc_create(&key(THIRD), row).await.unwrap();
             }
-            let passed = json!({"host":LINUX,"passed":true});
-            let route = "doc.builder.request-host.req.builder.run.passed";
-            h.doc_create(route, passed).await.unwrap();
             let id = "20261218-163500-4c2a22";
-            let mut ask = gate();
-            ask.env.id = "passed".into();
-            ask.env.sender = "operator".into();
-            ask.env.host = Some(LINUX.into());
-            ask.body = json!({"id":id,"repo":"demo","unit":"next","head":head,
-                "purpose":"artifact","platform":"linux","arch":"x86_64"});
+            let ask = passed(h, id, &head).await;
             let answer = worker.request(a.h.clone(), &ask).await;
             let case = format!("known={known} sdk={sdk} status={status:?} made={made}");
             if better && !sdk {

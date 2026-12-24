@@ -401,7 +401,8 @@ presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
 A landed package goes to the builder that has most of the others of its
-commit's list. A build of another commit that still waits or runs counts too,
+commit's list. Of builders with equally many, the one with more built at that
+commit comes first. A build of another commit that still waits or runs counts too,
 once its version is known from its record, a snapshot or the Git source. So the
 packages of consecutive landings meet on one host, which can pack the release.
 
