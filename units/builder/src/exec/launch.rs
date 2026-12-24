@@ -1802,16 +1802,21 @@ mod tests {
             "echo up > '{up}'; read -r _ < '{go}'; head -c {} /dev/zero",
             2 * PIPE_BYTES
         );
-        let ran = std::thread::scope(|scope| {
-            let step = scope.spawn(|| run(&script, Path::new(&lost)));
-            io::BufReader::new(held)
-                .read_line(&mut String::new())
-                .unwrap();
+        // A reader alone, opened while the hold lets it: the step's thread takes the hold
+        // along, so a step that ends before it says `up` ends the read too.
+        let mut says = io::BufReader::new(std::fs::File::open(&up).unwrap());
+        let (said, ran) = std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                let _held = held;
+                run(&script, Path::new(&lost))
+            });
+            let mut said = String::new();
+            says.read_line(&mut said).unwrap();
             drop(reader);
             release.write_all(b"go\n").unwrap();
-            step.join().unwrap()
+            (said, step.join().unwrap())
         });
-        assert_eq!(ran.exit, Some(0));
+        assert_eq!((&*said, ran.exit), ("up\n", Some(0)), "{:?}", ran.error);
         let why = ran.error.unwrap();
         assert!(
             why.starts_with(&format!("the log is not whole: {lost}: ")),

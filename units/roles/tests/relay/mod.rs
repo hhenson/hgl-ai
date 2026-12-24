@@ -4,7 +4,8 @@ use super::prepared::{ARGS, TOKEN, accept, serve};
 use super::*;
 use std::{
     io::Read as _,
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
+    os::fd::OwnedFd,
     thread,
 };
 
@@ -61,6 +62,13 @@ fn answer(mut stream: TcpStream) -> String {
     let mut line = String::new();
     stream.read_to_string(&mut line).unwrap();
     line
+}
+
+/// Close the listener so that the next connection is refused. A child that another test starts
+/// has a copy of it until its `exec`, and the system would go on accepting for that copy.
+/// The shutdown is of the socket itself. macOS has none for a listener, and only closes it.
+fn stop_listening(listener: TcpListener) {
+    let _ = TcpStream::from(OwnedFd::from(listener)).shutdown(Shutdown::Both);
 }
 
 fn error(stream: TcpStream) -> String {
@@ -208,7 +216,7 @@ fn a_lost_answer_is_an_error_for_a_read_and_no_line_for_a_send() {
             env,
         } = held;
         let at = bridge.local_addr().unwrap().to_string();
-        drop(bridge);
+        stop_listening(bridge);
         for asked in [read_doc(), send("req.tester.log")] {
             let mut stream = TcpStream::connect(&address).unwrap();
             let mut line = asked;

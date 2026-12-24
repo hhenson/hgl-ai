@@ -233,7 +233,7 @@ fn failed(args: &[OsString], code: Option<i32>, stderr: &str) -> TreeError {
 }
 
 /// Git operations owned by Trees must name their repository explicitly.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TreeGit {
     pub(crate) git: Git,
     /// Ends a command that waits on the forge.
