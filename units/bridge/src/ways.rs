@@ -6,6 +6,7 @@
 //! A note's way is a write of the note's document at the revision that the
 //! operator read. `drop` and `move` need no more, so any bridge does them.
 //! `deliver` leaves a row that the seat's own bridge acts on ([`passed`]).
+//! `ready` leaves one in the document of the task's implementor.
 use super::*;
 use accounts::{Adaptor, Fault, Program, Said};
 use bindings::list;
@@ -14,6 +15,7 @@ use kit::{
     hub::Seat,
     way::{Aside, At, Changed},
 };
+use sha2::{Digest, Sha256};
 
 pub(super) const DELIVER: &str = "deliver";
 pub(super) const READY: &str = "ready";
@@ -22,6 +24,8 @@ pub(super) const MOVE: &str = "move";
 pub(super) const TREE_REMOVE: &str = "tree-remove";
 pub(super) const TREE_SET_BRANCH: &str = "tree-set-branch";
 pub(super) const TURNS: &str = "turns";
+/// What the turn of a `ready` makes.
+pub(super) const MADE: &str = "evt.roles.ready";
 const ASIDE: &str = "doc.bridge.aside.";
 /// A note's document as it was before the write of an override, by its request.
 const BEFORE: &str = "doc.bridge.before.";
@@ -154,6 +158,226 @@ pub(super) async fn release(
     Ok(Release::Nothing)
 }
 
+/// The first `ready` in the document of an implementor that waits for its turn. One of
+/// a life of the task that is over waits for none.
+pub(super) fn readies(seat: &Value) -> Option<&Value> {
+    list(seat, "overrides")
+        .iter()
+        .find(|r| pends(r) && r["life"] == bindings::life(seat))
+}
+
+fn pends(row: &Value) -> bool {
+    row["way"] == READY && row.get("outcome").is_none()
+}
+
+/// Why the Ready of an override does not go out.
+#[derive(Debug)]
+pub(super) struct Unfit(String);
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unfit {}
+
+/// The one Ready that an override asks for, by its row in the implementor's document.
+pub(super) struct Made {
+    pub id: String,
+    /// The implementor, by its parts.
+    seat: Value,
+    row: Value,
+}
+
+impl Made {
+    fn of(seat: &Value, row: &Value) -> Result<Self> {
+        let request = row["request"].as_str().context("no request")?;
+        Ok(Self {
+            // Another message can have it: who reads it looks at what it is.
+            id: format!("ready-{:x}", Sha256::digest(request)),
+            seat: seat["seat"].clone(),
+            row: row.clone(),
+        })
+    }
+
+    /// The Ready that the turn of the document `seat` sends has to be the one that its
+    /// override asks for. Roles learns the pull request from its notes alone, so one that
+    /// it does not name is named here. None: the turn has no override.
+    pub fn fit(seat: &Value, about: &mut About, body: &Value) -> Result<Option<Self>> {
+        let by = seat["turn"].get("override");
+        if body.get("override") != by {
+            return Err(Unfit("its Ready names another override than its turn".into()).into());
+        }
+        let Some(request) = by.and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let row = row(seat, request).context("the override has no row")?;
+        let (head, pr) = (row["head"].as_str(), row["pr"].as_u64());
+        about.pr = about.pr.or(pr);
+        if about.head.as_deref() != head || about.pr != pr {
+            let what = |head: Option<&str>, pr: Option<u64>| {
+                let pr = pr.map_or("no pull request".into(), |pr| format!("pull request {pr}"));
+                format!("{pr} at {}", head.unwrap_or("no head"))
+            };
+            return Err(Unfit(format!(
+                "its Ready is of {}, and the override names {}",
+                what(about.head.as_deref(), about.pr),
+                what(head, pr)
+            ))
+            .into());
+        }
+        Self::of(seat, row).map(Some)
+    }
+
+    /// Whether `msg` is this Ready.
+    fn is(&self, msg: &Message) -> bool {
+        let about = msg.env.about.clone().unwrap_or_default();
+        msg.env.kind == MADE
+            && msg.body["override"] == self.row["request"]
+            && msg.env.from_seat().map(|seat| json!(seat)).as_ref() == Some(&self.seat)
+            && json!({"repo":about.repo,"issue":about.issue})
+                == json!({"repo":self.seat["repo"],"issue":self.seat["issue"]})
+            && about.head.as_deref() == self.row["head"].as_str()
+            && about.pr == self.row["pr"].as_u64()
+    }
+
+    /// Whether it is on the hub. An error where another message has its id.
+    pub async fn sent(&self, bus: &Bus) -> Result<bool> {
+        match bus.hub.fetch(&self.id).await {
+            Ok(None) => Ok(false),
+            Ok(Some(msg)) if self.is(&msg) => Ok(true),
+            // This bridge may read each Ready, so what it may not read is none.
+            Ok(Some(_)) | Err(HubError::Denied { .. }) => {
+                let why = format!("{} is another message's id: ask with a new --id", self.id);
+                Err(Unfit(why).into())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// What the record of its override says. `turn`: the one that made it, where known.
+    fn changed(&self, task: &str, ov: &Override, turn: &Value) -> Changed {
+        let head = self.row["head"].as_str().unwrap_or_default();
+        let mut after = json!({"ready":self.id});
+        if turn.is_string() {
+            after["turn"] = turn.clone();
+        }
+        Changed {
+            set_aside: vec![format!("the release tests of {task} at {head}")],
+            before: Some(json!(ov.item)),
+            after: Some(after),
+            ..Default::default()
+        }
+    }
+
+    /// The pull request and its head are still what the operator read.
+    pub async fn stands(&self, bus: &Bus) -> Result<()> {
+        let repo = self.seat["repo"].as_str().context("no repository")?;
+        let issue = self.seat["issue"].as_u64().context("no issue")?;
+        let head = self.row["head"].as_str().context("no head")?;
+        match other_pull(bus, (repo, issue), head, self.row["pr"].as_u64()).await? {
+            Some(why) => Err(Unfit(why).into()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Why the pull request and the head that an operator read are not the task's now.
+async fn other_pull(
+    bus: &Bus,
+    (repo, issue): (&str, u64),
+    head: &str,
+    named: Option<u64>,
+) -> Result<Option<String>> {
+    let task = format!("{repo}#{issue}");
+    let token = kit::hub::key_token(repo).map_err(anyhow::Error::msg)?;
+    let mut open = Vec::new();
+    for name in bus.hub.doc_keys(&format!("doc.state.pr.{token}.")).await? {
+        let Some(doc) = bus.hub.doc_get(&name).await? else {
+            continue;
+        };
+        let pr = doc.value;
+        let of = pr["task"]["repo"] == repo && pr["task"]["issue"] == issue;
+        if of && pr["closed"] != true && pr.get("landed").is_none() {
+            let at = pr["head"].as_str().unwrap_or_default().to_owned();
+            open.push((pr["number"].as_u64().context("no number")?, at));
+        }
+    }
+    Ok(match (named, open.first()) {
+        (None, None) => None,
+        (None, Some((n, at))) => Some(format!(
+            "{task} has pull request {n}, at {at}: read it, then name it with --pr {n}"
+        )),
+        (Some(named), _) => match open.iter().find(|(n, _)| *n == named) {
+            None => Some(format!("{named} is no open pull request of {task}")),
+            Some((_, at)) if at.as_str() == head => None,
+            Some((_, at)) => Some(format!(
+                "pull request {named} is at {at}, and not at {head}: look again"
+            )),
+        },
+    })
+}
+
+/// Decide the `ready` that started `turn`, in the write that ends it.
+pub(super) fn decide_ready(seat: &mut Value, turn: &Value, out: &TurnOut) {
+    let Some(request) = turn.get("override") else {
+        return;
+    };
+    let mut sent = list(&out.result, "messages").iter();
+    let made = out.ending.is_none() && sent.any(|m| m["kind"] == MADE);
+    let rows = seat.get_mut("overrides").and_then(Value::as_array_mut);
+    let own = |r: &&mut Value| r["request"] == *request;
+    let Some(row) = rows.into_iter().flatten().find(own) else {
+        return;
+    };
+    row["turn"] = turn["id"].clone();
+    row["outcome"] = json!(if made { "done" } else { "refused" });
+    if !made {
+        let ending = out.ending.as_ref();
+        let said = [
+            out.diagnostics.get("error"),
+            ending.and_then(|e| e.get("why")),
+            ending.and_then(|e| e.get("kind")),
+        ];
+        let why = said.into_iter().flatten().find_map(Value::as_str);
+        row["why"] = json!(why.unwrap_or(out.outcome.as_str()));
+    }
+}
+
+/// Refuse each `ready` that waits in the document `seat`. False: none does.
+pub(super) fn refuse_ready(seat: &mut Value, why: &str) -> bool {
+    let rows = seat.get_mut("overrides").and_then(Value::as_array_mut);
+    let mut any = false;
+    for row in rows.into_iter().flatten().filter(|row| pends(row)) {
+        row["outcome"] = json!("refused");
+        row["why"] = json!(why);
+        any = true;
+    }
+    any
+}
+
+pub(super) const STOPPED: &str = "the implementor's bridge answered stopped for a restart \
+    of its host, and starts no turn in this boot: restart it, then ask anew";
+pub(super) const OVER: &str = "the task is over: its implementor makes no Ready";
+pub(super) const OWES: &str = "the implementor owes a round end, so the forge lacks its \
+    work: ask again once it is done";
+
+/// The command that ends a wait for a build or a test run. `task` is named for a
+/// control seat, whose waits are of several.
+pub(super) fn end_wait(seat: &str, ask: &Value, task: &Value) -> String {
+    let of = match (task["repo"].as_str(), task["issue"].as_u64()) {
+        (Some(repo), Some(issue)) if !seat::is_bound(seat) => format!(" --task {repo}#{issue}"),
+        _ => String::new(),
+    };
+    let ask = ask.as_str().unwrap_or("ASK");
+    format!("`hgl-ai bridge end wait {seat} {ask}{of} --reason REASON`")
+}
+
+/// The command that ends a turn.
+pub(super) fn end_turn(turn: &str) -> String {
+    format!("`hgl-ai bridge end turn {turn} --reason REASON`")
+}
+
 fn push(note: &mut Value, field: &str, row: Value) -> Result<()> {
     let fields = note.as_object_mut().context("invalid note document")?;
     let rows = fields.entry(field).or_insert(json!([]));
@@ -260,11 +484,7 @@ impl Ways {
             DELIVER | DROP | MOVE => self.note(req, ov).await,
             TREE_REMOVE | TREE_SET_BRANCH => self.tree(req, ov).await,
             TURNS => self.turns(ov).await,
-            // hgl-ai#4378: roles refuses a turn with an override.
-            _ => refused(
-                "roles runs no such turn yet (hgl-ai#4378): \
-                 ask the release test again with `hgl-ai test`",
-            ),
+            _ => self.ready(req, ov).await,
         };
         went.unwrap_or_else(|error| {
             tracing::warn!("override {} is asked again: {error:#}", req.env.id);
@@ -721,6 +941,107 @@ impl Ways {
         Ok(true)
     }
 
+    /// Publish Ready though no release test passed. The bridge of the implementor's
+    /// binding in force starts the turn by the row that this leaves, under a hold or a
+    /// spent login too, and the turn's end decides it.
+    async fn ready(&self, req: &Message, ov: &Override) -> Result<Option<WayOutcome>> {
+        let request = req.env.id.as_str();
+        let repo = ov.item.repo.clone().context("no repository")?;
+        let issue = ov.item.extra["issue"].as_u64().context("no issue")?;
+        let head = ov.item.head.as_deref().context("no head")?;
+        let task = format!("{repo}#{issue}");
+        let role = "impl".into();
+        let of = repo.clone();
+        let worker = Seat::Worker { role, repo, issue };
+        let name = seat::key(&worker)?;
+        let doc = self.bus.bound.open(&name);
+        let mut read = false;
+        loop {
+            let mut record = doc.lock().await;
+            // No row of a document that cannot be read counts, and none is written there
+            // (hgl-ai#4393).
+            if let Err(error) = seat::read(&self.bus, &mut record).await {
+                let unread = error.downcast::<seat::Unread>()?;
+                // The Ready can be out all the same, and the answer is for good. What it
+                // has to be is the request's to say.
+                let asked = json!({"request":request,"head":head,"pr":ov.item.pr});
+                let made = Made::of(&json!({ "seat": worker }), &asked)?;
+                if self.is_out(&made).await? {
+                    return done(made.changed(&task, ov, &Value::Null));
+                }
+                return refused(format!(
+                    "{unread}: the check `seat-documents` names the way past it. No Ready of \
+                     this request is out"
+                ));
+            }
+            if let Some(own) = row(&record.value, request) {
+                if !(pends(own) && over(&record.value)) {
+                    return self.made(&record.value, own, &task, ov).await;
+                }
+                // Decided for good: the task can be opened again.
+                let mut next = record.value.clone();
+                refuse_ready(&mut next, OVER);
+                record.save_if_current(&self.bus, next).await?;
+                continue;
+            }
+            if !read {
+                // Not under the record, which the seat's own loop writes too.
+                drop(record);
+                if let Some(why) = other_pull(&self.bus, (&of, issue), head, ov.item.pr).await? {
+                    return refused(why);
+                }
+                read = true;
+                continue;
+            }
+            if let Some(why) = not_ready(&record.value, &name, &task) {
+                return refused(why);
+            }
+            let mut next = record.value.clone();
+            let mut asked = json!({"request":request,"way":READY,"head":head,
+                "life":bindings::life(&record.value)});
+            if let Some(pr) = ov.item.pr {
+                asked["pr"] = json!(pr);
+            }
+            push(&mut next, "overrides", asked)?;
+            record.save_if_current(&self.bus, next).await?;
+        }
+    }
+
+    /// Whether the Ready is on the hub. Another message under its id is none.
+    async fn is_out(&self, made: &Made) -> Result<bool> {
+        match made.sent(&self.bus).await {
+            Err(error) if error.is::<Unfit>() => Ok(false),
+            sent => sent,
+        }
+    }
+
+    /// What became of the `ready` whose row is `own` in the document `seat`.
+    async fn made(
+        &self,
+        seat: &Value,
+        own: &Value,
+        task: &str,
+        ov: &Override,
+    ) -> Result<Option<WayOutcome>> {
+        let made = Made::of(seat, own)?;
+        let decided = own.get("outcome").is_some();
+        // A turn that was cut short after it sent the Ready ended as failed.
+        if own["outcome"] == "done" || (decided && self.is_out(&made).await?) {
+            return done(made.changed(task, ov, &own["turn"]));
+        }
+        if decided {
+            let why = own["why"].as_str().unwrap_or("it gave no reason");
+            return refused(match own["turn"].as_str() {
+                Some(turn) => format!("turn {turn} made no Ready: {why}"),
+                None => why.to_owned(),
+            });
+        }
+        if own["life"] != bindings::life(seat) {
+            return refused(OVER);
+        }
+        Ok(None)
+    }
+
     /// Run **tree** on this host for the operator.
     async fn tree(&self, req: &Message, ov: &Override) -> Result<Option<WayOutcome>> {
         let own = self.bus.host()?;
@@ -736,9 +1057,17 @@ impl Ways {
                  `hgl-ai bridge override` asks the bridge of the tree's host"
             ));
         }
+        // cmd.tree.set-branch.v1 takes a task's tree, or one of v2.
+        if ov.way == TREE_SET_BRANCH && key.contains('=') && key.split('=').count() != 3 {
+            return refused(format!(
+                "{key} has no branch to set: a main tree stands at `main`, and a test, debug \
+                 or gate tree at a commit. Name the task's tree, HOST=REPO=ISSUE"
+            ));
+        }
         if let Some(turn) = self.runs_in(key).await? {
             return refused(format!(
-                "turn {turn} runs in {key}: ask again after its end"
+                "turn {turn} runs in {key}: ask again after its end, or end it: {}",
+                end_turn(&turn)
             ));
         }
         // What a try cut short did is not known: then a tree that is gone was
@@ -893,6 +1222,43 @@ impl Ways {
             ..Default::default()
         })
     }
+}
+
+/// No turn of the seat starts for its task again.
+pub(super) fn over(seat: &Value) -> bool {
+    seat["cleared"] == true || seat.get("ended").is_some() || seat.get("closing").is_some()
+}
+
+/// Why no turn of the implementor `name` can make Ready of `task` now.
+fn not_ready(seat: &Value, name: &str, task: &str) -> Option<String> {
+    if over(seat) {
+        return Some(format!("{task} is over: its implementor starts no turn"));
+    }
+    let Some(host) = bindings::host(seat) else {
+        return Some(format!(
+            "{task} has no implementor with a binding in force, so no bridge starts its \
+             turn: the coordinator binds it"
+        ));
+    };
+    if let Some(other) = readies(seat) {
+        let other = other["request"].as_str().unwrap_or_default();
+        return Some(format!("override {other} asks for it already"));
+    }
+    if let Some(ask) = list(seat, "asks").iter().find(|a| dispatch::waiting(a)) {
+        return Some(format!(
+            "{name} waits for its {} {}: ask again after it, or end the wait: {}",
+            ask["kind"].as_str().unwrap_or_default(),
+            ask["id"].as_str().unwrap_or_default(),
+            end_wait(name, &ask["id"], &Value::Null)
+        ));
+    }
+    let owes = bindings::owing(seat, host).next().is_some();
+    owes.then(|| {
+        format!(
+            "{name} owes a round end on {host}, so the forge lacks its work: \
+             ask again once it is done"
+        )
+    })
 }
 
 /// Whether `sent` is the notice that the note `id` was moved to `to`.
@@ -1378,6 +1744,7 @@ mod tests {
             control: None,
             note: Some((&m.replies[2], 1)),
             owing: None,
+            ready: None,
             again: false,
             rules,
         };
@@ -1446,6 +1813,7 @@ mod tests {
                 control: Some((&desk, own["topics"].clone())),
                 note: Some((msg, 1)),
                 owing: None,
+                ready: None,
                 again: false,
                 rules,
             };
@@ -1472,6 +1840,283 @@ mod tests {
         assert!(matches!(begun, work::Begun::Started));
         assert_eq!(asked, json!(["ask-6"]));
         m.over(&handoff).await;
+    }
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    /// The implementor's document while the turn of the override `r1` runs.
+    fn asked(pr: Option<u64>) -> Value {
+        let mut row = json!({"request":"r1","way":READY,"head":HEAD,"life":0});
+        if let Some(pr) = pr {
+            row["pr"] = json!(pr);
+        }
+        json!({"seat":seat::parts(NAME).unwrap(),"overrides":[row],"turn":{"override":"r1"}})
+    }
+
+    fn about(pr: Option<u64>, head: &str) -> About {
+        About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr,
+            head: Some(head.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_ready_that_the_override_did_not_name_is_not_fit() {
+        let (seat, body) = (asked(Some(44)), json!({"override":"r1"}));
+        // Roles knew no pull request: it is named here.
+        let mut of = about(None, HEAD);
+        assert!(Made::fit(&seat, &mut of, &body).unwrap().is_some());
+        assert_eq!(of.pr, Some(44));
+        let other = "2222222222222222222222222222222222222222";
+        for (seat, mut of, body) in [
+            (&seat, about(Some(43), HEAD), &body),
+            (&seat, about(Some(44), other), &body),
+            (&seat, about(Some(44), HEAD), &json!({"override":"r2"})),
+            (&seat, about(Some(44), HEAD), &json!({})),
+            (&asked(None), about(Some(44), HEAD), &body),
+        ] {
+            let error = Made::fit(seat, &mut of, body).err().unwrap();
+            assert!(error.is::<Unfit>(), "{error:#}");
+        }
+        let plain = json!({"turn":{}});
+        let none = Made::fit(&plain, &mut about(None, HEAD), &json!({}));
+        assert!(none.unwrap().is_none());
+    }
+
+    /// The pull request moved while the turn was queued, and another message has the id.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_goes_out_only_for_what_stands_and_is_known_by_what_it_is() {
+        let m = Moves::new(0).await;
+        let contracts = Arc::new(Mutex::new(
+            Contracts::open(&["../../contracts".into()]).unwrap(),
+        ));
+        let bus = Bus {
+            hub: Arc::new(m.bridge),
+            contracts,
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let state = m.hub.connect("state");
+        let name = "doc.state.pr.demo.44";
+        let mut pr = json!({"repo":"demo","number":44,"head":HEAD,
+            "task":{"repo":"demo","issue":12}});
+        let at = state.doc_create(name, pr.clone()).await.unwrap();
+        let made = |request: &str| {
+            let mut seat = asked(Some(44));
+            seat["overrides"][0]["request"] = json!(request);
+            Made::of(&seat, &seat["overrides"][0]).unwrap()
+        };
+        made("r1").stands(&bus).await.unwrap();
+        pr["head"] = json!("2222222222222222222222222222222222222222");
+        state.doc_update(name, pr, at).await.unwrap();
+        let moved = made("r1").stands(&bus).await.unwrap_err();
+        assert!(moved.is::<Unfit>(), "{moved:#}");
+
+        assert!(!made("r1").sent(&bus).await.unwrap());
+        for (request, of, ours) in [("r1", 44, true), ("r2", 43, false)] {
+            let made = made(request);
+            let ready = Draft::new(MADE, json!({"text":"Ready","override":request}))
+                .id(&made.id)
+                .about(about(Some(of), HEAD))
+                .from_parts(seat::parts(NAME).unwrap(), "implementor");
+            bus.hub.publish(ready).await.unwrap();
+            let sent = made.sent(&bus).await;
+            assert_eq!(sent.is_ok_and(|sent| sent), ours, "{request}");
+        }
+        // One that the bridge may not read is another's too: the way is refused, and
+        // not asked again for ever.
+        m.hub.reads("bridge", &[]);
+        let denied = made("r1").sent(&bus).await.unwrap_err();
+        assert!(denied.is::<Unfit>(), "{denied:#}");
+    }
+
+    /// A hub on which each read of a document fails in one way, and a look for a message
+    /// ends in one. Nothing else works.
+    struct Fails(fn() -> HubError, fn() -> kit::hub::Result<Option<Message>>);
+
+    #[async_trait::async_trait]
+    impl Hub for Fails {
+        fn identity(&self) -> &str {
+            "bridge.one"
+        }
+        fn host(&self) -> Option<&str> {
+            Some("one")
+        }
+        fn clock(&self) -> Arc<dyn kit::Clock> {
+            Arc::new(kit::ScriptedClock::at_epoch())
+        }
+        async fn publish(&self, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note_to(&self, _: &Seat, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn request(&self, _: Draft, _: Time) -> kit::hub::Result<kit::Answer> {
+            unimplemented!()
+        }
+        async fn requests(&self, _: &str) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> kit::hub::Result<()> {
+            unimplemented!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn fetch(&self, _: &str) -> kit::hub::Result<Option<Message>> {
+            (self.1)()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &kit::Place) -> kit::hub::Result<bool> {
+            unimplemented!()
+        }
+        async fn doc_get(&self, _: &str) -> kit::hub::Result<Option<Doc>> {
+            Err((self.0)())
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> kit::hub::Result<Option<Doc>> {
+            unimplemented!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_watch(&self, _: &str) -> kit::hub::Result<kit::Revisions> {
+            unimplemented!()
+        }
+        async fn doc_keys(&self, _: &str) -> kit::hub::Result<Vec<String>> {
+            unimplemented!()
+        }
+    }
+
+    /// Ask `hub` for the `ready` r1 of demo#12, once.
+    async fn asks_ready(hub: Arc<dyn Hub>) -> Option<WayOutcome> {
+        let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+        let ways = Ways {
+            bus: Bus {
+                hub,
+                contracts: Arc::new(Mutex::new(contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            },
+            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+            shown: Default::default(),
+        };
+        let body = json!({"way":READY,"reason":"it stands still",
+            "item":{"repo":"demo","issue":12,"head":HEAD}});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let draft = Draft::new("req.bridge.override", body).id("r1");
+        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("requests", 1);
+        ways.go(&Message { env, body, place }, &ov).await
+    }
+
+    fn assert_unread(outcome: Option<WayOutcome>, why: &str) {
+        let Some(WayOutcome::Refused(said)) = outcome else {
+            panic!("not refused")
+        };
+        for part in ["cannot be read", why, "`seat-documents`"] {
+            assert!(said.contains(part), "{said}");
+        }
+    }
+
+    fn garbled() -> HubError {
+        HubError::Invalid("expected value".into())
+    }
+
+    fn away() -> HubError {
+        HubError::Unreachable {
+            url: "nats://one".into(),
+            reason: "closed".into(),
+        }
+    }
+
+    /// A value that is no JSON is refused, once it is known that no Ready is out. A hub
+    /// that is away, for the document or for the Ready, is asked again.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_tells_a_document_that_is_no_json_from_a_hub_that_is_away() {
+        let refused = asks_ready(Arc::new(Fails(garbled, || Ok(None)))).await;
+        assert_unread(refused, "it is no JSON");
+        for hub in [Fails(away, || Ok(None)), Fails(garbled, || Err(away()))] {
+            assert!(asks_ready(Arc::new(hub)).await.is_none());
+        }
+    }
+
+    /// The contract takes the document, and it is of another seat. Its row for this request
+    /// waits, and its task is over: the row is not settled there.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_writes_nothing_on_the_document_of_another_seat() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let hub = p.hub.connect("bridge.one");
+        let row = json!({"request":"r1","way":READY,"head":HEAD,"life":0});
+        let other = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":13},
+            "repo":"demo","issue":13,"cleared":true,"overrides":[row],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        let key = seat::document(NAME);
+        let at = hub.doc_create(&key, other.clone()).await.unwrap();
+        let contracts = Contracts::open(&["../../contracts".into()]);
+        let wrong = contracts.unwrap().check_value("doc.bridge.seat.v2", &other);
+        assert!(wrong.is_empty(), "{wrong:?}");
+
+        let outcome = asks_ready(Arc::new(p.hub.connect("bridge.one"))).await;
+        assert_unread(outcome, "it is of another seat");
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!((live.revision, &live.value), (at, &other));
+
+        // The Ready went out before the document went bad, and the request is given again.
+        let mine = asked(None);
+        let made = Made::of(&mine, &mine["overrides"][0]).unwrap();
+        let ready = Draft::new(MADE, json!({"text":"Ready","override":"r1"}))
+            .id(&made.id)
+            .about(about(None, HEAD))
+            .from_parts(seat::parts(NAME).unwrap(), "implementor");
+        hub.publish(ready).await.unwrap();
+        let outcome = asks_ready(Arc::new(p.hub.connect("bridge.one"))).await;
+        let Some(WayOutcome::Done(changed)) = outcome else {
+            panic!("not done")
+        };
+        assert_eq!(changed.after, Some(json!({"ready":made.id})));
+        let set_aside = format!("the release tests of demo#12 at {HEAD}");
+        assert_eq!(changed.set_aside, [set_aside]);
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (at, other));
+    }
+
+    /// The task was over and is opened again: an override of its last life starts nothing.
+    #[test]
+    fn a_ready_is_of_one_life_of_its_task() {
+        let row = json!({"request":"r1","way":READY,"head":HEAD,"life":0});
+        let old = json!({"seat":seat::parts(NAME).unwrap(),"repo":"demo","issue":12,
+            "cleared":true,"ended":{"seq":3},"overrides":[row],"turns":[],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        assert!(readies(&old).is_some());
+        let request = json!({"worker":old["seat"],"number":2,"host":"one","account":"login",
+            "model":"model-a","step":"dec-2","again":true});
+        let now = Time::default();
+        let next = bindings::bind(Some(&old), &request, "b", "one", true, now).unwrap();
+        let bindings::Bind::Write(mut next) = next else {
+            panic!("not bound")
+        };
+        assert_eq!(next["overrides"][0]["outcome"], "refused");
+        assert!(readies(&next).is_none());
+        // Also one that was not settled.
+        next["overrides"][0] = old["overrides"][0].clone();
+        assert!(readies(&next).is_none());
+        next["overrides"][0]["life"] = json!(2);
+        assert!(readies(&next).is_some());
     }
 
     #[test]

@@ -15,15 +15,65 @@ struct Measured {
     own: bool,
     at: i64,
     peak: u64,
+    /// `peak` is what the step held that the kernel cannot take back. Without that sample,
+    /// as in a build's record, it is the cgroup's peak with the page cache in it.
+    #[serde(default)]
+    held: bool,
     /// The jobs it had. 0: not known, as an older builder leaves them out.
     #[serde(default)]
     jobs: usize,
 }
 
+impl Measured {
+    /// The step's end tells its executions apart.
+    fn when(&self) -> (bool, i64) {
+        (self.own, self.at)
+    }
+}
+
+/// What a step used in one build. An interrupted build runs again under its id, so it can
+/// have more than one execution.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Run {
+    /// The newest, in the fields of a builder that knows no others.
+    #[serde(flatten)]
+    last: Measured,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Measured>,
+}
+
+impl Run {
+    fn all(&self) -> impl Iterator<Item = Measured> {
+        self.earlier.iter().copied().chain([self.last])
+    }
+
+    /// Of one execution, a peak without the page cache replaces the one with it, which the
+    /// build's record has. Another execution's never does (hgl-ai#3068).
+    fn add(&mut self, new: Measured) {
+        let mut all: Vec<_> = self.all().collect();
+        let size = |m: Measured| (m.held, m.peak, m.jobs);
+        match all.iter_mut().find(|m| m.when() == new.when()) {
+            Some(known) if size(*known) < size(new) => *known = new,
+            Some(_) => {}
+            None => all.push(new),
+        }
+        all.sort_unstable_by_key(Measured::when);
+        if let Some(last) = all.pop() {
+            (self.last, self.earlier) = (last, all);
+        }
+    }
+
+    /// The highest peak of its executions, and the jobs of that one.
+    fn highest(&self) -> (u64, usize) {
+        let peaks = self.all().map(|m| (m.peak, m.jobs));
+        peaks.max().unwrap_or_default()
+    }
+}
+
 /// Peaks by scope, step and build id. The id only recognises a run already
 /// known: it holds the time of submission, and a long run ends after later short
 /// ones. The completion says which runs are the newest.
-type Saved = BTreeMap<String, BTreeMap<String, BTreeMap<String, Measured>>>;
+type Saved = BTreeMap<String, BTreeMap<String, BTreeMap<String, Run>>>;
 
 pub(super) struct Peaks {
     saved: Saved,
@@ -59,11 +109,19 @@ pub(crate) fn scope(build: &Value) -> String {
 }
 
 /// A step that failed used its memory too. One that was stopped did not show its peak.
-/// The peak with the jobs that the step had.
-fn measured(step: &StepSummary) -> Option<(u64, usize)> {
+/// A running step is credited without its page cache, so its peak is taken without it too
+/// where that was sampled: the cache would count as growth that never comes (hgl-ai#3068).
+fn measured(step: &StepSummary, own: bool, at: i64) -> Option<Measured> {
     let ended = matches!(step.status, StepStatus::Pass | StepStatus::Fail);
     let peak = step.peak_bytes.filter(|n| *n > 0 && ended)?;
-    Some((peak, step.jobs.unwrap_or(0)))
+    let held = step.held_bytes.filter(|n| *n > 0);
+    Some(Measured {
+        own,
+        at,
+        peak: held.unwrap_or(peak),
+        held: held.is_some(),
+        jobs: step.jobs.unwrap_or(0),
+    })
 }
 
 impl Peaks {
@@ -84,15 +142,9 @@ impl Peaks {
                 let Ok(step) = serde_json::from_value::<StepSummary>(row.clone()) else {
                     continue;
                 };
-                if let Some((peak, jobs)) = measured(&step) {
-                    let own = step.peak_at_us.is_some();
-                    let at = step.peak_at_us.unwrap_or(ended);
-                    let run = Measured {
-                        own,
-                        at,
-                        peak,
-                        jobs,
-                    };
+                let own = step.peak_at_us.is_some();
+                let at = step.peak_at_us.unwrap_or(ended);
+                if let Some(run) = measured(&step, own, at) {
                     self.add(&scope, &step.name, id, run);
                 }
             }
@@ -112,10 +164,11 @@ impl Peaks {
     fn add(&mut self, scope: &str, step: &str, id: &str, run: Measured) {
         let steps = self.saved.entry(scope.into()).or_default();
         let recent = steps.entry(step.into()).or_default();
-        let known = recent.entry(id.into()).or_insert(run);
-        (known.own, known.at) = (known.own, known.at).max((run.own, run.at));
-        // The jobs are those of the higher peak.
-        (known.peak, known.jobs) = (known.peak, known.jobs).max((run.peak, run.jobs));
+        let new = || Run {
+            last: run,
+            earlier: Vec::new(),
+        };
+        recent.entry(id.into()).or_insert_with(new).add(run);
     }
 
     /// Keep the newest `kept` runs of each step.
@@ -123,7 +176,7 @@ impl Peaks {
         for recent in self.saved.values_mut().flat_map(BTreeMap::values_mut) {
             let excess = recent.len().saturating_sub(self.kept);
             if excess > 0 {
-                let mut oldest: Vec<_> = recent.iter().map(|(id, run)| (run.at, id)).collect();
+                let mut oldest: Vec<_> = recent.iter().map(|(id, run)| (run.last.at, id)).collect();
                 oldest.sort_unstable();
                 let oldest: Vec<_> = oldest
                     .iter()
@@ -185,8 +238,10 @@ impl Peaks {
             Ok(saved) => {
                 for (scope, steps) in saved {
                     for (step, recent) in steps {
-                        for (id, run) in recent.into_iter().filter(|(_, run)| run.peak > 0) {
-                            self.add(&scope, &step, &id, run);
+                        for (id, run) in recent {
+                            for one in run.all().filter(|m| m.peak > 0) {
+                                self.add(&scope, &step, &id, one);
+                            }
                         }
                     }
                 }
@@ -198,14 +253,9 @@ impl Peaks {
 
     /// Whether the step measured a new peak. It is unshared until it is published.
     pub fn record(&mut self, scope: &str, id: &str, step: &StepSummary) -> bool {
-        let Some(((peak, jobs), at)) = measured(step).zip(step.peak_at_us) else {
+        let run = step.peak_at_us.and_then(|at| measured(step, true, at));
+        let Some(run) = run else {
             return false;
-        };
-        let run = Measured {
-            own: true,
-            at,
-            peak,
-            jobs,
         };
         self.add(scope, &step.name, id, run);
         self.trim();
@@ -232,14 +282,11 @@ impl Peaks {
         let mut newest: Vec<_> = known
             .into_iter()
             .flatten()
-            .map(|(id, run)| (run.at, id, run.peak, run.jobs))
+            .map(|(id, run)| (run.last.at, id, run.highest()))
             .collect();
         newest.sort_unstable_by(|a, b| b.cmp(a));
         newest.truncate(runs);
-        newest
-            .iter()
-            .map(|&(.., peak, jobs)| (peak, jobs))
-            .collect()
+        newest.iter().map(|&(.., highest)| highest).collect()
     }
 
     #[cfg(test)]
@@ -460,14 +507,76 @@ mod tests {
             pass(&mut peaks, "run-1", "test", 3, retry);
             peaks.publish().unwrap();
             assert_eq!(open(&dir).highest("demo", "test", 10), Some(22));
-            let run = Measured {
-                own: true,
-                at: 3,
-                peak: 22,
-                jobs: 0,
-            };
-            assert_eq!(peaks.saved["demo"]["test"]["run-1"], run);
+            let run = &peaks.saved["demo"]["test"]["run-1"];
+            assert_eq!((run.last.when(), run.highest()), ((true, 3), (22, 0)));
         }
+    }
+
+    /// hgl-ai#3068: the build's record has only the peak with the page cache in it.
+    #[test]
+    fn a_peak_without_the_page_cache_outlasts_the_record_and_the_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "20261201-100000-aaaaaa";
+        let mut run = build(id, "20261201T100005Z", 90);
+        run["steps"][0]["peak_at_us"] = json!(1);
+        let scope = scope(&run);
+        let mut step = StepSummary::new("test", StepStatus::Pass);
+        (step.peak_bytes, step.held_bytes) = (Some(90), Some(7));
+        step.peak_at_us = Some(1);
+        let asks = |p: &Peaks| p.highest(&scope, "test", 10);
+        let mut peaks = open(&dir);
+        assert!(peaks.record(&scope, id, &step));
+        peaks.publish().unwrap();
+        assert_eq!(asks(&peaks), Some(7));
+        // The record is read before the shared file, or after it.
+        let mut next = open(&dir);
+        next.learn(std::slice::from_ref(&run), "h");
+        assert_eq!(asks(&next), Some(7));
+        let mut first = Peaks::default();
+        first.learn(std::slice::from_ref(&run), "h");
+        assert_eq!(asks(&first), Some(90), "the record alone");
+        first.share(dir.path().join(".peaks"));
+        assert_eq!(asks(&first), Some(7));
+    }
+
+    /// hgl-ai#3068: a sampled execution was interrupted, and the next one under the same id
+    /// ended at its memory limit. No order of what is learned hides the higher peak.
+    #[test]
+    fn a_sample_replaces_only_the_peak_of_its_own_execution() {
+        let one = |at, peak, held, jobs| Measured {
+            own: true,
+            at,
+            peak,
+            held,
+            jobs,
+        };
+        let sampled = one(1, 600, true, 2);
+        let limited = one(3, 3000, false, 8);
+        let learned = [one(1, 5000, false, 2), sampled, limited];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut peaks = open(&dir);
+            for i in order {
+                peaks.add("demo", "test", "run-1", learned[i]);
+            }
+            peaks.publish().unwrap();
+            for peaks in [&peaks, &open(&dir)] {
+                let run = &peaks.saved["demo"]["test"]["run-1"];
+                assert_eq!((run.last, &run.earlier[..]), (limited, &[sampled][..]));
+                assert_eq!(peaks.recent("demo", "test", 10), [(3000, 8)]);
+            }
+        }
+        // A file of an older builder has neither field.
+        let old = r#"{"own":true,"at":1,"peak":7,"jobs":2}"#;
+        let old: Run = serde_json::from_str(old).unwrap();
+        assert_eq!((old.last, old.earlier.len()), (one(1, 7, false, 2), 0));
     }
 
     /// One failed read marked the peer's file as read, and the next pass wrote over

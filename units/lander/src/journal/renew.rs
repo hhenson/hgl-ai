@@ -12,7 +12,9 @@ use crate::{
     settings::seconds,
     standing::{End, refused, refused_id},
 };
-use hgl_ai_kit::{EventStep, Place, hub::nats::MAX_MESSAGE_BYTES};
+use hgl_ai_kit::{
+    Changed, EventStep, Override, Place, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, way,
+};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -20,9 +22,6 @@ use tokio::sync::Mutex;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// The room that an event of the kit needs beside the override's record: its envelope and the
-/// record's own names.
-const ENVELOPE: usize = 8 << 10;
 /// The room of the dropped parts in the whole list of what was set aside, and of one line.
 const LISTED: usize = 256 << 10;
 const LISTED_LINE: usize = 1024;
@@ -52,8 +51,9 @@ pub(crate) struct Renewal<'a> {
     pub by: &'a str,
     pub at: u64,
     pub receiver: &'a str,
-    /// The length of the request's body, which the override's record repeats.
-    pub asked: usize,
+    /// Who sent the request, and its body: the override's record repeats them.
+    pub sender: &'a str,
+    pub over: &'a Override,
     pub remotes: &'a Remotes,
     /// The landing settings.
     pub file: &'a Value,
@@ -94,6 +94,27 @@ impl Renewal<'_> {
         (self.allowed)()
     }
 
+    /// Whether the event of the override's record has room for the old document beside these
+    /// lines.
+    fn fits(&self, raw: &Value, set_aside: &[String]) -> bool {
+        let record = way::Record {
+            request: self.by.into(),
+            by: self.sender.into(),
+            way: self.over.way.clone(),
+            item: self.over.item.clone(),
+            reason: self.over.reason.clone(),
+            thread: self.over.thread.clone(),
+            outcome: way::Outcome::Done,
+            refusal: None,
+            changed: Changed {
+                set_aside: set_aside.to_vec(),
+                before: Some(raw.clone()),
+                ..Default::default()
+            },
+        };
+        event_size(&record) <= MAX_MESSAGE_BYTES
+    }
+
     /// No push of an earlier attempt can land after this. Only the forge that the operator
     /// named takes it.
     async fn fence(&self) -> Result<()> {
@@ -113,7 +134,7 @@ struct Known {
     open: bool,
     /// It was refused, by whatever way.
     refused: bool,
-    /// The head is the one that Forge last named, and the ask can be of an earlier one.
+    /// The head is the one that Forge last named, and it is not certain that the ask is of it.
     latest: bool,
 }
 
@@ -407,11 +428,17 @@ fn bounded(listed: &[String]) -> Vec<String> {
     lines
 }
 
-/// Whether the override's record has room for the old document beside these lines. `asked`:
-/// the length of the request's body.
-fn fits(raw: &Value, set_aside: &[String], asked: usize) -> bool {
-    let size = raw.to_string().len() + json!(set_aside).to_string().len() + asked;
-    size + ENVELOPE <= MAX_MESSAGE_BYTES
+/// The length of the event that the kit makes of this record. Its ID and its time are always
+/// as long as these.
+fn event_size(record: &way::Record) -> usize {
+    let env = json!({
+        "id": "0".repeat(32),
+        "kind": "evt.lander.override",
+        "v": 1,
+        "time": utc_stamp(Time::UNIX_EPOCH),
+        "sender": "lander"
+    });
+    json!({"env": env, "body": record}).to_string().len()
 }
 
 impl Kept {
@@ -522,7 +549,7 @@ impl Journal {
                 // is at the revision that was read, so it fences an older holder.
                 r.fence().await?;
                 let mut set_aside = vec![LEASE.to_owned()];
-                if !fits(&raw, &set_aside, r.asked) {
+                if !r.fits(&raw, &set_aside) {
                     set_aside.push(TOO_LARGE.into());
                 }
                 kept.renewed.insert(r.by.into(), set_aside.clone());
@@ -656,7 +683,7 @@ impl Sorter<'_> {
             parts.insert(0, LEASE.into());
         }
         let mut listed = inventory(first, parts);
-        if !fits(raw, &bounded(&listed), self.r.asked) {
+        if !self.r.fits(raw, &bounded(&listed)) {
             listed.insert(1, TOO_LARGE.into());
         }
         kept.renewed.insert(self.r.by.into(), bounded(&listed));
@@ -1003,7 +1030,8 @@ impl Sorter<'_> {
 
     /// What the events say of the asks that no document tells the target of. Each status of
     /// an ask names it. Of one that has none, the pull request can still be known: then it is
-    /// told at the head that Forge last named. That reaches a coordinator that still waits:
+    /// told at the head that Forge last named. The events are read to their end, as the asker
+    /// can have read further than the lander's own copy. That reaches a coordinator that still waits:
     /// after a push it waits for the ask of an earlier head no more, and sends another.
     async fn find(
         &self,
@@ -1011,16 +1039,24 @@ impl Sorter<'_> {
         raw: &Value,
         public: &Value,
     ) -> Result<()> {
-        let statuses = ["evt.lander.status".to_owned()];
+        let kinds = ["evt.lander.status".to_owned(), "evt.forge.pr".to_owned()];
+        let mut heads = BTreeMap::<u64, String>::new();
         let tail = self.hub.events_tail().await?;
         let mut at = Place::new(hub::EVENTS, 0);
         loop {
-            let step = self.hub.event_next(&statuses, &at, &tail).await?;
+            let step = self.hub.event_next(&kinds, &at, &tail).await?;
             let Some(place) = step.place().cloned() else {
                 break;
             };
             at = place;
             let EventStep::Event(m) = step else { continue };
+            if m.env.kind == "evt.forge.pr" {
+                let about = m.env.about.filter(|a| a.repo.as_deref() == Some(self.repo));
+                if let Some((pr, head)) = about.and_then(|a| a.pr.zip(a.head)) {
+                    heads.insert(pr, head);
+                }
+                continue;
+            }
             let about = m.env.about.as_ref().map(|about| json!(about));
             let about = about.filter(|about| about["repo"] == self.repo);
             let id = m.body["request"].as_str().unwrap_or_default();
@@ -1039,26 +1075,31 @@ impl Sorter<'_> {
             let Some(pr) = pr.filter(|pr| *pr > 0) else {
                 continue;
             };
-            let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
-            let facts = match facts {
-                Err(e) if !e.is::<HubError>() => {
-                    let why = redact(&format!("{e:#}"));
-                    tracing::warn!(repo = self.repo, pr, %why, "head not known");
-                    Vec::new()
-                }
-                facts => facts?,
+            let head = match heads.get(&pr) {
+                Some(head) => Some(head.clone()),
+                None => self.kept_head(pr).await?,
             };
-            let told = facts.iter().filter(|m| m.env.kind == "evt.forge.pr");
-            let heads: Vec<_> = told
-                .filter_map(|m| m.env.about.as_ref()?.head.clone())
-                .collect();
-            let head = heads.last();
-            k.latest = heads.iter().any(|other| Some(other) != head);
+            k.latest = true;
             let issue = abouts.iter().find_map(|about| about["issue"].as_u64());
             let about = json!({"pr": pr, "head": head, "issue": issue});
             k.ask = LandAsk::named(self.repo, id, &about);
         }
         Ok(())
+    }
+
+    /// The newest head of a pull request whose events have left EVT.
+    async fn kept_head(&self, pr: u64) -> Result<Option<String>> {
+        let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
+        let facts = match facts {
+            Err(e) if !e.is::<HubError>() => {
+                let why = redact(&format!("{e:#}"));
+                tracing::warn!(repo = self.repo, pr, %why, "head not known");
+                Vec::new()
+            }
+            facts => facts?,
+        };
+        let mut told = facts.iter().rev().filter(|m| m.env.kind == "evt.forge.pr");
+        Ok(told.find_map(|m| m.env.about.as_ref()?.head.clone()))
     }
 
     async fn ends(&self, kept: &Kept) -> Result<Ends> {
@@ -1267,17 +1308,41 @@ mod tests {
         assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
     }
 
-    /// A 900 KiB document with a short reason is in the record. One that passes the hub's
-    /// limit with the rest is not.
-    #[test]
-    fn the_record_has_the_old_document_wherever_there_is_room() {
-        let lines = vec![LEASE.to_owned()];
-        let of = |size: usize| json!("d".repeat(size));
-        assert!(fits(&of(900 << 10), &lines, 200));
-        assert!(!fits(&of(900 << 10), &lines, 200 << 10));
-        assert!(!fits(&of(MAX_MESSAGE_BYTES), &lines, 200));
+    /// To the byte, by the event as the kit sends it.
+    #[tokio::test]
+    async fn the_size_of_the_record_is_that_of_the_event() -> Result<()> {
+        let (memory, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let body = json!({"way":"queue-renew","reason":"a \"b\" \u{e9}","thread":"q-1",
+            "item":{"repo":"demo","at":7,"receiver":"r-1"}});
+        let over: Override = serde_json::from_value(body)?;
+        let record = way::Record {
+            request: "renew-1".into(),
+            by: "operator".into(),
+            way: over.way,
+            item: over.item,
+            reason: over.reason,
+            thread: over.thread,
+            outcome: way::Outcome::Done,
+            refusal: None,
+            changed: Changed {
+                set_aside: vec![LEASE.into()],
+                before: Some(json!({"asks":"text"})),
+                ..Default::default()
+            },
+        };
+        let event = Draft::new("evt.lander.override", json!(record)).id(hub::new_id());
+        hub.publish(event).await?;
+        assert_eq!(event_size(&record), memory.stored()[0].bytes.len());
+        // The text of a value counts as it is, so the rest of the room is the document's.
+        let mut record = record;
+        record.changed.before = Some(json!(""));
+        let room = MAX_MESSAGE_BYTES - event_size(&record);
+        record.changed.before = Some(json!("d".repeat(room)));
+        assert_eq!(event_size(&record), MAX_MESSAGE_BYTES);
         let lines = vec![LEASE.to_owned(), TOO_LARGE.to_owned()];
-        assert!(Renewed::new(of(1), lines).before.is_none());
+        assert!(Renewed::new(json!(1), lines).before.is_none());
+        Ok(())
     }
 
     #[tokio::test]

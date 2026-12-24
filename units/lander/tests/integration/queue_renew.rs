@@ -596,24 +596,15 @@ async fn the_ask_of_a_missed_attempt_has_a_new_revision_whatever_its_row_shows()
 }
 
 /// The public queue does not have it yet. Its row names another request, or its target is
-/// left in the events alone: in a status, or in what Forge told of the pull request. After a
-/// push it is not known which head it was for, and the record says so.
+/// left in the events alone: in a status, or in what Forge told of the pull request. By
+/// that it is not certain which head it was for, and the record says so. The push can be one
+/// that the asker has read of and the lander has not.
 #[tokio::test]
 async fn a_damaged_ask_that_only_the_old_queue_had_is_refused_by_its_own_request() -> Result<()> {
     for damage in ["request", "status", "forge", "pushed"] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_queued(&fleet).await?;
         let mut head = fleet.rig.staged.head.clone();
-        if damage == "pushed" {
-            let facts = fleet.facts().await?;
-            let mut moved = facts.into_iter().rfind(|m| m.env.kind == "evt.forge.pr");
-            let moved = moved.as_mut().unwrap();
-            head = "e".repeat(40);
-            moved.env.id = "moved".into();
-            moved.env.about.as_mut().unwrap().head = Some(head.clone());
-            let event = jetstream::draft(moved);
-            fleet.hub("forge").publish(event).await?;
-        }
         if damage == "status" {
             let about = fleet.landing().about.unwrap();
             let status = Draft::new(STATUS, json!({"request":"land-34"}));
@@ -634,12 +625,24 @@ async fn a_damaged_ask_that_only_the_old_queue_had_is_refused_by_its_own_request
         owe_public(&fleet, json!([])).await?;
         let (_lander, mut running) = fleet.start(fleet.site()).await?;
         if damage == "pushed" {
-            let taken = |s: &hgl_ai_kit::Status| s.handled.iter().any(|(_, id, _)| id == "moved");
-            running.wait(taken).await;
+            // The lander gets past no event from here on, and still takes requests.
+            for _ in 0..20 {
+                hub.cut(EVIDENCE, 0);
+            }
+            let facts = fleet.facts().await?;
+            let mut moved = facts.into_iter().rfind(|m| m.env.kind == "evt.forge.pr");
+            let moved = moved.as_mut().unwrap();
+            head = "e".repeat(40);
+            moved.env.id = "moved".into();
+            moved.env.about.as_mut().unwrap().head = Some(head.clone());
+            let event = jetstream::draft(moved);
+            fleet.hub("forge").publish(event).await?;
+            running.wait(|s| s.stuck.is_some()).await;
         }
         done(renewal(&fleet, at).await?);
         let guessed = set_aside(&hub).contains("the head is not known");
-        assert_eq!(guessed, damage == "pushed", "{}", set_aside(&hub));
+        let by_forge = matches!(damage, "forge" | "pushed");
+        assert_eq!(guessed, by_forge, "{}", set_aside(&hub));
         let told = stated(&hub, REFUSED);
         let told = told.iter().find(|m| m.body["request"] == "land-34");
         let about = told.unwrap().env.about.as_ref().unwrap();
