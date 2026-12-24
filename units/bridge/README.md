@@ -427,7 +427,8 @@ and writes no handoff.
 - **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
   published nothing, its end leaves a row for the note in `again` of the document, and the
   note has one more turn, in its place. The note's own end stays the first turn. Otherwise
-  the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by that turn, with a `reason`.
+  the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
+  that turn, with a `reason`.
   `spoke` in the turn has the ids of its events that are out or still go: each is written with
   the event's draft, which a restart sends, and taken out if the hub refuses the event. A
   turn that dies while all of them are drafts leaves a row in `undecided`: its note waits until

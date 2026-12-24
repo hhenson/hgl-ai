@@ -149,7 +149,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         );
         let recipe = crate::Recipe::parse(&recipe).unwrap();
         let compiler = Some(upstream.urls["hgl-compiler"].as_str());
-        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &Default::default());
+        let cancel = Default::default();
+        let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
         let logs = ["deps", "sdk"].map(|log| {
             let log = opts.log_dir.join(format!("provision-hgraph-{log}.log"));
             fs::read_to_string(log).unwrap_or_default()
@@ -174,7 +175,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
     let recipe = crate::Recipe::parse(&recipe).unwrap();
     git(Path::new(&upstream.urls["hgraph"]), &["tag", "-d", "3.4.5"]);
     let compiler = Some(upstream.urls["hgl-compiler"].as_str());
-    let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &Default::default());
+    let cancel = Default::default();
+    let made = local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ());
     let why = made.unwrap_err();
     let how = "git fetch of the SDK inputs from hgraph refs/tags/3.4.5 failed with exit 128: ";
     assert!(

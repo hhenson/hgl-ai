@@ -1869,7 +1869,7 @@ mod relay_tests {
                 let at = turn["started_at"].clone();
                 turn["answers"] = json!([]);
                 turn["start"] = json!({"phase":"started","id":id,"host":"first","seat":seat,
-                    "role":deputy::ROLE,"started_at":at,"can_write":false,
+                    "role":deputy::ROLE,"family":"gpt","started_at":at,"can_write":false,
                     "notes":[{"id":"one"}]});
                 turn["notice"] = json!({"note":"one","seat":seat,"kind":"note.said",
                     "sender":"owner","state":"taken"});
