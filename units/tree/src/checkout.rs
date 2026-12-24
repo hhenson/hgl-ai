@@ -246,7 +246,8 @@ impl Trees {
                     self.check_worker_input(&p, &p.file(task)?)?;
                 }
                 let made = self.worker(&p, task, &ask, request, delivery)?;
-                self.fill_place(&p, Fill::Worker)?;
+                // Only a turn can repair what it finds.
+                self.fill_place(&p, if non_turn { Fill::Copy } else { Fill::Worker })?;
                 result["reused"] = made.reused.into();
                 if non_turn {
                     self.check_worker_input(&p, &made.file)?;

@@ -2001,3 +2001,35 @@ fn a_commit_message_names_no_file_of_a_salvage() {
         assert!(!why.contains("other.patch"), "{why}");
     }
 }
+
+/// Review of #4821: so is a pipe in the place of the separate patch of staged changes.
+#[test]
+fn a_pipe_in_the_place_of_a_staged_patch_is_reported() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    fs::write(src.join("base"), "unstaged instead").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(&patch).unwrap();
+    let staged = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# staged patch: "));
+    let staged = PathBuf::from(staged.unwrap());
+    unname_salvage(&f);
+    fs::remove_file(&staged).unwrap();
+    let made = Command::new("mkfifo").arg(&staged).status().unwrap();
+    assert!(made.success());
+    // Once with the outer patch, which names it, and once without.
+    for _ in 0..2 {
+        let (code, refused) = f.call(&REOPEN, Value::Null);
+        assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+        let name = staged.file_name().unwrap().to_str().unwrap();
+        assert!(refused["error"].as_str().unwrap().contains(name));
+        let _ = fs::remove_file(&patch);
+    }
+    fs::remove_file(&staged).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}

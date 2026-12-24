@@ -36,7 +36,9 @@ Where the next commit has ordinary files in the place of a clean submodule, its
 directory stands aside. It comes back as it was if a worker's tree is refused the
 move. Another tree can lose the directory, and the next `make` or `copy` fills it.
 A submodule without an entry and address in `.gitmodules` is neither fetched nor
-proved, and `remove` refuses a tree that has its repository.
+proved, and `remove` refuses a tree that has its repository. A turn still gets the
+working tree while such a submodule stands at its pin, to repair the file. Every
+other use is refused.
 
 A submodule follows the pin while it stands, without an edit, at a commit that
 its forge gave or still has on a branch or tag. An object that only the tree

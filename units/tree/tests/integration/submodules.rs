@@ -1349,3 +1349,59 @@ fn a_pin_without_an_address_is_not_fetched() {
     assert_eq!(w.at(&tree, CORE), next);
     w.proved(&tree);
 }
+
+/// Review of #4821: only a turn gets a tree whose `.gitmodules` needs a repair, and nothing
+/// is filled below the submodule that has no address.
+#[test]
+fn only_a_turn_gets_a_tree_with_a_submodule_without_an_address() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let pin = w.at(&tree, CORE);
+    let key = format!("submodule.{CORE}.url");
+    f.git
+        .run(&src, ["config", "--file", ".gitmodules", "--unset", &key])
+        .unwrap();
+    f.git.run(&src, ["add", ".gitmodules"]).unwrap();
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::remove_dir_all(src.join(DEEP)).unwrap();
+    f.ok(&["make"], again());
+    assert_eq!(w.at(&tree, CORE), pin);
+    assert!(!src.join(DEEP).join("README").exists());
+    f.free(KEY, turn("impl"));
+    let mut next = again();
+    next["user"] = build();
+    let why = w.error(&["make"], next.clone(), "tree");
+    assert!(why.contains("submodule spec/core: no address"), "{why}");
+    readdress(&w, &src, &f.root.join("core.git"));
+    record(f, &src);
+    push(f, &src, "topic");
+    f.ok(&["make"], next);
+    w.proved(&tree);
+}
+
+/// Review of #4821: a turn gets no tree either if Git fails to take the new address.
+#[test]
+fn a_failure_to_take_an_address_is_no_repair() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let moved = mirror(&w);
+    let module = f
+        .git
+        .run(&src.join(CORE), ["rev-parse", "--absolute-git-dir"])
+        .unwrap();
+    readdress(&w, &src, &moved);
+    record(f, &src);
+    push(f, &src, "topic");
+    let lock = PathBuf::from(module.trim()).join("config.lock");
+    fs::write(&lock, "held").unwrap();
+    let why = w.error(&["make"], again(), "tree");
+    assert!(why.contains("submodule spec/core"), "{why}");
+    fs::remove_file(lock).unwrap();
+    f.ok(&["make"], again());
+    assert_eq!(origin(&w, &tree), moved.to_str().unwrap());
+}

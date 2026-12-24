@@ -278,7 +278,8 @@ impl Trees {
             return Ok(None);
         };
         let Some(staged) = saved_text(&path)? else {
-            return Ok(None);
+            // What stands there and is no regular file is named unread.
+            return Ok(path.symlink_metadata().is_ok().then_some(path));
         };
         let mut theirs = staged.split(|&b| b == b'\n');
         let same_tree = salvage_of(theirs.next()) == salvage_of(lines().next());

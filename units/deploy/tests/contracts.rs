@@ -22,7 +22,7 @@ fn unit() -> &'static Path {
 }
 #[tokio::test(start_paused = true)]
 async fn files_and_documents() {
-    let schemas = Arc::new(Schemas::open(root()).unwrap());
+    let schemas = Arc::new(Schemas::built().unwrap());
     contract::files(&[root()], unit(), |id, v| {
         schemas.check(id, v).map_err(|e| e.to_string())
     })
@@ -112,11 +112,11 @@ async fn every_contract_of_the_service() {
             .into(),
     );
     let options = Options {
-        contracts: root(),
         repo: "hgl-ai".into(),
         host: "demo".into(),
         keys,
         manifests: PathBuf::new(),
+        taken: None,
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
