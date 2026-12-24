@@ -2,6 +2,7 @@
 //! write makes new ones up to a new root, which counts once the evidence head
 //! names it. Each name has the digest of what it names, so a lost or changed
 //! document is an error, and never an entry that is not there.
+use crate::unread;
 use anyhow::{Context, Result, ensure};
 use futures::{FutureExt, future::BoxFuture};
 use hgl_ai_kit::{Hub, Revision, hub};
@@ -219,13 +220,43 @@ impl Index {
         }
     }
 
+    /// Read each document under this root: an error if one is lost or changed.
+    pub async fn check(&mut self, root: Option<&Ref>) -> Result<()> {
+        let mut open: Vec<Ref> = root.cloned().into_iter().collect();
+        while let Some(at) = open.pop() {
+            let (node, _) = self.node(&at).await?;
+            if let Node::Parts(parts) = &*node {
+                open.extend(parts.iter().cloned());
+            }
+        }
+        Ok(())
+    }
+
     /// Every row whose key begins so, in order.
     pub async fn under(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
+        self.walk(root, start, true).await
+    }
+
+    /// [Self::under], of the documents that are left: a lost or changed one is passed over.
+    pub async fn left(&mut self, root: Option<&Ref>, start: &str) -> Result<Vec<(String, Value)>> {
+        self.walk(root, start, false).await
+    }
+
+    async fn walk(
+        &mut self,
+        root: Option<&Ref>,
+        start: &str,
+        whole: bool,
+    ) -> Result<Vec<(String, Value)>> {
         let mut found = Vec::new();
         // The next one to read is the last.
         let mut open: Vec<Ref> = root.cloned().into_iter().collect();
         while let Some(at) = open.pop() {
-            let (node, _) = self.node(&at).await?;
+            let node = match self.node(&at).await {
+                Ok((node, _)) => node,
+                Err(e) if !whole && unread::is_unreadable(&e) => continue,
+                Err(e) => return Err(e),
+            };
             match &*node {
                 Node::Rows(rows) => {
                     let from = rows.range(start.to_owned()..);
@@ -340,6 +371,12 @@ mod tests {
             let mut index = Index::new(own, 4);
             let e = index.under(root.as_ref(), "").await.unwrap_err();
             assert!(e.to_string().starts_with("lost evidence"), "{e}");
+            let e = index.check(root.as_ref()).await.unwrap_err();
+            assert!(e.to_string().starts_with("lost evidence"), "{e}");
+            // The root or one of its three parts is gone, and the rest is found.
+            let left = index.left(root.as_ref(), "").await?.len();
+            let of_root = root.is_some_and(|root| name.ends_with(&root.id));
+            assert_eq!(left, if of_root { 0 } else { 6 });
         }
         Ok(())
     }

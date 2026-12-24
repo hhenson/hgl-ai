@@ -24,10 +24,11 @@ fn is_content_refusal(code: Option<&str>, msg: &str) -> bool {
         "misalignment_policy_violation",
         "content_policy_violation",
     ];
-    const PATTERNS: [&str; 3] = [
-        // "This content was flagged for possible cybersecurity risk", or biological risk.
-        "flagged for possible",
-        "flagged as potentially violating",
+    // Each names the content or its risk: an account can be flagged too.
+    const PATTERNS: [&str; 4] = [
+        "flagged for possible cybersecurity risk",
+        "flagged for possible biological risk",
+        "prompt was flagged as potentially violating",
         "blocked due to a misalignment policy violation",
     ];
     match code {
@@ -111,13 +112,12 @@ impl Parser {
         }
     }
     fn error(&mut self, code: Option<&str>, msg: &str) {
-        self.content_refusal = is_content_refusal(code, msg) && !is_quota(msg);
-        if is_quota(msg) {
-            self.quota_hint = true;
-        }
-        if is_rate_limit(msg) {
-            self.quota_hint = true;
-            self.rate_limit_hint = true;
+        self.content_refusal = is_content_refusal(code, msg);
+        // A content refusal that mentions a limit does not say that one is spent.
+        if !self.content_refusal {
+            let rate_limit = is_rate_limit(msg);
+            self.quota_hint |= rate_limit || is_quota(msg);
+            self.rate_limit_hint |= rate_limit;
         }
         let msg: String = msg.chars().take(500).collect();
         self.p.error = Some(msg);
@@ -260,8 +260,33 @@ mod tests {
     }
 
     #[test]
+    fn a_content_refusal_that_mentions_a_limit_is_no_limit() {
+        for error in [
+            r#"{"code":"cyber_policy","message":"Request blocked by policy. This does not count toward your usage limit."}"#,
+            r#"{"code":"cyber_policy","message":"Request blocked by policy, not by a rate limit."}"#,
+            r#"{"message":"This content was flagged for possible cybersecurity risk. This does not count toward your usage limit."}"#,
+        ] {
+            let mut parser = Parser::new();
+            parser.line(r#"{"type":"item.completed","item":{"type":"agent_message","text":"x"}}"#);
+            parser.line(&format!(r#"{{"type":"turn.failed","error":{error}}}"#));
+            assert!(parser.limit().is_none(), "{error}");
+            let p = parser.finish(false, "");
+            assert!(p.refused && !p.quota && !p.rate_limit, "{p:?}");
+        }
+        let p = failed_after_work(
+            serde_json::json!({"code": "rate_limit_exceeded", "message": "Rate limit reached."}),
+        );
+        assert!(p.quota && p.rate_limit && !p.refused, "{p:?}");
+    }
+
+    #[test]
     fn other_failures_after_work_are_not_refused() {
-        for message in ["model unavailable", "stream disconnected before completion"] {
+        for message in [
+            "model unavailable",
+            "stream disconnected before completion",
+            "Account flagged for possible fraud",
+            "Account flagged as potentially violating our terms",
+        ] {
             let p = failed_after_work(serde_json::json!({"message": message}));
             assert!(!p.refused && !p.quota, "{p:?}");
         }
