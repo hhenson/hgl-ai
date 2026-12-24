@@ -1177,14 +1177,37 @@ impl Trees {
         Ok(left)
     }
 
-    /// What `git status` needs to pass over the submodules of `behind`. One with edits in it
-    /// is still told.
+    /// Those of `behind` that the index still has. Of any other only an untracked directory is
+    /// left, which undoing a merge would delete.
+    fn still_pinned(&self, src: &Path, behind: &Behind) -> Result<Behind> {
+        let mut pinned = Behind::new();
+        for (path, at) in behind {
+            let list = args(&["--literal-pathspecs", "ls-files", "-z", "--", path]);
+            if !self.git.run_bytes_env(src, list, &[])?.is_empty() {
+                pinned.insert(path.clone(), at.clone());
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// What `git status` needs to pass over the submodules of `behind`. One with edits in it,
+    /// or with another pin staged than the head has, is still told.
     pub(crate) fn but_unedited(&self, src: &Path, behind: &Behind) -> Result<Vec<String>> {
         let mut unedited = vec![];
         for path in self.still_behind(src, behind)?.into_keys() {
             let status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
             let edits = self.git.run_bytes_env(&src.join(&path), status, &[])?;
-            if edits.is_empty() {
+            let staged = args(&[
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+                &path,
+            ]);
+            if edits.is_empty() && self.git.output(src, staged)?.ok {
                 unedited.push(path);
             }
         }
@@ -2017,7 +2040,8 @@ impl Trees {
         }
         // Undoing the merge must not take anybody's work.
         let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
-        status.extend(self.but_unedited(src, &rec.behind)?);
+        let pinned = self.still_pinned(src, &rec.behind)?;
+        status.extend(self.but_unedited(src, &pinned)?);
         let dirty = self.git.run_bytes_env(src, status, &[])?;
         if !dirty.is_empty() {
             return Ok(Merged::No(
@@ -2222,13 +2246,15 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// The tree of every file in the checkout, by a private index.
+    /// The tree of every file in the checkout, by a private index. What took the place of a
+    /// submodule of `behind` is in it.
     fn work_tree(&self, src: &Path, git_dir: &Path, behind: &Behind) -> Result<String> {
         let index = private_index(git_dir, "tree");
         staging_copy(git_dir, &index)?;
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let tree = self
-            .stage_all(src, &env, behind)
+            .still_behind(src, behind)
+            .and_then(|behind| self.stage_all(src, &env, &behind))
             .and_then(|_| self.git.run_env(src, args(&["write-tree"]), &env));
         let _ = std::fs::remove_file(&index);
         Ok(tree?.trim().to_string())

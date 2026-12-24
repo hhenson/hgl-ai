@@ -169,7 +169,8 @@ The role does not merge where a submodule conflicts, and the prompt says so.
 Where a merge moves a submodule's pin, the directory stays at the old commit
 until the next `tree make`. The journal names it, and while it stands there each
 commit keeps the merged pin (#4661). A directory at any other commit is a
-change, and is committed.
+change, and is committed. Where the merge removed the submodule, no other merge
+begins while its directory is left: undoing that one would delete it.
 
 A worker that spoiled the merge asks for it afresh from its turn (#4572):
 

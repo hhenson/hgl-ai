@@ -19,6 +19,7 @@ use hgl_ai_release::{
     github::{Client, http::Http, proof::prove},
     installed::Installed,
     prepare::Preparer,
+    revoked::Rules,
     service,
     sources::{Absent, Forge},
     sync::Syncer,
@@ -138,7 +139,14 @@ async fn serve(host_file: PathBuf) -> Result<command::Done> {
         forge.clone(),
         github.clone(),
     );
-    let preparer = Preparer::new(hub.clone(), list, figures, forge, github);
+    let preparer = Preparer::new(
+        hub.clone(),
+        list,
+        figures,
+        forge,
+        github,
+        Rules::new(Some(host_file.clone())),
+    );
     let installed = Installed::new(Some(host_file));
     let running = service::start(hub, preparer, syncer, installed).await?;
     running.join().await?;

@@ -2,20 +2,21 @@
 
 Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351), R2 (hgl-ai#4349), R3 (hgl-ai#4350) and R5
 (hgl-ai#4352) of the design on hgl-ai#4341: the release list, `status`, `plan`, `prepare`,
-which takes a release through its proofs, reviews and blockers, the client of GitHub, and the
-sync. The service publishes and tags nothing yet, and asks the owner nothing. What it writes
-is its own documents, issues, and `main` by the sync.
+which takes a release through its proofs, reviews and blockers, the request for a review
+(hgl-ai#4639), the client of GitHub, and the sync. The service publishes and tags nothing yet,
+and asks the owner nothing. What it writes is its own documents, issues, and `main` by the sync.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
-  kit's `health` with the checks `list`, `prepare`, `public` and `sync` (the settings in
-  force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
+  kit's `health` with the checks `list`, `landing` (the revoked bridges), `prepare`, `public`
+  and `sync` (the settings in force), `start-REPO` (why no run could be started) and `sync-REPO` (how its sync stands),
   and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedules `release-prepare` and `github-sync`),
   `evt.lander.landed.v1`, `evt.release.published.v1`, `evt.roles.receipt.v2`,
   `evt.forge.issue.v1`, `evt.builder.built.v1` and `v2`, `evt.builder.not_run.v1`,
   `evt.tester.verdict.v1`, `evt.tester.not_run.v1`; reads `doc.builder.build.v2` and
-  `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1` and
-  `req.builder.run.v2`.
+  `doc.tester.run.v1` and `v2`; asks `req.forge.write.v2`, `req.forge.read.v1`,
+  `req.builder.run.v2` and `req.coordinator.review.v1`; reads `landing.revoked` of
+  `file.lander.landing.v1`.
 - Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
   `sync REPO`, `github-proof SCRATCH_REPO`.
 
@@ -113,6 +114,25 @@ Once the needs are there, all three are looked at together, at each event and ev
   lander has `landed_wait` from the cut on to say it before an issue is filed. A landing with no
   pull request, or with neither, can have no receipt: its issue and `status` say that only
   `override publish` passes it.
+- **The unit asks for that review** by `req.coordinator.review.v1`, once the issue is there: the
+  issue, the pull request, the head, `main` before the landing, and the places of the receipts
+  with findings at that head. The id is saved before it is sent, so a restart sends the same
+  request. With no answer, or a coordinator that does not serve it, the same one is sent again
+  after `look_every`; where no reviewer is free, a new one. One that is refused for good is not
+  made again. `status` names the landing, its head, the issue and how the request stands.
+- **What a review finds** is written on the issue, which then needs an author, and not before.
+  Until the forge adaptor says that it is there, it is asked again after `look_every`. If the
+  forge declines the comment, `status` says so and names the receipt.
+  If it is closed by hand after findings and no landing closed it, one more review is asked for,
+  with the findings and the closing: one closing, one request.
+- **A receipt of a revoked bridge does not count,** by the lander's rule: up to `through_seq` of
+  its row in `landing.revoked`, or without that all of them, and no copy of one that came later.
+  So that a copy is known, a clean receipt counts only with a `receipt_checkout` that holds, as
+  in the lander. Findings hold the release without one too.
+  The unit looks at this each time, also once all three steps held, and then asks anew. A
+  landing that was reviewed when it landed stays so; if it is in doubt, the label
+  `release-blocker` holds the release. While the file cannot be read, no receipt counts and no
+  review is asked for, and `status` and the check `landing` say why.
 - **A new cut** comes when a landing after the cut closed the issue, which is the landing's
   task. It is at that landing, or with a version file at the first one from there that has the
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
@@ -130,8 +150,8 @@ Once the needs are there, all three are looked at together, at each event and ev
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
 own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
-the newest receipt of each head for each task, and the issue that asks for its review, from
-before it is filed; and `doc.release.waits.REPO`, the causes of the run with their issues. The
+its receipts, the issue that asks for its review, from before it is filed, the closing of that
+issue and the last request; `doc.release.asked.REPO.ISSUE`, the row of such an issue; and `doc.release.waits.REPO`, the causes of the run with their issues. The
 start of a run takes away the rows of what is out.
 
 ### Settings
@@ -139,7 +159,9 @@ start of a run takes away the rows of what is out.
 `[release]` of the service's host file, read at the start: `hub`; `forge` (`api_base`, `owner`,
 `main`, `token_file`; the token is read at each use); `copies`, where its copies of the
 repositories are (without it `release-copies`, beside the host file). `list`, the installed
-release list, is read again at each `health`.
+release list, is read again at each `health`. `landing`, the file of the landing rules in force
+(`/etc/hgl-v3/landing.toml` by `install landing`), is read again at each look. The owner names it
+in `[settings]` of the file for `install release`.
 
 `[release.prepare]` is read again at each use, so a change needs no restart. A table that
 cannot be taken changes nothing: the last good one stays, and the check `prepare` of `health`
@@ -151,9 +173,9 @@ says why, with every value in force.
 | `every_days.REPO` | the list's | Days between two releases |
 | `timeout.REPO` | the list's | The limit of its workflows. Nothing reads it before hgl-ai#4355 |
 | `fetch_wait` | `10m` | One Git command, or one read of the forge |
-| `ask_wait` | `1m` | The forge adaptor's answer |
+| `ask_wait` | `1m` | The answer of the forge adaptor, the builder or the coordinator |
 | `retry_every`, `retry_for` | `1m`, `1h` | A step that failed |
-| `look_every` | `1h` | A run that waits, when no event comes |
+| `look_every` | `1h` | A run that waits, when no event comes; and a review that was not taken or has no reviewer yet is asked for again |
 | `max_changes` | 1000 | Landings of one release, at most 2500 |
 | `max_title` | 200 | Characters of a headline, at most 200 |
 | `max_note_bytes` | 131072 | The note, at most 262144 |
@@ -163,6 +185,7 @@ says why, with every value in force.
 | `landed_wait` | `15m` | How long the lander has to say what a landing was, and the forge why a blocker is gone |
 | `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
 | `keep_receipts` | `30d` | A receipt whose pull request has not landed |
+| `max_findings` | 20000 | Characters of a review's findings on the issue, at most 60000 |
 
 ## The sync
 
@@ -311,7 +334,7 @@ demo: publishing 0.9.42 at 89abcdef0123, since 20261224T050000Z
 | A pin or a needed commit is not on GitHub | `hgl-ai release sync` for that repository |
 | A proof was not run | `hgl-ai build again`, `hgl-ai test again` |
 | A proof failed or its commit status is missing, a landing has no review, a blocker is open; each with its issue | `hgl-ai release override publish REPO COMMIT` |
-| A setting or a label is missing | None: the reason names it |
+| A setting, a label or the file of the landing rules is missing | None: the reason names it |
 | The sync | `hgl-ai release sync REPO`, of the repository that has to go first |
 
 But for `prepare` and `sync`, the commands themselves come with the later pieces. A run that cannot be read is named, the

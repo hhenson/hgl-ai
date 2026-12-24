@@ -9,5 +9,6 @@ consumes = [
   "evt.tester.verdict.v1", "evt.tester.not_run.v1",
   "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2",
   "req.builder.run.v2", "req.forge.read.v1", "forge-read-result.v1", "req.forge.write.v2",
+  "req.coordinator.review.v1", "review-answer.v1", "file.lander.landing.v1",
 ]
 commands = ["release"]

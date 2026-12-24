@@ -3,7 +3,7 @@
 //! unit goes by the list that it has built in. With a program and a file from different
 //! commits the two differ, so they are compared.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use hgl_ai_kit::{
@@ -15,6 +15,22 @@ use crate::list::{self, List};
 
 const MEND: &str = "run `install release` with the program and the list of one commit";
 
+/// The path that `[release] KEY` of the host file names, read anew. `None`: it names none, or
+/// there is no host file. No error shows what a file holds.
+pub(crate) fn named(host_file: Option<&Path>, key: &str) -> Result<Option<PathBuf>> {
+    let Some(file) = host_file else {
+        return Ok(None);
+    };
+    let release: toml::Table = settings::load_from(file, "release")
+        .map_err(|_| anyhow!("the host file cannot be read as TOML"))?;
+    let Some(path) = release.get(key) else {
+        return Ok(None);
+    };
+    let path = path.as_str().and_then(|path| expand(path).ok());
+    let path = path.with_context(|| format!("[release] {key} is not a path"))?;
+    Ok(Some(path))
+}
+
 /// Where the installed list is named: the service's host file. Both are read again at each
 /// check, so what was mended needs no restart to show.
 pub struct Installed(Option<PathBuf>);
@@ -25,22 +41,9 @@ impl Installed {
         Self(host_file)
     }
 
-    /// The path in `[release] list`. No error shows what a file holds.
-    fn path(&self) -> Result<Option<PathBuf>> {
-        let Some(file) = &self.0 else { return Ok(None) };
-        let release: toml::Table = settings::load_from(file, "release")
-            .map_err(|_| anyhow!("the host file cannot be read as TOML"))?;
-        let Some(path) = release.get("list") else {
-            return Ok(None);
-        };
-        let path = path.as_str().context("[release] list is not a path")?;
-        let path = expand(path).map_err(|_| anyhow!("[release] list is not a path"))?;
-        Ok(Some(path))
-    }
-
     /// Whether a list is installed. It is an error unless it is the unit's own.
     fn compared(&self) -> Result<bool> {
-        let Some(path) = self.path()? else {
+        let Some(path) = named(self.0.as_deref(), "list")? else {
             return Ok(false);
         };
         let text = std::fs::read_to_string(path)
