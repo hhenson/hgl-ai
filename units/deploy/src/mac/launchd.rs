@@ -321,14 +321,19 @@ impl<'a> Pair<'a> {
     /// The other slot is the one for the next boot from here on. Then this one ends: a unit
     /// that hands over in its own time, any other before this returns.
     pub(super) fn retire(&self, slot: Slot) -> Result<()> {
-        let plist = std::fs::read(&self.plists[at(slot.other())])?;
-        self.sys.step()?;
-        files::publish(&self.boot, &plist, 0o644)?;
+        self.boots(slot.other())?;
         if self.hands_over {
             self.ask_to_stop(slot)
         } else {
             self.stop(slot)
         }
+    }
+
+    /// launchd starts this slot at the next boot, and no other.
+    pub(super) fn boots(&self, slot: Slot) -> Result<()> {
+        let plist = std::fs::read(&self.plists[at(slot)])?;
+        self.sys.step()?;
+        files::publish(&self.boot, &plist, 0o644)
     }
 
     /// Unload the slot. False if it still works after a while: launchd ends it at the latest
@@ -391,7 +396,7 @@ impl<'a> Pair<'a> {
     }
 
     /// The same without a wait for the end.
-    fn ask_to_stop(&self, slot: Slot) -> Result<()> {
+    pub(super) fn ask_to_stop(&self, slot: Slot) -> Result<()> {
         // No answer in time is no yes. The second request then tells: launchd says of a
         // service that is ending already that it is.
         for _ in 0..2 {

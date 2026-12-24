@@ -232,6 +232,10 @@ pub struct Record {
     pub cancelling: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
+    /// When the helper last said that work goes on in a roll-back, Unix microseconds. The
+    /// time of a helper that fails counts from here. That of the stage does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_us: Option<i64>,
     /// The order whose roll was taken back so that the helper then saw no other process of
     /// the unit than that of the version put back. It says nothing for another order.
     #[serde(default, skip_serializing_if = "Option::is_none")]

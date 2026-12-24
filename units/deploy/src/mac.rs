@@ -268,6 +268,17 @@ fn user_id(sys: &dyn System, name: &str) -> Result<u32> {
     out.stdout.trim().parse().context("invalid UID")
 }
 
+/// The value, or none and the first failure in `failed`.
+fn keep<T>(failed: &mut Option<anyhow::Error>, result: Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(e) => {
+            failed.get_or_insert(e);
+            None
+        }
+    }
+}
+
 /// The unit under the helper's lock, with its journal as it was found.
 struct Unit<'a> {
     place: &'a Place,
@@ -691,108 +702,151 @@ impl<'a> Unit<'a> {
     /// `alone` if only the selected slot is loaded at the end. Its process can be the one from
     /// before the roll, so the agent then needs no new start of it. `pending` if a process
     /// that was told to stop still works: the agent asks again until it has ended.
+    ///
+    /// What has to end is noted before any of it is told to. The two slots then go on
+    /// independently: what fails or takes long in one does not hold up the other.
     fn abandon(&self) -> Result<&'static str> {
-        const PENDING: &str = "pending\n";
         let pair = self.pair()?;
-        // One that was not over: launchd was told to unload this slot. It can still run, and
-        // nothing would start it again.
-        if let Some(slot) = self.ending()?
-            && !self.end(&pair, slot)?
-        {
-            return Ok(PENDING);
-        }
-        let slot = match self.selection()?.1 {
-            Selection::Starting(incoming) => {
-                if !self.end(&pair, incoming)? {
-                    return Ok(PENDING);
-                }
-                self.select("", incoming.other())?;
-                incoming.other()
-            }
+        let selected = self.selection()?.1;
+        let slot = match selected {
+            Selection::Starting(incoming) => incoming.other(),
             // A drain that was cut off. The old process can have ended already, so finish
             // the switch. The new slot starts again below, from the version put back.
-            Selection::Switching(incoming) => {
-                pair.retire(incoming.other())?;
-                self.select("", incoming)?;
-                incoming
-            }
+            Selection::Switching(incoming) => incoming,
             Selection::Active(slot) => slot,
             Selection::Legacy => bail!("bad selection"),
         };
-        let ended = match self.profile.hands_over {
-            true => self.end_rejected(&pair, slot)?,
-            false => self.end(&pair, slot)?,
-        };
-        if !ended {
-            return Ok(PENDING);
+        let other = slot.other();
+        let slots = [slot, other];
+        let mut failed = None;
+
+        let noted = self.ending()?;
+        let mut ending = noted.clone().unwrap_or_default();
+        for at in slots {
+            if ending.contains(&at) {
+                continue;
+            }
+            let goes = match selected {
+                Selection::Starting(_) if at == other => Ok(true),
+                _ if self.profile.hands_over => self.runs_rejected(&pair, at),
+                Selection::Switching(_) if at == other => Ok(true),
+                // Once, and not again while the other one still works.
+                _ => Ok(at == slot && noted.is_none()),
+            };
+            if keep(&mut failed, goes) == Some(true) {
+                ending.push(at);
+            }
         }
-        pair.up(slot)?;
-        // The old slot too, whose drain can be complete: it works on until its end, but not
-        // with the version taken back.
-        if !self.end_rejected(&pair, slot.other())? {
-            return Ok(PENDING);
+        self.note_ending(&ending)?;
+
+        if selected != Selection::Active(slot) {
+            let mut ready = Ok(());
+            if matches!(selected, Selection::Switching(_)) {
+                ready = pair.boots(slot);
+                if ready.is_ok() && !ending.contains(&other) {
+                    // It works on until its end.
+                    ready = pair.ask_to_stop(other);
+                }
+            }
+            // What is in the note goes on from there. Any other failure repeats all this.
+            if keep(&mut failed, ready).is_some() {
+                self.select("", slot)?;
+            }
         }
-        Ok(if pair.idle(slot.other())? {
-            "alone\n"
-        } else {
-            ""
-        })
+        // Neither waits for the end of the other.
+        for at in &ending {
+            keep(&mut failed, pair.ask_to_stop(*at));
+        }
+
+        let mut works = false;
+        for at in slots {
+            if ending.contains(&at) {
+                match keep(&mut failed, self.end(&pair, at)) {
+                    Some(true) => {}
+                    Some(false) => {
+                        works = true;
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+            if at == slot && keep(&mut failed, pair.up(slot)).is_none() {
+                continue;
+            }
+            if ending.contains(&at) {
+                ending.retain(|left| *left != at);
+                self.note_ending(&ending)?;
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None if works => Ok("pending\n"),
+            None if pair.idle(other)? => Ok("alone\n"),
+            None => Ok(""),
+        }
     }
 
     /// Of a unit that hands over: a process of the version taken back has to go, whether the
     /// switch or a crash of the old one started it. One of the version put back has work
-    /// under way. False if it has not ended yet.
-    fn end_rejected(&self, pair: &Pair, slot: Slot) -> Result<bool> {
-        let judged = self.profile.hands_over && self.action == "rollback";
-        if judged && pair.runs_rejected(slot, |pid| self.rejected(pair, pid))? {
-            return self.end(pair, slot);
-        }
-        Ok(true)
+    /// under way.
+    fn runs_rejected(&self, pair: &Pair, slot: Slot) -> Result<bool> {
+        Ok(
+            self.action == "rollback"
+                && pair.runs_rejected(slot, |pid| self.rejected(pair, pid))?,
+        )
     }
 
-    /// Unload a slot, with a note of it until that is done. False if it has not ended yet.
+    /// Unload a slot. False if it has not ended yet.
     fn end(&self, pair: &Pair, slot: Slot) -> Result<bool> {
-        let note = self.state.join("ending");
-        let text = format!("{} {}\n", slot.letter(), self.boot()?);
-        self.publish(&note, text.as_bytes(), 0o600)?;
-        let gone = pair.end(slot, |pid| match self.profile.hands_over {
+        pair.end(slot, |pid| match self.profile.hands_over {
             true => self.rejected(pair, pid),
             // Its stop is its drain, whatever its version.
             false => Ok(Some(false)),
-        })?;
-        if gone {
-            self.sys.step()?;
-            files::remove(&note)?;
-            sync_dir(&self.state)?;
-        }
-        Ok(gone)
+        })
     }
 
-    /// The slot whose end was begun and is not known. After a restart of the host there is
-    /// none: launchd has loaded the selected slot anew, and no other.
-    fn ending(&self) -> Result<Option<Slot>> {
+    /// The slots that have to end and are not known to have ended. launchd was told to unload
+    /// them, or is still to be told, and nothing else starts the selected one again. None
+    /// also after a restart of the host: launchd has then loaded one slot anew, and no other.
+    fn ending(&self) -> Result<Option<Vec<Slot>>> {
         let note = self.state.join("ending");
         if note.symlink_metadata().is_err() {
             return Ok(None);
         }
         let text = text(&note)?;
-        let (slot, boot) = text.trim_end().split_once(' ').context("bad ending")?;
-        if boot != self.boot()? {
+        let mut words = text.split_whitespace();
+        if words.next() != Some(self.boot()?.as_str()) {
             files::remove(&note)?;
             sync_dir(&self.state)?;
             return Ok(None);
         }
-        Ok(Some(Slot::parse(slot).context("bad ending")?))
+        let slots: Option<Vec<_>> = words.map(Slot::parse).collect();
+        Ok(Some(slots.context("bad ending")?))
+    }
+
+    fn note_ending(&self, slots: &[Slot]) -> Result<()> {
+        let note = self.state.join("ending");
+        if !slots.is_empty() {
+            let slots: Vec<_> = slots.iter().map(|slot| slot.letter()).collect();
+            let text = format!("{} {}\n", self.boot()?, slots.join(" "));
+            return self.publish(&note, text.as_bytes(), 0o600);
+        }
+        if note.symlink_metadata().is_ok() {
+            self.sys.step()?;
+            files::remove(&note)?;
+            sync_dir(&self.state)?;
+        }
+        Ok(())
     }
 
     /// Which boot of the host this is.
     fn boot(&self) -> Result<String> {
         let args = ["-n", "kern.bootsessionuuid"];
-        let out = self
-            .sys
-            .run("/usr/sbin/sysctl", &args, Duration::from_secs(30))?;
+        let most = Duration::from_secs(30);
+        let out = self.sys.run("/usr/sbin/sysctl", &args, most)?;
         let id = out.stdout.trim();
-        ensure!(out.ok() && !id.is_empty(), "cannot tell the boot");
+        let word = !id.is_empty() && !id.contains(char::is_whitespace);
+        ensure!(out.ok() && word, "cannot tell the boot");
         Ok(id.into())
     }
 

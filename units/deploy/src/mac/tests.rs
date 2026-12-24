@@ -55,6 +55,7 @@ struct Fake {
     /// The program of each process that got a SIGKILL.
     kills: RefCell<Vec<Vec<u8>>>,
     boots: Cell<u32>,
+    load_fails: Cell<bool>,
 }
 
 impl Fake {
@@ -143,6 +144,7 @@ impl Fake {
                 );
                 (0, text)
             }
+            ["bootstrap", "system", _] if self.load_fails.get() => (5, String::new()),
             ["bootstrap", "system", plist] => {
                 self.load(Path::new(plist));
                 (if self.lost_reply.take() { 5 } else { 0 }, String::new())
@@ -328,6 +330,7 @@ impl Fixture {
             crash_at_stop: Cell::default(),
             kills: RefCell::default(),
             boots: Cell::default(),
+            load_fails: Cell::default(),
         };
         let f = Self {
             place,
@@ -1116,25 +1119,73 @@ fn a_process_of_the_version_put_back_is_never_killed() {
     }
 }
 
-/// A unit that does not hand over drains too, and both its slots start again or end.
+/// A unit that does not hand over drains too. Its slots end independently, before the switch
+/// and in the middle of it, and the selected one starts again once and works on.
 #[test]
 fn an_abandon_goes_on_once_the_work_of_a_service_is_done() {
-    let f = Fixture::service();
-    f.install("two", TWO, ONE);
-    f.ok("start-b");
-    f.ok("rollback");
-    f.sys.working.set(true);
-    assert_eq!(f.ok("abandon"), "pending\n");
-    f.selected("start b");
-    // The new slot has ended, and now the old one works on.
-    f.sys.jobs.borrow_mut().remove(B);
-    assert_eq!(f.ok("abandon"), "pending\n");
-    f.selected("a");
-    assert!(f.sys.active().is_empty());
-    f.sys.finish();
-    assert_eq!(f.ok("abandon"), "alone\n");
-    f.runs(A, "one");
-    f.ok("verify");
+    for (switch, reboot) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = Fixture::service();
+        f.install("two", TWO, ONE);
+        f.ok("start-b");
+        if switch {
+            // Killed right before the old slot was told to stop.
+            f.sys.steps.set(Some(2));
+            f.refused(&["drain"], "killed");
+            f.sys.steps.set(None);
+        }
+        let (letter, label) = if switch { ("b", B) } else { ("a", A) };
+        f.ok("rollback");
+        f.sys.working.set(true);
+        assert_eq!(f.ok("abandon"), "pending\n");
+        f.selected(letter);
+        assert!(f.sys.active().is_empty());
+        if reboot {
+            f.sys.reboot();
+            f.runs(label, "one");
+            f.ok("verify");
+            continue;
+        }
+        f.sys.jobs.borrow_mut().remove(label);
+        assert_eq!(f.ok("abandon"), "pending\n");
+        let pid = f.runs(label, "one");
+        assert_eq!(f.ok("abandon"), "pending\n");
+        f.refused(&["verify"], "not finished");
+        f.sys.finish();
+        assert_eq!(f.ok("abandon"), "alone\n");
+        assert_eq!(f.runs(label, "one"), pid);
+        f.ok("verify");
+    }
+}
+
+/// Both slots run the version taken back. The old one ends, whatever becomes of the other.
+#[test]
+fn trouble_in_the_selected_slot_does_not_keep_rejected_work_in_the_other() {
+    for refused in [false, true] {
+        let f = Fixture::bridge();
+        f.install("two", TWO, ONE);
+        f.ok("start-b");
+        let new = f.newest().unwrap();
+        f.sys.crash(A);
+        f.sys.working.set(true);
+        f.drain(&format!("{new}\n")).unwrap();
+        f.ok("rollback");
+        if refused {
+            f.sys.load_fails.set(true);
+            f.refused(&["abandon"], "cannot load");
+            assert!(f.all().is_empty());
+            f.sys.load_fails.set(false);
+        } else {
+            // The selected slot has a process of the version put back, which works on.
+            f.sys.crash_at_stop.set(true);
+            assert_eq!(f.ok("abandon"), "pending\n");
+            assert_eq!(f.all(), [program("one")]);
+            f.sys.finish();
+        }
+        f.refused(&["verify"], "not finished");
+        assert_eq!(f.ok("abandon"), "alone\n");
+        f.runs(B, "one");
+        f.ok("verify");
+    }
 }
 
 #[test]

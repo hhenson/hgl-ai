@@ -243,6 +243,9 @@ async fn a_roll_back_waits_for_work_that_takes_longer_than_the_health_limit() {
     );
     assert_eq!((asked, state(&f).await.as_str()), (1, "idle"));
     assert_eq!(installed(&f).await, OLD);
+    // The report has the whole of it.
+    let seconds = f.report().await["units"]["builder"]["seconds"]["rollback"].clone();
+    assert!(seconds.as_u64().unwrap() >= 800, "{seconds}");
     running.stop().await.unwrap();
 }
 

@@ -426,7 +426,10 @@ impl Deployer<'_, '_> {
         self.proof.hub.clock().now().timestamp_micros()
     }
     fn in_stage(&self) -> Duration {
-        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        self.spent(self.record.since_us)
+    }
+    fn spent(&self, since_us: i64) -> Duration {
+        let spent = self.now().saturating_sub(since_us).max(0);
         Duration::from_micros(spent as u64)
     }
     fn health_budget(&self) -> Duration {
@@ -1076,10 +1079,14 @@ impl Deployer<'_, '_> {
                 Ok(Settled::Alone) => self.record.alone = Some(self.flight.id().into()),
                 // As long as the work of that process takes. The limit below is for a helper
                 // that fails, and begins again after this.
-                Ok(Settled::Pending) => return self.enter(State::RollingBack).await,
+                Ok(Settled::Pending) => {
+                    self.record.works_us = Some(self.now());
+                    return self.save().await;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot restore the service");
-                    if self.in_stage() < self.health_budget() {
+                    let since = self.record.since_us.max(self.record.works_us.unwrap_or(0));
+                    if self.spent(since) < self.health_budget() {
                         return self.save().await;
                     }
                     return self
