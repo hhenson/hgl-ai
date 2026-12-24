@@ -480,6 +480,7 @@ mod tests {
                 time: std::time::Duration::ZERO,
                 address_limit: false,
                 sockets: false,
+                terminal: false,
                 sdks: vec![],
                 macos_debug: false,
             };
