@@ -153,10 +153,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
   beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
   more jobs than fit in what is free.
-- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
-  more than it reserved goes on, and its new peak counts from the next run.
-- On macOS a step still reserves its limit: the record of its profile holds the two
-  together.
+- The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
+  pool. A step that uses more than it reserved goes on, and its new peak counts from the
+  next run.
 
 The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
 status` shows them as `reserved` and `peak`, the latter with the limit.

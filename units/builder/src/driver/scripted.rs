@@ -2358,7 +2358,7 @@ fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
         ],
     );
     for step in &mut build.recipe.steps {
-        step.memory_per_job_mib = Some(512);
+        step.memory_per_job_mib = None;
     }
     let release = Gate::new();
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
