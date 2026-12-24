@@ -1098,8 +1098,44 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     assert_eq!(git(&["show", ":README/note"]), "mine\n");
     git(&["rm", "--quiet", "--cached", "README/note"]);
 
-    // Nobody stages anything between the checks and the new index.
+    // A file that changes after the checks is given back as it is.
     let added = src.join("added.txt");
+    let late = format!(
+        "echo mine >'{}'\n{}",
+        added.display(),
+        e.tried("add added.txt", "late-edit")
+    );
+    e.at("update-index", &late);
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    e.failed_on_a_lock("late-edit");
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert_eq!(std::fs::read_to_string(&added).unwrap(), "mine\n");
+    let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    assert_eq!(text, conflict);
+    assert_eq!(e.record().merging.unwrap().restoring, None);
+    e.write("added.txt", "theirs\n");
+
+    // One that comes while the files are written stays, and the next step goes on, also
+    // where a model was shown the merge.
+    let both = src.join("both.txt");
+    e.at(
+        "checkout-index",
+        &format!("echo mine >'{}'\n", both.display()),
+    );
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.contains("both.txt already exists"), "{why}");
+    assert_eq!(std::fs::read_to_string(&both).unwrap(), "mine\n");
+    assert!(added.exists() && !e.dir.join("undo").exists());
+    let mut rec = e.record();
+    let merging = rec.merging.as_mut().unwrap();
+    assert!(merging.restoring.is_some());
+    merging.shown = true;
+    write_work(&e.dir, &rec).unwrap();
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: both.txt"), "{why}");
+    e.write("both.txt", &conflict);
+
+    // Nobody stages anything between the checks and the new index.
     let late = format!(
         "echo mine >'{added}'\n{}echo theirs >'{added}'\n",
         e.tried("add added.txt", "late-add"),
@@ -1111,6 +1147,7 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     gone();
     assert_eq!(e.status(), "");
     assert!(!e.git_dir().join("index.lock").exists());
+    assert!(!e.dir.join("undo").exists());
 
     // A run was given the merge, and the role died before it changed anything.
     e.at("merge", &edit);

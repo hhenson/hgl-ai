@@ -192,6 +192,10 @@ pub struct Merging {
     /// that dies in that has the next one go on with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undoing: bool,
+    /// The undo has begun to move files of the merge aside: what each of them held, by its
+    /// path in [`path_key`]'s form. The next step goes on with the undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring: Option<Prints>,
     /// The branch's head when the merge began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -203,6 +207,9 @@ pub struct Merging {
 
 /// See [`Merging::markers`].
 pub type MarkerSizes = BTreeMap<String, BTreeSet<usize>>;
+
+/// What files hold ([`print_of`]), by path.
+pub type Prints = BTreeMap<String, String>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2160,6 +2167,7 @@ impl Trees {
             shown: false,
             accepted: false,
             undoing: false,
+            restoring: None,
             head: Some(head),
             markers: MarkerSizes::new(),
         });
@@ -2274,7 +2282,8 @@ impl Trees {
                         == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
             )
         };
-        if !m.shown || m.undoing || (!m.accepted && untouched()?) {
+        let begun = m.undoing || m.restoring.is_some();
+        if !m.shown || begun || (!m.accepted && untouched()?) {
             self.undo_merge(dir, &mut rec)?;
         }
         Ok(())
@@ -2427,8 +2436,7 @@ impl Trees {
                 .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
             self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
         } else {
-            let base = m.base.clone();
-            self.undo_files(src, &git_dir, &base, &rec.behind)?;
+            self.undo_files(dir, &git_dir, rec)?;
         }
         for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
             match std::fs::remove_file(git_dir.join(f)) {
@@ -2442,11 +2450,18 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// Put back what the merge of `base` onto HEAD changes, and nothing else. A file of it
+    /// Put back what the merge that waits changes, and nothing else. A file of it
     /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
     /// index, is somebody's, and so is one where a file to put back belongs: then nothing is
     /// changed. The index is locked from the first check until the new one is in its place.
-    fn undo_files(&self, src: &Path, git_dir: &Path, base: &str, behind: &Behind) -> Result<()> {
+    /// Nobody can lock the checkout, so each file is moved aside and looked at again before
+    /// it goes ([`Aside`]), and none is written over.
+    fn undo_files(&self, dir: &Path, git_dir: &Path, rec: &mut WorkRecord) -> Result<()> {
+        let src = self.checkout.as_path();
+        let Some(m) = &rec.merging else {
+            return Ok(());
+        };
+        let (base, behind) = (m.base.as_str(), &rec.behind);
         let Some(_index) = MarkedLock::take(git_dir, "index.lock")? else {
             let why = "the index is locked by a running git; the merge of main was not undone";
             return Err(TreeError::Busy(why.into()));
@@ -2468,6 +2483,15 @@ impl Trees {
             }
         }
 
+        let mut aside = Aside::new(src, dir, m.restoring.clone())?;
+        aside.give_back(&touched)?;
+        // Before the tree below: a later change differs from one of the two.
+        aside.prints = Prints::new();
+        for p in &touched {
+            if let Some(print) = print_of(&src.join(os_path(p)))? {
+                aside.prints.insert(path_key(p), print);
+            }
+        }
         let pins: Vec<_> = pins.into_iter().collect();
         let now = self.work_tree_at(src, git_dir, behind, &pins)?;
         tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
@@ -2517,52 +2541,55 @@ impl Trees {
             );
         }
         if !edited.is_empty() {
-            let mut names = Named::default();
-            for p in &edited {
-                names.push(&String::from_utf8_lossy(p));
-            }
-            return Err(TreeError::Invalid(format!(
-                "somebody changed files of a merge of main that the role began, and it was not undone: {names}"
-            )));
+            return Err(not_undone(&edited));
         }
 
         let new = private_index(git_dir, "undo");
-        let undone = staging_copy(git_dir, &new)
-            .and_then(|()| self.put_home(src, &new, &now, &touched, &changed, &home))
-            .and_then(|()| {
-                let index = git_dir.join("index");
-                std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
-            });
+        let undone = (|| -> Result<()> {
+            staging_copy(git_dir, &new)?;
+            self.stage_home(src, &new, &touched, &home)?;
+            let mut restoring = |prints| {
+                if let Some(m) = &mut rec.merging {
+                    m.restoring = prints;
+                }
+                write_work(dir, rec)
+            };
+            restoring(Some(aside.prints.clone()))?;
+            let late = aside.take(&changed)?;
+            if !late.is_empty() {
+                aside.give_back(&touched)?;
+                restoring(None)?;
+                return Err(not_undone(&late));
+            }
+            if let Err(e) = self.write_home(&aside, &new, &now, &changed) {
+                if let Err(kept) = aside.give_back(&touched) {
+                    tracing::warn!("{kept}");
+                }
+                return Err(e);
+            }
+            // Whoever had one open can have written to it until now.
+            aside.discard(&changed)?;
+            aside.give_back(&touched)?;
+            let index = git_dir.join("index");
+            std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
+        })();
         if undone.is_err() {
             let _ = std::fs::remove_file(&new);
         }
         undone
     }
 
-    /// [`Trees::undo_files`] once nothing stands against it: `touched` as HEAD has it (`home`)
-    /// in the private index `index`, path by path, and in the checkout, where the files are
-    /// tree `now` and differ from HEAD in `changed`.
-    fn put_home(
+    /// Set the paths `touched`, and no other, in the private index `index` to what HEAD has
+    /// of them (`home`).
+    fn stage_home(
         &self,
         src: &Path,
         index: &Path,
-        now: &str,
         touched: &BTreeSet<Vec<u8>>,
-        changed: &BTreeSet<Vec<u8>>,
         home: &BTreeMap<Vec<u8>, String>,
     ) -> Result<()> {
-        let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let git = |words: &[&str], paths: &[&Vec<u8>]| -> Result<()> {
-            for chunk in paths.chunks(100) {
-                let mut a: Vec<std::ffi::OsString> =
-                    args(words).into_iter().map(Into::into).collect();
-                a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
-                self.git.run_env(src, a, &env)?;
-            }
-            Ok(())
-        };
         let all: Vec<_> = touched.iter().collect();
-        git(&["update-index", "--force-remove", "--"], &all)?;
+        self.on_paths(src, index, &["update-index", "--force-remove", "--"], &all)?;
         for chunk in home.iter().collect::<Vec<_>>().chunks(100) {
             let mut a: Vec<std::ffi::OsString> = vec!["update-index".into(), "--add".into()];
             for (path, what) in chunk {
@@ -2570,11 +2597,35 @@ impl Trees {
                 entry.push(os_path(path));
                 a.extend(["--cacheinfo".into(), entry]);
             }
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
             self.git.run_env(src, a, &env)?;
         }
+        Ok(())
+    }
+
+    /// Run the git command `words` on `paths` with the private index `index`.
+    fn on_paths(&self, src: &Path, index: &Path, words: &[&str], paths: &[&Vec<u8>]) -> Result<()> {
+        for chunk in paths.chunks(100) {
+            let mut a: Vec<std::ffi::OsString> = args(words).into_iter().map(Into::into).collect();
+            a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+            let env = [("GIT_INDEX_FILE", index.as_os_str())];
+            self.git.run_env(src, a, &env)?;
+        }
+        Ok(())
+    }
+
+    /// Write the files `changed` as `index` has them, once those of tree `now` are aside.
+    fn write_home(
+        &self,
+        aside: &Aside,
+        index: &Path,
+        now: &str,
+        changed: &BTreeSet<Vec<u8>>,
+    ) -> Result<()> {
+        let src = aside.src;
         let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", now])?;
         for p in changed.intersection(&added) {
-            remove_with_parents(src, &os_path(p))?;
+            remove_empty(src, &os_path(p));
         }
         let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", now])?;
         let mut back = vec![];
@@ -2601,7 +2652,14 @@ impl Trees {
             .into_iter()
             .partition(|p| os_path(p).ends_with(".gitattributes"));
         for paths in [first, rest] {
-            git(&["checkout-index", "--quiet", "-f", "-u", "--"], &paths)?;
+            // Without `-f` Git leaves a file that came meanwhile, names it and fails.
+            self.on_paths(src, index, &["checkout-index", "-u", "--"], &paths)
+                .map_err(|e| {
+                    TreeError::Invalid(format!(
+                        "a merge of main that the role began is not wholly undone: {}",
+                        single_line(&e.to_string(), 500)
+                    ))
+                })?;
         }
         Ok(())
     }
@@ -3255,23 +3313,179 @@ fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     ends.map(move |(at, _)| &path[..at])
 }
 
-/// Remove the file at `path`, or a submodule's empty directory, and each directory above it
-/// that is empty then.
-fn remove_with_parents(src: &Path, path: &Path) -> Result<()> {
-    let at = src.join(path);
-    match std::fs::symlink_metadata(&at) {
-        // One that holds anything stays: the merge put nothing in it.
-        Ok(m) if m.is_dir() => drop(std::fs::remove_dir(&at)),
-        Ok(_) => std::fs::remove_file(&at).map_err(|e| TreeError::io(&at, e))?,
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(TreeError::io(&at, e)),
-    }
+/// Remove a submodule's directory at `path` and each directory above it, where it is empty.
+fn remove_empty(src: &Path, path: &Path) {
+    let _ = std::fs::remove_dir(src.join(path));
     for dir in path.ancestors().skip(1) {
         if dir.as_os_str().is_empty() || std::fs::remove_dir(src.join(dir)).is_err() {
             break;
         }
     }
-    Ok(())
+}
+
+/// The refusal to undo a merge that somebody has worked on.
+fn not_undone(edited: &BTreeSet<Vec<u8>>) -> TreeError {
+    let mut names = Named::default();
+    for p in edited {
+        names.push(&String::from_utf8_lossy(p));
+    }
+    TreeError::Invalid(format!(
+        "somebody changed files of a merge of main that the role began, and it was not undone: {names}"
+    ))
+}
+
+/// The print of a directory.
+const DIRECTORY: &str = "directory";
+
+/// What the file at `path` holds, byte for byte, with its kind; `None` where nothing is.
+fn print_of(path: &Path) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let failed = |e| TreeError::io(path, e);
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(failed(e)),
+    };
+    Ok(Some(if meta.is_dir() {
+        DIRECTORY.into()
+    } else if meta.is_symlink() {
+        let to = std::fs::read_link(path).map_err(failed)?;
+        format!("link {:x}", Sha256::digest(to.as_os_str().as_bytes()))
+    } else if meta.is_file() {
+        let runs = meta.permissions().mode() & 0o111 != 0;
+        let Some(hash) = file_hash(path)? else {
+            return Ok(None);
+        };
+        format!("{} {hash}", if runs { "program" } else { "file" })
+    } else {
+        "other".into()
+    }))
+}
+
+/// The files that an undo takes from the checkout `src`, until it is known that each is
+/// still what was checked. They stay on the tree's file system, so that a move is a rename.
+struct Aside<'a> {
+    src: &'a Path,
+    at: PathBuf,
+    prints: Prints,
+}
+
+impl<'a> Aside<'a> {
+    /// That of the tree at `dir`; `begun` is what an undo that did not end had journaled.
+    fn new(src: &'a Path, dir: &Path, begun: Option<Prints>) -> Result<Aside<'a>> {
+        let at = dir.join("undo");
+        if begun.is_none()
+            && let Err(e) = std::fs::remove_dir(&at)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(TreeError::Invalid(format!(
+                "{} keeps files of an earlier undo of a merge, and this one was not undone",
+                at.display()
+            )));
+        }
+        let prints = begun.unwrap_or_default();
+        Ok(Aside { src, at, prints })
+    }
+
+    fn held(&self, path: &[u8]) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        self.at.join(format!("{:x}", Sha256::digest(path)))
+    }
+
+    fn print(&self, path: &[u8]) -> Option<&String> {
+        self.prints.get(&path_key(path))
+    }
+
+    /// Move the files `paths` here. Returns those that are not as their prints say.
+    fn take(&self, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>> {
+        std::fs::create_dir_all(&self.at).map_err(|e| TreeError::io(&self.at, e))?;
+        let mut late = BTreeSet::new();
+        for p in paths {
+            let Some(print) = self.print(p).filter(|print| *print != DIRECTORY) else {
+                continue;
+            };
+            let (from, to) = (self.src.join(os_path(p)), self.held(p));
+            match std::fs::rename(&from, &to) {
+                Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    return Err(TreeError::io(&from, e));
+                }
+                _ => {}
+            }
+            if print_of(&to)?.as_ref() != Some(print) {
+                late.insert(p.clone());
+            }
+        }
+        Ok(late)
+    }
+
+    /// Remove those of `paths` that still are as their prints say.
+    fn discard(&self, paths: &BTreeSet<Vec<u8>>) -> Result<()> {
+        for p in paths {
+            let held = self.held(p);
+            let found = print_of(&held)?;
+            if found.is_some() && found.as_ref() == self.print(p) {
+                std::fs::remove_file(&held).map_err(|e| TreeError::io(&held, e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put what is here of `paths` back where nothing took its place. Else it goes if it is
+    /// as its print says, and stays here if not.
+    fn give_back(&self, paths: &BTreeSet<Vec<u8>>) -> Result<()> {
+        let mut kept = vec![];
+        for p in paths {
+            let held = self.held(p);
+            let Some(found) = print_of(&held)? else {
+                continue;
+            };
+            let to = self.src.join(os_path(p));
+            match put_new(&held, &to) {
+                Ok(()) => continue,
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::AlreadyExists
+                            | ErrorKind::NotADirectory
+                            | ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    return Err(TreeError::io(&to, e));
+                }
+                Err(_) => {}
+            }
+            let same = found != DIRECTORY && print_of(&to)?.as_ref() == Some(&found);
+            if same || self.print(p) == Some(&found) {
+                std::fs::remove_file(&held).map_err(|e| TreeError::io(&held, e))?;
+            } else {
+                let name = single_line(&String::from_utf8_lossy(p), MAX_LABEL);
+                kept.push(format!("{name} is in {}", held.display()));
+            }
+        }
+        if !kept.is_empty() {
+            return Err(TreeError::Invalid(format!(
+                "somebody changed files while a merge of main was undone, and others took their places: {}",
+                kept.join(", ")
+            )));
+        }
+        let _ = std::fs::remove_dir(&self.at);
+        Ok(())
+    }
+}
+
+/// Move `from` to `to`, over nothing.
+fn put_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        return std::fs::rename(from, to);
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
 /// What Git would remove to write `file`, with all that it holds: a directory in its place,

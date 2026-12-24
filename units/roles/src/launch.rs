@@ -350,7 +350,7 @@ impl Run {
         self.ending = Some(json!({"kind":"start-failed","why":why}));
         bail!("{why}");
     }
-    /// Cap ran no adaptor: nobody read the prompt.
+    /// Cap ran no adaptor, or the adaptor no model: no model read the prompt.
     fn not_started(&self) -> bool {
         let ending = self.ending.as_ref();
         ending.is_some_and(|ending| ending["kind"] == "start-failed")
@@ -560,15 +560,26 @@ pub async fn launch(
     let mut cap_result = Value::Null;
     let mut diagnostic = None;
     let (tx, limits) = mpsc::channel(8);
+    let stop = || {
+        // Cap and the command are a new process group. Cap owns reaping
+        // and escalation. Do not return and start git until the run exits.
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+    };
     let marked = std::cell::Cell::new(None);
     let marks = &marked;
     let turn = async {
         let write = async move {
-            // Only the prompt shows a model the merge. Without the mark it gets none.
-            if j.writes() {
-                marks.set(Some(handler.trees.mark_merge(dir, (true, false))?));
-            }
             stdin.write_all(prompt.as_bytes()).await?;
+            stdin.flush().await?;
+            // The adaptor has all of the prompt, and starts no model before its end, which is
+            // when `stdin` closes. Only now can a model be shown the merge.
+            if j.writes() {
+                let mark = handler.trees.mark_merge(dir, (true, false));
+                marks.set(Some(mark.inspect_err(|_| stop())?));
+            }
+            drop(stdin);
             anyhow::Ok(())
         };
         let seat = lines(stdout, |line| run.seat_line(line));
@@ -591,13 +602,6 @@ pub async fn launch(
         });
         tokio::join!(child.wait(), write, seat, cap)
     };
-    let stop = || {
-        // Cap and the command are a new process group. Cap owns reaping
-        // and escalation. Do not return and start git until the run exits.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-    };
     let ((status, written, seat, cap), end) = tokio::select! {
         done=control.beside(turn,limits,out,stop)=>done,
         err=endpoint.serve(handler,bridge.as_ref())=>{stop();child.wait().await?;err?;bail!("listener stopped");}
@@ -609,13 +613,18 @@ pub async fn launch(
     // Reject duplicate cap results before interpreting a single one.
     cap?;
     // A hard limit can truncate the adaptor stream.
-    let code = run.complete_cap(status?.code(), cap_result, diagnostic);
+    let status = status?.code();
+    let ended = run
+        .complete_cap(status, cap_result, diagnostic)
+        .and_then(|code| {
+            seat?;
+            run.validate_adaptor(code)?;
+            Ok(code)
+        });
     if let (true, Some(before)) = (run.not_started(), marked.get()) {
         handler.trees.mark_merge(dir, before)?;
     }
-    let code = code?;
-    seat?;
-    run.validate_adaptor(code)?;
+    let code = ended?;
     // A model can give a result and then exit unsuccessfully.
     if run.result["result_ok"] == true {
         written?;
