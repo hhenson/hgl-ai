@@ -4707,6 +4707,10 @@ mod late;
 mod rejection;
 #[path = "support/saved.rs"]
 mod saved;
+#[path = "support/whole.rs"]
+mod whole;
+#[path = "support/wire_cut.rs"]
+mod wire_cut;
 
 #[tokio::test]
 async fn connected_rejection_cannot_refuse_an_installed_rebuild() {
@@ -7332,10 +7336,14 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
         assert_eq!(done.value["repeated"] == true, repeated);
         assert_eq!(get(&c, "pr.hgl-ai.2410").await, row.value);
     }
-    let missing = ["override", "rebuild", "task.none.1", "--reason", "x"];
-    let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
-    assert_eq!(exit_code_for(&refused), EXIT_FAIL);
-    assert!(refused.to_string().contains("no events for that key"));
+    // The last two are targets of the second version of the request alone.
+    for key in ["task.none.1", "thread.none.1", "timeline.none.1"] {
+        let missing = ["override", "rebuild", key, "--reason", "x"];
+        let refused = command::run(&operator, &args(&missing)).await.unwrap_err();
+        assert_eq!(exit_code_for(&refused), EXIT_FAIL);
+        let why = refused.to_string();
+        assert!(why.contains("no events for that key"), "{why}");
+    }
     service.stop().await.unwrap();
 
     // Nothing below is sent.
@@ -7351,7 +7359,7 @@ async fn an_override_asks_the_service_and_reports_its_one_answer() {
                 "state",
                 "override",
                 "rebuild",
-                "thread.a.1",
+                "thread.a.1.2",
                 "--reason",
                 "y",
             ],

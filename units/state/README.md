@@ -11,7 +11,8 @@ In a control seat's turn a command goes by the turn's relay and reads no host
 file (hgl-ai#3672). The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
-folds one document again. `skip` and `unskip` take a message ID. Without
+folds one document again, or a whole thread or timeline ("Recovery and limits",
+below). `skip` and `unskip` take a message ID. Without
 arguments it lists the ways. The hub takes the request from the operator's
 identity alone. If no answer comes, ask again with the printed ID.
 
@@ -73,7 +74,7 @@ its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
 between the times at which the hub took two events. The index keeps them, so a
 backlog or a replay gives the same figures. Read it with
-`hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
+`hgl-ai state get usual.REPO`. `override.state` does not take this key for
 `rebuild`: a full read folds it again.
 
 `doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
@@ -87,10 +88,15 @@ The text says where it was rolled, and gives each roll-back with its reason. A c
 Read it with `hgl-ai state get day.2026-12-22`.
 A day that began more than 14 days ago is left as it is: a rebuild refuses it
 and says why, and a full read does not write it again. Only a missing document, or
-a later event of that day, is still written. `override.state.v1` does not take a
+a later event of that day, is still written. `override.state` does not take a
 day's key for `rebuild` yet, so for now the command refuses every day. That is a
 follow-up in a contracts change of its own. Until then a full read folds the
 newer days again.
+
+An issue text, comment, review or finding whose event has `wire_cut` was too
+large for one message (hgl-ai#3080). The thread then has a fixed sentence as its
+`body` and the mark `wire_cut`, and nothing of the text, also not from before the
+edit. The next whole body removes both.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
@@ -133,8 +139,12 @@ Recovery can publish an older start late. State compares distinct stored
 start stamps from one tester first, then matching run starts in EVT order.
 A newer active verdict settles an earlier stop even while publication of
 the verdict replaced by the stopped attempt is pending.
-Tester omits the retry link on `again`. If the starts cannot distinguish
-the runs, state favors the unlinked stop over a fresh stop, then uses EVT
+A result with `retry_of` is an attempt of its own (hgl-ai#2887). It takes the
+place of the run it names, whichever of the two arrives first, also in a pull
+request's gate wait. In a chain of retries the last one stands, in any order.
+`gate_replaced` does not list a retried run. A tester that
+omits the link on `again` is still read: if the starts cannot distinguish
+the runs, state favors the stop of `again` over a fresh stop, then uses EVT
 order for stops of the same kind.
 
 Named and custom tests need a matching admitted test note. After a fresh
@@ -261,7 +271,19 @@ successor completes that decision before publishing newer rows. A
 transport failure leaves the decision pending until it can be saved.
 Redelivery returns the saved outcome even when the target has moved on.
 
-Rebuild refuses before replacing the target
+`rebuild thread.REPO.N` and `rebuild timeline.REPO.N` restore every part from one
+fold (hgl-ai#2651). A key with a part number is refused, since where a part ends
+depends on all the text before it. Later parts are written first and the bare key
+last; a part that is no longer needed is withdrawn. A rebuild that was cut short
+folds again and writes what still differs. If another writer took over, it
+starts again. An expired timeline is refused with the words of `state get`.
+In the record, `before` and `after` list the stored parts and hold no text: `key`,
+`revision`, `bytes` and `sha256` of the value as compact JSON, `withdrawn`, and
+for a timeline the number of its `rows`. `before` is from before the first write,
+also after a retry. A missing part is not in the list. If `after` has fewer rows
+than `before`, a part of the index is lost.
+
+For the other targets rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
