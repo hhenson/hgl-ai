@@ -25,6 +25,7 @@ mod closing;
 mod landing;
 mod routing;
 mod step;
+mod triage;
 use closing::Lands;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
@@ -825,6 +826,8 @@ impl Dispatch {
                         "evt.rules.changed",
                         "evt.coordinator.decision",
                         "evt.bridge.account",
+                        "evt.bridge.note",
+                        "evt.scheduler.tick",
                     ],
                 ]
                 .concat(),
@@ -1922,6 +1925,7 @@ impl Dispatch {
         if m.env.kind == "evt.bridge.turn" {
             allowance::ran_out(hub, &m.body).await?;
         }
+        Box::pin(self.triage(hub, m)).await?;
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -2530,6 +2534,7 @@ impl Unit for Dispatch {
         let hub = ctx.hub.as_ref();
         let documents = self.seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
+        let triage = triage::check(hub, rules.as_ref().ok()).await;
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -2563,6 +2568,7 @@ impl Unit for Dispatch {
             documents,
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
+            triage,
         ]
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
