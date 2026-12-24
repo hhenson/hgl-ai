@@ -23,8 +23,9 @@ pub const FIND: &str = "req.forge.find";
 /// A write on the forge. The bridge takes only a new issue of the task's repository from a
 /// worker. Triage has [`WRITES`], and no other control seat has one.
 pub const WRITE: &str = "req.forge.write";
-/// What a worker may send. It reads and lists nothing.
-const WORKER: [&str; 2] = [FIND, WRITE];
+/// What a worker may send. It reads and lists nothing. The builder and the tester give it
+/// the logs of its own task alone (hgl-ai#4334).
+const WORKER: [&str; 4] = ["req.builder.log", "req.tester.log", FIND, WRITE];
 /// What every control seat may send. The architect's turn for a layer's lines may send
 /// [`WRITE`] too, as [`crate::lines::proposal`] has it.
 const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
@@ -75,8 +76,8 @@ fn refusal(
     if !control {
         return (!WORKER.contains(&kind)).then(|| {
             format!(
-                "the role {role} may not send {kind}: a worker's relay is for `hgl-ai issues find` \
-                 and `hgl-ai issue new`"
+                "the role {role} may not send {kind}: a worker's relay is for `hgl-ai build log`, \
+                 `hgl-ai test log`, `hgl-ai issues find` and `hgl-ai issue new`"
             )
         });
     }
@@ -283,18 +284,26 @@ mod tests {
             }
             assert!(refusal(true, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
         }
-        // A worker passes the two of the forge, whatever its role is called.
-        for role in ["implementor", "reviewer", "pin-updater", "controller"] {
+        // A worker passes the two logs and the two of the forge, whatever its role is called.
+        for role in [
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater",
+            "controller",
+        ] {
             for operation in ["read", "list"] {
                 let got = refusal(false, role, "demo", operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
-            for kind in ["req.forge.find", "req.forge.write"] {
+            for kind in [LOG, "req.tester.log", FIND, WRITE] {
                 assert_eq!(refused(false, role, kind), None);
             }
             for kind in only_controller.into_iter().chain([
-                LOG,
-                "req.tester.log",
+                "req.builder.log.v1",
+                "req.tester.log.v1",
+                "req.tester.run",
                 "req.forge.read",
                 "req.forge.write.v1",
                 "req.builder.run",
