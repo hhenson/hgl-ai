@@ -23,7 +23,7 @@ pub(crate) struct Channel<'a> {
     pub password_file: Option<&'a str>,
 }
 
-/// Subject the first line of the title; text body the title and the link. `tls = "none"` only to a
+/// Subject the first line of the title; text body the text and the link. `tls = "none"` only to a
 /// loopback relay.
 pub(crate) async fn send(
     c: &Channel<'_>,
@@ -79,7 +79,7 @@ fn message(from: &str, to: &[String], n: &Notification) -> Result<Message, Strin
     for t in to {
         b = b.to(t.parse().map_err(|e| format!("to {t:?}: {e}"))?);
     }
-    b.body(format!("{}\n\n{}\n", n.title, n.link))
+    b.body(format!("{}\n\n{}\n", n.text(), n.link))
         .map_err(|e| chain(&e))
 }
 
