@@ -1,0 +1,160 @@
+//! A saved document of the lander that cannot be read (hgl-ai#4478): it keeps the old
+//! value, rebuilds the document and goes on.
+use super::follow::{merged, recorded, told};
+use super::repository::with_text;
+use super::skip::{COMMAND, SKIPPED, astray, shown, skip};
+use super::*;
+
+const BYHAND: &str = "doc.lander.byhand.demo";
+
+/// Write this value over a saved document.
+async fn spoil(fleet: &Fleet, name: &str, value: &Value) -> Result<()> {
+    let own = fleet.hub("lander");
+    let doc = own.doc_get(name).await?.unwrap();
+    own.doc_update(name, value.clone(), doc.revision).await?;
+    Ok(())
+}
+
+/// The old value is kept whole, and the health check names the document.
+async fn rebuilt(fleet: &Fleet, name: &str, old: &Value) -> Result<()> {
+    let own = fleet.hub("lander");
+    let of = name.strip_prefix("doc.lander.").unwrap();
+    let prefix = format!("doc.lander.unread.{of}.");
+    let kept = own.doc_keys(&prefix).await?;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(&own.doc_get(&kept[0]).await?.unwrap().value, old);
+    let shown = health(fleet).await?;
+    assert!(shown.contains(&kept[0]), "{shown}");
+    Ok(())
+}
+
+/// The place after this merge is saved.
+fn passed(hub: &MemoryHub, merge: &str) -> bool {
+    let last = hub.writes().into_iter().rfind(|w| w.name == BYHAND);
+    last.is_some_and(|w| w.value["mains"][0] == merge || w.value["mains"][1] == merge)
+}
+
+#[tokio::test]
+async fn a_change_lands_after_the_evidence_head_could_not_be_read() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let facts = fleet.facts().await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    fleet.publish(&facts).await?;
+    running.wait(|s| s.handled.len() >= facts.len()).await;
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let doc = fleet.hub("lander").doc_get(EVIDENCE).await?.unwrap();
+    let mut old = doc.value;
+    old["pages"] = json!("unreadable");
+    spoil(&fleet, EVIDENCE, &old).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    rebuilt(&fleet, EVIDENCE, &old).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
+    let merge = stated(&hub, LANDED)[0].body["merge"]["merge_commit"].clone();
+    assert_eq!(fleet.on(MAIN).await?, merge);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_lands_with_evidence_from_after_its_visit_was_lost() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let old = json!({"seen":{"34":{"visit":1}}});
+    spoil(&fleet, VISITS, &old).await?;
+    let facts = fleet.facts().await?;
+    let at = facts.iter().position(|m| m.env.kind == "evt.bridge.turn");
+    let (first, rest) = facts.split_at(at.unwrap());
+    fleet.publish(first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // A review counts only after the visit is noted.
+    let noted = |hub: &MemoryHub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+        last.is_some_and(|w| w.value["seen"]["34"]["told"].is_u64())
+    };
+    retried(&fleet, &lander, &hub, &idle, noted).await;
+    rebuilt(&fleet, VISITS, &old).await?;
+    fleet.publish(rest).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn merges_by_hand_are_read_again_from_the_start_and_recorded_once() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let (ws, s) = (&fleet.rig.primary, fleet.rig.staged.clone());
+    let first = merged(&fleet, &s.main, &s.head).await?;
+    told(&fleet, "pr-34", 34, &s.head, &first).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| passed(hub, &first)).await;
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+
+    let old = json!({"made":"unreadable","through":7});
+    spoil(&fleet, BYHAND, &old).await?;
+    let head = with_text(ws, &first, "docs/b", "3\n").await?;
+    let second = merged(&fleet, &first, &head).await?;
+    told(&fleet, "pr-35", 35, &head, &second).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| passed(hub, &second)).await;
+    assert_eq!(recorded(&hub), [34, 35]);
+    rebuilt(&fleet, BYHAND, &old).await?;
+    running.stop().await?;
+    Ok(())
+}
+
+/// The lander stands at both events again, as the place of the merges is lost too.
+#[tokio::test]
+async fn a_lost_row_of_the_skipped_merges_is_asked_for_again_and_the_other_stays() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let s = fleet.rig.staged.clone();
+    astray(&fleet).await?;
+    told(&fleet, "pr-37", 37, &"c".repeat(40), &"b".repeat(40)).await?;
+    let merge = merged(&fleet, &s.main, &s.head).await?;
+    told(&fleet, "pr-34", 34, &s.head, &merge).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        shown(&fleet, &idle, COMMAND).await?;
+        for (id, pr, event) in [("skip-1", 36, "pr-36"), ("skip-2", 37, "pr-37")] {
+            let reply = skip(&fleet, id, pr, event).await?;
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+        }
+        hub.until(|hub| passed(hub, &merge)).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+
+    let mut old = fleet.hub("lander").doc_get(SKIPPED).await?.unwrap().value;
+    old["events"][0]["pr"] = json!("36");
+    spoil(&fleet, SKIPPED, &old).await?;
+    spoil(&fleet, BYHAND, &json!(null)).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        shown(&fleet, &idle, COMMAND).await?;
+        rebuilt(&fleet, SKIPPED, &old).await?;
+        let reply = skip(&fleet, "skip-3", 36, "pr-36").await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        hub.until(|hub| passed(hub, &merge)).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(recorded(&hub), [34]);
+    running.stop().await?;
+    Ok(())
+}

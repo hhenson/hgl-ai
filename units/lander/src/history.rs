@@ -11,6 +11,7 @@ use crate::{
     evidence::Target,
     loss::{self, Lost, Turns},
     risk::{Issues, short},
+    unread,
     visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
@@ -23,6 +24,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 mod index;
+mod mend;
 use index::{Changes, Index, Lately, Old, Ref, WIDE};
 
 const HEAD: &str = "doc.lander.evidence";
@@ -212,6 +214,9 @@ struct Head {
     /// All that this one's EVT held is lost to this copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<Before>,
+    /// When it was made anew for one that could not be read (`mend.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuilt: Option<Time>,
 }
 
 impl Head {
@@ -226,6 +231,7 @@ impl Head {
             indexed: 0,
             seats: None,
             before: None,
+            rebuilt: None,
         }
     }
 
@@ -233,9 +239,9 @@ impl Head {
         serde_json::from_value(value).context("invalid evidence head")
     }
 
-    /// One that follows another has what was saved before the loss.
+    /// One that follows another, or was made anew, has what was saved before the loss.
     fn lacks_seats(&self) -> bool {
-        self.seats.is_none() && self.before.is_none()
+        self.seats.is_none() && self.before.is_none() && self.rebuilt.is_none()
     }
 
     /// When the bridge's stream was made, if that was saved before every loss.
@@ -358,6 +364,8 @@ pub struct History {
     page: Vec<Value>,
     /// Earlier pages read lately.
     read: Lately<Arc<BTreeMap<u64, Message>>>,
+    /// Why and how the head was made anew for this one.
+    mended: Option<String>,
 }
 
 fn row(m: &Message) -> Value {
@@ -393,17 +401,23 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
 impl History {
     /// [Self::load] at the start of the lander. It begins the copy, also where
     /// EVT was made again: the old one is kept beside it, and none of its
-    /// facts and places is in the new one.
+    /// facts and places is in the new one. A copy that cannot be read is made anew.
     pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
         let written = match hub.doc_get(HEAD).await? {
             None => {
+                if !hub.doc_keys(PAGES).await?.is_empty() {
+                    // Only its head is lost.
+                    return Self::reload(hub).await;
+                }
                 let made = evt_made(hub.as_ref()).await?;
                 let mut head = Head::new(made);
                 head.seats = seats(hub.as_ref(), made).await;
                 hub.doc_create(HEAD, json!(head)).await
             }
             Some(saved) => {
-                let old = Head::read(saved.value.clone())?;
+                let Ok(old) = Head::read(saved.value.clone()) else {
+                    return Self::reload(hub).await;
+                };
                 let next = match evt_made(hub.as_ref()).await {
                     Ok(made) if made != old.made => {
                         keep(hub.as_ref(), old.made, saved.value).await?;
@@ -427,9 +441,31 @@ impl History {
         };
         match written {
             // Another instance was first.
-            Ok(_) | Err(HubError::Conflict { .. }) => Self::load(hub).await,
+            Ok(_) | Err(HubError::Conflict { .. }) => Self::reload(hub).await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// [Self::load], where a head or a page of it that cannot be read is made anew first.
+    pub async fn reload(hub: Arc<dyn Hub>) -> Result<Self> {
+        let why = match Self::load(hub.clone()).await {
+            Err(why) if unread::is_unreadable(&why) => why,
+            loaded => return loaded,
+        };
+        let mended = match Box::pin(mend::mend(&hub, &why)).await {
+            Ok(how) => Some(how),
+            // Another instance was first.
+            Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
+            Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
+        };
+        let mut history = Self::load(hub).await?;
+        history.mended = mended;
+        Ok(history)
+    }
+
+    /// The document that was made anew for this one, and what the health check says of it.
+    pub(crate) fn mended(&self) -> Option<(&'static str, &str)> {
+        self.mended.as_deref().map(|how| (HEAD, how))
     }
 
     /// A page is written before the head that counts it. A row the head does
@@ -472,6 +508,7 @@ impl History {
             page_revision,
             page,
             read: Lately::new(KEPT),
+            mended: None,
         })
     }
 

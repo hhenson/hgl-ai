@@ -177,7 +177,7 @@ impl Lander {
             return Err(why);
         };
         if ov.way == SKIP_MERGE {
-            let done = follow::skipped_by(self.hub.as_ref(), repo, &req.env.id).await;
+            let done = follow::skipped_by(self.hub.as_ref(), repo, &req.env.id, &self.mended).await;
             return match done {
                 Ok(Some(skip)) => Ok(Some(set_aside(repo, &skip))),
                 Err(e) if lease_lost(&e) => Ok(None),
@@ -241,7 +241,8 @@ impl Lander {
         let done = {
             // No look runs beside it.
             let _slot = r.slot.lock().await;
-            let skip = follow::skip(self.hub.as_ref(), &remotes, &file, repo, by, named);
+            let hub = self.hub.as_ref();
+            let skip = follow::skip(hub, &remotes, &file, repo, by, named, &self.mended);
             Box::pin(skip).await
         };
         match done {

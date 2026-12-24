@@ -2,11 +2,11 @@
 //! when the lander first saw it (#2962). A branch that left a commit and came
 //! back is at another visit, even where no event says so. Evidence counts for
 //! a visit only if the hub stored it after that place.
-use crate::queue;
-use anyhow::{Context, Result};
+use crate::{queue, unread};
+use anyhow::Result;
 use hgl_ai_kit::{Hub, HubError, Message, Revision, Time, hub::StreamState};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -31,26 +31,72 @@ pub struct Visits {
     hub: Arc<dyn Hub>,
     name: String,
     seen: BTreeMap<u64, Seen>,
+    /// The EVT tail when rows were lost. Until the lander has looked at every pull request
+    /// told of by then, one without a row can have had an earlier visit.
+    unsure: Option<u64>,
     revision: Option<Revision>,
+    /// What the health check says of a document that was rebuilt.
+    mended: Option<String>,
+}
+
+/// The document's rows and its `unsure`. `None`: a part of it cannot be read.
+fn whole(value: &Value) -> Option<(BTreeMap<u64, Seen>, Option<u64>)> {
+    let seen = serde_json::from_value(value["seen"].clone()).ok()?;
+    let unsure = serde_json::from_value(value["unsure"].clone()).ok()?;
+    Some((seen, unsure))
 }
 
 impl Visits {
+    /// Of a document that cannot be read, the rows that can stay. The others are noted anew,
+    /// each as a visit that is not the first.
     pub async fn load(hub: Arc<dyn Hub>, repo: &str) -> Result<Self> {
         let name = format!("doc.lander.visits.{}", queue::token(repo)?);
         let doc = hub.doc_get(&name).await?;
-        let (seen, revision) = match doc {
-            Some(d) => (
-                serde_json::from_value(d.value["seen"].clone()).context("invalid visits")?,
-                Some(d.revision),
-            ),
-            None => (BTreeMap::new(), None),
-        };
-        Ok(Self {
+        let mut visits = Self {
             hub,
             name,
-            seen,
-            revision,
-        })
+            seen: BTreeMap::new(),
+            unsure: None,
+            revision: doc.as_ref().map(|d| d.revision),
+            mended: None,
+        };
+        let Some(doc) = doc else {
+            return Ok(visits);
+        };
+        if let Some((seen, unsure)) = whole(&doc.value) {
+            (visits.seen, visits.unsure) = (seen, unsure);
+            return Ok(visits);
+        }
+        let kept = unread::keep(visits.hub.as_ref(), &doc).await?;
+        visits.unsure = Some(visits.evt().await?.last);
+        let rows = doc.value["seen"].as_object().into_iter().flatten();
+        let seen: BTreeMap<u64, Seen> = rows
+            .filter_map(|(pr, row)| {
+                Some((pr.parse().ok()?, serde_json::from_value(row.clone()).ok()?))
+            })
+            .collect();
+        visits.mended = Some(format!(
+            "invalid visits: {} rows stay, the others are noted anew, and evidence from before \
+             that no longer counts for those pull requests. The old value is in {kept}",
+            seen.len()
+        ));
+        visits.save(seen).await?;
+        Ok(visits)
+    }
+
+    /// The document that [Self::load] rebuilt, and what the health check says of it.
+    pub(crate) fn mended(&self) -> Option<(&str, &str)> {
+        Some((self.name.as_str(), self.mended.as_deref()?))
+    }
+
+    /// Each open pull request that EVT told of up to `through` has its visit now. One that
+    /// comes later is new.
+    pub async fn sure(&mut self, through: u64) -> Result<()> {
+        if self.unsure.is_some_and(|at| at <= through) {
+            self.unsure = None;
+            self.save(self.seen.clone()).await?;
+        }
+        Ok(())
     }
 
     /// The EVT of now: when it was made, and its last place.
@@ -75,7 +121,8 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
-        let first = old.map_or(!self.seen.contains_key(&pr), |old| old.first);
+        let new = self.unsure.is_none() && !self.seen.contains_key(&pr);
+        let first = old.map_or(new, |old| old.first);
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
@@ -115,7 +162,10 @@ impl Visits {
 
     /// An error can hide a write that was stored: load again after one.
     async fn save(&mut self, seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
-        let value = json!({"seen": seen});
+        let mut value = json!({"seen": seen});
+        if let Some(at) = self.unsure {
+            value["unsure"] = json!(at);
+        }
         let revision = match self.revision {
             Some(r) => self.hub.doc_update(&self.name, value, r).await?,
             None => self.hub.doc_create(&self.name, value).await?,

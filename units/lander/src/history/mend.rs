@@ -1,0 +1,390 @@
+//! A head that cannot be read, or that names a page that cannot, is made anew from the
+//! pages and EVT (hgl-ai#4478). A place that neither shows is missing: nothing is taken for
+//! read that cannot be shown.
+use super::*;
+use crate::unread;
+use hgl_ai_kit::EventStep;
+use serde::de::DeserializeOwned;
+
+/// The size of the pages written here, as `figures.page_bytes` has it by default.
+const PAGE_BYTES: usize = 128 << 10;
+/// The most ranges that the new head names. More of them make the oldest one, and the
+/// facts between those are given up.
+const RANGES: usize = 4096;
+/// After [ENDED]: the pages that a rebuilt copy does not rest on.
+const LEFT: &str = "pages-";
+
+/// What the kept heads of earlier copies say.
+struct Earlier {
+    /// The pages that they name, also by their index.
+    named: BTreeSet<String>,
+    /// Each of them could be read whole.
+    sure: bool,
+    /// The last copy that ended with its EVT.
+    before: Option<Before>,
+}
+
+struct Page {
+    id: String,
+    facts: Vec<Message>,
+    /// Each of its rows is among `facts`.
+    whole: bool,
+}
+
+/// EVT as the hub has it now.
+struct Evt {
+    tail: u64,
+    /// Each fact, and each event at a place that a page shows.
+    events: BTreeMap<u64, Message>,
+    gaps: Vec<(u64, u64)>,
+    /// Places of events that the kit cannot read.
+    unread: Vec<(u64, u64)>,
+}
+
+impl Evt {
+    /// Whether nothing in EVT speaks against this row of a page.
+    fn allows(&self, m: &Message) -> bool {
+        let seq = m.place.seq;
+        match self.events.get(&seq) {
+            Some(there) => there == m,
+            None => self.gaps.iter().any(|(a, b)| (*a..=*b).contains(&seq)),
+        }
+    }
+
+    fn has(&self, m: &Message) -> bool {
+        self.events.get(&m.place.seq) == Some(m)
+    }
+}
+
+fn part<T: DeserializeOwned>(value: &Value, key: &str) -> Option<T> {
+    serde_json::from_value(value.get(key)?.clone()).ok()
+}
+
+async fn earlier(hub: &Arc<dyn Hub>) -> Result<Earlier> {
+    let mut index = Index::new(hub.clone(), WIDE);
+    let mut found = Earlier {
+        named: BTreeSet::new(),
+        sure: true,
+        before: None,
+    };
+    for name in hub.doc_keys(ENDED).await? {
+        let value = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc.value,
+            Ok(None) => continue,
+            Err(HubError::Invalid(_)) => Value::Null,
+            Err(e) => return Err(e.into()),
+        };
+        let made = part(&value, "made");
+        if made.is_some() || !name[ENDED.len()..].starts_with(LEFT) {
+            found.before = Some(Before {
+                made: made.unwrap_or(Time::UNIX_EPOCH),
+                through: part(&value, "through").unwrap_or(0),
+            });
+        }
+        match part::<Vec<String>>(&value, "pages") {
+            Some(pages) => found.named.extend(pages),
+            None => found.sure = false,
+        }
+        if value.get("root").is_none_or(Value::is_null) {
+            continue;
+        }
+        let Some(root) = part::<Ref>(&value, "root") else {
+            found.sure = false;
+            continue;
+        };
+        match index.under(Some(&root), FACT).await {
+            Ok(rows) => {
+                for (_, page) in rows {
+                    match page.as_str() {
+                        Some(page) => _ = found.named.insert(page.into()),
+                        None => found.sure = false,
+                    }
+                }
+            }
+            Err(e) if unread::is_unreadable(&e) => found.sure = false,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+/// Every page that no earlier copy names, with the rows that can be read.
+async fn pages(hub: &dyn Hub, not: &BTreeSet<String>) -> Result<Vec<Page>> {
+    let mut found = Vec::new();
+    for name in hub.doc_keys(PAGES).await? {
+        let id = &name[PAGES.len()..];
+        if not.contains(id) {
+            continue;
+        }
+        let value = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc.value,
+            Ok(None) => continue,
+            Err(HubError::Invalid(_)) => Value::Null,
+            Err(e) => return Err(e.into()),
+        };
+        let rows = value["facts"].as_array();
+        let facts: Vec<_> = rows
+            .into_iter()
+            .flatten()
+            .filter_map(|row| fact(row).ok())
+            .collect();
+        found.push(Page {
+            id: id.into(),
+            whole: rows.is_some_and(|rows| rows.len() == facts.len()),
+            facts,
+        });
+    }
+    Ok(found)
+}
+
+/// Read EVT from its first kept place to its tail. `shown`: the places of the pages.
+async fn read(hub: &dyn Hub, shown: &BTreeSet<u64>) -> Result<Evt> {
+    let tail = hub.events_tail().await?;
+    let mut evt = Evt {
+        tail: tail.seq,
+        events: BTreeMap::new(),
+        gaps: Vec::new(),
+        unread: Vec::new(),
+    };
+    let all = ["evt.>".to_owned()];
+    let mut at = Place::new(hub::EVENTS, 0);
+    loop {
+        let step = hub.event_next(&all, &at, &tail).await?;
+        let Some(place) = step.place().cloned() else {
+            return Ok(evt);
+        };
+        match step {
+            EventStep::Event(m) if is_fact(&m) || shown.contains(&place.seq) => {
+                evt.events.insert(place.seq, *m);
+            }
+            EventStep::Gap { first, last } => evt.gaps.push((first.seq, last.seq)),
+            EventStep::Unread(_) => evt.unread.push((place.seq, place.seq)),
+            _ => {}
+        }
+        at = place;
+    }
+}
+
+/// These ranges without the places in `shown`.
+fn holes(ranges: &[(u64, u64)], shown: &BTreeMap<u64, Message>) -> Vec<(u64, u64)> {
+    let mut left = Vec::new();
+    for &(a, b) in ranges {
+        let mut next = a;
+        for (&seq, _) in shown.range(a..=b) {
+            if next < seq {
+                left.push((next, seq - 1));
+            }
+            next = seq + 1;
+        }
+        if next <= b {
+            left.push((next, b));
+        }
+    }
+    left
+}
+
+/// The ranges in order, each place in one of them, and at most `most`.
+fn joined(mut ranges: Vec<(u64, u64)>, most: usize) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut all: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in ranges {
+        match all.last_mut() {
+            Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+            _ => all.push((a, b)),
+        }
+    }
+    if all.len() > most {
+        let end = all.len() - most;
+        let first = (all[0].0, all[end].1);
+        all.splice(..=end, [first]);
+    }
+    all
+}
+
+/// Write these facts into new pages. Returns their ids.
+async fn write_pages(hub: &dyn Hub, facts: Vec<&Message>) -> Result<Vec<String>> {
+    let mut parts: Vec<Vec<Value>> = Vec::new();
+    let mut size = 0;
+    for m in facts {
+        let row = row(m);
+        let more = serde_json::to_vec(&row)?.len() + 1;
+        match parts.last_mut() {
+            Some(part) if size + more <= PAGE_BYTES => {
+                part.push(row);
+                size += more;
+            }
+            _ => {
+                parts.push(vec![row]);
+                size = more;
+            }
+        }
+    }
+    let mut ids = Vec::new();
+    for rows in parts {
+        let id = hub::new_id();
+        let name = format!("{PAGES}{id}");
+        hub.doc_create(&name, json!({"facts": rows})).await?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Keep the names of pages that the new copy does not rest on, so that none of them
+/// counts later. `ended`: the copy that they are of, where its EVT is not shown to be
+/// this one.
+async fn leave(hub: &dyn Hub, pages: &[Page], ended: Option<Before>) -> Result<()> {
+    if pages.is_empty() && ended.is_none() {
+        return Ok(());
+    }
+    let ids: Vec<_> = pages.iter().map(|page| page.id.as_str()).collect();
+    let mut value = json!({"pages": ids});
+    if let Some(ended) = ended {
+        value["made"] = json!(ended.made);
+        value["through"] = json!(ended.through);
+    }
+    let digest = format!("{:x}", Sha256::digest(value.to_string()));
+    let name = format!("{ENDED}{LEFT}{}", &digest[..16]);
+    match hub.doc_create(&name, value).await {
+        // Its name is of its content: an interrupted repair wrote it.
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Write a new head for the one that [History::load] refused for this reason. Returns
+/// what the health check says of it. A [HubError::Conflict]: another instance was first.
+pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error) -> Result<String> {
+    let saved = hub.doc_get(HEAD).await?;
+    let kept = match &saved {
+        Some(doc) => format!(
+            "the old head is in {}",
+            unread::keep(hub.as_ref(), doc).await?
+        ),
+        None => "the old head is gone".into(),
+    };
+    let raw = saved.as_ref().map_or(Value::Null, |doc| doc.value.clone());
+    let now = evt_made(hub.as_ref()).await?;
+    let made = part::<Time>(&raw, "made");
+    let Earlier {
+        named,
+        sure,
+        before: ended,
+    } = earlier(hub).await?;
+    // Only then is a page known to be of this EVT.
+    let sure = sure && made == Some(now);
+    let own = part::<Before>(&raw, "before");
+    let before = own.or(ended);
+
+    let mut pages = pages(hub.as_ref(), &named).await?;
+    if before.is_some() {
+        // No head names the page of a reader that lost, so it can be of an EVT that is
+        // gone. Envelopes carry whole seconds.
+        for page in &mut pages {
+            let all = page.facts.len();
+            let of_now = |m: &Message| m.env.time.timestamp() >= now.timestamp();
+            page.facts.retain(of_now);
+            page.whole &= page.facts.len() == all;
+        }
+    }
+    let rows = || pages.iter().flat_map(|page| &page.facts);
+    let shown = rows().map(|m| m.place.seq).collect();
+    let evt = read(hub.as_ref(), &shown).await?;
+    same_evt(hub.as_ref(), now).await?;
+
+    // Without its time EVT is the same one only if the pages show it.
+    let same = rows().any(|m| evt.has(m)) && rows().all(|m| evt.allows(m));
+    let follows = made.map_or(!same, |made| made != now);
+
+    let facts = evt.events.iter().filter(|(_, m)| is_fact(m));
+    let mut found: BTreeMap<u64, Message> = facts.map(|(seq, m)| (*seq, m.clone())).collect();
+    let mut lost = evt.unread.clone();
+    if sure {
+        for m in rows().filter(|m| evt.allows(m)) {
+            let seq = m.place.seq;
+            if found.get(&seq).is_some_and(|other| other != m) {
+                // EVT no longer says which of the two it was.
+                lost.push((seq, seq));
+            } else {
+                found.insert(seq, m.clone());
+            }
+        }
+    }
+    lost.extend(holes(&evt.gaps, &found));
+    let old_missing = part::<Vec<(u64, u64)>>(&raw, "missing");
+    if !follows {
+        let old = old_missing.iter().flatten();
+        let old = old.map(|&(a, b)| (a.max(1), b.min(evt.tail)));
+        lost.extend(old.filter(|(a, b)| a <= b));
+    }
+
+    // It is never read anew: a new time would be a false proof.
+    let seats = part::<Seats>(&raw, "seats").filter(|_| own == before);
+    let mut head = if follows {
+        let old = Head {
+            through: part(&raw, "through").unwrap_or(0),
+            seats: seats.filter(|_| old_missing.is_some()),
+            missing: old_missing.unwrap_or_default(),
+            ..Head::new(made.unwrap_or(Time::UNIX_EPOCH))
+        };
+        old.follow(now)
+    } else {
+        Head {
+            seats,
+            before,
+            ..Head::new(now)
+        }
+    };
+    head.through = evt.tail;
+    head.missing = joined(lost, RANGES);
+    head.rebuilt = Some(hub.clock().now());
+    found.retain(|seq, _| !head.lacks(*seq));
+    head.facts = found.len() as u64;
+
+    if !sure {
+        leave(hub.as_ref(), &pages, head.before.filter(|_| follows)).await?;
+    }
+    let mut covered = BTreeSet::new();
+    let mut whole: Vec<_> = pages
+        .iter()
+        .filter(|page| sure && page.whole && page.facts.iter().all(|m| evt.allows(m)))
+        .filter_map(|page| {
+            let places = page.facts.iter().map(|m| m.place.seq);
+            let places: BTreeSet<_> = places.filter(|seq| found.contains_key(seq)).collect();
+            Some((*places.first()?, &page.id, places))
+        })
+        .collect();
+    whole.sort_unstable();
+    for (_, id, places) in whole {
+        head.pages.push(id.clone());
+        covered.extend(places);
+    }
+    let named = head.pages.len();
+    let rest = found.iter().filter(|(seq, _)| !covered.contains(seq));
+    let rest = rest.map(|(_, m)| m).collect();
+    head.pages.extend(write_pages(hub.as_ref(), rest).await?);
+
+    let revision = saved.map(|doc| doc.revision);
+    write(hub.as_ref(), HEAD, json!(head), revision).await?;
+    Ok(format!(
+        "{why:#}. Rebuilt from {named} of its pages and EVT through {}: {} facts, {} ranges \
+         missing. {kept}",
+        head.through,
+        head.facts,
+        head.missing.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_are_joined_and_the_oldest_made_one_past_the_limit() {
+        let ranges = vec![(9, 9), (1, 2), (3, 4), (12, 20), (6, 7), (14, 15)];
+        let all = [(1, 4), (6, 7), (9, 9), (12, 20)];
+        assert_eq!(joined(ranges.clone(), 4), all);
+        assert_eq!(joined(ranges.clone(), 3), [(1, 7), (9, 9), (12, 20)]);
+        assert_eq!(joined(ranges, 1), [(1, 20)]);
+        assert!(joined(Vec::new(), 1).is_empty());
+    }
+}
