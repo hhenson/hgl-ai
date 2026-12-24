@@ -74,6 +74,42 @@ pub fn saved_redacted(
         .ok_or("log unavailable")?;
     read_in(&dir, &summary, step, bytes, true)
 }
+
+/// The most that a refusal gives to the names of a run's steps.
+pub(crate) const STEP_NAMES: usize = 8 << 10;
+
+/// A step was asked for that has no log. It holds the names that have one.
+#[derive(Debug, thiserror::Error)]
+#[error("no step of that name has a log, {}", with_log(.0))]
+pub(crate) struct NoStep(Vec<String>);
+
+fn with_log(names: &[String]) -> String {
+    match names {
+        [] => "and no other step has one yet".into(),
+        names => format!("these have one: {}", names.join(", ")),
+    }
+}
+
+/// Why `step` of a saved run cannot be read, if it is that no such step has a log. A report
+/// is named by its path, and is no step.
+pub(crate) fn no_step(dir: &Path, id: &str, host: &str, step: &str) -> Option<NoStep> {
+    if step.starts_with("artifacts/") {
+        return None;
+    }
+    let summary = read_status(&open_dir(dir).ok()?, None)
+        .ok()
+        .flatten()
+        .filter(|s| s.id == id && s.host == host)?;
+    let mut names = Vec::new();
+    for s in summary.steps.iter().filter(|s| s.log.is_some()) {
+        names.push(s.name.clone());
+        if s.first_attempt.is_some() {
+            names.push(format!("{}@first", s.name));
+        }
+    }
+    (!names.iter().any(|name| name == step)).then_some(NoStep(names))
+}
+
 fn read_saved(
     dir: &std::fs::File,
     id: &str,

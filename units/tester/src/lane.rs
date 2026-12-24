@@ -583,14 +583,11 @@ impl Lane {
     }
     pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
         let dir = self.indexed(id)?.context("missing run directory")?;
-        crate::log::saved_redacted(
-            &dir,
-            id,
-            &self.cfg.host,
-            body["step"].as_str(),
-            body["bytes"].as_str(),
-        )
-        .map_err(anyhow::Error::msg)
+        let (host, step) = (&self.cfg.host, body["step"].as_str());
+        crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str()).map_err(|e| {
+            let missing = step.and_then(|step| crate::log::no_step(&dir, id, host, step));
+            missing.map_or_else(|| anyhow::Error::msg(e), anyhow::Error::new)
+        })
     }
     fn legacy_key(&self, t: &Value) -> Result<String> {
         let repo = field(t, "repo")?;

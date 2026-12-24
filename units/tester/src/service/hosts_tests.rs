@@ -602,3 +602,122 @@ async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
     assert!(!answers(OLD).await);
     assert!(answers(former).await);
 }
+
+/// The output of the run `id` on this host: each of `steps` has a log that says `id`.
+async fn output(h: &Bus, tester: &Tester, id: &str, steps: &[&str]) {
+    let run = get(h.as_ref(), id).await.unwrap().value;
+    let dir = tester.jobs.lane.take(&run).unwrap();
+    let mut summary: Summary = serde_json::from_value(run).unwrap();
+    let logged = |name: &&str| {
+        let mut row = crate::build::StepSummary::new(*name, StepStatus::Pass);
+        row.log = Some(format!("{name}.log"));
+        std::fs::write(dir.join(format!("{name}.log")), id).unwrap();
+        row
+    };
+    summary.steps = steps.iter().map(logged).collect();
+    let silent = crate::build::StepSummary::new("silent", StepStatus::Skipped);
+    summary.steps.push(silent);
+    crate::store::write_final(&dir, &summary).unwrap();
+}
+
+fn log_of(two: &Two, id: &str, step: &str) -> Value {
+    let mut log = two.example("req.tester.log.v1", "step.json");
+    log["body"] = json!({"id":id,"step":step});
+    log
+}
+
+fn data(reply: &Reply) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let data = STANDARD.decode(reply.value.as_ref()?["data"].as_str()?);
+    Some(String::from_utf8(data.unwrap()).unwrap())
+}
+
+/// hgl-ai#4334
+#[tokio::test(start_paused = true)]
+async fn a_worker_reads_the_logs_of_its_own_task_alone() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let own = "20261218-181500-000001";
+    let other = "20261218-181500-000002";
+    let artifact = "20261218-181500-000003";
+    let reused = "20261218-181500-000004";
+    for (id, purpose, issue) in [
+        (own, "ready", 12),
+        (other, "ready", 13),
+        // It is for no task, whatever issue it still carries.
+        (artifact, "artifact", 12),
+        (reused, "ready", 12),
+    ] {
+        two.row(id, "test-a", &linux(), |r| {
+            r["repo"] = "demo".into();
+            r["purpose"] = purpose.into();
+            r["about"] = json!({"repo":"demo","issue":issue});
+            if id == reused {
+                r["reused"] = json!({"from":other,"host":"test-a","how":"pass"});
+            }
+        })
+        .await;
+        if id != reused {
+            output(&h, &tester, id, &["unit"]).await;
+        }
+    }
+    let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+    let topic = json!({"kind":"topic","name":"talk","repo":"demo","issue":12});
+    let by = |id: &str, parts: Option<&Value>| {
+        let mut log = log_of(&two, id, "unit");
+        if let Some(parts) = parts {
+            log["env"].as_object_mut().unwrap().remove("seat");
+            log["env"]["seat_parts"] = parts.clone();
+        }
+        message(&log)
+    };
+    for (id, text, allowed) in [
+        (own, own, true),
+        (reused, other, true),
+        (other, other, false),
+        (artifact, artifact, false),
+    ] {
+        let reply = tester.request(&ctx(&h), &by(id, Some(&worker))).await;
+        assert_eq!(
+            data(&reply).as_deref(),
+            allowed.then_some(text),
+            "{reply:?}"
+        );
+        if !allowed {
+            let why = "no run of your task demo#12: a worker reads the logs of its own task \
+                alone, and a reused result under the ID of the run of its own task";
+            assert_eq!(reply, Reply::refused(why));
+        }
+        // The seat of the example is a control seat.
+        for parts in [None, Some(&topic)] {
+            let reply = tester.request(&ctx(&h), &by(id, parts)).await;
+            assert_eq!(data(&reply).as_deref(), Some(text), "{reply:?}");
+        }
+    }
+    let mut operator = two.example("req.tester.log.v1", "v2-nulls.json");
+    operator["body"]["id"] = other.into();
+    let reply = tester.request(&ctx(&h), &message(&operator)).await;
+    assert_eq!(data(&reply).as_deref(), Some(other), "{reply:?}");
+}
+
+/// A worker has no `status` to find them, so none is cut off.
+#[tokio::test(start_paused = true)]
+async fn a_log_of_no_such_step_names_each_step_that_has_one() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |_| {}).await;
+    let names: Vec<_> = (10..40)
+        .map(|n| format!("a-suite-of-the-unit-{n}"))
+        .collect();
+    let steps: Vec<_> = names.iter().map(String::as_str).collect();
+    output(&h, &tester, OLD, &steps).await;
+    let why = format!(
+        "no step of that name has a log, these have one: {}",
+        names.join(", ")
+    );
+    for step in ["unit", "silent"] {
+        let log = message(&log_of(&two, OLD, step));
+        let reply = tester.request(&ctx(&h), &log).await;
+        assert_eq!(reply, Reply::refused(why.clone()));
+    }
+}
