@@ -33,6 +33,16 @@ impl Root {
         Ok(Self { path, dir, ids })
     }
 
+    /// The same open directory once more.
+    #[cfg(target_os = "linux")]
+    pub fn again(&self) -> io::Result<Self> {
+        Ok(Self {
+            path: self.path.clone(),
+            dir: self.dir.try_clone()?,
+            ids: self.ids.clone(),
+        })
+    }
+
     /// Whether `dir` is this directory or stands somewhere below it now.
     #[cfg(target_os = "linux")]
     pub fn holds(&self, dir: &File) -> io::Result<bool> {

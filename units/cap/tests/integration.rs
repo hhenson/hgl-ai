@@ -483,16 +483,42 @@ fn every_writable_grant_of_a_fetch_is_writable() {
     }
 }
 
+/// What a change of a file's metadata would alter. Any change sets the last two.
+fn state(path: &std::path::Path) -> [i64; 6] {
+    use std::os::unix::fs::MetadataExt;
+    let m = path.symlink_metadata().unwrap();
+    let (mode, owner) = (m.mode().into(), m.uid().into());
+    [
+        mode,
+        owner,
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ]
+}
+
 /// The listing and the extraction of a recipe source, as the builder runs them.
 #[test]
 fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     for name in ["made/tree", "run/tree", "other"] {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
-    std::fs::write(root.join("made/tree/file"), "fixture").unwrap();
+    let file = root.join("made/tree/file");
+    std::fs::write(&file, "fixture").unwrap();
+    // The archive's mode and time, which the extraction sets.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let times = std::fs::FileTimes::new().set_modified(old);
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
     std::fs::write(root.join("other/private"), "private").unwrap();
+    let before = ["other", "other/private"].map(|name| state(&root.join(name)));
     let made = Command::new("tar")
         .args(["-czf", "run/archive", "-C", "made/tree", "file"])
         // On macOS, no second entry for the file's attributes.
@@ -518,6 +544,9 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
             std::fs::read(root.join("run/tree/file")).unwrap(),
             b"fixture"
         );
+        let made = root.join("run/tree/file").metadata().unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o500);
+        assert_eq!(made.modified().unwrap(), old);
     }
     run(&[
         "sh",
@@ -525,14 +554,216 @@ fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
         r#"if tar -xf run/archive -C other 2>/dev/null; then exit 11; fi
         if (echo no > other/new) 2>/dev/null; then exit 12; fi
         if (echo no > new) 2>/dev/null; then exit 13; fi
-        if cat other/private 2>/dev/null; then exit 14; fi"#,
+        if cat other/private 2>/dev/null; then exit 14; fi
+        for name in other other/private; do
+            if chmod 700 "$name" 2>/dev/null; then exit 15; fi
+            if touch -t 200001010000 "$name" 2>/dev/null; then exit 16; fi
+        done
+        chmod 700 run/tree/file
+        touch -t 200001010000 run/tree/file"#,
     ]);
+    let after = ["other", "other/private"].map(|name| state(&root.join(name)));
+    assert_eq!(after, before);
     assert!(!root.join("new").exists());
     let left: Vec<_> = std::fs::read_dir(root.join("other"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, ["private"]);
+}
+
+/// Runs only as the command of the test below, with `run` writable, and `other/file`
+/// outside it both by name and as standard input.
+#[test]
+#[cfg(target_os = "linux")]
+fn metadata_helper() {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Some(root) = std::env::var_os("CAP_METADATA").map(PathBuf::from) else {
+        return;
+    };
+    // FS_IOC_SETFLAGS, and the number of fchmodat2, which libc may not wrap.
+    const SET_FLAGS: usize = 0x4008_6602;
+    const FCHMODAT2: libc::c_long = 452;
+    let call = |nr: libc::c_long, args: [usize; 5]| {
+        let [a, b, c, d, e] = args;
+        // SAFETY: each pointer among the arguments is null or to a value that is live.
+        errno(unsafe { libc::syscall(nr, a, b, c, d, e) })
+    };
+    let here = libc::AT_FDCWD as usize;
+    let (itself, empty) = (
+        libc::AT_SYMLINK_NOFOLLOW as usize,
+        libc::AT_EMPTY_PATH as usize,
+    );
+    let times = [0i64; 4];
+    let times = times.as_ptr() as usize;
+
+    let dir = std::fs::File::open(root.join("run")).unwrap();
+    let dir = dir.as_raw_fd() as usize;
+    let absolute = root.join("other/file");
+    // `run/leads` is a link to the file outside.
+    for (at, name) in [
+        (here, absolute.to_str().unwrap()),
+        (here, "other/file"),
+        (here, "other"),
+        (here, "run/leads"),
+        (here, "run/../other/file"),
+        (here, "/proc/self/cwd/other/file"),
+        (here, "/proc/self/fd/0"),
+        (dir, "../other/file"),
+        (dir, "leads"),
+        (dir, ".."),
+    ] {
+        let path = CString::new(name).unwrap();
+        let path = path.as_ptr() as usize;
+        for (nr, args) in [
+            (libc::SYS_fchmodat, [at, path, 0o700, 0, 0]),
+            (FCHMODAT2, [at, path, 0o700, 0, 0]),
+            (libc::SYS_utimensat, [at, path, times, 0, 0]),
+            (libc::SYS_utimensat, [at, path, 0, 0, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{name} {nr}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if at == here {
+            assert_eq!(
+                call(libc::SYS_chmod, [path, 0o700, 0, 0, 0]),
+                libc::EPERM,
+                "{name}"
+            );
+        }
+    }
+
+    // Open files: standard input, and one opened by its place only.
+    let pinned = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&absolute)
+        .unwrap();
+    let none = c"".as_ptr() as usize;
+    for fd in [0, pinned.as_raw_fd() as usize] {
+        for (nr, args) in [
+            (libc::SYS_fchmod, [fd, 0o700, 0, 0, 0]),
+            (FCHMODAT2, [fd, none, 0o700, empty, 0]),
+            (libc::SYS_utimensat, [fd, 0, times, 0, 0]),
+            (libc::SYS_utimensat, [fd, none, times, empty, 0]),
+        ] {
+            assert_eq!(call(nr, args), libc::EPERM, "{fd} {nr}");
+        }
+    }
+
+    // Refused for every file, the run's own too.
+    let file = root.join("run/file");
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let path = path.as_ptr() as usize;
+    let name = c"user.cap".as_ptr() as usize;
+    let keep = usize::MAX;
+    for (nr, args) in [
+        (libc::SYS_fchownat, [here, path, keep, keep, 0]),
+        (libc::SYS_fchown, [0, keep, keep, 0, 0]),
+        (libc::SYS_setxattr, [path, name, name, 1, 0]),
+        (libc::SYS_fsetxattr, [0, name, name, 1, 0]),
+        (libc::SYS_removexattr, [path, name, 0, 0, 0]),
+    ] {
+        assert_eq!(call(nr, args), libc::EPERM, "{nr}");
+    }
+    let flags = 0i64;
+    let flags = &raw const flags as usize;
+    assert_eq!(
+        call(libc::SYS_ioctl, [0, SET_FLAGS, flags, 0, 0]),
+        libc::ENOTTY
+    );
+    // A listener of its own. The kernel would refuse the null filter with EFAULT.
+    let listener = [
+        libc::SECCOMP_SET_MODE_FILTER as usize,
+        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as usize,
+        0,
+        0,
+        0,
+    ];
+    assert_eq!(call(libc::SYS_seccomp, listener), libc::EACCES);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(call(libc::SYS_utimes, [path, 0, 0, 0, 0]), libc::EPERM);
+        // fchmod, fchown and utimensat.
+        for (nr, args) in [(94, [0, 0o700, 0]), (95, [0, -1, -1]), (320, [0, 0, 0])] {
+            assert_eq!(call32(nr, args), -libc::EPERM, "{nr}");
+        }
+        assert_eq!(call32(54, [0, 0x4004_6602, 0]), -libc::ENOTTY);
+    }
+
+    // What stays, by each way to name a file of the run.
+    let mode = |path: &std::path::Path| path.metadata().unwrap().mode() & 0o7777;
+    let set = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&file, 0o640);
+    assert_eq!(mode(&file), 0o640);
+    let open = std::fs::File::open(&file).unwrap();
+    open.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    assert_eq!(mode(&file), 0o600);
+    let fd = open.as_raw_fd() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [fd, 0, times, 0, 0]), 0);
+    assert_eq!(file.metadata().unwrap().mtime(), 0);
+    let by_fd = CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+    let by_fd = [here, by_fd.as_ptr() as usize, 0o640, 0, 0];
+    assert_eq!(call(libc::SYS_fchmodat, by_fd), 0);
+    let short = c"file".as_ptr() as usize;
+    assert_eq!(call(FCHMODAT2, [dir, short, 0o400, itself, 0]), 0);
+    assert_eq!(mode(&file), 0o400);
+    // A link itself has times and no mode.
+    let link = c"leads".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, link, times, itself, 0]), 0);
+    let link = [dir, link, 0o700, itself, 0];
+    assert_eq!(call(FCHMODAT2, link), libc::EOPNOTSUPP);
+    // A directory that its mode closes can be opened again.
+    let sub = root.join("run/sub");
+    std::fs::create_dir(&sub).unwrap();
+    set(&sub, 0);
+    set(&sub, 0o700);
+    let dot = c".".as_ptr() as usize;
+    assert_eq!(call(libc::SYS_utimensat, [dir, dot, times, 0, 0]), 0);
+}
+
+/// Neither by name, through a link nor by an open file. What the run owns it can change.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_source_run_changes_metadata_in_its_own_directory_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["run", "other"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), dir).unwrap();
+    }
+    std::os::unix::fs::symlink("../other/file", root.join("run/leads")).unwrap();
+    let outside = ["", "other", "other/file"].map(|name| root.join(name));
+    let before = outside.each_ref().map(|path| state(path));
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "source",
+        "--writable",
+        "run",
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "metadata_helper",
+        // The process's first thread, which any kernel lets cap serve.
+        "--test-threads=1",
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("CAP_METADATA", &root)
+        .stdin(std::fs::File::open(root.join("other/file")).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    check(&args, &out);
+    assert_eq!(outside.each_ref().map(|path| state(path)), before);
 }
 
 /// Runs only as the command of the test below, which gives the address it listens on.

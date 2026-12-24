@@ -23,10 +23,11 @@ enum Cli {
         ruleset: i32,
         #[arg(long, allow_negative_numbers = true)]
         refused: i32,
-        /// The line to the supervisor that serves the run's named Unix sockets.
+        /// The line to the supervisor, which makes the calls the filter hands it: those
+        /// that name a Unix socket or, with --no-network, that change a mode or times.
         #[arg(long)]
-        sockets: Option<i32>,
-        /// Refuse every socket.
+        supervisor: Option<i32>,
+        /// Refuse every socket. Needs --supervisor.
         #[arg(long)]
         no_network: bool,
         #[arg(last = true, required = true)]
@@ -161,11 +162,12 @@ fn main() -> ExitCode {
         Cli::Step {
             ruleset,
             refused,
-            sockets,
+            supervisor,
             no_network,
             command,
         } => {
-            let status = sandbox::confine_and_exec(ruleset, refused, sockets, no_network, &command);
+            let status =
+                sandbox::confine_and_exec(ruleset, refused, supervisor, no_network, &command);
             return ExitCode::from(status as u8);
         }
     };

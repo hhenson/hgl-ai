@@ -9,15 +9,18 @@
 //!
 //! A blocked call holds a thread and the data it sends here, outside the run's memory
 //! limit, so `[cap] socket_calls` bounds how many are held at once (hgl-ai#3523).
-use super::{filter, root::Root};
+//!
+//! A `source` run has no sockets. Its supervisor serves `metadata` instead.
+use super::{filter, metadata, root::Root};
 use crate::settings::SocketCalls;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 // `_IOWR('!', 0, struct seccomp_notif)` and the two after it.
@@ -27,11 +30,19 @@ const STILL_WAITING: libc::c_ulong = 0x4008_2102;
 // A pidfd of one thread, whose descriptors need not be its process's.
 const PIDFD_THREAD: libc::c_int = libc::O_EXCL;
 
-fn error(code: i32) -> io::Error {
+/// What the supervisor of a run does for it.
+pub(super) enum Served {
+    /// Named sockets below this directory.
+    Sockets(Arc<Root>),
+    /// Mode and times below these.
+    Metadata(Vec<Root>),
+}
+
+pub(super) fn error(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-fn checked(result: libc::c_long) -> io::Result<libc::c_long> {
+pub(super) fn checked(result: libc::c_long) -> io::Result<libc::c_long> {
     if result < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -48,7 +59,16 @@ fn pidfd(pid: u32, flags: libc::c_int) -> io::Result<OwnedFd> {
     owned(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) })
 }
 
-fn copy_fd(task: &OwnedFd, fd: RawFd) -> io::Result<OwnedFd> {
+/// One thread. Before Linux 6.9 only the first of a process can be named, so there a call
+/// of another one fails.
+pub(super) fn thread(pid: u32) -> io::Result<OwnedFd> {
+    match pidfd(pid, PIDFD_THREAD) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => pidfd(pid, 0),
+        other => other,
+    }
+}
+
+pub(super) fn copy_fd(task: &OwnedFd, fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: the call takes a live descriptor and two integers.
     owned(unsafe { libc::syscall(libc::SYS_pidfd_getfd, task.as_raw_fd(), fd, 0) })
 }
@@ -84,10 +104,10 @@ impl Refused {
 
 /// In the hidden step, before the command: install the filter that asks, and wait until
 /// the supervisor holds its listener.
-pub(super) fn ask(line: RawFd) -> io::Result<()> {
+pub(super) fn ask(line: RawFd, asks: &[libc::sock_filter]) -> io::Result<()> {
     // SAFETY: the supervisor passed this descriptor for the step alone.
     let mut line = unsafe { UnixStream::from_raw_fd(line) };
-    let listener = filter::install_listener(&filter::addresses()?)?;
+    let listener = filter::install_listener(asks)?;
     let mut said = [0; 8];
     said[..4].copy_from_slice(&std::process::id().to_ne_bytes());
     said[4..].copy_from_slice(&listener.as_raw_fd().to_ne_bytes());
@@ -98,7 +118,7 @@ pub(super) fn ask(line: RawFd) -> io::Result<()> {
 /// In the supervisor: serve the run whose step has the other end of `line`, until none of
 /// its processes is left.
 pub(super) fn serve(
-    root: Arc<Root>,
+    served: Arc<Served>,
     mut line: UnixStream,
     refused: Arc<Refused>,
 ) -> io::Result<()> {
@@ -114,6 +134,15 @@ pub(super) fn serve(
         // Each call that is held has a clone.
         let held = Arc::new(());
         while let Some(call) = next(&listener)? {
+            let root = match &*served {
+                Served::Sockets(root) => root,
+                // Such a call does not wait for anything, so it needs no thread or limit.
+                Served::Metadata(roots) => {
+                    let result = metadata::perform(&listener, roots, &call);
+                    reply(&listener, &call, result);
+                    continue;
+                }
+            };
             if !limit.allows(Arc::strong_count(&held) - 1) {
                 refused.add(limit.text());
                 reply(&listener, &call, Err(error(libc::EAGAIN)));
@@ -121,7 +150,7 @@ pub(super) fn serve(
             }
             let (from, root, slot) = (listener.clone(), root.clone(), held.clone());
             // A call may block, and the others must not wait for it.
-            let served = std::thread::Builder::new()
+            let started = std::thread::Builder::new()
                 .stack_size(256 << 10)
                 .spawn(move || {
                     let result = perform(&from, &root, &call);
@@ -129,7 +158,7 @@ pub(super) fn serve(
                     drop(slot);
                     reply(&from, &call, result);
                 });
-            if served.is_err() {
+            if started.is_err() {
                 reply(&listener, &call, Err(error(libc::EAGAIN)));
             }
         }
@@ -182,16 +211,16 @@ fn reply(listener: &OwnedFd, call: &libc::seccomp_notif, result: io::Result<libc
 }
 
 /// The thread that waits for its call.
-struct Caller<'a> {
-    pid: u32,
-    task: OwnedFd,
-    listener: &'a OwnedFd,
-    id: u64,
+pub(super) struct Caller<'a> {
+    pub pid: u32,
+    pub task: OwnedFd,
+    pub listener: &'a OwnedFd,
+    pub id: u64,
 }
 
 impl Caller<'_> {
     /// Copy `len` bytes at `from`.
-    fn read(&self, from: u64, len: usize) -> io::Result<Vec<u8>> {
+    pub fn read(&self, from: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0u8; len];
         let to = libc::iovec {
             iov_base: bytes.as_mut_ptr().cast(),
@@ -212,27 +241,50 @@ impl Caller<'_> {
     }
 
     /// What was read by the thread's number is its own only if it still waits.
-    fn waits(&self) -> io::Result<()> {
+    pub fn waits(&self) -> io::Result<()> {
         // SAFETY: reads one live integer.
         checked(unsafe { libc::ioctl(self.listener.as_raw_fd(), STILL_WAITING, &self.id) }.into())?;
         Ok(())
     }
 
-    /// The directory that holds `path`, pinned, as the caller would find it.
-    fn parent(&self, path: &Path) -> io::Result<File> {
-        let dir = path.parent().unwrap_or(Path::new(""));
-        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        // Its own descriptors. By this name the supervisor would find its own instead.
-        let own = ["/proc/self/fd", "/proc/thread-self/fd", "/dev/fd"]
+    /// Copy the path at `from`, up to its end.
+    pub fn path(&self, from: u64) -> io::Result<PathBuf> {
+        // What follows a path can be unmapped, so no read goes past the end of a page.
+        const PAGE: usize = 4096;
+        let mut path = Vec::new();
+        while path.len() < libc::PATH_MAX as usize {
+            let at = from
+                .checked_add(path.len() as u64)
+                .ok_or_else(|| error(libc::EFAULT))?;
+            let part = self.read(at, PAGE - at as usize % PAGE)?;
+            if let Some(end) = part.iter().position(|b| *b == 0) {
+                path.extend(&part[..end]);
+                return Ok(OsString::from_vec(path).into());
+            }
+            path.extend(part);
+        }
+        Err(error(libc::ENAMETOOLONG))
+    }
+
+    /// The caller's own descriptor that `path` starts with, and the rest of the path.
+    pub fn descriptor(path: &Path) -> Option<(RawFd, &Path)> {
+        ["/proc/self/fd", "/proc/thread-self/fd", "/dev/fd"]
             .iter()
             .find_map(|fds| {
-                let mut rest = dir.strip_prefix(fds).ok()?.components();
+                let mut rest = path.strip_prefix(fds).ok()?.components();
                 let fd: RawFd = rest.next()?.as_os_str().to_str()?.parse().ok()?;
                 Some((fd, rest.as_path()))
-            });
-        let (base, rest) = match own {
+            })
+    }
+
+    /// The directory `dir`, pinned, as the caller would find it from its directory `at`.
+    pub fn directory(&self, at: RawFd, dir: &Path) -> io::Result<File> {
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // Its own descriptors. By this name the supervisor would find its own instead.
+        let (base, rest) = match Self::descriptor(dir) {
             Some((fd, rest)) => (Some(copy_fd(&self.task, fd)?), rest),
             None if dir.is_absolute() => (None, dir),
+            None if at != libc::AT_FDCWD => (Some(copy_fd(&self.task, at)?), dir),
             None => {
                 let cwd = format!("/proc/{}/cwd", self.pid);
                 (Some(openat(CWD, cwd, flags, Mode::empty())?), dir)
@@ -357,7 +409,8 @@ fn perform(
         let name = Path::new(std::ffi::OsStr::from_bytes(path))
             .file_name()
             .ok_or_else(|| error(libc::EACCES))?;
-        let dir = caller.parent(Path::new(std::ffi::OsStr::from_bytes(path)))?;
+        let above = Path::new(std::ffi::OsStr::from_bytes(path)).parent();
+        let dir = caller.directory(libc::AT_FDCWD, above.unwrap_or(Path::new("")))?;
         if !root.holds(&dir)? {
             return Err(error(libc::EACCES));
         }

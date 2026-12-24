@@ -2,7 +2,7 @@
 //! Require Landlock ABI 3 (including truncate), or fail before starting the command.
 //! The command enters its scope first. A hidden step of cap ([`confine_and_exec`]) then
 //! applies the policy to itself and becomes the command, so the command needs no bus.
-use super::{LaunchOptions, Role, Root, broker, filter, filter::Sockets};
+use super::{LaunchOptions, Role, Root, broker, broker::Served, filter, filter::Sockets};
 use linux_raw_sys::landlock::*;
 use std::ffi::OsString;
 use std::fs::File;
@@ -25,8 +25,8 @@ pub(super) struct Rules {
     scratch: tempfile::TempDir,
     // The granted file the flag named. The child's environment names the same one.
     host_file: Option<std::path::PathBuf>,
-    // Where the run may have named Unix sockets.
-    sockets: Option<Arc<Root>>,
+    // What the supervisor does for the run while it runs.
+    served: Option<Arc<Served>>,
     // Whether the run may make the network's sockets.
     network: bool,
 }
@@ -73,11 +73,21 @@ impl Rules {
         let private = Root::open(scratch.path())?;
         opts.check_readable(&private)?;
         let host_file = opts.host.clone().filter(|_| opts.host_flag);
+        // Landlock does not restrict a change of mode or times (hgl-ai#3573).
+        let served = if opts.role == Role::Source {
+            let mut roots = vec![private.again()?];
+            for root in &opts.writable {
+                roots.push(root.again()?);
+            }
+            Some(Served::Metadata(roots))
+        } else {
+            opts.sockets.clone().map(Served::Sockets)
+        };
         let rules = Self {
             fd,
             scratch,
             host_file,
-            sockets: opts.sockets.clone(),
+            served: served.map(Arc::new),
             network: opts.role != Role::Source,
         };
         rules.grant_fd(&private.dir, ALL)?;
@@ -200,10 +210,10 @@ impl Rules {
         }
         // SAFETY: pipe2 returned two new descriptors.
         let [read, write] = ends.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-        let sockets = match &self.sockets {
-            Some(root) => {
+        let served = match &self.served {
+            Some(served) => {
                 let (ours, its) = UnixStream::pair()?;
-                Some((above_shell(&its.into())?, ours, root.clone()))
+                Some((above_shell(&its.into())?, ours, served.clone()))
             }
             None => None,
         };
@@ -217,7 +227,7 @@ impl Rules {
             },
             scratch: self.scratch.path().into(),
             host_file: self.host_file.clone(),
-            sockets,
+            served,
             network: self.network,
         })
     }
@@ -241,8 +251,8 @@ pub(crate) struct Step {
     refusal: Refusal,
     scratch: std::path::PathBuf,
     host_file: Option<std::path::PathBuf>,
-    // The step's end of the line, the supervisor's, and the directory it serves.
-    sockets: Option<(OwnedFd, UnixStream, Arc<Root>)>,
+    // The step's end of the line, the supervisor's, and what it serves.
+    served: Option<(OwnedFd, UnixStream, Arc<Served>)>,
     network: bool,
 }
 
@@ -256,8 +266,8 @@ impl Step {
             "--refused".into(),
             self.refused.as_raw_fd().to_string().into(),
         ];
-        if let Some((its, ..)) = &self.sockets {
-            line.extend(["--sockets".into(), its.as_raw_fd().to_string().into()]);
+        if let Some((its, ..)) = &self.served {
+            line.extend(["--supervisor".into(), its.as_raw_fd().to_string().into()]);
         }
         if !self.network {
             line.push("--no-network".into());
@@ -277,7 +287,7 @@ impl Step {
         if let Some(host) = &self.host_file {
             cmd.env(hgl_ai_kit::settings::HOST_FILE_ENV, host);
         }
-        let its = self.sockets.as_ref().map(|(its, ..)| its.as_raw_fd());
+        let its = self.served.as_ref().map(|(its, ..)| its.as_raw_fd());
         let fds = [
             Some(self.ruleset.as_raw_fd()),
             Some(self.refused.as_raw_fd()),
@@ -296,13 +306,13 @@ impl Step {
         }
     }
 
-    /// Once the command is spawned: close this process's copies, serve the run's sockets
+    /// Once the command is spawned: close this process's copies, serve the run
     /// and keep the read end.
     pub(crate) fn started(self) -> Refusal {
-        if let Some((its, ours, root)) = self.sockets {
+        if let Some((its, ours, served)) = self.served {
             drop(its);
             // Without the thread the line closes, and the step refuses to start.
-            let _ = broker::serve(root, ours, self.refusal.calls.clone());
+            let _ = broker::serve(served, ours, self.refusal.calls.clone());
         }
         self.refusal
     }
@@ -343,11 +353,11 @@ pub const STEP: &str = "cap-step";
 pub fn confine_and_exec(
     ruleset: RawFd,
     refused: RawFd,
-    sockets: Option<RawFd>,
+    supervisor: Option<RawFd>,
     no_network: bool,
     command: &[OsString],
 ) -> i32 {
-    let (code, message) = match start(ruleset, sockets, no_network, command) {
+    let (code, message) = match start(ruleset, supervisor, no_network, command) {
         Ok(never) => match never {},
         Err(refusal) => refusal,
     };
@@ -364,7 +374,7 @@ pub fn confine_and_exec(
 
 fn start(
     ruleset: RawFd,
-    sockets: Option<RawFd>,
+    supervisor: Option<RawFd>,
     no_network: bool,
     command: &[OsString],
 ) -> Result<std::convert::Infallible, (i32, String)> {
@@ -386,13 +396,19 @@ fn start(
     {
         return Err(sandbox(io::Error::last_os_error()));
     }
-    let allow = match (no_network, sockets) {
-        (true, _) => Sockets::None,
-        (false, Some(_)) => Sockets::Asked,
-        (false, None) => Sockets::Network,
+    let (allow, asks) = match (no_network, supervisor) {
+        (true, Some(line)) => (Sockets::None, Some((line, filter::metadata()))),
+        // Nobody would check the changes of mode and times.
+        (true, None) => return Err(sandbox(io::Error::other("no supervisor"))),
+        (false, Some(line)) => (Sockets::Asked, Some((line, filter::addresses()))),
+        (false, None) => (Sockets::Network, None),
+    };
+    let asks = match asks {
+        Some((line, asks)) => Some((line, asks.map_err(sandbox)?)),
+        None => None,
     };
     let filter = filter::sockets(allow).map_err(sandbox)?;
-    restrict(ruleset, sockets, &filter).map_err(sandbox)?;
+    restrict(ruleset, asks, &filter).map_err(sandbox)?;
     let mut error = Command::new(program).args(args).exec();
     if error.raw_os_error() == Some(libc::ENOEXEC) {
         // A script with no `#!` line: run it as a shell does.
@@ -408,7 +424,7 @@ fn start(
 /// Confine the calling thread and what it starts. No fallback to an unconfined run.
 fn restrict(
     ruleset: RawFd,
-    sockets: Option<RawFd>,
+    asks: Option<(RawFd, Vec<libc::sock_filter>)>,
     filter: &[libc::sock_filter],
 ) -> io::Result<()> {
     // SAFETY: only raw system calls on a live descriptor and a live filter.
@@ -419,8 +435,8 @@ fn restrict(
             return Err(io::Error::last_os_error());
         }
     }
-    if let Some(line) = sockets {
-        broker::ask(line)?;
+    if let Some((line, asks)) = asks {
+        broker::ask(line, &asks)?;
     }
     filter::install(filter)
 }
