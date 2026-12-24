@@ -4,7 +4,7 @@
 use super::Lane;
 use crate::{
     Recipe,
-    exec::{Cancel, HostFault, Workspace},
+    exec::{Cancel, Executor, HostFault, Out, Workspace},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -69,6 +69,59 @@ pub(super) fn log(pins: &[Pin]) -> String {
     pins.iter().map(line).collect()
 }
 
+fn git(exec: &dyn Executor, mirror: &str, pin: &Pin, args: &[&str]) -> Result<Out, HostFault> {
+    exec.git(mirror, args)
+        .map_err(|e| HostFault(format!("Git dependency {}: {}: {e:?}", pin.name, args[0])))
+}
+
+/// Fetch main of the pinned repository, with its whole history, into a new `mirror`. That
+/// can take long, so a cancel ends it.
+fn fetch_main(
+    exec: &dyn Executor,
+    mirror: &str,
+    pin: &Pin,
+    url: &str,
+    cancel: &Cancel,
+) -> Result<()> {
+    // Without a repository of its own there, Git would take one around it, and the fetch
+    // would move the main of that.
+    let made = git(
+        exec,
+        mirror,
+        pin,
+        &["init", "--quiet", "--bare", "--template="],
+    )?;
+    if !made.ok {
+        let why = format!("Git dependency {}: cannot make its mirror", pin.name);
+        return Err(HostFault(why).into());
+    }
+    ensure!(!cancel.is_cancelled(), "ended");
+    let refspec = format!("+{MAIN}:{MAIN}");
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        &refspec,
+    ];
+    let fetched = exec.git_until(mirror, &args, cancel);
+    ensure!(!cancel.is_cancelled(), "ended");
+    // Git's own message can hold the URL.
+    let why = match fetched {
+        Ok(out) if out.ok => return Ok(()),
+        Ok(_) => String::new(),
+        Err(e) => format!(": {e:?}"),
+    };
+    let (name, repo) = (&pin.name, &pin.repo);
+    Err(HostFault(format!(
+        "Git dependency {name}: cannot fetch main of {repo}{why}"
+    ))
+    .into())
+}
+
 impl Lane {
     /// Refuse a proof with a pin that has not landed in its own repository. A pin older
     /// than main's is one too, for a revert.
@@ -79,38 +132,8 @@ impl Lane {
             // Not the mirror that the steps get: that holds the pinned commit alone.
             let mirror = format!("{}/git-main/{}", ws.tmp, pin.name);
             self.prepare_tree(&mirror, &ws.tmp)?;
-            let git = |args: &[&str]| {
-                self.exec.git(&mirror, args).map_err(|e| {
-                    HostFault(format!("Git dependency {}: {}: {e:?}", pin.name, args[0]))
-                })
-            };
-            let refspec = format!("+{MAIN}:{MAIN}");
-            let fetch = [
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "--",
-                url,
-                &refspec,
-            ];
-            let made = git(&["init", "--quiet", "--bare", "--template="])?.ok;
-            ensure!(!cancel.is_cancelled(), "ended");
-            // All of main's history can take long, so a cancel ends it.
-            let fetched = self.exec.git_until(&mirror, &fetch, cancel);
-            ensure!(!cancel.is_cancelled(), "ended");
-            if !made || !fetched.as_ref().is_ok_and(|out| out.ok) {
-                // Git's own message can hold the URL.
-                let why = fetched.err().map(|e| format!(": {e:?}"));
-                return Err(HostFault(format!(
-                    "Git dependency {}: cannot fetch main of {}{}",
-                    pin.name,
-                    pin.repo,
-                    why.unwrap_or_default()
-                ))
-                .into());
-            }
+            fetch_main(self.exec.as_ref(), &mirror, pin, url, cancel)?;
+            let git = |args: &[&str]| git(self.exec.as_ref(), &mirror, pin, args);
             // A commit of another branch did not come with main. Each command ends with 1
             // for its "no", and with another code for a fault.
             let commit = format!("{}^{{commit}}", pin.used);
@@ -151,6 +174,7 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection::tests::FakeExec;
 
     const STEP: &str = "[[step]]\nname='build'\nrun='true'\n";
 
@@ -211,5 +235,37 @@ mod tests {
             format!("compiler (hgl-compiler): main has {a}, this build uses {c}\n")
         );
         assert!(moved(&main, &main).is_empty());
+    }
+
+    #[test]
+    fn no_fetch_follows_a_failed_init() {
+        let pin = Pin {
+            name: "compiler".into(),
+            repo: "hgl-compiler".into(),
+            main: "a".repeat(40),
+            used: "b".repeat(40),
+        };
+        for (fail, ran, why) in [
+            (
+                Some("init"),
+                &["init"][..],
+                "Git dependency compiler: cannot make its mirror",
+            ),
+            (
+                Some("fetch"),
+                &["init", "fetch"],
+                "Git dependency compiler: cannot fetch main of hgl-compiler",
+            ),
+        ] {
+            let exec = FakeExec {
+                fail,
+                ..Default::default()
+            };
+            let done = fetch_main(&exec, "mirror", &pin, "url", &Cancel::default());
+            let error = done.unwrap_err();
+            assert!(error.is::<HostFault>());
+            assert_eq!(error.to_string(), why);
+            assert_eq!(*exec.ran.lock().unwrap(), ran);
+        }
     }
 }

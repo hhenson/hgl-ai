@@ -375,6 +375,8 @@ pub(crate) mod tests {
         pub(crate) tree: Option<Vec<&'static str>>,
         /// Each command with this in an argument fails with a usage error.
         pub(crate) fail: Option<&'static str>,
+        /// The first argument of each command.
+        pub(crate) ran: std::sync::Mutex<Vec<String>>,
     }
 
     impl Executor for FakeExec {
@@ -422,6 +424,7 @@ pub(crate) mod tests {
             Default::default()
         }
         fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+            self.ran.lock().unwrap().push(args[0].into());
             if self
                 .fail
                 .is_some_and(|f| args.iter().any(|a| a.contains(f)))
@@ -562,6 +565,7 @@ paths = ["crates/**"]
             diff_changed: true,
             tree: None,
             fail: None,
+            ..Default::default()
         };
 
         let skip = |reason| StepPlan {
@@ -652,6 +656,7 @@ needs = ["step:musl"]
                 diff_changed: false,
                 tree: None,
                 fail: None,
+                ..Default::default()
             },
             &ws(),
             steps,
@@ -717,6 +722,7 @@ env = { HGL_AI_TEST_SELECT = "changed-paths" }
             diff_changed: true,
             tree: None,
             fail: None,
+            ..Default::default()
         };
         let base = "a".repeat(40);
         let pr = |full| Trigger::PullRequest {
@@ -759,6 +765,7 @@ env = { HGL_AI_TEST_SELECT = "changed-paths" }
             diff_changed: false,
             tree: None,
             fail: None,
+            ..Default::default()
         };
         let planned = plan(&same, &ws(), steps, &pr(false), None);
         assert!(changed_paths(&same, &ws(), &planned, &pr(false)).is_empty());
@@ -810,6 +817,7 @@ paths = ["docs/**"]
             diff_changed: false,
             tree: Some(changed.to_vec()),
             fail: None,
+            ..Default::default()
         };
         let named = recipe.named_patterns();
         plan(&exec, &ws(), steps, trigger, named.as_deref())
@@ -869,6 +877,7 @@ paths = ["docs/**"]
                     diff_changed: false,
                     tree: Some(vec![path]),
                     fail: None,
+                    ..Default::default()
                 };
                 plan(
                     &exec,
@@ -1022,6 +1031,7 @@ run = "true"
                     diff_changed: false,
                     tree: Some(vec![path]),
                     fail: None,
+                    ..Default::default()
                 };
                 plan_release(
                     &exec,
@@ -1218,6 +1228,7 @@ run = "true"
             diff_changed: false,
             tree: None,
             fail: Some("diff"),
+            ..Default::default()
         };
         let out = plan(
             &exec,
