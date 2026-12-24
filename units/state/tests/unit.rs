@@ -3311,6 +3311,37 @@ async fn only_ready_queues_a_task_and_priority_orders_it() {
     }
 }
 
+// hgl-ai#4551: a member of a bundle is worked in the bundle.
+#[tokio::test]
+async fn a_member_of_a_bundle_is_queued_only_without_its_label() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    let queue = get(&c, key).await["queue"].clone();
+    assert!(queue.is_object());
+    apply(&p, &c, labelled(&["ready", "bundled"]), 2).await;
+    assert!(get(&c, key).await.get("queue").is_none());
+    apply(&p, &c, labelled(&["ready"]), 3).await;
+    assert_eq!(get(&c, key).await["queue"], queue);
+}
+
+#[tokio::test]
+async fn a_member_in_hand_keeps_its_workers() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    apply(&p, &c, labelled(&["ready"]), 1).await;
+    apply(&p, &c, example("evt.bridge.seat.v1", "bound"), 2).await;
+    let before = get(&c, key).await;
+    assert_eq!(before["workers"][0]["host"], "host-b");
+    apply(&p, &c, labelled(&["ready", "bundled"]), 3).await;
+    let after = get(&c, key).await;
+    assert!(after.get("queue").is_none());
+    assert_eq!(after["workers"], before["workers"]);
+    assert_eq!(after["state"], before["state"]);
+}
+
 // hgl-ai#3651: the forge sends no label event when a reopen changes no label.
 #[tokio::test]
 async fn a_reopened_issue_is_queued_by_the_labels_it_kept() {

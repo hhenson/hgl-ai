@@ -11,6 +11,8 @@ const API: &str = "https://forge.example/api/v1/";
 const FIRST: &str = "2026-12-18T00:00:00Z";
 const WRITER: u64 = 7;
 
+mod close;
+
 /// What becomes of the next write.
 #[derive(Clone, Copy)]
 enum Fault {
@@ -20,6 +22,8 @@ enum Fault {
     Done,
     /// It never arrives.
     Lost,
+    /// None: the fault is of a later write.
+    Fine,
 }
 
 /// One repository on the forge.
@@ -166,10 +170,11 @@ impl Board {
         let what = format!("{} {path}", method.as_str());
         self.writes.push((what, body.clone()));
         let fault = self.faults.pop_front();
+        let fault = fault.filter(|fault| !matches!(fault, Fault::Fine));
         match fault {
             Some(Fault::Status(status)) => return Ok(Answered::new(status, "")),
             Some(Fault::Lost) => return Err(crate::resp("write", "lost")),
-            Some(Fault::Done) | None => (),
+            Some(Fault::Done | Fault::Fine) | None => (),
         }
         let reply = self.make(method, path, &body);
         match fault {
@@ -225,6 +230,17 @@ impl Board {
                 labels.retain(|l| l["id"] != label["id"]);
                 self.record(n, json!({"type":"label","body":"","label":label}));
                 Answered::new(204, "")
+            }
+            (Method::Patch, ["issues", n]) => {
+                let n = number(n);
+                assert_eq!(*body, json!({"state":"closed"}));
+                let row = self.issues.get_mut(&n).unwrap();
+                // As Forgejo: one that is closed gets no second record.
+                if row["state"] == "open" {
+                    row["state"] = json!("closed");
+                    self.record(n, json!({"type":"close"}));
+                }
+                Answered::new(201, self.issues[&n].to_string())
             }
             (Method::Patch, ["labels", id]) => {
                 let id = number(id);
@@ -640,7 +656,7 @@ async fn what_is_no_valid_write_is_refused_before_anything_is_read() {
         rig.refused("a", "operator", body);
     }
     let mut msg = rig.message("a", "operator", &comment("k", 12));
-    msg.env.v = 3;
+    msg.env.v = 4;
     assert_eq!(rig.end(rig.begin(msg)).state, State::Refused);
     // A dependency is not in version 1.
     let mut msg = rig.message("a", "operator", &wait("set_dependency", "k"));
