@@ -1027,11 +1027,17 @@ async fn a_sync_that_was_cut_off_or_overtaken_is_right_after_the_next() {
         is_wrong(&e) && e.to_string().contains("its tree is not that"),
         "{e}"
     );
-    let next = main;
     // A rule of GitHub's stops the push, and nothing moves.
-    let (held, later) = (w.main(), landed(&w, &next));
+    let w = World::new();
+    let (held, later) = (w.main(), landed(&w, &w.main()));
     w.hub.state().bypass = false;
-    assert!(w.client.bring_up(REPO, &later, BY).await.is_err());
+    let e = error(w.client.bring_up(REPO, &later, BY).await);
+    // It came past the look for a foreign commit.
+    assert_eq!(
+        e.downcast_ref(),
+        Some(&hgl_ai_release::sources::At::Push),
+        "{e:#}"
+    );
     assert_eq!(w.main(), held);
 }
 
@@ -1105,6 +1111,12 @@ async fn synced(w: World, main: &str) -> (World, bool, String) {
     (w, check.level != Level::Ok, check.detail)
 }
 
+/// What the operator is told by, where the sync of `main` is wrong.
+async fn cause(w: &World, main: &str) -> (&'static str, Option<String>) {
+    let e = error(w.client.is_synced(REPO, main).await);
+    e.downcast_ref::<Wrong>().unwrap().cause.clone().unwrap()
+}
+
 #[tokio::test]
 async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     let w = World::new();
@@ -1112,6 +1124,8 @@ async fn a_sync_with_another_tree_stays_a_stop_until_the_trees_are_equal() {
     w.hub.state().another_tree = true;
     let (w, stopped, said) = synced(w, &main).await;
     assert!(stopped && said.contains("its tree is not that"), "{said}");
+    let there = w.main();
+    assert_eq!(cause(&w, &main).await, ("other_tree", Some(there)));
     w.hub.state().another_tree = false;
     // The next tick, by another start of the service: GitHub holds the commit by now.
     assert!(w.client.on_main(REPO, &main).await.unwrap());
@@ -1138,8 +1152,8 @@ async fn a_main_that_a_later_sync_brought_up_is_no_stop() {
     w.client.bring_up(REPO, &second, BY).await.unwrap();
     let e = error(w.client.is_synced(REPO, &first).await);
     assert!(
-        !is_wrong(&e) && e.to_string().contains("looked at again"),
-        "{e}"
+        !is_wrong(&e) && format!("{e:#}").contains("looked at again"),
+        "{e:#}"
     );
     assert!(w.client.is_synced(REPO, &second).await.unwrap());
 }
@@ -1154,4 +1168,5 @@ async fn a_repository_without_a_main_on_github_stops_at_once() {
     assert!(stopped && said.contains("hgraph has no main"), "{said}");
     assert!(!said.contains("until the limit"), "{said}");
     assert_eq!(w.calls(), ["GET git/ref/heads/main"]);
+    assert_eq!(cause(&w, &main).await, ("no_main", None));
 }

@@ -451,8 +451,9 @@ pub(crate) async fn mark(
     Ok(())
 }
 
-/// [`mark`] something that only the count of the cards needs ([`crate::acts`]). No act waits for it
-/// or fails by it: what could not be written is missing there, and then the act is not offered.
+/// [`mark`] something that only the count of the cards needs ([`crate::acts`]). It waits for the write
+/// as `mark` does, but an error is only logged, so no act fails by it: what could not be written is
+/// missing there, and then the act is not offered.
 async fn mark_for_the_count(hub: &dyn Hub, thread: &str, id: &str, set: impl Fn(&mut Proposed)) {
     if let Err(e) = mark(hub, thread, id, set).await {
         tracing::warn!(thread, proposal = id, %e, "something of a card is not kept for its count");

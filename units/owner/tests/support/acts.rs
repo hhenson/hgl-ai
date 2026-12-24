@@ -450,7 +450,11 @@ async fn the_question_of_the_tap_holds_up_no_change() {
             answer.reached().await;
             change.reached().await;
             bus.cut(&name, 0);
+            // The hub comes to this point also where the write failed.
+            let failed = bus.gate(&format!("wrote:{name}"));
             answer.open();
+            failed.reached().await;
+            failed.open();
             change.open();
         } else {
             gate.rules_to(|m| !m.env.id.ends_with("-untapped"));

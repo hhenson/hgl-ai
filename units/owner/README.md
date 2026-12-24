@@ -199,8 +199,9 @@ nothing: the page may offer a row, and the owner taps.
   of the deputy; the unit's own new card for a moved head does not count.
 - **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after the
   change. What the events say is written on the proposal, also while its act is on its way. The first
-  event of a roll on a host counts only while the act waits for it. No act waits for these writes or
-  fails by them: what is missing withholds the offer.
+  event of a roll on a host counts only while the act waits for it. A deploy waits for these
+  writes before it goes out and before its end, but an error of one is only logged and the act goes on:
+  what is missing withholds the offer.
 
   | Act | Taken back by |
   | --- | --- |
