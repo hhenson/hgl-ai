@@ -329,3 +329,40 @@ async fn an_apply_cut_off_at_any_write_ends_at_the_next_run() -> Result<()> {
     live.connect("receiver").await?;
     Ok(())
 }
+
+/// The intent of a second change takes the place of the first's record that the hub still has
+/// to read its file (hgl-ai#4646).
+#[tokio::test]
+async fn a_second_cut_off_apply_keeps_the_reload_that_waits() -> Result<()> {
+    let full = hub::contracts()?;
+    let live = Live::start(less()?).await?;
+    let journal = || fs::read_to_string(live.paths.root.join("generation"));
+    // The file has the new key, and the hub has not read it.
+    live.manager.interrupt.set(true);
+    assert!(live.run(Mode::Apply, &full).await.is_err());
+    assert_eq!(journal()?, format!("{0}\n{0}", live.name));
+
+    // A smaller store, cut off between its intent and its file.
+    live.manager.busy.replace(vec![]);
+    let mut smaller = live.p.clone();
+    smaller.file_mib -= 1;
+    CUT.set(Some(2));
+    let cut = run_with(&smaller, &live.manager, Mode::Apply, full.clone()).await;
+    CUT.set(None);
+    assert_eq!(cut.unwrap_err().to_string(), "cut off");
+    let names = journal()?;
+    let names: Vec<_> = names.lines().collect();
+    assert!(names.len() == 2 && names[0] == live.name && names[1] != live.name);
+    live.untouched(0).await?;
+    assert!(live.connect("receiver").await.is_err());
+
+    let why = live.run(Mode::Verify, &full).await.unwrap_err();
+    assert!(why.to_string().contains("service drift"), "{why}");
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(1).await?;
+    live.connect("receiver").await?;
+    assert_eq!(journal()?, live.name);
+    live.run(Mode::Verify, &full).await?;
+    live.run(Mode::Apply, &full).await?;
+    live.untouched(1).await
+}

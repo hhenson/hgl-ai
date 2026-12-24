@@ -33,7 +33,7 @@
       "pattern": "^[0-9a-f]{40}$"
     },
     "dirty": {"type": "boolean"},
-    "host": {"type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
+    "host": {"description": "The host that did the work. A builder's or a tester's host has at most 24 characters for this field (contracts/README.md, \"Identities\").", "type": "string", "pattern": "^[a-z0-9_-]{1,24}$"},
     "platform": {
       "description": "v2 `Platform`: the operating system. With `arch` it is the card's platform.",
       "enum": ["linux", "macos", "windows"]

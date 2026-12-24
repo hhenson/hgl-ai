@@ -785,6 +785,30 @@ mod fixtures {
         }
         keep(&sys, &home, &file, &login("v3-worker", None)).unwrap();
         assert_eq!(levels(), [Level::Ok; 4]);
+        // One of an earlier version stays, unless a protection lets it make tags.
+        let bare = serde_json::json!({"email": "v3-worker@v3.invalid", "login_name": "",
+            "source_id": 0});
+        send("PATCH", "/admin/users/v3-worker", bare);
+        step(Step::Check);
+        let tags = "/repos/own/std/tag_protections";
+        let rule = serde_json::json!({"name_pattern": "v*", "whitelist_usernames": ["own"]});
+        send("POST", tags, rule);
+        step(Step::Check);
+        // One that names nobody any more.
+        let nobody = serde_json::json!({"whitelist_usernames": []});
+        send("PATCH", &format!("{tags}/1"), nobody);
+        step(Step::Check);
+        let rule = serde_json::json!({"name_pattern": "/^[0-9]/",
+            "whitelist_usernames": ["v3-worker"]});
+        send("POST", tags, rule);
+        let check = Request {
+            step: Step::Check,
+            ..request.clone()
+        };
+        let why = check.run(&RealSystem).unwrap_err().to_string();
+        assert!(why.contains("of own/std names v3-worker"), "{why}");
+        send("DELETE", &format!("{tags}/2"), serde_json::json!({}));
+        step(Step::Check);
         // A user that sees more than it is given is refused.
         let seen = serde_json::json!({"restricted": false, "login_name": "", "source_id": 0});
         let restrict = |seen| send("PATCH", "/admin/users/v3-worker", seen);

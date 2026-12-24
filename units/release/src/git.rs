@@ -38,6 +38,18 @@ const CHANGE: &str = "refs/release/change";
 /// Who makes a commit of the proof.
 const PROVER: &str = "hgl-ai release <release@example.invalid>";
 
+/// The server did not take a push, in its words for the ref.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git push failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
     pub url: String,
@@ -501,8 +513,7 @@ impl Copy {
             let line = line.strip_prefix("!\t")?;
             line.split_once('\t').map(|(_, why)| why)
         });
-        let why = line(why.unwrap_or("no reason was given"));
-        Err(anyhow!("git push failed: {why}"))
+        Err(Refused(line(why.unwrap_or("no reason was given"))).into())
     }
 
     async fn checked(

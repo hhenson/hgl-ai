@@ -307,7 +307,8 @@ thread in which something was said. The newest come first. It prints nothing whe
 `hgl-ai thread import FILE`, the operator's, brings in v2's threads and the old decisions
 (`src/import.rs`, `src/old.rs`). One request for each row, no note and no event, since each is on its
 issue already. `--dry-run` runs the same import over a hub that keeps the writes to itself
-(`src/dry.rs`), so it says of each row what the import would, and writes nothing.
+(`src/dry.rs`), so it says of each row what the import would, and writes nothing. A thread whose id
+is not of its kind (`q-` a question, `c-` a conversation) is refused: one such stops every landing.
 
 ```
 hgl-ai thread list --json > FILE        in v2

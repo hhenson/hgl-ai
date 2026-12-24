@@ -67,6 +67,8 @@ pub(super) struct Bound {
     replays: requests::Replays,
     pub chore: chores::Chore,
     said: Value,
+    /// The beats since it was stated.
+    unchanged: u32,
     /// The binding whose statement as bound is on the hub.
     /// The bindings whose statement this bridge has made or found.
     stated: std::collections::BTreeSet<u64>,
@@ -329,6 +331,7 @@ impl Bound {
             replays: requests::Replays::new(),
             chore: Default::default(),
             said: Value::Null,
+            unchanged: 0,
             stated: Default::default(),
             quiet: 0,
         }
@@ -612,7 +615,7 @@ impl Bound {
         requests::resume(bus, &self.name, &self.doc, running, &mut self.replays).await
     }
 
-    async fn beat(&mut self, bus: &Bus, quiet: u32) -> Result<()> {
+    async fn beat(&mut self, bus: &Bus, tuning: &Tuning) -> Result<()> {
         for d in self
             .pending
             .iter()
@@ -633,9 +636,12 @@ impl Bound {
         }
         if self.serves(bus.host()?) {
             self.activity.serving(bus.hub.clock().now());
-            self.said = Value::Null;
+            self.unchanged += 1;
+            if self.unchanged >= tuning.state_beats {
+                self.said = Value::Null;
+            }
             self.resume(bus).await?;
-            self.close_drained(bus, quiet).await?;
+            self.close_drained(bus, tuning.quiet_beats).await?;
         }
         Ok(())
     }
@@ -1095,7 +1101,7 @@ impl Bound {
                 .any(|a| dispatch::waiting(a) && !self.ended.contains(&a["id"]))
     }
 
-    /// Published on a change, and with the bridge's own beat.
+    /// Published on a change, and again after `state_beats` without one.
     pub(super) async fn advertise(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
         if !self.serves(bus.host()?) || self.cleared() {
             return Ok(());
@@ -1157,6 +1163,7 @@ impl Bound {
                 .publish(Draft::new("evt.bridge.seat", body.clone()))
                 .await?;
             self.said = body;
+            self.unchanged = 0;
         }
         Ok(())
     }
@@ -1385,10 +1392,10 @@ impl Bridge {
             self.track(&name).await;
         }
         let (bus, opts, rules) = (&self.bus, &self.opts, &self.state.rules);
-        let quiet = self.state.tuning.quiet_beats;
+        let tuning = &self.state.tuning;
         for bound in self.bound.values_mut() {
             let step = async {
-                bound.beat(bus, quiet).await?;
+                bound.beat(bus, tuning).await?;
                 bound.take(bus, opts, rules).await
             };
             if let Err(error) = step.await {

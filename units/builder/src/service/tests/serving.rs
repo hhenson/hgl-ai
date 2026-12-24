@@ -271,8 +271,7 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
          [[step]]\nname='night'\non=['nightly']\nrun='true'\n\
          [[step]]\nname='test'\nneeds=['step:lint']\nrun='true'\n";
     let site = Site::new(recipe).await;
-    let example = std::path::Path::new("../../contracts");
-    let mut contracts = Contracts::open(&[example.to_owned()]).unwrap();
+    let mut contracts = Contracts::built().unwrap();
     let slot = site.worker.slots.acquire().await.unwrap();
     let mut rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
     site.submit(FIRST).await;

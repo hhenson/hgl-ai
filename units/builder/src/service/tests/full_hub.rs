@@ -143,7 +143,7 @@ async fn a_result_that_waits_for_the_hub_is_left_to_a_successor() {
 #[tokio::test]
 async fn jetstream_keeps_one_piece_and_takes_a_result_once_it_has_room() {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let layout = Layout::built().unwrap();
     let identity = |unit: &str| {
         let row = layout.units.iter().find(|u| u.unit == unit).unwrap();
         match row.per_host {
