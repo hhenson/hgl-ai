@@ -10,7 +10,7 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 pub(super) const MOST_PEAK_RUNS: u32 = 1000;
 
-/// Each figure with its lowest and highest value in the rules document.
+/// Each figure that the rules document can set, with its lowest and highest value there.
 pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
@@ -23,6 +23,39 @@ pub(crate) const FIGURES: [(&str, u32, u32); 8] = [
     // More than its limit no step can use.
     ("step_unmeasured_gib", 1, LIMIT_GIB),
 ];
+
+/// The builder's figures that `tester` of doc.rules.v2 does not have: the host file alone
+/// sets them.
+const HOST_FIGURES: [(&str, u32, u32); 3] = [
+    ("step_cpu_sample_ms", 100, 60_000),
+    ("step_cpu_burst_ms", 10, 60_000),
+    ("step_poll_ms", 100, 60_000),
+];
+
+fn all() -> impl Iterator<Item = (&'static str, u32, u32)> {
+    FIGURES.into_iter().chain(HOST_FIGURES)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Times {
+    /// The shortest interval of the average reading of idle cores.
+    pub average: Duration,
+    /// The same for the recent one: dispatches in one burst share a reading.
+    pub recent: Duration,
+    /// A run that waits on a pool shared with another process looks again this often for
+    /// what that process released.
+    pub poll: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            average: Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 2 }),
+            recent: Duration::from_millis(250),
+            poll: Duration::from_secs(1),
+        }
+    }
+}
 
 /// The figures in force, as admission uses them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +77,7 @@ pub(crate) struct Rules {
     pub least_margin: u64,
     /// What a step without a measured run reserves where its recipe sets no `memcap_gb`.
     pub unmeasured: u64,
+    pub times: Times,
 }
 
 impl Rules {
@@ -59,6 +93,7 @@ impl Rules {
             margin: 10,
             least_margin: 256 << 20,
             unmeasured: u64::from(LIMIT_GIB) << 30,
+            times: Times::default(),
         }
     }
 
@@ -76,6 +111,7 @@ impl Rules {
             return Err("step_reserve_gib leaves no memory for steps".into());
         }
         let was = Self::of(total);
+        let ms = |set: Option<u32>, was| set.map_or(was, |n| Duration::from_millis(n.into()));
         Ok(Self {
             total,
             pool_gib,
@@ -90,6 +126,11 @@ impl Rules {
             least_margin: (cfg.step_peak_margin_mib)
                 .map_or(was.least_margin, |n| u64::from(n) << 20),
             unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
+            times: Times {
+                average: ms(cfg.step_cpu_sample_ms, was.times.average),
+                recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
+                poll: ms(cfg.step_poll_ms, was.times.poll),
+            },
         })
     }
 
@@ -126,6 +167,9 @@ impl Rules {
             "step_peak_margin_percent": self.margin,
             "step_peak_margin_mib": self.least_margin >> 20,
             "step_unmeasured_gib": self.unmeasured >> 30,
+            "step_cpu_sample_ms": self.times.average.as_millis() as u64,
+            "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
+            "step_poll_ms": self.times.poll.as_millis() as u64,
         })
     }
 }
@@ -133,7 +177,7 @@ impl Rules {
 impl std::fmt::Display for Rules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let report = self.report();
-        for (i, (name, ..)) in FIGURES.iter().enumerate() {
+        for (i, (name, ..)) in all().enumerate() {
             let space = if i == 0 { "" } else { " " };
             write!(f, "{space}{name}={}", report[name])?;
         }
@@ -154,7 +198,7 @@ fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
 
 fn check(cfg: &Builder) -> Result<(), String> {
     let set = json!(cfg);
-    for (name, low, high) in FIGURES {
+    for (name, low, high) in all() {
         // Host files that were good before these figures had a range must stay so. More
         // than the host's memory is no limit.
         let high = match name {
@@ -184,17 +228,20 @@ fn shown(value: &Value) -> String {
 }
 
 /// What the rules document's `tester` section sets for `host`, by figure, and the names
-/// there that this version does not know. What is there in another shape is an error, and
-/// never the same as absent.
-pub(crate) fn of_host(section: &Value, host: &str) -> Result<(Value, Vec<String>), String> {
+/// there that this version does not know. What is there in another shape, null too, is an
+/// error, and never the same as absent.
+pub(crate) fn of_host(section: Option<&Value>, host: &str) -> Result<(Value, Vec<String>), String> {
     let (mut set, mut unknown) = (json!({}), Vec::new());
-    if !section.is_object() && !section.is_null() {
+    let Some(section) = section else {
+        return Ok((set, unknown));
+    };
+    let Some(rows) = section.as_object() else {
         return Err(format!(
             "tester must be a table of figures, not {}",
             shown(section)
         ));
-    }
-    for (name, hosts) in section.as_object().into_iter().flatten() {
+    };
+    for (name, hosts) in rows {
         let Some(&(name, low, high)) = FIGURES.iter().find(|(known, ..)| known == name) else {
             if !hosts[host].is_null() {
                 unknown.push(crate::redact::single_line(name, 40));
@@ -240,12 +287,17 @@ mod tests {
         let set = json!(Builder::default());
         let names = set.as_object().unwrap().keys().map(String::as_str);
         let mut names: Vec<_> = names.filter(|n| *n != "concurrency").collect();
-        let mut known = FIGURES.map(|(name, ..)| name);
+        let mut known: Vec<_> = all().map(|(name, ..)| name).collect();
         known.sort_unstable();
         names.sort_unstable();
         assert_eq!(names, known);
 
         let rules = Rules::new(&Builder::default(), RAM).unwrap();
+        let sample = if cfg!(target_os = "macos") {
+            1000
+        } else {
+            2000
+        };
         let reserve = if cfg!(target_os = "linux") { 24 } else { 16 };
         assert_eq!(rules.total, (128 - reserve) << 30);
         assert_eq!(
@@ -253,7 +305,8 @@ mod tests {
             format!(
                 "step_pool_gib=0 step_reserve_gib={reserve} step_backfill_seconds=120 \
                  step_min_jobs=2 step_peak_runs=10 step_peak_margin_percent=10 \
-                 step_peak_margin_mib=256 step_unmeasured_gib=32"
+                 step_peak_margin_mib=256 step_unmeasured_gib=32 \
+                 step_cpu_sample_ms={sample} step_cpu_burst_ms=250 step_poll_ms=1000"
             )
         );
         // A misspelt one is refused, as in the builder's host file.
@@ -278,6 +331,29 @@ mod tests {
                 _ => assert_eq!(row["maximum"], high, "{name}"),
             }
         }
+        for (name, low, high) in HOST_FIGURES {
+            assert!(!rows.contains_key(name), "the document sets {name} now");
+            let row = &schema["properties"]["builder"]["properties"][name];
+            let row = &row["additionalProperties"];
+            assert_eq!(
+                (&row["minimum"], &row["maximum"]),
+                (&json!(low), &json!(high))
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_file_sets_the_times_of_the_readings() {
+        for (name, low, high) in HOST_FIGURES {
+            for value in [low, high] {
+                let rules = Rules::new(&read(&format!("{name}={value}")), RAM).unwrap();
+                assert_eq!(rules.report()[name], value, "{name}");
+            }
+            for bad in [low - 1, high + 1] {
+                let why = Rules::new(&read(&format!("{name}={bad}")), RAM).unwrap_err();
+                assert!(why.starts_with(name), "{why}");
+            }
+        }
     }
 
     #[test]
@@ -285,7 +361,7 @@ mod tests {
         for (name, low, high) in FIGURES {
             for value in [low, high] {
                 let section = json!({name:{"host-a":value,"host-b":"other"}});
-                let (set, unknown) = of_host(&section, "host-a").unwrap();
+                let (set, unknown) = of_host(Some(&section), "host-a").unwrap();
                 assert_eq!((&set, unknown.len()), (&json!({name:value}), 0));
                 // A reserve of the highest value leaves nothing, which is refused.
                 match Rules::new(&over(&Builder::default(), &set).unwrap(), RAM) {
@@ -310,18 +386,23 @@ mod tests {
     #[test]
     fn a_bad_value_names_its_figure_and_an_unknown_one_is_told() {
         for bad in [json!(1025), json!(-1), json!("2"), json!(2.5), json!(null)] {
-            let why = of_host(&json!({"step_min_jobs":{"h":bad}}), "h").unwrap_err();
+            let why = of_host(Some(&json!({"step_min_jobs":{"h":bad}})), "h").unwrap_err();
             assert!(why.starts_with("step_min_jobs must be from 0 to 1024, not "));
         }
         // Another shape is not the same as no value, which would bring the file's back.
-        for bad in [json!(40), json!([]), json!({"step_pool_gib":40})] {
-            assert!(of_host(&bad, "h").is_err(), "{bad}");
+        for bad in [
+            json!(null),
+            json!(40),
+            json!([]),
+            json!({"step_pool_gib":40}),
+        ] {
+            assert!(of_host(Some(&bad), "h").is_err(), "{bad}");
         }
         let section = json!({"step_later":{"h":1},"step_small_mib":{"x":1},
             "step_min_jobs":{"x":7}});
-        let (set, unknown) = of_host(&section, "h").unwrap();
+        let (set, unknown) = of_host(Some(&section), "h").unwrap();
         assert_eq!((set, unknown), (json!({}), vec!["step_later".to_owned()]));
-        assert_eq!(of_host(&Value::Null, "h").unwrap().0, json!({}));
+        assert_eq!(of_host(None, "h").unwrap().0, json!({}));
 
         // The host file may name more memory than the document, and nothing else.
         let most = u32::MAX;

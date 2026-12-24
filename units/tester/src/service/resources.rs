@@ -26,16 +26,20 @@ type Watch = (Revisions, Option<Revision>);
 
 impl Worker {
     /// Take the figures that the rules document has now, then each change to them, until
-    /// the shutdown. A hub that does not answer leaves the figures as they are.
+    /// the shutdown. It returns once the first ones are in force: until the hub gives the
+    /// document, and with a bad one the last good set, no step may start. A hub that does
+    /// not answer later leaves the figures as they are.
     pub(crate) async fn follow_figures(&self, h: Bus) {
-        let mut following = Following {
-            lane: self.lane.clone(),
-            good: Value::Null,
-            refused: Value::Null,
-            unknown: Vec::new(),
-            written: None,
-        };
+        let mut following = Following::new(self.lane.clone());
         let mut watch = following.open(h.as_ref()).await;
+        while following.good.is_null() {
+            if let Err(error) = &watch {
+                tracing::warn!(%error, "no test starts before the step figures are read, retrying");
+            }
+            following.pause(h.as_ref()).await;
+            watch = following.open(h.as_ref()).await;
+        }
+        self.lane.open_pool();
         let task = tokio::spawn(async move {
             loop {
                 let error = match watch {
@@ -54,6 +58,16 @@ impl Worker {
 }
 
 impl Following {
+    fn new(lane: Arc<Lane>) -> Self {
+        Self {
+            lane,
+            good: Value::Null,
+            refused: Value::Null,
+            unknown: Vec::new(),
+            written: None,
+        }
+    }
+
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
@@ -65,7 +79,7 @@ impl Following {
 
     /// Take each change until the watch ends, which is why it returns. A write of the row
     /// that failed is tried again meanwhile, and stops no change.
-    async fn follow(&mut self, h: &dyn Hub, (mut changes, applied): Watch) -> anyhow::Error {
+    async fn follow(&mut self, h: &dyn Hub, (mut changes, mut applied): Watch) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
         // The file may have changed since the document was taken.
         self.reread(h).await;
@@ -77,9 +91,19 @@ impl Following {
                         Some(Err(error)) => return error.into(),
                         None => return anyhow::anyhow!("the watch of {RULES} ended"),
                     };
-                    // The watch begins with a value that may be older than the one taken.
-                    let old = !doc.is_deleted() && applied.is_some_and(|a| doc.revision < a);
-                    if !old && let Err(error) = self.take(h, Some(&doc)).await {
+                    // The watch begins with what may be older than the value taken. A
+                    // deletion has no revision to tell, so the document does.
+                    let doc = match applied {
+                        Some(taken) if doc.is_deleted() => match h.doc_get(RULES).await {
+                            Ok(Some(now)) if now.revision >= taken => continue,
+                            Ok(now) => now,
+                            Err(error) => return error.into(),
+                        },
+                        Some(taken) if doc.revision < taken => continue,
+                        _ => Some(doc),
+                    };
+                    applied = None;
+                    if let Err(error) = self.take(h, doc.as_ref()).await {
                         return error;
                     }
                 }
@@ -97,14 +121,13 @@ impl Following {
     }
 
     async fn take(&mut self, h: &dyn Hub, doc: Option<&Doc>) -> Result<()> {
-        // A document that is gone reads as null.
-        let doc = doc.filter(|d| !d.value.is_null());
+        let doc = doc.filter(|d| !d.is_deleted());
         let revision = json!(doc.map(|d| d.revision.0));
         let section = match doc.map(|d| &d.value) {
-            Some(Value::Object(rules)) => rules.get("tester").cloned().unwrap_or_default(),
-            other => other.cloned().unwrap_or_default(),
+            Some(Value::Object(rules)) => rules.get("tester"),
+            other => other,
         };
-        let applied = figures::of_host(&section, &self.lane.cfg.host).and_then(|(set, unknown)| {
+        let applied = figures::of_host(section, &self.lane.cfg.host).and_then(|(set, unknown)| {
             self.lane.set_step_figures(set.clone())?;
             Ok((set, unknown))
         });
@@ -122,8 +145,8 @@ impl Following {
                         %revision,
                         "step figures refused, the last good set stays: {error}"
                     );
-                    self.refused = json!({"rules_revision":revision,"error":error});
                 }
+                self.refused = json!({"rules_revision":revision,"error":error});
                 self.unknown.clear();
             }
         }
@@ -273,10 +296,14 @@ mod tests {
         }
 
         fn file(&self, resources: &str) {
+            self.whole_file(&format!("step_reserve_gib=0\n{resources}"));
+        }
+
+        fn whole_file(&self, resources: &str) {
             let dir = self.dir.path();
             let text = format!(
                 "[tester]\nhost='test-a'\nroot={dir:?}\nrules_retry_seconds=60\n\
-                 [tester.resources]\nconcurrency=1\nstep_reserve_gib=0\n{resources}\n"
+                 [tester.resources]\nconcurrency=1\n{resources}\n"
             );
             std::fs::write(dir.join("host.toml"), text).unwrap();
         }
@@ -347,6 +374,17 @@ mod tests {
         let all = crate::cli::client(site.h.as_ref(), "resources", &[], None);
         assert_eq!(all.await.unwrap().value, json!([refused]));
 
+        // The row names the last revision that was refused, also for the same reason.
+        let bad = json!({"step_peak_runs":{"test-a":1001}});
+        let again = site.set(bad).await;
+        let row = next().await;
+        assert_eq!(row["refused"], json!({"rules_revision":again,"error":why}));
+        // A section that is there without a table is not an absent one.
+        let null = site.set(Value::Null).await;
+        let row = next().await;
+        assert_eq!(row["refused"]["rules_revision"], null, "{row}");
+        assert_eq!(row["in_force"], refused["in_force"]);
+
         // Without a value the host file's figure is in force again.
         site.set(json!({})).await;
         assert_eq!(
@@ -402,6 +440,81 @@ mod tests {
         assert_eq!(row["in_force"]["figures"]["step_peak_runs"], 7);
         assert_eq!(row["in_force"]["rules_revision"], good);
         assert_eq!(row["refused"]["rules_revision"], bad);
+        w.shutdown().await;
+    }
+
+    /// Otherwise a queued run could start under the host file's figures alone.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_begins_before_the_rules_and_the_last_good_set_are_read() {
+        let mut site = Site::new();
+        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        w.shutdown().await;
+        site.set(json!({"step_min_jobs":{"test-a":"4"}})).await;
+        for unread in [RULES, ROW] {
+            let cut = crate::cut::Cut::new(site.h.clone());
+            cut.fail_next_read(unread);
+            let w = site.start();
+            {
+                let follow = w.follow_figures(cut);
+                tokio::pin!(follow);
+                let retry = tokio::select! {
+                    () = &mut follow => panic!("it began without {unread}"),
+                    retry = site.waits.recv() => retry.unwrap(),
+                };
+                site.clock.advance(retry);
+                follow.await;
+            }
+            assert_eq!(w.lane.step_figures().0["step_min_jobs"], 4, "{unread}");
+            w.shutdown().await;
+        }
+    }
+
+    /// The deletion is in the watch, and the document made after it is taken already.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_older_than_the_value_taken_changes_nothing() {
+        let site = Site::new();
+        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let w = site.start();
+        let changes = site.h.doc_watch(RULES).await.unwrap();
+        let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
+        site.rules.doc_delete(RULES, former).await.unwrap();
+        site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+
+        let h = site.h.as_ref();
+        let mut following = Following::new(w.lane.clone());
+        let now = h.doc_get(RULES).await.unwrap().unwrap();
+        following.take(h, Some(&now)).await.unwrap();
+        let mut rows = h.doc_watch(ROW).await.unwrap();
+        assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
+        site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+        let row = tokio::select! {
+            error = following.follow(h, (changes, Some(now.revision))) => panic!("{error}"),
+            row = rows.next() => row.unwrap().unwrap().value,
+        };
+        // The next row after 5: the host file's 2 was never in force.
+        assert_eq!(*min_jobs(&row), 6, "{row}");
+        w.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_file_that_is_bad_alone_is_refused_also_under_a_good_set() {
+        let site = Site::new();
+        site.set(json!({"step_reserve_gib":{"test-a":0}})).await;
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        rows.next().await.unwrap().unwrap();
+        // More than the host has.
+        site.whole_file("step_reserve_gib=4294967295");
+        let line = w.lane.figures_check().line();
+        assert!(line.contains("host file is refused"), "{line}");
+        // So the set can always be taken back.
+        site.set(json!({})).await;
+        let row = rows.next().await.unwrap().unwrap().value;
+        assert_eq!(row["in_force"]["set"], json!({}), "{row}");
+        assert_eq!(row["refused"], Value::Null);
         w.shutdown().await;
     }
 

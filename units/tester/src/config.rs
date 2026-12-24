@@ -19,6 +19,9 @@ pub struct Builder {
     pub step_peak_margin_percent: Option<u32>,
     pub step_peak_margin_mib: Option<u32>,
     pub step_unmeasured_gib: Option<u32>,
+    pub step_cpu_sample_ms: Option<u32>,
+    pub step_cpu_burst_ms: Option<u32>,
+    pub step_poll_ms: Option<u32>,
 }
 /// What a tester runs: the OS and CPU of the artifacts, as builds name them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

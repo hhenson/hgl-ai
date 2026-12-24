@@ -21,7 +21,7 @@ async fn begin(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
     cfg.host_file = Some(path);
     let w = Worker::new(Lane::new(cfg).unwrap());
     let h = p.connect("tester");
-    w.start(h.clone()).await.unwrap();
+    crate::cli::begin(&w, &h).await.unwrap();
     let service = serve(h, e, &w).await;
     (w, service)
 }
@@ -100,11 +100,14 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     let (built, server) = pack_with(&p, own).await;
     let dir = tempfile::tempdir().unwrap();
     settings(dir.path(), "step_pool_gib=2");
+    let (w, mut service) = begin(&p, &e, dir.path()).await;
+    let h = p.connect("tester");
+    let mut rows = h.doc_watch("doc.tester.resources.test-a").await.unwrap();
+    // The pool has taken steps with 2 GiB, so the step may wait for that size.
     let rules = p.connect("rules");
     let low = json!({"tester":{"step_pool_gib":{"test-a":1}}});
     let low = rules.doc_create(RULES, low).await.unwrap();
-    let (w, mut service) = begin(&p, &e, dir.path()).await;
-    w.follow_figures(p.connect("tester")).await;
+    while rows.next().await.unwrap().unwrap().value["in_force"]["rules_revision"] != low.0 {}
 
     deliver_build(&mut p, &mut service, &built).await;
     w.lane.pool().unwrap().blocked.notified().await;

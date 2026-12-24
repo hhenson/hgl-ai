@@ -199,9 +199,9 @@ pub(crate) async fn serve(
     served?;
     display(json!({"stopped":true}))
 }
-/// Take work, with `tester.lock` held. The step figures come first, so that no queued run
-/// starts under those of the host file alone.
-async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
+/// Take work, with `tester.lock` held. The step figures come first, however long the hub
+/// takes to give them, so that no queued run starts under those of the host file alone.
+pub(crate) async fn begin(worker: &Worker, h: &Arc<dyn Hub>) -> Result<()> {
     worker.follow_figures(h.clone()).await;
     worker.start(h.clone()).await
 }

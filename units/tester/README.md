@@ -377,10 +377,18 @@ status` shows them as `reserved` and `peak`, the latter with the limit.
 | `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
 | `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
 | `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
+| `step_cpu_sample_ms` | 2000, on macOS 1000 | 100 to 60000 | Host file only. The shortest interval of the average reading of idle cores (Linux). |
+| `step_cpu_burst_ms` | 250 | 10 to 60000 | Host file only. The same for the recent reading, which steps that start this close together share (Linux). |
+| `step_poll_ms` | 1000 | 100 to 60000 | Host file only. How often a waiting run looks again for what another process released. |
+
+The ranges are those of the rules document. A host file may give `step_pool_gib` and
+`step_reserve_gib` up to 4294967295, as before there was a range. `doc.rules.v2` has no
+`tester` figure for those marked host file only, and one set there is shown as `unknown`.
 
 These have the builder's names, defaults and meaning of 0 (hgl-ai#3191). Each can be set in
 `[tester.resources]` of the host file, which the running service reads again as it does the
-settings under Running. A misspelt name there is refused. The owner's channels and the
+settings under Running. A misspelt name there is refused, and so is a file whose figures are
+not good without those of the rules. The owner's channels and the
 operator change one with a command, and that goes over the host file's figure:
 
     hgl-ai rules set tester.step_backfill_seconds.HOST 60 --reason TEXT
@@ -389,10 +397,11 @@ operator change one with a command, and that goes over the host file's figure:
 `doc.rules.rules` and applies a change to waiting steps at once, with no restart. A running
 step keeps its grant. All of a host's figures are checked together: with a bad one, or with
 `tester` or a known figure in another shape, the last good set stays in force, also after a
-restart. A change of `concurrency` needs a restart.
+restart. A change of `concurrency` needs a restart. At its start the tester takes no work until
+it has read the rules, and tries again each `rules_retry_seconds`.
 
 A step that asks for more than the pool ends as not run only if the pool was never that
-large since the tester started. Where a figure made the pool smaller, the step waits for a
+large since the tester began to take work. Where a figure made the pool smaller, the step waits for a
 larger one and holds no other step back.
 
 `hgl-ai test resources [HOST]` shows `doc.tester.resources.<host>`: the figures in force,
@@ -415,7 +424,8 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
   of the reserve begins this anew.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
   what does, but at least half of the pool. If it asked for more than is free, it gets
-  what is free, with the jobs for that, and no other step starts beside it.
+  what is free, with the jobs for that, and no other step starts beside it, also when the
+  pool is made larger meanwhile.
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.
 

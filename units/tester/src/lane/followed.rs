@@ -80,6 +80,9 @@ impl Followed {
             })
             .and_then(|s| {
                 s.figures.check()?;
+                // It must be good alone too, as at a start: the rules document may take
+                // back what it sets at any time.
+                together(&s.resources, &json!({}), self.ram)?;
                 let rules = together(&s.resources, &now.set, self.ram)?;
                 Ok((s, rules))
             });

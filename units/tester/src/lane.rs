@@ -386,6 +386,12 @@ impl Lane {
         }
         Ok(())
     }
+    /// The step pool takes steps from now on.
+    pub(crate) fn open_pool(&self) {
+        if let Some(pool) = &self.admission {
+            pool.open();
+        }
+    }
     /// The step figures in force by name, and the bytes of the pool, if there is one.
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
         let rules = self.followed.read().rules;

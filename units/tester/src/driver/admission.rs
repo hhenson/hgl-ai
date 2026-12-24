@@ -359,7 +359,7 @@ pub struct Host {
     rules: RwLock<Rules>,
     /// Where they are read again, at each request.
     source: Option<Source>,
-    /// The largest size that the pool has had. A step that asks for more than a pool made
+    /// The largest size that the pool has had since it takes steps. A step that asks for more than a pool made
     /// smaller, but no more than this, waits for a larger one.
     largest: AtomicU64,
     sample: Sample,
@@ -455,7 +455,7 @@ impl Host {
         let sample = move |rules: &Rules| {
             #[cfg(target_os = "macos")]
             if profiles {
-                let (cores, since) = super::mac_cpu::free(cores, monotonic())?;
+                let (cores, since) = super::mac_cpu::free(cores, monotonic(), rules.times)?;
                 return Ok(Capacity {
                     since,
                     bytes: rules.total,
@@ -470,6 +470,7 @@ impl Host {
                 });
             }
             let mut window = cpu.lock().unwrap();
+            window.times = rules.times;
             let idle =
                 window.update(cores, monotonic(), &std::fs::read_to_string("/proc/stat")?)?;
             let mut free = Capacity::linux(
@@ -590,6 +591,21 @@ impl Host {
     /// The figures in force.
     fn rules(&self) -> Rules {
         *self.rules.read().unwrap()
+    }
+
+    /// How often a run that waits on a shared pool looks again.
+    pub(super) fn poll(&self) -> Duration {
+        self.rules().times.poll
+    }
+
+    /// The pool takes steps from now on, with the figures as they are now. A larger one
+    /// that only the host file named before was never offered to a step.
+    pub(crate) fn open(&self) {
+        let _state = self.state.lock().unwrap();
+        if let Some(source) = &self.source {
+            *self.rules.write().unwrap() = source();
+        }
+        self.largest.store(self.rules().total, Ordering::SeqCst);
     }
 
     /// Take the figures as they are now, and have the waiting steps ask again if they
@@ -861,7 +877,8 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
-        if peers.blocked || state.draining {
+        // The pool may be larger now than the one that a reduced grant holds whole.
+        if peers.blocked || state.draining || state.running.values().any(|r| r.exclusive) {
             pool = 0;
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
@@ -2447,6 +2464,40 @@ mod tests {
         let (small, _) = adjustable(36);
         let refused = small.build().client(|| {}).admit(0, "demo", &step, 1);
         assert!(matches!(refused, Err(HostError::Failed(_))));
+    }
+
+    /// The host file's pool, before the rules document lowered it, was offered to no step.
+    #[test]
+    fn a_pool_that_never_took_steps_holds_none_back() {
+        let (host, set) = adjustable(48);
+        set(&|r| r.total = 36 << 30);
+        host.open();
+        let client = host.build().client(|| {});
+        let refused = client.admit(0, "demo", &step(""), 1);
+        assert!(matches!(refused, Err(HostError::Failed(_))));
+        set(&|r| r.total = 48 << 30);
+        set(&|r| r.total = 36 << 30);
+        assert!(client.admit(0, "demo", &step(""), 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reduced_grant_keeps_the_pool_when_that_grows() {
+        let (mut host, _at, free) = sampled(32);
+        let total = Arc::new(AtomicU64::new(32));
+        let read = total.clone();
+        host.follow(move || Rules::of(read.load(Ordering::SeqCst) << 30));
+        measured(&host, 40, 16);
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        free(28);
+        let step = step("memory_per_job_mib=1024");
+        let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
+        assert_eq!(held.reserved, 28 << 30);
+        total.store(64, Ordering::SeqCst);
+        free(60);
+        host.reread();
+        assert!(b.take(1, false).is_none());
+        drop(held);
+        assert!(b.take(1, false).is_some());
     }
 
     /// What came free of a smaller pool says nothing of a larger one.
