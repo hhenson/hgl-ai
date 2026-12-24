@@ -32,6 +32,27 @@ it over by its id to an empty repository. One that only the clone has is refused
 `not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
 that stopped before its record was written also passes at a commit that the forge serves.
 
+Git keeps one stash for all worktrees of a clone, so one task could take the
+entry of another. Before a user has a tree, `make` and `copy` see to it that
+the shared clone has a `reference-transaction` hook that refuses every stash
+entry (hgl-ai#3136). `git stash` leaves the edits as they were. The refused
+entry gets a ref of its own first, `refs/hgl-ai/stash/<commit>`, since an
+autostash can hold an edit that is no longer in the checkout. Git prints the
+commit, and `git stash apply COMMIT` takes it. Entries already in the shared
+list, from before the hook or of a Git without hooks, as **roles** runs it, are
+set aside under such refs too. While one cannot be, no tree is given out. The
+hook also refuses to remove that list, as `git stash clear` does.
+Nothing deletes these refs. A submodule's stash is its tree's own.
+
+The clone's own `core.hooksPath` names its `hooks` directory, so that no other
+setting switches the hook off. `make` and `copy` refuse with the error `tree`,
+and change nothing of it, where the guard would not hold or would cost another
+hook: a `core.hooksPath` that tree's Git reads and whose directory has a hook
+(a relative one is looked up in every worktree of the clone), a
+worktree setting that goes before the clone's, another `reference-transaction`
+hook in the clone, a file system without execution, or refs that are not stored
+as `files`. A setting whose directory has no hook is overridden.
+
 After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git
 configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
@@ -91,6 +112,16 @@ A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
 Git cleanup and leaves a mark for the task.
+
+Files directly in the place, or directly in a task, test or debug tree beside
+`src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
+the task's work landed, that is, `main` on the forge has both the commit that
+the task's tree stands at and its local branch as merged commits. Without an answer from the forge they are copied. The result's `kept`
+has the directory `dir`, the copied `files`, and those `left`: a file over
+10 MiB or past 50 MiB for the place, a link, or one that cannot be read. `kept`
+is absent if there was no such file or the work landed. Everything else outside
+Git is lost with the place: files that are `left`, `tmp`, `build`, other
+directories and the gate tree. The removal of a legacy tree copies none.
 
 The mark refuses `make` and `copy` for that task from then on. It keeps the
 life of the task that ended: `life` in the request, the place in EVT at which

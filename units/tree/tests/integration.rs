@@ -11,6 +11,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "integration/kept.rs"]
+mod kept;
 #[path = "integration/submodules.rs"]
 mod submodules;
 
