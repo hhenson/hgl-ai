@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+use crate::callers::{Callers, Said, Tree};
+
 /// What a rule refuses in a change of one schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -51,21 +53,34 @@ pub struct Comparison {
 
 pub fn compare(old: &Value, new: &Value) -> Comparison {
     // A standalone schema can still have references to its own fragments.
-    let shared = shared_targets(&BTreeMap::from([("", old)]));
-    compare_in_context(old, new, shared.contains(""))
+    let was = BTreeMap::from([("", old)]);
+    let shared = shared_targets(&was).contains("");
+    let callers = Callers {
+        old: Tree::new(&was),
+        new: Tree::new(&BTreeMap::from([("", new)])),
+    };
+    compare_in_context(old, new, shared, Some(&callers))
 }
 
-pub(crate) fn compare_in_context(old: &Value, new: &Value, shared: bool) -> Comparison {
+/// `callers` holds the trees of `old` and `new`, or is `None` where a reference in one of
+/// them cannot be followed: a shared schema then has no new property.
+pub(crate) fn compare_in_context(
+    old: &Value,
+    new: &Value,
+    shared: bool,
+    callers: Option<&Callers>,
+) -> Comparison {
     let mut out = Comparison::default();
     let peers = (!shared).then(Vec::new);
-    node(old, new, "", shared, peers.as_deref(), &mut out);
+    let callers = callers.filter(|_| shared);
+    node(old, new, "", shared, peers.as_deref(), callers, &mut out);
     out.refused.sort();
     out
 }
 
 /// If a caller constrains the same object as a reference, the target's local
-/// fields are incomplete. Decline the exception throughout that file, including
-/// for pointer targets, and follow its references once even in a cycle.
+/// fields are incomplete. Judge that file, including its pointer targets, with
+/// what its callers say (`Callers`), and follow its references once even in a cycle.
 pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<String> {
     let mut shared = BTreeSet::new();
     let mut pending = Vec::new();
@@ -89,7 +104,7 @@ pub(crate) fn referenced_files(path: &str, schema: &Value, pending: &mut Vec<Str
 }
 
 /// Resolve a contract-relative path in the input tree (also used for requests).
-fn target_path(path: &str, relative: &str) -> String {
+pub(crate) fn target_path(path: &str, relative: &str) -> String {
     if relative.is_empty() {
         return path.to_owned();
     }
@@ -207,13 +222,14 @@ fn number(v: &Value) -> Option<f64> {
 }
 
 /// `peers` is all else that the old schema says about the same instance, or `None` where a
-/// caller of a shared schema can say more.
+/// caller of a shared schema can say more; `callers` then has what they say.
 fn node(
     old: &Value,
     new: &Value,
     at: &str,
     shared: bool,
     peers: Option<&[&Value]>,
+    callers: Option<&Callers>,
     out: &mut Comparison,
 ) {
     let all: Option<Vec<&Value>> = peers.map(|p| p.iter().copied().chain([old]).collect());
@@ -332,7 +348,15 @@ fn node(
             }),
             Some(now) => {
                 let peers = all.as_deref().and_then(|all| about(all, name));
-                node(was, now, &here, children_shared, peers.as_deref(), out);
+                node(
+                    was,
+                    now,
+                    &here,
+                    children_shared,
+                    peers.as_deref(),
+                    callers,
+                    out,
+                );
             }
         }
     }
@@ -349,13 +373,21 @@ fn node(
         // takes no less. What it adds needs an example by its own name alone.
         if let Some(was) = old.get("additionalProperties") {
             let mut value = Comparison::default();
-            node(was, now, &here, children_shared, inner, &mut value);
+            node(was, now, &here, children_shared, inner, callers, &mut value);
             out.refused.append(&mut value.refused);
         }
         out.added.push(here);
     }
     match (old.get("items"), new.get("items")) {
-        (Some(o), Some(n)) => node(o, n, &join(at, "items"), children_shared, inner, out),
+        (Some(o), Some(n)) => node(
+            o,
+            n,
+            &join(at, "items"),
+            children_shared,
+            inner,
+            callers,
+            out,
+        ),
         (None, Some(_)) => stricter(out, at, "items", "items is new".into()),
         _ => {}
     }
@@ -369,6 +401,7 @@ fn node(
             &join(at, "additionalProperties"),
             children_shared,
             inner,
+            callers,
             out,
         ),
         (None, Some(_)) => stricter(
@@ -394,7 +427,7 @@ fn node(
             }
             for (i, (o, n)) in o.iter().zip(n).enumerate() {
                 let here = join(at, &format!("oneOf[{i}]"));
-                node(o, n, &here, true, all.as_deref(), out);
+                node(o, n, &here, true, all.as_deref(), callers, out);
             }
             // Beside a branch that matches everything, one more match only rules out: the
             // old schema takes all that the new one takes.
@@ -403,9 +436,14 @@ fn node(
                     closed_list(out, at, "oneOf", &format!("oneOf[{i}] is new"));
                 }
             }
-            second_matches([parent, now], [o, n], all.as_deref(), at, out);
+            let known = match callers {
+                Some(callers) => callers.at(parent, now).map(Known::Callers),
+                None => all.map(Known::Here),
+            };
+            second_matches([parent, now], [o, n], known.as_ref(), at, out);
         }
         (None, Some(branches)) => {
+            let said = callers.and_then(|callers| callers.at(parent, now));
             let is_new = |name: &str| {
                 new_props.contains_key(name)
                     && !old_props.contains_key(name)
@@ -415,9 +453,10 @@ fn node(
                         .get("enum")
                         .and_then(Value::as_array)
                         .is_some_and(|values| values.iter().any(|v| v.get(name).is_some()))
+                    && !said.as_ref().is_some_and(|said| said.names(name))
             };
             // `required` does not exclude non-objects.
-            if !shared
+            if (!shared || said.is_some())
                 && !old.contains_key("additionalProperties")
                 && old.get("type").and_then(Value::as_str) == Some("object")
                 && preserves_old_objects(branches, &is_new)
@@ -459,7 +498,7 @@ fn is_object(schema: Option<&Value>) -> bool {
 fn second_matches(
     [parent, now]: [&Value; 2],
     [old_branches, new_branches]: [&[Value]; 2],
-    known: Option<&[&Value]>,
+    known: Option<&Known>,
     at: &str,
     out: &mut Comparison,
 ) {
@@ -490,10 +529,35 @@ fn second_matches(
 /// only `new` declares was open before, so its loss on the way back says nothing.
 fn accepts_more(old: &Value, new: &Value) -> bool {
     let mut back = Comparison::default();
-    node(new, old, "", true, None, &mut back);
+    node(new, old, "", true, None, None, &mut back);
     back.refused
         .iter()
         .any(|c| matches!(c.kind, Kind::Stricter | Kind::RequiredAdded))
+}
+
+/// All that is known of one instance before a property is added to it.
+enum Known<'a> {
+    /// What the schema itself says, where no other file can say more.
+    Here(Vec<&'a Value>),
+    /// In a shared schema, what its callers say too.
+    Callers(Said<'a>),
+}
+
+impl Known<'_> {
+    fn names(&self, name: &str) -> bool {
+        match self {
+            Self::Here(old) => knows(old, name),
+            Self::Callers(said) => said.names(name),
+        }
+    }
+
+    /// What is known of a property, or `None` where that cannot be told.
+    fn property(&self, name: &str) -> Option<Self> {
+        match self {
+            Self::Here(old) => about(old, name).map(Self::Here),
+            Self::Callers(said) => Some(Self::Callers(said.property(name))),
+        }
+    }
 }
 
 /// Whether some schema of `old`, all of which describe one instance, names the property,
@@ -532,14 +596,9 @@ fn about<'a>(old: &[&'a Value], name: &str) -> Option<Vec<&'a Value>> {
 }
 
 /// Whether each value that the branch matches has a declared property that the old schema
-/// did not know. `old` is all that the old schema says about the instance; `was` and `now`
+/// did not know. `old` is all that is known of the instance; `was` and `now`
 /// are the schema that holds the branch, before and after.
-fn needs_new_field(
-    branch: &Value,
-    old: &[&Value],
-    was: Option<&Value>,
-    now: Option<&Value>,
-) -> bool {
+fn needs_new_field(branch: &Value, old: &Known, was: Option<&Value>, now: Option<&Value>) -> bool {
     let Some(map) = branch.as_object() else {
         return false;
     };
@@ -555,7 +614,7 @@ fn needs_new_field(
     }
     let mut required = str_list(map, "required");
     if required.iter().any(|name| {
-        !knows(old, name) && (child(now, name).is_some() || child(Some(branch), name).is_some())
+        !old.names(name) && (child(now, name).is_some() || child(Some(branch), name).is_some())
     }) {
         return true;
     }
@@ -566,7 +625,7 @@ fn needs_new_field(
     );
     required.iter().any(|name| {
         child(Some(branch), name).is_some_and(|inner| {
-            about(old, name)
+            old.property(name)
                 .is_some_and(|old| needs_new_field(inner, &old, child(was, name), child(now, name)))
         })
     })
@@ -1032,6 +1091,24 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_that_refers_to_itself_is_judged_with_what_stands_there() {
+        let next =
+            |beside: Value| props(json!({"a": {}, "next": {"$ref": "#", "properties": beside}}));
+        let grown = |beside: Value| {
+            let mut new = next(beside);
+            new["properties"]["b"] = json!({});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            new
+        };
+        let refused = [(Kind::Stricter, "oneOf".to_owned())];
+        let (bare, naming) = (json!({"a": {}}), json!({"a": {}, "b": {}}));
+        assert!(kinds(next(bare.clone()), grown(bare.clone())).is_empty());
+        assert_eq!(kinds(next(naming.clone()), grown(naming.clone())), refused);
+        // One that starts to name it in the same change.
+        assert_eq!(kinds(next(bare), grown(naming)), refused);
+    }
+
+    #[test]
     fn an_existing_branch_shares_the_parents_fields() {
         let mut old = props(json!({"a": {}, "b": {}}));
         old["oneOf"] = json!([{"type": "object"}, {"type": "string"}]);
@@ -1391,7 +1468,7 @@ mod tests {
         // A caller of a shared target can know it too.
         let request = |schema: &Value| schema["properties"]["request"].clone();
         for (shared, n) in [(false, 0), (true, 1)] {
-            let found = compare_in_context(&request(&old), &request(&new), shared);
+            let found = compare_in_context(&request(&old), &request(&new), shared, None);
             assert_eq!(twice(found).len(), n, "{shared}");
         }
     }
