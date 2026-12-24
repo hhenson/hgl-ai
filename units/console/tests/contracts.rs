@@ -62,6 +62,21 @@ fn the_page_knows_whom_a_line_can_be_for() {
     assert!(model.contains(&format!("MOST_CHARS = {};", line["text"]["maxLength"])));
 }
 
+/// The page has words for each act that unit owner counts, and for no other.
+#[test]
+fn the_page_knows_each_act_of_the_deputy() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const POWERS = {\n").unwrap().1;
+    let list = list.split_once("\n};").unwrap().0;
+    let page: Vec<&str> = (list.lines())
+        .map(|line| line.trim().split_once(':').unwrap().0)
+        .collect();
+    let acts: serde_json::Value =
+        serde_json::from_str(&CONTRACTS["owner/doc.owner.acts.v1.schema.json"]).unwrap();
+    let act = &acts["properties"]["rows"]["items"]["properties"]["act"];
+    assert_eq!(serde_json::json!(page), act["enum"]);
+}
+
 /// The search that is sent for a reader, and what unit owner gives.
 #[test]
 fn a_search_and_its_result() {

@@ -62,7 +62,7 @@ if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]] && [ -p "DIR/gated" ]; then
   rm "DIR/gated"
 fi
 # The test says when this one ends.
-if [[ $request =~ '"notes":[{'.*'"id":"gated"' ]]; then read -r _ < "DIR/go"; fi
+if [[ $request =~ '"notes":[{'.*'"id":"'(own-)?'gated"' ]]; then read -r _ < "DIR/go"; fi
 if [ "$session" = '"none"' ]; then
   echo '{"outcome":"clean","messages":[]}'
 elif [[ $request =~ '"notes":[{'.*'"id":"own-' ]]; then
@@ -1268,14 +1268,15 @@ async fn a_control_seat_outlives_the_limit_of_its_document() {
     }
     assert!(stated > MAX_DOC_BYTES, "{stated}");
 
-    rig.desk_note("gated").await;
-    next(&mut turns, |b| of(b, "started", "gated")).await;
+    rig.desk_note("own-gated").await;
+    next(&mut turns, |b| of(b, "started", "own-gated")).await;
     let mut doc = bridge.doc_watch(DESK).await.unwrap();
     let admin = rig.live.admin();
     let events = admin.get_stream("EVT").await.unwrap();
     let kept = events.cached_info().config.clone();
     let mut full = kept.clone();
-    full.max_message_size = 1;
+    // Only the end is larger: the seat's own events still go out before it.
+    full.max_message_size = 100_000;
     admin.update_stream(&full).await.unwrap();
     fs::write(&gate, "go\n").unwrap();
     let decided = loop {
@@ -1285,20 +1286,20 @@ async fn a_control_seat_outlives_the_limit_of_its_document() {
         }
     };
     assert_eq!(decided.as_array().unwrap().len(), 1);
-    assert_eq!(decided[0]["body"]["notes"][0]["id"], "gated");
+    assert_eq!(decided[0]["body"]["notes"][0]["id"], "own-gated");
     assert_eq!(decided[0]["published"], false);
     running.stop();
-    assert_eq!(rig.turns("gated").await, (1, 0));
+    assert_eq!(rig.turns("own-gated").await, (1, 0));
     admin.update_stream(&kept).await.unwrap();
 
     let running = Program::start(&rig);
-    let ended = next(&mut turns, |b| of(b, "ended", "gated")).await;
+    let ended = next(&mut turns, |b| of(b, "ended", "own-gated")).await;
     assert_eq!(json!(ended.env.id), decided[0]["id"]);
     assert_eq!(ended.body, decided[0]["body"]);
     rig.note("work-last", "note.assign").await;
     next(&mut turns, |b| of(b, "ended", "work-last")).await;
-    assert_eq!(rig.runs("gated"), 1);
-    assert_eq!(rig.turns("gated").await, (1, 1));
+    assert_eq!(rig.runs("own-gated"), 1);
+    assert_eq!(rig.turns("own-gated").await, (1, 1));
     assert!(running.stop().success());
 }
 
