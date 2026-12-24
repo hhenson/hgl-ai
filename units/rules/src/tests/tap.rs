@@ -88,6 +88,11 @@ async fn each_row_of_setters_needs_the_tap() {
         ("wakes", "wakes", example!("wakes.json", "wakes")),
         ("builder", "builder.step_pool_gib.build-1", json!(96)),
         (
+            "tester",
+            "tester",
+            example!("tester-figures.json", "tester"),
+        ),
+        (
             "fleet.bridge_hosts",
             "fleet",
             json!({"bridge_hosts":{"build-a":["control"]}}),

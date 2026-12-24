@@ -188,8 +188,7 @@ fn a_pass_finds_and_writes_through_its_bridge() {
             let refused = error(held.ask(asked));
             assert!(refused.contains(why), "{refused}");
         }
-        // Each request and result is one of the version that the pass needs. That the bridge
-        // sends these versions is its own to test: here it is played.
+        // Each request and result is one of the version that the bridge sends for triage.
         let example =
             |id: &str, name: &str| contract(&format!("forge/{id}.examples/ok/{name}.json"));
         let (find, write) = ("req.forge.find.v2", "req.forge.write.v3");

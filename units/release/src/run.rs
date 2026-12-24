@@ -111,6 +111,8 @@ pub enum StepState {
 pub struct Step {
     pub name: String,
     pub state: StepState,
+    /// When it came to this state.
+    pub at: Option<String>,
     pub tries: Option<u64>,
     pub until: Option<String>,
     pub url: Option<String>,
@@ -133,6 +135,8 @@ pub struct Stop {
     pub reason: String,
     pub command: Option<String>,
     pub at: String,
+    /// Its own, which the event of it has. `None`: it is from before.
+    pub id: Option<String>,
 }
 
 /// The parts of a run that this version of the unit reads.

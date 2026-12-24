@@ -34,7 +34,7 @@ the message of what a wait ended names the value. All are durations but
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
-| `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a control seat's run (the bridge waits 60 s for a unit) |
+| `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a run (the bridge waits 60 s for a unit) |
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
@@ -250,7 +250,8 @@ those of the builder's plans, `linux-x86_64` and `macos-arm64`, chosen as for
 a unit. Without the directory, or with a link in its place, the ask is refused.
 The builder works the target out from the change and refuses another one, so
 roles does not run `checks`. The prompt offers `kit` also where the kit's
-dependencies change with the locks of units. For a change of two areas it
+dependencies change with the locks of units, where each of these files was
+there before and still is (#4523). For any other change of two areas it
 offers none. A first unit is asked for by its name, as any unit is.
 
 It looks twice: in the checkout when the model asks, so that a wrong choice
@@ -310,20 +311,20 @@ question whose issue the journal does not have holds the Ready.
 A reviewer, an architect at a sign-off and a designer at a read are refused. Their turns never get
 the answer.
 
-## Reaching the hub from a control seat's turn
+## Reaching the hub from a turn
 
-With `--prepared-v1` the run of a control seat gets `HGL_AI_RELAY`, the
-address of the turn's endpoint (#3671). There the endpoint also takes
+With `--prepared-v1` a run gets `HGL_AI_RELAY`, the address of the turn's
+endpoint (#3671; a worker's since #4456). There the endpoint also takes
 `read`, `list` and `send` of `cmd.bridge.relay.v2`, with the turn's own
 token, and passes them to the bridge with the bridge's. The answer comes
 back unchanged. The bridge checks the role again.
 
 | Role | `read`, `list` | `send` |
 | --- | --- | --- |
-| controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log` |
-| triage | yes | `req.forge.find`, `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass, `req.builder.log`, `req.tester.log` |
-| any other control seat | yes | `req.builder.log`, `req.tester.log` |
-| a worker | no | nothing |
+| controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
+| any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| a worker | no | `req.forge.find`, `req.forge.write` |
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
@@ -340,6 +341,36 @@ Where the bridge gives no line within `relay_answer`:
 
 A `send` without a line may have been sent. `unknown` names a request's ID,
 which only the bridge knows.
+
+## Proposing an issue
+
+Inside a worker's turn (#4456, `cmd.roles.issue.v1`):
+
+```
+hgl-ai issue new --title T (--body TEXT | --body-file FILE) [--unit NAME] [--json]
+```
+
+It is one `req.forge.write` with `create_issue` through the relay, in the
+repository of the task. `--unit` gives the one label `unit:NAME`. The bridge
+checks it again and names the proposer in the text. Secrets are masked first.
+
+The `key` is a digest of the turn, the repository, the title, the body and the
+unit, and `first_attempt` is the time in the turn's ID. So the same command
+again in the turn is the same write and makes no second issue. The forge
+adaptor never frees a key, so another unit is another write: a label that the
+forge does not have can be put right. A later turn is another write too.
+
+The run has the turn in `HGL_AI_TURN_ID` and the repository in
+`HGL_AI_TURN_REPO`. An adaptor gives `HGL_AI_TURN` a value of its own.
+
+| Exit | It means |
+| --- | --- |
+| 0 | the issue's number |
+| 1 | refused, with the reason whole. It can say that the issue was made without its label |
+| 10 | no answer: the same command again is safe |
+
+The implementor's prompt names this and `hgl-ai issues find` where the run has
+a relay. A reviewer names follow-ups in the receipt, and its prompt has neither.
 
 ## Instructions
 
@@ -360,12 +391,15 @@ once for each head.
 
 A new session gets the task's text, then its comments, each as JSON with its
 author and time, the oldest first, and marked as text from others. A saved
-session of the author gets the comments made or edited since the last turn of
-its model, or all of them where the handoff has no model part, and the prompt
-says so (#3796). That is `model.turn` and not `role.turn`: a Ready pass is a
-turn that shows no model a comment. Over `comment_bytes` the newest that fit
+session of the author gets the comments that it was not given yet, or that
+were edited since (#3796). No time decides, since state can fold a comment
+late (#4523): `given` in the place's `work.json` has the ID and a hash of each
+comment that a prompt showed the session. It is written after a run that ended well
+and removed before a new session. Where it has nothing of the session, all the
+comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
 are kept (#4107). The prompt then says how many are left out, names the
-newest ten of those, and says that no command of the turn reads them.
+newest ten of those, and says that no command of the turn reads them. The next
+turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
@@ -422,9 +456,9 @@ of the change that `main` changed too, and says if the delta is empty. If
 either merge conflicts, the review is a full one.
 A round at the head that was already reviewed is a dispute (#3082): the
 reviewer answers each disputed finding and does not review the rest again.
-With a saved session a later round also gets each comment on the task that
-was made or edited since the note of that reviewer's round before, or all of
-them where `history` has no such note. `comment_bytes` holds here too. The
+With a saved session a later round also gets the comments on the task that
+the session was not given yet, chosen as for the author, from the same
+`given`. `comment_bytes` holds here too. The
 prompt says that the author's text
 is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
@@ -485,6 +519,7 @@ The turn sends one answer:
 | `--kind done` with the JSON of the prompt, clean and with evidence | one `evt.roles.done.v2` with text alone |
 | `--kind blocked` with the discrepancies | one `evt.roles.blocked.v1` |
 | a plain text with `done`, another head, or a step of the model's own | refused in the turn |
+| `--kind done` with `findings` or `disputes` that are not empty | refused in the turn, which points to `--kind blocked` |
 | none | the turn fails |
 
 The role puts the task, the pull request, the head, the step and, as `ask`,
@@ -539,11 +574,11 @@ session before the run and after it. If the first fails, the turn is
 `prep-failed`; if the second fails or an end stops it, a clean pass becomes
 `failed` and gives no count.
 
-The adaptors are asked for the binding `{"kind":"control"}` with number 1. **They
-refuse it today** (`kit/src/adaptor/binding.rs`: "a control seat alone serves no
-session"), so until they take it each pass is `prep-failed` and no model runs.
-The bridge also sends `req.forge.find` and `req.forge.write` as version 1, which
-has neither a list nor `close_issue`.
+The adaptors get the binding `{"seat":{"kind":"control","name":"triage"},"number":1}`:
+the turn has no number, and one for each pass would leave a directory behind for
+each pass that is killed (#4801). The claim lock allows one pass at a time on a
+host. The bridge sends `req.forge.find` as version 2 and `req.forge.write` as
+version 3 for this role.
 
 ## End of a task
 

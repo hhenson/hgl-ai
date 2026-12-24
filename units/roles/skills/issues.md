@@ -1,6 +1,4 @@
-- `hgl-ai issues list --repo R [--open|--closed] [--label L] [--without L] [--from D] [--to D] [--limit N] [--after NEXT]` lists issues, the open ones without `--closed`. `--from` and `--to` go by the last change. Where there are more, the answer names NEXT.
-- `hgl-ai issues show REPO#N [--after NEXT]` gives one issue whole, with its comments.
-- `hgl-ai issues new --repo R --title T --body-file - [--label L]` makes an issue. Its text is on standard input, as that of a comment and of a reason: this directory is read-only.
-- `hgl-ai issues comment REPO#N --body-file -` writes a comment, `hgl-ai issues label REPO#N add|remove NAME` changes one label, and `hgl-ai issues close REPO#N --reason-file -` closes an issue with the reason as a comment.
-- Each write prints its key first. If one gets no answer, give the same command again with `--key` and that key: so nothing is made twice.
-- A write goes to the repository of this pass alone. Another repository's issue can be read.
+- `hgl-ai issues find WORDS --repo R` finds issues and pull requests by their titles, texts and comments. Each word has to be there, and `--open` leaves out the closed ones. `hgl-ai issues list` and `hgl-ai issues show` do not work in this turn.
+- `hgl-ai issue new --title T --body-file - [--unit UNIT]` proposes a follow-up issue in this task's repository, the body on stdin, and prints its number. Use it for a fault or for work that you found and that is not part of this task. Look first whether there is an issue on it. UNIT is the directory under `units/` that it is about. Triage sets every other label.
+- If it gets no answer, run the same command again: in this turn that makes no second issue. Do not file it again in other words.
+- No other write to the forge works from this turn.

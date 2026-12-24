@@ -276,6 +276,14 @@ mod tests {
         prompt::triage(&Job::parse(v).unwrap(), &Limits::default(), &"a".repeat(40))
     }
 
+    /// The adaptors' own parser: the played one takes any binding (hgl-ai#4801).
+    #[test]
+    fn the_seat_adaptors_take_the_binding_of_a_pass() {
+        let j = Job::parse(&pass("daily")).unwrap();
+        let binding = hgl_ai_kit::adaptor::binding::Binding::from_value(&j.copy()).unwrap();
+        assert_eq!(binding.written(), j.serves());
+    }
+
     #[test]
     fn a_pass_is_of_a_repository_and_has_no_task() {
         for name in NOTES {

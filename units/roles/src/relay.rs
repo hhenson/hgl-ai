@@ -1,4 +1,4 @@
-//! `cmd.bridge.relay.v2` for a control seat's run (hgl-ai#3671): the turn's endpoint passes
+//! `cmd.bridge.relay.v2` for a run (hgl-ai#3671, hgl-ai#4456): the turn's endpoint passes
 //! its reads and requests to the bridge and gives the answer back as it is. The bridge
 //! checks the role again and stamps what it sends. Its address and token stay here.
 use crate::{
@@ -17,9 +17,16 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
+pub const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
+/// A search of the forge adaptor's copy of the issues.
+const FIND: &str = "req.forge.find";
+/// A write on the forge. The bridge takes only a new issue of the task's repository from a
+/// worker. Triage has [`WRITES`], and no other control seat has one.
+pub const WRITE: &str = "req.forge.write";
+/// What a worker may send. It reads and lists nothing.
+const WORKER: [&str; 2] = [FIND, WRITE];
 /// What every control seat may send.
-const ANY: [&str; 2] = ["req.builder.log", "req.tester.log"];
+const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
 /// What the controller may send as well.
 const CONTROLLER: [&str; 4] = [
     "req.rules.set",
@@ -27,9 +34,7 @@ const CONTROLLER: [&str; 4] = [
     "req.tester.again",
     "req.coordinator.again",
 ];
-/// What triage may send as well, and the writes that it may ask for (hgl-ai#4555).
-const FIND: &str = "req.forge.find";
-const WRITE: &str = "req.forge.write";
+/// The writes that triage may ask for (hgl-ai#4555).
 const WRITES: [&str; 5] = [
     "create_issue",
     "post_comment",
@@ -58,19 +63,23 @@ fn refusal(
     operation: &str,
     value: &Value,
 ) -> Option<String> {
-    if !control {
-        return Some(format!(
-            "the role {role} may not {operation}: only a control seat reaches the hub from its turn"
-        ));
-    }
     if operation != "send" {
-        return None;
+        return (!control).then(|| {
+            format!(
+                "the role {role} may not {operation}: only a control seat reads the hub from its turn"
+            )
+        });
     }
     let kind = value["kind"].as_str().unwrap_or_default();
-    if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
-        return None;
+    if !control {
+        return (!WORKER.contains(&kind)).then(|| {
+            format!(
+                "the role {role} may not send {kind}: a worker's relay is for `hgl-ai issues find` \
+                 and `hgl-ai issue new`"
+            )
+        });
     }
-    if role == "triage" && kind == FIND {
+    if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
         return None;
     }
     if role == "triage" && kind == WRITE {
@@ -96,7 +105,7 @@ pub fn commands(role: &str, limits: &Limits) -> String {
         text += include_str!("../skills/controller.md");
     }
     if role == "triage" {
-        text += include_str!("../skills/issues.md");
+        text += include_str!("../skills/triage-issues.md");
     }
     text += include_str!("../skills/relay.md");
     if role == "triage" {
@@ -204,14 +213,13 @@ mod tests {
             for operation in ["read", "list"] {
                 assert_eq!(refusal(true, role, "demo", operation, &json!({})), None);
             }
-            for kind in [LOG, "req.tester.log"] {
+            for kind in [LOG, "req.tester.log", "req.forge.find"] {
                 assert_eq!(refused(true, role, kind), None);
             }
-            for kind in [FIND, WRITE] {
-                let send = json!({"kind":kind,"body":{"op":"close_issue","repo":"demo"}});
-                let passes = refusal(true, role, "demo", "send", &send).is_none();
-                assert_eq!(passes, role == "triage", "{role} {kind}");
-            }
+            let send = json!({"kind":WRITE,"body":{"op":"close_issue","repo":"demo"}});
+            let got = refusal(true, role, "demo", "send", &send);
+            let why = format!("the role {role} may not send req.forge.write");
+            assert_eq!(got, (role != "triage").then_some(why));
             for kind in only_controller {
                 let passes = refused(true, role, kind).is_none();
                 assert_eq!(passes, role == "controller", "{role} {kind}");
@@ -235,15 +243,33 @@ mod tests {
             }
             assert!(refusal(true, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
         }
-        // A worker passes nothing, whatever its role is called.
+        // A worker passes the two of the forge, whatever its role is called.
         for role in ["implementor", "reviewer", "pin-updater", "controller"] {
             for operation in ["read", "list"] {
                 let got = refusal(false, role, "demo", operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
-            for kind in only_controller.into_iter().chain(ANY).chain([FIND, WRITE]) {
-                assert!(refused(false, role, kind).is_some());
+            for kind in ["req.forge.find", "req.forge.write"] {
+                assert_eq!(refused(false, role, kind), None);
             }
+            for kind in only_controller.into_iter().chain([
+                LOG,
+                "req.tester.log",
+                "req.forge.read",
+                "req.forge.write.v1",
+                "req.builder.run",
+                "evt.roles.done",
+                "note.report",
+                "override.forge",
+                "",
+            ]) {
+                let got = refused(false, role, kind).unwrap();
+                assert!(
+                    got.contains(&format!("{role} may not send {kind}")),
+                    "{got}"
+                );
+            }
+            assert!(refusal(false, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
         }
     }
 
@@ -279,10 +305,15 @@ mod tests {
         for (role, more) in [("controller", true), ("architect", false)] {
             let text = commands(role, &Limits::default());
             assert!(!text.contains("bundle"), "{role}: {text}");
-            for command in ["hgl-ai status", "hgl-ai build log", "hgl-ai test log"] {
+            for command in [
+                "hgl-ai status",
+                "hgl-ai build log",
+                "hgl-ai test log",
+                "hgl-ai issues find",
+            ] {
                 assert!(text.contains(command), "{role}: {text}");
             }
-            assert!(!text.contains("hgl-ai issues"), "{role}: {text}");
+            assert!(!text.contains("hgl-ai issues list"), "{role}: {text}");
             for command in ["rules set", "build again", "test again"] {
                 assert_eq!(text.contains(command), more, "{role}: {command}");
             }

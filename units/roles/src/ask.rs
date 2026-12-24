@@ -46,13 +46,13 @@ pub async fn send_in_turn(
 }
 
 /// The value of each flag, and the text of the one that may come from a file.
-struct Flags<'a, 'i> {
+pub struct Flags<'a, 'i> {
     pairs: Vec<(&'a str, String)>,
     input: &'i mut dyn BufRead,
 }
 
 impl<'a, 'i> Flags<'a, 'i> {
-    fn read(
+    pub fn read(
         args: &'a [String],
         known: &[&str],
         many: &[&str],
@@ -91,12 +91,12 @@ impl<'a, 'i> Flags<'a, 'i> {
             .map(|(_, v)| v.as_str())
     }
 
-    fn get(&self, name: &str) -> Option<String> {
+    pub fn get(&self, name: &str) -> Option<String> {
         self.all(name).next().map(str::to_owned)
     }
 
     /// `name`, or the file that `file` names; `-` is the standard input.
-    fn text(&mut self, name: &str, file: &str) -> Result<Option<String>> {
+    pub fn text(&mut self, name: &str, file: &str) -> Result<Option<String>> {
         match (self.get(name), self.get(file)) {
             (Some(_), Some(_)) => bail!("give one of {name} and {file}"),
             (None, Some(path)) if path == "-" => {

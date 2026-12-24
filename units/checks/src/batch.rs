@@ -20,7 +20,7 @@
 //! stacked on it, and both readings then start from that member. A commit that two members
 //! share is each one's own where neither holds the other.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use anyhow::{Context, Result, bail};
 
@@ -29,15 +29,46 @@ use crate::{
     source::{Replay, nul_fields},
 };
 
+/// One reading of a member's change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Change {
+    pub diff: Diff,
+    /// The names of the directories under `units/` in the tree that it ends at.
+    pub units: BTreeSet<String>,
+}
+
+impl Change {
+    fn read(repo: &Replay, from: &str, to: &str) -> Result<Self> {
+        let args = [
+            "ls-tree",
+            "--full-tree",
+            "-d",
+            "-z",
+            "--name-only",
+            to,
+            "--",
+            "units/",
+        ];
+        let units = nul_fields(&repo.git(&args)?)
+            .filter_map(|path| path.strip_prefix("units/"))
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            diff: diff::commits(repo, from, to)?,
+            units,
+        })
+    }
+}
+
 /// One member: its pull request, its head and the change that it makes alone.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Member {
     pub pr: u64,
     pub head: String,
     /// Its pull request's own diff.
-    pub own: Diff,
+    pub own: Change,
     /// What it changes once it is merged onto the base.
-    pub landed: Diff,
+    pub landed: Change,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -227,8 +258,8 @@ fn member(
     Ok(Some(Member {
         pr,
         head: head.to_owned(),
-        own: diff::commits(repo, &start(repo, base, head, &stack)?, head)?,
-        landed: diff::commits(repo, &onto, &tree)?,
+        own: Change::read(repo, &start(repo, base, head, &stack)?, head)?,
+        landed: Change::read(repo, &onto, &tree)?,
     }))
 }
 

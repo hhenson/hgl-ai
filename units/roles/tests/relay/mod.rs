@@ -1,17 +1,18 @@
-//! hgl-ai#3671: a control seat's run reaches its bridge through the turn's endpoint. The
-//! test plays the bridge, and the command that the run would type.
+//! hgl-ai#3671, hgl-ai#4456: a run reaches its bridge through the turn's endpoint. The test
+//! plays the bridge, and the command that the run would type.
 use super::prepared::{ARGS, TOKEN, accept, serve};
 use super::*;
 use std::{
     io::Read as _,
     net::{Shutdown, TcpListener, TcpStream},
     os::fd::OwnedFd,
+    process::Child,
     thread,
 };
 
 const DOC: &str = "doc.state.task.demo.12";
 
-/// The run of a control seat's turn, held at its start until the test lets it go on.
+/// The run of a turn, held at its start until the test lets it go on.
 pub struct Held {
     bridge: TcpListener,
     pub env: String,
@@ -45,6 +46,22 @@ impl Held {
     }
     pub fn ask(&self, asked: Value) -> TcpStream {
         self.give(&self.token, asked)
+    }
+    /// Start `hgl-ai issue new` as the run would, with its environment alone.
+    fn issue(&self, args: &[&str]) -> Child {
+        let env = self.env.lines().filter_map(|l| l.split_once('='));
+        Command::new(program())
+            .args(["issue", "new"])
+            .args(args)
+            .env_clear()
+            .envs(env)
+            // As an adaptor sets it for the processes of its run.
+            .env("HGL_AI_TURN", "seat-claude-0001")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
     }
     /// The next request that reaches the bridge, with the bridge's own token.
     pub fn taken(&self) -> Taken {
@@ -89,7 +106,7 @@ pub fn send(kind: &str) -> Value {
 }
 
 impl Fixture {
-    /// Run the control seat's bound turn `req`, and `test` while its run waits.
+    /// Run the bound turn `req`, and `test` while its run waits.
     pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
         self.held(req, &ARGS, test)
     }
@@ -249,4 +266,171 @@ fn a_run_without_a_bridge_has_no_relay() {
     assert!(env.contains("HGL_AI_NOTE_ENDPOINT=") && !env.contains("HGL_AI_RELAY"));
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(!prompt.contains("hgl-ai status"));
+}
+
+const TITLE: &str = "The builder keeps its log after a restart";
+const PROPOSED: [&str; 7] = [
+    "--title",
+    TITLE,
+    "--body",
+    "The log of a build is gone.",
+    "--unit",
+    "builder",
+    "--json",
+];
+
+/// The exit and the result of an `issue new --json` that has ended, as its contract has them.
+fn ended(command: Child, args: &[&str]) -> (i32, Value) {
+    let output = command.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains(TOKEN), "{text}");
+    let result: Value = serde_json::from_str(&text).unwrap();
+    let exit = output.status.code().unwrap();
+    let record = json!({"args":args,"exit":exit,"result":result});
+    let errors = check("cmd.roles.issue.v1", &record);
+    assert!(errors.is_empty(), "{errors:?} {record}");
+    (exit, result)
+}
+
+impl Fixture {
+    fn implementor() -> Self {
+        let f = Self::new();
+        f.adaptor("sh before\nexec run/program \"$@\"");
+        f
+    }
+}
+
+#[test]
+fn a_worker_finds_and_proposes_issues_through_its_bridge() {
+    let f = Fixture::implementor();
+    let req = assign();
+    let r = f.while_held(&req, |held| {
+        assert!(!held.env.contains(TOKEN));
+        // `hgl-ai issues find` is the forge unit's. This is the line that it gives.
+        let find = json!({"send":{"kind":"req.forge.find","body":{"words":"drain"}}});
+        let found = held.ask(find.clone());
+        let taken = held.taken();
+        assert_eq!(taken.1["send"], find["send"]);
+        let reply = r#"{"ok":{"id":"req-1","state":"done","value":{"issues":[]}}}"#;
+        taken.answer(reply);
+        assert_eq!(answer(found), format!("{reply}\n"));
+
+        // The same command again is the same write, so the forge makes no second issue.
+        let mut first = Value::Null;
+        for created in [true, false] {
+            let command = held.issue(&PROPOSED);
+            let taken = held.taken();
+            let send = taken.1["send"].clone();
+            assert_eq!(send["kind"], "req.forge.write");
+            let body = &send["body"];
+            let (_dir, mut contracts) = schemas();
+            let errors = contracts.check_value("req.forge.write.v1", body);
+            assert!(errors.is_empty(), "{errors:?} {body}");
+            assert_eq!(
+                *body,
+                json!({"op":"create_issue","key":body["key"],"repo":"demo","title":TITLE,
+                    "body":"The log of a build is gone.","labels":["unit:builder"],
+                    "first_attempt":"2026-12-19T08:30:00Z"})
+            );
+            if created {
+                first = send.clone();
+            }
+            assert_eq!(send, first);
+            let made = json!({"op":"create_issue","key":body["key"],"number":13,"created":created});
+            taken.answer(&json!({"ok":{"id":"req-2","state":"done","value":made}}).to_string());
+            assert_eq!(ended(command, &PROPOSED), (0, made));
+        }
+
+        // Without --json a person reads the number.
+        let command = held.issue(&PROPOSED[..6]);
+        let taken = held.taken();
+        let key = &taken.1["send"]["body"]["key"];
+        let made = json!({"op":"create_issue","key":key,"number":13,"created":true});
+        taken.answer(&json!({"ok":{"id":"req-3","state":"done","value":made}}).to_string());
+        let output = command.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "demo#13\n");
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("hgl-ai issues find") && prompt.contains("hgl-ai issue new"));
+}
+
+#[test]
+fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
+    let f = Fixture::implementor();
+    let r = f.while_held(&assign(), |held| {
+        // Refused here, so the bridge next takes the issue below.
+        let list = json!({"list":{"prefix":"doc.state.task."}});
+        for (asked, what) in [
+            (read_doc(), "may not read"),
+            (list, "may not list"),
+            (send("req.builder.log"), "may not send req.builder.log"),
+            (send("req.rules.set"), "may not send req.rules.set"),
+            (send("evt.roles.done"), "may not send evt.roles.done"),
+        ] {
+            let why = error(held.ask(asked));
+            assert!(
+                why.contains(&format!("the role implementor {what}")),
+                "{why}"
+            );
+        }
+
+        let whole = "issue #13 was made without unit:builder: the forge token may not set labels";
+        let quoted =
+            "the key names another write, or another sender's: \"a new write\" takes a new key";
+        let bridge = "a worker may propose an issue only in the repository of its task: demo";
+        for (reply, why) in [
+            (
+                json!({"ok":{"id":"req-1","state":"refused","reason":whole}}),
+                whole,
+            ),
+            (
+                json!({"ok":{"id":"req-1","state":"refused","reason":quoted}}),
+                quoted,
+            ),
+            (json!({ "error": bridge }), bridge),
+        ] {
+            let command = held.issue(&PROPOSED);
+            held.taken().answer(&reply.to_string());
+            assert_eq!(ended(command, &PROPOSED), (1, json!({ "error": why })));
+        }
+
+        let command = held.issue(&PROPOSED);
+        let unknown = json!({"error":"no answer in time","unknown":"req-0110-7c1e"});
+        held.taken().answer(&unknown.to_string());
+        let (exit, result) = ended(command, &PROPOSED);
+        assert_eq!((exit, &result["id"]), (10, &json!("req-0110-7c1e")));
+
+        // The bridge closes without a line.
+        let command = held.issue(&PROPOSED);
+        drop(held.taken());
+        let (exit, result) = ended(command, &PROPOSED);
+        let why = result["error"].as_str().unwrap();
+        assert!(
+            exit == 10 && why.contains("Run the same command again"),
+            "{why}"
+        );
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
+}
+
+#[test]
+fn a_control_seat_finds_issues_and_proposes_none() {
+    let f = Fixture::architect();
+    let r = f.while_held(&f.signoff(), |held| {
+        let found = held.ask(send("req.forge.find"));
+        let taken = held.taken();
+        assert_eq!(taken.1["send"]["kind"], "req.forge.find");
+        let reply = r#"{"ok":{"id":"req-1","state":"done","value":{"issues":[]}}}"#;
+        taken.answer(reply);
+        assert_eq!(answer(found), format!("{reply}\n"));
+
+        let why = error(held.ask(send("req.forge.write")));
+        assert_eq!(why, "the role architect may not send req.forge.write");
+        let (exit, result) = ended(held.issue(&PROPOSED), &PROPOSED);
+        let why = result["error"].as_str().unwrap();
+        assert!(exit == 1 && why.contains("needs a worker's turn"), "{why}");
+    });
+    assert_eq!(r["outcome"], "clean", "{r}");
 }

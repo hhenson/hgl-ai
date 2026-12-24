@@ -127,7 +127,13 @@ pub struct WorkRecord {
     /// (hgl-ai#4504). The handoff lists open questions by their ids alone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub elsewhere: BTreeMap<String, String>,
+    /// The comments on the task that each session was given, by the session's name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub given: BTreeMap<String, Given>,
 }
+
+/// The SHA-256 of what each comment said, by the comment's ID.
+pub type Given = BTreeMap<String, String>;
 
 /// The commit at which each submodule's directory was left, by its path.
 pub type Behind = BTreeMap<String, String>;

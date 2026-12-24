@@ -173,6 +173,13 @@ async fn a_lifetime_keeps_the_events_that_came_before_it_began_here() {
             asks.len()
         };
         assert_eq!(of_new(&p), 1, "{why}");
+        if late == 2 {
+            // Its reviewer is first bound after the opening.
+            let bind = all(&p, "req.bridge.bind").pop().unwrap();
+            assert_eq!(bind.body["worker"]["role"], "review", "{why}");
+            assert_eq!(bind.body["number"], 1, "{why}");
+            assert_eq!(bind.body["life"], events[2].place.seq, "{why}");
+        }
         let calls = p.hub.sent_calls();
         for m in &events {
             play(&ctx, m).await;
@@ -414,6 +421,7 @@ async fn a_cleared_reviewer_is_bound_again_for_a_task_opened_again() {
     bridge_wrote(&p, &first).await;
     let events = same_pr(&p, closure(), true);
     fold(&p, &events[6]).await;
+    let opened = events[2].place.seq;
     let (end, next) = events.split_at(2);
     for m in end {
         play(&ctx, m).await;
@@ -428,6 +436,7 @@ async fn a_cleared_reviewer_is_bound_again_for_a_task_opened_again() {
     assert_eq!(binds.len(), 2);
     assert_eq!(binds[1].body["worker"], reviewer);
     assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["life"], opened);
     assert_eq!(binds[1].body["number"], 2);
     let asks = asks(&p);
     assert_eq!(asks.len(), 2);

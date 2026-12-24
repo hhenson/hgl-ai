@@ -130,6 +130,12 @@ fn read_in(
             .any(|s| s.name == name && s.log.is_some() && s.first_attempt.is_some())
     {
         format!("{name}@first.log")
+    } else if let Some(name) = step.strip_suffix("@main")
+        && single_component(name)
+        && (summary.steps.iter()).any(|s| s.name == name && s.log.is_some())
+    {
+        // The comparison of a built-in check with main (hgl-ai#4453).
+        format!("{name}@main.log")
     } else if summary.steps.iter().any(|s| {
         let named = |stem: &str, artifacts: &[String]| {
             artifacts.iter().any(|a| a == step)
@@ -274,7 +280,7 @@ fn is_dependency_log(name: &str) -> bool {
         |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
     matches!(
         name,
-        "provision-hgraph-sdk.log" | "provision-hgraph-deps.log"
+        "provision-hgraph-sdk.log" | "provision-hgraph-deps.log" | crate::lane::pins::LOG
     ) || log_name(name)
         || name
             .strip_prefix("fetch-git-")
@@ -568,6 +574,7 @@ mod tests {
             "fetch-prepare.log",
             "fetch-npm-0.log.bak",
             "fetch-other.log",
+            "@pins.txt",
             "secret",
             "rustup-list.log",
             "rustup-components.log",
@@ -587,6 +594,7 @@ mod tests {
             "fetch-npm-0-offline.log",
             "fetch-cargo.log",
             "fetch-prepare.log",
+            "@pins.txt",
             "rustup-list.log",
             "rustup-components.log",
             "rustup-targets.log",
