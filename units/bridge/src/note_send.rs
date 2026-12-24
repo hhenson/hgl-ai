@@ -1018,27 +1018,29 @@ mod relay_tests {
     async fn a_worker_asks_the_forge_for_no_other_write() {
         let (mut p, handler) = bound_relay().await;
         prepare(&handler).await;
+        let why = |op: &str| {
+            format!("a worker may ask the forge for a new issue only (create_issue), not {op}")
+        };
         let mut refused = Vec::new();
         let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
-        for example in examples {
-            let mut body = example.value["body"].clone();
-            let op = body["op"].as_str().unwrap().to_owned();
-            if op == "create_issue" {
-                continue;
-            }
+        // Every other op of the contract. It has no example of `remove_label`,
+        // which has the fields of `add_label`.
+        for (op, like) in [
+            ("post_comment", "post_comment"),
+            ("add_label", "add_label"),
+            ("remove_label", "add_label"),
+            ("rename_label", "rename_label"),
+        ] {
+            let example = examples.iter().find(|e| e.value["body"]["op"] == like);
+            let mut body = example.unwrap().value["body"].clone();
+            body["op"] = json!(op);
             body["repo"] = json!("demo");
-            refused.push((
-                body,
-                format!("a worker may ask the forge for a new issue only (create_issue), not {op}"),
-            ));
+            handler.bus.check("req.forge.write.v1", &body).unwrap();
+            refused.push((body, why(op)));
         }
-        assert!(refused.len() >= 3);
         // The contract's version 1 has no such ops.
         for op in ["close_issue", "set_dependency", "remove_dependency"] {
-            refused.push((
-                json!({"op":op}),
-                format!("a worker may ask the forge for a new issue only (create_issue), not {op}"),
-            ));
+            refused.push((json!({"op":op}), why(op)));
         }
         let mut elsewhere = proposal(&p);
         elsewhere["repo"] = json!("other");
