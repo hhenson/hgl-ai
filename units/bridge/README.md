@@ -643,6 +643,15 @@ Work that was stopped or not run gives no reply. Once every try at it has ended 
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
 as any other. The records are read again just before the note is claimed.
+A result that a `fresh` replaced, or whose reused source it replaced, counts as no
+result (hgl-ai#4635). The note then waits until the attempt that takes over for this
+ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
+was made again from the replaced one. For a run that is the one whose `retry_of` names
+it. For a build it is the one that the builder's `answer_again` asks for, known by its
+whole id. Where several attempts at the ask had the replaced result, one made again
+from any of them answers for all. No order is taken from the time in an id, as each has
+the clock of the host that asked. No record links a build that was made again by hand:
+after another asker's `fresh` the wait for it stays.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

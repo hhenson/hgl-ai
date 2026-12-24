@@ -900,7 +900,7 @@ pub(super) async fn first(
         again: false,
         rules,
     };
-    let Some(job) = order.job(bus).await? else {
+    let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
         return Ok(None);
     };
@@ -919,6 +919,8 @@ pub(super) async fn first(
             Ok(Some(next))
         })
         .await?;
+    // A wait can have ended since the job was made.
+    job.asks(&record.value, &[], None);
     Ok(written.then_some((id, job)))
 }
 
