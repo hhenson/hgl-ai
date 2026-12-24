@@ -23,6 +23,8 @@ pub(super) const TREE_REMOVE: &str = "tree-remove";
 pub(super) const TREE_SET_BRANCH: &str = "tree-set-branch";
 pub(super) const TURNS: &str = "turns";
 const ASIDE: &str = "doc.bridge.aside.";
+/// A note's document as it was before the write of an override, by its request.
+const BEFORE: &str = "doc.bridge.before.";
 pub(super) const WAYS: [&str; 7] = [
     DELIVER,
     READY,
@@ -288,11 +290,25 @@ impl Ways {
                 Err(why) => return refused(why),
             };
             self.bus.check("doc.bridge.note.v1", &next)?;
+            if let Some(doc) = &found.doc {
+                // Every try has the revision that the operator read, so one value.
+                self.keep(&format!("{BEFORE}{request}"), doc.value.clone())
+                    .await?;
+            }
             match self.bus.put(&found.key, next, found.at()).await {
                 // Read again: the revision that the operator named is gone.
                 Err(HubError::Conflict { .. }) | Ok(_) => continue,
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    /// Write a document once. One that is there is of a try before this.
+    async fn keep(&self, name: &str, value: Value) -> Result<bool> {
+        match self.bus.hub.doc_create(name, value).await {
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -409,16 +425,7 @@ impl Ways {
                 extra,
             };
             let name = format!("{ASIDE}{}", found.id);
-            match self
-                .bus
-                .hub
-                .doc_create(&name, serde_json::to_value(aside)?)
-                .await
-            {
-                // From a try before this one: the note is the same.
-                Ok(_) | Err(HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
+            self.keep(&name, serde_json::to_value(aside)?).await?;
             next["end"]["aside"] = json!(found.id);
         }
         push(
@@ -472,6 +479,14 @@ impl Ways {
             }
             _ => {}
         }
+        // Before the move, which would stand with no seat told of it.
+        if let Some(sent) = self.bus.hub.fetch(request).await?
+            && !tells(&sent, id, &to)
+        {
+            return Ok(Err(format!(
+                "the request's id {request} is another message's: ask with a new --id"
+            )));
+        }
         let mut next = found.value()?;
         settle(&mut next, "refused");
         next["seat"] = json!(to);
@@ -498,7 +513,15 @@ impl Ways {
     ) -> Result<Option<WayOutcome>> {
         let request = req.env.id.as_str();
         let doc = found.doc.as_ref().context("no document")?;
-        let (before, after) = change(&doc.value, request, ov.item.at);
+        let after = after(&doc.value, request);
+        let before = match ov.item.at {
+            Some(At::None) => Value::Null,
+            _ => {
+                let kept = self.bus.hub.doc_get(&format!("{BEFORE}{request}")).await?;
+                // A bridge from before this kept none. Then the item names its revision.
+                kept.map_or_else(|| json!(ov.item), |kept| kept.value)
+            }
+        };
         let last = list(&doc.value, "overrides")
             .last()
             .is_some_and(|r| r["request"] == request);
@@ -537,12 +560,6 @@ impl Ways {
                 completion::given_up(&self.bus, (&found.id, msg), seat, request, &ov.reason)
                     .await?;
                 changed.aside = doc.value["end"]["aside"].as_str().map(str::to_owned);
-                if let Some(aside) = &changed.aside {
-                    let kept = self.bus.hub.doc_get(&format!("{ASIDE}{aside}")).await?;
-                    if let Some(was) = kept.as_ref().and_then(|k| k.value.get("document")) {
-                        changed.before = Some(was.clone());
-                    }
-                }
                 done(changed)
             }
             _ => {
@@ -568,9 +585,10 @@ impl Ways {
 
     /// Send the `moved` note, once for the request.
     async fn tell(&self, request: &str, msg: &Message, to: &Value) -> Result<()> {
+        let to: Seat = serde_json::from_value(to.clone())?;
         if let Some(sent) = self.bus.hub.fetch(request).await? {
             ensure!(
-                sent.env.kind == MOVED,
+                tells(&sent, &msg.env.id, &to),
                 "the request's id is another message's"
             );
             return Ok(());
@@ -582,7 +600,6 @@ impl Ways {
             note: Some(msg.env.id.clone()),
             ..Default::default()
         });
-        let to: Seat = serde_json::from_value(to.clone())?;
         self.bus.hub.send_note_to(&to, draft).await?;
         Ok(())
     }
@@ -631,15 +648,7 @@ impl Ways {
     /// [`Ways::release`] in the document of one seat. False: not yet.
     async fn release_at(&self, mark: &str, name: &str, msg: &Message) -> Result<bool> {
         let key = seat::document(name);
-        let marked = async |ask: &Value| match self
-            .bus
-            .hub
-            .doc_create(mark, json!({"ask":ask,"seat":name}))
-            .await
-        {
-            Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e),
-        };
+        let marked = |ask: &Value| self.keep(mark, json!({"ask":ask,"seat":name}));
         if seat::is_bound(name) {
             // Any bridge may write these, at the revision that it read.
             let record = self.bus.bound.open(name);
@@ -649,8 +658,11 @@ impl Ways {
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
-                    Release::Ends(next, ask) => {
+                    Release::Ends(mut next, ask) => {
                         marked(&ask).await?;
+                        if !work::unlist(&self.bus, &record, &mut next, &ask).await? {
+                            continue;
+                        }
                         if record.save_if_current(&self.bus, next).await? {
                             return Ok(true);
                         }
@@ -701,18 +713,16 @@ impl Ways {
         // What a try cut short did is not known: then a tree that is gone was
         // removed by it.
         let mark = format!("doc.bridge.tree-way.{}", req.env.id);
-        let again = match self
-            .bus
-            .hub
-            .doc_create(&mark, json!({"way":ov.way,"tree":key}))
-            .await
-        {
-            Ok(_) => false,
-            Err(HubError::Conflict { .. }) => true,
-            Err(e) => return Err(e.into()),
-        };
+        let again = !self.keep(&mark, json!({"way":ov.way,"tree":key})).await?;
         let words = match ov.way.as_str() {
-            TREE_REMOVE => vec!["remove", key, "--salvage", "--json"],
+            TREE_REMOVE => match legacy(key) {
+                // It saves the work in every case, and takes no `--salvage`.
+                Some([seat, repo, issue, ""]) => vec!["remove", seat, repo, issue, "--json"],
+                Some([seat, repo, issue, review]) => {
+                    vec!["remove", seat, repo, issue, review, "--json"]
+                }
+                None => vec!["remove", key, "--salvage", "--json"],
+            },
             _ => {
                 let branch = ov.value.as_ref().and_then(Value::as_str);
                 let branch = branch.context("no branch")?;
@@ -779,36 +789,60 @@ impl Ways {
         Ok(None)
     }
 
-    /// Publish the task's writing ends again, each as it is in its document.
+    /// Publish the task's writing ends again, each as it is in its document. A row
+    /// that is not an end of its seat and task is left out, and the record says so.
     async fn turns(&self, ov: &Override) -> Result<Option<WayOutcome>> {
         let task = json!({"repo":ov.item.repo,"issue":ov.item.extra["issue"]});
         let mut found: Vec<(String, String, Value)> = Vec::new();
+        let mut left_out = Vec::new();
         for name in self.bus.hub.doc_keys(seat::SEATS).await? {
-            let of = seat::parts(seat::name_of(&name)).map(|seat| seat::task(&seat));
-            if of.ok().as_ref() != Some(&task) {
+            let Some(seat) = seat::parts(seat::name_of(&name))
+                .ok()
+                .filter(|seat| seat::task(seat) == task)
+            else {
                 continue;
-            }
+            };
             let Some(doc) = self.bus.hub.doc_get(&name).await? else {
                 continue;
             };
+            if doc.value["seat"] != json!(seat)
+                || self.bus.check("doc.bridge.seat.v2", &doc.value).is_err()
+            {
+                left_out.push(name);
+                continue;
+            }
             for turn in list(&doc.value, "turns") {
                 if turn["body"]["can_write"] != true {
                     continue;
                 }
-                for part in [Some(turn), turn["owed"].get("done")].into_iter().flatten() {
+                let at = turn["body"]["started_at"].as_str().unwrap_or_default();
+                for (part, done) in [(Some(turn), false), (turn["owed"].get("done"), true)] {
+                    let Some(part) = part else { continue };
                     let id = part["id"].as_str().context("no end id")?;
-                    let at = turn["body"]["started_at"].as_str().unwrap_or_default();
-                    self.bus.check("evt.bridge.turn.v2", &part["body"])?;
-                    found.push((at.into(), id.into(), part["body"].clone()));
+                    if is_end(&seat, turn, &part["body"], done) {
+                        found.push((at.into(), id.into(), part["body"].clone()));
+                    } else {
+                        left_out.push(format!("{id} of {name}"));
+                    }
                 }
             }
         }
+        if !left_out.is_empty() {
+            tracing::warn!(
+                "no ends of {task}, so not published: {}",
+                left_out.join(", ")
+            );
+        }
         if found.is_empty() {
-            return refused(format!(
+            let mut why = format!(
                 "no worker or topic of {}#{} has the end of a turn that could write",
                 ov.item.repo.as_deref().unwrap_or_default(),
                 task["issue"]
-            ));
+            );
+            if !left_out.is_empty() {
+                why += &format!("; not of that seat and task: {}", left_out.join(", "));
+            }
+            return refused(why);
         }
         // Stable: a round end that was paid follows the end that owed it.
         found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -818,55 +852,73 @@ impl Ways {
             self.bus.hub.publish(draft).await?;
             ids.push(id);
         }
+        let mut after = json!({"task":task,"published":ids});
+        if !left_out.is_empty() {
+            after["left_out"] = json!(left_out);
+        }
         done(Changed {
             before: Some(json!({"task":task})),
-            after: Some(json!({"task":task,"published":ids})),
+            after: Some(after),
             ..Default::default()
         })
     }
 }
 
-/// A note's document before and after the write of `request`, which later
-/// writes may have followed.
-fn change(now: &Value, request: &str, at: Option<At>) -> (Value, Value) {
-    let through = |value: &mut Value, field: &str, own: bool| {
-        let rows = list(value, field);
-        let Some(i) = rows.iter().position(|r| r["request"] == request) else {
-            return;
-        };
-        let kept = rows[..i + usize::from(own)].to_vec();
-        if kept.is_empty() {
-            value.as_object_mut().unwrap().remove(field);
-        } else {
-            value[field] = json!(kept);
+/// Whether `sent` is the notice that the note `id` was moved to `to`.
+fn tells(sent: &Message, id: &str, to: &Seat) -> bool {
+    let of = sent.env.about.as_ref().and_then(|a| a.note.as_deref());
+    sent.env.kind == MOVED && of == Some(id) && sent.env.recipient().as_ref() == Some(to)
+}
+
+/// The words of tree's command for a tree that v2 made, by its key
+/// `<host>.<seat>.<repo>-<issue>[-review]`: the seat, the repository, the issue and
+/// `--review` or nothing. A host and a seat hold no dot. None: it is no such key.
+fn legacy(key: &str) -> Option<[&str; 4]> {
+    if key.contains('=') {
+        return None;
+    }
+    let (_, rest) = key.split_once('.')?;
+    let (seat, task) = rest.split_once('.')?;
+    let (task, review) = match task.strip_suffix("-review") {
+        Some(task) => (task, "--review"),
+        None => (task, ""),
+    };
+    let (repo, issue) = task.rsplit_once('-')?;
+    Some([seat, repo, issue, review])
+}
+
+/// Whether `body` is the end of a turn of `seat`, or, where `done`, says that the
+/// round end which the end `turn` owed is done.
+fn is_end(seat: &Seat, turn: &Value, body: &Value, done: bool) -> bool {
+    let phase = match body["phase"].as_str() {
+        Some("ended" | "failed") => !done,
+        Some("round-end-done") => {
+            done && body["from_turn"] == turn["id"] && body["id"] == turn["body"]["id"]
+        }
+        _ => false,
+    };
+    phase && body["seat"] == json!(seat) && body["task"] == seat::task(seat)
+}
+
+/// A note's document after the write of `request`, without the later writes that
+/// may have followed.
+fn after(now: &Value, request: &str) -> Value {
+    let of = |row: &Value| row["request"] == request;
+    let through = |value: &mut Value, field: &str| {
+        if let Some(i) = list(value, field).iter().position(of) {
+            value[field] = json!(list(value, field)[..=i]);
         }
     };
     let mut after = now.clone();
-    let of = |field: &str, key: &str| {
-        list(now, field)
-            .iter()
-            .find(|m| m["request"] == request)
-            .map(|m| m[key].clone())
-    };
     // The way of the row says which later writes there can be: none after a
     // drop, and after a deliver that is done the turn, which it started.
-    if let Some(to) = of("moves", "to") {
-        after["seat"] = to;
+    if let Some(row) = list(now, "moves").iter().find(|row| of(row)) {
+        after["seat"] = row["to"].clone();
         after.as_object_mut().unwrap().remove("end");
-        through(&mut after, "moves", true);
+        through(&mut after, "moves");
     }
-    through(&mut after, "overrides", true);
-    if matches!(at, Some(At::None)) {
-        return (Value::Null, after);
-    }
-    let mut before = after.clone();
-    before.as_object_mut().unwrap().remove("end");
-    if let Some(from) = of("moves", "from") {
-        before["seat"] = from;
-    }
-    through(&mut before, "moves", false);
-    through(&mut before, "overrides", false);
-    (before, after)
+    through(&mut after, "overrides");
+    after
 }
 
 #[cfg(test)]
@@ -899,7 +951,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_tells_its_own_write_from_those_before_and_after() {
+    fn a_record_tells_its_own_write_from_those_after() {
         let seat = |name: &str| json!({"kind":"control","name":name});
         let row = |id: &str, way: &str| json!({"request":id,"way":way,"outcome":"done"});
         let now = json!({"note":"n","seat":seat("c"),
@@ -907,14 +959,29 @@ mod tests {
                 {"from":seat("b"),"to":seat("c"),"request":"r2"}],
             "overrides":[row("r1", MOVE), row("r2", MOVE)],
             "end":{"kind":"turn","turn":"20261219T120000Z-x"}});
-        let (before, after) = change(&now, "r1", Some(At::None));
-        assert_eq!(before, Value::Null);
-        assert_eq!(after["seat"], seat("b"));
-        assert!(after.get("end").is_none());
-        assert_eq!(list(&after, "moves").len(), 1);
-        let (before, last) = change(&now, "r2", Some(At::Revision(4)));
-        assert_eq!(before, after);
+        let first = after(&now, "r1");
+        assert_eq!(first["seat"], seat("b"));
+        assert!(first.get("end").is_none());
+        assert_eq!(list(&first, "moves").len(), 1);
+        assert_eq!(list(&first, "overrides").len(), 1);
+        let last = after(&now, "r2");
         assert_eq!(last["seat"], seat("c"));
         assert_eq!(list(&last, "overrides").len(), 2);
+    }
+
+    #[test]
+    fn a_v2_trees_key_gives_the_words_of_its_removal() {
+        for (key, words) in [
+            ("host-a.desk.demo-12", Some(["desk", "demo", "12", ""])),
+            (
+                "a.r_1.my.repo-x-9-review",
+                Some(["r_1", "my.repo-x", "9", "--review"]),
+            ),
+            ("a.w1.x-review-9", Some(["w1", "x-review", "9", ""])),
+            ("host-a=demo=12", None),
+            ("host-a=my.big.repo-2=12", None),
+        ] {
+            assert_eq!(legacy(key), words, "{key}");
+        }
     }
 }
