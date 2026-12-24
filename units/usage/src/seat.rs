@@ -30,6 +30,8 @@ pub const DAYS: NonZeroUsize = NonZeroUsize::new(92).unwrap();
 const HISTORY: &str = "doc.usage.turn-history";
 /// A turn's cause where its first note has no kind that `doc.usage.seat.v1` takes.
 const OTHER: &str = "other";
+/// The longest `model` that `doc.usage.seat.v1` takes.
+const MODEL_CHARS: usize = 128;
 /// The fields of a turn's end that `last` shows as they are.
 const ABOUT: [&str; 6] = [
     "role",
@@ -238,7 +240,7 @@ enum What {
     },
     Run {
         turn: Option<String>,
-        model: Option<String>,
+        model: String,
         tokens: Tokens,
     },
 }
@@ -287,12 +289,25 @@ fn read_run(msg: &Message) -> Result<Option<(String, Change)>, String> {
         folded: folded(msg),
         what: What::Run {
             turn: run.turn,
-            // As long as the document takes it.
-            model: Some(run.model).filter(|model| model.chars().count() <= 128),
+            model: short_model(run.model, &msg.env.id),
             tokens: Tokens(run.input_tokens, run.output_tokens),
         },
     };
     Ok(Some((name, change)))
+}
+
+/// `model` as `doc.usage.seat.v1` takes it. A run's name has no limit in its contract: a
+/// longer one is cut and ends in `…`. Without a name its turn would be shown as one that
+/// ran no model.
+fn short_model(model: String, id: &str) -> String {
+    if model.chars().count() <= MODEL_CHARS {
+        return model;
+    }
+    tracing::warn!(
+        id,
+        "a run's model has over {MODEL_CHARS} characters: it is cut"
+    );
+    model.chars().take(MODEL_CHARS - 1).chain(['…']).collect()
 }
 
 fn read_end(msg: &Message) -> Result<Option<(String, Change)>, String> {
@@ -388,9 +403,7 @@ impl Turns {
                     Some(turn) => {
                         let turn = self.turns.entry(turn.clone()).or_default();
                         let place = change.folded.place;
-                        if let Some(model) = model
-                            && turn.stamped.as_ref().is_none_or(|held| place < held.0)
-                        {
+                        if turn.stamped.as_ref().is_none_or(|held| place < held.0) {
                             turn.stamped = Some((place, model.clone()));
                         }
                         &mut turn.runs

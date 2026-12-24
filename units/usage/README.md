@@ -107,6 +107,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - A run joins its turn by `turn` alone. One without it counts in the sums at the top, and
   the turn counts as `unknown`.
 - The model is the end's or, where it names none, the one stamped on the turn's first run.
+  A run's name of over 128 characters is cut to that, ends in `…` and is logged.
   The bridge names the model before the turn starts one. A turn that could not start
   (`start-failed`, `cannot-start`, `prep-failed`, `busy`) is in the row without `model`,
   unless a run names it.

@@ -465,6 +465,47 @@ async fn a_runs_model_stands_in_for_the_ends() {
     }
 }
 
+/// A run's model can be longer than the document takes. It is cut, and its turn is not
+/// among those that ran none.
+#[tokio::test]
+async fn a_model_too_long_for_the_row_is_cut_and_not_dropped() {
+    let id = turn_id(23, 1);
+    let at = "20261223T120200Z";
+    let cut = format!("{}…", "m".repeat(127));
+    for (length, shown) in [(128, "m".repeat(128)), (129, cut)] {
+        for (output, figure) in [
+            (json!(10), json!({"cost": tokens(100, 10)})),
+            (Value::Null, json!({"unknown": 1})),
+        ] {
+            for end_first in [true, false] {
+                let b = bench();
+                let mut silent = end(&id, &["wake"]);
+                silent.as_object_mut().unwrap().remove("model");
+                let mut long = run(Some(&id), json!(100), output.clone());
+                long["model"] = json!("m".repeat(length));
+                let none = not_started(&turn_id(23, 2));
+                let mut events = [("e1", silent), ("r1", long), ("e2", none)];
+                if !end_first {
+                    events.reverse();
+                }
+                for (name, body) in events {
+                    b.give(name, at, body).await;
+                }
+                let mut row = json!({"day": "2026-12-23", "for": "wake", "model": shown,
+                    "turns": 1});
+                let fields = row.as_object_mut().unwrap();
+                fields.extend(figure.as_object().unwrap().clone());
+                let no_model = json!({"day": "2026-12-23", "for": "wake", "turns": 1});
+                assert_eq!(
+                    b.deputy().await["days"],
+                    json!([row, no_model]),
+                    "{length}, end first: {end_first}"
+                );
+            }
+        }
+    }
+}
+
 /// The contract's reader check: only a worker's clean end with a note states `idle`.
 #[tokio::test]
 async fn an_idle_that_cannot_be_is_refused() {
