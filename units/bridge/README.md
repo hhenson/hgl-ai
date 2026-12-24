@@ -389,8 +389,8 @@ read, and every write is guarded by its revision.
   wait for a build or test run, a worker's, a topic's or the control seat's,
   holds it from all work. A topic's record written here is read, not the
   watch's copy; a control document being written holds every tree a pass.
-  An architect's sign-off and a designer's contract read use the same tree as a
-  review, under the same claim of roles, so each waits, with its note unspent, while the other runs, and
+  An architect's sign-off reads the same tree as a review, under the same claim
+  of roles, so each waits, with its note unspent, while the other runs, and
   starts at its end. It waits as a worker's note does, but for the waits of its
   own seat and topic, which have their own rules. A topic's close holds the tree
   while it runs, and waits for none: one that ends busy runs again. Other turns
@@ -421,12 +421,6 @@ read, and every write is guarded by its revision.
   topic's binding still names. It asks for runs of its own task only.
   Its sign-off is of its own task and is stamped as the control seat's, which
   the sign-off names as its reviewer (#3383).
-  A contract read is the coordinator's `note.assign` to the designer's topic, whose
-  ID is `note-` and its step (#2691). Its done or blocked goes out with the turn's
-  result, once, under the binding that took the note. The bridge fills `about` (task,
-  pull request, head, step, and the note as `ask`) and refuses any other. A done of a
-  turn that did not end clean is not sent. In any other turn a designer's done or
-  blocked names no step and no ask.
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
@@ -693,9 +687,8 @@ shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
 A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
-or the tester's record of the work. The build's record has to be of the unit and
-purpose of the request, which a `note.build` does not state (#2691). A reply that
-the bridge cannot prove stays queued and the wait stays.
+or the tester's record of the work. A reply that the bridge cannot prove stays
+queued and the wait stays.
 
 An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
 `of_build`; roles does not see them. A successful build that awaits tests keeps
@@ -743,6 +736,23 @@ The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at onc
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
+
+## Contract reads and the target of a reply
+
+A contract read (#2691) is the coordinator's `note.assign` to the designer's topic, whose
+ID is `note-` and its step. It reads the tree under the claim that a review and a sign-off
+take. Its done or blocked goes out with the turn's result, once, under the binding that
+took the note. The bridge fills `about` (task, pull request, head, step, and the note as
+`ask`) and refuses any other. A done of a turn that did not end clean is not sent. In any
+other turn a designer's done or blocked names no step and no ask.
+
+A `note.build` states no unit and no purpose, so the build's record has to be of the
+repository, head, unit, purpose, platform, CPU and host that its request names. That
+request has to be the one that the wait's row keeps: its draft until the builder or the
+tester takes it, and its scope, with the private `unit` and `host`, after that. An
+automatic test ends a wait only for a build that passed, from the host that the run names.
+One that was asked for again also needs the run that it took over from: a retry, one of the
+same event without a result in force; a `fresh` run, the one whose record names it.
 
 ## v2 tests
 

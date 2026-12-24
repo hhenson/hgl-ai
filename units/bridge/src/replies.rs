@@ -59,8 +59,8 @@ impl Senders {
     }
 }
 
-/// Keep in an ask's row what its request asked for. `expected` and `for` and
-/// `of_build` are private: roles sees the public row only.
+/// Keep in an ask's row what its request asked for. `expected`, `for`, `unit`, `host`
+/// and `of_build` are private: roles sees the public row only.
 pub(super) fn plan(row: &mut Value, ask: &str, body: &Value) {
     let copy = |row: &mut Value, keys: &[&str]| {
         for key in keys {
@@ -71,7 +71,8 @@ pub(super) fn plan(row: &mut Value, ask: &str, body: &Value) {
     };
     match ask {
         "build" => {
-            copy(row, &["head", "purpose", "platform", "arch", "for"]);
+            let scope = ["head", "purpose", "platform", "arch", "for", "unit", "host"];
+            copy(row, &scope);
             row["expected"] = json!(expected(body));
         }
         "test" => {
@@ -683,9 +684,61 @@ fn frozen(event: &Value, request: &Value, build: &Value) -> bool {
 /// Whether `build` is of the target that `request` names. A `note.build` states no unit
 /// and no purpose, so only the record can show another one at the same head.
 fn on_target(build: &Value, request: &Value) -> bool {
-    ["repo", "head", "purpose", "unit", "platform", "arch"]
-        .iter()
-        .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
+    [
+        "repo", "head", "purpose", "unit", "platform", "arch", "host",
+    ]
+    .iter()
+    .all(|key| request.get(*key).is_none_or(|asked| build[*key] == *asked))
+}
+
+/// Whether `request`, as a record of the work keeps it, is what the seat asked for: the
+/// draft that the row holds until its service takes it, and the scope that the row states.
+/// A row from before states less.
+fn as_asked(ask: &Value, request: &Value) -> bool {
+    let mut asked = json!({});
+    plan(&mut asked, ask["kind"].as_str().unwrap_or_default(), request);
+    let scope = [
+        "head", "purpose", "platform", "arch", "for", "unit", "host", "expected", "of_build",
+    ];
+    ask.get("request")
+        .is_none_or(|draft| draft["body"] == *request)
+        && scope
+            .iter()
+            .all(|key| ask.get(*key).is_none_or(|kept| asked[*key] == *kept))
+}
+
+/// Whether an automatic run took over from the work that it names: each retry from an
+/// attempt at the same event that gave no result in force, and a `fresh` run from the one
+/// whose record says so.
+async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
+    let (mut run, mut seen) = (run.clone(), Vec::new());
+    while !run["retry_of"].is_null() {
+        let Some(id) = run["retry_of"].as_str().map(str::to_owned) else {
+            return Ok(false);
+        };
+        if seen.contains(&id) {
+            return Ok(false);
+        }
+        let Some(old) = record(bus, RUNS, &id).await? else {
+            return Ok(false);
+        };
+        if old["asked"] != run["asked"]
+            || old["build"] != run["build"]
+            || !superseded(bus, RUNS, &old).await?
+        {
+            return Ok(false);
+        }
+        seen.push(id);
+        run = old;
+    }
+    if run["replaces"].is_null() {
+        return Ok(true);
+    }
+    let Some(id) = run["replaces"].as_str() else {
+        return Ok(false);
+    };
+    let old = record(bus, RUNS, id).await?;
+    Ok(old.is_some_and(|old| old["replaced"]["by"] == run["id"]))
 }
 
 /// The original record of the work that `ask` waits for: of its reference, or
@@ -788,6 +841,9 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         }
         (request, build_id)
     };
+    if !as_asked(ask, &request) {
+        return Ok(None);
+    }
     // The selector agrees everywhere that names it, absence included.
     let selector = build["asked"]["request"]["body"].get("for");
     if let Some(run) = &run {
@@ -798,10 +854,17 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         if !direct {
             // A later attempt at an automatic run is the one finished one.
             let again = run.get("retry_of").is_some() || run.get("replaces").is_some();
+            // The tester starts one for a build that passed, and copies that build's host.
+            let builder = match run.get("builder") {
+                Some(host) => *host == build["host"],
+                None => request.get("host").is_none(),
+            };
             if ask["id"] != event["ask"]
                 || event["build"] != build_id
+                || build["status"] != "pass"
+                || !builder
                 || !frozen(event, &request, &build)
-                || (again && !sole(bus, RUNS, run).await?)
+                || (again && !(took_over(bus, run).await? && sole(bus, RUNS, run).await?))
                 || !targets(event, value)
                 || (event.get("notify").is_none() && event.get("notify_parts").is_none())
                 || (body["kind"] == "custom" && event.get("for") != build.get("for"))
@@ -1145,6 +1208,36 @@ mod tests {
         let mut body = pass("release");
         body["tests"]["failed"] = json!(1);
         assert!(!tested(&ask, &body));
+    }
+
+    #[test]
+    fn a_record_of_another_request_is_not_what_the_row_asked() {
+        let body = json!({"id":"b-1","repo":"demo","head":H1,"purpose":"ready","unit":"demo",
+            "host":"build-a","test":{"release":true}});
+        let mut sent = json!({"id":"ask-a","kind":"build","ref":"b-1"});
+        plan(&mut sent, "build", &body);
+        assert!(as_asked(&sent, &body));
+        assert!(public(&sent).get("unit").is_none() && public(&sent).get("host").is_none());
+        // A row from before states no scope: until the request is taken its draft does.
+        let older = json!({"id":"ask-a","kind":"build","ref":"b-1"});
+        let mut draft = older.clone();
+        draft["request"] = json!({"body":body});
+        assert!(as_asked(&older, &body) && as_asked(&draft, &body));
+        for (key, value) in [
+            ("unit", json!("other")),
+            ("purpose", json!("iterate")),
+            ("host", json!("build-b")),
+            ("host", Value::Null),
+            ("head", json!("2222222222222222222222222222222222222222")),
+        ] {
+            let mut other = body.clone();
+            other[key] = value;
+            assert!(!as_asked(&sent, &other), "{key}");
+            assert!(!as_asked(&draft, &other), "{key}");
+        }
+        let ask = json!({"id":"ask-t","kind":"test","expected":"custom","of_build":"b-1"});
+        assert!(as_asked(&ask, &json!({"build":"b-1"})));
+        assert!(!as_asked(&ask, &json!({"build":"b-2"})));
     }
 
     #[test]
