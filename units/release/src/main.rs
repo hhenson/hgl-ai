@@ -12,18 +12,19 @@ use hgl_ai_kit::{
 };
 use hgl_ai_release::{
     List,
-    command::{Cmd, parse, plan, prepare, status},
+    command::{Cmd, parse, plan, prepare, status, sync},
     figures::Live,
     forge::{self, Fleet},
-    git::Copies,
+    git::{Copies, Shelf},
     github::{Client, http::Http, proof::prove},
     prepare::Preparer,
     service,
     sources::{Absent, Forge},
+    sync::Syncer,
 };
 
 /// `[release]` of the service's host file, as far as it is fixed from its start.
-/// `[release.prepare]` is read again at each use ([`Live`]).
+/// `[release.prepare]` and `[release.sync]` are read again at each use ([`Live`]).
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: HubSettings,
@@ -78,7 +79,9 @@ impl command::Command for Release {
                         version,
                         wait,
                     } => prepare(hub.as_ref(), repo, version.as_deref(), *wait).await,
-                    _ => status(hub.as_ref(), &List::own()?).await,
+                    Cmd::Sync { repo, wait } => sync(hub.as_ref(), repo, *wait).await,
+                    Cmd::Status { wait } => status(hub.as_ref(), &List::own()?, *wait).await,
+                    Cmd::Serve | Cmd::Plan(_) | Cmd::GithubProof(_) => unreachable!("done above"),
                 }
             })
     }
@@ -93,10 +96,10 @@ impl Copied {
     }
 }
 
-/// GitHub by `[release.github]` and `[release.public]`, with its copies in `copies`.
-fn github(host_file: &Path, copies: PathBuf, list: Arc<List>) -> Result<Client> {
+/// GitHub by `[release.github]` and `[release.public]`, with its copies on `shelf`.
+fn github(host_file: &Path, shelf: Arc<Shelf>, list: Arc<List>) -> Result<Client> {
     let figures = Arc::new(Live::new(Some(host_file.to_owned())));
-    let git = Arc::new(Copies::new(copies, figures.clone(), list.clone()));
+    let git = Arc::new(Copies::new(shelf, figures.clone(), list.clone()));
     let http = Arc::new(Http::new()?);
     Ok(Client::new(figures, list, http, git, Arc::new(UtcClock)))
 }
@@ -105,28 +108,37 @@ async fn github_proof(host_file: PathBuf, repo: &str) -> Result<command::Done> {
     let copied: Copied = settings::load_from(&host_file, "release")?;
     // Beside the service's own copies, which it must not touch.
     let copies = copied.at(&host_file)?.join("github-proof");
-    let client = github(&host_file, copies, Arc::new(List::own()?))?;
+    let client = github(&host_file, Shelf::new(copies), Arc::new(List::own()?))?;
     prove(&client.on_scratch(repo)?, repo).await
 }
 
 async fn serve(host_file: PathBuf) -> Result<command::Done> {
     let settings: Settings = settings::load_from(&host_file, "release")?;
-    let copies = settings.copies.at(&host_file)?;
+    // The forge and GitHub share the copies, and so their locks.
+    let shelf = Shelf::new(settings.copies.at(&host_file)?);
     let list = Arc::new(List::own()?);
     let figures = Arc::new(Live::new(Some(host_file.clone())));
     let forge: Arc<dyn Forge> = match settings.forge {
         None => Arc::new(Absent("the host file has no [release.forge]")),
         Some(forge) => {
             let (figures, list) = (figures.clone(), list.clone());
-            Arc::new(Fleet::new(forge, copies.clone(), figures, list)?)
+            Arc::new(Fleet::new(forge, shelf.clone(), figures, list)?)
         }
     };
-    let github = Arc::new(github(&host_file, copies, list.clone())?);
+    let github = Arc::new(github(&host_file, shelf, list.clone())?);
     let (url, credential) = (&settings.hub.url, settings.hub.credential_path()?);
     let hub = NatsHub::connect(url, &credential, Arc::new(UtcClock)).await?;
     let hub: Arc<dyn Hub> = Arc::new(hub);
+    let synced = Arc::new(Live::new(Some(host_file)));
+    let syncer = Syncer::new(
+        hub.clone(),
+        list.clone(),
+        synced,
+        forge.clone(),
+        github.clone(),
+    );
     let preparer = Preparer::new(hub.clone(), list, figures, forge, github);
-    service::start(hub, preparer).await?.join().await?;
+    service::start(hub, preparer, syncer).await?.join().await?;
     Ok(command::Done::new(serde_json::Value::Null, ""))
 }
 

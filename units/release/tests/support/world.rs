@@ -1,5 +1,7 @@
-//! A forge and a GitHub in memory, and the unit's preparer on them. No repository, address
+//! A forge and a GitHub in memory, and the unit's preparer and sync on them. No repository, address
 //! or credential is real.
+#![allow(dead_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -20,9 +22,11 @@ use hgl_ai_release::{
     figures::Live,
     prepare::{Preparer, Started},
     run,
-    sources::{Forge, Github, Landing, Pin, Seen, Tagged},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
+    sync::Syncer,
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::inputs::CONTRACTS;
 
@@ -41,6 +45,12 @@ struct Repo {
     /// The commits that GitHub's `main` has.
     pushed: BTreeSet<String>,
     titles: BTreeMap<u64, String>,
+    /// The commit that only the side has which a sync brings up.
+    own: Option<String>,
+    /// Where GitHub's `main` is, of what changes there first.
+    first: Option<String>,
+    /// Why a sync of this repository fails, while it does.
+    down: Option<String>,
 }
 
 #[derive(Default)]
@@ -51,6 +61,9 @@ struct State {
     down: Option<String>,
     /// The titles that were read, in order.
     titles_read: Vec<u64>,
+    /// The repositories whose `main` was moved, in order.
+    synced: Vec<String>,
+    moved: Arc<Notify>,
 }
 
 #[derive(Clone, Default)]
@@ -145,6 +158,56 @@ impl World {
         self.lock().down = why.map(str::to_owned);
     }
 
+    /// One side has a commit of its own, or no longer.
+    pub fn own(&self, repo: &str, commit: Option<&str>) {
+        let mut state = self.lock();
+        let repo = state.repos.get_mut(repo).unwrap();
+        repo.own = commit.map(str::to_owned);
+    }
+
+    /// GitHub's `main` of what changes there first is at a new commit.
+    pub fn first(&self, repo: &str, commit: &str) {
+        let mut state = self.lock();
+        state.repos.get_mut(repo).unwrap().first = Some(commit.into());
+    }
+
+    /// A sync of this repository alone fails.
+    pub fn down_for(&self, repo: &str, why: Option<&str>) {
+        let mut state = self.lock();
+        state.repos.get_mut(repo).unwrap().down = why.map(str::to_owned);
+    }
+
+    /// What was synced since the last time.
+    pub fn synced(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().synced)
+    }
+
+    /// Wait until these were synced since the last [`Self::synced`], and take them.
+    pub async fn until_synced(&self, repos: &[&str]) {
+        let moved = self.lock().moved.clone();
+        loop {
+            let next = moved.notified();
+            if self.lock().synced == repos {
+                break;
+            }
+            next.await;
+        }
+        self.synced();
+    }
+
+    pub fn main(&self, repo: &str) -> String {
+        let state = self.lock();
+        let last = state.repos[repo].line.last().unwrap();
+        last.landing.commit.clone()
+    }
+
+    fn up(&self, repo: &str) -> anyhow::Result<()> {
+        match self.of(repo, |r| r.down.clone())? {
+            Some(why) => anyhow::bail!("{why}"),
+            None => Ok(()),
+        }
+    }
+
     pub fn titles_read(&self) -> Vec<u64> {
         self.lock().titles_read.clone()
     }
@@ -199,6 +262,28 @@ impl Forge for World {
         self.lock().titles_read.push(pr);
         title.ok_or_else(|| anyhow::anyhow!("there is no such pull request"))
     }
+    async fn beyond(&self, repo: &str, _: &str, _: &str) -> anyhow::Result<Vec<Extra>> {
+        let own = self.of(repo, |r| r.own.clone())?;
+        let extra = |commit| Extra {
+            commit,
+            tree: "a".repeat(40),
+            at: Time::UNIX_EPOCH,
+            second: None,
+        };
+        Ok(own.into_iter().map(extra).collect())
+    }
+    async fn push_main(&self, repo: &str, commit: &str, from: &str) -> anyhow::Result<()> {
+        self.up(repo)?;
+        assert_eq!(self.main(repo), from);
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        let mut next = line.last().unwrap().clone();
+        next.landing.commit = commit.into();
+        line.push(next);
+        state.synced.push(repo.into());
+        state.moved.notify_waiters();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -211,6 +296,24 @@ impl Github for World {
     }
     async fn on_main(&self, repo: &str, commit: &str) -> anyhow::Result<bool> {
         self.of(repo, |r| r.pushed.contains(commit))
+    }
+    async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
+        self.up(repo)?;
+        let mut state = self.lock();
+        let of = state.repos.get_mut(repo).unwrap();
+        if let Some(commit) = of.own.clone() {
+            let at = Time::UNIX_EPOCH;
+            return Err(Foreign { commit, at }.into());
+        }
+        let line = of.line.iter().map(|c| c.landing.commit.clone());
+        of.pushed.extend(line);
+        state.synced.push(repo.into());
+        state.moved.notify_waiters();
+        Ok(main.into())
+    }
+    async fn take_main(&self, repo: &str) -> anyhow::Result<String> {
+        self.up(repo)?;
+        self.of(repo, |r| r.first.clone().unwrap())
     }
 }
 
@@ -315,6 +418,23 @@ impl Bench {
             Arc::new(self.world.clone()),
             Arc::new(self.world.clone()),
         )
+    }
+
+    /// The sync as it is after a start.
+    pub fn syncer(&self) -> Syncer {
+        Syncer::new(
+            Arc::new(self.unit()),
+            self.list.clone(),
+            Arc::new(Live::new(Some(self.file()))),
+            Arc::new(self.world.clone()),
+            Arc::new(self.world.clone()),
+        )
+    }
+
+    /// `[release.sync]` alone, with these repositories and `more`.
+    pub fn sync_settings(&self, serves: &[&str], more: &str) {
+        let text = format!("[release.sync]\nserves = {serves:?}\n{more}\n");
+        fs::write(self.file(), text).unwrap();
     }
 
     /// Serve the forge adaptor; with `refuses` it refuses every write.

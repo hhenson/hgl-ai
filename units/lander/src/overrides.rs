@@ -210,9 +210,10 @@ pub(crate) fn refusal_reason(reason: Option<&str>) -> String {
     }
 }
 
-pub async fn send(h: &dyn Hub, draft: Draft) -> Result<Done> {
+/// `wait`: how long the lander has to answer.
+pub async fn send(h: &dyn Hub, draft: Draft, wait: chrono::Duration) -> Result<Done> {
     let id = draft.id.clone().context("missing override ID")?;
-    let until = h.clock().now() + chrono::Duration::minutes(5);
+    let until = h.clock().now() + wait;
     let unknown =
         || format!("outcome unknown for override {id}, retry the same request with --id {id}");
     let unanswered = || WithValue::new(anyhow::anyhow!(unknown()), json!({"id":id}));
@@ -495,14 +496,15 @@ mod tests {
         let mut deliveries = h.requests("lander").await?;
         let first = draft(&args("skip event-1 --reason why"), None)?;
         let id = first.id.clone().unwrap();
-        let pending = send(&op, first);
+        let wait = chrono::Duration::minutes(5);
+        let pending = send(&op, first, wait);
         tokio::pin!(pending);
         let d = tokio::select! {
             result = &mut pending => panic!("ended before delivery {:?}", result.err()),
             next = deliveries.next() => next.unwrap()?,
         };
         assert_eq!(d.message.as_ref().unwrap().env.id, id);
-        clock.advance(chrono::Duration::minutes(5));
+        clock.advance(wait);
         d.ack().await?;
         let err = pending.await.err().unwrap();
         assert_eq!(err.downcast_ref::<WithValue>().unwrap().value["id"], id);
@@ -512,7 +514,7 @@ mod tests {
             "{message}"
         );
         let retry = draft(&args(&format!("skip event-1 --reason why --id {id}")), None)?;
-        let reply = send(&op, retry);
+        let reply = send(&op, retry, wait);
         tokio::pin!(reply);
         let again = tokio::select! {
             result = &mut reply => panic!("ended before retry {:?}", result.err()),

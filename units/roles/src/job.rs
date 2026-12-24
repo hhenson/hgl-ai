@@ -358,6 +358,12 @@ impl Job {
     pub fn items(&self) -> &[Item] {
         self.notes.as_deref().unwrap_or_default()
     }
+    /// The task's pull request, where a note names it: this turn's before an earlier one.
+    pub fn pr(&self) -> Option<u64> {
+        let now = self.items().iter().rev().map(|i| &i.note);
+        now.chain(self.history.iter().flatten().rev())
+            .find_map(|n| n["env"]["about"]["pr"].as_u64().filter(|n| *n > 0))
+    }
     /// The seat's outstanding asks before this turn.
     pub fn asked(&self) -> Vec<Value> {
         self.handoff

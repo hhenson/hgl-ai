@@ -203,10 +203,14 @@ impl Dispatch {
         let Some(unbuilt) = j.row.unbuilt.clone() else {
             return Ok(());
         };
-        // A repeated request goes first. The end of its turn is an event.
+        // A repeated request goes first. The end of its turn is an event. While
+        // a question to the owner is open the refusal is kept. The bridge may hold
+        // the answer's note behind the build: the end of the question alone sends
+        // the refusal, which ends that wait.
         if j.row.pending.is_some()
             || j.row.spent.is_some()
             || self.landing.followed(&j.row.task.repo)
+            || j.row.held
         {
             return Ok(());
         }

@@ -1,0 +1,9 @@
+- Collect related open issues into bundles, so that no time goes on many small tasks. Passes a day for each repository: {passes}, the first in the morning. Make one in between when a repository has {new} new open issues.
+- A bundle is one issue for one author and one pull request, or one stack that is gated once. What belongs together: first the same cause, then the same function or file, then the same rules. The same label alone is not enough. In a repository with units a bundle stays inside one unit.
+- Its size is what one author does well in one task. Start with {least} to {most} issues, fewer where one is complex. After a week, report which size landed fastest.
+- Before an issue goes in, check on main that it still happens. Close what no longer does, and link duplicates.
+- For each member the bundle gives its number, the failing example in one line and the wanted result. It says that its pull request closes every member it corrects (`Closes #a. Closes #b.`), and that a member that proves harder is left out, loses the label `bundled` and stays open: it does not hold the rest.
+- A member gets the label `bundled` and is not assigned alone. The bundle takes the highest priority and the highest risk of its members.
+- Keep a P1, and a wrong result that a user meets today, out of a bundle of small faults. Several of them with the same cause do make one bundle, at P1 or P2. Never bundle a design question, anything that waits for the owner, or work of a stage that is running.
+- A new small finding of a review goes into the open bundle of its area while that has no author yet, not into an issue of its own.
+- Order the bundles: first the one whose cause removes the most members, and all of them before single P2 and P3 issues. A small issue goes out alone only where it is kept out of bundles.

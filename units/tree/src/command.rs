@@ -33,8 +33,12 @@ impl Command for Tree {
     }
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
         let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
-        let usage =
-            || Usage("usage: tree make|copy|list|free|remove|set-branch [arguments] --json".into());
+        let usage = || {
+            Usage(
+                "usage: tree make|copy|list|free|remove|reopen|set-branch [arguments] --json"
+                    .into(),
+            )
+        };
         let ["tree", cmd, args @ ..] = words.as_slice() else {
             return Err(usage().into());
         };
@@ -46,6 +50,7 @@ impl Command for Tree {
                 [_] | [_, "--salvage"] | [_, _, _] | [_, _, _, "--review"]
             ),
             "set-branch" => args.len() == 2,
+            "reopen" => matches!(args, [_, "--reason", _]),
             _ => false,
         };
         if !valid {
@@ -72,6 +77,7 @@ impl Command for Tree {
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
+            ("reopen", [key, _, reason]) => trees.reopen(key, reason),
             ("remove", [key] | [key, "--salvage"]) => trees.retire(key, args.len() == 2),
             ("remove", [seat, repo, issue, ..]) => {
                 trees.legacy_remove(seat, repo, issue, args.len() == 4)

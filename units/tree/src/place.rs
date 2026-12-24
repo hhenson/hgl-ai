@@ -331,7 +331,7 @@ impl Place {
             return Ok(false);
         }
         match marker.symlink_metadata() {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(!self.opened()?),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(TreeError::io(&marker, e)),
         }
