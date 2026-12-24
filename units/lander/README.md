@@ -279,13 +279,17 @@ each ask and override, and at both checks of an attempt.
   to which that is done. It is saved after the event, whose ID is of the merge.
 - `resulting_main` is `main` as it is when the merge is recorded, as Forge can tell of a
   later merge first.
-- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` at that
-  `main`. A unit that a later step of `main` changed is left out, as the landing of that step
-  names it. A refresh of the kit's dependencies is no such step. If the later step was a push
-  without a pull request, no landing names the unit until it changes again. Its platforms are the `verdicts` of its row. Without a row they are those of its
-  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
-  one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
-  kit's dependencies names no unit, as after a landing by the rules. Of several pull
+- `units` has each `units/<unit>/` that a step of the merge on `main` touched and that has a
+  `unit.toml` at that `main`. The steps are read one by one along the first parents, as the
+  builder does for a unit's version: a fast-forward that changes a unit and puts it back
+  names it (#4683). A unit that a later step of `main` changed is left out, as the landing of
+  that step names it. So is one whose last step an earlier record named, as when Forge told
+  first of a later merge: the place has the last version named of each unit. The lock of a
+  unit does not count in a step that touches `kit/`, whatever else is in it. If the later step
+  was a push without a pull request, no landing names the unit until it changes again. Its
+  platforms are the `verdicts` of its row. Without a row they are those of its `unit.toml`,
+  and where the repository has `verdicts`, only the ones named there. Set
+  one of the two if a `unit.toml` names a platform that has no builder. Of several pull
   requests that came with one merge, the first one recorded names the units, and the others
   have empty `units`.
 - `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
@@ -330,7 +334,10 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   when a person marks one as merged by hand. Its mark is `owner`, with empty `units`.
 - `resulting_main` is `main` as it is when the merge is recorded, which can be later than
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
-- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`.
+- `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
+  whose last step is a landing of this lander is left out, as that landing names it (#4683).
+  It is known by its event once Forge has told of it, and before that by its mark on the
+  forge. If that mark is lost, a merge that Forge tells of first can name the unit again.
 - **An issue opened again between the merge and its late record.** The record ends the task,
   and the forge adaptor can close the issue again. The opening is older than the end, so it
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
