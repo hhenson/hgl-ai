@@ -211,10 +211,15 @@ fn stays(new: &mut Thread, record: &Thread, there: Thread, v2s: bool) {
     }
     new.messages = kept;
     new.older = record.older;
-    // A decision as it was corrected, struck or replaced here.
-    new.decisions
-        .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
-    new.decisions.extend(there.decisions);
+    // A decision as it was corrected, struck or replaced here. A new one goes behind them, as
+    // the first are dropped first, and one that is not in the record yet would be seen.
+    let mut decisions = there.decisions;
+    for d in std::mem::take(&mut new.decisions) {
+        if decisions.iter().all(|old| old.id != d.id) {
+            decisions.push(d);
+        }
+    }
+    new.decisions = decisions;
     new.changes = there.changes;
     // v2 has none.
     new.proposals = there.proposals;

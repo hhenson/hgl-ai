@@ -704,6 +704,11 @@ async fn a_long_thread_closed_in_v2_is_v3s() {
 #[tokio::test]
 async fn a_stopped_answer_loses_no_message() {
     let second = hgl_ai_owner::model::derived("decision-message", "dec-11");
+    // Longer than a record has it.
+    let note = "w".repeat(20 << 10);
+    let mut answer = answered(Q);
+    answer["answer"]["note"] = json!(note);
+    let answer = text(&[answer]);
     for doc in [
         format!("doc.owner.whole.{Q}.{second}"),
         format!("doc.owner.thread.{Q}"),
@@ -714,7 +719,7 @@ async fn a_stopped_answer_loses_no_message() {
         fleet.brings(&long_open(), false).await;
         let before = fleet.show(&["show", Q]).await.unwrap().value;
         fleet.bus.cut(&doc, 0);
-        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        let (v, ok) = fleet.brings(&answer, false).await;
         assert!(!ok, "{doc}: {v}");
         up.stop().await.unwrap();
         let _up = fleet.start().await;
@@ -722,11 +727,13 @@ async fn a_stopped_answer_loses_no_message() {
             let now = fleet.show(&["show", Q]).await.unwrap().value;
             assert_eq!(now, before, "{doc}");
         }
-        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        let (v, ok) = fleet.brings(&answer, false).await;
         assert!(ok && counts(&v, "threads") == [1, 0, 0], "{doc}: {v}");
         let full = fleet.show(&["show", Q]).await.unwrap().value;
         assert_eq!(bodies(&full), long_answered(), "{doc}");
         assert!(full["older"].is_null(), "{doc}");
+        assert_eq!(full["answer"]["note"], json!(note), "{doc}");
+        assert_eq!(full["decisions"].as_array().unwrap().len(), 61, "{doc}");
     }
 }
 

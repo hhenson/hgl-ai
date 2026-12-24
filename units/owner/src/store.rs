@@ -1684,7 +1684,10 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
             _ => {}
         }
     }
-    if let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await? {
+    // With none in the record it is of a write that did not come to its end.
+    if t.answer.is_some()
+        && let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await?
+    {
         let fate = t.answer.take().map(|a| a.fate).unwrap_or_default();
         t.answer = Some(Answer { fate, ..a });
     }
