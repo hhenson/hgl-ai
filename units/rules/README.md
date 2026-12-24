@@ -6,7 +6,7 @@ In a control seat's turn a command goes by the turn's relay and reads no
 settings. `serve` never uses the relay: it always reads `[rules.hub]`.
 
 ```text
-hgl-ai rules show [--revision N]
+hgl-ai rules show [ways] [--revision N]
 hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules set --request FILE
 hgl-ai rules log
@@ -97,6 +97,22 @@ account moved to another host.
 Earlier versions stored the section unchecked. Such a one can be corrected or
 removed, and its faults block no other edit, hold expiry or recovery. A change
 of the section must leave no fault, and no other change may add one.
+
+## Ways of working and wakes
+
+`ways` and `wakes` are optional. `rules show ways` prints the ways as lines. To take one
+back, set `ways.ID` to null. Every edit and revert checks each row that it adds or
+changes, in `src/ways.rs`:
+
+- There are at most 60 ways. Each is one line of 1 to 200 characters, for one or more
+  roles that the contract lists, or `all`.
+- A row of `wakes` names an event of the contracts that this build was made with, and
+  under `when` only fields of that event's body.
+- A row that can match a `p1` question cannot have the stage `instead`. Name the
+  priorities `p2` and `p3`, or the type `message`.
+
+A stored row that breaks one stays until it is corrected or removed, and blocks no
+other change.
 
 ## Screen rules
 

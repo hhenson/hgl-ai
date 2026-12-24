@@ -10,6 +10,7 @@ use crate::{
     screen::{ScreenMode, ScreenRule},
     store,
     usage_dispatch::Policy,
+    ways,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, clock::parse_stamp, hub, key_token};
@@ -49,13 +50,13 @@ pub async fn observe(h: &dyn Hub, host: &str, m: &Message) -> Result<()> {
     anyhow::bail!("login report changed concurrently")
 }
 
-fn rows(v: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
-fn map(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
+pub(crate) fn map(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
     v.as_object().into_iter().flatten()
 }
-fn text(v: &Value) -> &str {
+pub(crate) fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
@@ -493,6 +494,7 @@ async fn acting(
 }
 
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
+    ways::check(doc, old)?;
     typed(doc)?;
     builder_hosts(doc, old)?;
     changed_rows(doc, old)?;
