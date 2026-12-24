@@ -582,9 +582,7 @@ async fn attempts(
             BUILDS => answer.is_some() && r["id"].as_str() == answer.as_deref(),
             _ => r["retry_of"] == *old,
         };
-        let taken_over = found
-            .iter()
-            .any(|r| r["id"] == by || (others && again(r)));
+        let taken_over = found.iter().any(|r| r["id"] == by || (others && again(r)));
         if !taken_over {
             return Ok(Vec::new());
         }
