@@ -23,6 +23,10 @@ use crate::{
 /// How far back a list goes that names no time.
 const BACK_HOURS: i64 = 24;
 
+/// The largest `next`, encoded: some 30000 threads. Claude Code gives the mod 4 MiB of what
+/// a command prints, and the lines of the list are in that too.
+pub const MAX_NEXT_BYTES: usize = 3 << 20;
+
 /// Where a list begins.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Start {
@@ -41,6 +45,18 @@ pub struct Given {
     threads: BTreeMap<String, Mark>,
     /// Why some could not be read, so that it is told once.
     unreadable: Vec<String>,
+}
+
+impl Given {
+    /// It, encoded, or null where it is over `max` bytes. The caller then goes on with the
+    /// one before, and is told some things again and misses none.
+    fn encoded(&self, max: usize) -> Value {
+        let value = json!(self);
+        match value.to_string().len() <= max {
+            true => value,
+            false => Value::Null,
+        }
+    }
 }
 
 /// One thread as a list has read it.
@@ -187,7 +203,7 @@ pub async fn since(hub: &dyn Hub, start: &Start, most: usize) -> store::Result<D
         unreadable: bad.clone(),
     };
     let value = json!({ "from": from, "at": now, "lines": lines, "more": more, "rest": rest,
-        "unreadable": bad, "next": next });
+        "unreadable": bad, "next": next.encoded(MAX_NEXT_BYTES) });
     Ok(Done::new(value, said))
 }
 
@@ -252,4 +268,17 @@ fn news(t: &Thread, new: New) -> Vec<(String, String)> {
     let line = format!("thread {}, {begun}{}, {what}: {title}", t.id, t.state);
     news.push((at.clone(), line));
     news
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_next_that_is_too_large_is_not_given() {
+        let given = Given::default();
+        let size = json!(given).to_string().len();
+        assert_eq!(given.encoded(size), json!(given));
+        assert_eq!(given.encoded(size - 1), Value::Null);
+    }
 }

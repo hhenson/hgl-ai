@@ -18,7 +18,7 @@ use crate::{
     event::check_handle,
     model::{ThreadKind, check_id, day_title},
     old, schema,
-    since::Start,
+    since::{MAX_NEXT_BYTES, Start},
     store,
     terminal::Words,
     way::{self, Order},
@@ -157,23 +157,28 @@ fn stdin() -> std::io::Result<File> {
     Ok(File::from(std::io::stdin().as_fd().try_clone_to_owned()?))
 }
 
-/// The text of `file`, `-` for standard input.
-fn text_of(file: &str) -> Result<String> {
+/// The text of `file`, `-` for standard input; `None` where it is over `max` bytes.
+fn text_up_to(file: &str, max: usize) -> Result<Option<String>> {
     let reader = match file {
         "-" => stdin(),
         path => File::open(path),
     };
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     reader
         .with_context(|| file.to_owned())?
-        .take(MAX_REQUEST_BYTES as u64 + 1)
-        .read_to_string(&mut text)
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| file.to_owned())?;
-    anyhow::ensure!(
-        text.len() <= MAX_REQUEST_BYTES,
-        "{file} is over {MAX_REQUEST_BYTES} bytes"
-    );
-    Ok(text)
+    if bytes.len() > max {
+        return Ok(None);
+    }
+    let text = String::from_utf8(bytes).with_context(|| file.to_owned())?;
+    Ok(Some(text))
+}
+
+fn text_of(file: &str) -> Result<String> {
+    text_up_to(file, MAX_REQUEST_BYTES)?
+        .ok_or_else(|| anyhow!("{file} is over {MAX_REQUEST_BYTES} bytes"))
 }
 
 /// Read the arguments, whole, before the hub is reached.
@@ -443,13 +448,16 @@ fn since(args: &[&str]) -> Result<Cmd> {
         ([], None) => Start::Back,
         ([at], None) => Start::At(stamp(&Local, "since", at, 0)?),
         // One that another version of this program gave can differ: a list is better than none.
-        ([], Some(file)) => match serde_json::from_str(&text_of(file)?) {
-            Ok(given) => Start::After(given),
-            Err(e) => {
-                tracing::warn!("{file} is not `next` of a list, so this one has a day: {e}");
-                Start::Back
+        ([], Some(file)) => {
+            let given = text_up_to(file, MAX_NEXT_BYTES)?;
+            match given.and_then(|text| serde_json::from_str(&text).ok()) {
+                Some(given) => Start::After(given),
+                None => {
+                    tracing::warn!("{file} is not `next` of a list, so this one has a day");
+                    Start::Back
+                }
             }
-        },
+        }
         _ => return Err(usage("since takes one time, or --after-file")),
     };
     let limit = match flags.number("--limit")? {

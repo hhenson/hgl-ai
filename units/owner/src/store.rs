@@ -1429,8 +1429,10 @@ pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
 
 // ---- Reads ----
 
-/// The records that are read at the same time.
-const READS: usize = 32;
+/// The records that are read at the same time. In a control seat's turn each read is a
+/// connection of its own to the turn's relay, and the bridge closes those past 8. Half of
+/// that leaves room for the ones that it has answered and not counted off yet.
+const READS: usize = 4;
 
 /// Every thread, newest first. One that cannot be read is named and left out.
 pub async fn list(hub: &dyn Hub) -> Result<(Vec<Thread>, Vec<String>)> {

@@ -228,13 +228,14 @@ thread in which something was said. The newest come first. It prints nothing whe
 - **`next`,** with `--json`, is for the next list, in the file of `--after-file` (`-` for standard
   input): the ids and the counts of what each thread had. So nothing comes twice, and what the unit writes
   down late is not passed over. A list from D goes by the times alone and has neither promise. A `next`
-  that cannot be read gives the last 24 hours.
+  that cannot be read gives the last 24 hours. Over 3 MiB, some 30000 threads, `next` is null: the mod
+  goes on from the one before, so things come again and none is lost.
 - **Past the bound** the last line says how much more there is, how much of it is open cards, and the
   command that shows it all.
 - **A thread that cannot be read** is one line, once, and `unreadable` with `--json`. What is new in it
   comes once it can be read.
 - It reads the threads' records, as `thread list` does: `req.owner.find` gives neither changes nor
-  proposals. 32 are read at the same time.
+  proposals. 4 are read at the same time, as the relay of a control seat's turn takes 8 at most.
 
 ## What is old comes in once
 

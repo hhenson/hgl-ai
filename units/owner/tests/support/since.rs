@@ -1,9 +1,39 @@
 //! `hgl-ai thread since`, on the hub in memory.
 
-use hgl_ai_kit::command::Done;
+use std::{ffi::OsStr, net::Ipv4Addr};
+
+use hgl_ai_kit::{command::Done, hub::relay::RELAY_ENV};
 use hgl_ai_owner::since::{Start, since};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
+};
 
 use super::*;
+
+/// What the bridge takes at the same time of one turn (`MAX_IN_FLIGHT` of its
+/// `note_send.rs`).
+const RELAYED: usize = 8;
+
+/// The relay at `to` behind the bridge's bound: a connection past it is closed with no answer.
+async fn bounded(to: String) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let task = tokio::spawn(async move {
+        let mut open = JoinSet::new();
+        while let Ok((mut from, _)) = listener.accept().await {
+            while open.try_join_next().is_some() {}
+            if open.len() < RELAYED {
+                let to = to.clone();
+                open.spawn(async move {
+                    let mut to = TcpStream::connect(to).await.unwrap();
+                    drop(tokio::io::copy_bidirectional(&mut from, &mut to).await);
+                });
+            }
+        }
+    });
+    (address, task)
+}
 
 fn lines(done: &Done) -> Vec<&str> {
     let all = done.value["lines"].as_array().unwrap().iter();
@@ -219,6 +249,31 @@ async fn a_long_list_says_how_much_more_there_is() {
     assert_eq!((lines(&whole).len(), &whole.value["more"]), (5, &json!(0)));
 }
 
+/// In a control seat's turn each read is a connection to the relay.
+#[tokio::test]
+async fn a_turns_relay_reads_more_threads_than_it_takes_at_once() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    for n in 0..3 * RELAYED {
+        fleet.said(&format!("r-{n}"), start("Cadence")).await;
+    }
+    let bridge = Arc::new(fleet.bus.connect("bridge.host-a"));
+    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &[]).await;
+    let relay = relay.unwrap();
+    let mut env = relay.env();
+    let address = env.get_mut(OsStr::new(RELAY_ENV)).unwrap();
+    let (front, task) = bounded(address.to_str().unwrap().to_owned()).await;
+    *address = front.into();
+    let hub = RelayHub::of(&env, Arc::new(fleet.clock.clone()));
+    let hub = hub.unwrap().unwrap();
+    let list = command::parse(&["list"]).unwrap();
+    let list = command::read(&hub, &list).await.unwrap();
+    assert_eq!(list.value["threads"].as_array().unwrap().len(), 3 * RELAYED);
+    let done = since(&hub, &Start::Back, 100).await.unwrap();
+    assert_eq!(lines(&done).len(), 3 * RELAYED);
+    task.abort();
+}
+
 #[test]
 fn the_command_takes_one_start() {
     let at = "20261224T090000Z";
@@ -232,8 +287,20 @@ fn the_command_takes_one_start() {
     let after = ["since", "--after-file", path];
     let given = json!({ "at": at, "threads": {}, "unreadable": [] });
     std::fs::write(path, given.to_string()).unwrap();
-    let start = Start::After(serde_json::from_value(given).unwrap());
+    let start = Start::After(serde_json::from_value(given.clone()).unwrap());
     assert_eq!(parse(&after).unwrap(), is(start, None));
+    // More than a request can be, and more than `next` can be.
+    let padded = |n: usize| given.to_string() + &" ".repeat(n);
+    std::fs::write(path, padded(2 << 20)).unwrap();
+    assert!(matches!(
+        parse(&after).unwrap(),
+        command::Cmd::Since {
+            start: Start::After(_),
+            ..
+        }
+    ));
+    std::fs::write(path, padded(3 << 20)).unwrap();
+    assert_eq!(parse(&after).unwrap(), is(Start::Back, None));
     // Of another version.
     std::fs::write(path, "{}").unwrap();
     assert_eq!(parse(&after).unwrap(), is(Start::Back, None));
