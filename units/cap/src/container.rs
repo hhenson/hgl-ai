@@ -244,8 +244,8 @@ pub fn nonce_carriers(nonce: &str) -> io::Result<Vec<Process>> {
 }
 
 /// KILL to every [`nonce_carriers`] until none is left (bounded). How many were
-/// signalled; an error when the process list still failed at the end. At a takeover this
-/// reaches a command still starting: a `systemd-run` whose scope does not exist yet
+/// signalled; an error when the process list still failed at the end, or a process
+/// outlasted KILL. At a takeover this reaches a command still starting: a `systemd-run` whose scope does not exist yet
 /// carries the nonce and has run nothing (hgl-ai#778 r3 F3).
 pub fn kill_carriers(nonce: &str) -> io::Result<usize> {
     let mut signalled = std::collections::BTreeSet::new();
@@ -281,6 +281,18 @@ impl Session<'_> {
         })
     }
 
+    /// Whether the session is still the command's: the recorded leader lives, or one of
+    /// `members` (pid and start token) is still in it.
+    fn held(&self, members: &[(u32, u64)]) -> bool {
+        self.leader_lives()
+            || members.iter().any(|(pid, token)| {
+                Process::open(*pid).is_ok_and(|p| {
+                    p.start_token().is_ok_and(|t| t == *token)
+                        && p.session().is_ok_and(|s| s == self.sid)
+                })
+            })
+    }
+
     /// The processes positively the command's: in its session, and either the recorded
     /// leader lived when the session was first looked at (`ours`) or the process carries
     /// the nonce (where the environment can be read: not on macOS). Each handle reaches
@@ -309,14 +321,20 @@ pub fn session_members(session: &Session) -> io::Result<Vec<Process>> {
 }
 
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many
-/// processes were signalled; an error when the process list still failed at the end. It
-/// proves nothing about a process that left the session.
+/// processes were signalled; an error when the process list still failed at the end, or a
+/// process outlasted KILL. It proves nothing about a process that left the session.
 pub fn empty_session(session: &Session, grace: Duration) -> io::Result<usize> {
-    // Decided once: the leader's TERM does not make its session another's.
-    let ours = session.leader_lives();
+    // The leader's TERM does not make its session another's. After a failed list, which
+    // can hide that everything in it went, that is checked again.
+    let members = draining::while_held(
+        session.leader_lives(),
+        |ours| session.members(ours),
+        |p: &Process| Some((p.pid(), p.start_token().ok()?)),
+        |last| session.held(last),
+    );
     let mut signalled = std::collections::BTreeSet::new();
     draining::term_then_kill(
-        || session.members(ours),
+        members,
         |p: &Process, sig| {
             signalled.insert(p.pid());
             let _ = p.signal(sig);

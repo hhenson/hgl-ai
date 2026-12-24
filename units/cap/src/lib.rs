@@ -1650,19 +1650,21 @@ impl CapChild {
                         stopped = !over_time;
                         phase = term_phase(|| signal(libc::SIGTERM, None), Instant::now);
                     } else if self.method == Method::Rlimit && now >= next_sample {
-                        next_sample = now + SAMPLE;
-                        // A failed list measures nothing: the next sample decides.
-                        let (members, rss) = tree_rss(me, self.subreaper).unwrap_or_default();
-                        if rss > 0 {
-                            peak = Some(peak.unwrap_or(0).max(rss));
-                        }
-                        self.soft.observe(now - self.started, peak);
-                        if rss > self.spec.mem_bytes {
-                            // Like the kernel at a cgroup limit: KILL, no grace. The Kill
-                            // phase repeats it until the tree is gone.
-                            memory_limit = true;
-                            watchdog_kills = members.len() as u64;
-                            phase = Phase::Kill(now);
+                        // A failed list is a missed sample, not one of 0 bytes: it stays due
+                        // and is taken at the next pass.
+                        if let Ok((members, rss)) = tree_rss(me, self.subreaper) {
+                            next_sample = now + SAMPLE;
+                            if rss > 0 {
+                                peak = Some(peak.unwrap_or(0).max(rss));
+                            }
+                            self.soft.observe(now - self.started, peak);
+                            if rss > self.spec.mem_bytes {
+                                // Like the kernel at a cgroup limit: KILL, no grace. The Kill
+                                // phase repeats it until the tree is gone.
+                                memory_limit = true;
+                                watchdog_kills = members.len() as u64;
+                                phase = Phase::Kill(now);
+                            }
                         }
                     }
                 }
@@ -1930,26 +1932,46 @@ fn slice_of(scope: &Path, name: &str) -> Option<PathBuf> {
 
 /// The processes of a cgroup and of every cgroup under it (a slice holds none itself).
 fn cgroup_procs(dir: &Path) -> Vec<u32> {
+    cgroup_walk(dir).0
+}
+
+/// [`cgroup_procs`], and whether that is all of them. A cgroup below `dir` that is removed
+/// meanwhile held none; `dir` itself must be there.
+fn cgroup_walk(dir: &Path) -> (Vec<u32>, bool) {
+    let gone = |d: &Path, e: &io::Error| {
+        d != dir && (e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV))
+    };
+    let mut whole = true;
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen = 0;
     while let Some(d) = stack.pop() {
         seen += 1;
         if seen > 4096 {
+            whole = false;
             break;
         }
-        if let Ok(text) = read_limited(d.join("cgroup.procs"), LIST_READ) {
-            out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+        match read_limited(d.join("cgroup.procs"), LIST_READ) {
+            Ok(text) => {
+                whole &= (text.len() as u64) < LIST_READ;
+                out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+            }
+            Err(e) => whole &= gone(&d, &e),
         }
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            stack.extend(
-                rd.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.path()),
-            );
+        match std::fs::read_dir(&d) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                        Ok((kind, path)) if kind.is_dir() => stack.push(path),
+                        Ok(_) => {}
+                        Err(e) => whole &= gone(&d, &e),
+                    }
+                }
+            }
+            Err(e) => whole &= gone(&d, &e),
         }
     }
-    out
+    (out, whole)
 }
 
 /// Whether child `pid` has exited, without reaping it.
@@ -2024,7 +2046,8 @@ fn reap(pid: u32) {
 
 /// Drain the session and detached members of the supervised tree. The
 /// unreaped leader reserves its session ID until cleanup finishes. Whether KILL was sent;
-/// an error when the process list still failed at the end, so nothing shows it drained.
+/// an error when nothing shows it drained: the process list still failed at the end, or a
+/// process outlasted KILL.
 fn drain_session(
     sid: u32,
     grace: Duration,
@@ -2117,7 +2140,7 @@ fn signal_tree(
 
 /// The processes a signal to the tree goes to. Without a process list these are the root,
 /// which is this process's unreaped child, and the cgroup's members; the list's error comes
-/// with them unless a cgroup accounts for the whole tree.
+/// with them unless the cgroup, read whole, accounts for the tree.
 fn signal_targets(
     table: io::Result<HashMap<u32, (u32, u64)>>,
     root: u32,
@@ -2127,9 +2150,10 @@ fn signal_targets(
     match table {
         Ok(table) => (tree_pids(&table, root, subreaper, cgroup), None),
         Err(e) => {
+            let (members, whole) = cgroup.map(cgroup_walk).unwrap_or_default();
             let mut pids = HashSet::from([root]);
-            pids.extend(cgroup.into_iter().flat_map(cgroup_procs));
-            (pids, cgroup.is_none().then_some(e))
+            pids.extend(members);
+            (pids, (!whole).then_some(e))
         }
     }
 }
@@ -2925,6 +2949,15 @@ mod tests {
         std::fs::write(scope.path().join("cgroup.procs"), "8\n").unwrap();
         let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
         assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
+        // A cgroup that cannot be read whole accounts for nothing: it is missing, or its
+        // process list cannot be read.
+        let (pids, missed) =
+            signal_targets(failed(), 7, false, Some(&scope.path().join("gone.scope")));
+        assert_eq!((pids, missed.is_some()), (HashSet::from([7]), true));
+        let nested = scope.path().join("nested.scope");
+        std::fs::create_dir_all(nested.join("cgroup.procs")).unwrap();
+        let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
+        assert_eq!((pids, missed.is_some()), (HashSet::from([7, 8]), true));
         let table = HashMap::from([(7, (1, 0)), (8, (7, 0)), (9, (1, 0))]);
         let (pids, missed) = signal_targets(Ok(table), 7, false, None);
         assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));

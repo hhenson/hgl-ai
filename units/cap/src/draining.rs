@@ -1,7 +1,8 @@
 //! Signal the members of a run until a process list shows that none is left.
 //!
 //! A failed list is inconclusive: it sends no signal and does not count as empty. It is
-//! read again while the time lasts, and then its error is the result.
+//! read again while the time lasts, and then its error is the result. Only an empty list
+//! shows that the members are gone: one that outlasts KILL is an error too.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -31,8 +32,35 @@ impl Pace for Polling {
     }
 }
 
+/// The lists of a run whose members are known by an id that the system can give to others
+/// once no member is left, such as a session's. `list` takes whether every process with
+/// the id is the run's; `ours` says so for the first list. After a failed list that
+/// holds only while `held` finds the leader or a member of the last list still there;
+/// otherwise the id may be another's, and the list is an error.
+pub(crate) fn while_held<P, W>(
+    ours: bool,
+    mut list: impl FnMut(bool) -> io::Result<Vec<P>>,
+    witness: impl Fn(&P) -> Option<W>,
+    mut held: impl FnMut(&[W]) -> bool,
+) -> impl FnMut() -> io::Result<Vec<P>> {
+    let mut last = Vec::new();
+    let mut failed = false;
+    move || {
+        if ours && failed && !held(&last) {
+            return Err(io::Error::other(
+                "the process list failed, and the run's id may now be another's",
+            ));
+        }
+        let members = list(ours);
+        failed = members.is_err();
+        if let Ok(members) = &members {
+            last = members.iter().filter_map(&witness).collect();
+        }
+        members
+    }
+}
+
 /// TERM to the members, KILL to those still there after `grace`. Whether KILL was sent.
-/// `Ok` after a KILL can leave a member that outlasted [`crate::SHELL_GRACE`].
 pub(crate) fn term_then_kill<P>(
     mut members: impl FnMut() -> io::Result<Vec<P>>,
     mut signal: impl FnMut(&P, libc::c_int),
@@ -60,22 +88,28 @@ pub(crate) fn term_then_kill<P>(
     kill(members, signal, pace)
 }
 
-/// KILL to the members until none is left, for at most [`crate::SHELL_GRACE`]. Whether
-/// any was sent.
+/// KILL to the members until none is left. Whether any was sent. The first list that
+/// succeeds may take [`crate::SHELL_GRACE`], and so may the members after the first KILL.
 pub(crate) fn kill<P>(
     mut members: impl FnMut() -> io::Result<Vec<P>>,
     mut signal: impl FnMut(&P, libc::c_int),
     pace: &impl Pace,
 ) -> io::Result<bool> {
-    let since = pace.elapsed();
+    let mut since = pace.elapsed();
     let mut killed = false;
     loop {
         let left = members();
         let over = pace.elapsed().saturating_sub(since) >= crate::SHELL_GRACE;
         match left {
-            Ok(left) if left.is_empty() || over => return Ok(killed),
+            Ok(left) if left.is_empty() => return Ok(killed),
+            Ok(_) if over && killed => {
+                return Err(io::Error::other("a process is still there after KILL"));
+            }
             Ok(left) => {
-                killed = true;
+                if !killed {
+                    killed = true;
+                    since = pace.elapsed();
+                }
                 for p in &left {
                     signal(p, libc::SIGKILL);
                 }
@@ -179,5 +213,80 @@ mod tests {
         let (result, sent, _) = run(&[LIVE, LIVE, FAILED], Duration::ZERO);
         assert!(result.is_err());
         assert_eq!(sent, [TERM, KILL]);
+    }
+
+    #[test]
+    fn a_member_first_listed_when_the_time_is_over_is_killed_and_must_go() {
+        let failures = crate::SHELL_GRACE.as_millis() / crate::POLL.as_millis();
+        let mut script = vec![LIVE];
+        script.extend((0..failures).map(|_| FAILED));
+        script.push(LIVE);
+        // It never goes.
+        let (result, sent, _) = run(&script, Duration::ZERO);
+        assert!(result.is_err());
+        assert_eq!(sent[..2], [TERM, KILL]);
+        // It goes at the KILL.
+        script.push(ABSENT);
+        let (result, sent, _) = run(&script, Duration::ZERO);
+        assert!(result.unwrap());
+        assert_eq!(sent, [TERM, KILL]);
+    }
+
+    /// The lists that [`while_held`] lets through. `held` answers in turn whether the id
+    /// is still the run's.
+    fn guarded(ours: bool, script: &[Option<&[u32]>], held: &[bool]) -> Vec<Option<Vec<u32>>> {
+        let mut lists = script.iter();
+        let mut held = held.iter();
+        let mut next = while_held(
+            ours,
+            |mine| {
+                assert_eq!(mine, ours);
+                lists
+                    .next()
+                    .unwrap()
+                    .map(<[u32]>::to_vec)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))
+            },
+            |p| Some(*p),
+            |_| *held.next().unwrap(),
+        );
+        script.iter().map(|_| next().ok()).collect()
+    }
+
+    #[test]
+    fn an_id_that_may_be_reused_after_a_failed_list_reaches_no_process() {
+        let live = Some(vec![7]);
+        assert_eq!(
+            guarded(true, &[FAILED, LIVE, LIVE], &[false; 2]),
+            [None, None, None]
+        );
+        assert_eq!(
+            guarded(true, &[FAILED, LIVE, LIVE], &[true]),
+            [None, live.clone(), live.clone()]
+        );
+        assert_eq!(
+            guarded(true, &[LIVE, FAILED, LIVE], &[false]),
+            [live.clone(), None, None]
+        );
+        // Without the id as proof, each process proves itself.
+        assert_eq!(guarded(false, &[FAILED, LIVE], &[]), [None, live]);
+    }
+
+    #[test]
+    fn the_members_of_the_last_list_vouch_for_the_id() {
+        let mut lists = [LIVE, FAILED, LIVE].into_iter();
+        let mut next = while_held(
+            true,
+            |_| {
+                let list = lists.next().unwrap();
+                list.map(<[u32]>::to_vec)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))
+            },
+            |p| Some(*p),
+            |last| last == [7],
+        );
+        assert!(next().is_ok());
+        assert!(next().is_err());
+        assert_eq!(next().unwrap(), [7]);
     }
 }
