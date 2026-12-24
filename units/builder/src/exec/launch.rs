@@ -333,7 +333,8 @@ impl Recorder {
         match unproven {
             None => Ok(()),
             Some(name) => Err(io::Error::other(format!(
-                "the command of a former builder may still run (record {})",
+                "the command of a former builder may still run (record {}); a reboot of the \
+                 host clears that",
                 name.display()
             ))),
         }

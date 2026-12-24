@@ -63,7 +63,7 @@ pub fn sources() -> impl Iterator<Item = Source> {
     SOURCES.into_iter().chain(alive)
 }
 
-const SOURCES: [Source; 10] = [
+const SOURCES: [Source; 11] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -143,6 +143,12 @@ const SOURCES: [Source; 10] = [
         ],
     ),
     all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
+    // One document. It tells which accounts are signed out.
+    all(
+        "doc.coordinator.accounts",
+        "doc.coordinator.accounts.v1",
+        &["accounts"],
+    ),
 ];
 
 impl Source {
@@ -309,6 +315,7 @@ impl Feed {
                 "beat_seconds": s.tuning.beat_seconds,
                 "draw_ms": s.tuning.draw_ms,
                 "glide_ms": s.tuning.glide_ms,
+                "weekday_days": s.tuning.weekday_days,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());

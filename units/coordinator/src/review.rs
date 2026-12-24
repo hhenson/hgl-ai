@@ -3,7 +3,7 @@
 use crate::{
     Assessment, LandingSettings, Requirement, Rules, Task,
     events::Landing,
-    pull::{Observation, Pull},
+    pull::{Current, Observation, Pull},
     writers::Writers,
 };
 use hgl_ai_kit::{About, Draft, Hub, Message};
@@ -204,6 +204,45 @@ impl History {
         })
     }
 
+    /// The open PR's visit, if the forge says that its head does not merge with
+    /// `main`, and the EVT place that says so. It says the same of any draft.
+    pub fn unmergeable(&self) -> Option<(Visit, u64)> {
+        let now = self.visit()?;
+        let current = self.pull.as_ref()?.current();
+        let (at, _) = current.mergeable.filter(|(_, merges)| !merges)?;
+        let counts = !current.awaiting_push && current.draft() == Some(false);
+        counts.then_some((now, at))
+    }
+
+    /// Whether the forge said after this EVT place that the open PR's head
+    /// merges with `main`, and nothing else since.
+    pub fn merges_since(&self, at: u64) -> bool {
+        let open = self.pull.as_ref().filter(|p| !p.closed);
+        let said = open.and_then(|p| p.current().mergeable);
+        said.is_some_and(|(seq, merges)| merges && seq > at)
+    }
+
+    /// A Ready at a head that does not merge. The forge may never confirm it,
+    /// so its paths, its tier and its writers can stay unknown: only a send-back
+    /// may go by this.
+    pub fn stuck(&self, task: &Task, rules: &Rules) -> Option<Candidate> {
+        let (now, _) = self.unmergeable()?;
+        let (.., ready) = self.claimed(task, rules).ok()?;
+        Some(Candidate {
+            pr: now.pr,
+            head: now.head,
+            ready_at: ready.at,
+            class: Requirement::parse(self.issue_labels.as_ref()?)?,
+            assessment: Assessment {
+                tier: 3,
+                review_receipt: true,
+                bar: None,
+            },
+            area: crate::Area::default(),
+            writers: BTreeSet::new(),
+        })
+    }
+
     /// The open PR lacks its read alone, which is on its way.
     pub fn awaits_read(&self) -> bool {
         let open = self.pull.as_ref().filter(|p| !p.closed);
@@ -265,6 +304,19 @@ impl History {
     /// open can still have merged, and a merged one waits for the lander.
     pub fn over(&self) -> bool {
         self.issue_state.closed() && self.pulls().all(Pull::gone)
+    }
+
+    /// A PR that can still land, as far as the forge has said.
+    pub fn open_pull(&self) -> Option<u64> {
+        let mut open = self.pulls().filter(|p| p.merged.is_none() && !p.gone());
+        open.next().map(|p| p.number)
+    }
+
+    /// The PRs of this lifetime that merged. While the task goes on, the lander
+    /// has no landing on record for them.
+    pub fn unrecorded(&self) -> Vec<u64> {
+        let merged = self.pulls().filter(|p| p.merged.is_some());
+        merged.map(|p| p.number).collect()
     }
 
     /// Whether the landing is of this task's PR, at the head that merged.
@@ -451,12 +503,12 @@ impl History {
         }
     }
 
-    fn plan_item(
+    /// The followed PR, as it is now, and the newest Ready that counts for it.
+    fn claimed(
         &self,
         task: &Task,
         rules: &Rules,
-        settings: &LandingSettings,
-    ) -> Result<Candidate, &'static str> {
+    ) -> Result<(&Pull, Current<'_>, &Ready), &'static str> {
         let pull = self
             .pull
             .as_ref()
@@ -467,13 +519,17 @@ impl History {
         let merged = self.pulls().any(|p| p.merged.is_some());
         if self.issue_state.closed() {
             return Err(if merged {
-                "issue closed, waiting for the lander's record of the merge"
+                "issue closed, waiting for the lander's record of the merge. If none comes: \
+                 hgl-ai coordinator override step REPO#N closed --reason TEXT"
             } else {
                 "issue closed, waiting for the PR to close or land"
             });
         }
         if merged {
-            return Err("PR merged, waiting for the lander's record");
+            return Err(
+                "PR merged, waiting for the lander's record. If none comes, close the issue, then: \
+                 hgl-ai coordinator override step REPO#N closed --reason TEXT",
+            );
         }
         if pull.closed {
             return Err("PR closed");
@@ -508,6 +564,17 @@ impl History {
             })
             .max_by_key(|r| r.at)
             .ok_or("waiting for control author")?;
+        Ok((pull, current, ready))
+    }
+
+    fn plan_item(
+        &self,
+        task: &Task,
+        rules: &Rules,
+        settings: &LandingSettings,
+    ) -> Result<Candidate, &'static str> {
+        let (pull, current, ready) = self.claimed(task, rules)?;
+        let head = current.head.ok_or("unknown PR head")?;
         let files = pull
             .paths(&current)
             .ok_or("missing complete head comparison")?;

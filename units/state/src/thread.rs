@@ -1,8 +1,9 @@
 //! The forge's editable pieces, keyed by forge id. A finding is a comment
 //! attached to a review, never a second copy in the issue comments.
 use super::*;
+use serde::{Deserialize, Serialize};
 pub const PART_BYTES: usize = 768 * 1024;
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Thread {
     issue: Value,
     comments: BTreeMap<u64, Value>,

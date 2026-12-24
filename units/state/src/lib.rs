@@ -4,11 +4,14 @@ pub mod command;
 mod days;
 mod delivery;
 mod fleet;
+mod late;
 mod pipeline;
 pub mod program;
+mod reading;
 mod rebuild;
 mod redact;
 mod requests;
+mod saved;
 mod schema;
 mod tasks;
 mod thread;
@@ -16,9 +19,11 @@ mod usual;
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Changed, Ctx, Handled, Hub, HubError, Message, Override, Place, Service, Unit, WayOutcome,
-    clock::utc_stamp, hub::EVENTS,
+    Changed, Check, Ctx, Delivery, Handled, Hub, HubError, Message, Override, Place, Service, Unit,
+    WayOutcome, clock::utc_stamp, hub::EVENTS,
 };
+use reading::Reading;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -70,7 +75,7 @@ pub fn token(s: &str) -> String {
     }
     key
 }
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 struct Task {
     repo: String,
     issue: u64,
@@ -92,6 +97,7 @@ impl Task {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingReady {
     task: Task,
     place: u64,
@@ -533,7 +539,7 @@ fn note_address(parts: &Value) -> String {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Recipient {
     name: Option<String>,
     parts: Option<String>,
@@ -581,28 +587,68 @@ impl Recipient {
 
 type TurnKey = (String, String);
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Picture {
     through: u64,
+    // The index entries that it covers, those set aside included.
+    entries: u64,
+    // Of those, how many the saved picture covers.
+    #[serde(skip)]
+    saved: u64,
+    #[serde(skip)]
+    saved_through: u64,
+    // The saved picture has events without the owner that a later link gave
+    // them, and would make a start read everything.
+    #[serde(skip)]
+    resave: bool,
+    // It passed over an entry whose documents are not all written, or took a
+    // retry whose outcome the kit has not recorded. A later delivery decides
+    // on either, so this picture must not be saved.
+    // The place of the first such entry.
+    #[serde(skip)]
+    unsettled: Option<u64>,
+    #[serde(skip)]
     writer: u64,
+    #[serde(skip)]
     retry_after: Option<u64>,
+    #[serde(skip)]
     ids: BTreeMap<String, u64>,
-    docs: BTreeMap<String, Value>,
+    #[serde(skip)]
+    docs: BTreeMap<String, Arc<Value>>,
+    // `docs` has every document, not only those that changed since the
+    // picture was loaded.
+    #[serde(skip)]
+    whole: bool,
+    #[serde(skip)]
     dirty: BTreeSet<String>,
-    work: BTreeMap<Task, tasks::Work>,
+    // The last event that a full read left out.
+    last_excluded: Option<Value>,
+    // The picture as it was before the first event of each pull request that
+    // had no owner then, by place.
+    #[serde(skip)]
+    points: Vec<late::Point>,
+    // Too far back in a full read for such a copy.
+    #[serde(skip)]
+    far: bool,
+    #[serde(skip)]
+    work: BTreeMap<Task, Arc<tasks::Work>>,
     note_tasks: BTreeMap<String, Task>,
     note_places: BTreeMap<u64, String>,
     inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
     recipients: BTreeMap<String, Recipient>,
     deliveries: BTreeMap<String, delivery::Delivery>,
+    #[serde(with = "saved::pairs")]
     turn_starts: BTreeMap<TurnKey, tasks::Admissions>,
     // The seats whose last admission was their task's closure.
     closes: BTreeSet<String>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
-    threads: BTreeMap<Task, thread::Thread>,
+    #[serde(skip)]
+    threads: BTreeMap<Task, Arc<thread::Thread>>,
+    #[serde(with = "saved::pairs")]
     running: BTreeMap<(String, String), Task>,
     usual: usual::Usual,
+    #[serde(skip)]
     days: days::Days,
 }
 fn turn_key(e: &Event) -> TurnKey {
@@ -766,18 +812,28 @@ impl Picture {
         }
     }
 
+    fn pass_over(&mut self, msg: &Message) {
+        self.through = msg.place.seq;
+        if self.ids.insert(msg.env.id.clone(), msg.place.seq).is_some() {
+            // The copies take their IDs from here, and this one's was there.
+            self.points.clear();
+        }
+    }
+
     fn publish(&mut self, key: String, v: Value) {
-        if self.docs.get(&key) != Some(&v) {
+        if self.docs.get(&key).map(Arc::as_ref) != Some(&v) {
             self.dirty.insert(key.clone());
-            self.docs.insert(key, v);
+            self.docs.insert(key, Arc::new(v));
         }
     }
     // False means earlier evidence invalidated an indexed NOTE event.
     async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<bool> {
-        self.through = e.msg.place.seq;
         if self.ids.contains_key(&e.msg.env.id) {
+            self.through = e.msg.place.seq;
             return Ok(true);
         }
+        self.keep_point(e);
+        self.through = e.msg.place.seq;
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
         if e.kind.ends_with(".override")
@@ -917,13 +973,14 @@ impl Picture {
         );
         for t in refresh.difference(&tasks) {
             if let Some(work) = self.work.get_mut(t)
-                && let Some(step) = work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes)
+                && let Some(step) =
+                    Arc::make_mut(work).refresh_pr(t, e, &self.fleet, &self.table, &mut changes)
             {
                 self.usual.add(&t.repo, step, e);
             }
         }
         for t in tasks {
-            let work = self.work.entry(t.clone()).or_default();
+            let work = Arc::make_mut(self.work.entry(t.clone()).or_default());
             if let Some(step) = work.fold(&t, e, &self.fleet, &self.table, &mut changes) {
                 self.usual.add(&t.repo, step, e);
             }
@@ -931,10 +988,8 @@ impl Picture {
                 e.kind,
                 "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"
             ) {
-                self.threads
-                    .entry(t.clone())
-                    .or_default()
-                    .fold(&t, e, &mut changes);
+                let thread = self.threads.entry(t.clone()).or_default();
+                Arc::make_mut(thread).fold(&t, e, &mut changes);
             }
         }
         // After the tasks: a landing's line has its task's words as of now.
@@ -942,7 +997,7 @@ impl Picture {
             .then(|| e.task().or_else(|| self.table.link(&e.pr()?).cloned()))
             .flatten();
         let words = landed.as_ref().and_then(|t| {
-            let headline = self.work.get(t).and_then(tasks::Work::headline);
+            let headline = self.work.get(t).and_then(|work| work.headline());
             headline.or_else(|| self.threads.get(t)?.title())
         });
         self.days.fold(e, landed.clone(), words);
@@ -1030,14 +1085,69 @@ async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
 // Claim a new generation before scanning. Compare it after reading the
 // previous row, then CAS that revision. An older writer cannot overwrite
 // a correction even when both covered the same last stream place.
-async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
+async fn restore(
+    hub: &dyn Hub,
+    delivering: Option<u64>,
+    cause: Option<&Message>,
+    reading: &Reading,
+) -> Result<Picture> {
     let writer = rebuild::claim_writer(hub, false).await?.0;
+    let why = match saved::resume(hub, delivering, None, reading).await? {
+        Ok(mut picture) => {
+            picture.writer = writer;
+            return Ok(picture);
+        }
+        Err(why) => why,
+    };
+    reading.whole(&why, cause);
+    // What made the saved picture unfit can be this delivery, which is not
+    // committed yet. Once it is, nothing else would tell.
+    saved::discard(hub).await?;
     let mut picture = Picture {
         writer,
         ..Default::default()
     };
-    replay(hub, &mut picture, delivering, None).await?;
+    replay(hub, &mut picture, delivering, None, reading).await?;
     Ok(picture)
+}
+
+struct Entry {
+    at: String,
+    msg: Message,
+    pending: bool,
+    retried: Option<u64>,
+}
+impl Entry {
+    async fn read(hub: &dyn Hub, seq: u64) -> Result<Self> {
+        let doc = hub.doc_get(&entry_key(seq)).await?;
+        let doc = doc.context("missing event")?;
+        let msg = Message::decode(
+            &serde_json::to_vec(wire(&doc.value))?,
+            Place::new(EVENTS, seq),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let at = doc.value["at"].as_str().map(str::to_owned);
+        Ok(Self {
+            at: at.unwrap_or_else(|| utc_stamp(doc.created)),
+            msg,
+            pending: doc.value["pending"] == true,
+            retried: doc.value["retried_after"].as_u64(),
+        })
+    }
+}
+fn entry_key(seq: u64) -> String {
+    format!("doc.state.event.{seq:020}")
+}
+// The places of the index in order. The hub lists names without values.
+async fn places(hub: &dyn Hub) -> Result<Vec<u64>> {
+    let mut places = Vec::new();
+    for key in hub.doc_keys("doc.state.event.").await? {
+        if key != WRITER {
+            places.push(key.rsplit('.').next().unwrap().parse()?);
+        }
+    }
+    places.sort_unstable();
+    Ok(places)
 }
 
 // Cold NOTE validation uses only the earlier fold. It must not claim
@@ -1047,28 +1157,26 @@ async fn replay(
     picture: &mut Picture,
     delivering: Option<u64>,
     before: Option<u64>,
+    reading: &Reading,
 ) -> Result<()> {
-    let mut keys = hub.doc_keys("doc.state.event.").await?;
-    keys.sort();
+    let mut places = places(hub).await?;
+    if let Some(limit) = before {
+        places.retain(|&seq| seq < limit);
+    }
+    let total = places.len();
+    let mut provisional = None;
     let mut history = Vec::new();
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
-    for key in keys.into_iter().filter(|k| k != WRITER) {
-        let seq = key.rsplit('.').next().unwrap().parse()?;
-        if before.is_some_and(|limit| seq >= limit) {
-            break;
-        }
-        let doc = hub.doc_get(&key).await?.context("missing event")?;
-        let msg = Message::decode(
-            &serde_json::to_vec(wire(&doc.value))?,
-            Place::new(EVENTS, seq),
-        )
-        .map_err(anyhow::Error::msg)?;
-        let at = doc.value["at"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| utc_stamp(doc.created));
-        let applied = doc.value["pending"] != true || Some(seq) == delivering;
+    for (n, seq) in places.into_iter().enumerate() {
+        reading.step("events read", n, total).await;
+        let Entry {
+            at,
+            msg,
+            pending,
+            retried,
+        } = Entry::read(hub, seq).await?;
+        let applied = !pending || Some(seq) == delivering;
         if applied && let Some((id, outcome)) = disposition(&msg) {
             // A refusal only fences provisional retries of an outstanding
             // skip. It cannot undo a completed unskip or create a new skip.
@@ -1085,11 +1193,13 @@ async fn replay(
                 );
             }
         }
-        history.push((at, msg, applied, doc.value["retried_after"].as_u64()));
+        history.push((at, msg, applied, retried));
     }
+    picture.whole = true;
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
-    for (at, msg, applied, retried) in &mut history {
+    for (n, (at, msg, applied, retried)) in history.iter_mut().enumerate() {
+        reading.step("events checked", n, total).await;
         if let Some((take, skip, id)) = decisions.get(&msg.env.id) {
             // The kit gives the original to handle before recording unskip.
             // A successful retry must also survive a restart in that gap.
@@ -1103,6 +1213,9 @@ async fn replay(
             }
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+            }
+            if *applied && !take {
+                provisional = provisional.or(Some(msg.place.seq));
             }
         }
         // Older indexes could admit conflicting targets or helper asks.
@@ -1124,15 +1237,21 @@ async fn replay(
     // from this replay. No rows are published until the links agree.
     loop {
         let mut heads = pipeline::Heads::default();
-        for (at, msg, applied, _) in &history {
-            if *applied {
+        let mut ids = BTreeSet::new();
+        for (n, (at, msg, applied, _)) in history.iter().enumerate() {
+            reading.step("events searched for links", n, total).await;
+            // The fold takes an ID once.
+            if ids.insert(msg.env.id.as_str()) && *applied {
                 picture
                     .table
                     .discover(&Event::new(msg, at.clone()), &mut heads);
             }
         }
         let mut rediscover = false;
-        for (at, msg, applied, _) in &mut history {
+        for (n, (at, msg, applied, _)) in history.iter_mut().enumerate() {
+            reading.step("events folded", n, total).await;
+            picture.far = total - n > late::NEAR;
+            picture.entries += 1;
             if *applied {
                 let mut event = Event::new(msg, at.clone());
                 if !picture.fold(hub, &mut event).await? {
@@ -1142,8 +1261,10 @@ async fn replay(
                 }
             } else {
                 // Keep the original wire available for the unit's aside.
-                picture.through = msg.place.seq;
-                picture.ids.insert(msg.env.id.clone(), msg.place.seq);
+                picture.pass_over(msg);
+                if !excluded.contains_key(&msg.env.id) {
+                    picture.unsettled = picture.unsettled.or(Some(msg.place.seq));
+                }
             }
         }
         if !rediscover {
@@ -1152,12 +1273,18 @@ async fn replay(
         *picture = Picture {
             writer: picture.writer,
             retry_after: picture.retry_after,
+            whole: true,
             ..Default::default()
         };
     }
+    picture.unsettled = picture.unsettled.or(provisional);
+    picture.last_excluded = excluded
+        .values()
+        .max_by_key(|v| v["place"].as_u64())
+        .cloned();
     picture.publish_summaries()?;
     if before.is_none() {
-        repair_partial(hub, picture, &excluded).await?;
+        repair_partial(hub, picture, &excluded, reading).await?;
     }
     Ok(())
 }
@@ -1170,18 +1297,18 @@ async fn repair_partial(
     hub: &dyn Hub,
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
+    reading: &Reading,
 ) -> Result<()> {
-    let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
     for kind in [
         "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual", "day",
     ] {
-        // A more precise PR link can move a review and its comments even
-        // when no event was skipped. Retire obsolete parts in the same pass.
-        // A late event can likewise leave a repository with no duration.
-        if last_excluded.is_none() && !matches!(kind, "thread" | "timeline" | "usual") {
+        if !picture.retires(kind) {
             continue;
         }
-        for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+        let keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
+        let (what, total) = (format!("{kind} documents checked"), keys.len());
+        for (n, key) in keys.into_iter().enumerate() {
+            reading.step(&what, n, total).await;
             if picture.docs.contains_key(&key) || days::past(&key, hub.clock().now()) {
                 continue;
             }
@@ -1200,39 +1327,54 @@ async fn repair_partial(
             {
                 continue;
             }
-            let folded = excluded.get(id).or(last_excluded).unwrap_or(previous);
-            let mut v = pick(
-                &old.value,
-                match kind {
-                    "host" => &["host"],
-                    "unit" => &["unit"],
-                    "usual" => &["repo"],
-                    "day" => &["day"],
-                    "pr" => &["repo", "number", "head"],
-                    "seat" => &[
-                        "parts", "role", "runtime", "model", "family", "binding", "task",
-                    ],
-                    _ => &["repo", "issue", "part"],
-                },
-            );
-            match kind {
-                "timeline" | "usual" => v["rows"] = json!([]),
-                "day" => v["lines"] = json!([]),
-                "pr" => v["closed"] = json!(true),
-                "seat" => v["state"] = json!("cleared"),
-                _ => {}
-            }
-            v["withdrawn"] = json!(true);
-            v["folded"] = folded.clone();
-            picture.publish(key, v);
+            picture.withdraw(key, kind, &old.value, excluded.get(id));
         }
     }
     Ok(())
 }
 
+impl Picture {
+    // A more precise PR link can move a review and its comments even
+    // when no event was skipped. Retire obsolete parts in the same pass.
+    // A late event can likewise leave a repository with no duration.
+    fn retires(&self, kind: &str) -> bool {
+        self.last_excluded.is_some() || matches!(kind, "thread" | "timeline" | "usual")
+    }
+    fn withdraw(&mut self, key: String, kind: &str, old: &Value, excluded: Option<&Value>) {
+        let folded = excluded
+            .or(self.last_excluded.as_ref())
+            .unwrap_or(&old["folded"])
+            .clone();
+        let mut v = pick(
+            old,
+            match kind {
+                "host" => &["host"],
+                "unit" => &["unit"],
+                "usual" => &["repo"],
+                "day" => &["day"],
+                "pr" => &["repo", "number", "head"],
+                "seat" => &[
+                    "parts", "role", "runtime", "model", "family", "binding", "task",
+                ],
+                _ => &["repo", "issue", "part"],
+            },
+        );
+        match kind {
+            "timeline" | "usual" => v["rows"] = json!([]),
+            "day" => v["lines"] = json!([]),
+            "pr" => v["closed"] = json!(true),
+            "seat" => v["state"] = json!("cleared"),
+            _ => {}
+        }
+        v["withdrawn"] = json!(true);
+        v["folded"] = folded;
+        self.publish(key, v);
+    }
+}
+
 // v2 tasks::keep and coord::publish. Publish the timeline before its task,
 // and parts before their count. A restart repairs any interrupted prefix.
-async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
+async fn publish(hub: &dyn Hub, picture: &mut Picture, reading: &Reading) -> Result<()> {
     let mut keys: Vec<_> = picture.dirty.iter().collect();
     keys.sort_by_key(|k| {
         (
@@ -1240,12 +1382,14 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
             std::cmp::Reverse(k.matches('.').count()),
         )
     });
-    for k in keys {
+    let total = keys.len();
+    for (n, k) in keys.into_iter().enumerate() {
+        reading.step("documents compared", n, total).await;
         let new = &picture.docs[k];
         let old = hub.doc_get(k).await?;
         check_writer(hub, picture.writer).await?;
         match old {
-            Some(old) if old.value == *new => continue,
+            Some(old) if old.value == **new => continue,
             // Its events can be gone. Only one that is new to it changes it.
             Some(old)
                 if days::past(k, hub.clock().now())
@@ -1258,10 +1402,10 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
                     old.value["folded"]["place"].as_u64() <= Some(picture.through),
                     "newer fold already published"
                 );
-                hub.doc_update(k, new.clone(), old.revision).await?;
+                hub.doc_update(k, Value::clone(new), old.revision).await?;
             }
             None => {
-                hub.doc_create(k, new.clone()).await?;
+                hub.doc_create(k, Value::clone(new)).await?;
             }
         }
     }
@@ -1269,19 +1413,128 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+pub struct Projector(Arc<Inner>);
+
 #[derive(Default)]
-pub struct Projector(Mutex<Option<Picture>>);
+struct Inner {
+    slot: Mutex<Option<Picture>>,
+    reading: Reading,
+    every: saved::Every,
+    // What came of the event that was handled before the service took it.
+    ahead: std::sync::Mutex<Option<(Place, String, Handled)>>,
+}
 
 impl Projector {
+    /// Save the picture after each `events` more, in place of the usual number.
+    pub fn saving_every(events: u64) -> Self {
+        Self(Arc::new(Inner {
+            every: saved::Every(events),
+            ..Default::default()
+        }))
+    }
+
+    async fn load(&self, hub: &dyn Hub) -> Result<()> {
+        let mut slot = self.0.slot.lock().await;
+        let reading = &self.0.reading;
+        let mut picture = restore(hub, None, None, reading).await?;
+        publish(hub, &mut picture, reading).await?;
+        self.save(hub, &mut picture).await;
+        *slot = Some(picture);
+        Ok(())
+    }
+
+    // A picture that is not saved costs time at the next start, and no more.
+    async fn save(&self, hub: &dyn Hub, picture: &mut Picture) {
+        let due = picture.resave || picture.entries >= picture.saved + self.0.every.0;
+        self.0.reading.unsettled(picture.unsettled.filter(|_| due));
+        if !due || picture.unsettled.is_some() {
+            return;
+        }
+        let failed = saved::save(hub, picture, &self.0.reading).await.err();
+        // Also after a failure: the next try is as many events later.
+        picture.saved = picture.entries;
+        if failed.is_none() {
+            picture.saved_through = picture.through;
+        }
+        picture.resave = false;
+        self.0.reading.saved(failed.map(|e| e.to_string()));
+    }
+
+    // Whether the event is folded onto the picture as it is, with no more read.
+    fn follows(slot: Option<&Picture>, msg: &Message) -> bool {
+        slot.is_some_and(|p| {
+            msg.place.seq > p.through
+                && disposition(msg).is_none()
+                && !p.table.needs_discovery(&Event::new(msg, String::new()))
+        })
+    }
+
+    /// Handle an event that needs more than one fold before the service takes
+    /// it, since the service answers no request, and no health, while it
+    /// handles an event. [`Unit::handle`] then gives what came of it.
+    async fn ahead(&self, hub: &dyn Hub, d: &Delivery) {
+        let Ok(msg) = &d.message else { return };
+        if !Event::new(msg, String::new()).valid() {
+            return;
+        }
+        // One that lost the writer is left to the kit. Ahead, this instance
+        // would take a rebuild and put it off, which the other can do now.
+        if Self::follows(self.0.slot.lock().await.as_ref(), msg) {
+            return;
+        }
+        // The kit can have set it aside, and decides on it first.
+        let held = format!("doc.state.stuck.{}", msg.env.id);
+        if !matches!(hub.doc_get(&held).await, Ok(None)) {
+            return;
+        }
+        let _busy = self.0.reading.hold();
+        let clock = hub.clock();
+        let handled = {
+            let mut work = Box::pin(self.take(hub, msg));
+            loop {
+                // Well within the time after which the hub gives it again.
+                let again = clock.now() + chrono::Duration::minutes(1);
+                tokio::select! {
+                    handled = &mut work => break handled,
+                    () = clock.until(again) => {
+                        // One that comes again is only read again.
+                        let _ = d.in_progress().await;
+                    }
+                }
+            }
+        };
+        let done = (msg.place.clone(), msg.env.id.clone(), handled);
+        *self.ahead_of() = Some(done);
+    }
+    fn ahead_of(&self) -> std::sync::MutexGuard<'_, Option<(Place, String, Handled)>> {
+        let ahead = self.0.ahead.lock();
+        ahead.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn take(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let done = self.apply(hub, msg).await;
+        self.0.reading.folded();
+        done.unwrap_or_else(|e| Handled::Stuck(e.to_string()))
+    }
+
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
-        let mut slot = self.0.lock().await;
+        let reading = &self.0.reading;
+        let mut slot = self.0.slot.lock().await;
         if has_note_evidence(msg) {
             let e = Event::new(msg, String::new());
             let mut prefix = Picture::default();
             let prior = match slot.as_ref() {
                 Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
                 _ => {
-                    replay(hub, &mut prefix, None, Some(msg.place.seq)).await?;
+                    let before = Some(msg.place.seq);
+                    match saved::resume(hub, None, before, reading).await? {
+                        Ok(p) => prefix = p,
+                        Err(why) => {
+                            reading.whole(&why, Some(msg));
+                            replay(hub, &mut prefix, None, before, reading).await?;
+                        }
+                    }
                     &prefix
                 }
             };
@@ -1291,7 +1544,7 @@ impl Projector {
                 ));
             }
         }
-        let key = format!("doc.state.event.{:020}", msg.place.seq);
+        let key = entry_key(msg.place.seq);
         // Keep the time at which the hub took the event from the first write
         // on. State can handle a backlog long after that.
         let mut entry = json!({"message":msg.to_json(),"pending":true});
@@ -1321,23 +1574,26 @@ impl Projector {
         {
             *slot = None;
         }
-        let mut picture = match slot.take() {
-            Some(mut p)
-                if created
-                    && msg.place.seq > p.through
-                    && disposition(msg).is_none()
-                    && !p.table.needs_discovery(&e) =>
-            {
+        let next = match slot.take() {
+            Some(mut p) if created && Self::follows(Some(&p), msg) => {
                 ensure!(
                     p.fold(hub, &mut e).await?,
                     "NOTE evidence changed after validation"
                 );
+                p.entries += 1;
                 p.publish_summaries()?;
-                p
+                Some(p)
             }
-            _ => restore(hub, Some(msg.place.seq)).await?,
+            Some(p) if created && msg.place.seq > p.through && disposition(msg).is_none() => {
+                late::relink(hub, p, msg, reading).await?
+            }
+            _ => None,
         };
-        publish(hub, &mut picture).await?;
+        let mut picture = match next {
+            Some(p) => p,
+            None => restore(hub, Some(msg.place.seq), Some(msg), reading).await?,
+        };
+        publish(hub, &mut picture, reading).await?;
         let retry = picture.retry_after.take();
         if saved.value["pending"] == true || retry.is_some() {
             check_writer(hub, picture.writer).await?;
@@ -1353,30 +1609,52 @@ impl Projector {
         if !owns(hub, picture.writer).await? {
             // During an unskip the kit cannot mark this attempt given
             // until we return Done. Include it in our own takeover replay.
-            picture = restore(hub, retry.map(|_| msg.place.seq)).await?;
+            picture = restore(hub, retry.map(|_| msg.place.seq), Some(msg), reading).await?;
             picture.retry_after = None;
-            publish(hub, &mut picture).await?;
+            publish(hub, &mut picture, reading).await?;
             check_writer(hub, picture.writer).await?;
         }
+        self.save(hub, &mut picture).await;
         *slot = Some(picture);
         Ok(Handled::Done)
     }
     async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
-        let mut guard = self.0.lock().await;
+        let mut guard = self.0.slot.lock().await;
         *guard = None;
+        // A rebuild folds everything again, and so does the event after it.
+        // A failure here is no refusal of the request.
+        let _ = saved::discard(hub).await;
         rebuild::run(hub, req, ov).await
     }
 }
 #[async_trait::async_trait]
 impl Unit for Projector {
+    async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
+        self.0.reading.checks()
+    }
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let ahead = self.ahead_of().take();
+        if let Some((_, _, handled)) =
+            ahead.filter(|(place, id, _)| *place == msg.place && *id == msg.env.id)
+        {
+            return handled;
+        }
+        // Events wait for the end of the reading, so this is an unskip. To
+        // wait for it here would keep health from its answer.
+        if self.0.reading.busy() {
+            return Handled::Stuck("state still reads its history: ask again later".into());
+        }
         if !Event::new(msg, String::new()).valid() {
             return Handled::Refused("invalid event".into());
         }
-        match self.apply(ctx.hub.as_ref(), msg).await {
-            Ok(handled) => handled,
-            Err(e) => Handled::Stuck(e.to_string()),
+        self.take(ctx.hub.as_ref(), msg).await
+    }
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        // One that is refused anyway need not wait.
+        if self.0.reading.busy() && schema::accepts("override.state.v1", &req.body) {
+            return None;
         }
+        Some(self.way(ctx, req, ov).await)
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         if !schema::accepts("override.state.v1", &req.body) {
@@ -1389,17 +1667,35 @@ impl Unit for Projector {
     }
 }
 pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
-    // Repair interrupted writes even on a quiet stream. Do this before
-    // announcing up so a deployed reader never races startup recovery.
-    let mut picture = restore(hub.as_ref(), None).await.map_err(start_error)?;
-    publish(hub.as_ref(), &mut picture)
-        .await
-        .map_err(start_error)?;
-    Service::new("state", env!("CARGO_PKG_VERSION"), hub)
+    start_with(hub, Projector::default()).await
+}
+/// The service answers its health from the start on. This returns once the picture is
+/// read and interrupted writes are repaired, also on a quiet stream. No event is taken
+/// before that, and `up` is published only then: a start that fails gives none.
+pub async fn start_with(
+    hub: Arc<dyn Hub>,
+    projector: Projector,
+) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
+    let reading = &projector.0.reading;
+    reading.begin();
+    let (gated, gate) = reading::gate(hub.clone(), projector.clone());
+    let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
         .ways(command::WAYS)
-        .start(Projector(Mutex::new(Some(picture))))
-        .await
+        .start(projector.clone())
+        .await?;
+    let loaded = projector.load(hub.as_ref()).await;
+    reading.end();
+    let opened = match loaded {
+        Ok(()) => gate.open(hub.as_ref()).await,
+        Err(e) => Err(start_error(e)),
+    };
+    if let Err(e) = opened {
+        // The first failure is the one to report.
+        let _ = running.stop().await;
+        return Err(e);
+    }
+    Ok(running)
 }
 fn start_error(e: anyhow::Error) -> HubError {
     e.downcast::<HubError>()

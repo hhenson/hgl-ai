@@ -166,7 +166,7 @@ impl Dispatch {
         let notes = b["notes"].as_array().into_iter().flatten();
         let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
-        if notes.is_empty() || row.in_hand(b["end_head"].as_str()) {
+        if notes.is_empty() || row.in_hand(row.end_head(b)) {
             return Ok(false);
         }
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
@@ -284,13 +284,14 @@ impl Dispatch {
         Self::restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
         let usage = Self::usage(hub).await?;
+        let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first. A failed
         // turn or commit was not the account's fault, and binds no other.
         let direct = spent.request.again.is_some() || spent.request.refused;
-        if direct || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
+        if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
             self.repeated(hub, &mut j.row, seq).await?;
@@ -304,12 +305,13 @@ impl Dispatch {
             rules: &rules,
             snapshot: &s,
             usage: &usage,
+            signed_out: &signed_out,
             now,
         };
         let first = spent.tried == 0;
         spent.tried = trigger;
         // Also for a pick: the bridge can refuse its bind.
-        spent.short = listed(trigger, rules.spent(&usage, now));
+        spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(pick) => {
                 j.reservations.push((worker.clone(), pick.binding.clone()));

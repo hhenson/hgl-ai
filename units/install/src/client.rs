@@ -518,12 +518,12 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
 }
 
-/// The manifest beside the program that `install console` is given.
-pub fn console_manifest(text: &str) -> Result<()> {
+/// The manifest beside the program that `install console` or `install release` is given.
+pub fn own_manifest(name: &str, text: &str) -> Result<()> {
     let unit = unit_manifest(text)?;
     ensure!(
-        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
-        "program.manifest is not the console's for this host"
+        unit.name == name && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the one of {name} for this host"
     );
     Ok(())
 }
@@ -893,6 +893,7 @@ impl Host {
                 None => users.push(self.credential(&role, &id)?),
             }
         }
+        apart.extend(crate::hub::never_here(layout, &self.home)?);
         let keys = crate::hub::Keys {
             admin,
             users,
@@ -1149,6 +1150,10 @@ impl Host {
             }
             crate::components::admit(&mut settings, name, &input.includes)?;
             if service {
+                ensure!(
+                    !crate::hub::NEVER_HERE.contains(&name),
+                    "{name} runs under a login of its own alone: install {name} FILE"
+                );
                 ensure!(
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"

@@ -591,3 +591,42 @@ async fn a_followed_repository_holds_back_the_request_of_a_failed_turn() {
         assert!(answering.findings().is_empty());
     }
 }
+
+/// The end of the turn cannot be judged yet, and its request is not lost.
+#[tokio::test]
+async fn a_request_that_ran_out_outlives_a_bad_seat_document() {
+    for (field, bad) in [
+        ("bindings", json!("none")),
+        ("seat", json!("none")),
+        ("turns", json!("none")),
+    ] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut good = Value::Null;
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            good = std::mem::replace(&mut d[field], bad);
+        })
+        .await;
+        let end = author_ran_out(&p);
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert!(binds(&p).is_empty(), "{field}");
+        }
+        assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+        revise(&p, "bridge.host-a", IMPL, |d| {
+            d[field] = if good.is_null() { json!([]) } else { good };
+        })
+        .await;
+        p.clock.advance(chrono::Duration::seconds(300));
+        let due = binds_due(&p, &ctx, 1).await.remove(0);
+        for _ in 0..2 {
+            play(&ctx, &due).await;
+            let bound = binds(&p);
+            assert_eq!((bound.len(), all(&p, "note.assign").len()), (1, 1));
+            assert_eq!(bound[0].body["account"], "claude-b", "{field}");
+        }
+        assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+        assert!(answering.findings().is_empty());
+    }
+}

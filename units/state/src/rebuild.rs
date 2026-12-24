@@ -86,7 +86,7 @@ impl Repair {
             "{}",
             days::left_alone(key)
         );
-        let value = picture.docs.get(key).context("no events for that key")?;
+        let value: &Value = picture.docs.get(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
         ensure!(
             old.as_ref()
@@ -200,11 +200,16 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     let next = if preparing {
         json!({"preparing":true})
     } else {
-        json!({})
+        json!({"fold":saved::FOLD})
     };
     let Some(writer) = hub.doc_get(WRITER).await? else {
         return Ok(hub.doc_create(WRITER, next).await?);
     };
+    // A build that knows no saved picture claims without a fold, and can have
+    // written every document by its own. Only a full read mends those.
+    if !preparing && writer.value["fold"] != saved::FOLD {
+        saved::discard(hub).await?;
+    }
     // Preparations only read the fold. Share this generation so two
     // redeliveries cannot continually invalidate each other's replay.
     // Installing a target write below still requires an exclusive CAS.
@@ -275,7 +280,11 @@ async fn attempt(
 
     let writer = claim_writer(hub, true).await?;
     let mut picture = Picture::default();
-    replay(hub, &mut picture, None, None).await?;
+    // The kit answers no health while a request of it runs, so only the log
+    // tells of this one.
+    let quiet = Reading::default();
+    quiet.whole(&format!("a rebuild of {key} was asked for"), Some(req));
+    replay(hub, &mut picture, None, None, &quiet).await?;
     // A competing delivery could have finished after our first read.
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match hub.doc_get(name).await? {
@@ -307,7 +316,7 @@ async fn attempt(
     // A late event-index commit can give two readers of one generation
     // different pictures. A mismatch must exclude an older install, just
     // as a successful install must exclude a competing refusal.
-    let reject = picture.docs.get(key) != repair.change.after.as_ref();
+    let reject = picture.docs.get(key).map(Arc::as_ref) != repair.change.after.as_ref();
     let decision = json!({"rebuild": req.env.id, "reject": reject});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await

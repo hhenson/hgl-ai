@@ -332,3 +332,33 @@ async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
         assert!(answering.findings().is_empty());
     }
 }
+
+/// The document of the change's own worker holds its review back. That of
+/// another task in hand does not (#4394).
+#[tokio::test]
+async fn a_bad_seat_document_holds_back_the_review_of_its_own_task_alone() {
+    let (p, unit, ctx, m) = asking(false, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    implementor(&p, 77).await;
+    let other = "doc.bridge.seat.worker.impl.demo.77";
+    revise(&p, "bridge.host-a", other, |d| d["turns"] = json!("none")).await;
+    let own = "doc.bridge.seat.worker.impl.demo.12";
+    revise(&p, "bridge.host-a", own, |d| d["turns"] = json!("none")).await;
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (0, 0));
+    }
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.contains(&format!("demo#12: {own}")), "{detail}");
+
+    // The other one stays as it is.
+    revise(&p, "bridge.host-a", own, |d| d["turns"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for _ in 0..2 {
+        give(&ctx, &due).await;
+        assert_eq!(asks(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}

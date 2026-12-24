@@ -1071,6 +1071,25 @@ answer_wait_s = 30  # how long the command waits, on its own host
 It is read again each time, but `dir` only at a start. The health check `issues` shows how far
 the copy is and what could not be read.
 
+## Read for a release
+
+`req.forge.read` gives the statuses of a commit (`commit_statuses`) or the open issues with
+a label (`open_issues`), asked of the forge each time and not of a copy (hgl-ai#4345;
+`src/adaptor/live.rs`). `release` and `operator` may ask. It writes nothing.
+
+- **Whole or refused.** Every page is read. The answer is refused with the reason if the
+  forge does not answer by the request's `until`, gives a part or an unreadable row, or if
+  the answer does not fit in one message. It is not kept: a new request reads again.
+- **Statuses:** the newest of each context. A state that the contract does not name is
+  `error`. One without a known setter has the whole answer refused, since a reader checks it.
+- **Issues:** no pull requests, the lowest number first. Every open issue is
+  read and the label's name compared exactly here: the forge's own filter misses an issue
+  where two labels have one name. A list that changes while it is read is read once more.
+- **Empty** is given only once the forge showed that it has the commit, or the label as one
+  of the repository's own.
+
+Other requests are answered while it waits for the forge.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
@@ -1173,6 +1192,7 @@ remain on #2392.
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport
 on loopback and runs the program against JetStream and a loopback API
-fixture, including restart and redelivery. The receiver tests start a real Forgejo
+fixture, including restart and redelivery, and a worker's issue search and new issue
+as its bridge asks for them. The receiver tests start a real Forgejo
 with a protected `main` and play the lander. The release test binaries embed
 the contract fixtures and hub layout for use outside a checkout.

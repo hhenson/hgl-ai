@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "01JFX434300000000000000008",
+    "kind": "req.release.run",
+    "v": 1,
+    "time": "20261224T090000Z",
+    "sender": "operator",
+    "until": "20261224T090500Z"
+  },
+  "body": {
+    "action": "sync"
+  }
+}

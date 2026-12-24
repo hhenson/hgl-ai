@@ -18,6 +18,12 @@ export function onSession(act) {
   if (info) act();
 }
 
+const leavers = [];
+
+/** Call `act` when the user has signed out by the button, before the page is drawn without
+ *  them. A sign-in that ended by itself calls nothing. */
+export const onSignOut = (act) => leavers.push(act);
+
 /** Act for the signed-in user: post `said` as JSON, and give the JSON of the answer. A
  *  refusal is an Error with the console's words. */
 export async function send(path, said) {
@@ -76,6 +82,7 @@ function show() {
     who.append(button("Sign out", async () => {
       await post("auth/signout");
       dropPageKey();
+      for (const act of leavers) act();
       await ask();
     }));
   } else if (info?.sign_in) {

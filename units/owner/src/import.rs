@@ -259,6 +259,7 @@ fn said(id: String, sender: &str, at: &str, body: &str) -> model::Message {
         links: vec![],
         unknown: false,
         asks_back: false,
+        thread_only: false,
         model: None,
         left_out: false,
     }
@@ -286,9 +287,11 @@ fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
     Ok(Opened {
         by,
         seat,
+        deputy: false,
         about,
         ask,
         import: Some(digest),
+        release: None,
     })
 }
 
@@ -311,9 +314,11 @@ async fn decision(
                 seat: Seat::Control {
                     name: OPERATOR.into(),
                 },
+                deputy: false,
                 about: None,
                 ask: None,
                 import: None,
+                release: None,
             };
             (id, (!there).then_some((how, None)))
         }
@@ -343,6 +348,7 @@ async fn decision(
             day: Some(day.to_owned()),
             decisions: vec![],
             changes: vec![],
+            proposals: vec![],
             seq: 0,
             older: 0,
             cut: false,

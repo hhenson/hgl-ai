@@ -14,8 +14,13 @@ who signed in with a passkey.
 
 - **Now**, the first screen:
   - The status, from the documents alone: what moves and what landed on the last day with a
-    landing, by part; what waits and for what; what is next; what waits for a person;
-    which services are silent.
+    landing, by part; what waits and for what; what is next; what a person can act on
+    now, each with what to do: an open question, a sign-in that ran out
+    (`doc.coordinator.accounts`), a task that stopped for a person. Where there is none, the
+    first line says so, or that tasks are reported as blocked. Then which services are silent.
+    That document states one cause for each account. So a sign-in that ran out is not shown
+    for an account that also has a hold with no end or a limit of 0, or that no row of the
+    mix offers, as one of control seats alone.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
     land), the step in words, the round from the second on, and since when. First those that
     wait for a person, then the nearest to landing. A hold or a question does not state the
@@ -45,7 +50,7 @@ who signed in with a passkey.
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
-  that it runs, how many are done (`total_steps`). One that waits has its place in the line
+  that it runs, how many are done (`total_steps`, of a test run less those left out). One that waits has its place in the line
   of its host and the reason. Then each service on each host: whether it runs, by its own
   sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
   than three times its `every_s` is silent. The units are those with an identity in the
@@ -65,22 +70,32 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
-coordinator parked it, and its words stand beside it. Open issues that are not labelled ready are counted, not
-listed. A state, a reason or an event that this version does not know is shown as it is
-stated. A document that is not as its contract has it is named on the page and not shown.
-Known secrets and home paths are masked.
+never shown as a question to a person. `for: owner` is one for a person, with a worker or
+without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
+"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
+nobody can tell here whether other work or a person ends it. It is not counted for a person.
+With an open question about the task it waits for the answer. Open issues that are not labelled
+ready are counted, not listed. A state, a reason or an event that this version does not know is
+shown as it is stated. A document that is not as its contract has it is named on the page and
+not shown. Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
-- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
-  place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
-  stands in the queue too.
+- `doc.state.task`: that a clash with newer code blocks a task. Wanted of unit state: after
+  an `evt.lander.refused` of kind `CONFLICT`, `state.detail` with the event's `line`, which
+  names the clash (hgl-ai#4447). Now it has only the `failure`, `blocked`.
+  The page names the clash only where the coordinator's reason, in `state.detail`, does.
+- `doc.state.task`: that a task is blocked by other work (the label `blocked`), as a `for` of
+  its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
+  Until then the page names no such issue and says "Blocked by other work" of no task. A
+  timeline has no detail: in a story a reported block that is over is a wait for a person.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
-- Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+
+Not shown yet: whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+`doc.coordinator.accounts` has it, and the page takes only the lost sign-ins from it.
 
 ## Live
 
@@ -125,7 +140,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **A new device** is let in by GitHub, Sign in with Apple or Google, as in v2, each only if
   it is set up, or by a passkey that is known already: sign in with the phone's, then "Add a
   passkey for this device". That is offered for `pending_minutes` after such a sign-in, not
-  for the whole session. **No header of the network lets anyone in.**
+  for the whole session, and is to be done by then. **No header of the network lets anyone in.**
 - **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
   mistake in it is not taken, and the list before stays: look at the health check `settings`.
 - **A lost device:**
@@ -135,7 +150,9 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
      use here, since the platform syncs it or since the phone's signed that device in, remove
      that one too. It signs this device out as well.
   2. The passkey and every sign-in that began with it are over at once, without a restart. So
-     they are when it is taken out of `passkeys.json` by hand.
+     they are when it is taken out of `passkeys.json` by hand. But such an edit takes no turn
+     with the service, and a sign-in at the same moment can write the passkey back. So use the
+     page or the command, or look into the file once more after the edit.
   3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them, or
      be given a new one that is synced.
   4. Then sign in with another passkey, or by a provider and add a new one. While no provider
@@ -172,9 +189,25 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   in as anyone. So the service belongs to a login **under which no agent runs**, which
   `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
   refuses a `dir` or a file in it that group or others may open. While
-  the host file or its directory can be written by group or others, or belongs to a login other
-  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
+  the host file, or a directory or link on the way to it, can be written by group or others, or
+  belongs to a login other than root and the console's, it lets nobody in and reads no
+  `[console.sign_in]` from it. A directory above may be as `/tmp` is, with the sticky bit.
   This login is one condition of several for the right to send: see "The owner's answer".
+- **A host file that was open** still holds what others wrote, and the console takes it as soon
+  as the file is closed. And who had it open for writing can go on writing after its mode is
+  right. So:
+  1. Stop the console.
+  2. Let only root or the console's login write each directory on the way to the file.
+  3. Copy the file. In the copy read all of `[console.sign_in]`: `users`, `dir` and each
+     provider's addresses. Take out what is not yours. Give the copy its owner and mode, and
+     move it into the place of the old file (`mv`). Do not write into the old one.
+  4. `hgl-ai console passkeys`: remove each that is not yours. Somebody may have registered one
+     while the file named him or a provider of his.
+  5. Start the console.
+- **A started sign-in** is kept by the browser that started it, signed or sealed by the console,
+  so no number of others ends it (hgl-ai#4044). The console keeps only which ones were used. A
+  restart ends those that are under way. Of several flow or login cookies the one that belongs
+  to the sign-in counts, since another port can set an old one again (hgl-ai#4100).
 - **Cookies of other services** (hgl-ai#3931). On v2's host name the browser sends v2's session
   here too: a cookie knows no port, and v2's has the path `/`. So the first thing done with a
   request is to take off every cookie but the console's three, by name
@@ -194,11 +227,15 @@ it. The card then shows the record.
   none of them; or the owner's own words. A note can go with the first two. An answer is
   final, so choosing and sending are two steps.
 - **Under the handle, never the email,** since the record is read without a sign-in. A user
-  without a handle cannot answer.
+  without a handle cannot answer. Beside it, `user` is `console:<uuid>`: the random id of the
+  user in `passkeys.json`. It stays when the host file gives the handle to somebody else.
 - **Once:** unit owner takes one answer to an open question. Each try is a request of its
   own, so one that got no reply within `answer_seconds` is safe to send again.
+- **Recorded** is only what unit owner replied `done` to. After `accepted` it has the answer
+  and can still refuse it, and the card says so.
 - **A failure stays on the card** with its reason, and what was written stays in the tab, also
-  over a sign-in.
+  over a sign-in. The button "Sign out" deletes it. An answer that the hub's largest message
+  (1 MiB) does not hold is not sent, and the card says that.
 - **The right to send it** is in the contracts, but a session speaks for the owner. So
   `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
   has found that all of these hold (hgl-ai#3931):
@@ -273,12 +310,13 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
+| `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |
 | `session_days` | 30 | 1 to 365 | How long a sign-in lasts; v2 has 7 |
 | `pending_minutes` | 10 | 1 to 60 | How long a started sign-in stays valid, and how long after one another passkey can be added |
-| `pending_most` | 1000 | 10 to 100000 | How many started sign-ins of a kind are kept; one more ends the oldest |
+| `pending_most` | 1000 | 10 to 100000 | How many enrolments are kept, and how many used links of a provider; one more ends the oldest |
 | `provider_seconds` | 15 | 1 to 120 | How long a provider's answer is waited for |
 | `keys_hours` | 24 | 1 to 168 | How long a provider's signing keys are kept at most |
 | `keys_unstated_minutes` | 60 | 1 to 1440 | The same where the provider states no time |
@@ -296,7 +334,7 @@ Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
 | The headers and the embedded files of `crates/console/src/lib.rs` | `src/web.rs` | No route of an owner action |
 | The rule for `listen` in `crates/config/src/console.rs` | `src/settings.rs` | `port`: loopback alone, with no certificate of its own |
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
-| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
+| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another; a started sign-in is kept by its browser |
 | `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
 | `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path; a page key in place of `csrf`, and no ticket in a cookie |
 | `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
@@ -321,5 +359,7 @@ Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the 
 on a live hub and the page's own tests, which need `node`.
 
 How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
-It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
-tests out and says so.
+It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
+one leaves these tests out and says so. A step of the browser that does not end is stopped
+after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's sandbox on
+Linux does not open `/opt`, where Chrome is.

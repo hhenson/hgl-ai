@@ -7,6 +7,7 @@ use std::{fs, path::Path};
 mod admission;
 mod away;
 mod election;
+mod gone;
 #[cfg(feature = "integration")]
 pub(super) use crate::integration::examples;
 #[cfg(not(feature = "integration"))]

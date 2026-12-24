@@ -84,7 +84,8 @@ before answering. If the command reports an unknown outcome, repeat
 the same command with `--id ID` using the printed request ID. Keep the
 same `--thread THREAD` if supplied. For a request file, retry with
 `test override --request FILE --id ID` using the unchanged file.
-Run `test override` alone to list the available ways offline.
+Run `test override` alone to list the available ways offline. What gets past which state
+is under [Past a stall](#past-a-stall).
 
 For `run`, `again` and `log`, the request deadline stops both in-flight
 reads and retries. A `run` or `again` whose submission was saved in time
@@ -148,7 +149,9 @@ also ends pending runs during recovery or publication retry. Recovery waits for 
 private result when the test may have started. Before authorizing the
 test, the launcher atomically replaces the setup record. A surviving
 setup record proves the test was never authorized, so recovery can
-release the claim once cap exits. Ambiguous records still block startup.
+release the claim once cap exits. Ambiguous records still block startup, and the error
+names them. A record also names the start of the host in which its command ran, so
+`hgl-ai restart HOST` (or a reboot by hand) clears each one from before it.
 
 A step whose `run` names a file or directory that the pack does not have fails at
 once, and the reason names it (hgl-ai#4213). The cause is in the change, so the
@@ -271,11 +274,67 @@ does not name is unknown there: that host would end its artifacts as not run.
   cannot run the artifact is refused.
 - `test override end` and `fresh` address the run's own tester. The kit does
   not pass an override on. One sent without a host can reach another tester,
-  which refuses it and changes nothing of the run.
+  which refuses it and changes nothing of the run, unless that one is gone
+  ([Past a stall](#past-a-stall)).
 - The builder finds an artifact's owner itself, so reads name no host.
 
 A tester that is down keeps the runs that it owns until it starts again, and
-no other takes them over. A request passed to it gets no answer until then.
+no other takes them over by itself. A request passed to it gets no answer until then.
+
+## Past a stall
+
+`test status RUN` names in `way_out` the command that gets past the run's state, and a
+refusal names it too. For a run that waits for another one that is the other's.
+
+- `override end RUN` ends a run that waits or runs, and `again` then runs it anew.
+- `override fresh RUN` replaces a verdict that came from the host or from chance.
+- Another tester acts for one that will not come back (hgl-ai#4311). Take that one out of
+  `[tester.peers]` on the other's host, and send `override end RUN --host HOST`, where HOST
+  is that other one. With one identity for the unit there is nothing to take out. The kit's
+  sign of life, `doc.tester.alive.<host>`, must have stopped, for three of its beats by the
+  hub's clock. `again` then places the run at a tester that can run it. `fresh` does the
+  same for a verdict. `end` also ends a run that such a tester's `fresh` promised and never
+  queued.
+- After a cap that ended without its result no test starts, and the check `cap recovery`
+  of `health` says so. `hgl-ai restart HOST` clears that.
+- A task that is over has its runs ended. Once the coordinator gives it out again, after
+  its issue was opened again, they count again: an applied `assign`, `sendback`, `review`,
+  `debug` or `write-tests` that comes after the closure lifts it.
+- `override skip MESSAGE` sets aside a message that the tester cannot get past.
+
+## The memory that a step reserves
+
+With `[tester.resources] concurrency` set, a step reserves memory in the host's pool
+before it starts (hgl-ai#4398). That is what the step was measured to use: the highest
+`peak_bytes` of its last runs and a margin, but no more than its limit or the pool. The
+runs that count are those of the same repository, unit, step and purpose on this
+platform and processor, passed or failed. A step that was stopped does not count.
+
+- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
+  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
+  jobs is reserved instead (Linux).
+- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
+  more than it reserved goes on, and its new peak counts from the next run.
+- The peaks come from the hub's records of the runs, read at the start, and then from
+  each step that ends. So a restart or a closed task loses none.
+
+The run's record has both for each step, `reserved_bytes` and `peak_bytes`, and `test
+status` shows them as `reserved` and `peak`, the latter with the limit.
+
+| Figure in `[tester.resources]` | Default | Range | |
+| --- | --- | --- | --- |
+| `step_peak_runs` | 10 | 0 to 1000 | How many of the last measured runs count. A very high peak drops out after that many. 0: each step reserves as before its first run. |
+| `step_peak_margin_percent` | 10 | 0 to 1000 | The margin, in percent of the peak. |
+| `step_peak_margin_mib` | 256 | 0 to 1048576 | The least margin. |
+| `step_unmeasured_gib` | 32 | 1 to 32 | See above. |
+
+The running service reads these four as it does those under Running, also for a step that
+waits already. `health` shows them.
+
+Steps that wait for memory stand in one line. A smaller one that fits passes a larger one
+that does not, until the larger one has waited `step_backfill_seconds` (default 120, read
+at the start). From then on none passes it. This is on purpose: otherwise small steps
+could keep the pool too full for the large one for ever.
 
 ## Running
 

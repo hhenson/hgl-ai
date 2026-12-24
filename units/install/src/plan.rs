@@ -722,6 +722,9 @@ impl Plan {
             };
             users.push(c);
         }
+        if present(&creds)? {
+            apart.extend(hub::never_here(layout, &p.home)?);
+        }
         let keys = Keys {
             admin,
             users,

@@ -227,6 +227,89 @@ async fn a_merge_waits_for_the_landers_record_in_any_order() {
     }
 }
 
+async fn close_by_word(ctx: &Ctx, id: &str) -> hgl_ai_kit::way::WayOutcome {
+    let mut ask = crate::step::request(id, 12, json!({"step":"closed"}));
+    ask.body["item"]["repo"] = json!("demo");
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    service().way(ctx, &ask, &ov).await
+}
+
+/// With a cut, the same request finishes what its first try began (#4308).
+#[tokio::test]
+async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
+    for cut in [
+        None,
+        Some(("doc.coordinator.pool", 0)),
+        Some(("doc.coordinator.pool", 1)),
+        Some(("doc.coordinator.pool", 2)),
+        Some(("evt.coordinator.decision", 0)),
+        Some(("evt.coordinator.decision", 1)),
+    ] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        seats(&p).await;
+        play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        assert!(!ended(&ctx).await);
+        // What it waits for names the way past it.
+        let why = wait(&p);
+        assert!(why.contains("override step REPO#N closed"), "{why}");
+        if let Some((point, after)) = cut {
+            p.hub.cut(point, after);
+        }
+        let aside = crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+        assert_eq!(aside, ["the lander has no record of the merge of #40"]);
+        assert!(ended(&ctx).await, "{cut:?}");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        let closed = decisions(&p, "closed");
+        assert_eq!(closed.len(), 1, "{cut:?}");
+        assert_eq!(closed[0].body["state"], "applied");
+        assert_eq!(closed[0].body["override"], json!({"request":"ov-1"}));
+
+        // The lander records it after all: that corrects the end, and no seat
+        // hears of it twice.
+        play(&ctx, &landed(25, Some(12), Some(40))).await;
+        let landed = decisions(&p, "landed");
+        assert_eq!(landed.len(), 1, "{cut:?}");
+        assert_eq!(landed[0].body["supersedes"], closed[0].env.id);
+        assert_eq!(landed[0].body["rule"], "task-end");
+        assert_eq!(told(&p, "note.closed"), sorted(&own()), "{cut:?}");
+        assert!(all(&p, "note.landed").is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The coordinator stopped between the save of a review step and its decision.
+/// The operator's `closed` comes before the event is given again (#4435).
+#[tokio::test]
+async fn the_operators_end_supersedes_only_decisions_on_record() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+    let shut = issue(21, "issue-closed");
+    p.hub.cut("evt.coordinator.decision", 0);
+    let first = service().handle(&ctx, &shut).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    assert_eq!(one(&ctx).await.trigger, 21);
+    let place = |id: &str| {
+        let mut said = all(&p, "evt.coordinator.decision").into_iter();
+        said.find(|m| m.env.id == id).map(|m| m.place.seq)
+    };
+    assert_eq!(place("inputs-21"), None);
+
+    crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+    assert!(ended(&ctx).await);
+    let said = all(&p, "evt.coordinator.decision");
+    let end = said.iter().find(|m| m.body["supersedes"] == "inputs-21");
+    let end = end.expect("the end replaces the review decision");
+    let owed = place("inputs-21").expect("the review decision is on record");
+    assert!(owed < end.place.seq);
+    // The event given again adds nothing.
+    play(&ctx, &shut).await;
+    assert_eq!(all(&p, "evt.coordinator.decision").len(), said.len());
+    assert_eq!(decisions(&p, "closed").len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn an_issue_closed_with_no_landing_ends_once_its_pr_is_closed() {
     for pull_first in [true, false] {
@@ -705,3 +788,55 @@ mod order;
 
 #[path = "closing_replay.rs"]
 mod replay;
+
+/// Its last number is not known, so the next lifetime waits (#4394).
+#[tokio::test]
+async fn a_reopening_waits_until_the_seat_document_can_be_read() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    let key = "doc.bridge.seat.worker.impl.demo.12";
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!("none")).await;
+    let opened = issue(30, "issue-opened");
+    for _ in 0..2 {
+        play(&ctx, &opened).await;
+        assert!(ended(&ctx).await);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert!(!ended(&ctx).await);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+/// The end is done. What came of the open bind is read once that can be.
+#[tokio::test]
+async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let bound = request.body["worker"].clone();
+    let doc = format!("doc.bridge.seat.{}", key(&bound));
+    seat(&p, bound, |d| {
+        d["bindings"] = json!([]);
+        d["voided"] = json!("none");
+    })
+    .await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.contains(&doc), "{detail}");
+
+    let number = &request.body["number"];
+    revise(&p, "bridge.host-b", &doc, |d| d["voided"] = json!([number])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let end = &pool.unwrap().value["row"]["closing"]["end"];
+    assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}

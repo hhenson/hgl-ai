@@ -14,6 +14,7 @@ pub mod screen;
 mod store;
 pub mod usage_dispatch;
 mod validate;
+mod ways;
 
 use hgl_ai_kit::{
     Ctx, Handled, Hub, Message, Reply, Running, Service, Unit, hub, settings::parse_duration,

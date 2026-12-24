@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000038",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.38"
+  },
+  "body": {
+    "way": "tree-remove",
+    "item": {
+      "id": "host-a=demo=47",
+      "host": "host-a"
+    },
+    "reason": "the task closed and no landed note cleared the tree"
+  }
+}

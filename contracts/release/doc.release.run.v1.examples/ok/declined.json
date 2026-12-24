@@ -1,0 +1,54 @@
+{
+  "repo": "hgraph",
+  "id": "tick-release-prepare-1766500000000000000-g3-12",
+  "state": "declined",
+  "started_at": "20261224T050000Z",
+  "version": "0.9.42",
+  "commit": "89abcdef0123456789abcdef0123456789abcdef",
+  "since": {
+    "tag": "0.9.41",
+    "commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "changes": [
+    {
+      "commit": "89abcdef0123456789abcdef0123456789abcdef",
+      "pr": 4102,
+      "title": "Keep the order of a grown map"
+    }
+  ],
+  "note": "## 0.9.42\n\n- Keep the order of a grown map\n",
+  "needs": [
+    {
+      "repo": "hgraph_spec",
+      "names": "commit",
+      "value": "0123456789abcdef0123456789abcdef01234567",
+      "met": true
+    }
+  ],
+  "proofs": [
+    {
+      "platform": "linux-x86_64",
+      "state": "passed",
+      "build": "20261224-050112-7f3a20",
+      "run": "20261224-052532-91c020"
+    },
+    {
+      "platform": "windows-x86_64",
+      "state": "passed",
+      "status": "windows",
+      "url": "https://forge.example/hgraph/statuses/windows"
+    }
+  ],
+  "ended_at": "20261224T073000Z",
+  "question": {
+    "id": "q-0123abcd",
+    "version": "0.9.42",
+    "commit": "89abcdef0123456789abcdef0123456789abcdef",
+    "stored_at": "20261224T070000Z"
+  },
+  "answer": {
+    "id": "01JFX43430000000000000ANS1",
+    "choice": "not_now",
+    "at": "20261224T073000Z"
+  }
+}

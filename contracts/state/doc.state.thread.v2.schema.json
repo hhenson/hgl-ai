@@ -36,7 +36,7 @@
         "body": {
           "type": "string",
           "maxLength": 262144,
-          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits. Where `wire_cut` is beside it, it is state's sentence and none of the forge text."
         },
         "author": {
           "type": "string",
@@ -52,6 +52,21 @@
           "type": "integer",
           "minimum": 262145,
           "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+        },
+        "wire_cut": {
+          "type": "object",
+          "description": "Present only where the event had `wire_cut` (evt.forge.issue, evt.forge.comment, evt.forge.review): the text was too large for one message, and state keeps none of it, not even a prefix. `body` is then `[state: this text is not shown. It has N bytes and is too large for one message. Read it on the forge.]`, N being `original_bytes`, and there is no `cut`. A new body removes it, and a title edit leaves it. This object is the mark: an author can write the same words, and nothing decides by them.",
+          "properties": {
+            "original_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 262144,
+              "description": "The full body's length in UTF-8 bytes, as the event's `wire_cut` gives it."
+            }
+          },
+          "required": [
+            "original_bytes"
+          ]
         },
         "title_cut": {
           "type": "integer",
@@ -102,7 +117,7 @@
           "body": {
             "type": "string",
             "maxLength": 262144,
-            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits. Where `wire_cut` is beside it, it is state's sentence and none of the forge text."
           },
           "at": {
             "type": "string",
@@ -113,6 +128,21 @@
             "type": "integer",
             "minimum": 262145,
             "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+          },
+          "wire_cut": {
+            "type": "object",
+            "description": "Present only where the event had `wire_cut` (evt.forge.issue, evt.forge.comment, evt.forge.review): the text was too large for one message, and state keeps none of it, not even a prefix. `body` is then `[state: this text is not shown. It has N bytes and is too large for one message. Read it on the forge.]`, N being `original_bytes`, and there is no `cut`. A new body removes it, and a title edit leaves it. This object is the mark: an author can write the same words, and nothing decides by them.",
+            "properties": {
+              "original_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 262144,
+                "description": "The full body's length in UTF-8 bytes, as the event's `wire_cut` gives it."
+              }
+            },
+            "required": [
+              "original_bytes"
+            ]
           },
           "revision": {
             "type": "object",
@@ -180,7 +210,7 @@
           "body": {
             "type": "string",
             "maxLength": 262144,
-            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+            "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits. Where `wire_cut` is beside it, it is state's sentence and none of the forge text."
           },
           "at": {
             "type": "string",
@@ -204,7 +234,7 @@
                 "body": {
                   "type": "string",
                   "maxLength": 262144,
-                  "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+                  "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits. Where `wire_cut` is beside it, it is state's sentence and none of the forge text."
                 },
                 "resolved": {
                   "type": "boolean"
@@ -213,6 +243,21 @@
                   "type": "integer",
                   "minimum": 262145,
                   "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+                },
+                "wire_cut": {
+                  "type": "object",
+                  "description": "Present only where the event had `wire_cut` (evt.forge.issue, evt.forge.comment, evt.forge.review): the text was too large for one message, and state keeps none of it, not even a prefix. `body` is then `[state: this text is not shown. It has N bytes and is too large for one message. Read it on the forge.]`, N being `original_bytes`, and there is no `cut`. A new body removes it, and a title edit leaves it. This object is the mark: an author can write the same words, and nothing decides by them.",
+                  "properties": {
+                    "original_bytes": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 262144,
+                      "description": "The full body's length in UTF-8 bytes, as the event's `wire_cut` gives it."
+                    }
+                  },
+                  "required": [
+                    "original_bytes"
+                  ]
                 },
                 "id": {
                   "type": "integer",
@@ -265,6 +310,21 @@
             "type": "integer",
             "minimum": 262145,
             "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+          },
+          "wire_cut": {
+            "type": "object",
+            "description": "Present only where the event had `wire_cut` (evt.forge.issue, evt.forge.comment, evt.forge.review): the text was too large for one message, and state keeps none of it, not even a prefix. `body` is then `[state: this text is not shown. It has N bytes and is too large for one message. Read it on the forge.]`, N being `original_bytes`, and there is no `cut`. A new body removes it, and a title edit leaves it. This object is the mark: an author can write the same words, and nothing decides by them.",
+            "properties": {
+              "original_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 262144,
+                "description": "The full body's length in UTF-8 bytes, as the event's `wire_cut` gives it."
+              }
+            },
+            "required": [
+              "original_bytes"
+            ]
           }
         },
         "required": [

@@ -150,7 +150,7 @@ fn each_refusal_of_an_account_has_its_word() {
         ),
         // Two causes on one account: both must end.
         (
-            "account limit and account spent",
+            "account limit: 1 of 1 workers and account spent",
             |f| {
                 f.full("a");
                 f.spend("a");

@@ -78,6 +78,15 @@ struct Named<'a> {
     reason: String,
 }
 
+/// The answer to a `skip-merge` that is done.
+fn set_aside(repo: &str, skip: &follow::Skip) -> Changed {
+    let follow::Skip { event, pr, why, .. } = skip;
+    Changed {
+        set_aside: vec![format!("the merge event {event} of {repo}#{pr}: {why}")],
+        ..Default::default()
+    }
+}
+
 /// The answer to an override that ended.
 fn answer(ended: &Ended) -> Result<Changed> {
     let Ended::Landed(merged) = ended else {
@@ -167,6 +176,14 @@ impl Lander {
         let Some(repo) = ov.item.repo.as_deref() else {
             return Err(why);
         };
+        if ov.way == SKIP_MERGE {
+            let done = follow::skipped_by(self.hub.as_ref(), repo, &req.env.id).await;
+            return match done {
+                Ok(Some(skip)) => Ok(Some(set_aside(repo, &skip))),
+                Err(e) if lease_lost(&e) => Ok(None),
+                Ok(None) | Err(_) => Err(why),
+            };
+        }
         match Journal::of_override(self.hub.as_ref(), repo, &req.env.id).await {
             Ok(Some(Some(ended))) => answer(&ended).map(Some),
             // The repository's loop settles it.
@@ -176,16 +193,69 @@ impl Lander {
         }
     }
 
-    /// Serve each `merge`, one at a time. [Self::work] runs it beside the loops.
+    /// Serve each `merge` and `skip-merge`, one at a time. [Self::work] runs it beside the loops.
     pub async fn merges(&self) -> Result<()> {
         let mut jobs = self.merging.lock().await;
         let mut held = Held::new();
         while let Some(job) = jobs.recv().await {
-            let done = self.merge(&job.request, &job.over, &mut held).await;
+            let done = match job.over.way == SKIP_MERGE {
+                true => self.skip_merge(&job.request, &job.over).await,
+                false => self.merge(&job.request, &job.over, &mut held).await,
+            };
             // The front can be gone. Its request comes again.
             let _ = job.answer.send(done);
         }
         anyhow::bail!("no override can come any more")
+    }
+
+    /// The way `skip-merge` (hgl-ai#4375): the merges after one that cannot be recorded are
+    /// recorded again. It writes only the lander's own document, and states no landing but
+    /// where the merge can be recorded after all, which refuses it. `None`: the hub failed,
+    /// and the kit asks again.
+    async fn skip_merge(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+        let s = self.settings.current();
+        let (file, repo) = match permitted(&s, req, ov) {
+            Ok(allowed) => allowed,
+            Err(e) => return self.barred(req, ov, e).await,
+        };
+        ensure!(
+            file["github"]["gate"][repo].is_object(),
+            "no landing settings for this repository"
+        );
+        let named = follow::Named {
+            pr: ov.item.pr.context("missing pull request")?,
+            event: ov.item.id.as_deref().context("missing merge event")?,
+            request: &req.env.id,
+        };
+        // The next start reads the new EVT from its beginning.
+        if self.same_evt().await.is_err_and(|e| e.is::<Remade>()) {
+            return Ok(None);
+        }
+        let by = match follow::is_followed(&file, repo) {
+            true => follow::By::Followed,
+            false => follow::By::Owner,
+        };
+        // In a workspace of its own: a fault of the loop's is no reason to set one aside.
+        let remotes = self.own_remotes(repo, &s, None).await?;
+        let r = self.repo(repo);
+        let done = {
+            // No look runs beside it.
+            let _slot = r.slot.lock().await;
+            let skip = follow::skip(self.hub.as_ref(), &remotes, &file, repo, by, named);
+            Box::pin(skip).await
+        };
+        match done {
+            Err(e) if lease_lost(&e) => {
+                let why = redact(&format!("{e:#}"));
+                tracing::warn!(repo, request = %req.env.id, %why, "merge event not set aside yet");
+                Ok(None)
+            }
+            // Also after a refusal, as the merge can be recorded by now.
+            done => {
+                self.poke(Some(repo));
+                done.map(|skip| Some(set_aside(repo, &skip)))
+            }
+        }
     }
 
     /// `None`: its push is not settled yet, or the lander has a fault of its own. The

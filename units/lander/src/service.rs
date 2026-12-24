@@ -13,14 +13,14 @@ use crate::{
     journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::Aside,
+    overrides::{Aside, SET_ASIDE, SKIP_MERGE},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
     required::Source,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
-    standing::{End, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
+    standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
     visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
@@ -197,7 +197,7 @@ pub struct Lander {
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
-    /// Each `merge` from the front to [Self::merges], which holds the other end.
+    /// Each `merge` and `skip-merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
     late: std::sync::Mutex<merge::Late>,
@@ -215,7 +215,8 @@ fn landing_file(s: &Settings) -> Result<Value> {
     Ok(file)
 }
 
-/// Whether the sender may override in this repository. The settings and its name.
+/// Whether the sender may override in this repository. The settings and its name. Only
+/// `skip-merge` moves nothing on the forge, so it is for a followed one too.
 fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value, &'a str)> {
     let file = landing_file(s)?;
     ensure!(
@@ -225,11 +226,14 @@ fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value
         "the landing settings do not name this sender as one that may override"
     );
     ensure!(
-        schema::accepts("override.lander.v1", &req.body),
+        schema::accepts(&format!("override.lander.v{}", req.env.v), &req.body),
         "invalid override request"
     );
     let repo = ov.item.repo.as_deref().context("missing repository")?;
-    ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+    ensure!(
+        ov.way == SKIP_MERGE || !follow::is_followed(&file, repo),
+        follow::REFUSED
+    );
     Ok((file, repo))
 }
 
@@ -323,7 +327,8 @@ impl Lander {
     pub async fn start(self: &Arc<Self>, service: Service) -> hub::Result<Running> {
         service
             .consume(&["evt.>"])
-            .ways(&["merge", "drop"])
+            .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE])
+            .override_versions(&[1, 2])
             .start(Front(self.clone()))
             .await
     }
@@ -543,11 +548,11 @@ impl Lander {
         Ok(visits::came_back(facts.iter(), change, after))
     }
 
-    /// The way `drop`.
+    /// The ways `drop` and `set-aside`.
     async fn drop_(&self, req: &Message, ov: &Override) -> Result<Changed> {
         let s = self.settings.current();
         let (_, repo) = permitted(&s, req, ov)?;
-        let aside = match Aside::of(&ov.item)? {
+        let aside = match Aside::of(&ov.way, &ov.item)? {
             Some(named) => Some((named, self.own_remotes(repo, &s, None).await?)),
             None => None,
         };
@@ -755,11 +760,10 @@ impl Lander {
         if followed {
             let file = file?;
             lane.served = false;
-            {
-                let mut slot = r.slot.lock().await;
-                if slot.journal.is_some() {
-                    self.let_go(&lane.repo, &mut slot).await;
-                }
+            // Held during the look, so that no merge event is set aside in the middle of it.
+            let mut slot = r.slot.lock().await;
+            if slot.journal.is_some() {
+                self.let_go(&lane.repo, &mut slot).await;
             }
             // No question to the receiver and no mark either: both are pushes.
             let by = follow::By::Followed;
@@ -835,7 +839,8 @@ impl Lander {
                     }
                     // A person can land by hand because of this very push.
                     if waits && let Err(unread) = self.by_hand(&lane.repo, remotes, &file).await {
-                        e = anyhow::anyhow!("{e:#}; {UNRECORDED}: {unread:#}");
+                        let merge = format!("{UNRECORDED}: {unread:#}");
+                        e = anyhow::Error::msg(beside(&format!("{e:#}"), &merge));
                     }
                     return Err(e);
                 }
@@ -900,7 +905,7 @@ impl Lander {
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
         // It can stay for long, so it stands beside the trouble of an ask and hides none.
         let trouble = match (trouble, unrecorded) {
-            (Some(why), Some(merge)) => Some(format!("{why}; {merge}")),
+            (Some(why), Some(merge)) => Some(beside(&why, &merge)),
             (why, merge) => why.or(merge),
         };
         // After an error the rest is read at the next look.
@@ -1770,13 +1775,35 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64)
     }
 }
 
-/// The health check `landing`, with the trouble of each repository.
+/// How long a trouble is shown at most: the name of an ask and a line with its command
+/// have room.
+const TROUBLE: usize = 2 * LINE;
+
+/// `why`, masked before it is cut, as half a secret has no shape.
+fn cut(why: &str, room: usize) -> String {
+    let why = redact(why);
+    if why.chars().count() <= room {
+        return why;
+    }
+    let kept: String = why.chars().take(room.saturating_sub(3)).collect();
+    kept + "..."
+}
+
+/// Two troubles of one repository, each with its own room, so that neither hides the other.
+fn beside(why: &str, merge: &str) -> String {
+    format!("{}; {}", cut(why, TROUBLE), cut(merge, TROUBLE))
+}
+
+/// The health check `landing`, with the trouble of each repository. `; ` can stand
+/// within one, so ` | ` is between them.
 fn deferred(trouble: &BTreeMap<String, String>) -> Check {
     if trouble.is_empty() {
         return Check::ok("landing", "no landing deferred by an error");
     }
-    let each = trouble.iter().map(|(repo, why)| format!("{repo}: {why}"));
-    let all = each.collect::<Vec<_>>().join("; ");
+    let room = 2 * TROUBLE + 2;
+    let each = trouble.iter();
+    let each = each.map(|(repo, why)| format!("{repo}: {}", cut(why, room).replace(" | ", "; ")));
+    let all = each.collect::<Vec<_>>().join(" | ");
     Check::warn("landing", all, "see hgl-ai land pending")
 }
 
@@ -1882,7 +1909,7 @@ impl Unit for Front {
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let refused = |why: String| Some(WayOutcome::Refused(redact(&why)));
-        if ov.way == "merge" {
+        if ov.way == "merge" || ov.way == SKIP_MERGE {
             return match self.0.hand_over(req, ov).await {
                 Ok(changed) => changed.map(WayOutcome::Done),
                 Err(e) => refused(format!("{e:#}")),

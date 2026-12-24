@@ -1,6 +1,7 @@
 //! v2 bus/hosts.rs and bus/power.rs, projected from heartbeats, service
 //! starts, turn records and drains. A heartbeat replaces that host's trees.
 use super::*;
+use serde::{Deserialize, Serialize};
 
 pub fn address(seat: &Value) -> String {
     if let Some(s) = seat.as_str() {
@@ -87,12 +88,13 @@ fn fullest(reading: &Value, model: &str, now: &str) -> Option<String> {
     Some(format!("{scope} {window} is {level}, {reset}"))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Binding {
     pub row: Value,
     pub place: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Fleet {
     hosts: BTreeMap<String, Value>,
     seats: BTreeMap<String, Value>,
@@ -100,13 +102,16 @@ pub struct Fleet {
     unit_parts: BTreeMap<String, usize>,
     topics: BTreeMap<String, Vec<Value>>,
     active_turns: BTreeMap<String, String>,
+    #[serde(with = "saved::pairs")]
     trees: BTreeMap<TreeKey, Value>,
+    #[serde(with = "saved::pairs")]
     handoffs: BTreeMap<TreeKey, Value>,
     // By tree key, from a turn in that tree. It can precede the inventory.
     tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
     // The last reading of each login, by host and login name.
+    #[serde(with = "saved::pairs")]
     logins: BTreeMap<Login, Value>,
     // The seats that the bridge last called limited, with their login.
     limited: BTreeMap<String, Login>,

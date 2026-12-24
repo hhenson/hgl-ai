@@ -1,0 +1,72 @@
+{
+  "env": {
+    "id": "01JFX434400000000000000001",
+    "kind": "evt.release.question",
+    "v": 1,
+    "time": "20261224T070000Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph",
+      "ask": "q-0123abcd"
+    }
+  },
+  "body": {
+    "type": "ask",
+    "title": "Release hgraph 0.9.42",
+    "priority": "p2",
+    "question": "Release hgraph 0.9.42 at 89abcdef?",
+    "options": [
+      {
+        "label": "yes",
+        "line": "Release 0.9.42"
+      },
+      {
+        "label": "not_now",
+        "line": "Not now"
+      }
+    ],
+    "release": {
+      "version": "0.9.42",
+      "commit": "89abcdef0123456789abcdef0123456789abcdef",
+      "since": "0.9.41",
+      "changes": [
+        {
+          "commit": "89abcdef0123456789abcdef0123456789abcdef",
+          "pr": 4102,
+          "title": "Keep the order of a grown map"
+        }
+      ],
+      "note": "## 0.9.42\n\n- Keep the order of a grown map\n",
+      "proofs": [
+        {
+          "name": "platform",
+          "platform": "linux-x86_64",
+          "state": "passed"
+        },
+        {
+          "name": "platform",
+          "platform": "windows-x86_64",
+          "state": "passed",
+          "url": "https://forge.example/hgraph/statuses/windows"
+        },
+        {
+          "name": "reviews",
+          "state": "passed",
+          "text": "1 landing, reviewed"
+        },
+        {
+          "name": "rehearsal",
+          "state": "passed",
+          "url": "https://github.example/hgraph/runs/1"
+        }
+      ],
+      "known_bugs": [
+        {
+          "repo": "hgraph",
+          "issue": 812,
+          "title": "A slow start with many keys"
+        }
+      ]
+    }
+  }
+}

@@ -19,7 +19,9 @@ mod capacity;
 pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
-mod peaks;
+pub(crate) mod peaks;
+#[cfg(test)]
+mod reserve;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -78,6 +80,8 @@ pub struct Options {
     pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
+    /// The builds whose measured peaks count for the steps of this one ([`peaks::scope`]).
+    pub measured_as: String,
     /// Only these steps.
     pub only: Option<Vec<String>>,
     /// The plan that the lane made, by step name. A step without a row runs.
