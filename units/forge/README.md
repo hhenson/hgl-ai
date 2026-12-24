@@ -153,7 +153,8 @@ and in health only:
 - a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
   the contract has no cause for it;
 - a refused unskip: the operator has the answer. Once the hub has the event of the
-  first refusal, each unskip gets the same answer, and only a new Ready helps. Until
+  first refusal, each unskip gets the same answer, and only a new Ready helps. An
+  unskip asks the hub for it if the adaptor has not saved that it is there. Until
   then an unskip is checked afresh.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
@@ -210,7 +211,8 @@ the delivery. The log has each new reason. Other tasks continue independently.
 A queued Ready keeps its branch, writer, main branch and forge: if one of them
 changes in the settings, it is refused. Its worker's record and the scopes are read
 again. If its repository's row has left the settings it writes nothing. Health says
-so, and it waits until the row is back or it is skipped. A slot that cannot
+so, and it waits until the row is back or it is skipped. One that is published already
+is done also then. A slot that cannot
 be read, such as one from before the slot named its task and host, holds the later
 Readies of its own task only. Health names its queue and, if the slot has an ID, the
 `skip` that ends it. Replace the program
@@ -222,7 +224,7 @@ A newer branch head supersedes the old Ready. Persistent failures use
 the kit's `doc.forge.stuck.*` states. The record stays `stuck` while a
 retry reads the forge, so `skip` is done at once even if the forge hangs,
 and the retry stops there. It is `trying` only from the create claim to
-the outcome of the POST, and for the publication. A retry and `skip`
+the outcome of the POST, and for the publication, also that of a refusal. A retry and `skip`
 compete for the same revision, so a skipped Ready starts no write.
 Retries wait 1 second, then twice as long each time up to 32 seconds.
 After the kit sets the record aside and marks it termed,
