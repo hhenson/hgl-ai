@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::build::{Platform, RemoteBoot};
@@ -99,6 +99,48 @@ if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attr
 }
 }
 "#;
+
+/// What ends a remote command before its own time limit. By default nothing.
+#[derive(Clone, Copy, Default)]
+struct Until<'a> {
+    cancel: Option<&'a Cancel>,
+    /// When the step that it prepares has used its time.
+    deadline: Option<Instant>,
+}
+
+impl<'a> Until<'a> {
+    fn stop(cancel: &'a Cancel) -> Self {
+        Self {
+            cancel: Some(cancel),
+            deadline: None,
+        }
+    }
+
+    fn stopped(self) -> bool {
+        self.cancel.is_some_and(Cancel::is_cancelled)
+    }
+
+    fn expired(self) -> bool {
+        self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
+    /// `most`, or what is left of the step's time.
+    fn left(self, most: Duration) -> Duration {
+        self.deadline.map_or(most, |at| {
+            most.min(at.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    fn check(self) -> Result<(), HostError> {
+        if self.stopped() {
+            Err(HostError::Failed("stopped".into()))
+        } else if self.expired() {
+            Err(HostError::Failed("the step's time ran out".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// The remote's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,8 +653,10 @@ fn run_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // Nobody reads the output of a killed command, and what it started can hold the pipes.
     let collect = |h: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
-        h.and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok())
+        h.filter(|_| status.is_some())
+            .and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok())
             .unwrap_or_default()
     };
     let (out, err) = (collect(out), collect(err));
@@ -1583,7 +1627,62 @@ struct RemoteOwnership {
     /// The remote has refused a command of `owner` for a higher one.
     superseded: AtomicBool,
     /// Late Windows launches must be fenced before another command uses their roots.
-    cancelled_starts: Mutex<Vec<(OwnerMarker, String)>>,
+    cancelled_starts: Arc<Starts>,
+}
+
+/// The Windows starts to fence. One caller at a time does that, without the lock: a stop
+/// ends the wait of the others too.
+#[derive(Default)]
+struct Starts {
+    state: Mutex<StartsState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct StartsState {
+    /// Each stays here until it is proven gone.
+    pending: Vec<(OwnerMarker, String)>,
+    fencing: bool,
+}
+
+impl Starts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StartsState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for the turn to fence.
+    fn turn(self: &Arc<Self>, until: Until<'_>) -> Result<Fencing<'_>, HostError> {
+        let _hook = until.cancel.map(|cancel| {
+            let starts = self.clone();
+            cancel.hook(move || {
+                // A waiter that has just seen no stop holds the lock until it waits.
+                drop(starts.lock());
+                starts.changed.notify_all();
+            })
+        });
+        let mut state = self.lock();
+        while state.fencing {
+            until.check()?;
+            state = match until.deadline {
+                None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
+                Some(_) => {
+                    let waited = self.changed.wait_timeout(state, until.left(Duration::MAX));
+                    waited.unwrap_or_else(|e| e.into_inner()).0
+                }
+            };
+        }
+        state.fencing = true;
+        Ok(Fencing(self))
+    }
+}
+
+struct Fencing<'a>(&'a Starts);
+
+impl Drop for Fencing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().fencing = false;
+        self.0.changed.notify_all();
+    }
 }
 
 /// A remote host built over ssh.
@@ -1666,7 +1765,7 @@ impl ShellExecutor {
             helper: Mutex::new(None),
             owner: Mutex::new(None),
             superseded: Default::default(),
-            cancelled_starts: Mutex::new(Vec::new()),
+            cancelled_starts: Default::default(),
         });
         self
     }
@@ -1766,17 +1865,17 @@ impl ShellExecutor {
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
-        self.exec_raw(cmdline, None, timeout, None, &Cancel::default())
+        self.exec_raw(cmdline, None, timeout, None, Until::default())
     }
 
-    fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
-        self.check_guarded(self.exec_raw(
-            &cmd.cmdline,
-            cmd.stdin.as_deref(),
-            timeout,
-            None,
-            &Cancel::default(),
-        )?)
+    fn exec_guarded(
+        &self,
+        cmd: &RemoteCmd,
+        timeout: Duration,
+        until: Until<'_>,
+    ) -> Result<Out, HostError> {
+        let stdin = cmd.stdin.as_deref();
+        self.check_guarded(self.exec_raw(&cmd.cmdline, stdin, timeout, None, until)?)
     }
 
     fn check_guarded(&self, out: Out) -> Result<Out, HostError> {
@@ -1805,7 +1904,7 @@ impl ShellExecutor {
         let started = Instant::now();
         let result = cmd
             .map_err(HostError::Failed)
-            .and_then(|cmd| self.exec_guarded(&cmd, timeout));
+            .and_then(|cmd| self.exec_guarded(&cmd, timeout, Until::default()));
         log_startup_step(
             &self.conn().label,
             step,
@@ -1850,9 +1949,10 @@ impl ShellExecutor {
         if self.recorded.is_none() {
             return self.exec(script, timeout);
         }
-        self.fence_windows_starts(None)?;
+        let until = Until::stop(cancel);
+        self.fence_windows_starts(None, until)?;
         let (_, owner) = self.require_owner()?;
-        let helper = self.helper()?;
+        let helper = self.helper(until)?;
         let nonce = super::launch::new_nonce()
             .map_err(|e| HostError::Failed(format!("generating remote record nonce: {e}")))?;
         let cmd = remote_owner::recorded_command(
@@ -1874,7 +1974,7 @@ impl ShellExecutor {
             cmd.stdin.as_deref(),
             timeout,
             Some((owner, &nonce)),
-            cancel,
+            until,
         )?;
         tracked.answered(out.code);
         self.check_guarded(out)
@@ -1896,7 +1996,7 @@ impl ShellExecutor {
     /// The staged remote helper of a recorded POSIX lane, staged or checked once per
     /// connection (a reconnect checks it again); `None` for PowerShell and unrecorded
     /// executors, which need none.
-    fn helper(&self) -> Result<Option<String>, HostError> {
+    fn helper(&self, until: Until<'_>) -> Result<Option<String>, HostError> {
         let (Some(rec), Dialect::Posix, Target::Ssh(conn)) =
             (&self.recorded, self.dialect, &self.target)
         else {
@@ -1908,7 +2008,7 @@ impl ShellExecutor {
         {
             return Ok(Some(path.clone()));
         }
-        let path = self.stage_helper()?;
+        let path = self.stage_helper(until)?;
         *rec.helper.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, path.clone()));
         Ok(Some(path))
     }
@@ -1917,7 +2017,7 @@ impl ShellExecutor {
     fn startup_helper(&self) -> Result<Option<String>, HostError> {
         let step = "staging the remote helper";
         let started = Instant::now();
-        let result = self.helper();
+        let result = self.helper(Until::default());
         if self.dialect == Dialect::Posix && self.recorded.is_some() {
             log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
         }
@@ -1930,9 +2030,9 @@ impl ShellExecutor {
     /// is written whole to a private name and moved into place, so a dropped connection
     /// leaves no partial helper under its name. Not recorded: a record needs the helper,
     /// and two writers of one name write the same bytes.
-    fn stage_helper(&self) -> Result<String, HostError> {
+    fn stage_helper(&self, until: Until<'_>) -> Result<String, HostError> {
         let d = self.dialect;
-        let out = self.exec_line("uname -s; uname -m", SHORT)?;
+        let out = self.exec_raw("uname -s; uname -m", None, SHORT, None, until)?;
         let mut lines = out.stdout.lines();
         let (os, arch) = remote_target(lines.next().unwrap_or(""), lines.next().unwrap_or(""));
         let (here_os, here_arch) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -1950,7 +2050,8 @@ impl ShellExecutor {
         let path = format!("{dir}/{name}");
         let want = remote_helper::probe_line(here_os, here_arch);
         let answers = |what: &str| -> Result<bool, HostError> {
-            let out = self.exec_line(&format!("{} {HELPER_ARG} probe", d.quote(&path)), SHORT)?;
+            let probe = format!("{} {HELPER_ARG} probe", d.quote(&path));
+            let out = self.exec_raw(&probe, None, SHORT, None, until)?;
             if out.ok && out.stdout.trim() == want {
                 return Ok(true);
             }
@@ -1971,13 +2072,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             len = bytes.len(),
         );
         let cmdline = d.command(&script).map_err(HostError::Failed)?;
-        let out = self.exec_raw(
-            &cmdline,
-            Some(&bytes),
-            HELPER_STAGE_TIMEOUT,
-            None,
-            &Cancel::default(),
-        )?;
+        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT, None, until)?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "copying the helper to the remote: {}",
@@ -1996,7 +2091,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         let (_, owner) = self.require_owner()?;
         let cmd = remote_owner::guarded_script(self.dialect, &self.work_dir, owner, "exit 0")
             .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&cmd, SHORT)?;
+        let out = self.exec_guarded(&cmd, SHORT, Until::default())?;
         if out.ok {
             Ok(())
         } else {
@@ -2012,7 +2107,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     /// it does not run: its container is empty, it has no record and can no longer start,
     /// or a higher owner fenced it, whose takeover empties the container.
     fn kill_recorded_nonce(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
-        let helper = self.helper()?;
+        let helper = self.helper(Until::default())?;
         let cmd = remote_owner::guarded_kill_own_record(
             self.dialect,
             &self.work_dir,
@@ -2027,7 +2122,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             cmd.stdin.as_deref(),
             SHORT,
             None,
-            &Cancel::default(),
+            Until::default(),
         )?;
         if remote_owner::superseded(owner, out.code, &out.stderr) {
             return Ok(());
@@ -2042,29 +2137,37 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }))
     }
 
-    fn fence_windows_starts(&self, start: Option<(OwnerMarker, &str)>) -> Result<(), HostError> {
+    /// Fence each start that may still come, `start` included. One that is not proven gone,
+    /// also because `until` ended this, stays for the next command or [`Executor::settle`].
+    fn fence_windows_starts(
+        &self,
+        start: Option<(OwnerMarker, &str)>,
+        until: Until<'_>,
+    ) -> Result<(), HostError> {
         if self.dialect != Dialect::PowerShell {
             return Ok(());
         }
         let Some(rec) = &self.recorded else {
             return Ok(());
         };
-        let mut pending = rec
-            .cancelled_starts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let starts = &rec.cancelled_starts;
         if let Some((owner, nonce)) = start {
-            pending.push((owner, nonce.into()));
+            starts.lock().pending.push((owner, nonce.into()));
         }
-        while let Some((owner, nonce)) = pending.last() {
+        let _turn = starts.turn(until)?;
+        loop {
+            let last = starts.lock().pending.last().cloned();
+            let Some((owner, nonce)) = last else {
+                return Ok(());
+            };
             let cmd = remote_owner::cancel_windows_start(
                 &self.work_dir,
-                *owner,
-                nonce,
+                owner,
+                &nonce,
                 self.grace_secs(),
             )
             .map_err(HostError::Failed)?;
-            let out = self.exec_guarded(&cmd, SHORT)?;
+            let out = self.exec_guarded(&cmd, SHORT, until)?;
             if !out.ok
                 || (remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1)
                     && remote_owner::parse_kv_usize(&out.stdout, "empty") != Some(1))
@@ -2074,14 +2177,19 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                     failure(&out)
                 )));
             }
-            pending.pop();
+            let mut state = starts.lock();
+            state.pending.retain(|(o, n)| (o, n) != (&owner, &nonce));
         }
-        Ok(())
     }
 
-    fn fence_windows_failure(&self, start: Option<(OwnerMarker, &str)>, why: String) -> String {
+    fn fence_windows_failure(
+        &self,
+        start: Option<(OwnerMarker, &str)>,
+        why: String,
+        until: Until<'_>,
+    ) -> String {
         if let Some(start) = start
-            && let Err(e) = self.fence_windows_starts(Some(start))
+            && let Err(e) = self.fence_windows_starts(Some(start), until)
         {
             let (HostError::Failed(detail) | HostError::Unreachable(detail)) = e;
             return format!("{why}; fencing pending: {detail}");
@@ -2095,9 +2203,11 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         stdin: Option<&[u8]>,
         timeout: Duration,
         start: Option<(OwnerMarker, &str)>,
-        cancel: &Cancel,
+        until: Until<'_>,
     ) -> Result<Out, HostError> {
-        let ended = || cancel.is_cancelled() || self.expired.load(Ordering::SeqCst);
+        until.check()?;
+        let timeout = until.left(timeout);
+        let ended = || until.stopped() || self.expired.load(Ordering::SeqCst);
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
@@ -2129,20 +2239,24 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         } = conn
             .run(cmdline, stdin, timeout, ended)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
-        if startup_missing {
-            return Err(HostError::Failed(
-                self.fence_windows_failure(start, bootstrap_failure(status)),
-            ));
+        // After a stop the fence below only notes the start.
+        let stopped = status.is_none() && until.stopped();
+        if startup_missing && !stopped {
+            return Err(HostError::Failed(self.fence_windows_failure(
+                start,
+                bootstrap_failure(status),
+                until,
+            )));
         }
         if stdin.is_some()
             && self.dialect == Dialect::PowerShell
             && matches!(status, None | Some(SSH_FAILED))
             && let Some(start) = start
         {
-            self.fence_windows_starts(Some(start))?;
+            self.fence_windows_starts(Some(start), until)?;
         }
         match status {
-            None if cancel.is_cancelled() => Err(HostError::Failed("stopped".into())),
+            None if stopped => Err(HostError::Failed("stopped".into())),
             // A command that never ended: the connection, unless the remote answers.
             None if !conn.answers() => {
                 let why = format!("no answer within {timeout:?}");
@@ -2234,7 +2348,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
 
     /// End the orphans that `pick` takes. `Ok` is proof that they have ended.
     fn settle_those(&self, pick: impl Fn(&Orphan) -> bool) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
+        self.fence_windows_starts(None, Until::default())?;
         let mut unproven = None;
         // They stay listed while they are killed: a second caller must not read an
         // empty list. A command still running here is not among them.
@@ -2417,6 +2531,18 @@ fn owner_step_error(step: &str, error: HostError) -> HostError {
     }
 }
 
+/// The result of a step whose setup failed: none of its command has run.
+fn not_set_up(e: HostError, until: Until<'_>) -> StepRun {
+    let mut r = StepRun::default();
+    match e {
+        HostError::Unreachable(_) => r.unreachable = true,
+        HostError::Failed(_) if until.stopped() => r.stopped = true,
+        HostError::Failed(_) if until.expired() => r.limit = Some("time"),
+        HostError::Failed(why) => r.error = Some(why),
+    }
+    r
+}
+
 /// A failed remote command's last line of stderr and its exit code (hgl-ai#1250). A
 /// container command's stderr already ends with its exit code: not repeated.
 fn failure(o: &Out) -> String {
@@ -2560,11 +2686,13 @@ impl Executor for Ssh {
             return r;
         }
         let payload = self.capped_step(ws, step);
-        if let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
-            self.fence_windows_starts(None)
-        {
-            r.error = Some(e);
-            return r;
+        // The step's own stop and time limit hold from here, also for the copy of the helper.
+        let until = Until {
+            cancel: Some(cancel),
+            deadline: started.checked_add(step.time),
+        };
+        if let Err(e) = self.fence_windows_starts(None, until) {
+            return not_set_up(e, until);
         }
         let mut step_roots = Vec::new();
         let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
@@ -2575,16 +2703,9 @@ impl Executor for Ssh {
                     return r;
                 }
             };
-            let helper = match self.helper() {
+            let helper = match self.helper(until) {
                 Ok(h) => h,
-                Err(HostError::Unreachable(_)) => {
-                    r.unreachable = true;
-                    return r;
-                }
-                Err(HostError::Failed(e)) => {
-                    r.error = Some(e);
-                    return r;
-                }
+                Err(e) => return not_set_up(e, until),
             };
             let nonce = match super::launch::new_nonce() {
                 Ok(n) => n,
@@ -2859,7 +2980,7 @@ impl Executor for Ssh {
             };
             r.error = Some(format!(
                 "starting remote step: {}",
-                self.fence_windows_failure(start, why)
+                self.fence_windows_failure(start, why, Until::default())
             ));
         } else if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
@@ -2883,7 +3004,7 @@ impl Executor for Ssh {
             && !startup_missing
             && let Some(start) = start
             && let Err(HostError::Failed(e) | HostError::Unreachable(e)) =
-                self.fence_windows_starts(Some(start))
+                self.fence_windows_starts(Some(start), Until::default())
         {
             r.error = Some(format!("fencing the Windows step: {e}"));
         }
@@ -3310,7 +3431,7 @@ impl Executor for Ssh {
 
         rec.cancelled_starts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .pending
             .retain(|(marker, _)| *marker >= owner);
         {
             let step = "creating remote Cargo cache root";
@@ -4018,6 +4139,70 @@ mod tests {
             })
         );
         assert!(rec.set_owner(-1, 7).is_err());
+    }
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn windows(program: PathBuf, state: &Path) -> Ssh {
+        let alias = state.to_str().unwrap();
+        let dir = state.join("proxy");
+        let conn = Conn::direct("win1", alias, program, &dir, Dialect::PowerShell).unwrap();
+        let sdk = BTreeMap::new();
+        let ssh = Ssh::new(Platform::Windows, Dialect::PowerShell, "C:/w", sdk, conn).recorded();
+        ssh.set_owner(1, 1).unwrap();
+        let start = (ssh.owner().unwrap(), NONCE.to_owned());
+        let starts = &ssh.recorded.as_ref().unwrap().cancelled_starts;
+        starts.lock().pending.push(start);
+        ssh
+    }
+
+    fn assert_stopped_with_its_fence_pending(ssh: &Ssh, out: Result<Out, HostError>) {
+        assert!(
+            matches!(&out, Err(HostError::Failed(why)) if why == "stopped"),
+            "{out:?}"
+        );
+        let starts = &ssh.recorded.as_ref().unwrap().cancelled_starts;
+        let pending = [(ssh.owner().unwrap(), NONCE.to_owned())];
+        assert_eq!(starts.lock().pending, pending);
+    }
+
+    /// Another command fences the start, and does not end. The wait is without a limit.
+    #[test]
+    fn a_stop_ends_the_wait_for_another_commands_windows_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = windows("ssh".into(), tmp.path());
+        let starts = ssh.recorded.as_ref().unwrap().cancelled_starts.clone();
+        let _other = starts.turn(Until::default()).unwrap();
+        let cancel = Cancel::default();
+        let out = std::thread::scope(|s| {
+            let command = s.spawn(|| ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel));
+            cancel.cancel();
+            command.join().unwrap()
+        });
+        assert_stopped_with_its_fence_pending(&ssh, out);
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_stop_ends_a_windows_fence_that_does_not_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = Path::new("tests/support/session-ssh");
+        let ssh = windows(program.canonicalize().unwrap(), tmp.path());
+        std::fs::write(tmp.path().join("powershell-hangs"), "").unwrap();
+        for name in ["started", "never"] {
+            let made = Command::new("mkfifo").arg(tmp.path().join(name)).status();
+            assert!(made.unwrap().success());
+        }
+        let cancel = Cancel::default();
+        let out = std::thread::scope(|s| {
+            let command = s.spawn(|| ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel));
+            // It opens once the fence is asked for.
+            let started = std::fs::read_to_string(tmp.path().join("started")).unwrap();
+            cancel.cancel();
+            assert!(started.starts_with("powershell-hangs "), "{started}");
+            command.join().unwrap()
+        });
+        assert_stopped_with_its_fence_pending(&ssh, out);
     }
 
     /// BUILD-19: every mutating remote operation (`mkdirs`, `remove`, `git`) runs through

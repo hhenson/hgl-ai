@@ -109,7 +109,7 @@ pub fn keys(sdk: &Path) -> BTreeMap<String, String> {
 #[test]
 fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
     use crate::{
-        driver::{Options, SdkAuthority},
+        driver::{Options, SdkAuthority, admission::Host},
         exec::{Executor, Workspace, local::Local},
     };
     let temp = tempfile::tempdir().unwrap();
@@ -135,14 +135,17 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         base_sha: None,
         slot: false,
     };
+    let pool = Host::new(64 << 30, 8, true);
     let opts = Options {
+        admission: Some(pool.build()),
         sdk_authority: SdkAuthority::Current,
         git_urls: upstream.urls.clone(),
         log_dir: dir("logs"),
         ..Default::default()
     };
-    // The second release finds the dependencies of the first.
-    for (tag, installer) in [(TAG, "first"), ("2.3.4", "second")] {
+    // The second release finds the dependencies of the first, whose own run came before.
+    // The pool is told of each run, and so charges what it holds (hgl-ai#3146).
+    for (tag, installer, runs) in [(TAG, "first", 2), ("2.3.4", "second", 3)] {
         let recipe = format!(
             "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
             upstream.release(tag, installer)
@@ -157,6 +160,8 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         });
         let (found, commit) = made.unwrap_or_else(|e| panic!("{e}: {logs:?}")).unwrap();
         assert_eq!(found, tag);
+        let told = pool.launches.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(told, runs, "{tag}");
         assert_eq!(local.hgraph_inventory().unwrap()[tag], commit);
         let read = |path: String| fs::read_to_string(sdk.join(path)).unwrap();
         assert_eq!(

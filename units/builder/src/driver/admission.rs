@@ -544,6 +544,9 @@ pub struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    /// The launches that a permit was told of.
+    #[cfg(test)]
+    pub(crate) launches: AtomicUsize,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
 }
@@ -849,6 +852,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(test)]
+            launches: Default::default(),
             #[cfg(feature = "integration")]
             blocked: Default::default(),
         })
@@ -1508,7 +1513,8 @@ impl BuildAdmission {
         });
         loop {
             wait.check()?;
-            // The installer has its own client and holds its entire cap until exit.
+            // The installer has its own client. It holds the permit until it ends, and once
+            // it is launched it is charged as a step is.
             let mut state = self.host.state.lock().unwrap();
             let permit = if bytes > self.host.rules().total {
                 if !client.awaits_pool(&mut state, 0, bytes) {
@@ -2153,6 +2159,8 @@ impl SliceRegistration {
 
     pub fn started(&self, slice: Option<String>) {
         if let Some(host) = self.host.upgrade() {
+            #[cfg(test)]
+            host.launches.fetch_add(1, Ordering::SeqCst);
             let _ = host
                 .usage
                 .send(Usage::Start(self.clone(), slice, monotonic()));
