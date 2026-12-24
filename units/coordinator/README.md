@@ -359,9 +359,12 @@ the rules that first named it, from their `evt.rules.changed`. No later rules or
 restart move it. If an opened issue of the repository is read before that event, it
 sets the time of the rules in force, for its own repository alone, and the event then
 puts in the earlier time. That time stays if the event never comes or the hub no longer
-keeps those rules. Until the event of those rules or of later ones is read,
-`doc.coordinator.early` keeps the openings from before the time that was set. Those
-from after the final time then count.
+keeps those rules. Once the event of those rules or of later ones is read, the time is
+final, and `doc.coordinator.settled` lists the repository. Until then
+`doc.coordinator.early.<repo>.<n>` keeps the openings from before the time that was
+set, 1000 issue numbers to a document. Those from after the final time then count, and
+the documents go. A time that an older coordinator set is not listed, so it is not
+taken for final either.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what

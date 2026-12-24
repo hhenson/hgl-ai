@@ -5,7 +5,8 @@ use hgl_ai_kit::{Level, clock::utc_stamp};
 
 const DOC: &str = "doc.coordinator.triage.demo";
 const COUNTING: &str = "doc.coordinator.counting";
-const EARLY: &str = "doc.coordinator.early";
+const SETTLED: &str = "doc.coordinator.settled";
+const EARLY: &str = "doc.coordinator.early.";
 const INBOX: &str = "note.control.triage";
 
 fn given(path: &str, id: &str) -> Message {
@@ -551,6 +552,16 @@ async fn another_figure_holds_from_the_next_event() {
 /// The rules name `demo`, three issues are opened, and other rules follow. The
 /// coordinator reads the issues first, and gives the event of the first rules.
 async fn read_before_their_rules(r: &Rig) -> Message {
+    let (first, issues) = backlog(r, [1, 2, 3]).await;
+    for mut m in issues {
+        r.play(&mut m).await;
+    }
+    assert!(r.notes().is_empty());
+    first
+}
+
+/// The same, with nothing read yet. The first issue is from before the rules.
+async fn backlog(r: &Rig, numbers: [u64; 3]) -> (Message, Vec<Message>) {
     let minute = chrono::Duration::minutes(1);
     let old = r.issue("demo", 9, "issue-opened");
     r.p.clock.advance(minute);
@@ -559,14 +570,64 @@ async fn read_before_their_rules(r: &Rig) -> Message {
     let first = r.rules_event().await;
     r.p.clock.advance(minute);
     let mut issues = vec![old];
-    issues.extend((1..=3).map(|n| r.issue("demo", n, "issue-opened")));
+    issues.extend(numbers.map(|n| r.issue("demo", n, "issue-opened")));
     r.p.clock.advance(minute);
     r.rules(|rules| rules["tasks_in_hand"] = json!(2)).await;
-    for m in &mut issues {
-        r.play(m).await;
+    (first, issues)
+}
+
+/// The documents that keep early openings.
+async fn early(r: &Rig) -> Vec<String> {
+    r.ctx.hub.doc_keys(EARLY).await.unwrap()
+}
+
+/// The coordinator before this one set the time by an issue, and kept no word of
+/// what it is worth. The hub has it when this one starts.
+#[tokio::test]
+async fn a_time_that_an_older_coordinator_set_is_not_taken_for_final() {
+    let mut r = Rig::with(json!({"repos":[],"new_issues":3})).await;
+    let (mut first, issues) = backlog(&r, [1, 2, 3]).await;
+    let rules = r.ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    let set = json!({"demo":utc_stamp(rules.created)});
+    r.ctx.hub.doc_create(COUNTING, set).await.unwrap();
+    for mut m in issues {
+        r.play(&mut m).await;
     }
     assert!(r.notes().is_empty());
-    first
+    r.play(&mut first).await;
+    let notes = r.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["opened"], 3);
+    r.published();
+}
+
+#[tokio::test]
+async fn a_backlog_is_kept_in_parts_and_all_of_them_count() {
+    let mut r = Rig::with(json!({"repos":[],"new_issues":3})).await;
+    let (mut first, issues) = backlog(&r, [999, 1000, 40_000]).await;
+    for mut m in issues {
+        r.play(&mut m).await;
+    }
+    let parts = [0, 1, 40].map(|n| format!("{EARLY}demo.{n}"));
+    assert_eq!(early(&r).await, parts);
+    r.play(&mut first).await;
+    assert_eq!(r.notes()[0].body["opened"], 3);
+    assert!(early(&r).await.is_empty());
+    r.published();
+}
+
+#[tokio::test]
+async fn an_old_issue_is_kept_only_until_the_time_is_final() {
+    for settled in [false, true] {
+        let r = Rig::new().await;
+        if settled {
+            r.rules_changed().await;
+        }
+        let mut old = r.issue("demo", 5, "issue-opened");
+        old.body["at"] = json!("2026-01-02T03:04:05Z");
+        r.play(&mut old).await;
+        assert_eq!(early(&r).await.is_empty(), settled);
+    }
 }
 
 #[tokio::test]
@@ -581,8 +642,9 @@ async fn issues_read_before_the_rules_that_named_the_repository_count_after_them
     assert_eq!(notes[0].body["cause"], "new-issues");
     assert_eq!(notes[0].body["opened"], 3);
     assert_eq!(r.doc().await["opened"], json!([]));
-    let early = r.ctx.hub.doc_get(EARLY).await.unwrap().unwrap();
-    assert_eq!(early.value, json!({}));
+    assert!(early(&r).await.is_empty());
+    let settled = r.ctx.hub.doc_get(SETTLED).await.unwrap().unwrap();
+    assert_eq!(settled.value, json!(["demo"]));
     r.published();
 }
 
@@ -600,7 +662,13 @@ async fn an_issue_closed_before_the_rules_are_read_does_not_count_after_them() {
 
 #[tokio::test]
 async fn a_restart_while_late_rules_are_read_loses_no_issue() {
-    for point in [COUNTING, DOC, INBOX, EARLY] {
+    for point in [
+        COUNTING,
+        DOC,
+        INBOX,
+        "doc.coordinator.early.demo.0",
+        SETTLED,
+    ] {
         let r = Rig::with(json!({"repos":[],"new_issues":3})).await;
         let mut first = read_before_their_rules(&r).await;
         inject(&r.p, &mut first);
@@ -610,6 +678,7 @@ async fn a_restart_while_late_rules_are_read_loses_no_issue() {
         let notes = r.notes();
         assert_eq!(notes.len(), 1, "{point}");
         assert_eq!(notes[0].body["opened"], 3, "{point}");
+        assert!(early(&r).await.is_empty(), "{point}");
     }
 }
 
