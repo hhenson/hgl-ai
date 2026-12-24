@@ -232,6 +232,9 @@ the owner any that should be the owner's.
    it until it lands or closes, and its implementor, its reviewers, its debugger and its
    test writer take no further place. N = 10 is ten tasks in flight, and a task in review
    holds one place. That is the work slot of the owner's rule of 2026-12-15 (hgl-ai#2268).
+   One exception: a task that waits for the owner's answer, with nothing else of it going
+   on, gives up its place until a turn takes the answer (the owner, 2026-12-24,
+   hgl-ai#4401).
    The rest is read from that answer, by the architect (hgl-ai#2452, comment 86988). A
    limit of an account, which can be set for one model on an account, counts the workers
    that are bound to it, each from its binding until its task is over: "one Claude on the
