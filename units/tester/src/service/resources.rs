@@ -21,7 +21,8 @@ struct Following {
 }
 
 /// A watch of the rules document and the revision that is applied already, if there is a
-/// document. The hub's revisions start again when it is built anew, so they only compare within one watch.
+/// document. The hub's revisions start again when it is built anew, so they only compare
+/// within one watch.
 type Watch = (Revisions, Option<Revision>);
 
 impl Worker {
