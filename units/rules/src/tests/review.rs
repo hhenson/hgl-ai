@@ -17,7 +17,7 @@ async fn only_owners_change_review_even_through_a_revert() {
     assert!(!proved(ctx.hub.as_ref(), &legacy).await);
     let add = set("add", "review", dec14());
     refuse_intact(&ctx, &controller(add.clone())).await;
-    let first = ok(&ctx, &from("slack", add)).await;
+    let first = ok(&ctx, &tapped(add)).await;
     for m in [
         set("same", "review", dec14()),
         set("next", "review", dec19()),
@@ -37,11 +37,7 @@ async fn only_owners_change_review_even_through_a_revert() {
 
     // Reverting a count would also remove a named, empty selector.
     ok(&ctx, &controller(set("four", "tasks_in_hand", json!(4)))).await;
-    ok(
-        &ctx,
-        &from("console", set("any", "review.reviewers.any", json!({}))),
-    )
-    .await;
+    ok(&ctx, &tapped(set("any", "review.reviewers.any", json!({})))).await;
     refuse_intact(&ctx, &controller(revert("both", &first["revision"]))).await;
     assert_eq!(current(&ctx).await["tasks_in_hand"], 4);
     ok(&ctx, &set("clear", "review", Value::Null)).await;
@@ -179,7 +175,8 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
     let mut edit = set("policy", "review", dec14());
     edit.body["thread"] = json!("q-1234abcd");
     bus.cut(&revision_key(2), 0);
-    assert_eq!(Rules.request(&ctx, &edit).await.state, State::Refused);
+    // The service stops while it waits to try again.
+    assert!(Rules.request(&ctx, &edit).now_or_never().is_none());
     let doc = reader.doc_get(RULES).await.unwrap().unwrap();
     assert_eq!(doc.revision, Revision(2));
     assert_eq!(doc.value["review"], dec14());
@@ -390,7 +387,7 @@ async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
         stale.body["if_revision"] = json!(0);
         assert_eq!(ok(&ctx, &stale).await["state"], "stale");
         assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
-        let repair = from("console", set("repair", "review", replacement.clone()));
+        let repair = tapped(set("repair", "review", replacement.clone()));
         let reply = ok(&ctx, &repair).await;
         assert_eq!(reply["state"], "changed");
         let now = reader.doc_get(RULES).await.unwrap().unwrap();

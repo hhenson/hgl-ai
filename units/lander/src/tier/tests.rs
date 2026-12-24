@@ -802,6 +802,168 @@ mod visits {
         }
     }
 
+    /// The designer's read as `contract_read` wants it: the decision, which
+    /// answers EVT `trigger`, and then the turn with the done.
+    fn read_contract(t: Target<'_>, events: &mut Vec<Message>, trigger: usize) {
+        let head = t.head;
+        let about = json!({"repo":t.repo,"issue":t.issue,"pr":t.pr,"head":head});
+        let seat = json!({"kind":"topic","name":"designer","repo":t.repo,"issue":t.issue});
+        let note = json!({"stream":"NOTE","seq":19,"id":"note-read-1",
+            "time":"20261219T145900Z"});
+        let mut done = about.clone();
+        done["step"] = json!("read-1");
+        done["ask"] = json!("note-read-1");
+        let turn = |phase: &str| {
+            json!({"phase":phase,"id":"turn-1","host":"host-a","seat":seat,
+                "outcome":"clean","can_write":false,"notes":[{"id":"note-read-1","seq":19}]})
+        };
+        let decision = json!({"trigger":trigger,"rule":"contract-read","action":"forward",
+            "to":"designer","reason":"a contract change","candidates":[],"state":"applied",
+            "note":note});
+        for (id, kind, sender, about, body) in [
+            (
+                "read-1",
+                "evt.coordinator.decision",
+                "coordinator",
+                &about,
+                decision,
+            ),
+            (
+                "started",
+                "evt.bridge.turn",
+                "bridge.host-a",
+                &about,
+                turn("started"),
+            ),
+            (
+                "done",
+                "evt.roles.done",
+                "bridge.host-a",
+                &done,
+                json!({"text":"read"}),
+            ),
+            (
+                "ended",
+                "evt.bridge.turn",
+                "bridge.host-a",
+                &about,
+                turn("ended"),
+            ),
+        ] {
+            let mut env = json!({"id":id,"kind":kind,"v":2,"time":"20261219T150000Z",
+                "sender":sender,"about":about});
+            if id == "done" {
+                env["seat_parts"] = seat.clone();
+                env["role"] = json!("designer");
+            }
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            events.push(decode(&bytes, events.len() as u64 + 1));
+        }
+    }
+
+    /// Whether that read holds, as the gate judges it.
+    fn assigned(
+        t: Target<'_>,
+        events: &[Message],
+        trigger: usize,
+        asked: Option<&crate::journal::Asked>,
+    ) -> bool {
+        let mut events = events.to_vec();
+        read_contract(t, &mut events, trigger);
+        let originals = crate::evidence::complete_originals(&events, &[]).unwrap();
+        let seen = facts::from_originals(t, &originals).unwrap();
+        let present = crate::contract_read::Present::of(&seen, asked);
+        let read =
+            crate::contract_read::check(t, &originals, present, Some("designer"), |_, _| false);
+        match read {
+            Ok(_) => true,
+            Err(e) => {
+                let e = e.to_string();
+                assert!(e.contains("the coordinator's request"), "{e}");
+                false
+            }
+        }
+    }
+
+    /// The branch goes A, B, A, and no push to B is published. The decision for
+    /// the note of the first visit is on record only after the newer push.
+    #[test]
+    fn a_delayed_assignment_of_an_earlier_push_to_the_same_sha_does_not_count() {
+        for told in [false, true] {
+            let (t, mut events) = initial();
+            let old = events.len();
+            assert!(assigned(t, &events, old, None));
+            if told {
+                count(&mut events, &"b".repeat(40));
+            }
+            push(&mut events, t.head, 73);
+            let back = events.len();
+            next(&mut events, 3);
+            for (trigger, holds) in [(old, false), (back - 1, false), (back, true)] {
+                assert_eq!(assigned(t, &events, trigger, None), holds, "{trigger}");
+            }
+            // The same push told again begins no visit.
+            push(&mut events, t.head, 73);
+            assert!(assigned(t, &events, back, None));
+            assert!(!assigned(t, &events, old, None));
+        }
+        let (t, mut events) = initial();
+        let old = events.len();
+        push(&mut events, t.head, 71);
+        assert!(assigned(t, &events, old, None));
+    }
+
+    /// What the receiver said, with the EVT tail at `after`. `first`: the lander
+    /// saw no other visit before.
+    fn answered(after: usize, first: bool) -> crate::journal::Asked {
+        let after = after as u64;
+        crate::journal::Asked {
+            receiver: "e".repeat(32),
+            visit: "d".repeat(64),
+            facts: "f".repeat(64),
+            issues: vec![],
+            after,
+            began: if first { 0 } else { after + 1 },
+        }
+    }
+
+    /// Only the receiver knows of the move. The lander asked it at `after`.
+    #[test]
+    fn a_delayed_assignment_from_before_a_move_that_no_event_told_of_does_not_count() {
+        let (t, mut events) = initial();
+        next(&mut events, 3);
+        let after = events.len();
+        next(&mut events, 3);
+        let moved = answered(after, false);
+        for (trigger, holds) in [(after - 1, false), (after, false), (after + 1, true)] {
+            assert_eq!(assigned(t, &events, trigger, Some(&moved)), holds);
+        }
+        // The first visit that the lander saw can be older than its question.
+        let first = answered(after, true);
+        assert!(assigned(t, &events, after - 1, Some(&first)));
+    }
+
+    /// The lander knew an earlier visit, and then a push to A is told. The branch
+    /// can go A, B, A before the lander asks again, and no event tells of it. So an
+    /// assignment that answers that push, or what follows it, is not proved. One
+    /// that answers an event after the lander asked is.
+    #[test]
+    fn a_told_push_does_not_prove_the_visit_that_the_lander_sees_later() {
+        let (t, mut events) = initial();
+        push(&mut events, &"b".repeat(40), 72);
+        push(&mut events, t.head, 73);
+        let pushed = events.len();
+        next(&mut events, 3);
+        let after = events.len();
+        let seen = answered(after, false);
+        for trigger in pushed..=after {
+            assert!(assigned(t, &events, trigger, None));
+            assert!(!assigned(t, &events, trigger, Some(&seen)), "{trigger}");
+        }
+        next(&mut events, 3);
+        assert!(assigned(t, &events, after + 1, Some(&seen)));
+    }
+
     #[test]
     fn an_unknown_push_head_cannot_restore_a_prior_visit() {
         let (t, mut events) = initial();

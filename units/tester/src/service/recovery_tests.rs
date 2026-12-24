@@ -17,7 +17,7 @@ impl Worker {
 
 fn worker(root: &Path) -> Worker {
     let cfg = serde_json::from_value(json!({
-        "host":"test-a", "root":root, "contracts":"unused",
+        "host":"test-a", "root":root,
         "tree":Path::new("tests/support/tree").canonicalize().unwrap()
     }))
     .unwrap();
@@ -216,7 +216,7 @@ fi
         }
     }));
     let job = lane::Prepared {
-        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), states: Default::default() },
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default(), rustup_home: None, states: Default::default() },
         ws,
         recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
         opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },
@@ -751,6 +751,9 @@ fn a_local_log_line_names_its_file_and_holds_no_secret() {
     for line in [error, cause] {
         assert!(line.len() <= HUB_MESSAGE && !line.contains("fixture") && !line.contains('\n'));
     }
+    // What another host is told names no path of this one.
+    let told = w.shared(&format!("cannot read {file}: gone"), HUB_MESSAGE);
+    assert_eq!(told, "cannot read [path]/index/a: gone");
     // A value whose name tells nothing, in a line that the parser quotes.
     let refused = || crate::Recipe::parse("repo='demo'\nenv={A='plain' B='b'}\n").unwrap_err();
     assert!(refused().to_string().contains("plain"));

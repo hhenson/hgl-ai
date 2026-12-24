@@ -4,7 +4,7 @@ use super::*;
 use super::{
     landing::{asked, give, keeps_contracts, landed, lands, queue},
     originals::revoke,
-    report::{blocked, reviewer_failed, reviewer_idle, seated},
+    report::{blocked, reviewer_idle, seated},
 };
 use crate::step::{CutNote, over, refusal, request, set_aside};
 use hgl_ai_kit::way::{Override, WayOutcome};
@@ -49,12 +49,11 @@ async fn clean(p: &Player, ctx: &Ctx, note: &Message) {
 
 #[tokio::test]
 async fn a_reviewer_that_stands_still_is_asked_again_and_its_receipt_lands_the_change() {
-    for how in ["stalled", "failed", "blocked"] {
+    for how in ["stalled", "blocked"] {
         let (mut p, unit, ctx, first) = under_review().await;
         let answering = p.answer_requests(&unit).await;
         let stop = match how {
             "stalled" => reviewer_idle(&p, "stop-1", &first),
-            "failed" => reviewer_failed(&p, "stop-1", &first),
             _ => blocked(&p, "stop-1", Some(json!(first.env.recipient().unwrap()))),
         };
         give(&ctx, &stop).await;

@@ -3,7 +3,7 @@
 use super::review::asked;
 use super::*;
 
-const PAGE: &str = "issues/41/timeline?limit=50";
+const PAGE: &str = "issues/41/timeline?page=0";
 const LATER: &str = "2026-12-18T17:00:01Z";
 
 fn removal(id: u64) -> Value {
@@ -35,7 +35,7 @@ fn cleared_again(rig: &Rig) {
 async fn never_complete() -> Rig {
     let mut world = World::new();
     world.edit("closes #41", DATE);
-    world.down = vec!["issues/12/timeline?limit=50"];
+    world.down = vec!["issues/12/timeline?page=0"];
     world.item(41).timeline.push(removal(340));
     let rig = Rig::unbound(world).await;
     bind(&rig.bus, 40, 12).await;

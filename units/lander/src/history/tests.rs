@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt;
 use hgl_ai_kit::{About, Draft, hub::memory::MemoryHub};
 
 const BIG: usize = 1 << 20;
@@ -65,6 +66,26 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
     }
     let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
     assert_eq!(pages.len(), 4);
+}
+
+/// A contract needs the order of the read and of each request for a review.
+#[tokio::test]
+async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator() {
+    let (hub, _) = MemoryHub::scripted();
+    // Only the coordinator may publish one, and this is not about the sender.
+    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    m.env.kind = DECISION.into();
+    for (rule, action, fact) in [
+        (READ_RULE, "forward", true),
+        ("ready-review", "review", true),
+        ("asked", "review", true),
+        ("ready-review", "escalate", false),
+        ("ready-review", "land", false),
+    ] {
+        m.body = json!({"rule":rule,"action":action});
+        assert_eq!(is_fact(&m), fact, "{rule} {action}");
+        assert_eq!(concerns(&m, "demo", 101, 1), fact);
+    }
 }
 
 /// A closing issue names neither the task nor the pull request.
@@ -630,5 +651,363 @@ async fn the_index_finds_each_fact_that_concerns_a_change() {
         let found = subjects(&m).iter().any(|s| wanted.contains(s));
         assert!(found, "{:?}", m.body);
         assert_eq!(concerns(&m, "demo", 101, 1), repo != Some("Demo"));
+    }
+}
+
+/// Change a document as a fault would.
+async fn spoil(hub: &MemoryHub, name: &str, change: impl FnOnce(&mut Value)) {
+    let own = hub.connect("lander");
+    let mut doc = own.doc_get(name).await.unwrap().unwrap();
+    change(&mut doc.value);
+    let written = own.doc_update(name, doc.value, doc.revision).await;
+    written.unwrap();
+}
+
+/// Places 1, 3 and 5 are facts of pull request 1, the others of no kind that counts.
+/// The hub no longer has the first two.
+async fn aged(hub: &MemoryHub) -> History {
+    aged_after(hub, 0).await
+}
+
+/// [aged], where EVT held so many of them before the lander first ran.
+async fn aged_after(hub: &MemoryHub, early: usize) -> History {
+    let kinds = ["evt.forge.pr", "evt.forge.other"].into_iter().cycle();
+    let mut kinds = kinds.take(5);
+    let mut all = Vec::new();
+    for kind in kinds.by_ref().take(early) {
+        all.push(event(hub, kind, 1).await);
+    }
+    let mut h = load(hub).await;
+    for kind in kinds {
+        all.push(event(hub, kind, 1).await);
+    }
+    for m in &all {
+        h.take(m, 1).await.unwrap();
+    }
+    for seq in 1..=2 {
+        hub.remove(&Place::new(hub::EVENTS, seq));
+    }
+    h
+}
+
+async fn kept(hub: &MemoryHub) -> Vec<Value> {
+    let own = hub.connect("lander");
+    let mut all = Vec::new();
+    let names = own.doc_keys("doc.lander.unread.evidence.").await.unwrap();
+    for name in names {
+        all.push(own.doc_get(&name).await.unwrap().unwrap().value);
+    }
+    all
+}
+
+/// hgl-ai#4478.
+#[tokio::test]
+async fn an_unreadable_head_is_made_anew_from_the_pages_and_evt() {
+    let (hub, _) = MemoryHub::scripted();
+    let old = aged(&hub).await;
+    spoil(&hub, HEAD, |head| head["pages"] = json!("gone")).await;
+    let raw = hub.connect("lander").doc_get(HEAD).await.unwrap().unwrap();
+    assert!(
+        History::load(Arc::new(hub.connect("lander")))
+            .await
+            .is_err()
+    );
+    // It stops after the old value is kept, and the next start goes on.
+    hub.cut(HEAD, 0);
+    let start = History::open(Arc::new(hub.connect("lander"))).await;
+    assert!(start.is_err());
+    let mut h = load(&hub).await;
+    assert!(h.mended().unwrap().1.contains("invalid evidence head"));
+    assert_eq!(kept(&hub).await, [raw.value]);
+    // The page has place 1. Nothing shows what place 2 held.
+    assert_eq!((h.through(), h.missing()), (5, &[(2, 2)][..]));
+    assert_eq!(seen(&mut h, 1).await, (vec![1, 3, 5], vec![(4, 4)]));
+    assert_eq!(h.head.pages.len(), 3);
+    assert_eq!(h.head.seats, old.head.seats);
+    assert!(h.lost().unwrap().seats.is_some());
+    // The work goes on, also over the next start.
+    let m = event(&hub, "evt.forge.pr", 1).await;
+    assert!(h.take(&m, 1).await.unwrap());
+    let mut h = load(&hub).await;
+    assert!(h.mended().is_none());
+    assert_eq!(seen(&mut h, 1).await, (vec![1, 3, 5, 6], vec![(4, 4)]));
+}
+
+#[tokio::test]
+async fn a_place_that_the_old_head_missed_stays_missing() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let mut all = Vec::new();
+    for _ in 0..3 {
+        all.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    h.take(&all[0], BIG).await.unwrap();
+    h.take(&all[2], BIG).await.unwrap();
+    spoil(&hub, HEAD, |head| head["facts"] = json!("two")).await;
+    let mut h = load(&hub).await;
+    assert_eq!(h.missing(), [(2, 2)]);
+    assert!(h.take(&all[1], BIG).await.unwrap());
+    let mut h = load(&hub).await;
+    assert_eq!(seen(&mut h, 1).await, (vec![1, 2, 3], vec![]));
+}
+
+#[tokio::test]
+async fn without_its_time_only_what_evt_still_has_counts() {
+    let (hub, _) = MemoryHub::scripted();
+    let old = aged(&hub).await;
+    spoil(&hub, HEAD, |head| head["made"] = json!(1)).await;
+    let mut h = load(&hub).await;
+    assert_eq!(h.made(), old.made());
+    assert_eq!(h.missing(), [(1, 2)]);
+    assert_eq!(seen(&mut h, 1).await, (vec![3, 5], vec![(4, 4)]));
+    // The pages show that EVT is still the same.
+    assert_eq!((h.head.before, h.head.seats), (None, old.head.seats));
+    // Nor does the old page count at a later repair.
+    spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+    let mut h = load(&hub).await;
+    assert_eq!(h.missing(), [(1, 2)]);
+    assert_eq!(seen(&mut h, 1).await, (vec![3, 5], vec![(4, 4)]));
+}
+
+#[tokio::test]
+async fn an_evt_that_nothing_shows_to_be_the_same_counts_as_made_again() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    for _ in 0..3 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, BIG).await.unwrap();
+    }
+    hub.remake_stream("EVT");
+    event(&hub, "evt.forge.pr", 2).await;
+    spoil(&hub, HEAD, |head| *head = json!("gone")).await;
+    // The second repair knows of it by what the first one kept.
+    for _ in 0..2 {
+        let mut h = load(&hub).await;
+        assert_eq!((h.through(), h.missing()), (1, &[][..]));
+        assert_eq!(seen(&mut h, 1).await.0, Vec::<u64>::new());
+        assert_eq!(seen(&mut h, 2).await.0, [1]);
+        let lost = h.lost().unwrap();
+        assert!(lost.remade.is_some() && lost.seats.is_none());
+        spoil(&hub, HEAD, |head| *head = json!("gone again")).await;
+    }
+}
+
+/// A new time of the bridge's stream would be a false proof.
+#[tokio::test]
+async fn a_lost_head_is_made_anew_without_the_time_of_the_seat_documents() {
+    let (hub, _) = MemoryHub::scripted();
+    aged(&hub).await;
+    let own = hub.connect("lander");
+    let revision = own.doc_get(HEAD).await.unwrap().unwrap().revision;
+    own.doc_delete(HEAD, revision).await.unwrap();
+    for _ in 0..2 {
+        let mut h = load(&hub).await;
+        assert_eq!(seen(&mut h, 1).await.0, [3, 5]);
+        assert!(h.lost().unwrap().seats.is_none());
+        assert_eq!(h.lacks_seats(), None);
+    }
+    assert!(kept(&hub).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_places_of_a_lost_page_are_read_again_or_missing() {
+    // Of the pages of places 1, 3 and 5: the hub still has the last two places.
+    for (at, facts, missing) in [
+        (0, vec![3, 5], (1, 2)),
+        (1, vec![1, 3, 5], (2, 2)),
+        (2, vec![1, 3, 5], (2, 2)),
+    ] {
+        for gone in [true, false] {
+            let (hub, _) = MemoryHub::scripted();
+            let old = aged(&hub).await;
+            let name = format!("{PAGES}{}", old.head.pages[at]);
+            if gone {
+                let own = hub.connect("lander");
+                let revision = own.doc_get(&name).await.unwrap().unwrap().revision;
+                own.doc_delete(&name, revision).await.unwrap();
+            } else {
+                spoil(&hub, &name, |page| page["facts"] = json!([{"seq":"x"}])).await;
+            }
+            let mut h = load(&hub).await;
+            assert!(h.mended().is_some());
+            assert_eq!(h.missing(), [missing], "{at} {gone}");
+            assert_eq!(seen(&mut h, 1).await, (facts.clone(), vec![(4, 4)]));
+            assert_eq!(h.head.seats, old.head.seats);
+            assert!(load(&hub).await.mended().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_page_of_an_evt_that_is_gone_counts_in_a_head_made_anew() {
+    let (hub, clock) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    // Enough that only the index of the old head names its first page.
+    for _ in 0..=LISTED {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, 1).await.unwrap();
+    }
+    // A reader that lost left this page, which no head names.
+    let stray = event(&hub, "evt.forge.pr", 1).await;
+    let name = format!("{PAGES}{}", hub::new_id());
+    let own = hub.connect("lander");
+    let page = json!({"facts": [row(&stray)]});
+    own.doc_create(&name, page).await.unwrap();
+    clock.advance(chrono::Duration::seconds(60));
+    hub.remake_stream("EVT");
+    let mut h = load(&hub).await;
+    let count = LISTED as u64 + 4;
+    for _ in 0..count {
+        let m = event(&hub, "evt.forge.pr", 2).await;
+        h.take(&m, 1).await.unwrap();
+    }
+    for seq in 1..count {
+        hub.remove(&Place::new(hub::EVENTS, seq));
+    }
+    let before = h.head.before;
+    assert!(before.is_some());
+    spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+    let mut h = load(&hub).await;
+    assert_eq!(h.head.before, before);
+    assert_eq!((h.through(), h.missing()), (count, &[][..]));
+    assert_eq!(seen(&mut h, 1).await.0, Vec::<u64>::new());
+    assert_eq!(seen(&mut h, 2).await.0, (1..=count).collect::<Vec<_>>());
+    // They move into a new index step by step.
+    assert_eq!(h.head.root, None);
+    let m = event(&hub, "evt.forge.pr", 2).await;
+    h.take(&m, 1).await.unwrap();
+    assert_eq!(h.head.indexed, LISTED as u64);
+    let mut h = load(&hub).await;
+    assert_eq!(seen(&mut h, 2).await.0, (1..=count + 1).collect::<Vec<_>>());
+}
+
+/// The old head had read the places that are missing now. While no fact is lost with it,
+/// they held none, and a later change still lands.
+#[tokio::test]
+async fn the_time_of_the_seat_documents_holds_for_places_that_the_old_head_had_read() {
+    for (lost_page, holds) in [(None, true), (Some(1), true), (Some(0), false)] {
+        let (hub, _) = MemoryHub::scripted();
+        let old = aged_after(&hub, 2).await;
+        let seats = old.lost().is_none().then_some(old.head.seats).flatten();
+        let seats = seats.unwrap();
+        assert_eq!(seats.after, 2);
+        match lost_page {
+            None => spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await,
+            Some(at) => {
+                let name = format!("{PAGES}{}", old.head.pages[at]);
+                spoil(&hub, &name, |page| page["facts"] = json!(1)).await;
+            }
+        }
+        let h = load(&hub).await;
+        assert!(h.mended().is_some());
+        let lost = h.lost().unwrap();
+        assert_eq!(*lost.ranges[0].start() == 2, holds);
+        let want = holds.then_some(seats.made);
+        assert_eq!(lost.seats, want, "{lost_page:?}");
+        // A later start and a later repair say the same.
+        assert_eq!(load(&hub).await.lost().unwrap().seats, want);
+        spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        assert_eq!(load(&hub).await.lost().unwrap().seats, want);
+    }
+}
+
+#[tokio::test]
+async fn a_repair_that_stops_after_it_named_the_old_pages_ends_the_same() {
+    let (hub, _) = MemoryHub::scripted();
+    let old = aged(&hub).await;
+    spoil(&hub, HEAD, |head| head["made"] = json!(1)).await;
+    hub.cut(HEAD, 0);
+    let own = Arc::new(hub.connect("lander"));
+    assert!(History::open(own.clone()).await.is_err());
+    // As if it had stopped before it wrote any new page.
+    for name in own.doc_keys(PAGES).await.unwrap() {
+        if !old.head.pages.iter().any(|id| name.ends_with(id)) {
+            let revision = own.doc_get(&name).await.unwrap().unwrap().revision;
+            own.doc_delete(&name, revision).await.unwrap();
+        }
+    }
+    let mut h = load(&hub).await;
+    assert_eq!((h.head.before, h.head.seats), (None, old.head.seats));
+    assert_eq!(h.missing(), [(1, 2)]);
+    assert_eq!(seen(&mut h, 1).await.0, [3, 5]);
+}
+
+/// No page tells of the copy, but the hub knows what the lander acknowledged.
+#[tokio::test]
+async fn a_lost_head_without_a_page_is_no_first_start() {
+    for acknowledged in [false, true] {
+        let (hub, _) = MemoryHub::scripted();
+        event(&hub, "evt.forge.other", 1).await;
+        let own = hub.connect("lander");
+        let all = ["evt.>".to_owned()];
+        let mut given = own.consume("lander", &all).await.unwrap();
+        let first = given.next().await.unwrap().unwrap();
+        if acknowledged {
+            first.ack().await.unwrap();
+        }
+        let h = load(&hub).await;
+        assert_eq!(h.mended().is_some(), acknowledged);
+        assert_eq!(h.through(), u64::from(acknowledged));
+        assert_eq!(h.head.seats.is_some(), !acknowledged);
+    }
+}
+
+/// The kit gives a failed read as [HubError::Invalid] too.
+#[test]
+fn an_error_of_the_hub_rebuilds_nothing() {
+    let failed = anyhow::Error::from(HubError::Invalid("reading failed".into()));
+    assert!(!unread::is_unreadable(&failed));
+    assert!(!unread::is_unreadable(&failed.context("a page")));
+    assert!(unread::is_unreadable(&anyhow::anyhow!(
+        "invalid evidence head"
+    )));
+}
+
+/// Each place without a fact is a range of its own here: 2 and 4 from before the time was
+/// saved, 6, 8 and 10 from after that.
+#[tokio::test]
+async fn facts_given_up_for_a_small_head_break_no_proof_of_a_later_place() {
+    for (most, missing, facts, holds) in [
+        (5, vec![(2, 2), (4, 4), (6, 6), (8, 8), (10, 10)], 6, true),
+        (4, vec![(2, 2), (4, 4), (6, 8), (10, 10)], 5, true),
+        (3, vec![(2, 2), (4, 4), (6, 10)], 4, true),
+        // Only here the fact at place 3 goes too.
+        (2, vec![(2, 8), (10, 10)], 3, false),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut all = Vec::new();
+        let mut h = None;
+        for seq in 1..=11 {
+            let kind = match seq % 2 {
+                1 => "evt.forge.pr",
+                _ => "evt.forge.other",
+            };
+            all.push(event(&hub, kind, 1).await);
+            if seq == 4 {
+                h = Some(load(&hub).await);
+            }
+        }
+        let mut h = h.unwrap();
+        for m in &all {
+            h.take(m, 1).await.unwrap();
+        }
+        let seats = h.head.seats.unwrap();
+        assert_eq!(seats.after, 4);
+        for m in &all[..10] {
+            hub.remove(&m.place);
+        }
+        spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let why = anyhow::anyhow!("invalid evidence head");
+        mend::mend(&own, &why, most).await.unwrap();
+        let want = holds.then_some(seats.made);
+        // The next repair, within the usual limit, finds the same.
+        for _ in 0..2 {
+            let h = load(&hub).await;
+            assert_eq!(h.missing(), missing, "{most}");
+            assert_eq!(h.head.facts, facts, "{most}");
+            assert_eq!(h.lost().unwrap().seats, want, "{most}");
+            spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        }
     }
 }

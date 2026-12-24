@@ -3,10 +3,14 @@
 //! the tester for the same work again, as `unrun` sets the waits and the
 //! tries, and then tells the controller once, as `report` does.
 //!
+//! A Ready that the builder refuses for the change itself goes back to its
+//! implementor (#4507, unbuilt.rs).
+//!
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
 //! two steps, or the same event again, starts nothing twice.
-use super::report::Halted;
+use super::report::{Decides, Halted};
+use super::unbuilt::{Back, Refused};
 use super::*;
 use crate::{
     again::{self, Later, RUN},
@@ -41,11 +45,22 @@ enum Next {
     Due(Time),
     /// It runs again, by our request or by another's.
     Runs,
-    /// The controller has it.
+    /// The controller has it, or the implementor its refusal.
     Told,
 }
 
 impl Rerun {
+    /// It as a Ready build that the builder refused.
+    fn refused(&self) -> Refused<'_> {
+        Refused {
+            worker: &self.worker,
+            build: &self.id,
+            trigger: self.trigger,
+            head: self.head.as_deref(),
+            reason: &self.reason,
+        }
+    }
+
     fn what(&self) -> &'static str {
         if self.test { "test run" } else { "build" }
     }
@@ -102,7 +117,7 @@ impl Rerun {
             ),
             said: vec![("reason".to_owned(), self.reason.clone())],
         };
-        Report::new(halted, to, tuning)
+        Report::new(halted, Decides::Control(to), tuning)
     }
 }
 
@@ -134,7 +149,7 @@ impl Dispatch {
             if r.id == work.id || r.trigger >= trigger {
                 return Ok(());
             }
-            // After the last word to the controller, only a hand began it.
+            // After the last word on it, only a hand began it.
             if !matches!(r.next, Next::Told) {
                 // It can end again before its late start was seen.
                 done = r.tries();
@@ -157,7 +172,24 @@ impl Dispatch {
             next: Next::Told,
             ask: work.ask,
         };
-        let why = if work.cause.as_deref() == Some("invalid-request") {
+        let invalid = work.cause.as_deref() == Some("invalid-request");
+        let mut in_a_row = None;
+        if invalid && work.ready {
+            let back = self.ready_back(hub, row, &rerun.refused()).await?;
+            match back {
+                Back::Kept => {
+                    row.reruns.push(rerun);
+                    return Ok(());
+                }
+                Back::Unbound => (),
+                Back::Again(times) => in_a_row = Some(times),
+            }
+        }
+        let why = if let Some(times) = in_a_row {
+            Err(format!(
+                "since the builder refused the change of its Ready, {times} times in a row"
+            ))
+        } else if invalid {
             // The same request would be refused again.
             Err("since its request is invalid".to_owned())
         } else if rerun.ask.is_none() {
@@ -197,6 +229,10 @@ impl Dispatch {
                 *rev = j.save(hub, Some(*rev)).await?;
             }
             return Ok(());
+        }
+        if self.landing.followed(&task.repo) {
+            // Kept in the row until the repository is served.
+            return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
             if let Some(later) = Box::pin(self.rerun(hub, j, rev, i)).await?

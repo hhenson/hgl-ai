@@ -193,6 +193,11 @@ type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 #[cfg(all(test, feature = "integration"))]
 type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
+/// Why nothing starts after a cap that ended without its result, and the way past that.
+/// The start of the tester looks again, and a start of the host ends every command.
+pub(crate) const RECOVERY: &str =
+    "cap recovery required: `hgl-ai restart HOST` of this tester's host clears that";
+
 /// The one profile that this unit asks cap for. `tests/cap.rs` asks the real cap for
 /// it (hgl-ai#3006).
 pub const PROFILE: &str = "test";
@@ -241,6 +246,8 @@ pub struct Survey {
     /// The roots of the records not proven empty: `None` where a record could not be
     /// read, whose roots are unknown.
     pub unproven: Vec<Option<Vec<String>>>,
+    /// The names of those records.
+    pub kept: Vec<String>,
     /// Records live processes hold (an outgoing builder's, hgl-ai#1122).
     pub live: usize,
 }
@@ -283,7 +290,7 @@ impl Launcher {
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
         if self.fenced() {
-            return Err(io::Error::other("cap recovery required"));
+            return Err(io::Error::other(RECOVERY));
         }
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
@@ -295,6 +302,7 @@ impl Launcher {
                     leader: None,
                 },
                 roots: roots.iter().map(|p| p.display().to_string()).collect(),
+                boot: hgl_ai_kit::way::boot_id(),
             })?;
             Some((held, r.method))
         } else {
@@ -331,8 +339,15 @@ impl Launcher {
         let mut s = Survey::default();
         for dead in r.records.dead()? {
             s.dead += 1;
+            if dead.past() {
+                dead.remove()?;
+                s.proven += 1;
+                continue;
+            }
+            let nonce = dead.nonce().to_owned();
             let Some(record) = dead.record.clone() else {
                 s.unproven.push(None);
+                s.kept.push(nonce);
                 continue;
             };
             match &record.container {
@@ -348,7 +363,11 @@ impl Launcher {
                             s.killed += 1;
                         }
                         // stderr holds this flock from before exec until cap exits.
-                        file.lock()?;
+                        if file.try_lock().is_err() {
+                            tracing::warn!(record = %nonce, "the start waits for the cap of a \
+                                former tester to end; `hgl-ai restart HOST` of this host ends it");
+                            file.lock()?;
+                        }
                         if record.container == Container::CapSetup {
                             // The supervisor exited without authorization to run
                             // the test. A setup refusal has no cap result line.
@@ -372,6 +391,7 @@ impl Launcher {
                         s.proven += 1;
                     } else {
                         s.unproven.push(Some(record.roots));
+                        s.kept.push(nonce);
                     }
                 }
                 Container::Session { sid: None, .. } => {
@@ -386,7 +406,10 @@ impl Launcher {
                     s.proven += 1;
                     dead.remove()?;
                 }
-                _ => s.unproven.push(Some(record.roots)),
+                _ => {
+                    s.unproven.push(Some(record.roots));
+                    s.kept.push(nonce);
+                }
             }
         }
         s.live = r.records.live()?;
@@ -682,7 +705,8 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(why) => {
+                    Some(Refused { why, absent }) => {
+                        r.absent = absent;
                         let why = crate::redact::single_line(&why, 240);
                         format!("test command could not start: {why}")
                     }
@@ -835,12 +859,19 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
         }
     }
 }
+/// Why the launcher ran no program to its end.
+#[derive(Clone)]
+struct Refused {
+    why: String,
+    /// `run` names what the pack does not have.
+    absent: bool,
+}
 #[derive(serde::Deserialize)]
 struct Outcome {
     #[serde(skip)]
     packed_exit: Option<i32>,
     #[serde(skip)]
-    packed_refused: Option<String>,
+    packed_refused: Option<Refused>,
     started: Option<bool>,
     method: Option<String>,
     local_oom: Option<bool>,
@@ -921,9 +952,14 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
-                    && let Some(why) = line.strip_prefix(packed::REFUSED.as_bytes())
+                    && let Some((why, absent)) = [(packed::REFUSED, false), (packed::ABSENT, true)]
+                        .into_iter()
+                        .find_map(|(mark, absent)| {
+                            Some((line.strip_prefix(mark.as_bytes())?, absent))
+                        })
                 {
-                    packed_refused = Some(String::from_utf8_lossy(why).into_owned());
+                    let why = String::from_utf8_lossy(why).into_owned();
+                    packed_refused = Some(Refused { why, absent });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
@@ -1356,9 +1392,20 @@ mod tests {
                     survey.unproven,
                     vec![Some(vec![dir.path().display().to_string()])]
                 );
+                assert_eq!(survey.kept.len(), 1);
                 assert!(launcher.start("step", &[]).is_err());
                 assert!(path.exists());
             }
+            // The host starts again, which no command outlives.
+            let json = path.with_extension("json");
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+            record["boot"] = "an earlier start".into();
+            std::fs::write(&json, record.to_string()).unwrap();
+            let survey = launcher.take_over().unwrap();
+            assert_eq!((survey.proven, survey.kept.len()), (1, 0));
+            assert!(!path.exists());
+            assert!(launcher.start("step", &[]).is_ok());
         }
     }
 

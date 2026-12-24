@@ -392,8 +392,9 @@ fn identity(place: &Place, dir: &Path, repo: u64) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let file = place.state.join(format!("{repo}.id"));
-    let seed = std::fs::read_to_string(&file)
-        .with_context(|| format!("repository {repo} has no receiver identity"))?;
+    let seed = std::fs::read_to_string(&file).with_context(|| {
+        format!("repository {repo} has no receiver identity: run `init {repo}`")
+    })?;
     let machine = std::fs::read_to_string("/etc/machine-id")?;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     let mut fs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -701,21 +702,46 @@ fn init(place: &Place, repo: u64) -> Result<()> {
 /// Give a restored repository another identity. Every attempt that names the old
 /// one is void, and the record of its refs starts again. A push that the hook
 /// has accepted can still commit, so it ends first.
-fn renew(place: &Place, repo: u64) -> Result<()> {
+fn renew(place: &Place, repo: u64, reason: &str) -> Result<()> {
     let file = place.state.join(format!("{repo}.id"));
     loop {
-        let record = record::Record::open(place, repo)?;
-        ensure!(file.is_file(), "repository {repo} has no identity to renew");
-        let Some((push, process)) = record.running()? else {
+        ensure!(
+            file.is_file(),
+            "repository {repo} has no identity to renew: run `init {repo}`"
+        );
+        let record = record::Record::open_to_renew(place, repo)?;
+        let Some((push, process)) = record.running(None)? else {
             replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
-            return record.forget();
+            let before = record.line()?;
+            record.forget()?;
+            let text = format!("repository {repo} was renewed: {reason}. Its record was {before}");
+            report::note(place, &text);
+            return Ok(());
         };
         // The push needs the record to say how it ended.
         drop(record);
-        eprintln!("waiting for push {push}: it was accepted and has not ended");
+        eprintln!(
+            "waiting for push {push}: it was accepted and has not ended. If it hangs, end that process"
+        );
         // An interrupted wait starts again.
         let _ = hold::ready([process.as_raw_fd()], None);
     }
+}
+
+/// What stalls repository `repo`, and the way past it. It changes nothing.
+fn tell_state(place: &Place, repo: u64) -> Result<()> {
+    let cfg = place.config()?;
+    let dir = facts::repository(&mut facts::Database::open(&cfg, "BEGIN")?, &cfg, repo)?;
+    let record = record::Record::open(place, repo)?;
+    let mut now = std::collections::BTreeMap::new();
+    for name in record.names() {
+        let ask = ["for-each-ref", "--format=%(objectname)", name];
+        let oid = output(facts::git_in(&dir).args(ask))?;
+        now.insert(name.clone(), oid.trim().to_owned());
+    }
+    let runs = record.running(None)?.map(|(push, _)| push);
+    println!("{}{}", record.places(&now), record.case(&now, runs));
+    Ok(())
 }
 
 /// `receive --config FILE --state DIR --push PID PHASE`, where PID is the Git
@@ -743,7 +769,21 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
     };
     match (phase.to_str(), rest) {
         (Some("init"), [repo]) => init(&place, repo.to_str().context("repository ID")?.parse()?),
-        (Some("renew"), [repo]) => renew(&place, repo.to_str().context("repository ID")?.parse()?),
+        (Some("state"), [repo]) => {
+            tell_state(&place, repo.to_str().context("repository ID")?.parse()?)
+        }
+        (Some("renew"), [repo, more @ ..]) => {
+            let reason = match more {
+                [] => "no reason given",
+                [flag, text] if *flag == "--reason" => text.to_str().context("the reason")?,
+                _ => bail!("usage: renew N [--reason TEXT]"),
+            };
+            renew(
+                &place,
+                repo.to_str().context("repository ID")?.parse()?,
+                reason,
+            )
+        }
         (Some("show"), []) => {
             println!("{}", serde_json::to_string_pretty(&place.config()?)?);
             // Apart from the settings, which a program may read.

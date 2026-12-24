@@ -136,6 +136,10 @@ pub trait Helper: Send + Sync {
     fn runs_here(&self) -> bool {
         true
     }
+    /// Remove what a roll of deploy itself noted at this path, also on the disk.
+    fn unmark(&self, marker: &Path) -> Result<()> {
+        crate::marker::remove(marker)
+    }
 }
 
 async fn invoke(

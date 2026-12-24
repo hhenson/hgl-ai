@@ -5,6 +5,8 @@ mod http;
 mod ready;
 #[path = "integration/receiver.rs"]
 mod receiver;
+#[path = "integration/turn.rs"]
+mod turn;
 
 use axum::{Router, routing::get};
 use futures::StreamExt;
@@ -15,7 +17,10 @@ use hgl_ai_kit::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{net::TcpListener, process::Command};
 
 /// The built command: `bin/hgl-ai-forge` beside the pack's `tests/`, else Cargo's. A
@@ -27,6 +32,22 @@ fn program() -> PathBuf {
         return dir.parent().unwrap().join("bin/hgl-ai-forge");
     }
     env!("CARGO_BIN_EXE_hgl-ai-forge").into()
+}
+
+/// A new file that only its owner reads.
+fn private(dir: &Path, name: &str, text: &str) -> PathBuf {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    path
 }
 
 async fn next(events: &mut Deliveries, kind: &str) -> Message {
@@ -112,6 +133,10 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .route(
             "/api/v1/repos/owner/demo/issues",
             get(move |uri: axum::http::Uri| async move {
+                // The full read of the copy of the texts.
+                if uri.query().is_some_and(|q| q.contains("state=all")) {
+                    return ([("x-total-count", "0")], "[]");
+                }
                 // An issue closes between pages on the first startup.
                 if first_list.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     return ([("x-total-count", "2")], r#"[{"number":11}]"#);
@@ -137,6 +162,15 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 }
                 item
             }),
+        );
+    let router = router
+        .route(
+            "/api/v1/repos/owner/demo",
+            get(|| async { json!({"private":true,"internal":false}).to_string() }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/issues/comments",
+            get(|| async { ([("x-total-count", "0")], "[]") }),
         );
     let router = router.route(
         "/api/v1/repos/owner/demo/issues/comments/4",
@@ -189,28 +223,19 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .unwrap();
     let url = format!("http://{addr}/hook");
     let dir = tempfile::tempdir().unwrap();
-    let private = |name: &str, text: &str| {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = dir.path().join(name);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
-        path
-    };
+    let private = |name: &str, text: &str| private(dir.path(), name, text);
     let settings = json!({"forge":{
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
         "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label","pull_request_review"],
         "ready":[{"repo":"demo","writer_id":7,"scope":[{"label":"ready","paths":["units/demo/"]}]}],
+        "find":{"dir":dir.path().join("copy"),"pace_ms":1},
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
+    let settings = json!({"hub":{"url":hub.url(),
+        "credential":private("operator",&hub.credential("operator").render())}});
+    let caller = private("caller.toml", &toml::to_string(&settings).unwrap());
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
     let repo = json!({"full_name":"owner/demo"});
@@ -288,6 +313,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             }
             ready::risk(&lander, first).await;
             ready::owner_review(&lander, &forge, first).await;
+            ready::write(&bridge, first).await;
             // The consumer gives the first decision. It has passed the second one, which
             // the start finds, and the first label is not written again.
             if first {
@@ -305,6 +331,20 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 .await
                 .unwrap();
             assert!(matches!(reply, hgl_ai_kit::Answer::Reply(_)));
+            // The same program is the command. What it finds depends on how far the copy is.
+            let search = Command::new(program())
+                .args(["issues", "find", "details", "--json"])
+                .env("HGL_AI_HOST_FILE", &caller)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(search.status.success(), "{search:?}");
+            let found: Value = serde_json::from_slice(&search.stdout).unwrap();
+            assert!(
+                found["issues"].is_array() && found["as_of"].is_string(),
+                "{found}"
+            );
             if !first {
                 let changed = json!({"repository":repo,"action":"edited","issue":issue,"comment":{"id":4,"body":"two","updated_at":date}});
                 assert_eq!(

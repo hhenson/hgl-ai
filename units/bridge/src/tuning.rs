@@ -61,20 +61,27 @@ pub struct Tuning {
     /// How long the volumes that the host file names may take to state their room,
     /// and at most `load_every_s`.
     pub volume_wait_s: u32,
+    /// How long a seat waits for the report of a debugger or a test writer that
+    /// it asked for. Then it is told that none came, and goes on.
+    pub helper_report_s: u32,
+    /// How long `hgl-ai tree` may take for an override of the operator's.
+    pub tree_limit_s: u32,
 }
+
+const HOUR_S: u32 = 3600;
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             close_again_s: 30,
-            debt_retry_s: 3600,
+            debt_retry_s: HOUR_S,
             quiet_beats: 10,
             late_note_s: 30,
             hub_retry_s: 2,
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
-            usage_age_s: 3600,
+            usage_age_s: HOUR_S,
             held_notes: 64,
             return_after_s: 1,
             load_every_s: 30,
@@ -84,12 +91,14 @@ impl Default for Tuning {
             hub_store_wait_s: 5,
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
+            helper_report_s: HOUR_S,
+            tree_limit_s: 600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 18] {
+    fn rows(&self) -> [(&'static str, u32); 20] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -109,6 +118,8 @@ impl Tuning {
             ("hub_store_wait_s", self.hub_store_wait_s),
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
             ("volume_wait_s", self.volume_wait_s),
+            ("helper_report_s", self.helper_report_s),
+            ("tree_limit_s", self.tree_limit_s),
         ]
     }
 
@@ -282,6 +293,8 @@ mod tests {
             "hub_store_wait_s=0",
             "hub_store_answer_bytes=0",
             "volume_wait_s=0",
+            "helper_report_s=0",
+            "tree_limit_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

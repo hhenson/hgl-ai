@@ -3,10 +3,11 @@
 //! the scheduler and bridge played from the contracts.
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Draft, Hub, UtcClock,
+    Answer, Draft, Hub, Reply, State, UtcClock,
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
+        relay::PlayedRelay,
     },
 };
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ use std::{
     sync::Arc,
 };
 
+#[path = "support/fault.rs"]
+mod fault;
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
@@ -191,6 +194,89 @@ async fn operator_can_replace_settled_legacy_review_after_startup() {
         base.to_string(),
     ];
     assert!(run(&reader, &history, None).await.is_err());
+    running.stop().await.unwrap();
+}
+
+/// One call fails at each durable write of a request, before or after it took
+/// effect, and the first ask still gets what was done.
+#[tokio::test]
+async fn a_failed_write_is_no_refusal_and_is_done_once() {
+    use hgl_ai_rules::{RULES, command::run, runbook::revision_key, start};
+    const JOURNAL: &str = "doc.rules.journal";
+    const RECEIPT: &str = "doc.rules.request.";
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["rules", "operator"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let hub = fault::FailOnce::new(Arc::new(writer));
+    let running = start(hub.clone()).await.unwrap();
+    let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let mut documents = operator.doc_watch(RULES).await.unwrap();
+    let mut events = operator
+        .consume("rules-faults", &["evt.rules.changed".into()])
+        .await
+        .unwrap();
+    // The document and the event that start wrote.
+    let mut revision = documents.next().await.unwrap().unwrap().revision;
+    let first = events.next().await.unwrap().unwrap();
+    assert_eq!(first.message.as_ref().unwrap().body["revision"], revision.0);
+    first.ack().await.unwrap();
+    let archive = revision_key(0);
+    let archive = archive.strip_suffix('0').unwrap();
+    let changed = [
+        (JOURNAL, 0),
+        (RULES, 0),
+        (archive, 0),
+        ("evt.rules.changed", 0),
+        (RECEIPT, 0),
+        (JOURNAL, 1),
+    ];
+    let unchanged = [(JOURNAL, 0), (RECEIPT, 0), (JOURNAL, 1)];
+    let faults = changed
+        .iter()
+        .map(|fault| (fault, true))
+        .chain(unchanged.iter().map(|fault| (fault, false)));
+    let mut value = 1;
+    let mut made = 1;
+    let mut asked = 0;
+    for (&(point, skip), changes) in faults {
+        for lands in [false, true] {
+            let case = format!("{point} after {skip}, lands: {lands}, changes: {changes}");
+            if changes {
+                value += 1;
+            }
+            let body = json!({"key":"tasks_in_hand","value":value,"by":"op","reason":case});
+            asked += 1;
+            let ask = Draft::new("req.rules.set", body).id(format!("fault-{asked}"));
+            let until = operator.clock().now() + chrono::Duration::minutes(2);
+            hub.arm(point, skip, lands);
+            let Answer::Reply(answer) = operator.request(ask, until).await.unwrap() else {
+                panic!("no answer: {case}");
+            };
+            assert!(hub.fired(), "{case}");
+            let (_, reply) = Reply::of(&answer.body).unwrap();
+            assert_eq!(reply.state, State::Done, "{case}: {reply:?}");
+            let result = reply.value.unwrap();
+            if changes {
+                // The next revision and the next event are this change's: none came twice.
+                let doc = documents.next().await.unwrap().unwrap();
+                assert_eq!(doc.value["tasks_in_hand"], value, "{case}");
+                assert!(doc.revision > revision, "{case}");
+                revision = doc.revision;
+                let event = events.next().await.unwrap().unwrap();
+                let body = event.message.as_ref().unwrap().body.clone();
+                assert_eq!(body["revision"], revision.0, "{case}");
+                assert_eq!(body["reason"], case);
+                event.ack().await.unwrap();
+                made += 1;
+            }
+            let state = if changes { "changed" } else { "unchanged" };
+            assert_eq!(result, json!({"state":state,"revision":revision}), "{case}");
+            let log = run(&operator, &["rules".into(), "log".into()], None).await;
+            assert_eq!(log.unwrap().value.as_array().unwrap().len(), made, "{case}");
+        }
+    }
+    let last = operator.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(last.revision, revision);
     running.stop().await.unwrap();
 }
 
@@ -477,6 +563,60 @@ async fn hold_commands_and_review_history() {
             .await
             .is_err()
     );
+}
+
+/// The program in a turn has the relay alone: no host file and no credential.
+#[tokio::test]
+async fn a_command_in_a_turn_goes_by_the_relay_and_serve_does_not() {
+    let live = LaidOut::start(&layout(), &["rules", "bridge.host-a"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let service = hgl_ai_rules::start(Arc::new(writer)).await.unwrap();
+    let bridge = live
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let sends = [("req.rules.set", 1)];
+    let relay = PlayedRelay::serve(Arc::new(bridge), "control", "controller", &sends)
+        .await
+        .unwrap();
+    let dir = OwnedDir::new("rules-turn").unwrap();
+    let run = async |args: &[&str]| {
+        let mut cmd = Command::new(program());
+        cmd.env("HGL_AI_HOST_FILE", dir.path().join("none"))
+            .envs(relay.env())
+            .arg("--json")
+            .args(args);
+        // The relay is served on this test's own thread.
+        tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap()
+    };
+    let value = async |args: &[&str]| -> Value {
+        let out = run(args).await;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let first = value(&["rules", "show"]).await["revision"].to_string();
+    let cap = ["rules", "set", "tasks_in_hand", "7", "--reason", "busy"];
+    value(&cap).await;
+    let set = ["hold", "set", "--all", "--reason", "disk", "--by", "owner"];
+    let hold = value(&set).await;
+    assert_eq!(hold["by"], "control");
+    assert_eq!(value(&["hold", "list"]).await["holds"], json!([hold]));
+    assert_eq!(value(&["hold", "clear", "1"]).await, json!([hold]));
+    value(&["rules", "revert", &first, "--reason", "calm"]).await;
+    let log = value(&["rules", "log"]).await;
+    let log = log.as_array().unwrap();
+    assert!(log.len() >= 4, "{log:?}");
+    assert!(log[log.len() - 4..].iter().all(|e| e["by"] == "control"));
+
+    // The service asks for its own settings, and gives the relay nothing.
+    let before = relay.exchanges().len();
+    let out = run(&["serve"]).await;
+    assert!(!out.status.success());
+    assert_eq!(relay.exchanges().len(), before);
+    service.stop().await.unwrap();
 }
 
 // Public contracts only, under the consuming unit's own identity.

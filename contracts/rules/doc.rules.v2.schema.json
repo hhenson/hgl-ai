@@ -1130,16 +1130,34 @@
         },
         "step_peak_margin_percent": {
           "type": "object",
-          "description": "Added to the highest recent peak of a step to give what it asks for.",
+          "description": "Added to the highest recent peak of a step to give what it reserves, in percent of the peak.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
             "maximum": 4294967295
           }
         },
+        "step_peak_margin_mib": {
+          "type": "object",
+          "description": "Added (hgl-ai#4474): the least that is added to that peak, in MiB.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1048576
+          }
+        },
+        "step_unmeasured_gib": {
+          "type": "object",
+          "description": "Added (hgl-ai#4474): what a step without a measured run reserves where its recipe sets no `memcap_gb`, in GiB. At most the limit of such a step. Never off.",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          }
+        },
         "step_peak_runs": {
           "type": "object",
-          "description": "The passing runs whose peaks count as recent. 0: a step asks for its cap.",
+          "description": "The measured runs, passed or failed, whose peaks count as recent. 0: a step reserves as before its first measured run.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,
@@ -1148,7 +1166,7 @@
         },
         "step_peaks_kept": {
           "type": "object",
-          "description": "The passing runs whose peaks are kept for each step, never fewer than `step_peak_runs`.",
+          "description": "The measured runs, passed or failed, whose peaks are kept for each step, never fewer than `step_peak_runs`.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0,

@@ -86,7 +86,7 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
         let (built, server) = pack_with(&p, own).await;
         let h = p.connect("tester");
-        let cfg = json!({"host":"test-a","root":dir.path(),"contracts":e.roots()[0]});
+        let cfg = json!({"host":"test-a","root":dir.path()});
         let cfg = serde_json::from_value(cfg).unwrap();
         let (signal, signals) = futures::channel::mpsc::unbounded();
         let served = tokio::spawn(crate::cli::serve(h.clone(), cfg, signals));

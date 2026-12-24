@@ -1,0 +1,364 @@
+//! A review that only an account's limit or allowance holds up is a wait. It
+//! is asked for once when either ends, and is no question to the owner (#4138).
+use super::quota::{add_account, binds, reading, resets, waiting};
+use super::*;
+use crate::review::routing::landing::{give, keeps_contracts};
+use crate::review::routing::sendbacks::{pin_update, started};
+
+const OTHER: &str = "doc.bridge.seat.worker.review.demo.77";
+
+/// A Ready at HEAD whose review needs codex-b, under these rules. With `full`,
+/// the reviewer of demo#77 has that account's one place.
+async fn asking(full: bool, edit: impl FnOnce(&mut Value)) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        if full {
+            r["accounts"]["codex-b"]["workers"] = json!(1);
+        }
+        edit(r);
+    })
+    .await;
+    if full {
+        let doc = json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
+            "repo":"demo","issue":77,
+            "bindings":[{"number":1,"model":NEON,"account":"codex-b","host":"host-b"}]});
+        let bridge = p.connect("bridge.host-b");
+        bridge.doc_create(OTHER, doc).await.unwrap();
+    }
+    upgrade(&p, 20);
+    let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+    (p, unit, ctx, m)
+}
+
+fn placed(p: &Player, id: &str, mut m: Message) -> Message {
+    m.env.id = id.into();
+    inject(p, &mut m);
+    m
+}
+
+/// The reviews that wait, by their decisions.
+fn parks(p: &Player) -> Vec<Message> {
+    let mut said = decisions(p, "park");
+    said.retain(|m| m.body.get("for").is_some());
+    said
+}
+
+/// One wait for this word, and nothing else, however often the event comes.
+async fn waits(p: &Player, ctx: &Ctx, m: &Message, word: &str) {
+    for _ in 0..2 {
+        give(ctx, m).await;
+        let said = parks(p);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].body["for"], word);
+        // State passes over a decision that is not applied.
+        assert_eq!(said[0].body["state"], "applied");
+        assert_eq!(said[0].body["to"], Value::Null);
+        assert!(decisions(p, "escalate").is_empty());
+        assert_eq!((binds(p).len(), asks(p).len()), (0, 0));
+    }
+}
+
+/// This event gives the one review to the account, and its replay no second.
+async fn asks_once(p: &Player, ctx: &Ctx, events: [&Message; 2], account: &str) {
+    for m in [events[1], events[1], events[0]] {
+        give(ctx, m).await;
+        let bound = binds(p);
+        assert_eq!((bound.len(), asks(p).len()), (1, 1));
+        assert_eq!(bound[0].body["account"], account);
+    }
+    let reviews = decisions(p, "review");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].body["supersedes"], parks(p)[0].env.id);
+    assert!(decisions(p, "escalate").is_empty());
+    assert_eq!(waiting(ctx).await, 0);
+}
+
+/// The other task ends, and its reviewer with it.
+fn ended(p: &Player) -> Message {
+    let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
+    let about = m.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    about.issue = Some(77);
+    placed(p, "landed-77", m)
+}
+
+#[tokio::test]
+async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_ends() {
+    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "room").await;
+    let end = ended(&p);
+    asks_once(&p, &ctx, [&m, &end], "codex-b").await;
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_review_with_a_full_account_is_asked_for_when_the_worker_there_moves() {
+    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "room").await;
+    revise(&p, "bridge.host-b", OTHER, |d| {
+        let next = json!({"number":2,"model":"claude-opus-5-5","account":"claude-b",
+            "host":"host-b"});
+        d["bindings"].as_array_mut().unwrap().push(next);
+    })
+    .await;
+    // The example is the second binding, on claude-b.
+    let mut moved = event("bridge/evt.bridge.seat.v1.examples/ok/bound", 0);
+    moved.body["seat"]["role"] = json!("review");
+    moved.body["seat"]["issue"] = json!(77);
+    moved.body["task"]["issue"] = json!(77);
+    moved.body["role"] = json!("reviewer");
+    let moved = placed(&p, "moved-77", moved);
+    asks_once(&p, &ctx, [&m, &moved], "codex-b").await;
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// Offer the reviews to codex-c as well.
+fn also_codex_c(r: &mut Value) {
+    for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
+        offer["accounts"] = json!(["codex-b", "codex-c"]);
+    }
+}
+
+#[tokio::test]
+async fn a_review_with_a_full_account_goes_to_one_that_the_rules_add() {
+    let (mut p, unit, ctx, m) = asking(true, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    waits(&p, &ctx, &m, "room").await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", also_codex_c).await;
+    let added = placed(&p, "rules-1", changed(0));
+    asks_once(&p, &ctx, [&m, &added], "codex-c").await;
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The spent account is the only one, or stands beside a full one.
+#[tokio::test]
+async fn a_reading_that_shows_room_asks_for_the_review_that_waits() {
+    for full in [false, true] {
+        let (mut p, unit, ctx, m) = asking(full, |_| ()).await;
+        let (account, word) = if full {
+            add_account(&p, &ctx, "codex-b", "codex-c").await;
+            revise(&p, "rules", "doc.rules.rules", also_codex_c).await;
+            ("codex-c", "room")
+        } else {
+            ("codex-b", "allowance")
+        };
+        let (key, _) = reading(&ctx, account).await;
+        revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+        let answering = p.answer_requests(&unit).await;
+        waits(&p, &ctx, &m, word).await;
+        assert_eq!(waiting(&ctx).await, 1);
+        assert!(resets(&p, &ctx).await.is_empty());
+        revise(&p, "usage", &key, |r| {
+            r.as_object_mut().unwrap().remove("limit_reached");
+        })
+        .await;
+        let reset = resets(&p, &ctx).await;
+        assert_eq!(reset.len(), 1, "{full}");
+        asks_once(&p, &ctx, [&m, &reset[0]], account).await;
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_limit_that_gives_a_review_no_place_is_still_for_the_owner() {
+    let none = |r: &mut Value| r["accounts"]["codex-b"]["workers"] = json!(0);
+    let (p, unit, ctx, m) = asking(false, none).await;
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!(decisions(&p, "escalate").len(), 1);
+        assert!(parks(&p).is_empty());
+        assert_eq!((binds(&p).len(), waiting(&ctx).await), (0, 0));
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The one place is taken by the task's own first reviewer, which keeps it
+/// until the task ends. No end of another task helps the last review.
+#[tokio::test]
+async fn a_limit_too_small_for_the_tasks_own_reviews_is_for_the_owner() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+    })
+    .await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &placed(&p, "ready-1", ready(0, HEAD, Some(40)))).await;
+    let first = asks(&p).pop().unwrap();
+    seated(&p, &first).await;
+    let clean = placed(&p, "clean-1", receipt(&first, 0, NEON, "clean"));
+    for _ in 0..2 {
+        give(&ctx, &clean).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(decisions(&p, "escalate").len(), 1);
+        assert!(parks(&p).is_empty());
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The policy's first stage takes no CARBON, so only codex-b can have it. The
+/// last review then has no place while the task goes on.
+#[tokio::test]
+async fn a_first_review_that_takes_the_last_ones_only_place_is_for_the_owner() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    add_account(&p, &ctx, "codex-b", "codex-c").await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["accounts"]["codex-b"]["workers"] = json!(1);
+        for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
+            if offer["model"] == CARBON {
+                offer["accounts"] = json!(["codex-c"]);
+            }
+        }
+        r["mix"][1]["models"] = json!([{"model":CARBON,"accounts":["codex-b"]}]);
+    })
+    .await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1);
+        let why = said[0].body["reason"].as_str().unwrap();
+        assert!(why.contains("no landing order"), "{why}");
+        assert!(parks(&p).is_empty());
+        assert_eq!((binds(&p).len(), waiting(&ctx).await), (0, 0));
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// A failed pin update needs an implementor on claude-a, which is full or
+/// spent. The end of the worker there, or a reading, starts it once.
+#[tokio::test]
+async fn a_takeover_that_waits_for_an_account_starts_once_when_it_has_room() {
+    for full in [true, false] {
+        let (mut p, unit, ctx, _) = pin_update(1).await;
+        let (key, _) = reading(&ctx, "claude-a").await;
+        if full {
+            // Two control seats have the other places.
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["accounts"]["claude-a"]["workers"] = json!(3);
+            })
+            .await;
+            let doc = json!({"seat":{"kind":"worker","role":"review","repo":"demo","issue":77},
+                "repo":"demo","issue":77,
+                "bindings":[{"number":1,"model":NEON,"account":"claude-a","host":"host-a"}]});
+            let bridge = p.connect("bridge.host-a");
+            bridge.doc_create(OTHER, doc).await.unwrap();
+        } else {
+            revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+        }
+        upgrade(&p, 20);
+        let answering = p.answer_requests(&unit).await;
+        let m = placed(&p, "ready-1", ready(0, HEAD, Some(40)));
+        waits(&p, &ctx, &m, if full { "room" } else { "allowance" }).await;
+        let parked = parks(&p).remove(0);
+        assert_eq!(parked.body["rule"], "gate-failed");
+        assert!(all(&p, "note.sendback").is_empty());
+        let next = if full {
+            let mut end = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+            end.env.about.as_mut().unwrap().repo = Some("demo".into());
+            end.body = json!({"kind":"issue-closed","number":77,
+                "closed_at":"2026-12-20T09:00:00Z"});
+            placed(&p, "closed-77", end)
+        } else {
+            assert_eq!(waiting(&ctx).await, 1);
+            assert!(resets(&p, &ctx).await.is_empty());
+            revise(&p, "usage", &key, |r| {
+                r.as_object_mut().unwrap().remove("limit_reached");
+            })
+            .await;
+            let mut reset = resets(&p, &ctx).await;
+            assert_eq!(reset.len(), 1);
+            reset.remove(0)
+        };
+        for m in [&next, &next, &m] {
+            give(&ctx, m).await;
+            started(&p).await;
+        }
+        let back = decisions(&p, "sendback").remove(0);
+        assert_eq!(back.body["supersedes"], parked.env.id);
+        assert!(decisions(&p, "escalate").is_empty());
+        assert_eq!(waiting(&ctx).await, 0);
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_restart_at_any_write_loses_no_wait_and_asks_once() {
+    for (at_end, point, after) in [
+        (false, "doc.coordinator.pool", 0),
+        (false, "doc.coordinator.pool", 1),
+        (false, "evt.coordinator.decision", 0),
+        (false, "evt.coordinator.decision", 1),
+        (true, "doc.coordinator.pool", 0),
+        (true, "doc.coordinator.pool", 1),
+        (true, "evt.coordinator.decision", 0),
+        (true, "review-inbox", 0),
+        (true, "review-inbox-ack", 0),
+    ] {
+        let (p, unit, ctx, m) = asking(true, |_| ()).await;
+        let answering = p.answer_requests(&unit).await;
+        if !at_end {
+            stopped(&p, &ctx, &m, point, after).await;
+        }
+        waits(&p, &ctx, &m, "room").await;
+        let end = ended(&p);
+        if at_end {
+            stopped(&p, &ctx, &end, point, after).await;
+        }
+        for m in [&end, &end, &m] {
+            give(&ctx, m).await;
+        }
+        let at = format!("{at_end} {point} {after}");
+        assert_eq!(asks(&p).len(), 1, "{at}");
+        assert_eq!(
+            (parks(&p).len(), decisions(&p, "review").len()),
+            (1, 1),
+            "{at}"
+        );
+        // A try again asks for the same binding by the same step.
+        let bound = binds(&p);
+        assert!(bound.iter().all(|b| b.body == bound[0].body), "{at}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The document of the change's own worker holds its review back. That of
+/// another task in hand does not (#4394).
+#[tokio::test]
+async fn a_bad_seat_document_holds_back_the_review_of_its_own_task_alone() {
+    let (p, unit, ctx, m) = asking(false, |_| ()).await;
+    let answering = p.answer_requests(&unit).await;
+    implementor(&p, 77).await;
+    let other = "doc.bridge.seat.worker.impl.demo.77";
+    revise(&p, "bridge.host-a", other, |d| d["turns"] = json!("none")).await;
+    let own = "doc.bridge.seat.worker.impl.demo.12";
+    revise(&p, "bridge.host-a", own, |d| d["turns"] = json!("none")).await;
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (0, 0));
+    }
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.contains(&format!("demo#12: {own}")), "{detail}");
+
+    // The other one stays as it is.
+    revise(&p, "bridge.host-a", own, |d| d["turns"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    for _ in 0..2 {
+        give(&ctx, &due).await;
+        assert_eq!(asks(&p).len(), 1);
+    }
+    assert!(answering.findings().is_empty());
+}

@@ -5,14 +5,30 @@ use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// The id of the event of a merge, whoever made it.
+pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{repo}\0{pr}\0{merge}")));
+    format!("merged-{}", &digest[..24])
+}
+
 impl Record {
     pub fn landed_id(&self) -> String {
-        let key = format!("{}\0{}\0{}", self.ask.repo, self.ask.pr, self.staged.merge);
-        let digest = format!("{:x}", Sha256::digest(key));
-        format!("merged-{}", &digest[..24])
+        landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
+        if let Some(over) = &self.over {
+            return self.stated(json!({
+                "units":over.units,
+                "mark":"override",
+                "override":{
+                    "request":self.ask.request,
+                    "by":over.by,
+                    "reason":over.reason,
+                    "unmet":over.unmet
+                }
+            }));
+        }
         let review = self.landed_review()?;
         let platforms = &self.unit.platforms;
         ensure!(
@@ -30,19 +46,21 @@ impl Record {
             .into_iter()
             .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
-        let s = &self.staged;
-        let mut body = json!({
-            "merge": {
-                "merge_commit":s.merge,
-                "resulting_main":s.merge,
-                "previous_main":s.main
-            },
-            "units":deployed,
-            "mark":"rules"
-        });
+        let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
             body["review"] = review;
         }
+        self.stated(body)
+    }
+
+    /// The event with this body, and the merge.
+    fn stated(&self, mut body: Value) -> Result<Draft> {
+        let s = &self.staged;
+        body["merge"] = json!({
+            "merge_commit":s.merge,
+            "resulting_main":s.merge,
+            "previous_main":s.main
+        });
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -91,6 +109,56 @@ mod tests {
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    /// The record of a request with a repository and an ID of the greatest length.
+    #[test]
+    fn the_command_past_an_attempt_stays_whole_in_a_status_line() {
+        let ask = LandAsk {
+            repo: "r".repeat(100),
+            pr: 1_234_567,
+            head: "a".repeat(40),
+            issue: None,
+            asked_at: Time::UNIX_EPOCH,
+            request: "i".repeat(160),
+            revision: 12_345,
+            under_way: true,
+        };
+        let id = "0123456789abcdef".repeat(2);
+        let record = Record {
+            nonce: id.clone(),
+            ask,
+            staged: Staged {
+                pr: 1_234_567,
+                main: "b".repeat(40),
+                head: "a".repeat(40),
+                tree: "c".repeat(40),
+                merge: "d".repeat(40),
+            },
+            primary: id.clone(),
+            mark: "e".repeat(40),
+            state: State::Landed,
+            unit: GateUnit {
+                unit: "tree".into(),
+                platforms: Vec::new(),
+            },
+            proofs: Vec::new(),
+            read: None,
+            over: None,
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Waived { tier: 1 },
+            },
+        };
+        for why in ["no answer", &"a long reason ".repeat(60)] {
+            let said = record.stuck(why, &id).to_string();
+            assert!(said.len() <= crate::standing::LINE, "{said}");
+            assert!(said.starts_with(&why[..9]), "{said}");
+            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            assert!(said.ends_with(&end), "{said}");
+            // The command shows it whole too.
+            assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
+        }
+    }
 
     #[test]
     fn original_receipts_match_the_two_stage_contract() -> Result<()> {
@@ -145,6 +213,7 @@ mod tests {
             },
             proofs: Vec::new(),
             read: None,
+            over: None,
             review: Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
@@ -211,6 +280,22 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
+        // An override has its own mark and record, and no review.
+        let mut forced = record.clone();
+        let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});
+        forced.proofs = Vec::new();
+        forced.over = Some(crate::journal::Over {
+            by: "operator".into(),
+            reason: "the builder is down".into(),
+            unmet: vec![line.clone()],
+            units: vec![],
+        });
+        forced.validate("demo")?;
+        let body = forced.landed()?.body;
+        assert_eq!(body["mark"], "override");
+        assert_eq!(body["override"]["request"], "land");
+        assert_eq!(body["override"]["unmet"], json!([line]));
+        assert!(body.get("review").is_none());
         record.review = judged.clone().waived(0);
         assert!(record.validate("demo").is_err());
         for revision in [None, Some(0)] {

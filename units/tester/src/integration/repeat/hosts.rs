@@ -61,8 +61,6 @@ impl Fleet {
     }
 
     fn worker(dir: &Path, host: &str, runs: &[(&str, Peer); 2]) -> Worker {
-        let contracts = dir.join("contracts");
-        Examples::write(&contracts);
         let peers: serde_json::Map<_, _> = runs
             .iter()
             .filter(|(name, _)| *name != host)
@@ -71,7 +69,7 @@ impl Fleet {
                 ((*name).to_owned(), row)
             })
             .collect();
-        let cfg = json!({"host":host,"root":dir,"contracts":contracts,"peers":peers});
+        let cfg = json!({"host":host,"root":dir,"peers":peers});
         let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
         lane.here = runs
             .iter()
@@ -335,6 +333,61 @@ async fn a_run_that_was_saved_before_a_stop_waits_for_its_owner() {
     for service in [here, there] {
         service.stop().await.unwrap();
     }
+    f.stop(sites).await;
+}
+
+/// hgl-ai#4311: the tester that has the run is taken out of the settings and does not
+/// come back. The other one ends its run, and `again` places it anew.
+#[tokio::test]
+async fn a_run_of_a_tester_that_is_gone_is_ended_and_runs_at_another() {
+    let mut f = Fleet::new().await;
+    let mut sites = f.sites(&Peer::here());
+    let place = f.p.give_raw(BUILT, &f.built).unwrap();
+    let cut = cut::Cut::new(sites[1].h.clone());
+    let held = cut.hold_create_reply(TESTED);
+    sites[1].w.start(cut.clone()).await.unwrap();
+    let mut writes = sites[1].h.doc_watch(TESTED).await.unwrap();
+    let stopped = serve(cut.clone(), &f.e, &sites[1].w).await;
+    assert_eq!(writes.next().await.unwrap().unwrap().value["host"], THERE);
+    assert!(stopped.stop_unless(std::future::ready(())).await.is_none());
+    drop(held);
+    sites[1].w.shutdown().await;
+    // Its sign of life is too old by then.
+    f.p.clock.advance(chrono::Duration::hours(3));
+
+    // The settings of the other one name no peer any more.
+    let only = [(HERE, Peer::here()), (HERE, Peer::here())];
+    sites[0].w = Fleet::worker(sites[0].dir.path(), HERE, &only);
+    let mut here = f.serve(&sites[0]).await;
+    handled(&mut here, &place).await;
+    sites[0].w.drained().await;
+    assert_eq!(f.run(TESTED).await["status"], "queued");
+
+    let id = TESTED.strip_prefix("doc.tester.run.").unwrap();
+    let mut ov = fixture(&f.p, "override.tester.v2", "end.json");
+    ov["env"]["host"] = HERE.into();
+    ov["env"]["until"] = "20270101T000000Z".into();
+    ov["body"]["item"]["id"] = id.into();
+    let reply = ask(&mut f.p, &mut here, "override.tester.v2", &ov).await;
+    assert_eq!(reply, Reply::done());
+    let ended = f.run(TESTED).await;
+    assert_eq!(
+        (&ended["status"], &ended["host"]),
+        (&json!("not-run"), &json!(THERE))
+    );
+    assert_eq!(events(&f.p, "evt.tester.not_run").len(), 1);
+
+    let mut again = fixture(&f.p, "req.tester.again.v1", "coordinator.json");
+    again["env"]["until"] = "20270101T000000Z".into();
+    again["body"]["id"] = id.into();
+    let reply = ask(&mut f.p, &mut here, "req.tester.again.v1", &again).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    sites[0].w.drained().await;
+    let verdicts = events(&f.p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].env.sender, "tester.test-a");
+    assert_eq!(verdicts[0].body["status"], "pass");
+    here.stop().await.unwrap();
     f.stop(sites).await;
 }
 

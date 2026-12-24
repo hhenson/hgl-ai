@@ -8,11 +8,12 @@ use crate::{
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
+    follow,
     git::full_head,
     history, plan,
     required::Source,
     review_facts::MainFact,
-    review_judge::{Judgement, Limits, Outcome, judge_early},
+    review_judge::{Judgement, Limits, Outcome, judge_early, judge_with},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -51,6 +52,9 @@ pub struct Asked {
     pub issues: Vec<u64>,
     /// Evidence for this visit is stored after this EVT place.
     pub after: u64,
+    /// The first EVT place proved to be of this visit, or 0 if the lander saw
+    /// no other visit before.
+    pub began: u64,
 }
 
 /// A bound place as the hub gave it, before what it holds was read.
@@ -451,7 +455,12 @@ impl Gate<'_> {
         };
         st.take(4, require_clear_threads(target, &originals));
         let seen = st.take(1, crate::tier::from_originals(target, &originals));
-        let settings = st.take(5, self.read_settings());
+        let settings = self.read_settings().and_then(|read| {
+            // Its line can have been set since the round began.
+            ensure!(!follow::is_followed(&read.1, target.repo), follow::REFUSED);
+            Ok(read)
+        });
+        let settings = st.take(5, settings);
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
@@ -463,7 +472,8 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        let after = seen.after.max(self.asked.map_or(0, |a| a.after));
+        let present = contract_read::Present::of(&seen, self.asked.ok());
+        let after = present.after;
         let read = risk::Read {
             events: self.events,
             issues: self.issues,
@@ -478,19 +488,9 @@ impl Gate<'_> {
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
         let policy = PolicyDoc::read(hub, &self.limits).await;
-        let writer_family = policy
-            .as_ref()
-            .is_ok_and(PolicyDoc::may_count_writer_family);
+        let rules = policy.as_ref().map_err(String::as_str);
         let facts = self
-            .facts(
-                remote,
-                target,
-                names,
-                &originals,
-                after,
-                &file,
-                writer_family,
-            )
+            .facts(remote, target, names, &originals, after, &file, rules)
             .await;
         let mut facts = match facts {
             Ok(facts) => Some(facts),
@@ -507,8 +507,11 @@ impl Gate<'_> {
         // another line for a missing review or sign-off.
         let read = match self.unit {
             plan::CONTRACTS => {
+                // By the rules read above, at each check: they can name another
+                // designer while the gate runs.
+                let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, after, |who, seq| {
+                    contract_read::check(target, &originals, present, designer, |who, seq| {
                         (self.revoked)(who, seq) || listed(who, seq)
                     })
                 });
@@ -517,7 +520,7 @@ impl Gate<'_> {
             _ => None,
         };
         if let (Some(facts), Some(read)) = (&mut facts, &read) {
-            facts.early = contract_read::early(&originals, after, read, &facts.receipts);
+            facts.early = contract_read::early(target, &originals, after, read, &facts.receipts);
         }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {
@@ -535,7 +538,6 @@ impl Gate<'_> {
         };
         let mut review = None;
         if let Some(facts) = &facts {
-            let rules = policy.as_ref().map_err(String::as_str);
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
             let judged = names.map(|_| judged(rules, facts, &self.limits));
@@ -675,9 +677,9 @@ impl Gate<'_> {
         Ok((text, file))
     }
 
-    /// `writer_family`: whether the policy can count a review by a family that wrote
-    /// the change. If not, such a review must not cause a Git read: what it names
-    /// could stop a landing that needs nothing of it.
+    /// A review by a family that wrote the change causes a Git read only if a stage of
+    /// the rule for this change could use it: what it names could stop a landing that
+    /// needs nothing of it (#3512). Without `names` no rule is judged.
     #[allow(clippy::too_many_arguments)]
     async fn facts<'a>(
         &self,
@@ -687,7 +689,7 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
-        writer_family: bool,
+        policy: Result<&PolicyDoc, &str>,
     ) -> Result<Checked<'a>> {
         let broken = |at: String| anyhow::Error::new(Broken(at));
         let chain = Writers::trace(&target, originals).map_err(broken)?;
@@ -713,9 +715,43 @@ impl Gate<'_> {
             (self.revoked)(sender, seq) || listed(sender, seq)
         })
         .map_err(anyhow::Error::msg)?;
+        let mut mains = BTreeMap::new();
+        let build = |on_main: &BTreeSet<&str>, mains: &BTreeMap<&str, MainFact>| {
+            Checked::from_originals(
+                target,
+                names.unwrap_or_default(),
+                writers.clone(),
+                reviews.clone(),
+                |s| on_main.contains(s),
+                |s| {
+                    mains
+                        .get(s)
+                        .cloned()
+                        .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
+                },
+            )
+        };
+        // First the others: a stage can exclude the families that signed off.
+        let others = reviews.eligible.iter();
+        let others = others.filter(|r| !r.by_writer_family(&writers));
+        prove_ancestors(
+            remote,
+            target.main,
+            others.filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
+        let early = build(&on_main, &mains);
+        let rule = names.map(|_| judge_with(policy, &early.change, &[], &self.limits));
+        let usable = |old_main| {
+            rule.as_ref().map_or_else(BTreeSet::new, |rule| {
+                early.usable_by_writer_family(policy, rule, old_main)
+            })
+        };
+        let mut own = usable(false);
         let credible = || {
             let all = reviews.eligible.iter();
-            all.filter(|r| writer_family || !r.by_writer_family(&writers))
+            all.filter(|r| !r.by_writer_family(&writers) || own.contains(&r.seq()))
         };
         prove_ancestors(
             remote,
@@ -726,7 +762,6 @@ impl Gate<'_> {
         .await?;
         // One proof per distinct reviewed main, scoped to this gate pass.
         // The judge still decides independently for each original and stage.
-        let mut mains = BTreeMap::new();
         for reviewed in credible().filter_map(|r| r.reviewed_main(|s| on_main.contains(s))) {
             if reviewed != target.main && !mains.contains_key(reviewed) {
                 let fact =
@@ -734,19 +769,27 @@ impl Gate<'_> {
                 mains.insert(reviewed, fact);
             }
         }
-        Ok(Checked::from_originals(
-            target,
-            names.unwrap_or_default(),
-            writers,
-            reviews,
-            |s| on_main.contains(s),
-            |s| {
-                mains
-                    .get(s)
-                    .cloned()
-                    .unwrap_or_else(|| MainFact::NotCarried("unverified review".into()))
-            },
-        ))
+        let facts = build(&on_main, &mains).with_unread_bases(&own);
+        let open = facts.unanswered_finding(policy, rule.as_ref());
+        let Some(open) = open.filter(|open| !open.old_main) else {
+            return Ok(facts);
+        };
+        // An open finding stops the landing. Whether it waits for a review of this main
+        // (#3526) can depend on the base of one that no stage can use.
+        let later = usable(true);
+        let later = reviews
+            .eligible
+            .iter()
+            .filter(|r| r.seq() > open.at && later.contains(&r.seq()));
+        own.extend(later.clone().map(Review::seq));
+        prove_ancestors(
+            remote,
+            target.main,
+            later.filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
+        Ok(build(&on_main, &mains).with_unread_bases(&own))
     }
 
     #[allow(clippy::too_many_arguments)]

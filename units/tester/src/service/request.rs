@@ -121,7 +121,8 @@ impl Worker {
                 let leader = get(h, work(&old)).await?;
                 ensure!(
                     !pending(&old) && (!judged(&old) || leader.value["replaced"].is_object()),
-                    "run is still in force"
+                    "run is still in force{}",
+                    past(&old)
                 );
                 let mut r = plan::repeat(h, &self.lane.cfg.host, &next_id(m, "again"), &old);
                 r["retry_of"] = old["id"].clone();

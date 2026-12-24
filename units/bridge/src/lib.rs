@@ -6,6 +6,7 @@ mod activity;
 mod bindings;
 mod bound;
 mod chores;
+mod command;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
@@ -16,6 +17,7 @@ mod load;
 mod lock;
 mod note_send;
 mod outage;
+mod passed;
 mod prepared;
 mod program;
 mod recovery;
@@ -28,6 +30,8 @@ mod seat;
 mod service;
 mod topics;
 mod tuning;
+mod unreported;
+mod ways;
 mod work;
 
 pub use accounts::own_user;
@@ -54,6 +58,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 pub use tuning::Tuning;
+pub use ways::PlayedTree;
 
 const RULES: &str = "doc.rules.rules";
 
@@ -63,7 +68,14 @@ pub struct Options {
     pub host: String,
     pub roles: PathBuf,
     pub data_dir: PathBuf,
-    pub contracts: PathBuf,
+    /// The host file's `contracts`, which install writes and an older bridge of this
+    /// host needs. It is not read: the program carries its own (hgl-ai#4083).
+    #[serde(default, rename = "contracts")]
+    pub staged: Option<serde::de::IgnoredAny>,
+    /// For tests: a contracts directory in place of the program's own. No host file
+    /// can set it.
+    #[serde(skip)]
+    pub tree: Option<PathBuf>,
     /// Legacy family/tier pins, for a fleet row without a pinned model.
     #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,
@@ -85,6 +97,9 @@ pub struct Options {
     /// program. No host file can set it.
     #[serde(skip)]
     pub played: Option<Played>,
+    /// For tests: answers in place of `hgl-ai tree`. No host file can set it.
+    #[serde(skip)]
+    pub played_tree: Option<PlayedTree>,
 }
 
 /// The exit code and the result of an adaptor's `describe` or `usage`, given
@@ -373,6 +388,7 @@ struct SeatRt {
     replays: requests::Replays,
     owed: held::Owed,
     pending: VecDeque<Delivery>,
+    known: passed::Known,
     running: Option<RunningTurn>,
     retiring: bool,
 }
@@ -385,6 +401,8 @@ struct RunState {
     holds: Vec<Hold>,
     stopped: bool,
     tuning: Tuning,
+    /// The asks whose askers know that no report came ([`unreported`]).
+    told: std::collections::BTreeSet<String>,
     /// What was read of the logins here, for the check before a turn.
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
@@ -409,6 +427,7 @@ pub struct Bridge {
     turns: Turns,
     drain: service::Drain,
     shown: tuning::Shown,
+    waiting: passed::Waiting,
     accounts: accounts::Accounts,
 }
 
@@ -513,16 +532,19 @@ impl Bridge {
                             seat.resume_sends(&bus).await?;
                         }
                         self.beat_bound().await;
+                        self.tell_unreported().await;
                         self.retry_binds().await;
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
                         }
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
                         self.recover_retired().await?;
+                        self.list_waiting();
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;

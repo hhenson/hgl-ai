@@ -259,7 +259,10 @@ impl StepContext<'_> {
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
-        let paths = [("TMPDIR".to_owned(), scratch.clone())];
+        let paths = [
+            ("TMPDIR".to_owned(), scratch.clone()),
+            ("HOME".to_owned(), crate::exec::step_home(&scratch)),
+        ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
         env.retain(|(key, _)| !reserved(key));
@@ -363,7 +366,10 @@ impl StepContext<'_> {
         cancel: &Cancel,
         retrying: impl FnOnce(),
     ) -> Completion {
-        let done = self.attempts(step, &spec, st, cancel, retrying);
+        let mut done = self.attempts(step, &spec, st, cancel, retrying);
+        if done.summary.status == StepStatus::Fail {
+            super::failed::tell(self.opts, &self.log(step), &mut done);
+        }
         // Without proof that the attempt ended, its workspace is still in use.
         if !done.unreachable {
             let needed = Need::Step(step.name.clone());
@@ -408,7 +414,11 @@ impl StepContext<'_> {
             }
             Err(run) => (Attempt::shared(self.ws, spec), *run),
         };
+        let absent = run.absent;
         let mut first = self.finish(step, &at, st.clone(), cancel, &mut versions, run, 1);
+        if absent {
+            return first;
+        }
         // An explicit count requests exactly that many executions. Keep
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
@@ -693,6 +703,9 @@ impl StepContext<'_> {
         st.limit = r.limit.map(String::from);
         st.status = if r.stopped {
             StepStatus::Stopped
+        } else if r.absent {
+            // A result, so that whoever changes the unit is told (hgl-ai#4213).
+            StepStatus::Fail
         } else if (r.launched.is_none() && r.error.is_some()) || host_oom {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
@@ -920,6 +933,7 @@ fn packed_completion(
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {
@@ -1888,6 +1902,7 @@ esac
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {

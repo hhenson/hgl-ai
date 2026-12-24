@@ -3,8 +3,13 @@
 //! The same row remembers a place held for unpushed work across a restart.
 use super::*;
 
-const CLAIMS: &str = "doc.builder.artifact-owner.";
+pub(crate) const CLAIMS: &str = "doc.builder.artifact-owner.";
 pub(super) const WAKE: &str = "doc.builder.artifact-change";
+
+/// The election of a builder for the landed artifact `id`.
+pub(crate) fn claim_doc(id: &str) -> String {
+    format!("{CLAIMS}{id}")
+}
 
 // Cleanup belongs to a place on one host. The list it waits for is the
 // entire landing on every host, including builds not submitted yet.
@@ -111,7 +116,7 @@ impl Worker {
         issue: u64,
         asked: Value,
     ) -> Result<()> {
-        let name = format!("{CLAIMS}{id}");
+        let name = claim_doc(id);
         if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
                 ensure!(
@@ -136,7 +141,13 @@ impl Worker {
     // Commit the entire queue entry (or terminal result) on the same
     // revision as the election. The build key is an idempotent projection
     // of that decision, including after a crash between the two writes.
-    async fn submit_owned(&self, h: Bus, name: &str, asked: &Value, issue: u64) -> Result<()> {
+    pub(super) async fn submit_owned(
+        &self,
+        h: Bus,
+        name: &str,
+        asked: &Value,
+        issue: u64,
+    ) -> Result<()> {
         let body = asked_body(asked);
         let id = field(body, "id")?;
         let here = &self.lane.cfg.host;
@@ -435,9 +446,12 @@ impl Worker {
                     "wrong landing artifact"
                 );
             }
-            // It ended while its builders were away. Once all that could still run it are
-            // retired, no retry can use the place.
-            let over = build.value["away"].is_string() && !self.can_retry(h, &build.value).await?;
+            // It ended while its builders were away, or its builder is gone since. Once all
+            // that could still run it are retired, no retry can use the place.
+            let r = &build.value;
+            let left = r["away"].is_string()
+                || r["status"] == "not-run" && self.is_gone(h, field(r, "host")?).await?;
+            let over = left && !self.can_retry(h, r).await?;
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
                 && !over
@@ -456,7 +470,9 @@ impl Worker {
             if !e.is::<crate::lane::NotOnForge>() {
                 return Err(e);
             }
-            tracing::warn!(%name, %e, "task cleanup awaits a tree-remove override");
+            let place = format!("{}={repo}={issue}", self.lane.cfg.host);
+            tracing::warn!(%name, %e, "task cleanup waits for \
+                `hgl-ai build override tree-remove {place} --reason TEXT`, which saves the work");
             row.value["waiting_for_salvage"] = true.into();
             h.doc_update(name, row.value, row.revision).await?;
             return Ok(());

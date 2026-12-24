@@ -4,7 +4,8 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
     --profile) [ "$2" = test ] || exit 2 ;;
     --writable) [ -d "$2" ] || { echo 'cap: expected a writable directory' >&2; exit 1; } ;;
     # Mark for the test each directory that its step was given to read, and the one for sockets.
-    --readable) [ -d "$2" ] && : >"$2/granted" || exit 1 ;;
+    # The host's real rustup home stays as it is.
+    --readable) [ -d "$2/toolchains" ] || { [ -d "$2" ] && : >"$2/granted"; } || exit 1 ;;
     --sockets) : >"$2/sockets" ;;
   esac
   shift
@@ -12,7 +13,7 @@ done
 shift
 result() {
   trap '' TERM
-  printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s}\n' "$1" "$1" "$2" >&2
+  printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s,"peak_bytes":67108864}\n' "$1" "$1" "$2" >&2
   exit "$1"
 }
 trap 'kill "$child" 2>/dev/null; wait "$child"; result 143 true' TERM

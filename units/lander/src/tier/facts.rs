@@ -104,7 +104,7 @@ impl<'a> Pull<'a> {
         }
         let kind = m.body["kind"].as_str();
         match kind {
-            Some("pull-request-merged") => return Err(standing::blocked("PR merged")),
+            Some("pull-request-merged") => return Err(standing::gone("BLOCKED", "PR merged")),
             Some("pull-request-closed") => {
                 self.invalidate();
                 self.visit = Visit::Closed;
@@ -177,7 +177,7 @@ impl<'a> Pull<'a> {
 
     fn eligible(self, t: Target<'_>) -> Result<()> {
         if self.visit == Visit::Closed {
-            return Err(standing::blocked("PR closed"));
+            return Err(standing::gone("BLOCKED", "PR closed"));
         }
         ensure!(self.head == Some(t.head), "stale PR head");
         ensure!(!self.visit.needs_push(), "missing push for PR head change");

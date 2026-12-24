@@ -33,7 +33,7 @@ fn replay(m: &Message, seq: u64) -> Message {
     m
 }
 
-fn next_writer(seq: u64) -> Message {
+pub(super) fn next_writer(seq: u64) -> Message {
     let mut end = writer(seq);
     end.body["id"] = json!("20261220T090000Z-next");
     end.body["start_head"] = json!(HEAD);
@@ -239,7 +239,49 @@ async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
     }
 }
 
-fn topic(seq: u64, role: &str) -> Message {
+/// #4161: the role of a turn is one of the contract's, or absent.
+#[tokio::test]
+async fn a_turn_with_a_role_that_the_contract_lacks_is_refused() {
+    let (p, ctx, _a) = joined().await;
+    let saved = async || {
+        let doc = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+        (doc.unwrap().value, p.hub.sent_calls().len())
+    };
+    let before = saved().await;
+    let turn = |example: &str, can_write: bool| {
+        let mut m = event(
+            &format!("bridge/evt.bridge.turn.v2.examples/ok/{example}"),
+            7,
+        );
+        if example != "round-end-done" {
+            m.body["can_write"] = json!(can_write);
+        }
+        m
+    };
+    for name in ["started", "ended", "failed", "round-end-done"] {
+        for can_write in [true, false] {
+            for role in [json!("operator"), json!(""), json!(null), json!(7)] {
+                let mut m = turn(name, can_write);
+                m.body["role"] = role.clone();
+                assert_eq!(
+                    service().handle(&ctx, &m).await,
+                    Handled::Refused("unknown turn role".into()),
+                    "{name} {role}"
+                );
+            }
+        }
+    }
+    assert_eq!(saved().await, before);
+    let schema = example("bridge/evt.bridge.turn.v2.schema.json");
+    for role in schema["properties"]["role"]["enum"].as_array().unwrap() {
+        let mut m = turn("started", false);
+        m.body["role"] = role.clone();
+        play(&ctx, &m).await;
+    }
+    play(&ctx, &turn("round-end-done", true)).await;
+}
+
+pub(super) fn topic(seq: u64, role: &str) -> Message {
     let mut r = ready(seq, HEAD, None);
     r.env.seat = None;
     r.env.role = Some(role.into());

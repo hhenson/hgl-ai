@@ -21,7 +21,6 @@ pub const HANDS_OVER: [&str; 3] = ["bridge", "builder", "tester"];
 /// It restarts by itself once its program is replaced, so it has a helper and no pair.
 pub const ALONE: &str = "deploy";
 const AGENT: &str = "deploy-agent";
-const BACK: &str = "hgl-v3-deploy-agent-back.service";
 /// What deploy's programs end with when they saw that they were replaced.
 const REPLACED: i32 = 75;
 
@@ -35,6 +34,8 @@ pub struct Limits {
     pub stop_seconds: u32,
     /// How long a service of deploy, which no helper starts, may take until it is ready.
     pub agent_start_seconds: u32,
+    /// How long putting the agent's version before back may take, and the agent's own end.
+    pub agent_back_seconds: u32,
     /// How long `install pair` waits for the service that it starts.
     pub wait_seconds: u32,
 }
@@ -48,6 +49,7 @@ impl Limits {
         start_seconds: 0,
         stop_seconds: 0,
         agent_start_seconds: 300,
+        agent_back_seconds: 300,
         wait_seconds: 120,
     };
     pub fn is_default(&self) -> bool {
@@ -56,6 +58,7 @@ impl Limits {
     pub fn validate(&self) -> Result<()> {
         for (name, figure) in [
             ("agent_start_seconds", self.agent_start_seconds),
+            ("agent_back_seconds", self.agent_back_seconds),
             ("wait_seconds", self.wait_seconds),
         ] {
             ensure!(figure > 0, "limits.pair.{name} must be at least 1");
@@ -69,10 +72,12 @@ impl Limits {
         };
         format!(
             "start {} (start_seconds), stop {} (stop_seconds), deploy's own start {} s \
-             (agent_start_seconds), wait {} s (wait_seconds), of [limits.pair]",
+             (agent_start_seconds), its agent's way back {} s (agent_back_seconds), wait {} s \
+             (wait_seconds), of [limits.pair]",
             or_none(self.start_seconds),
             or_none(self.stop_seconds),
             self.agent_start_seconds,
+            self.agent_back_seconds,
             self.wait_seconds
         )
     }
@@ -84,6 +89,7 @@ pub struct Figures {
     start_seconds: Option<u32>,
     stop_seconds: Option<u32>,
     agent_start_seconds: Option<u32>,
+    agent_back_seconds: Option<u32>,
     wait_seconds: Option<u32>,
 }
 impl Figures {
@@ -92,6 +98,7 @@ impl Figures {
             start_seconds: self.start_seconds.unwrap_or(now.start_seconds),
             stop_seconds: self.stop_seconds.unwrap_or(now.stop_seconds),
             agent_start_seconds: self.agent_start_seconds.unwrap_or(now.agent_start_seconds),
+            agent_back_seconds: self.agent_back_seconds.unwrap_or(now.agent_back_seconds),
             wait_seconds: self.wait_seconds.unwrap_or(now.wait_seconds),
         }
     }
@@ -145,19 +152,63 @@ pub fn in_use(home: &Path, app: &str) -> bool {
     label(home, app) != single(app)
 }
 
-/// Whether a slot of `app` is enabled, runs or is about to.
-pub fn busy(home: &Path, app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
-    if !in_use(home, app) {
-        return Ok(false);
-    }
+/// The slot of `app` that runs or is about to. A move that was cut off can have left one
+/// that is not enabled yet.
+fn live(
+    home: &Path,
+    app: &str,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<Option<String>> {
     for slot in SLOTS.map(|s| slot(app, s)) {
-        if enabled(home, &slot)
-            || !idle(&control(&["show", "-p", "ActiveState", "--value", &slot])?)
+        if there(unit_dir(home).join(&slot))
+            && !idle(&control(&["show", "-p", "ActiveState", "--value", &slot])?)
         {
-            return Ok(true);
+            return Ok(Some(slot));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Whether a slot of `app` is enabled, runs or is about to.
+pub fn busy(home: &Path, app: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<bool> {
+    Ok(SLOTS.iter().any(|s| enabled(home, &slot(app, s))) || live(home, app, control)?.is_some())
+}
+
+/// The service to stop, so that nothing of `app` runs. Its two sides exclude each other.
+pub fn to_stop(
+    home: &Path,
+    app: &str,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<String> {
+    if let Some(slot) = live(home, app, &control)? {
+        return Ok(slot);
+    }
+    // On a way back that was cut off the single service runs and the slot is enabled.
+    let single = single(app);
+    let label = label(home, app);
+    if label != single
+        && !idle(&control(&[
+            "show",
+            "-p",
+            "ActiveState",
+            "--value",
+            &single,
+        ])?)
+    {
+        return Ok(single);
+    }
+    Ok(label)
+}
+
+/// What systemd says with `--timestamp=us+utc`: `Fri 2026-12-18 06:58:31.036331 UTC`.
+fn started(said: &str) -> Option<std::time::SystemTime> {
+    let [_, day, time, "UTC"] = said.split(' ').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let (whole, micros) = time.split_once('.').filter(|(_, m)| m.len() == 6)?;
+    let stamp = format!("{day}T{whole}Z").replace(['-', ':'], "");
+    let whole: std::time::SystemTime = hgl_ai_kit::clock::parse_stamp(&stamp)?.into();
+    Some(whole + Duration::from_micros(micros.parse().ok()?))
 }
 
 fn idle(state: &str) -> bool {
@@ -351,13 +402,14 @@ impl Unit {
     }
 
     /// The service file of one slot. It starts the protected program itself, so it states
-    /// what the launcher of the single service sets.
-    fn service(&self, app: &str, slot: &str, limits: &Limits) -> String {
+    /// what the launcher of the single service sets. By `Conflicts=` and `After=` a start of
+    /// either side stops the other one first, and of two enabled ones a boot starts the slot.
+    fn service(&self, app: &str, slot: &str, limits: &Limits, lock: Option<&str>) -> String {
         let within = |seconds| match seconds {
             0 => "infinity".to_owned(),
             n => n.to_string(),
         };
-        let (mut head, mut more, mut env) = (String::new(), String::new(), String::new());
+        let (mut more, mut env) = (String::new(), String::new());
         let mut start = within(limits.start_seconds);
         if HANDS_OVER.contains(&app) || self.hands_over {
             // By default the stop signal also ends all that the service started, and
@@ -375,18 +427,19 @@ impl Unit {
             // Its own exit for a new program is no failure, or it would be put back.
             more += &format!("SuccessExitStatus={REPLACED}\nRestartForceExitStatus={REPLACED}\n");
         }
-        if app == AGENT {
-            head += &format!("OnFailure={BACK}\n");
+        if let Some(lock) = lock {
+            more += &self.back(lock, limits);
         }
         let program = self.program.display();
+        let other = single(app);
         let of = match self.name.as_str() {
             ALONE => String::new(),
             _ => format!(", slot {slot} of its pair"),
         };
         format!(
             "# Written by hgl-ai install pair\n\
-             [Unit]\nDescription=HGL v3 {app}{of}\nAfter=hgl-v3-nats.service\n\
-             Conflicts={}\nConditionFileIsExecutable={program}\n{head}\n\
+             [Unit]\nDescription=HGL v3 {app}{of}\nAfter=hgl-v3-nats.service {other}\n\
+             Conflicts={other}\nConditionFileIsExecutable={program}\n\n\
              [Service]\nType=notify\nUMask=0077\n\
              Environment=HGL_AI_HOST_FILE={}\n{env}Environment=PATH={}\n\
              ExecStart={program}{}\nTimeoutStartSec={start}\n{more}\
@@ -394,35 +447,40 @@ impl Unit {
              StandardOutput=append:%h/.local/state/hgl-v3/logs/{app}.log\n\
              StandardError=append:%h/.local/state/hgl-v3/logs/{app}.log\n\n\
              [Install]\nWantedBy=default.target\n",
-            single(app),
             self.settings(app).display(),
             service_path(&self.home),
             arguments(app),
         )
     }
 
-    /// Started by systemd when deploy's agent failed. It puts the program back only if the
-    /// agent was about to roll to the version that the helper now has. The agent writes
-    /// that version beside its lock before it installs it, and removes the file.
-    fn back(&self, lock: &Path) -> String {
-        let agent = slot(AGENT, SLOTS[0]);
-        let ctl = "/usr/bin/systemctl --user";
+    /// What systemd runs each time deploy's agent failed, before it starts it again. So the
+    /// agent is down meanwhile, and starts again whatever becomes of this: if it was cut off
+    /// or refused, the next failure repeats it. It puts the program back only if the agent
+    /// was about to roll to the version that the helper now has. The agent writes that
+    /// version beside its lock before it installs it, and removes the file. An old agent that
+    /// fails after the install says nothing of the new program: each run notes the file that
+    /// it began with, and systemd removes the note as the run ends.
+    fn back(&self, lock: &str, limits: &Limits) -> String {
         let sudo = "/usr/bin/sudo -n --";
+        let file = "/usr/bin/stat -L -c %%d:%%i";
         let script = format!(
-            "to=; read -r to 2>/dev/null <\"$$1\" || [ -n \"$$to\" ] || exit 0; now=$$({sudo} \"$$2\" status) || exit 1; \
-             case \"$$now\" in \"installed $$to\"*|\"install $$to over \"*|\"rollback \"*\" over $$to\") ;; \
-             *) exit 0 ;; esac; {ctl} stop {agent}; \
-             {sudo} \"$$2\" rollback || echo \"cannot put back $$to\"; {ctl} start --no-block {agent}"
+            "[ \"$$SERVICE_RESULT\" != success ] || exit 0; \
+             to=; read -r to 2>/dev/null <\"$$1\" || [ -n \"$$to\" ] || exit 0; \
+             if read -r ran 2>/dev/null <\"$${{RUNTIME_DIRECTORY:-/}}/program\" && \
+             now=$$({file} \"$$3\") && [ \"$$ran\" != \"$$now\" ]; then exit 0; fi; \
+             now=$$({sudo} \"$$2\" status) || exit 1; set -- \"$$2\" $$now; \
+             case $$2 in installed|install) has=$$3 ;; rollback) has=$$5 ;; *) exit 1 ;; esac; \
+             [ \"$$has\" = \"$$to\" ] || exit 0; \
+             {sudo} \"$$1\" rollback || {{ echo \"cannot put back $$to\"; exit 1; }}"
         );
+        let program = self.program.display();
         format!(
-            "# Written by hgl-ai install pair\n\
-             [Unit]\nDescription=HGL v3 deploy: put back an agent that does not start\n\n\
-             [Service]\nType=oneshot\nUMask=0077\n\
-             ExecStart=/bin/sh -uc '{script}' back {}.rolling {}\n\
-             StandardOutput=append:%h/.local/state/hgl-v3/logs/{AGENT}.log\n\
-             StandardError=append:%h/.local/state/hgl-v3/logs/{AGENT}.log\n",
-            lock.display(),
+            "RuntimeDirectory=hgl-v3-{AGENT}\n\
+             ExecStartPre=-/bin/sh -c '{file} \"$$1\" >\"$$RUNTIME_DIRECTORY/program\"' note {program}\n\
+             ExecStopPost=/bin/sh -uc '{script}' back {lock}.rolling {} {program}\n\
+             TimeoutStopSec={}\n",
             self.helper().display(),
+            limits.agent_back_seconds,
         )
     }
 
@@ -430,19 +488,12 @@ impl Unit {
     fn files(&self, host: &Host, limits: &Limits) -> Result<Vec<(String, String)>> {
         let mut files = vec![];
         for app in &self.apps {
+            let lock = match *app {
+                AGENT => Some(lock(host)?.context("deploy's agent has no settings")?),
+                _ => None,
+            };
             for s in self.slots() {
-                files.push((slot(app, s), self.service(app, s, limits)));
-            }
-            if *app == AGENT {
-                let lock = agent(host)?.context("deploy's agent has no settings")?;
-                let lock = lock.get("lock").and_then(|v| v.as_str());
-                let lock = lock.context("deploy's agent has no lock")?;
-                let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
-                ensure!(
-                    lock.starts_with('/') && lock.bytes().all(plain),
-                    "the path of the agent's lock has a character that a service cannot take"
-                );
-                files.push((BACK.into(), self.back(Path::new(lock))));
+                files.push((slot(app, s), self.service(app, s, limits, lock.as_deref())));
             }
         }
         Ok(files)
@@ -491,9 +542,26 @@ impl Unit {
             .with_context(|| format!("a roll of {} is under way: {said}", self.name))
     }
 
+    /// Deploy's own order is open until its agent has removed the note beside its lock, also
+    /// while the helper says `installed`. Only an agent that has the unit can end it, so this
+    /// comes before what `unserved` asks for.
+    fn no_order(&self, host: &Host) -> Result<()> {
+        let Some(lock) = lock(host)?.filter(|_| self.name == ALONE) else {
+            return Ok(());
+        };
+        let note = format!("{lock}.rolling");
+        ensure!(
+            !there(note.clone().into()),
+            "an order for {ALONE} is open: {note} is there. Leave {ALONE} in the agent's settings \
+             until it has ended (hgl-ai deploy status). One that is broken: repair it, then \
+             hgl-ai deploy override end"
+        );
+        Ok(())
+    }
+
     /// The agent reads the helper's journal while it serves the unit, so it serves it only
-    /// while the pair is in use.
-    fn unserved(&self, host: &Host, when: &str) -> Result<()> {
+    /// while the pair is in use. It reads its settings at its start.
+    fn unserved(&self, host: &Host, io: &impl Io, when: &str) -> Result<()> {
         let served = agent(host)?
             .and_then(|a| a.get("units")?.as_table().cloned())
             .is_some_and(|units| units.contains_key(&self.name));
@@ -502,6 +570,39 @@ impl Unit {
             "deploy's agent rolls {0} already. Take {0} out of its settings {when}, and restart it",
             self.name
         );
+        let settings = self.settings(AGENT);
+        let service = to_stop(&self.home, AGENT, |args| io.control(args, None))?;
+        if !there(settings.clone()) || idle(&self.state(io, &service)?) {
+            return Ok(());
+        }
+        let ask = [
+            "--timestamp=us+utc",
+            "show",
+            "-p",
+            "ExecMainStartTimestamp",
+            "--value",
+            &service,
+        ];
+        let said = io.control(&ask, None)?;
+        let since = started(&said).with_context(|| format!("{service} runs since {said:?}?"))?;
+        ensure!(
+            since > settings.metadata()?.modified()?,
+            "{service} runs since before its settings changed, so it can still roll {}. Restart \
+             it: systemctl --user restart {service}",
+            self.name
+        );
+        Ok(())
+    }
+
+    /// End an install that was cut off, by which there can be no program at all. Only while
+    /// no slot runs: the helper does not look.
+    fn mend(&self, io: &impl Io) -> Result<()> {
+        let said = io.helper(self, "status")?;
+        if !matches!(said.split(' ').next(), Some("install" | "rollback")) {
+            return Ok(());
+        }
+        io.helper(self, "rollback")?;
+        report!("{}: put back an install that was cut off", self.name);
         Ok(())
     }
 
@@ -519,13 +620,14 @@ impl Unit {
         found.context("nothing is staged")
     }
 
-    /// Bring the protected program to the staged one, while nothing runs from it.
-    fn fill(&self, io: &impl Io, release: Option<&str>) -> Result<()> {
+    /// The staged program with its release and the one that it replaces, if it is not the
+    /// protected one already.
+    fn wanted(&self, io: &impl Io, release: Option<&str>) -> Result<Option<Newer>> {
         let program = self.staged()?;
         let has = fs::read(&self.program)?;
         let now = self.installed(io)?;
         if program == has && release.is_none_or(|r| r == now) {
-            return Ok(());
+            return Ok(None);
         }
         let release = release.with_context(|| {
             format!(
@@ -538,6 +640,20 @@ impl Unit {
             release != now,
             "{release} is installed already, with another program than the staged one"
         );
+        Ok(Some(Newer {
+            program,
+            release: release.into(),
+            now,
+        }))
+    }
+
+    /// Bring the protected program to the staged one, while nothing runs from it.
+    fn fill(&self, io: &impl Io, newer: &Newer) -> Result<()> {
+        let Newer {
+            program,
+            release,
+            now,
+        } = newer;
         let stage = self.dir.join("stage");
         for (name, bytes) in [
             ("program", &program[..]),
@@ -550,7 +666,7 @@ impl Unit {
         }
         let said = io.helper(self, "check")?;
         ensure!(
-            said.lines().next() == Some(&digest(&program))
+            said.lines().next() == Some(&digest(program))
                 && said.lines().nth(1) == Some(&format!("checked {release} over {now}")),
             "the helper checked something else"
         );
@@ -564,7 +680,7 @@ impl Unit {
             },
         )?;
         ensure!(
-            self.installed(io)? == release,
+            self.installed(io)? == *release,
             "the helper installed something else"
         );
         report!("{}: {release} is installed over {now}", self.name);
@@ -575,8 +691,15 @@ impl Unit {
         io.control(&["show", "-p", "ActiveState", "--value", service], None)
     }
 
+    /// Not for the next boot either.
     fn stop(&self, io: &impl Io, service: &str) -> Result<()> {
-        io.control(&["disable", "--now", service], None)?;
+        io.control(&["disable", service], None)?;
+        self.halt(io, service)
+    }
+
+    /// An enabled service stays so. It is what a boot in the middle of a move starts.
+    fn halt(&self, io: &impl Io, service: &str) -> Result<()> {
+        io.control(&["stop", service], None)?;
         // One that ended with an error is no idle slot.
         if self.state(io, service)? == "failed" {
             io.control(&["reset-failed", service], None)?;
@@ -584,24 +707,124 @@ impl Unit {
         Ok(())
     }
 
-    /// Start what `install pair` found. What it started is not ready, so it has no work
-    /// that is worth a wait, and one that hands over has no limit for its end.
-    fn restore(&self, io: &impl Io, apps: &[&str], ran: &[&str]) -> Result<()> {
-        for app in apps {
-            for s in self.slots() {
-                let service = slot(app, s);
-                io.control(&["--no-block", "stop", &service], None)?;
-                // It fails if nothing is left to kill.
-                let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", &service];
-                let _ = io.control(&kill, None);
-                self.stop(io, &service)?;
+    fn up(&self, io: &impl Io, service: &str) -> Result<bool> {
+        Ok(enabled(&self.home, service) || !idle(&self.state(io, service)?))
+    }
+
+    /// For the next boot too. That one reads these links and nothing else, so they are the
+    /// record of a move: the side that ran stays enabled until the other one has proved
+    /// itself. On the disk before the next step.
+    fn enable(&self, io: &impl Io, services: &[String]) -> Result<()> {
+        for service in services {
+            if !enabled(&self.home, service) {
+                io.control(&["enable", service], None)?;
             }
         }
-        for app in ran {
-            io.control(&["enable", "--now", &single(app)], None)?;
+        self.sync()
+    }
+
+    fn sync(&self) -> Result<()> {
+        let links = unit_dir(&self.home).join("default.target.wants");
+        if there(links.clone()) {
+            fs::File::open(links)?.sync_all()?;
         }
         Ok(())
     }
+
+    /// Start the services `to` and stop `from`, the other side of each, in one request. So a
+    /// run that is cut off here leaves the rest to systemd, which starts one as its other
+    /// side has ended.
+    fn change(&self, io: &impl Io, from: &[String], to: &[String]) -> Result<()> {
+        let mut ask = vec!["--no-block", "start"];
+        ask.extend(to.iter().map(String::as_str));
+        io.control(&ask, None)?;
+        for service in from {
+            self.halt(io, service)?;
+        }
+        Ok(())
+    }
+
+    /// systemd refuses the sixth start in ten seconds, by default. A way back starts anew. If
+    /// this fails, the start says more.
+    fn again(&self, io: &impl Io, services: &[String]) {
+        for service in services {
+            let _ = io.control(&["reset-failed", service], None);
+        }
+    }
+
+    /// Wait until the slot is ready, once it is asked for.
+    fn start(&self, io: &impl Io, app: &str, slot_now: &str, limits: &Limits) -> Result<()> {
+        let service = slot(app, slot_now);
+        let limit = Duration::from_secs(limits.wait_seconds.into());
+        io.control(&["start", &service], Some(limit))
+            .with_context(|| {
+                format!(
+                    "{service} is not ready. Its log is .local/state/hgl-v3/logs/{app}.log \
+                     (limits.pair.wait_seconds)"
+                )
+            })?;
+        Ok(())
+    }
+
+    /// The pair is in use: a boot no longer has a single service to start.
+    fn settle(&self, io: &impl Io) -> Result<()> {
+        for service in self.apps.iter().map(|app| single(app)) {
+            if enabled(&self.home, &service) {
+                io.control(&["disable", &service], None)
+                    .with_context(|| format!("{service} is still enabled. Run this again"))?;
+            }
+        }
+        self.sync()
+    }
+
+    /// If the service got ready since its last start, so that it can have work. systemd keeps
+    /// both times when it is asked to stop, and after its end.
+    fn got_ready(&self, io: &impl Io, service: &str) -> Result<bool> {
+        let (ready, began) = (
+            "ActiveEnterTimestampMonotonic",
+            "InactiveExitTimestampMonotonic",
+        );
+        let said = io.control(&["show", "-p", ready, "-p", began, service], None)?;
+        let at = |name| -> Result<u64> {
+            let mut lines = said.lines().filter_map(|line| line.split_once('='));
+            let line = lines.find(|(key, _)| *key == name);
+            let (_, time) = line.with_context(|| format!("systemd gives no {name}"))?;
+            Ok(time.parse()?)
+        };
+        Ok(at(ready)? != 0 && at(ready)? >= at(began)?)
+    }
+
+    /// Start the single services that `install pair` found, and end what it started. A slot
+    /// that got ready ends its work first, within the limit of its service. One that did not has
+    /// no work, and one that hands over would hold up the way back without a limit.
+    fn restore(&self, io: &impl Io, slots: &[String], ran: &[String]) -> Result<()> {
+        self.again(io, ran);
+        if !ran.is_empty() {
+            self.change(io, &[], ran)?;
+        }
+        for service in slots {
+            io.control(&["--no-block", "stop", service], None)?;
+            // Asked after the stop, so it cannot get ready in between.
+            if self.got_ready(io, service)? {
+                report!("{service} got ready, so it ends its work before the way back");
+            } else {
+                // It fails if nothing is left to kill.
+                let kill = ["kill", "--signal=SIGKILL", "--kill-whom=all", service];
+                let _ = io.control(&kill, None);
+            }
+            self.stop(io, service)?;
+        }
+        for service in ran {
+            io.control(&["start", service], None)?;
+        }
+        self.sync()
+    }
+}
+
+struct Newer {
+    program: Vec<u8>,
+    release: String,
+    now: String,
 }
 
 /// `[deploy.agent]` of the staged agent.
@@ -617,6 +840,21 @@ fn agent(host: &Host) -> Result<Option<toml::Table>> {
     Ok(agent.and_then(|a| a.as_table()).cloned())
 }
 
+/// The path of its lock, beside which it notes a roll of deploy itself.
+fn lock(host: &Host) -> Result<Option<String>> {
+    let Some(agent) = agent(host)? else {
+        return Ok(None);
+    };
+    let lock = agent.get("lock").and_then(|v| v.as_str());
+    let lock = lock.context("deploy's agent has no lock")?;
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
+    ensure!(
+        lock.starts_with('/') && lock.bytes().all(plain),
+        "the path of the agent's lock has a character that a service cannot take"
+    );
+    Ok(Some(lock.into()))
+}
+
 /// Move `name` to its pair, or bring a pair up to date with its settings.
 pub fn switch(
     root: &Path,
@@ -630,6 +868,7 @@ pub fn switch(
         "a release is COMMIT.BUILD, 40 hex digits and the builder's ID of the build"
     );
     let unit = Unit::open(root, host, name)?;
+    unit.no_order(host)?;
     let limits = host.limits().pair;
     report!("{name}: {}", limits.shown());
     let home = &host.home;
@@ -642,8 +881,15 @@ pub fn switch(
         }
     }
     if todo.is_empty() {
+        // With a single service still enabled this is the end of a move that was cut off, and
+        // the same command ends it.
+        let open = unit.apps.iter().any(|app| enabled(home, &single(app)));
+        let same = match release {
+            Some(release) if open => unit.installed(io)? == release,
+            other => other.is_none(),
+        };
         ensure!(
-            release.is_none(),
+            same,
             "{name} runs as a pair already. Deploy rolls its program"
         );
         if unit.write(host, &limits)? {
@@ -651,77 +897,128 @@ pub fn switch(
             report!("{name}: its services have the new settings, without a restart");
         }
         report!("{name} runs as a pair already");
-        return ready(&unit, io);
+        ready(&unit, io, |app| label(home, app))?;
+        return unit.settle(io);
     }
-    unit.unserved(host, "until it is a pair")?;
+    unit.unserved(host, io, "until it is a pair")?;
     let slot_now = unit.selected(io)?;
+    let singles: Vec<_> = todo.iter().map(|app| single(app)).collect();
+    let slots: Vec<_> = todo.iter().map(|app| slot(app, slot_now)).collect();
+    // A run that was cut off can have started a slot that it did not enable any more. It can
+    // have work by now, so it is not started again.
+    let mut left = vec![];
     for app in &todo {
-        for s in unit.slots() {
-            let service = slot(app, s);
-            if !there(unit_dir(home).join(&service)) {
-                continue;
+        for service in unit.slots().iter().map(|s| slot(app, s)) {
+            if there(unit_dir(home).join(&service)) && !idle(&unit.state(io, &service)?) {
+                ensure!(
+                    slots.contains(&service),
+                    "{service} runs, but the helper has selected the other slot. Stop it first"
+                );
+                left.push(service);
             }
-            ensure!(
-                idle(&unit.state(io, &service)?),
-                "{service} runs, but is not enabled. Stop it first"
-            );
-            unit.stop(io, &service)?;
         }
     }
+    let mut ran = vec![];
+    for service in &singles {
+        if unit.up(io, service)? {
+            ran.push(service.clone());
+        }
+    }
+    // A pair that is down for now. It has its own version, whatever is staged.
+    let own = ran.is_empty() && slots.iter().all(|s| enabled(home, s));
+    ensure!(
+        !own || release.is_none(),
+        "{name} is a pair already. Deploy rolls its program"
+    );
+    let whole = todo.len() == unit.apps.len() && !own;
+    if whole && left.is_empty() {
+        unit.mend(io)?;
+    }
+    let newer = if whole {
+        unit.wanted(io, release)?
+    } else {
+        None
+    };
+    ensure!(
+        newer.is_none() || left.is_empty(),
+        "{name} runs already from its protected program, which is not the staged one. Stop it \
+         first, or repeat the release that it has"
+    );
     unit.write(host, &limits)?;
     io.control(&["daemon-reload"], None)?;
-    if todo.len() == unit.apps.len() {
-        unit.fill(io, release)?;
-    }
-
-    // From here on a failure starts the single services again.
-    let mut ran = vec![];
-    for app in &todo {
-        let service = single(app);
-        if enabled(home, &service) || !idle(&unit.state(io, &service)?) {
-            ran.push(*app);
+    // From here on a boot has the single services, and a failure starts them again.
+    unit.enable(io, &ran)?;
+    if let Some(newer) = newer {
+        // The helper wants them so. An enabled one is from a way back that was cut off.
+        for service in unit.apps.iter().flat_map(|app| SLOTS.map(|s| slot(app, s))) {
+            if enabled(home, &service) {
+                unit.stop(io, &service)?;
+            }
         }
+        unit.fill(io, &newer)?;
     }
     let change = || -> Result<()> {
-        for app in &ran {
-            unit.stop(io, &single(app))?;
-        }
+        unit.change(io, &ran, &slots)?;
         for app in &todo {
-            let service = slot(app, slot_now);
-            io.control(&["enable", &service], None)?;
-            let limit = Duration::from_secs(limits.wait_seconds.into());
-            io.control(&["start", &service], Some(limit))
-                .with_context(|| {
-                    format!(
-                        "{service} is not ready. Its log is .local/state/hgl-v3/logs/{app}.log \
-                         (limits.pair.wait_seconds)"
-                    )
-                })?;
-            report!("{app} runs as {service}");
+            unit.start(io, app, slot_now, &limits)?;
         }
-        Ok(())
+        ready(&unit, io, |app| {
+            if todo.contains(&app) {
+                slot(app, slot_now)
+            } else {
+                label(home, app)
+            }
+        })?;
+        unit.enable(io, &slots)
     };
     if let Err(why) = change() {
-        return Err(match unit.restore(io, &todo, &ran) {
+        let works = |service: &String| {
+            left.contains(service) && unit.state(io, service).is_ok_and(|s| s == "active")
+        };
+        if slots.iter().all(works) {
+            return Err(why.context(format!(
+                "{name} runs on in the slot that an earlier run started. Run this again"
+            )));
+        }
+        if own {
+            return Err(why.context(format!(
+                "{name} is a pair, with no single service to go back to. systemd goes on with it"
+            )));
+        }
+        return Err(match unit.restore(io, &slots, &ran) {
             Ok(()) if ran.is_empty() => why.context("the pair is stopped again"),
             Ok(()) => why.context("the single service runs again"),
-            Err(e) => why.context(format!(
-                "GOING BACK FAILED TOO: {e:#}. Look at: systemctl --user list-units 'hgl-v3-{name}*'"
-            )),
+            Err(e) => why.context(failed_too(name, &e)),
         });
     }
-    ready(&unit, io)?;
+    for (app, service) in todo.iter().zip(&slots) {
+        report!("{app} runs as {service}");
+    }
+    unit.settle(io)?;
     report!("next: give {name} to deploy's agent, in [deploy.agent.units.{name}], and restart it");
     Ok(())
 }
 
-fn ready(unit: &Unit, io: &impl Io) -> Result<()> {
+fn failed_too(name: &str, e: &anyhow::Error) -> String {
+    format!("GOING BACK FAILED TOO: {e:#}. Look at: systemctl --user list-units 'hgl-v3-{name}*'")
+}
+
+/// The helper says so, and each `service` still runs. Of deploy the helper knows no service.
+fn ready(unit: &Unit, io: &impl Io, service: impl Fn(&str) -> String) -> Result<()> {
     let said = io.helper(unit, "verify")?;
     ensure!(
         said.lines().last() == Some("ready to roll"),
         "the helper does not say that {} is ready to roll",
         unit.name
     );
+    for app in &unit.apps {
+        let service = service(app);
+        ensure!(
+            unit.state(io, &service)? == "active",
+            "{service} got ready and does not run any more. Its log is \
+             .local/state/hgl-v3/logs/{app}.log"
+        );
+    }
     for line in said.lines() {
         report!("  {line}");
     }
@@ -734,39 +1031,87 @@ pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()
     // Its files go last, so what is left of them is a way back that was cut off.
     let left = |app: &&str| there(unit_dir(&host.home).join(slot(app, SLOTS[0])));
     ensure!(unit.apps.iter().any(left), "{name} is no pair here");
-    unit.unserved(host, "first")?;
-    let release = unit.installed(io)?;
+    unit.no_order(host)?;
+    unit.unserved(host, io, "first")?;
     let now = unit.selected(io)?;
+    let limits = host.limits().pair;
+    let singles: Vec<_> = unit.apps.iter().map(|app| single(app)).collect();
+    let (mut ran, mut single_up) = (vec![], false);
     for app in &unit.apps {
-        for s in unit.slots().iter().filter(|s| **s != now) {
+        single_up |= unit.up(io, &single(app))?;
+        for s in unit.slots() {
             let service = slot(app, s);
+            if *s == now && unit.up(io, &service)? {
+                ran.push(service);
+            } else if *s != now {
+                ensure!(
+                    idle(&unit.state(io, &service)?),
+                    "{service} still finishes its work. Go back when it has ended"
+                );
+            }
+        }
+    }
+    // Else the single service never left, or a run before had got past this. Its program is
+    // the right one, and can be newer than the pair's.
+    if !ran.is_empty() || !single_up {
+        let release = unit.installed(io)?;
+        let program = fs::read(&unit.program)?;
+        let same = unit.staged().is_ok_and(|staged| staged == program);
+        // Also if it is the same: a run that was cut off can have left some of the services
+        // with it, or all of them and no record.
+        host.adopt_program(&unit.apps, &unit.program, &digest(&program))?;
+        if !same {
+            report!("{name}: the single service has {release} now");
+        }
+    }
+    // From here on a boot has the selected slot, and a failure starts it again.
+    unit.enable(io, &ran)?;
+    let change = || -> Result<()> {
+        unit.change(io, &ran, &singles)?;
+        for (app, service) in unit.apps.iter().zip(&singles) {
+            io.control(&["start", service], None)?;
             ensure!(
-                idle(&unit.state(io, &service)?),
-                "{service} still finishes its work. Go back when it has ended"
+                unit.state(io, service)? == "active",
+                "{service} does not run. Its log is .local/state/hgl-v3/logs/{app}.log"
             );
         }
-    }
-    let program = fs::read(&unit.program)?;
-    if unit.staged()? != program {
-        host.adopt_program(&unit.apps, &unit.program, &digest(&program))?;
-        report!("{name}: the single service has {release} now");
+        unit.enable(io, &singles)
+    };
+    if let Err(why) = change() {
+        let restore = || -> Result<()> {
+            unit.again(io, &ran);
+            unit.change(io, &[], &ran)?;
+            for app in unit.apps.iter().filter(|app| ran.contains(&slot(app, now))) {
+                unit.stop(io, &single(app))?;
+                unit.start(io, app, now, &limits)?;
+            }
+            unit.sync()
+        };
+        if ran.is_empty() {
+            return Err(why);
+        }
+        return Err(match restore() {
+            Ok(()) => why.context("the pair runs again"),
+            Err(e) => why.context(failed_too(name, &e)),
+        });
     }
     for app in &unit.apps {
-        for s in unit.slots() {
-            unit.stop(io, &slot(app, s))?;
+        for service in unit.slots().iter().map(|s| slot(app, s)) {
+            // A run that was cut off can have removed it, or not have written it yet. systemd
+            // stops no service that it does not know.
+            if there(unit_dir(&host.home).join(&service)) {
+                unit.stop(io, &service)?;
+            }
         }
-        let service = single(app);
-        io.control(&["enable", "--now", &service], None)?;
-        ensure!(
-            unit.state(io, &service)? == "active",
-            "{service} does not run. Its log is .local/state/hgl-v3/logs/{app}.log"
-        );
     }
-    // Without these files it is no pair any more.
-    let limits = host.limits().pair;
-    for (service, _) in unit.files(host, &limits)? {
+    unit.sync()?;
+    // Without these files it is no pair any more. Slot a goes last, by which a run after one
+    // that was cut off knows it.
+    for (service, _) in unit.files(host, &limits)?.into_iter().rev() {
         let path = unit_dir(&host.home).join(service);
         if there(path.clone()) {
+            #[cfg(test)]
+            crate::managed::cut()?;
             host.managed.remove_temp(&path)?;
         }
     }
@@ -785,160 +1130,4 @@ pub fn shown(service: &str, app: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hgl_ai_kit::testing::hub_process::OwnedDir;
-    use std::os::unix::fs::symlink;
-
-    fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
-        let dir = Path::new(ROOT).join(name);
-        Unit {
-            name: name.into(),
-            program: dir.join("bin").join(name),
-            dir,
-            apps: apps.to_vec(),
-            hands_over,
-            home: "/home/svc".into(),
-        }
-    }
-
-    #[test]
-    fn a_service_of_a_pair_starts_the_protected_program_as_its_launcher_did() {
-        let has = |text: &str, line: &str| text.lines().any(|l| l == line);
-        let limits = Limits::DEFAULT;
-        let lander = unit("lander", &["lander"], false).service("lander", "b", &limits);
-        for line in [
-            "Description=HGL v3 lander, slot b of its pair",
-            "Conflicts=hgl-v3-lander.service",
-            "Type=notify",
-            "Environment=HGL_AI_HOST_FILE=/home/svc/.local/share/hgl-v3/services/lander.toml",
-            "ExecStart=/opt/hgl-v3/units/lander/bin/lander",
-            // The helper's own limit, manager_seconds, is the one that counts.
-            "TimeoutStartSec=infinity",
-        ] {
-            assert!(has(&lander, line), "{line} in {lander}");
-        }
-        // Nobody waits for its work, so systemd's own limit for a stop stays.
-        assert!(!lander.contains("KillMode") && !lander.contains("TimeoutStopSec"));
-
-        let limits = Limits {
-            start_seconds: 60,
-            stop_seconds: 7200,
-            agent_start_seconds: 30,
-            ..limits
-        };
-        let builder = unit("builder", &["builder"], true).service("builder", "a", &limits);
-        for line in [
-            "Environment=HGL_AI_CAP=/home/svc/.local/bin/v3/bin/cap",
-            "ExecStart=/opt/hgl-v3/units/builder/bin/builder builder serve",
-            "KillMode=mixed",
-            "TimeoutStopSec=7200",
-            "TimeoutStartSec=60",
-        ] {
-            assert!(has(&builder, line), "{line} in {builder}");
-        }
-        let bridge = unit("bridge", &["bridge"], true).service("bridge", "a", &limits);
-        let file = "Environment=HGL_AI_HOST_FILE=/home/svc/.local/share/hgl-v3/bridge/host.toml";
-        assert!(has(&bridge, file), "{bridge}");
-
-        // Deploy's two services end by themselves for a new program. Only the agent is put
-        // back, for `serve` rolls nothing.
-        let deploy = unit("deploy", &["deploy", "deploy-agent"], false);
-        for (app, words, start, back) in [
-            ("deploy", "serve", "30", false),
-            ("deploy-agent", "agent", "30", true),
-        ] {
-            let text = deploy.service(app, "a", &limits);
-            for line in [
-                &format!("ExecStart=/opt/hgl-v3/units/deploy/bin/deploy {words}"),
-                &format!("TimeoutStartSec={start}"),
-                "SuccessExitStatus=75",
-                "RestartForceExitStatus=75",
-            ] {
-                assert!(has(&text, line), "{line} in {text}");
-            }
-            assert_eq!(has(&text, &format!("OnFailure={BACK}")), back);
-        }
-    }
-
-    #[test]
-    fn a_service_is_known_by_the_slot_that_is_enabled() {
-        let dir = OwnedDir::new("pair").unwrap();
-        let home = dir.path();
-        let units = unit_dir(home);
-        let wants = units.join("default.target.wants");
-        fs::create_dir_all(&wants).unwrap();
-        let on = |service: &str| symlink("x", wants.join(service)).unwrap();
-        let off = |service: &str| fs::remove_file(wants.join(service)).unwrap();
-        let state = |state: &'static str| move |_: &[&str]| Ok(state.to_owned());
-        let (single, a, b) = (single("state"), slot("state", "a"), slot("state", "b"));
-
-        // Never staged, and then the single service, on or off.
-        assert_eq!(label(home, "state"), single);
-        on(&single);
-        for file in [&single, &a, &b] {
-            fs::write(units.join(file), "").unwrap();
-        }
-        assert_eq!(label(home, "state"), single);
-        assert!(!in_use(home, "state"));
-        assert!(!busy(home, "state", |_| panic!("no pair to ask")).unwrap());
-
-        // In the middle of a move both are enabled. The pair is what a start would take.
-        on(&b);
-        assert_eq!(label(home, "state"), b);
-        off(&single);
-        assert_eq!(to_start(home, "state").unwrap(), b);
-        assert!(busy(home, "state", state("inactive")).unwrap());
-
-        // Down. Which slot is next only the helper knows.
-        off(&b);
-        assert!(in_use(home, "state"));
-        assert!(!busy(home, "state", state("inactive")).unwrap());
-        assert!(busy(home, "state", state("deactivating")).unwrap());
-        let why = to_start(home, "state").unwrap_err().to_string();
-        assert!(why.ends_with("install pair state"), "{why}");
-        assert_eq!(shown(&b, "state").unwrap(), "slot b of its pair");
-        assert_eq!(shown(&single, "state"), None);
-    }
-
-    #[test]
-    fn only_a_unit_of_the_hubs_login_can_have_a_directory() {
-        for unit in ["bridge", "lander", "deploy"] {
-            known(unit).unwrap();
-        }
-        // The agent is the other half of deploy's unit.
-        for unit in ["console", "deploy-agent", "nats", "tree", "../x", ""] {
-            assert!(known(unit).is_err(), "{unit}");
-        }
-        let commit = "0a".repeat(20);
-        assert!(is_release(&format!("{commit}.20261218-161000-2b3c4d")));
-        for bad in [
-            commit.clone(),
-            format!("{commit}."),
-            format!("{commit}.20261218-161000"),
-            format!("{commit}.20261218-161000-2B3C4D"),
-            format!("{commit}.20261218-161000-2b3c4d-1"),
-            format!("{}.20261218-161000-2b3c4d", &commit[1..]),
-            format!("{commit}.20261218-161000-2b3c4d\n"),
-        ] {
-            assert!(!is_release(&bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_stage_changes_the_figures_that_it_names_and_no_wait_is_nothing() {
-        let own = |text: &str| toml::from_str::<Figures>(text).map(|f| f.over(Limits::DEFAULT));
-        let limits = own("wait_seconds=30\nstart_seconds=900").unwrap();
-        limits.validate().unwrap();
-        assert_eq!((limits.wait_seconds, limits.start_seconds), (30, 900));
-        assert_eq!(limits.agent_start_seconds, 300);
-        assert!(
-            limits
-                .shown()
-                .contains("start 900 s (start_seconds), stop none")
-        );
-        assert!(own("wait_seconds=0").unwrap().validate().is_err());
-        assert!(own("agent_start_seconds=0").unwrap().validate().is_err());
-        assert!(own("wait=1").is_err());
-    }
-}
+mod tests;

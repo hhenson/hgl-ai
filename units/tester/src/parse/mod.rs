@@ -10,6 +10,7 @@ mod hgltest;
 mod junit;
 mod lines;
 mod msvc;
+mod pytest;
 pub(crate) mod xml;
 
 use std::borrow::Cow;
@@ -114,6 +115,11 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    /// Whether a test that failed is known by its name.
+    pub fn has_failed(&self) -> bool {
+        self.tests.iter().any(|t| t.outcome == Outcome::Fail)
+    }
+
     fn push(&mut self, f: Found) {
         match f.severity {
             Severity::Error => self.errors.push(f),
@@ -214,6 +220,20 @@ pub fn parse(
     };
     p.dedupe(kind);
     p
+}
+
+/// The tests of a log in which one failed, by whichever test tool wrote it: for a step whose
+/// own parser found none (hgl-ai#4205). `times` the step ran, one log after the other, and
+/// each one's result of a test counts.
+pub fn failed_tests(log: &[u8], times: u32) -> Option<Parsed> {
+    let tools = [cargo::parse, ctest::parse, pytest::parse, hgltest::parse];
+    tools.iter().find_map(|parse| {
+        let mut p = parse(log);
+        if times <= 1 {
+            p.dedupe(ParserKind::Lines);
+        }
+        p.has_failed().then_some(p)
+    })
 }
 
 /// One line of a log: its byte range (without the newline) and its text for matching

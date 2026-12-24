@@ -7,9 +7,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use super::alive::Every;
 use crate::clock::Clock;
-use crate::settings;
+use crate::settings::{self, Every};
 use crate::way::{Check, Level};
 
 const SOCKET: &str = "NOTIFY_SOCKET";

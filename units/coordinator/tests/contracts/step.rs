@@ -88,7 +88,7 @@ async fn a_named_task_starts_ahead_of_the_others_over_a_full_count() {
     let answering = p.answer_requests(&unit).await;
     let ask = request("ov-1", 66, assign());
     let aside = set_aside(take(&ctx, &ask).await);
-    assert_eq!(aside, ["tasks in hand: 1 of 1"]);
+    assert_eq!(aside, ["tasks in hand: 1 of 1 (hgl-ai#2385)"]);
     assert_eq!(assigned(&p), [2385, 66]);
 
     let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
@@ -113,6 +113,26 @@ async fn a_named_task_starts_ahead_of_the_others_over_a_full_count() {
     assert_eq!(assigned(&p), [2385, 66]);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Another task's bind found the bridge of the first choice silent (#4239).
+#[tokio::test]
+async fn a_step_that_names_no_account_takes_a_host_that_answers() {
+    let (p, unit, ctx, m) = full().await;
+    let first = end(&m, 9, true);
+    let outcome = with_silence(dispatch(), &p, &ctx, &first, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let waits = sent(&p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(waits.body["worker"]["issue"], 77);
+    assert_eq!(waits.body["host"], "host-a");
+
+    let answering = p.answer_requests(&unit).await;
+    set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(bind.body["worker"]["issue"], 66);
+    assert_eq!(bind.body["host"], "host-b");
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -227,7 +247,11 @@ async fn a_step_is_refused_with_what_stands_in_the_way() {
         ),
         (
             json!({"step":"assign","over":true}),
-            "\"over\" is not served yet",
+            "--over needs --account",
+        ),
+        (
+            json!({"step":"closed","account":"codex-b"}),
+            "\"account\" is not served yet",
         ),
         (
             json!({"step":"assign","carried":"a".repeat(40),"wrote":["gpt"]}),
@@ -273,6 +297,84 @@ async fn a_step_is_refused_with_what_stands_in_the_way() {
     assert_eq!(dispatch().handle(&ctx, &ended).await, Handled::Done);
     let why = refusal(take(&ctx, &request("ov-7", 2385, assign())).await);
     assert!(why.contains("the task is over"), "{why}");
+}
+
+/// The worker's turn is shown on a host that is gone for good (#4308).
+#[tokio::test]
+async fn a_worker_on_a_host_that_is_gone_is_bound_on_another_over_its_turn() {
+    let (mut p, unit, ctx, _) = idle().await;
+    revise(&p, "bridge.host-a", IMPL_DOC, |d| {
+        d["turn"] = json!({"id":TURN});
+    })
+    .await;
+    let value = json!({"step":"assign","account":"codex-b"});
+    let why = refusal(take(&ctx, &request("ov-1", 2385, value.clone())).await);
+    assert!(why.contains(TURN) && why.contains("--over"), "{why}");
+    assert_eq!(sent(&p, "note.assign").len(), 1);
+
+    let answering = p.answer_requests(&unit).await;
+    let mut over = value;
+    over["over"] = json!(true);
+    let ask = request("ov-2", 2385, over);
+    let aside = set_aside(take(&ctx, &ask).await).join("\n");
+    assert!(aside.contains(TURN), "{aside}");
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(bind["over"], true);
+    assert_eq!(
+        (&bind["number"], &bind["host"]),
+        (&json!(2), &json!("host-b"))
+    );
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.env.id, bind["step"]);
+    assert_eq!(
+        decision.body["override"],
+        json!({"request":"ov-2","over":true})
+    );
+    assert_eq!(sent(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The merge of the first task's pull request, which the lander never records,
+/// keeps its place in N from the tasks that wait (#4308).
+#[tokio::test]
+async fn a_merge_with_no_record_is_closed_and_the_next_task_starts() {
+    let (mut p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let pull = |seq: u64, file: &str, issue: Option<u64>| {
+        let e = example(&format!("forge/evt.forge.pr.v1.examples/ok/{file}.json"));
+        let e = serde_json::to_vec(&e).unwrap();
+        let mut pull = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        let about = pull.env.about.as_mut().unwrap();
+        (about.pr, about.issue) = (Some(40), issue);
+        about.head = Some("0e9d8c7b6a5f4e3d2c1b0a99887766554433221f".into());
+        pull
+    };
+    let close = |id: &str| request(id, 2385, json!({"step":"closed"}));
+    let opened = pull(5, "opened-with-files", Some(2385));
+    assert_eq!(dispatch().handle(&ctx, &opened).await, Handled::Done);
+    let why = refusal(take(&ctx, &close("ov-1")).await);
+    assert!(why.contains("close it first"), "{why}");
+    let shut = end(&m, 6, false);
+    assert_eq!(dispatch().handle(&ctx, &shut).await, Handled::Done);
+    let why = refusal(take(&ctx, &close("ov-2")).await);
+    assert!(why.contains("#40 is open"), "{why}");
+    let merged = pull(7, "merged", None);
+    assert_eq!(dispatch().handle(&ctx, &merged).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert!(sent(&p, "note.closed").is_empty());
+
+    for _ in 0..2 {
+        let aside = set_aside(take(&ctx, &close("ov-3")).await);
+        assert_eq!(aside, ["the lander has no record of the merge of #40"]);
+        assert_eq!(assigned(&p), [2385, 77]);
+        assert_eq!(sent(&p, "note.closed").len(), 1);
+    }
+    assert!(sent(&p, "note.landed").is_empty());
+    let why = refusal(take(&ctx, &close("ov-4")).await);
+    assert!(why.contains("the task is over"), "{why}");
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 async fn label_of(p: &Player, m: &Message, issue: u64) -> Message {
@@ -420,6 +522,100 @@ async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
     let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
     assert_eq!(decision.body["override"], json!({"request":"ov-1"}));
     assert!(answering.findings().is_empty());
+}
+
+/// The bridge of host-b makes the open bind void, which is the request after
+/// `n` others.
+async fn makes_void(p: &Player, open: &Value, n: usize) {
+    let bridge = p.connect("bridge.host-b");
+    p.hub.until(|_| sent(p, "req.bridge.bind").len() > n).await;
+    let void = sent(p, "req.bridge.bind")[n].clone();
+    assert_eq!(void.body["void"], true);
+    assert_eq!(void.body["host"], "host-b");
+    assert_eq!(void.body["number"], open["number"]);
+    let doc = json!({"seat":open["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
+        "voided":[open["number"]]});
+    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
+    bridge.doc_create(key, doc).await.unwrap();
+    let done = Reply::done().body(&void.env.id);
+    bridge.answer(&void, done).await.unwrap();
+}
+
+/// The step is refused once the bind is void, also in a later try than the one
+/// that made it so, and when the request is given again after a stop (#4435).
+#[tokio::test]
+async fn a_refusal_names_the_bind_that_was_made_void_before_it() {
+    for cut in [None, Some("doc.coordinator.steps")] {
+        let (p, _, ctx) = unanswered().await;
+        let binds = sent(&p, "req.bridge.bind");
+        let open = binds.last().unwrap().body.clone();
+        let decided = sent(&p, "evt.coordinator.decision").len();
+        if let Some(point) = cut {
+            // The first write to it follows the save of the row.
+            p.hub.cut(point, 0);
+        }
+        let value = json!({"step":"assign","account":"codex-b","model":"other","over":true});
+        let ask = request("ov-2", 66, value);
+        let (outcome, ()) = tokio::join!(take(&ctx, &ask), makes_void(&p, &open, binds.len()));
+        let why = refusal(outcome);
+        assert!(
+            why.contains("the mix gives no other on codex-b"),
+            "{cut:?}: {why}"
+        );
+        let void = format!(
+            "already set aside: the open bind {} on host-a, whose bridge does not answer: its \
+             number is void",
+            open["number"]
+        );
+        assert!(why.ends_with(&void), "{cut:?}: {why}");
+        // The kit gives a request with no record to a new process: only the
+        // row can tell it of the bind.
+        assert_eq!(refusal(take(&ctx, &ask).await), why, "{cut:?}");
+        // It is told to no other request.
+        let mut other = ask.clone();
+        other.env.id = "ov-3".into();
+        let theirs = refusal(take(&ctx, &other).await);
+        assert!(!theirs.contains("already set aside"), "{cut:?}: {theirs}");
+        // Nothing was bound, and no decision says that it was.
+        assert_eq!(sent(&p, "req.bridge.bind").len(), binds.len() + 1);
+        assert_eq!(sent(&p, "evt.coordinator.decision").len(), decided);
+        assert_eq!(assigned(&p), [2385]);
+    }
+}
+
+/// The host of an open bind is gone for good. The bridge of another makes its
+/// number void, and the worker is bound there (#4308).
+#[tokio::test]
+async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
+    let (mut p, unit, ctx) = unanswered().await;
+    let open = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(open["host"], "host-a");
+    let n = sent(&p, "req.bridge.bind").len();
+    let value = json!({"step":"assign","account":"codex-b","over":true});
+    let ask = request("ov-2", 66, value);
+    let bridge = p.connect("bridge.host-b");
+    let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
+        makes_void(&p, &open, n).await;
+        p.hub
+            .until(|_| sent(&p, "req.bridge.bind").len() > n + 1)
+            .await;
+        let bind = sent(&p, "req.bridge.bind")[n + 1].clone();
+        assert_eq!(bind.body["host"], "host-b");
+        assert_eq!(bind.body["number"], 2);
+        assert_eq!(bind.body["over"], true);
+        let done = Reply::done().body(&bind.env.id);
+        bridge.answer(&bind, done).await.unwrap();
+    });
+    let aside = set_aside(outcome).join("\n");
+    assert!(aside.contains("its number is void"), "{aside}");
+    assert_eq!(assigned(&p), [2385, 66]);
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(
+        decision.body["override"],
+        json!({"request":"ov-2","over":true})
+    );
+    assert_eq!(open_steps(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 const RETRY: chrono::Duration = chrono::Duration::seconds(300);
@@ -593,7 +789,7 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         tokio::task::spawn_blocking(run).await.unwrap()
     };
     let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
-    let aside = "  set aside: tasks in hand: 1 of 1\n";
+    let aside = "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)\n";
     assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
     assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
     assert_eq!(assigned(&p), [2385, 66]);
@@ -612,6 +808,17 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         "{said}"
     );
 
+    let (code, said) = ask("override step hgl-ai#77 closed --reason now --id ov-4").await;
+    assert_eq!(code, 1);
+    assert!(said.contains("close it first"), "{said}");
+
+    // The kit judges these two: nothing holds the unit up here.
+    for (way, id) in [("skip", "ov-5"), ("unskip", "ov-6")] {
+        let (code, said) = ask(&format!("override {way} event-1 --reason now --id {id}")).await;
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains(&format!("refused {id}: ")), "{said}");
+    }
+
     let before = p.hub.stored().len();
     let on_an_account = format!("{review} --account codex-b");
     for args in [
@@ -625,6 +832,13 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         "override step hgl-ai assign --reason r",
         "override step hgl-ai#66 assign",
         "override step hgl-ai#66 assign --reason r --over",
+        "override step hgl-ai#66 assign --over --account codex-b --over --reason r",
+        "override step hgl-ai#66 closed",
+        "override skip event-1",
+        "override skip event-1 --reason r --reason s",
+        "override skip --reason r",
+        "override step hgl-ai#66 closed --reason r --account codex-b",
+        "override step hgl-ai#66 closed --reason r --over",
         "override step hgl-ai#66 assign --reason r --model m",
         "override step hgl-ai#66 assign --reason r --wait 0",
         "override step hgl-ai#66 assign --reason r --reason s",

@@ -302,6 +302,37 @@ async fn a_unit_cannot_land_on_fewer_platforms_than_main_names() -> Result<()> {
     Ok(())
 }
 
+/// The change adds the Mac to a unit that main has on Linux alone. Landed by the
+/// row for Linux, it would hold the next gate of the kit.
+#[tokio::test]
+async fn a_unit_cannot_land_without_the_platform_that_it_adds() -> Result<()> {
+    let mut rig = rig(&["units/demo/src/a"]).await?;
+    let ws = rig.primary.clone();
+    let more = format!("name='demo'\nplatforms={BOTH}\n");
+    let head = with_text(&ws, &rig.staged.head, "units/demo/unit.toml", &more).await?;
+    for name in [SOURCE, "refs/pull/34/head"] {
+        ws.run_checked(&["update-ref", name, &head], None, None)
+            .await?;
+    }
+    let main = rig.staged.main.clone();
+    rig.staged = rig.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+    let (fleet, hub) = set_up(rig, &(DEFAULT.to_owned() + &rows("")), Work::Pass).await?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 1, "row demo lacks macos-arm64")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub) && asked(&fleet).is_empty());
+    let row = |on: &str| format!("units.demo]\nverdicts={on}\n");
+    let units = rows("").replace(&row(LINUX), &row(BOTH));
+    Fleet::rows(fleet.dir.path(), &(DEFAULT.to_owned() + &units))?;
+    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+    let units = json!([{"unit":"demo","platforms":["linux-x86_64","macos-arm64"]}]);
+    assert_eq!(stated(&hub, LANDED)[0].body["units"], units);
+    running.stop().await?;
+    Ok(())
+}
+
 /// The owner's row opens an area. Without it the ask ends, as before.
 #[tokio::test]
 async fn an_area_without_a_row_has_no_gate() -> Result<()> {
@@ -320,6 +351,21 @@ async fn an_area_without_a_row_has_no_gate() -> Result<()> {
 }
 
 const STEP: &str = "read-3-7-demo-12";
+
+/// The rules, with these control seats as designers.
+async fn designers(fleet: &Fleet, names: &[&str]) -> Result<()> {
+    let hub = fleet.hub("rules");
+    let old = hub.doc_get("doc.rules.rules").await?.unwrap();
+    let seat = |name: &&str| {
+        json!({"name":name,"role":"designer","account":"codex-b",
+            "model":"gpt-6.2-sol"})
+    };
+    let mut rules = old.value;
+    rules["seat"] = names.iter().map(seat).collect();
+    hub.doc_update("doc.rules.rules", rules, old.revision)
+        .await?;
+    Ok(())
+}
 
 /// A turn of a seat that writes nothing, with the note that it took in.
 fn turn(example: &str, seat: Value, role: &str, note: Value) -> Draft {
@@ -350,6 +396,7 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     let rig = rig(&["contracts/b.json"]).await?;
     let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
     install_checks(&fleet)?;
+    designers(&fleet, &["designer"]).await?;
     let facts = fleet.facts().await?;
     let (lander, running) = begin(&fleet).await?;
     let over = |hub: &MemoryHub| landed(hub) || ended(hub);
@@ -371,7 +418,9 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     };
     let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{STEP}"),
         "time":"20261219T145900Z"});
-    let request = json!({"trigger":3,"rule":"contract-read","action":"forward","to":"designer",
+    // It answers the newest event of this visit.
+    let trigger = fleet.hub("lander").events_tail().await?.seq;
+    let request = json!({"trigger":trigger,"rule":"contract-read","action":"forward","to":"designer",
         "reason":"a contract change","candidates":[],"state":"applied","note":note});
     let request = Draft::new("evt.coordinator.decision", request);
     let request = request.v(2).id(STEP).about(about.clone());
@@ -383,29 +432,46 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     assert!(!over(&hub) && asked(&fleet).is_empty());
     let designer = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
     let seat = serde_json::from_value(designer.clone())?;
+    let note = json!({"id":format!("note-{STEP}"),"seq":19,"kind":"assign","from":"coordinator"});
+    let turn_of_designer = |phase| turn(phase, designer.clone(), "designer", note.clone());
+    bridge.publish(turn_of_designer(started)).await?;
     let done = Draft::new("evt.roles.done", json!({"text":"The contract is right."}))
         .v(2)
         .id("designer-done")
         .about(About {
             step: Some(STEP.into()),
-            ..about
+            ask: Some(format!("note-{STEP}")),
+            ..about.clone()
         })
         .from_parts(seat, "designer");
     bridge.publish(done).await?;
-    let note = json!({"id":format!("note-{STEP}"),"seq":19,"kind":"assign","from":"coordinator"});
-    bridge
-        .publish(turn(ended_turn, designer, "designer", note))
-        .await?;
-    // The review that was there began before the read.
+    bridge.publish(turn_of_designer(ended_turn)).await?;
+    // The review that was there was asked for before the read.
     until(&lander, &hub, |hub| {
-        over(hub) || says(hub, 2, "not begun after the designer's read")
+        over(hub) || says(hub, 2, "not asked for after the designer's read")
     })
     .await;
     assert!(!over(&hub) && asked(&fleet).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
 
-    let note = json!({"id":"note-review","seq":21,"kind":"review","from":"coordinator"});
+    // Another designer by the rules has not read it.
+    designers(&fleet, &["drafts"]).await?;
+    until(&lander, &hub, |hub| {
+        over(hub) || says(hub, 1, "a read by drafts")
+    })
+    .await;
+    assert!(!over(&hub) && asked(&fleet).is_empty());
+    designers(&fleet, &["designer"]).await?;
+
     let reviewer = review.body["reviewer"].clone();
+    let trigger = fleet.hub("lander").events_tail().await?.seq;
+    let request = json!({"trigger":trigger,"rule":"ready-review","action":"review","to":null,
+        "reason":"the last stage","candidates":[],"state":"applied","binding":{
+        "worker":reviewer,"number":1,"host":"host-a","account":"review-a","model":"gemini-4-neon"}});
+    let request = Draft::new("evt.coordinator.decision", request);
+    let request = request.v(2).id("review-2").about(about);
+    fleet.hub("coordinator").publish(request).await?;
+    let note = json!({"id":"note-review-2","seq":21,"kind":"review","from":"coordinator"});
     bridge
         .publish(turn(started, reviewer, "reviewer", note))
         .await?;
@@ -457,5 +523,52 @@ async fn a_waived_review_waives_no_designers_read() -> Result<()> {
     ));
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
+    Ok(())
+}
+
+/// Where the lander saw the branch at another visit before, a request that answers an
+/// event from before it saw this one is not proved to be of it.
+#[tokio::test]
+async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<()> {
+    for first in [true, false] {
+        let rig = rig(&["contracts/b.json"]).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        install_checks(&fleet)?;
+        designers(&fleet, &["designer"]).await?;
+        let (lander, running) = begin(&fleet).await?;
+        // No loop has read the visits yet.
+        let own = fleet.hub("lander");
+        let trigger = own.events_tail().await?.seq;
+        let mut doc = own.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["34"]["after"] = json!(trigger);
+        doc.value["seen"]["34"]["first"] = json!(first);
+        own.doc_update(VISITS, doc.value, doc.revision).await?;
+        let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{STEP}"),
+            "time":"20261219T145900Z"});
+        let request = json!({"trigger":trigger,"rule":"contract-read","action":"forward",
+            "to":"designer","reason":"a contract change","candidates":[],"state":"applied",
+            "note":note});
+        let request = Draft::new("evt.coordinator.decision", request);
+        let request = request.v(2).id(STEP).about(About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(34),
+            head: Some(fleet.rig.staged.head.clone()),
+            ..Default::default()
+        });
+        fleet.hub("coordinator").publish(request).await?;
+        let taken = "missing: the designer's read of the contract";
+        let old = format!(
+            "answers EVT {trigger}, and this visit is proved only from EVT {}",
+            trigger + 1
+        );
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, taken) || says(hub, 1, &old)
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub));
+        assert_eq!((says(&hub, 1, taken), says(&hub, 1, &old)), (first, !first));
+        running.stop().await?;
+    }
     Ok(())
 }

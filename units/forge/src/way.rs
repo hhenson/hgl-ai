@@ -1,0 +1,230 @@
+//! `hgl-ai forge override WAY ITEM --reason "..." [--thread ID] [--id ID]`
+//! (design/v3/3-contracts.md, "One command shape"): the operator's side of
+//! `req.forge.override`. After the notifier's `way.rs`. The arguments are checked before
+//! the hub is reached.
+use anyhow::{Context as _, Result, anyhow, bail};
+use chrono::Duration;
+use hgl_ai_kit::{
+    Answer, Draft, Hub, Override, Reply, State, UtcClock,
+    command::{self, Command, Ctx, Done, Usage, WithValue},
+    hub::{is_id, is_repo, nats::NatsHub},
+    settings,
+    way::{SKIP, UNSKIP},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(crate) const READ: &str = "read";
+const WAYS: [&str; 3] = [READ, SKIP, UNSKIP];
+/// How long the command waits for the answer, as the other units' do.
+const WAIT: Duration = Duration::minutes(5);
+
+const TEXT: &str =
+    "usage: hgl-ai forge override read REPO N --reason REASON [--thread ID] [--id ID]
+       hgl-ai forge override <skip|unskip> MESSAGE --reason REASON [--thread ID] [--id ID]
+read: the adaptor reads the issue or pull request on the forge and states it again.
+skip: sets aside one message that the adaptor cannot get past. unskip: gives it again.";
+
+fn usage(why: impl std::fmt::Display) -> anyhow::Error {
+    Usage(format!("{why}\n{TEXT}")).into()
+}
+
+/// One override as the operator typed it, checked and not sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Order {
+    /// The way and its item, for the answer's line.
+    what: String,
+    id: Option<String>,
+    body: Value,
+}
+
+/// The unit's ways: `hgl-ai forge override` alone.
+pub fn list() -> Done {
+    Done::new(json!(WAYS), WAYS.join("\n") + "\n")
+}
+
+/// Read the arguments after `override`.
+pub fn parse(args: &[&str]) -> Result<Order> {
+    let (what, way, item, options) = match args {
+        [READ, repo, number, options @ ..] => {
+            if !is_repo(repo) {
+                return Err(usage(format!("{repo:?} is not a repository")));
+            }
+            let n = number.parse::<u64>().ok().filter(|n| *n > 0);
+            let n = n.ok_or_else(|| {
+                usage(format!(
+                    "{number:?} is not the number of an issue or a pull request"
+                ))
+            })?;
+            let item = json!({ "repo": repo, "number": n });
+            (format!("{READ} {repo}#{n}"), READ, item, options)
+        }
+        [way @ (SKIP | UNSKIP), message, options @ ..] => {
+            if !is_id(message) {
+                return Err(usage(format!("{message:?} is not a message id")));
+            }
+            let item = json!({ "id": message });
+            (format!("{way} {message}"), *way, item, options)
+        }
+        [way, ..] if !WAYS.contains(way) => {
+            return Err(usage(format!("{way:?} is not a way of forge")));
+        }
+        _ => return Err(usage("override needs a way and its item")),
+    };
+    let (mut reason, mut thread, mut id) = (None, None, None);
+    let mut rest = options;
+    while let [flag, tail @ ..] = rest {
+        let slot = match *flag {
+            "--reason" => &mut reason,
+            "--thread" => &mut thread,
+            "--id" => &mut id,
+            _ => return Err(usage(format!("unexpected argument {flag:?}"))),
+        };
+        let [value, tail @ ..] = tail else {
+            return Err(usage(format!("{flag} needs a value")));
+        };
+        if slot.replace((*value).to_owned()).is_some() {
+            return Err(usage(format!("{flag} is given twice")));
+        }
+        rest = tail;
+    }
+    let reason = reason
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(|| usage("an override needs --reason"))?;
+    if let Some(id) = id.as_deref().filter(|id| !is_id(id)) {
+        return Err(usage(format!("--id {id:?} is not a request id")));
+    }
+    let mut body = json!({ "way": way, "item": item, "reason": reason });
+    if let Some(thread) = thread {
+        body["thread"] = json!(thread);
+    }
+    // `override.v1`'s own rules, such as the thread's length.
+    serde_json::from_value::<Override>(body.clone())?
+        .check()
+        .map_err(usage)?;
+    Ok(Order { what, id, body })
+}
+
+impl Order {
+    /// The request's body: `override.v1`, or `override.forge.v1` for `read`.
+    pub fn body(&self) -> &Value {
+        &self.body
+    }
+
+    /// Send it as `hub`'s identity, which has to be the operator's, and wait for the answer.
+    pub async fn send(&self, hub: &dyn Hub) -> Result<Done> {
+        let mut draft = Draft::new("req.forge.override", self.body.clone());
+        if let Some(id) = &self.id {
+            draft = draft.id(id);
+        }
+        let until = hub.clock().now() + WAIT;
+        let (id, reply) = match hub.request(draft, until).await? {
+            Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
+            Answer::NoAnswer { id } => {
+                bail!("no answer to {id}, so its outcome is not known: ask again with --id {id}")
+            }
+        };
+        let value = reply.body(&id);
+        let what = &self.what;
+        let state = match reply.state {
+            State::Refused => {
+                let reason = reply.with_reason().reason.unwrap_or_default();
+                let why = anyhow!("{what} refused: {reason} ({id})");
+                return Err(WithValue::new(why, value).into());
+            }
+            State::Done => "done",
+            State::Accepted => "accepted, its record follows",
+        };
+        Ok(Done::new(value, format!("{what} {state} ({id})\n")))
+    }
+}
+
+/// The command group `hgl-ai forge`.
+pub struct Forge;
+
+impl Command for Forge {
+    fn unit(&self) -> &str {
+        "forge"
+    }
+
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn run(&self, ctx: &Ctx) -> Result<Done> {
+        let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+        let args = args.strip_prefix(&["forge"]).unwrap_or(&args);
+        // A way out is read whole before the hub is reached, and its list needs no hub.
+        let order = match args {
+            ["override", ..] if ctx.request.is_some() => {
+                return Err(usage("override takes no --request"));
+            }
+            ["override"] => return Ok(list()),
+            ["override", rest @ ..] => parse(rest)?,
+            _ => return Err(usage("forge has one command, override")),
+        };
+        // The hub takes an override from the operator alone, so it goes with the caller's
+        // own `[hub]` and never by a seat's relay.
+        let cfg: settings::HubSettings = settings::load_from(&ctx.host_file()?, "hub")?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let hub =
+                    NatsHub::connect(&cfg.url, &cfg.credential_path()?, Arc::new(UtcClock)).await?;
+                order.send(&hub).await
+            })
+    }
+}
+
+/// The program as `hgl-ai forge`.
+pub fn main() -> std::process::ExitCode {
+    command::main(&Forge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arguments_become_the_request() {
+        let read = parse(&["read", "demo", "12", "--reason", "a webhook was lost"]).unwrap();
+        assert_eq!(
+            read.body(),
+            &json!({"way":"read","item":{"repo":"demo","number":12},"reason":"a webhook was lost"})
+        );
+        for way in [SKIP, UNSKIP] {
+            let args = [
+                way, "m-1", "--thread", "c-1", "--reason", "x", "--id", "o-1",
+            ];
+            let order = parse(&args).unwrap();
+            assert_eq!(
+                order.body(),
+                &json!({"way":way,"item":{"id":"m-1"},"reason":"x","thread":"c-1"})
+            );
+            assert_eq!(order.id.as_deref(), Some("o-1"));
+        }
+        assert_eq!(list().text, "read\nskip\nunskip\n");
+    }
+
+    #[test]
+    fn wrong_arguments_are_a_usage_error() {
+        for args in [
+            &["read"][..],
+            &["read", "demo", "--reason", "x"],
+            &["read", "demo", "0", "--reason", "x"],
+            &["read", "owner/demo", "12", "--reason", "x"],
+            &["skip"],
+            &["skip", "m 1", "--reason", "x"],
+            &["skip", "m-1"],
+            &["skip", "m-1", "--reason", " "],
+            &["skip", "m-1", "--reason", "x", "--reason", "y"],
+            &["skip", "m-1", "--reason"],
+            &["skip", "m-1", "--reason", "x", "--id", "a b"],
+            &["skip", "m-1", "--reason", "x", "--force"],
+            &["renew", "demo", "--reason", "x"],
+        ] {
+            assert!(parse(args).unwrap_err().is::<Usage>(), "{args:?}");
+        }
+    }
+}

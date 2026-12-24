@@ -1,8 +1,9 @@
 //! The forge's editable pieces, keyed by forge id. A finding is a comment
 //! attached to a review, never a second copy in the issue comments.
 use super::*;
+use serde::{Deserialize, Serialize};
 pub const PART_BYTES: usize = 768 * 1024;
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Thread {
     issue: Value,
     comments: BTreeMap<u64, Value>,
@@ -10,6 +11,9 @@ pub struct Thread {
     parts: usize,
 }
 impl Thread {
+    pub fn title(&self) -> Option<&str> {
+        self.issue["title"].as_str()
+    }
     pub fn fold(&mut self, t: &Task, e: &Event, out: &mut BTreeMap<String, Value>) {
         let b = e.b;
         let mut piece = json!({});
@@ -27,6 +31,16 @@ impl Thread {
             if !value.is_null() {
                 piece[field] = value.clone();
             }
+        }
+        // Text too large for one message: keep none of it, not even its prefix.
+        let size = &e.field("wire_cut")["original_bytes"];
+        if size.is_u64() {
+            piece["body"] = json!(format!(
+                "[state: this text is not shown. It has {size} bytes and is too large \
+                 for one message. Read it on the forge.]"
+            ));
+            piece["wire_cut"] = json!({"original_bytes":size});
+            remove(&mut piece, &["cut"]);
         }
         match (e.kind, text(&b["kind"])) {
             ("evt.forge.issue", "issue-opened" | "issue-edited")
@@ -168,6 +182,8 @@ fn push(v: &mut Value, field: &str, item: Value) {
     }
     v[field].as_array_mut().unwrap().push(item);
 }
+// Each text with the marks that go with it.
+const TEXTS: [(&str, &[&str]); 2] = [("body", &["cut", "wire_cut"]), ("title", &["title_cut"])];
 fn update(v: &mut Value, piece: Value) {
     if v.is_null() {
         *v = piece;
@@ -180,16 +196,17 @@ fn update(v: &mut Value, piece: Value) {
                 extend(v, pick(&piece, &[key]));
             }
         }
-        for (key, marker) in [("body", "cut"), ("title", "title_cut")] {
+        for (key, marks) in TEXTS {
             if v.get(key).is_none() && piece.get(key).is_some() {
-                extend(v, pick(&piece, &[key, marker]));
+                extend(v, pick(&piece, &[key]));
+                extend(v, pick(&piece, marks));
             }
         }
         return;
     }
-    for (field, marker) in [("body", "cut"), ("title", "title_cut")] {
+    for (field, marks) in TEXTS {
         if piece.get(field).is_some() {
-            remove(v, &[marker]);
+            remove(v, marks);
         }
     }
     extend(v, piece);

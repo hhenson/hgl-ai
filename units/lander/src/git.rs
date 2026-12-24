@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -109,6 +110,8 @@ pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
     timeout: Duration,
+    /// See [Self::was_cut].
+    cut: AtomicBool,
 }
 
 impl GitWorkspace {
@@ -120,6 +123,7 @@ impl GitWorkspace {
             dir,
             disable_authenticated_redirects: false,
             timeout: GIT_TIMEOUT,
+            cut: AtomicBool::new(false),
         };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
@@ -137,6 +141,25 @@ impl GitWorkspace {
     /// How long each command has from now on.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+    }
+
+    /// Whether a command was killed, by its time limit or a signal. It can have left a
+    /// lock, which fails each later command that needs it.
+    pub fn was_cut(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
+    }
+
+    async fn exec(
+        &self,
+        cmd: tokio::process::Command,
+        stdin: Option<&[u8]>,
+        name: &str,
+    ) -> Result<Output> {
+        let done = exec_with_timeout(cmd, stdin, name, self.timeout).await;
+        if !done.as_ref().is_ok_and(|out| out.status.code().is_some()) {
+            self.cut.store(true, Ordering::Relaxed);
+        }
+        done
     }
 
     pub fn path(&self) -> &Path {
@@ -343,7 +366,7 @@ impl GitWorkspace {
         args.push(&refspec);
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        let out = self.exec(cmd, None, "push").await?;
         if out.status.success() {
             Ok(PushStatus::Pushed)
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
@@ -378,7 +401,7 @@ impl GitWorkspace {
         );
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        let out = self.exec(cmd, None, "push").await?;
         Ok(Pushed {
             taken: out.status.success(),
             stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
@@ -542,7 +565,7 @@ impl GitWorkspace {
         let mut cmd = self.base_command(endpoint)?;
         cmd.args(args);
         let name = args.first().copied().unwrap_or("command");
-        exec_with_timeout(cmd, stdin, name, self.timeout).await
+        self.exec(cmd, stdin, name).await
     }
 
     pub(crate) async fn run_commit_tree(
@@ -560,8 +583,9 @@ impl GitWorkspace {
             .env("GIT_AUTHOR_DATE", stamp)
             .env("GIT_COMMITTER_DATE", stamp)
             .args(args);
-        let out =
-            exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree", self.timeout).await?;
+        let out = self
+            .exec(cmd, Some(message.as_bytes()), "commit-tree")
+            .await?;
         if !out.status.success() {
             return Err(invalid("git commit-tree failed"));
         }

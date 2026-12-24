@@ -4,7 +4,7 @@
 use super::capacity::{Capacity, CpuWindow};
 use super::peaks::Peaks;
 use crate::Step;
-use crate::config::DEFAULT_MIN_JOBS;
+use crate::config::{DEFAULT_MIN_JOBS, Reserve};
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -250,7 +250,8 @@ pub struct Host {
     shared_cleanup: Mutex<Option<String>>,
     pub(crate) fence: std::sync::OnceLock<String>,
     session_jobs: Option<usize>,
-    margin: u32,
+    /// The figures in force, read again at each request.
+    reserve: Box<dyn Fn() -> Reserve + Send + Sync>,
     backfill: Duration,
     /// The least jobs of a step without `min_jobs`.
     min_jobs: usize,
@@ -300,7 +301,7 @@ impl Host {
         gib: u32,
         cfg: &crate::config::Builder,
         ledger: &std::path::Path,
-        logs: &std::path::Path,
+        figures: impl Fn() -> Reserve + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
         let min_jobs = cfg.min_jobs()?;
         // SAFETY: sysconf reads immutable host properties and takes no pointers.
@@ -360,13 +361,10 @@ impl Host {
             host.records = Some(records);
         }
         host.session_jobs = session;
-        host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
+        host.reserve = Box::new(figures);
         host.min_jobs = min_jobs as usize;
         tracing::info!("resources.step_min_jobs in force: {min_jobs}");
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
-        if session.is_none() {
-            host.state.get_mut().unwrap().peaks = Peaks::load(logs);
-        }
         Ok(pool)
     }
 
@@ -436,7 +434,7 @@ impl Host {
             shared_cleanup: Mutex::default(),
             fence: Default::default(),
             session_jobs: None,
-            margin: 10,
+            reserve: Box::new(Reserve::default),
             backfill: Duration::from_secs(120),
             min_jobs: DEFAULT_MIN_JOBS as usize,
             #[cfg(test)]
@@ -452,7 +450,8 @@ impl Host {
         })
     }
 
-    /// A session must reserve its enforced limit, even with per-step profiles.
+    /// Without a measured run a session reserves its whole enforced limit, and so does
+    /// always a step with a profile, whose record holds the two together.
     fn reserves_limit(&self) -> bool {
         self.profiles || self.session_jobs.is_some()
     }
@@ -776,6 +775,16 @@ impl Host {
     }
 
     #[cfg(test)]
+    pub(super) fn follow(self: &mut Arc<Self>, set: impl Fn() -> Reserve + Send + Sync + 'static) {
+        Arc::get_mut(self).unwrap().reserve = Box::new(set);
+    }
+
+    #[cfg(test)]
+    pub(super) fn session(self: &mut Arc<Self>, jobs: usize) {
+        Arc::get_mut(self).unwrap().session_jobs = Some(jobs);
+    }
+
+    #[cfg(test)]
     pub(super) fn script_clock(self: &mut Arc<Self>) -> impl Fn(u64) + use<> {
         use std::sync::atomic::{AtomicU64, Ordering};
         let seconds = Arc::new(AtomicU64::new(0));
@@ -848,8 +857,15 @@ impl Host {
         assert!(!state.queue.is_empty(), "build never queued for admission");
     }
 
-    pub(super) fn record(&self, repo: &str, step: &crate::build::StepSummary) {
-        self.state.lock().unwrap().peaks.record(repo, step);
+    pub(super) fn record(&self, scope: &str, run: &str, step: &crate::build::StepSummary) {
+        self.state.lock().unwrap().peaks.record(scope, run, step);
+    }
+
+    /// Count what former runs were measured to use.
+    pub(crate) fn learn(&self, runs: Peaks) {
+        let mut state = self.state.lock().unwrap();
+        state.peaks.merge(runs);
+        state.notify();
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
@@ -960,13 +976,14 @@ impl Client {
     pub fn admit_ready(
         &self,
         index: usize,
-        repo: &str,
+        scope: &str,
         step: &Step,
         starting: usize,
         ready: &[&Step],
         width: usize,
     ) -> Result<Option<Permit>, HostError> {
         let attempted = self.host.now(monotonic);
+        let reserve = (self.host.reserve)();
         let mut state = self.host.state.lock().unwrap();
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
@@ -982,23 +999,25 @@ impl Client {
             self.host
                 .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
-        let expected = state
-            .peaks
-            .expected(repo, &step.name, self.host.margin)
-            .map(|bytes| bytes.min(step.memcap_bytes()));
+        // The margin may ask for more than the step can get. It then has the pool alone.
+        let measured = (state.peaks)
+            .highest(scope, &step.name, reserve.step_peak_runs)
+            .filter(|_| !self.host.profiles)
+            .map(|peak| reserve.above(peak))
+            .map(|bytes| bytes.min(step.memcap_bytes()).min(self.host.total));
         // An estimated session step may use a smaller pool exclusively.
         // Lower its enforced limit to that same grant at dispatch.
         let exclusive = self.host.reserves_limit()
             && step.memcap_bytes() > self.host.total
             && step.memory_per_job_mib.is_some();
-        let minimum = if exclusive {
-            self.host.total.max(step.job_bytes())
-        } else if self.host.reserves_limit() {
-            step.memcap_bytes()
-        } else if step.memory_per_job_mib.is_some() {
-            expected.unwrap_or(0).max(step.job_bytes())
-        } else {
-            expected.unwrap_or_else(|| step.memcap_bytes())
+        // Without a measured run, the recipe's own estimate for its jobs, where it has one.
+        let by_jobs =
+            measured.is_none() && !self.host.reserves_limit() && step.memory_per_job_mib.is_some();
+        let minimum = match measured {
+            Some(bytes) => bytes,
+            None if exclusive => self.host.total.max(step.job_bytes()),
+            None if by_jobs => step.job_bytes(),
+            None => reserve.unmeasured(step),
         };
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
@@ -1050,7 +1069,7 @@ impl Client {
                 }
                 None => free.jobs(step, starting, least),
             };
-            let bytes = if !self.host.reserves_limit() && step.memory_per_job_mib.is_some() {
+            let bytes = if by_jobs {
                 minimum.max(step.job_bytes().saturating_mul(jobs as u64))
             } else {
                 minimum
@@ -1222,6 +1241,7 @@ impl Client {
             host: self.host.clone(),
             id,
             jobs,
+            reserved: bytes,
             track_profile: self.profiling(),
             #[cfg(target_os = "macos")]
             census: Arc::default(),
@@ -1421,6 +1441,7 @@ pub struct Permit {
     #[cfg(target_os = "macos")]
     census: Arc<CensusHold>,
     pub jobs: usize,
+    pub(super) reserved: u64,
     pub(super) track_profile: bool,
     #[cfg(test)]
     free: Capacity,
@@ -1856,7 +1877,7 @@ mod tests {
         drop((first, second));
         let mut passed = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         passed.peak_bytes = Some(20 << 30);
-        host.record("demo", &passed);
+        host.record("demo", "run", &passed);
         let large = a.admit(1, "demo", &step, 2).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 22 << 30);
         assert!(b.take(11 << 30, false).is_none());
@@ -2338,6 +2359,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,
@@ -2452,6 +2474,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,
@@ -2524,6 +2547,7 @@ mod tests {
                 what: "step".into(),
                 owner: std::process::id(),
                 roots: vec![],
+                boot: None,
                 container: Container::Profile {
                     sid: 123,
                     leader: 456,
@@ -3146,7 +3170,7 @@ mod tests {
         compile.memcap_gb = Some(12);
         let mut pass = crate::build::StepSummary::new("compile", crate::build::StepStatus::Pass);
         pass.peak_bytes = Some(23 << 29);
-        host.record("demo", &pass);
+        host.record("demo", "run", &pass);
         let _permit = c.admit(0, "demo", &compile, 1).unwrap().unwrap();
         assert_eq!(host.state.lock().unwrap().reserved, 12 << 30);
     }

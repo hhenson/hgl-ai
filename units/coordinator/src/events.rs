@@ -1,6 +1,6 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Requirement, Task, Worker};
+use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message, Seat,
@@ -46,6 +46,8 @@ pub(crate) struct NotRun {
     pub ask: Option<String>,
     pub head: Option<String>,
     pub cause: Option<String>,
+    /// A Ready build. It names no steps, so what is invalid in it is the change.
+    pub ready: bool,
     pub reason: String,
 }
 
@@ -122,6 +124,8 @@ pub(crate) enum Fact {
     Reopened(Task),
     // A bridge wrote a binding for a worker or a topic.
     Bound(Task, Seat),
+    // A bridge cleared a worker that is no reviewer.
+    Cleared(Worker),
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
@@ -138,10 +142,12 @@ pub(crate) enum Fact {
     Again(Task),
     /// An account can be used again, for a task that waits.
     Allowance,
-    /// A bridge read an account. Usage keeps the reading in this document.
-    Reading(String),
-    /// An operator's step is still open.
+    /// A bridge read a login. Usage keeps the figures of one that is signed in.
+    Reading(crate::allowance::Reading),
+    /// A step of the operator or the controller is still open.
     StepAgain(Task),
+    /// A bind that no bridge answered is due again.
+    BindAgain(Task),
     Done(Worker, String),
     Other,
 }
@@ -160,10 +166,11 @@ impl Fact {
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t)
             | Self::Again(t)
-            | Self::StepAgain(t) => Some(t),
+            | Self::StepAgain(t)
+            | Self::BindAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
-            Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
+            Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::Rules
             | Self::Allowance
@@ -221,6 +228,15 @@ fn turn(b: &Value) -> Result<()> {
             && b.get("family")
                 .is_some_and(|f| f.is_null() || f.is_string()),
         "turn identity"
+    );
+    // A round end names no role. Any other name must be the contract's.
+    ensure!(
+        b.get("role").is_none_or(|role| crate::schema::accepts_at(
+            "evt.bridge.turn.v2",
+            "#/properties/role",
+            role
+        )),
+        "unknown turn role"
     );
     if let Some(idle) = b.get("idle") {
         ensure!(
@@ -384,6 +400,11 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     );
                     return Ok(Fact::Bound(t, seat));
                 }
+                if b["state"] == "cleared" && b["seat"]["kind"] == "worker" {
+                    let w: Worker = serde_json::from_value(b["seat"].clone())?;
+                    ensure!(b["task"] == json!(w.task), "wrong seat task");
+                    return Ok(Fact::Cleared(w));
+                }
                 return Ok(Fact::Other);
             }
             let w: Worker = serde_json::from_value(b["seat"].clone())?;
@@ -398,13 +419,20 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts("evt.bridge.account.v1", b),
                 "invalid account event"
             );
-            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
-            Ok(match (b["runtime"].as_str(), account) {
-                (Some(runtime), Some(account)) => {
-                    Fact::Reading(crate::allowance::account(runtime, account))
-                }
-                _ => Fact::Other,
-            })
+            let text = |name: &str| b[name].as_str().with_context(|| format!("missing {name}"));
+            // A signed-out report can omit the host. Its bridge always names it.
+            let host = m.env.sender.strip_prefix("bridge.");
+            let login = crate::allowance::Login {
+                host: host.context("missing host")?.into(),
+                login: text("login")?.into(),
+            };
+            let account = if b["signed_in"] == true {
+                let (runtime, account) = (text("runtime")?, text("account")?);
+                Some(crate::allowance::account(runtime, account))
+            } else {
+                None
+            };
+            Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
@@ -425,7 +453,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             if let Some(parts) = &m.env.seat_parts {
                 let (repo, issue) = match &parts.seat {
                     Seat::Worker { repo, issue, role }
-                        if role == "impl" && m.env.role.as_deref() == Some("implementor") =>
+                        if matches!(
+                            (role.as_str(), m.env.role.as_deref()),
+                            ("impl", Some("implementor")) | ("pin", Some("pin-updater"))
+                        ) =>
                     {
                         (repo, issue)
                     }
@@ -545,6 +576,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         ("evt.bridge.turn", 2) => {
             ensure!(bridge, "invalid turn sender");
             turn(b)?;
+            // The deputy answers the owner. Its turn can name the task that
+            // the thread is about, yet is no work on it. One that claims to
+            // write goes on, so that the task's writers refuse it.
+            if b["role"] == "deputy" && b["can_write"] != true && b["phase"] != "round-end-done" {
+                return Ok(Fact::Other);
+            }
             match crate::cap::turn_task(b) {
                 Ok(task) => {
                     if b["can_write"] == true || b["phase"] == "round-end-done" {
@@ -610,6 +647,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
+                ready: !test && b["purpose"] == "ready",
                 reason: text("reason").unwrap_or_default(),
             })))
         }
@@ -651,6 +689,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
+                Ok(Fact::BindAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Allowance)
             } else {
@@ -679,24 +719,100 @@ pub(crate) struct Step {
     // An operator's step, which no event gives. Its IDs are its request's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<AskedBy>,
+    // The request of a turn that ran out of allowance, for another account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resent: Option<Box<Resent>>,
     pub worker: Worker,
     pub class: Complexity,
-    pub choice: Result<Recommendation, String>,
+    pub choice: Result<Recommendation, Refusal>,
 }
 
-/// The request of an operator's step, `override step TASK assign` or `review`.
+/// What the implementor was asked when its turn ended on a spent allowance
+/// (#4135) or failed (#3645), or the send-back of a refused commit (#4243). Its
+/// IDs come from that event, so the request goes out once.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Resent {
+    /// The EVT place of the turn's end, or of the commit's refusal.
+    pub at: u64,
+    pub kind: String,
+    pub body: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The decision that bound the worker before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// After a failed turn: which try in a row this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<usize>,
+    /// The send-back of a refused commit, and no repeat of a request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+}
+
+/// The rule of what follows a refused commit.
+pub(crate) const COMMIT_REFUSED: &str = "commit-refused";
+
+impl Resent {
+    pub fn rule(&self) -> &'static str {
+        match self.again {
+            _ if self.refused => COMMIT_REFUSED,
+            Some(_) => "failed-turn-again",
+            None => "allowance-spent",
+        }
+    }
+
+    fn key(&self, task: &Task) -> String {
+        let cause = match self.again {
+            _ if self.refused => "refused",
+            Some(_) => "failed",
+            None => "quota",
+        };
+        format!("{cause}-{}-{}", self.at, crate::review::scope(task))
+    }
+
+    pub fn id(&self, task: &Task) -> String {
+        format!("route-{}", self.key(task))
+    }
+
+    pub fn note(&self, task: &Task) -> Draft {
+        Draft::new(self.kind.as_str(), self.body.clone())
+            .id(format!("assign-{}", self.key(task)))
+            .about(About {
+                step: Some(self.id(task)),
+                repo: Some(task.repo.clone()),
+                issue: Some(task.issue),
+                pr: self.pr,
+                head: self.head.clone(),
+                ..About::default()
+            })
+    }
+}
+
+/// The request of an operator's step, `override step TASK assign` or `review`,
+/// or of the controller's one more turn (#3683).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AskedBy {
     pub request: String,
-    /// The operator's reason, masked and cut.
+    /// The asker's reason, masked and cut.
     pub reason: String,
-    /// The decision that bound the worker before.
+    /// The control seat that asked by `req.coordinator.again`. None is the
+    /// operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
+    /// The decision that bound the worker before, or the escalation that the
+    /// controller answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
     /// The conflict that an `assign` sends back to the worker. Saved with the
     /// step, so that a note which may be out never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<Box<crate::refusal::Conflicted>>,
+    /// `--over`: the bridge of the worker's host does not answer, so the bind
+    /// is written over the turn, or the owed round end, that is shown there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 impl AskedBy {
@@ -705,13 +821,35 @@ impl AskedBy {
     pub fn key(&self) -> String {
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(&self.request));
-        format!("override-{}", &digest[..32])
+        let by = match self.seat {
+            Some(_) => "asked",
+            None => "override",
+        };
+        format!("{by}-{}", &digest[..32])
+    }
+
+    pub fn who(&self) -> &'static str {
+        match self.seat {
+            Some(_) => "the controller",
+            None => "the operator",
+        }
     }
 
     /// Mark a decision as this request's.
     pub fn mark(&self, body: &mut Value) {
-        body["rule"] = json!("override");
-        body["override"] = json!({"request":self.request});
+        match &self.seat {
+            Some(seat) => {
+                body["rule"] = json!("asked");
+                body["asked"] = json!({"request":self.request,"seat":seat});
+            }
+            None => {
+                body["rule"] = json!("override");
+                body["override"] = json!({"request":self.request});
+                if self.over {
+                    body["override"]["over"] = json!(true);
+                }
+            }
+        }
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old);
         }
@@ -734,8 +872,11 @@ impl AskedBy {
             }
             None => {
                 let text = format!(
-                    "[coord] Assign {}#{}, by the operator's word: {}",
-                    task.repo, task.issue, self.reason
+                    "[coord] Assign {}#{}, by {}'s word: {}",
+                    task.repo,
+                    task.issue,
+                    self.who(),
+                    self.reason
                 );
                 ("note.assign", json!({"text":text}))
             }
@@ -765,6 +906,9 @@ impl Step {
         if let Some(asked) = &self.asked {
             return asked.key();
         }
+        if let Some(resent) = &self.resent {
+            return resent.key(&self.worker.task);
+        }
         match &self.scope {
             Some(scope) => format!("{}-{scope}", self.trigger),
             None => self.trigger.to_string(),
@@ -787,6 +931,8 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
+            again: false,
+            over: self.asked.as_ref().is_some_and(|a| a.over),
         }
     }
     pub fn decision_event(&self) -> Draft {
@@ -799,11 +945,20 @@ impl Step {
             }
             Err(why) => {
                 event["action"] = json!("park");
-                event["reason"] = json!(why);
+                event["reason"] = json!(why.why);
+                if let Some(word) = why.word() {
+                    event["for"] = json!(word);
+                }
             }
         }
         if let Some(asked) = &self.asked {
             asked.mark(&mut event);
+        }
+        if let Some(resent) = &self.resent {
+            event["rule"] = json!(resent.rule());
+            if let Some(old) = &resent.supersedes {
+                event["supersedes"] = json!(old);
+            }
         }
         Draft::new("evt.coordinator.decision", event)
             .v(2)
@@ -813,6 +968,9 @@ impl Step {
     pub fn note(&self) -> Draft {
         if let Some(asked) = &self.asked {
             return asked.note(&self.worker.task, Some(self.class));
+        }
+        if let Some(resent) = &self.resent {
+            return resent.note(&self.worker.task);
         }
         let about = About {
             step: Some(self.id()),
@@ -831,9 +989,16 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
+    /// The task's issue was opened again: a cleared worker can be bound.
+    pub again: bool,
+    /// Write over what a host that does not answer left open.
+    pub over: bool,
 }
 
 impl Bind<'_> {
+    pub fn again(self, again: bool) -> Self {
+        Self { again, ..self }
+    }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
         body["worker"] = self.worker.parts();
@@ -842,6 +1007,12 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
+        if self.again {
+            body["again"] = json!(true);
+        }
+        if self.over {
+            body["over"] = json!(true);
+        }
         let request = Draft::new("req.bridge.bind", body)
             .id(new_id())
             .about(About {
@@ -861,7 +1032,16 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("again");
+        body.remove("over");
         body.insert("void".into(), json!(true));
         request
+    }
+    /// The same, asked of the bridge of another host: the worker's document is
+    /// one for all, and any bridge can make a number void that is not written.
+    pub fn void_at(&self, host: &str) -> Draft {
+        let mut request = self.void();
+        request.body["host"] = json!(host);
+        request.host(host)
     }
 }

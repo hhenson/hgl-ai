@@ -81,3 +81,59 @@ fn an_empty_prefix_in_the_paths_of_the_repository_is_refused() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn the_command_that_drops_an_unstated_refusal_stays_whole() {
+    let ask = LandAsk {
+        repo: "r".repeat(100),
+        pr: 1_234_567,
+        issue: None,
+        head: "a".repeat(40),
+        asked_at: Time::UNIX_EPOCH,
+        request: "i".repeat(160),
+        revision: 12_345,
+        under_way: false,
+    };
+    let why = anyhow::anyhow!("{}", "a long reason ".repeat(60));
+    let said = unstated(&ask, &why).to_string();
+    assert!(said.len() <= crate::standing::LINE, "{said}");
+    assert!(said.starts_with("this ask is refused"), "{said}");
+    let end = format!(" --ask-id {} --reason TEXT", ask.request);
+    assert!(said.ends_with(&end), "{said}");
+}
+
+/// hgl-ai#4366: a trouble that stays hides none of another repository.
+#[test]
+fn the_trouble_of_each_repository_is_shown() {
+    let said = |rows: &[(&str, &str)]| {
+        let rows = rows.iter().map(|(r, why)| (r.to_string(), why.to_string()));
+        let check = deferred(&rows.collect());
+        serde_json::to_value(check).unwrap().to_string()
+    };
+    let ok = said(&[]);
+    assert!(ok.contains("\"ok\""), "{ok}");
+    let both = said(&[("demo", "a merge waits"), ("other", "no gate")]);
+    assert!(both.contains("\"warn\""), "{both}");
+    let all = "demo: a merge waits | other: no gate";
+    assert!(both.contains(all), "{both}");
+    // One repository with two troubles is told from two repositories.
+    let two = beside("no gate", "a merge waits | b");
+    let both = said(&[("demo", two.as_str()), ("other", "no gate")]);
+    let all = "demo: no gate; a merge waits; b | other: no gate";
+    assert!(both.contains(all), "{both}");
+}
+
+/// hgl-ai#4384: a long trouble hides neither the one beside it nor another repository.
+#[test]
+fn a_long_trouble_is_cut_where_it_stands() {
+    let long = "\u{e9} ".repeat(4 * TROUBLE);
+    let two = beside(&long, &long);
+    let most = 2 * TROUBLE + 2;
+    assert_eq!(two.chars().count(), most);
+    assert!(beside(&long, "a merge waits").ends_with("...; a merge waits"));
+    let rows = [("demo", long), ("other", two.clone())];
+    let check = deferred(&rows.map(|(r, why)| (r.to_owned(), why)).into());
+    let (demo, other) = check.detail.split_once(" | ").unwrap();
+    assert_eq!(demo.chars().count(), "demo: ".len() + most);
+    assert_eq!(other, format!("other: {two}"));
+}

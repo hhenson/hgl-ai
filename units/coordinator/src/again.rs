@@ -9,6 +9,10 @@
 //! holds a place in N, and a request that came too late has no event. It is
 //! listed in a document of its own.
 //!
+//! A bind that no bridge answered is the same for every other task (#4239).
+//! It is listed apart, with the reason. So is a task whose seat document
+//! cannot be read (#4394).
+//!
 //! So is a worker's build or test run that was not run (#3729). A gate that
 //! was not run waits with the land asks (#3908).
 use crate::Task;
@@ -16,11 +20,11 @@ use anyhow::Result;
 use futures::StreamExt;
 use hgl_ai_kit::{Check, Hub, HubError, Time};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// What waits for an answer, and how it is tried again.
 pub(crate) struct List {
-    doc: &'static str,
+    pub doc: &'static str,
     pub rule: &'static str,
     /// The reason of each wake.
     why: &'static str,
@@ -39,14 +43,28 @@ pub(crate) const LAND: List = List {
     fix: "check that the lander runs, and its health",
 };
 
-/// Operators' steps that are not finished.
+/// Steps that the operator or the controller asked for and that are not
+/// finished.
 pub(crate) const STEP: List = List {
     doc: "doc.coordinator.steps",
     rule: "step-again",
-    why: "an operator's step is still open, so it is tried again",
+    why: "a step that was asked for is still open, so it is tried again",
     check: "open-steps",
-    unanswered: "no answer to an operator's step",
-    fix: "check that the bridge of the task's worker runs, and its health",
+    unanswered: "no answer to a step that was asked for",
+    fix: "check that the bridge of the task's worker runs, and its health. If the host is gone: \
+          hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over --reason TEXT",
+};
+
+/// Binds of tasks and reviews that no bridge answered.
+pub(crate) const BIND: List = List {
+    doc: "doc.coordinator.binds",
+    rule: "bind-again",
+    why: "a bridge gave no answer to a bind, so it is tried again",
+    check: "open-binds",
+    unanswered: "no answer to a bind",
+    fix: "check that the named host's bridge runs, and its health. If the host of an implementor \
+          is gone: hgl-ai coordinator override step REPO#N assign --account ACCOUNT --over \
+          --reason TEXT",
 };
 
 /// Workers' builds and test runs that were not run.
@@ -97,7 +115,7 @@ struct Asks {
 struct Ask {
     #[serde(flatten)]
     task: Task,
-    /// The event that left the ask here. It names the one wake.
+    /// The event that left the ask here. With `at` it names the one wake.
     trigger: u64,
     since: Time,
     at: Time,
@@ -109,6 +127,19 @@ struct Ask {
     /// Nothing runs until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     not_run: bool,
+    /// What gave no answer, for the health check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// The host whose bridge gave no answer. New picks pass it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+}
+
+impl Ask {
+    /// It waits for a seat document that can be read, and for no answer.
+    fn unread(&self) -> bool {
+        !self.unanswered && self.reason.is_some()
+    }
 }
 
 impl Asks {
@@ -146,6 +177,8 @@ impl Asks {
             unanswered,
             failing,
             not_run: matches!(later, Later::NotRun(_)),
+            reason: None,
+            host: None,
         };
         match old {
             Some(i) => self.asks[i] = ask,
@@ -158,13 +191,21 @@ impl Asks {
     async fn wake(&self, list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
         let now = hub.clock().now();
         for a in self.asks.iter().filter(|a| a.at <= now) {
+            // A delivery that comes again lists its task under the same event.
+            // The time gives that try a wake of its own.
             let id = format!(
-                "{}-{}-{}",
+                "{}-{}-{}-{}",
                 list.rule,
                 a.trigger,
+                a.at.timestamp_millis(),
                 crate::review::scope(&a.task)
             );
-            let why = list.why.into();
+            let why = if a.unread() {
+                "a seat document of the task could not be read, so the task is tried again"
+            } else {
+                list.why
+            };
+            let why = why.into();
             crate::wake::once(hub, &a.task, id, a.trigger, list.rule, "again", why).await?;
         }
         Ok(self.asks.iter().map(|a| a.at).filter(|at| *at > now).min())
@@ -187,6 +228,111 @@ pub(crate) async fn set(
 ) -> Result<()> {
     let now = hub.clock().now();
     update(list, hub, |asks| asks.set(task, trigger, later, now)).await
+}
+
+/// A bind that has no answer from this host, with the text for the health
+/// check. With `asked`, one was just sent: each other bind that waits for the
+/// host then waits as long, so that one ask at a time finds out.
+pub(crate) async fn unanswered(
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    at: Time,
+    (host, reason, asked): (&str, &str, bool),
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        let on_host = |a: &&mut Ask| a.host.as_deref() == Some(host);
+        let mut at = at;
+        if asked {
+            for other in asks.asks.iter_mut().filter(on_host) {
+                // Its earlier wake can be out already. This one has a new ID.
+                (other.at, other.trigger) = (at, trigger);
+            }
+        } else if let Some(known) = asks.asks.iter_mut().filter(on_host).map(|a| a.at).max() {
+            at = known;
+        }
+        asks.set(task, trigger, Some(Later::Unanswered(at)), now);
+        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+            ask.reason = Some(reason.to_owned());
+            ask.host = Some(host.to_owned());
+        }
+    })
+    .await
+}
+
+/// A task with a seat document that cannot be read, with the text for the health
+/// check. No event of another task tries it before then.
+pub(crate) async fn unread(
+    hub: &dyn Hub,
+    task: &Task,
+    trigger: u64,
+    at: Time,
+    reason: &str,
+) -> Result<()> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        asks.set(task, trigger, Some(Later::Record(at)), now);
+        if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
+            ask.reason = Some(reason.to_owned());
+        }
+    })
+    .await
+}
+
+/// A listed bind has its outcome. Its entry stays for one wake, which offers
+/// the room to the tasks that were refused for the host. The others that wait
+/// for the host are due as well.
+pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<()> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        let Some(own) = asks.asks.iter_mut().find(|a| a.task == *task) else {
+            return;
+        };
+        if !own.unanswered {
+            return;
+        }
+        (own.unanswered, own.reason, own.at) = (false, None, own.at.min(now));
+        let Some(host) = own.host.take() else {
+            return;
+        };
+        for other in &mut asks.asks {
+            if other.host.as_ref() == Some(&host) {
+                other.at = other.at.min(now);
+            }
+        }
+    })
+    .await
+}
+
+/// The hosts that gave no answer to a bind, without those of this task's own.
+pub(crate) async fn silent_hosts(hub: &dyn Hub, task: Option<&Task>) -> Result<BTreeSet<String>> {
+    let (asks, _) = Asks::read(&BIND, hub).await?;
+    let others = asks.asks.into_iter().filter(|a| Some(&a.task) != task);
+    Ok(others.filter_map(|a| a.host).collect())
+}
+
+/// Whether a first bind of this task on this host is not sent now, since the
+/// host is known to be silent. A task that is listed itself can ask.
+pub(crate) async fn waits_for_host(hub: &dyn Hub, task: &Task, host: &str) -> Result<bool> {
+    let (asks, _) = Asks::read(&BIND, hub).await?;
+    let now = hub.clock().now();
+    let known = |a: &Ask| a.at > now && a.host.as_deref() == Some(host);
+    Ok(asks.asks.iter().all(|a| a.task != *task) && asks.asks.iter().any(known))
+}
+
+/// The tasks of this list whose next try is still to come.
+pub(crate) async fn held(list: &List, hub: &dyn Hub) -> Result<BTreeSet<Task>> {
+    let (asks, _) = Asks::read(list, hub).await?;
+    let now = hub.clock().now();
+    let held = asks.asks.into_iter().filter(|a| a.at > now);
+    Ok(held.map(|a| a.task).collect())
+}
+
+/// Whether the list has an entry of this task.
+pub(crate) async fn lists(list: &List, hub: &dyn Hub, task: &Task) -> Result<bool> {
+    let (asks, _) = Asks::read(list, hub).await?;
+    Ok(asks.asks.iter().any(|a| a.task == *task))
 }
 
 /// Mark that this task's entry, if it has one, got no answer.
@@ -283,20 +429,26 @@ pub(crate) async fn check(list: &List, hub: &dyn Hub) -> Check {
         let since = of().map(|a| a.since).min()?;
         Some((since, of().map(|a| a.at).min()?, of().count()))
     };
+    let mut fix = list.fix;
     let (what, (since, at, n)) = if let Some(found) = first(|a| a.unanswered) {
         (list.unanswered, found)
     } else if let Some(found) = first(|a| a.failing) {
         ("the lander could not take an ask", found)
+    } else if let Some(found) = first(|a| a.unread()) {
+        fix = "put the named seat document right";
+        ("a seat document cannot be read", found)
     } else {
         return Check::ok(list.check, format!("{} to try again", asks.len()));
     };
-    Check::warn(
-        list.check,
-        format!(
-            "{what} since {}: {n} waiting, next try at {}",
-            since.format("%FT%TZ"),
-            at.format("%FT%TZ")
-        ),
-        list.fix,
-    )
+    let mut said = format!(
+        "{what} since {}: {n} waiting, next try at {}",
+        since.format("%FT%TZ"),
+        at.format("%FT%TZ")
+    );
+    for a in &asks {
+        if let Some(reason) = &a.reason {
+            said += &format!("; {}#{}: {reason}", a.task.repo, a.task.issue);
+        }
+    }
+    Check::warn(list.check, said, fix)
 }

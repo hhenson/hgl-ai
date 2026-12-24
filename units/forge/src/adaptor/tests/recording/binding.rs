@@ -81,6 +81,8 @@ impl Task {
 struct Forge {
     task: Task,
     pulls: Vec<Value>,
+    /// The path of each GET.
+    reads: Vec<String>,
     open_items: Value,
     timeline: Value,
     timeline_unavailable: bool,
@@ -149,6 +151,7 @@ impl Default for Forge {
                 pr: 40,
             },
             pulls: vec![pull(39, "another")],
+            reads: vec![],
             open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
             timeline_unavailable: false,
@@ -375,6 +378,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(201, made.to_string()));
         }
         assert_eq!(req.method, Method::Get);
+        f.reads.push(path.to_owned());
         if let Some((_, left, change)) = f.change.as_mut().filter(|c| path.starts_with(c.0)) {
             *left -= 1;
             if *left == 0 {
@@ -384,6 +388,18 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
         }
         let head = f.head;
+        if let Some((item, query)) = path.split_once("/timeline?") {
+            let rows = match item {
+                "issues/12" => &f.issue_timeline,
+                "issues/40" if f.timeline_unavailable => return Ok(Reply::new(503, "")),
+                "issues/40" => &f.timeline,
+                _ => panic!("unexpected request {path}"),
+            };
+            return Ok(match rows.as_array() {
+                Some(rows) => timeline_page(rows, query),
+                None => Reply::new(200, rows.to_string()),
+            });
+        }
         let value = match path {
             "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
             "pulls/41/reviews?page=0" => json!([]),
@@ -406,14 +422,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 );
             }
             "issues/12" => f.issue.clone(),
-            "issues/12/timeline?limit=50" => f.issue_timeline.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
-            "issues/40/timeline?page=0" if f.timeline_unavailable => {
-                return Ok(Reply::new(503, ""));
-            }
-            "issues/40/timeline?page=0" => f.timeline.clone(),
             _ if path.starts_with("activities/feeds?page=") => {
                 let page = path["activities/feeds?page=".len()..]
                     .strip_suffix("&limit=50")
@@ -431,19 +442,37 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .with_header("x-total-count", feed.len().to_string()));
             }
             "pulls/40/reviews?page=0" => json!([]),
-            "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
-                return Ok(Reply::new(503, ""));
+            // As Forgejo: of any state, and one of several.
+            _ if path == format!("pulls/main/{}", task.branch) => {
+                if f.fail_after_post && f.posts > 0 {
+                    return Ok(Reply::new(503, ""));
+                }
+                let full = format!("Owner/{name}");
+                let found = f.pulls.iter().find(|p| {
+                    p["base"]["ref"] == "main"
+                        && p["base"]["repo"]["full_name"] == full
+                        && p["head"]["ref"] == task.branch
+                        && p["head"]["repo"]["full_name"] == full
+                });
+                match found {
+                    Some(pull) => pull.clone(),
+                    None => return Ok(Reply::new(404, "")),
+                }
             }
-            "pulls?state=all&limit=50" if f.paged => {
-                return Ok(Reply::new(200, json!([f.pulls[0]]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
+            // As Forgejo: the newest first.
+            _ if path.starts_with("pulls?state=all&limit=50") => {
+                let page = path.split("&page=").nth(1);
+                let page = page.map_or(1, |page| page.parse::<usize>().unwrap());
+                if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
+                    return Ok(Reply::new(503, ""));
+                }
+                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
+                let size = if f.paged { 1 } else { 50 };
+                let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();
+                return Ok(Reply::new(200, json!(rows).to_string())
+                    .with_header("x-total-count", pulls.len().to_string()));
             }
-            "pulls?state=all&limit=50&page=2" if f.fail_page => return Ok(Reply::new(500, "")),
-            "pulls?state=all&limit=50&page=2" => {
-                return Ok(Reply::new(200, json!(&f.pulls[1..]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
-            }
-            "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {
                 let mut pulls = f.pulls.iter();
@@ -541,10 +570,17 @@ pub(super) fn rows(repos: &[&str]) -> ready::Rows {
     table(repos.iter().map(row).collect())
 }
 
+/// The same, and the landing settings say that v3 only follows them.
+pub(super) fn following(repos: &[&str]) -> ready::Rows {
+    rows(repos).following(followed::Followed::of(repos))
+}
+
 fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
-    ready::Rows::new(Arc::new(rows.unwrap()), None)
+    // The landing settings are named, as an installed adaptor has them.
+    let served = followed::Followed::of(&[]);
+    ready::Rows::new(Arc::new(rows.unwrap()), None).following(served)
 }
 
 /// The bridge binds the task's worker on a host, unless it has a record.
@@ -902,8 +938,10 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 
 mod claim;
 mod feed;
+mod follows;
 mod landed;
 mod reads;
+mod receipt_text;
 mod recovery;
 mod refused;
 mod taken;

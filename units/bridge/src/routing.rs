@@ -201,7 +201,8 @@ mod tests {
             host: "first".into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
-            contracts: path,
+            staged: None,
+            tree: None,
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -209,6 +210,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())
             .await

@@ -265,7 +265,8 @@ mod tests {
             host: "one".into(),
             roles: "roles".into(),
             data_dir: "data".into(),
-            contracts: "contracts".into(),
+            staged: None,
+            tree: None,
             models: [("gpt".into(), [("high".into(), "model-b".into())].into())].into(),
             adaptors: Default::default(),
             tuning: Default::default(),
@@ -273,6 +274,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

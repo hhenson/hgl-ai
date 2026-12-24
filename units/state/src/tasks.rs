@@ -1,10 +1,19 @@
 //! v2 gh/tasks.rs NotesIndex, gh/routing/cap.rs Work::fold and
 //! proto/capacity.rs Assignment, partitioned by task, plus the v3 timeline.
 use super::*;
-use crate::{fleet::Fleet, pipeline::Table, redact::single_line};
-use serde::Serialize;
+use crate::{
+    fleet::Fleet,
+    pipeline::Table,
+    redact::single_line,
+    usual::{Step, labelled_units},
+};
+use hgl_ai_kit::clock::parse_stamp;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Serialize)]
+// The coordinator's rule for work that was not run (hgl-ai#3908).
+const NOT_RUN: &str = "not-run";
+
+#[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
     seq: u64,
     kind: String,
@@ -14,10 +23,40 @@ struct LastNote {
     #[serde(skip)]
     source: u8,
 }
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "SavedNotes", into = "SavedNotes")]
 struct NotesIndex {
     by_task: Option<LastNote>,
     by_seat: BTreeMap<String, LastNote>,
+}
+// The documents leave `source` out, but the order of notes needs it.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedNotes {
+    by_task: Option<(LastNote, u8)>,
+    by_seat: BTreeMap<String, (LastNote, u8)>,
+}
+impl From<NotesIndex> for SavedNotes {
+    fn from(notes: NotesIndex) -> Self {
+        let with = |n: LastNote| {
+            let source = n.source;
+            (n, source)
+        };
+        let seats = notes.by_seat.into_iter();
+        Self {
+            by_task: notes.by_task.map(with),
+            by_seat: seats.map(|(seat, n)| (seat, with(n))).collect(),
+        }
+    }
+}
+impl From<SavedNotes> for NotesIndex {
+    fn from(saved: SavedNotes) -> Self {
+        let with = |(note, source): (LastNote, u8)| LastNote { source, ..note };
+        let seats = saved.by_seat.into_iter();
+        Self {
+            by_task: saved.by_task.map(with),
+            by_seat: seats.map(|(seat, n)| (seat, with(n))).collect(),
+        }
+    }
 }
 impl NotesIndex {
     fn add(&mut self, l: LastNote) {
@@ -47,7 +86,7 @@ impl NotesIndex {
 }
 // A restarted turn may have only an envelope id for an admitted
 // note. Keep its retirement even before its NOTE place becomes known.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct NoteEvidence {
     pub(super) coordinator: bool,
     seq: Option<u64>,
@@ -98,25 +137,29 @@ impl NoteEvidence {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Assignment {
     decided: bool,
     admitted: bool,
     ended: bool,
     row: Value,
 }
+#[derive(Clone, Serialize, Deserialize)]
 struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
-    state: &'static str,
+    state: String,
     reported: Option<ReportedBlock>,
+    // The role said that this turn's commit was refused (hgl-ai#4243).
+    refused: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct ReportedBlock {
     ask: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct NoteTarget {
     ask: Option<String>,
     pr: Option<u64>,
@@ -144,6 +187,7 @@ impl NoteTarget {
 
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
+#[derive(Clone, Serialize, Deserialize)]
 enum NoteState {
     Pending {
         place: u64,
@@ -160,7 +204,7 @@ enum NoteState {
 
 // A wait for a seat holds its note address: the decision, the bridge and the
 // role's own event can each name one control seat in another form.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Wait {
     Note(String, String),
     Bound(String),
@@ -183,14 +227,22 @@ enum Wait {
     Report(String, String),
     Gate,
     Ready,
+    // A block, park or escalation. A park can state another cause than the
+    // owner. The same events end it whatever the cause.
     Owner {
         place: u64,
         ask: Option<String>,
     },
+    // A refused commit, by its turn. A block for another cause stands beside
+    // it and is shown first. What unblocks the task ends both.
+    Refused {
+        place: u64,
+        turn: String,
+    },
     Landing,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Work {
     row: Value,
     notes: NotesIndex,
@@ -201,12 +253,21 @@ pub(super) struct Work {
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
     turns: BTreeMap<String, ActiveTurn>,
+    #[serde(with = "saved::pairs")]
     progress: BTreeMap<(String, String), Value>,
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
+    #[serde(with = "saved::pairs")]
     waiting: BTreeMap<Wait, (String, String)>,
+    // The wait that each report of work that was not run began, by the
+    // report's EVT place. The coordinator's decision names that place.
+    not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
+    // The places of the events that told of a refused commit.
+    refused_commits: BTreeSet<u64>,
+    // The ends of turns that a restart cut short before any commit.
+    cut_ends: BTreeSet<String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -214,7 +275,10 @@ pub(super) struct Work {
     done: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
+    #[serde(with = "saved::one")]
     claimable: Option<Value>,
+    // The units that the issue's labels name.
+    units: BTreeSet<String>,
     timeline: Vec<Value>,
     bytes: usize,
     part: usize,
@@ -340,8 +404,26 @@ impl Work {
         *entry = row;
     }
     fn wait(&mut self, key: Wait, on: &str, detail: &str) {
+        self.not_run.retain(|_, known| *known != key);
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
+    }
+    fn wait_not_run(&mut self, key: Wait, on: &str, detail: &str, place: u64) {
+        self.wait(key.clone(), on, detail);
+        let waiting = &self.waiting;
+        self.not_run.retain(|_, known| waiting.contains_key(known));
+        self.not_run.insert(place, key);
+    }
+    // The coordinator says that nothing runs, why, and what follows. Its
+    // word is for the wait of that report alone, if it still stands.
+    fn explain_not_run(&mut self, b: &Value) {
+        let reason = text(&b["reason"]);
+        if !reason.is_empty()
+            && let Some(key) = b["trigger"].as_u64().and_then(|at| self.not_run.get(&at))
+            && let Some((_, detail)) = self.waiting.get_mut(key)
+        {
+            *detail = single_line(reason, 200);
+        }
     }
     fn observe_note(&mut self, id: &str, e: &Event) -> &NoteState {
         let state = self
@@ -406,6 +488,9 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
+    pub fn headline(&self) -> Option<&str> {
+        self.row["headline"].as_str()
+    }
     pub fn waiting_on_ask(&self, ask: &str) -> bool {
         self.waiting
             .keys()
@@ -416,7 +501,7 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
-    fn block(&mut self, e: &Event, detail: &str, fleet: &Fleet) {
+    fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
         let mut ask = e.about["ask"].as_str().map(str::to_owned);
         if ask.is_none() && e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate" {
@@ -448,12 +533,41 @@ impl Work {
         if ask.as_ref().is_some_and(closed) {
             return;
         }
-        self.unblock(place);
-        self.wait(Wait::Owner { place, ask }, "owner", detail);
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Owner { place: at, .. } if *at < place));
+        self.wait(Wait::Owner { place, ask }, on, detail);
+    }
+    // The same tree is refused again, so only a change of the files helps.
+    fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
+        // It says more than an earlier wait for the same work.
+        self.waiting.retain(|key, (on, _)| match key {
+            Wait::Push { turn: id, .. } => id != turn && on != "change",
+            Wait::Refused { .. } => false,
+            _ => true,
+        });
+        let turn = turn.into();
+        self.wait(Wait::Refused { place, turn }, "change", detail);
+    }
+    // The turn was refused over an earlier round end that it took up. The wait
+    // is for that debt, which its end names.
+    fn owe_refused(&mut self, id: &str, debt: &str) {
+        let place = self.waiting.keys().find_map(|key| match key {
+            Wait::Refused { place, turn } if turn == id => Some(*place),
+            _ => None,
+        });
+        if let Some(place) = place {
+            let turn = id.into();
+            if let Some(wait) = self.waiting.remove(&Wait::Refused { place, turn }) {
+                let turn = debt.into();
+                self.waiting.insert(Wait::Refused { place, turn }, wait);
+            }
+        }
     }
     fn unblock(&mut self, origin: u64) {
-        self.waiting
-            .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
+        self.waiting.retain(|key, _| match key {
+            Wait::Owner { place, .. } | Wait::Refused { place, .. } => *place >= origin,
+            _ => true,
+        });
     }
     fn resolve_ask(&mut self, ask: &str, origin: u64) {
         self.waiting.retain(|key, _| {
@@ -492,6 +606,10 @@ impl Work {
     }
     fn decision(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
+        // Such a decision is mostly `not-acted`, since nothing runs.
+        if b["rule"] == NOT_RUN {
+            self.explain_not_run(b);
+        }
         if b["state"] != "applied" {
             return;
         }
@@ -516,7 +634,17 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
-            "block" | "park" | "escalate" => self.block(e, text(&b["reason"]), fleet),
+            // The controller is told of a refused commit. The task still
+            // waits for the change, with the rule and the file as the reason.
+            "escalate"
+                if b["trigger"]
+                    .as_u64()
+                    .is_some_and(|at| self.refused_commits.contains(&at)) => {}
+            "block" | "park" | "escalate" => {
+                // The contract has `for` on a park alone.
+                let on = b["for"].as_str().unwrap_or("owner");
+                self.block(e, on, text(&b["reason"]), fleet)
+            }
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let confirmed = current && (!self.requires_target(action) || e.head().is_some());
@@ -658,39 +786,96 @@ impl Work {
                     ActiveTurn {
                         seat,
                         legacy: e.msg.env.seat.clone(),
-                        state: name,
+                        state: name.into(),
                         reported: None,
+                        refused: false,
                     },
                 );
             }
             "ended" | "failed" => {
-                let reported = self.turns.remove(&id).and_then(|turn| turn.reported);
-                if b["forge_has"] == false {
+                let turn = self.turns.remove(&id);
+                let told = turn.as_ref().is_some_and(|turn| turn.refused);
+                let reported = turn.and_then(|turn| turn.reported);
+                // A turn that got no further than an earlier owed round end,
+                // or a round end that ran alone, states no `forge_has`.
+                let stopped = b["forge_has"].is_null() && b["from_turn"].is_string();
+                let refused =
+                    told || (b["outcome"] == "blocked" && (b["forge_has"] == false || stopped));
+                let owed = b["forge_has"] == false && !refused;
+                // An owed end names the head that was committed for it. After a
+                // restart no commit was tried yet: the bridge runs the round end.
+                let push = owed && (b["end_head"].is_string() || b["ending"]["kind"] == "restart");
+                // An end without an `ending` has its reason in `error`.
+                let why = [&b["ending"]["why"], &b["error"]]
+                    .into_iter()
+                    .find_map(|why| why.as_str().filter(|why| !why.is_empty()));
+                if refused {
+                    // No push of the earlier round end comes before the change.
+                    let earlier = text(&b["from_turn"]);
+                    self.waiting
+                        .retain(|key, _| !matches!(key, Wait::Push { end, .. } if end == earlier));
+                    let known = self
+                        .waiting
+                        .keys()
+                        .any(|key| matches!(key, Wait::Refused { .. }));
+                    if told && stopped {
+                        self.owe_refused(&id, earlier);
+                    } else if !told && !known {
+                        // The debt can be an earlier turn's, known by its end.
+                        let debt = if stopped { earlier } else { id.as_str() };
+                        self.refuse(e.msg.place.seq, debt, why.unwrap_or("commit refused"));
+                    }
+                } else if owed {
+                    if push && !b["end_head"].is_string() {
+                        self.cut_ends.insert(e.msg.env.id.clone());
+                    }
+                    let (on, detail) = if push {
+                        ("push", "round end")
+                    } else {
+                        ("change", why.unwrap_or("work not committed"))
+                    };
                     self.wait(
                         Wait::Push {
                             turn: id,
                             end: e.msg.env.id.clone(),
-                            seat,
+                            seat: seat.clone(),
                             binding: b["binding"].as_u64(),
                         },
-                        "push",
-                        "round end",
+                        on,
+                        detail,
                     );
-                } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
+                } else if stopped
+                    && b["phase"] == "failed"
+                    && b["ending"]["kind"] != "restart"
+                    && self.cut_ends.remove(text(&b["from_turn"]))
+                {
+                    // The round end after the restart was tried and made no
+                    // push. The bridge does not run it alone again.
+                    let detail = single_line(why.unwrap_or("work not committed"), 200);
+                    for (key, wait) in &mut self.waiting {
+                        if matches!(key, Wait::Push { end, .. } if end == text(&b["from_turn"])) {
+                            *wait = ("change".into(), detail.clone());
+                        }
+                    }
+                }
+                let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
+                if limited && !push {
                     self.wait(Wait::Allowance(seat), "allowance", "");
-                } else if b["outcome"] == "blocked" {
+                } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
                     let ask = e.about["ask"].as_str();
                     if reported.is_some_and(|block| ask.is_none() || ask == block.ask.as_deref()) {
                         return;
                     }
+                    // A park for another cause does not say that the seat
+                    // is blocked.
                     let blocked = self
                         .waiting
-                        .keys()
-                        .any(|key| matches!(key, Wait::Owner { .. }));
+                        .iter()
+                        .any(|(key, (on, _))| matches!(key, Wait::Owner { .. }) && on == "owner");
                     if !blocked || ask.is_some() {
-                        self.block(e, "", fleet);
+                        self.block(e, "owner", "", fleet);
                     }
                 }
             }
@@ -706,12 +891,16 @@ impl Work {
                     self.finish();
                 }
                 "issue-opened" => {
-                    // Only a reopen queues it again. The forge also reports
-                    // an issue that a landing left open.
-                    if self.row.get("closed_at").is_some()
-                        && let Some(queue) = &self.claimable
-                    {
-                        self.row["queue"] = queue.clone();
+                    // An opening after an end is a reopen, as the coordinator
+                    // has it. The closure before it can be missing: the forge
+                    // states none from while its adaptor was away. It withholds
+                    // the opening of an issue that a landing left open, unless
+                    // the operator asks for that read (hgl-ai#3716).
+                    if self.row.get("closed_at").is_some() || self.row.get("landed").is_some() {
+                        remove(&mut self.row, &["landed"]);
+                        if let Some(queue) = &self.claimable {
+                            self.row["queue"] = queue.clone();
+                        }
                     }
                     remove(&mut self.row, &["closed_at"]);
                     self.done = false;
@@ -724,6 +913,7 @@ impl Work {
                     };
                     let priority = has("priority");
                     self.row["priority"] = json!(priority);
+                    self.units = labelled_units(rows(&b["names"]));
                     let claimable = has("ready")
                         && !["claimed", "blocked", "needs-owner", "pr-ready"]
                             .into_iter()
@@ -798,7 +988,16 @@ impl Work {
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
             }
-            "evt.roles.blocked" => self.block(e, "blocked", fleet),
+            "evt.roles.blocked" if b["commit_refused"].is_object() => {
+                let refused = &b["commit_refused"];
+                let (place, turn) = (e.msg.place.seq, text(&refused["turn"]));
+                if let Some(active) = self.turns.get_mut(turn) {
+                    active.refused = true;
+                }
+                self.refused_commits.insert(place);
+                self.refuse(place, turn, &refused_commit(refused))
+            }
+            "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {
@@ -857,7 +1056,18 @@ impl Work {
             }
             "evt.lander.refused" => {
                 self.landing = false;
-                self.wait(Wait::Landing, "change", text(&b["failure"]));
+                if b["failure"] == "build_not_run" {
+                    let place = e.msg.place.seq;
+                    self.wait_not_run(Wait::Landing, "build", text(&b["line"]), place);
+                } else {
+                    // The failure of a clash is only `blocked`; its line names it.
+                    let detail = if b["kind"] == "CONFLICT" {
+                        &b["line"]
+                    } else {
+                        &b["failure"]
+                    };
+                    self.wait(Wait::Landing, "change", text(detail));
+                }
             }
             "evt.usage.cost" => {
                 self.row["cost"] = b["cost"].clone();
@@ -908,19 +1118,30 @@ impl Work {
                         self.waiting.retain(
                             |k, _| !matches!(k, Wait::Request { key, .. } if key == request),
                         );
-                        self.wait(
-                            Wait::Request {
-                                key: request.clone(),
-                                pr: e.pr().map(|(_, n)| n),
-                            },
-                            text(&wait["on"]),
-                            text(&wait["reason"]),
-                        );
+                        let key = Wait::Request {
+                            key: request.clone(),
+                            pr: e.pr().map(|(_, n)| n),
+                        };
+                        let (on, why) = (text(&wait["on"]), text(&wait["reason"]));
+                        if wait["result"] == "not-run" {
+                            self.wait_not_run(key, on, why, place);
+                        } else {
+                            self.wait(key, on, why);
+                        }
                     }
                     return;
                 }
                 let result = pipeline::ResultWork::read(e);
-                if result.replaced(table.replaced(&t.repo)) {
+                // Also where this result is out of force itself.
+                if e.unit == "tester"
+                    && let Some(old) = b["retry_of"].as_str()
+                {
+                    self.waiting.retain(|key, _| {
+                        !matches!(key, Wait::Work { unit, work, .. }
+                            if unit == e.unit && work.id == old)
+                    });
+                }
+                if result.replaced(table.replaced(&t.repo)) || table.retried(&result) {
                     return;
                 }
                 self.waiting.retain(|key, _| match key {
@@ -933,10 +1154,11 @@ impl Work {
                         work: result,
                         pr: e.pr().map(|(_, n)| n),
                     };
-                    self.wait(
+                    self.wait_not_run(
                         key,
                         if e.unit == "builder" { "build" } else { "test" },
                         text(&b["reason"]),
+                        e.msg.place.seq,
                     );
                 }
             }
@@ -972,17 +1194,25 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "");
         }
-        if let Some((on, detail)) = self
-            .waiting
-            .values()
-            .min_by_key(|(on, _)| match on.as_str() {
-                "hold" => 0,
-                "allowance" | "push" => 1,
-                "review" | "signoff" => 2,
-                "turn" => 4,
-                _ => 3,
-            })
+        if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
+            .as_str()
         {
+            "hold" => 0,
+            "allowance" | "push" => 1,
+            "review" | "signoff" => 2,
+            "turn" => 5,
+            // Work that was not committed. A block says more.
+            _ if matches!(key, Wait::Push { .. }) => 4,
+            _ => 3,
+        }) {
+            // The gate's wait has a platform's reason alone. The landing that
+            // it stopped says that the gate was not run.
+            if *key == Wait::Gate
+                && self.not_run.values().any(|known| *known == Wait::Landing)
+                && let Some((_, detail)) = self.waiting.get(&Wait::Landing)
+            {
+                return ("WAITING", on, detail);
+            }
             return ("WAITING", on, detail);
         }
         ("QUEUED", "", "")
@@ -1022,7 +1252,8 @@ impl Work {
                         | Wait::Ready
                         | Wait::Work { pr: Some(_), .. }
                         | Wait::Request { pr: Some(_), .. }
-                ) && !matches!(reason.as_str(), "review" | "signoff")
+                ) && (matches!(key, Wait::Owner { .. })
+                    || !matches!(reason.as_str(), "review" | "signoff"))
             });
             remove(&mut self.row, &["pr", "round"]);
         }
@@ -1040,11 +1271,13 @@ impl Work {
         fleet: &Fleet,
         table: &Table,
         out: &mut BTreeMap<String, Value>,
-    ) {
-        if self.update_pr(t, e, table) {
-            self.publish(t, e, fleet, false, out);
+    ) -> Option<Step> {
+        if !self.update_pr(t, e, table) {
+            return None;
         }
+        self.publish(t, e, fleet, false, out)
     }
+    // The step that the event ended, if it ended one.
     pub fn fold(
         &mut self,
         t: &Task,
@@ -1052,9 +1285,16 @@ impl Work {
         fleet: &Fleet,
         table: &Table,
         out: &mut BTreeMap<String, Value>,
-    ) {
+    ) -> Option<Step> {
         if self.row.is_null() {
             self.row = t.value();
+        }
+        // The newest that states one counts, whichever head it is for.
+        if e.kind == "evt.roles.ready"
+            && e.task().is_none_or(|named| named == *t)
+            && let Some(headline) = e.b["headline"].as_str()
+        {
+            self.row["headline"] = json!(headline);
         }
         self.update_pr(t, e, table);
         let current = table.current(t, e);
@@ -1088,6 +1328,11 @@ impl Work {
                 seat: fleet::address(&e.b["seat"]),
                 binding: e.b["binding"].as_u64(),
             });
+            // The files that were refused are committed and pushed.
+            let (id, end) = (text(&e.b["id"]), text(&e.b["from_turn"]));
+            self.waiting.retain(
+                |key, _| !matches!(key, Wait::Refused { turn, .. } if turn == id || turn == end),
+            );
         } else if running
             || completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
@@ -1098,7 +1343,7 @@ impl Work {
             // and request for admission without starting a wait on another head.
             self.observe_note(text(&e.b["note"]), e);
         }
-        self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out);
+        self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out)
     }
     fn publish(
         &mut self,
@@ -1107,7 +1352,7 @@ impl Work {
         fleet: &Fleet,
         describe: bool,
         out: &mut BTreeMap<String, Value>,
-    ) {
+    ) -> Option<Step> {
         self.row["folded"] = e.folded.clone();
         if let Some(last) = &self.notes.by_task {
             self.row["last"] = json!(last);
@@ -1157,6 +1402,7 @@ impl Work {
         );
         let (name, on, detail) = self.state();
         let prev = &self.row["state"];
+        let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
         if describe && e.kind == "evt.bridge.note" {
             row["note"] = pick(e.b, &["kind", "sender", "seat", "state", "end"]);
@@ -1177,6 +1423,17 @@ impl Work {
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
                 }
+                // Both by the hub's time. An older index entry can have the
+                // later time of its write: an end before it is no duration.
+                ended = parse_stamp(text(&prev["since"]))
+                    .zip(parse_stamp(&e.at))
+                    .and_then(|(from, to)| u64::try_from((to - from).num_seconds()).ok())
+                    .map(|seconds| Step {
+                        state: text(&prev["name"]).into(),
+                        on: text(&prev["for"]).into(),
+                        units: self.units.clone(),
+                        seconds,
+                    });
             }
             if !on.is_empty() {
                 state["for"] = json!(on);
@@ -1195,6 +1452,7 @@ impl Work {
         }
         self.append(t, e, row, out);
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        ended
     }
     fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
         let key = format!("doc.state.timeline.{}", t.key());
@@ -1240,6 +1498,24 @@ pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
     b["item"]["id"].as_str()
 }
 
+// What was refused, by rule, file and line (evt.roles.blocked.v1). The count
+// comes first, since a long list is cut.
+fn refused_commit(refused: &Value) -> String {
+    let at = rows(&refused["at"]).iter().map(|hit| {
+        let line = hit["line"].as_u64().map(|n| format!(":{n}"));
+        let (rule, path) = (text(&hit["rule"]), text(&hit["path"]));
+        format!("{rule} at {path}{}", line.unwrap_or_default())
+    });
+    let at: Vec<_> = at.collect();
+    let count = at.len() as u64 + refused["omitted"].as_u64().unwrap_or_default();
+    let places = if count > 1 {
+        format!(" at {count} places")
+    } else {
+        String::new()
+    };
+    format!("commit refused{places}: {}", at.join(", "))
+}
+
 // A binding can arrive before the decision that names its note. The role
 // tells which wait it starts. The decision corrects the detail if it differs.
 fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
@@ -1258,6 +1534,7 @@ fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
 fn summary(e: &Event) -> Option<String> {
     let b = e.b;
     match e.kind {
+        "evt.coordinator.decision" if b["rule"] == NOT_RUN => Some(text(&b["reason"]).to_owned()),
         "evt.bridge.seat" | "evt.coordinator.decision" => Some(format!(
             "{} {} {}",
             text(b.get("state")?),

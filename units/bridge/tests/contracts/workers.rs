@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "integration")]
+#[path = "given_up.rs"]
+mod given_up;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
@@ -11,6 +14,11 @@ mod idle;
 mod logins;
 #[path = "settling.rs"]
 mod settling;
+#[cfg(feature = "integration")]
+#[path = "unreported.rs"]
+mod unreported;
+#[path = "ways.rs"]
+mod ways;
 
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";

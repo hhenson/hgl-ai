@@ -26,3 +26,8 @@ note = "The lander asks for each dispatch, under its landing lease, before it co
 name = "req.forge.find"
 senders = ["bridge", "operator"]
 note = "A bridge asks for any of its roles. It reads the adaptor's own copy of the issues and nothing on the forge."
+
+[[request]]
+name = "req.forge.read"
+senders = ["release", "operator"]
+note = "The statuses of a commit and the open issues with a label, as the forge has them now. It writes nothing on the forge."

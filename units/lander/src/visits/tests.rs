@@ -36,6 +36,43 @@ async fn a_visit_keeps_its_first_place_and_a_return_gets_a_new_one() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_first_visit_seen_can_have_begun_before_it_was_seen() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.began(12), None);
+    event(&hub, 12, "pull-request-opened").await?;
+    visits.note(12, "a", 1).await?;
+    assert_eq!(visits.began(12), Some(0));
+    // A push told of since does not say which visit it began.
+    event(&hub, 12, "pull-request-synchronized").await?;
+    visits.note(12, "a", 2).await?;
+    assert_eq!(visits.began(12), Some(0));
+    event(&hub, 12, "pull-request-synchronized").await?;
+    assert_eq!(visits.note(12, "b", 3).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    event(&hub, 12, "pull-request-edited").await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.note(12, "b", 4).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    // A record of an earlier version does not say that it was the first.
+    let name = "doc.lander.visits.demo";
+    let mut doc = lander.doc_get(name).await?.unwrap();
+    let old = doc.value["seen"]["12"].as_object_mut().unwrap();
+    old.remove("first").unwrap();
+    lander.doc_update(name, doc.value, doc.revision).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.note(12, "b", 5).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    // Nor do the places of an EVT that was made again.
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    assert_eq!(visits.note(12, "b", 1).await?, 1);
+    assert_eq!(visits.began(12), Some(2));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_place_means_nothing_once_evt_was_made_again() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let mut visits = Visits::load(Arc::new(hub.connect("lander")), "demo").await?;
@@ -95,19 +132,20 @@ async fn an_open_pull_request_is_known_by_the_last_event_of_its_head() -> Result
     Ok(())
 }
 
+fn told(seq: u64, head: &str, push: Option<u64>) -> Message {
+    let kind = push.map_or("pull-request-read", |_| "pull-request-synchronized");
+    let mut body = json!({"kind":kind});
+    if let Some(n) = push {
+        body["push"] = json!(n);
+    }
+    let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
+        "time":"20261222T090000Z","sender":"forge",
+        "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
+    Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
+}
+
 #[test]
 fn a_head_came_back_only_by_a_newer_push_after_it_was_left() {
-    let told = |seq, head: &str, push: Option<u64>| {
-        let kind = push.map_or("pull-request-read", |_| "pull-request-synchronized");
-        let mut body = json!({"kind":kind});
-        if let Some(n) = push {
-            body["push"] = json!(n);
-        }
-        let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
-            "time":"20261222T090000Z","sender":"forge",
-            "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
-        Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
-    };
     let head = "a".repeat(40);
     for (facts, want) in [
         (vec![], false),
@@ -130,4 +168,71 @@ fn a_head_came_back_only_by_a_newer_push_after_it_was_left() {
         assert!(!came_back(all.iter(), ("demo", 35, &head), 5));
         assert!(!came_back(all.iter(), ("other", 34, &head), 5));
     }
+}
+
+/// hgl-ai#4478.
+#[tokio::test(start_paused = true)]
+async fn of_unreadable_visits_the_rows_that_read_stay_and_the_others_are_noted_anew() -> Result<()>
+{
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    for pr in [12, 13] {
+        let place = event(&hub, pr, "pull-request-opened").await?.place.seq;
+        visits.note(pr, "a", place).await?;
+    }
+    event(&hub, 13, "pull-request-edited").await?;
+    let mut doc = lander.doc_get(name).await?.unwrap();
+    doc.value["seen"]["13"]["after"] = json!("two");
+    let raw = doc.value.clone();
+    lander.doc_update(name, doc.value, doc.revision).await?;
+
+    let visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.mended().unwrap().1.contains("1 rows stay"));
+    let kept = lander.doc_keys("doc.lander.unread.visits.demo.").await?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(lander.doc_get(&kept[0]).await?.unwrap().value, raw);
+    let evt = visits.evt().await?;
+    assert!(visits.knows(12, 1, &evt) && !visits.knows(13, 0, &evt));
+    assert_eq!(visits.began(12), Some(0));
+    // It can have had an earlier visit, also where the lander starts again.
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.mended().is_none());
+    assert_eq!(visits.note(13, "a", 2).await?, 3);
+    assert_eq!(visits.began(13), Some(4));
+    // One from after all those were looked at is new.
+    visits.sure(2).await?;
+    assert_eq!(visits.unsure.unwrap().after, 3);
+    visits.sure(3).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    let place = event(&hub, 14, "pull-request-opened").await?.place.seq;
+    visits.note(14, "a", place).await?;
+    assert_eq!((visits.began(13), visits.began(14)), (Some(4), Some(0)));
+    Ok(())
+}
+
+/// Its places are lower ones, so the old place says nothing.
+#[tokio::test(start_paused = true)]
+async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Result<()> {
+    let name = "doc.lander.visits.demo";
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    for _ in 0..5 {
+        event(&hub, 12, "pull-request-edited").await?;
+    }
+    lander.doc_create(name, json!({"seen":1})).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 5);
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    visits.sure(1).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.unsure.unwrap().after, 1);
+    visits.note(12, "a", 1).await?;
+    visits.sure(1).await?;
+    event(&hub, 13, "pull-request-opened").await?;
+    visits.note(13, "a", 2).await?;
+    assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
+    Ok(())
 }

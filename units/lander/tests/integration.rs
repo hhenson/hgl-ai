@@ -137,6 +137,7 @@ impl Rig {
             facts: "f".repeat(64),
             issues: vec![12],
             after: 0,
+            began: 0,
         }
     }
 
@@ -165,12 +166,12 @@ async fn push(
         head: staged.head.clone(),
         visit: visit_of(visit, 34),
         by: By::Rules,
-        evidence: Evidence {
+        evidence: Some(Evidence {
             issues: vec![],
             facts: "f".repeat(64),
             hub: vec![bound],
             settings: "0".repeat(64),
-        },
+        }),
     };
     remote.ready(staged, mark).await?;
     let attempt = Attempt::new(receiver, &hgl_ai_kit::hub::new_id(), Some(land));
@@ -669,8 +670,10 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let restarted = r.restart().await?;
     let mut second = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
     assert!(journal.finish(&r.remote).await.is_err());
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
     assert!(h.fetch(&id).await?.is_none());
     // Cut the settlement after both refreshes and publication.
     hub.cut(KEY, 2);

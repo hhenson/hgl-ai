@@ -314,6 +314,7 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
+| release | The same, see "The release". Stage refuses it, and deploy does not roll it. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -495,11 +496,105 @@ proxy are yours to check before the command, which cannot see them (#4030):
   console, and nobody has to sign in again. After a failure run it again too.
 - For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
   the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
-- `install login` and `install root` refuse the console's login for an agent.
+- `install login` and `install root` refuse the login of the console, and of the release, for
+  an agent.
 
 **Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
 `tailscale funnel`. `install stage` still takes the console, under the hub's login and
 without `sign_in`, for a page that is only read.
+
+**The release.** The unit release publishes to GitHub (design on #4341, section 4). What it
+publishes with is in **a login of its own**, as for the console, and no login with agents may
+run anything as it. `install release FILE`, run as root on the hub's host, puts it there:
+
+```toml
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-release"            # the default: the unit's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # these five have the defaults of `install console`
+step_wait = "10m"
+restart_wait = "10s"
+reload_seconds = 30
+reload_check_ms = 100
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-release"
+sha256 = "..."
+manifest = "/reviewed/release/unit.toml"
+
+[list]                              # the reviewed release list
+path = "/reviewed/release/release.toml"
+sha256 = "..."
+
+[github]
+app_id = 123456                     # of the release App
+key_file = "github-app.pem"         # the default, in the home of the unit's login
+
+[forge]
+api_base = "https://forge.example/api/v1"
+owner = "OWNER"                     # the owner's user, whose repositories the list names
+user = "v3-release"                 # the default
+main = "main"                       # the default
+token_file = "forge.token"          # the default, there too; this command makes it
+service = "forgejo.service"         # the default
+# database: only where the forge's settings do not say it
+
+[limits]                            # as for `install landing`, with the same defaults
+[settings]                          # further ones of the unit; default none
+```
+
+The owner's steps before the first run, as root. `$dir` is the login's home, such as
+`hgl-v3-release` in `/var/lib`, and only root may write its parents:
+
+```sh
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-release
+own="-o hgl-v3-release -g hgl-v3-release"
+install -d -m 0700 $own "$dir"
+install -m 0600 $own APP_KEY.pem "$dir/github-app.pem"
+hgl-ai-install install release FILE
+```
+
+On GitHub the App needs contents, workflows, pull requests, actions and issues (write) and
+checks (read), on the listed repositories and the tap, and a place in the bypass list of each
+`main` rule. **The command does not ask GitHub, so it checks none of this**, and not that the
+key is this App's: the unit's own proof is #4349.
+
+- **It checks first**, as `install console` does: the login, its home, sudo, the App's key (a
+  0600 file of the login's own in PEM form; no message shows what it holds) and the hub. Then
+  it makes a temporary administrator on the forge, as `install landing` does, and checks there.
+  A refusal has changed nothing, and the last line says that the administrator is gone.
+- **Program and list must come from the same commit.** The unit has the list built in, and
+  nothing compares the two yet (#4438): with another file the rights on the forge would not be
+  those that the unit works by.
+- **The rights come from the release list.** Each `[[release]]` repository: the user may write,
+  and its release tags are protected. Each `[[sync]]` row with `from = "github"`, the tap: it
+  may push `main`. Each other `[[sync]]` row: it may read. A repository that left the list is
+  only read after the next run.
+- **Release tags:** on the forge only `user` and `owner` may make, move or delete a tag that
+  begins with a digit, with `v` and a digit, or with the list's own prefix and a digit. The
+  forge takes a tag if **one** matching rule allows it. So the command refuses another tag rule
+  that names someone else, unless its pattern begins with a letter that no release tag has. A
+  tag that v2 or a person pushes there must come from `owner` from then on.
+- **No other `main`:** the `main` of every repository where the user may write must be protected
+  with a push and a merge whitelist, and only the tap's names it. After the right to write the
+  command asks the forge, as this user, whether it could move `main`. If so it takes the right
+  away and stops.
+- **The keys.** The hub's key is made in the unit's login. The hub knows no release until root
+  keeps the public half, in `/etc/hgl-v3/release-key.toml`, and takes it by a reload. The
+  forge's token goes there through a pipe. One that lacks a right is made anew: remove the
+  earlier one on the forge.
+- **What the unit reads:** `[release]` in `host.toml` of its login, named by
+  `HGL_AI_HOST_FILE`: `hub` (`url`, `credential`), `list` (the installed copy of the reviewed
+  list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
+  `token_file`), and the owner's `settings` beside them.
+- **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
+  command ends once it reports its health. Doctor has the rows `release service` and
+  `release login`.
+- **Again** for a new program, list or setting, with the whole file, and after a failure. A new
+  version of the unit is always this step of the owner's: a roll by deploy could reach the key.
+- **To take it away:** `systemctl disable --now hgl-v3-release`, then delete the user
+  `v3-release` on the forge, and the App's key. The tag rules may stay.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -1039,7 +1134,8 @@ chmod 700 install; ./install install pairs pairs.toml' pairs INSTALLER FILE SHA2
   program, `stage` of the login and the helper's journal, which starts with `release`.
 - `/etc/sudoers.d/hgl-v3-units` lets the login use fixed words of each helper, with no
   argument of its own: what the agent uses, and `install-idle`, `verify` and, for deploy,
-  plain `status`. `verify` changes no service.
+  plain `status`. `verify` changes no service. The login stands there as its UID, since sudo
+  by default takes a name in any case. A unit that was made for another UID is refused.
 - Again for a further unit or a new helper: units that are there keep their program and
   journal, also if FILE no longer names them. During a roll it refuses. It changes neither
   the login nor `hands_over` of a unit: go back first, and remove its directory as root.
@@ -1053,8 +1149,13 @@ on them: the single service ends its work with systemd's own limit.
 
 1. `install pair UNIT`. If the staged program is not the one that root installed, it wants
    its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
-   Then it stops that one, starts the selected slot and asks the helper for `ready to roll`.
-   A slot that is not ready within `wait_seconds` is stopped, and the single service runs again.
+   Then one request to systemd stops that one and starts the selected slot, and the helper is
+   asked for `ready to roll`. A slot that is not ready within `wait_seconds`, or that ended
+   since, is stopped, and the single service runs again. A slot that got ready before a later
+   check failed ends its work first, which has no limit but `stop_seconds`. The single service
+   stays enabled until the slot has proved itself, so a boot in the middle has a service. If the
+   command is cut off, repeat it as it was. Only a slot that does not get ready while nobody
+   waits for it leaves nothing running, until that or a boot.
 2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
    journal of each unit that it has, and would roll a unit that is no pair:
 
@@ -1063,7 +1164,7 @@ on them: the single service ends its work with systemd's own limit.
    helper = "/opt/hgl-v3/units/lander/hgl-ai-deploy"
    stage = "/opt/hgl-v3/units/lander/stage"
    binary = "/opt/hgl-v3/units/lander/bin/lander"
-   artifact = "compile/hgl-ai-lander"
+   artifact = "artifacts/pack/bin/hgl-ai-lander"   # as the build lists it
    service = true                    # false for deploy itself
    ```
 
@@ -1071,17 +1172,32 @@ From then on deploy alone replaces the program, and `stage` refuses to. Settings
 as before: name the staged program, `.local/share/hgl-v3/services/bin/UNIT`. `install pair
 UNIT` again writes changed figures into the services, without a restart.
 
-**The way back**: take the unit out of the agent's settings, restart the agent, then `install
-pair UNIT --back`. The single service gets the program that the pair has now. It refuses
-during a roll, and while an old process of the pair still works. A pair whose new version is
-broken where deploy cannot put it back goes this way too: back, stage the fix, and `install
-pair UNIT --release COMMIT.BUILD`.
+**The way back**: take the unit out of `[deploy.agent.units]`, restart the agent, then `install
+pair UNIT --back`. The agent reads its units only at its start. Take a unit out only while no
+order for it is under way: `flight` in `hgl-ai deploy status` has the order. The single service
+gets the program that the pair has now. `--back` refuses during a roll, and while an old
+process of the pair still works. It has the same order as the move: the slot stays enabled until
+the single service runs, and runs again if that one does not. If it is cut off, repeat it.
+
+Both directions refuse while deploy's agent can still roll the unit: it has it in its settings, or
+has not been restarted since they changed. For deploy itself they refuse as long as `LOCK.rolling`
+is there, as an order is open then. End that first, with `deploy` still in the settings.
+
+A pair that gets ready only with a new version goes this way too, as its helper refuses each
+install: back, stage the fix, and `install pair UNIT --release COMMIT.BUILD`. A unit that
+deploy calls `broken` is another case. Its order is still under way, and an agent without the
+unit stops at it. Leave the unit in, repair it and end the order first, as units/deploy says
+at `hgl-ai deploy override end`.
 
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
-within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
+within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts the version before
+back, before systemd starts it again. If that is cut off, the next failure repeats it. A run that
+began with the program before says nothing of the new one, so its failure puts nothing back. It acts
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` (#4088).
+before it installed it. Its first program here must say `READY=1` and note that version (#4088,
+PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install
 pair`, and doctor shows them:
@@ -1091,6 +1207,7 @@ pair`, and doctor shows them:
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
 | `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
+| `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and

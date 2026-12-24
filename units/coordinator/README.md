@@ -45,18 +45,108 @@ The watcher follows the document and publishes a `task-caught-up` decision
 once state has folded that far. The coordinator then picks the worker. The
 health check `task-documents` names the tasks that wait, and does not fail.
 
+A task takes a place of `tasks_in_hand` while its implementor is bound or about
+to be bound, with a turn running or not, until the task ends or the worker is
+cleared. So a blocked task with a bound implementor holds its place, but for
+one that waits for the owner (below). A task that a control seat works holds
+one only while it has a worker other than the pin updater's. No control holds a
+place without a worker, also not during a push. The refusal, which `why` shows,
+names the tasks that it counted.
+
+A task that waits for the owner's answer gives up its place until a turn takes
+the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
+rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until
+it ends. It waits if the seat document of one of its workers has an open
+`question` while no worker of the task runs a turn, waits for a build, a test
+run or a helper, or is about to be bound. The end of the turn that leaves it so
+offers the room to the tasks that wait. The task keeps its worker, that worker's
+place on the account and its pull request's place in the repository cap. The
+bridge starts the turn of the answer at once, without asking the coordinator. The
+task then counts again, so more tasks than N can be in hand for a time, and no
+new one starts until the count is below N.
+
+A pick keeps room for the reviews of the tasks that hold a place, and of the
+task that it is for, but for a pin update. Another task without a worker, or that
+waits for the owner, has none kept. A refusal for a limit says which limit, how
+many are in use and of what: workers of an account or of one model on it, tasks
+in hand, or open pull requests.
+
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
 the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
-until N is full (#3407). Only one that gets a worker, or that the bridge
-refuses, has a new decision. State slots and open pull requests count toward the repository
+until N is full (#3407). Other rules can change what a task waits for, so then
+each is tried, also with a full N. So it is at an `allowance-reset`, but with a full N
+no task is listed for one: a task that was refused for its allowance can keep that
+word until an end or other rules. Only one that
+gets a worker, that the bridge refuses, or that waits for something else than
+its last `park` says, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
 state still shows it open: nothing offers the room again once state catches up.
 A bind that such an offer began holds its place, so a redelivery finishes it
 before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
+
+A bind that no bridge answers holds back no other task (#4239). Its outcome is
+not known, so the step or the review order stays open and keeps its place, and
+the event goes on with the other tasks. `doc.coordinator.binds` lists the task
+with the reason. A watcher publishes a `bind-again` decision when
+`step_retry_seconds` have passed, which the coordinator consumes to ask once
+more. Until then no event of another task asks for it. A `bound` event of that
+worker takes it up at once. An issue that is opened again waits in the same
+list while the bind of its earlier lifetime has no answer to its void.
+
+A host in that list takes no new task, so a silent bridge does not fill N. If no
+other account can take the task, its `park` says so with the word `hold`. Only
+an operator's `assign` can still pick such a host, if no other candidate fits. A
+review or a repeated request, whose task has its place, goes to another host if
+one can take it. Else it joins the list with no ask. The binds that wait for one
+host are asked for one at a time: no answer to one moves the others as well.
+Once the host answers, all of them are due, and the room is offered again.
+
+The health check `open-binds` names each such task and the host that gave no
+answer, and `why` shows each new try.
+
+A seat document that cannot be read holds its own task alone (#4394). Its worker
+still counts in `tasks_in_hand` and, as far as the document or its binding's
+turns name them, on its host, account and model. Other picks keep no room for the
+reviews of that task. The coordinator never writes the document. Once a step of
+the task needs it, the task is listed in `doc.coordinator.binds` and tried again
+as above until it can be read, and `open-binds` names the document and the fault.
+A document whose seat is not the one that its key names is such a fault too.
+An event that is judged by the worker's document, as the end of a turn that ran
+out, is kept in the task's row and judged then, in order. The health check
+`seat-documents` names every such document at once, also one of no task.
+
+The `park` of a refusal states what the task waits for in `for` (#3886):
+
+| `for` | Cause |
+| --- | --- |
+| `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
+| `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
+| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
+| `family` | no account of a family that may review, whatever stands against one |
+| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
+
+One of several accounts is enough, so the first in this order counts. All that
+stands against one account must end, and the author and each review need a
+place, so there the last counts. An account that is out of the choice, such as
+one on another host than the one required, counts for nothing. A refusal without
+a word, as for a task that has ended, has no `for`. The word is made with the
+refusal (`src/cause.rs`) and never read from its text. A place that the task's
+own workers hold, or that the pick itself would take from a later review of the
+task, never comes free for it, so it is `owner` too.
+
+A refused review or takeover of a pin update follows the same words (#4138).
+With `room` or `allowance` it is an applied `park` with that word, and no
+question to the owner. An account counts only if the missing stage takes it. The review is tried
+again at the end of any task or ask, when a worker is bound anew elsewhere, when
+the rules change, and at an `allowance-reset`, for which it is listed as below,
+also where a full account is the first cause. It says something new only if its
+word or its stage changes. With any other word a refused review is an `escalate`,
+and a refused takeover a `park` that is `not-acted` and has no `for`, which state
+does not show. Both are as before.
 
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
@@ -70,6 +160,37 @@ a place offers it to every task. `evt.bridge.account` names the document of an
 account before usage has written it. The list keeps that name, so the watcher
 sees the first reading of an account too.
 
+A login that is signed out gets no worker, whatever its last figures say
+(#3917): the bridge would start no turn there. `evt.bridge.account` says so, by
+the bridge's host and the login, and `doc.coordinator.allowances` keeps it over
+a restart. The refusal is `signed-out`, and a task that is parked for it waits
+`for` the `owner`. An operator's step cannot set it aside. A worker that is
+bound stays bound. The first reading that is signed in routes the waiting
+reviews and offers the room, as an allowance that is back does.
+Usage reads the same event and can be behind. A review or a task that is refused
+by the old figures is listed as above, and the `allowance-reset` sends it.
+
+A turn can end on a spent allowance (`evt.bridge.turn` with outcome `quota`)
+before a reading shows it, and the bridge ends its note with it (#4135). From
+then on its account counts as spent, for every task, until a reading collected
+after the turn's end: the bridge holds the login back by the same rule. The list
+keeps the time by login (`ran_out`). The request then goes out again, once:
+
+- a review that stands and has no receipt is planned anew. The next account that
+  the mix offers and the review rule allows gets it under a new binding. The
+  answer to a dispute waits for its own account;
+- an implementor with no Ready in hand gets the coordinator's last note to it
+  again, with the rule `allowance-spent`. If its own account has room by a later
+  reading, it keeps its binding and so its session. Else another account is
+  bound. The bridge refuses another host while a push is owed on the first, so
+  the picker waits for `round-end-done` there.
+
+If no account has room, the task is listed as above and the `allowance-reset`
+decision sends the request. The same if the bridge refuses the implementor's
+bind: the refusal is on record as a `park`, and the task stays listed. A full N does not matter: the task has its place. An
+implementor's next turn, or a later note to it, ends the wait. The helpers'
+turns (`debug`, `test`) are not asked again.
+
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
 and no unlisted one of that label's scope, which is its text through the first
@@ -79,6 +200,27 @@ is offered again when its labels change, and with the waiting tasks when the
 rules do. A task in hand keeps its worker, and a pin update whose failure
 starts an implementor is in hand already. The health check `start-labels` shows
 the lists in force. An operator's step is not held to them (see below).
+
+A repository whose row in the landing settings says `followed = true` is not
+served (#3110): another lander lands there. Its events are folded, and a landing
+ends its task, but no task starts, no review, signoff or landing is asked for,
+no review input is published, and an operator's step but `closed` and the controller's one
+more turn are refused. Without the line
+it is served. The health check `followed` names each repository of the settings
+as `followed` or `served`, so a mistyped line shows as `served`. The settings are
+read at the start of the service.
+
+If they stop serving a repository, a bind, a note or an operator's step that is
+already under way is still finished, and a worker in hand keeps its binding until
+its task ends. What else is due is held in the task's row: a request that a spent
+or failed turn left, a Ready that the forge refused, and a build or test run that
+was not run. The controller is still told of a worker in hand that stalls or is
+blocked, and the seats of a task are still told of its end.
+
+Once the settings serve the repository, the next offer of room or change of the
+rules takes up all of it: the waiting tasks, what was held, and each open change,
+also one that was first seen while followed. An event of the task does so for that
+task.
 
 Bridge bindings and live reservations supply the pool counts.
 
@@ -117,6 +259,36 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## The state of each account
+
+`doc.coordinator.accounts` says for each account of the rules, and each model
+that the mix offers on it, whether it gets work now, and if not why and until
+when (#3904). Its contract has the fields, the words and their order.
+`Pool::standing` (`src/standing.rs`) gives all that stands against a model on an
+account: a sign-out, the hold, the limits and the usage. The picker refuses
+where it gives anything, and the document states what ends last of it.
+
+A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
+when it says something else. It looks when the rules, a reading, a seat's
+bindings, the pool, the list of sign-outs and spent turns or that of open binds
+(`doc.coordinator.binds`) change. It also looks
+when time alone does: a reset, the start or end of a reservation, a hold's end,
+or a reading that passes a guard's `max_age_s`. A look that fails is logged and
+tried again after `accounts_look_seconds`, and neither stops the unit nor holds
+up a decision.
+
+- A limit that the vendor names with no window (`limit_reached`) is the spent
+  window that the reading shows. If it shows none, no end is known.
+- A model without a family is `off`: the picker takes it for nothing.
+- A limit that control seats hold whole is `off`. One that a task's own workers
+  hold is `full` here, since another task can get the place.
+- An account on a host whose bridge gave no answer to a bind is `hold`, with no
+  `until`: the picker gives it no new task. The detail names the host, as the
+  health check `open-binds` does. A task that is listed for that host can still
+  ask it again.
+- `signed-out` is a login whose newest `evt.bridge.account` says so (#3917). It
+  has no `until`: a person must sign in.
+
 ## Live figures
 
 `[coordinator.tuning]` of the host file. Every key is optional.
@@ -131,15 +303,18 @@ failures (hgl-ai#3833).
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
-| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
+| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, and the author's text in a review's |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
-| `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
-| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
+| `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
+| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
+| `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
+| `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -172,7 +347,9 @@ a forge open or read proves the owning issue at the current head. That
 snapshot then stays fixed. The task row in the pool takes over, including
 later unbound pushes and closes. A Ready can come first and need not
 name a PR. If it states a `branch`, that is a nonempty string, or the Ready
-is refused before anything is recorded. Roles and the forge check the remote
+is refused before anything is recorded. A worker's Ready comes from the
+implementor at an `impl` seat or the pin updater at a `pin` seat, for the
+seat's own task (#3092). Roles and the forge check the remote
 branch itself. A skipped push can reveal a return to an earlier head.
 The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
@@ -252,10 +429,11 @@ repeated member or a positional row refuses the whole file. Unknown
 members are skipped unread.
 A proof after its sender's revocation cutoff counts once EVT shows no
 earlier copy at or below the cutoff. Read every place in that range: from
-the request's trigger for a checkout answer, from place 1 for a signoff or
-an unverified finding. The acknowledgement floor and the state timeline
+the request's trigger for a checkout answer or a signoff that states its
+`request`, from place 1 for any other signoff or an unverified finding. The acknowledgement floor and the state timeline
 cannot show this. If a place is gone, the proof earns no credit and one
-`proof-history` decision names it. A finding still ends earlier credit.
+`proof-history` decision names it. For a signoff, ask the architect once
+more: the answer states its request. A finding still ends earlier credit.
 Keep a digest of each fixed turn envelope and full body. Starts for the
 same turn must agree on the whole body. One completion ID can settle
 each owed end. A takeover bridge can republish a decided end unchanged.
@@ -268,7 +446,8 @@ rounds. The pool records the order before binding, then the decision
 precedes the note. Replay checks both IDs.
 
 A missing route records one `escalate` decision for the controller with
-the rule, stage and constraint. Changes to the explanation keep the same
+the rule, stage and constraint, unless a place or an allowance is all that is
+short (see `for` above). Changes to the explanation keep the same
 step under that head and policy. Live delivery stays pending until #2947
 and its readers land. A played recipient checks the note and lost reply.
 An assignment would change task admission.
@@ -286,8 +465,7 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place. It has at least one stage,
 and no two stages share a name or a receipt.
-The mark `followed` is read in the shape of `owner`. The line `followed` of
-a repository in the landing settings is read, and changes nothing until #3110.
+The mark `followed` is read in the shape of `owner`.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While
@@ -369,8 +547,10 @@ slice 1. Bridge writers and lander events replace forge reads and comments.
 Work goes back for findings in a receipt that answers a request of the
 current visit, for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
-with any other failure is refused as contradictory. Only the typed fields of
-`evt.lander.refused` count, and only with `retry` false at the current head.
+with any other failure is refused as contradictory. It can also go
+back where the forge itself says that the head does not merge (below). Only the
+typed fields of `evt.lander.refused` count, and only with `retry` false at the
+current head.
 The request it answers must first be seen in this visit, in a status or a
 refusal, and no later lander event may have named another main. It must
 also be of the entry that the land step stands in. An event that
@@ -397,9 +577,9 @@ again under the same rules. An author that cannot be named goes to the controlle
 A send-back is made once for each visit. It stays as decided once its note,
 decision or bind is out, and until then it is decided again from what is
 known. While it stands, no review goes out for that head. Each Ready that
-arrives there after the note records one wait. A new head, or a push that
-returns to this one, starts a new visit and its review carries the earlier
-findings. An order belongs to the visit in which its Ready stands, by EVT
+arrives there after the note records one wait, except one that opens a dispute
+(below). A new head, or a push that returns to this one, starts a new visit and
+its review carries the earlier findings. An order belongs to the visit in which its Ready stands, by EVT
 place, so an earlier event that comes late sends nothing again. A note that is out gets its
 decision even if the head has moved. A bind that has not won is made void.
 
@@ -411,6 +591,65 @@ and `class` are left out, since no event here names them.
 For a merge conflict the note's `conflict.base` is the `main` of the newest such
 refusal, which the role merges (#3086). Any other send-back has no `conflict`.
 If the next head conflicts with a newer `main`, its own send-back names that one.
+
+A Ready whose head no longer merges with `main` never gets to the lander, and the
+forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable`
+false in a `pull-request-opened` at the current head is such a conflict too, with
+or without the comparison. There has to be a Ready at that head, and the pull
+request is no draft. The base is the newest `main` that a lander event named. With
+none known, nothing goes back. A gate that failed later ran on a clean merge, so
+then the statement counts no more. If the forge says later that the head merges,
+a send-back for its word alone is withdrawn and the change goes on as it is, also
+with a further Ready.
+
+A head that stays gets one more send-back for a newer `main`, once the author's
+last note is over: where the forge states the conflict again after that `main`, and
+once for each statement where the lander named the `main` only after it.
+
+The key is 0 as long as the adaptor passes on what Forgejo answers: Forgejo says
+false also while it still checks a head, or if the check failed. Three parts are
+for `units/forge`, and then the key can be 1:
+
+- leave `mergeable` out until the check is over;
+- state it again when it changes, also while a Ready is put off (today only a
+  start, a webhook or `forge override read` states it);
+- if it can, name the `main` that was checked, for the base.
+
+With 0 the statement serves the operator's `assign` alone.
+
+### A dispute of the findings
+
+The first Ready at a head that was sent back for findings there disputes them
+(#3107; the owner's ruling is in #3082). The send-back gives way to one
+`note.review` at that head, to the reviewer that found them, in the binding that
+gave them. Its stamp has that head as `earlier` and that reviewer's findings. The
+`review` decision for the head says what is disputed.
+
+| The Ready or the answer | Next |
+| --- | --- |
+| a clean answer | what the policy asks next: a review, or the landing |
+| findings again | one more send-back, which says that only a new head enters review again |
+| a Ready while the reviewer has the dispute | nothing |
+| a Ready after findings that followed a dispute | one wait |
+| a Ready while a failed gate or a conflict of this head stands | one wait |
+
+No other binding is asked: none has read the change. While that one cannot be
+used, one `escalate` says so, or a `park` if only a place or its allowance is
+short, and each later event that routes the task tries again. If its allowance is spent, the task is listed for the `allowance-reset`
+of that account, also where the dispute's own turn ran out.
+
+Each head and stage has one dispute, also if a push returns to the head. It is
+saved in the task's row before the request, so a restart asks once. A final
+reviewer answers for its own findings. With `after_findings` on an earlier
+stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
+still leaves that earlier review due again, and then the final one: the lander
+counts no receipt from before a finding. A signer's findings are not covered.
+
+The request for each round after a reviewer's first, at a new head too, ends
+with the author's text of the Ready that it is for, read from EVT at its place,
+masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
+the note says so. The text does not make a request new: a second Ready at a head
+under review asks for no second review.
 
 ### A Ready that the forge refused
 
@@ -441,8 +680,9 @@ Nothing starts a bound worker again after these events, so each gives one
 | --- | --- | --- |
 | `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
-| `evt.bridge.turn` failed, outcome not `quota` | `turn-failed` | always |
-| `evt.roles.blocked` of a worker | `worker-blocked` | always |
+| `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
+| `evt.bridge.turn` ended, outcome `prep-failed` (#4419) | `turn-failed` | the turn is not run again (see "A turn that failed") |
+| `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
 sent back, or that the forge refused, is not. One whose push the forge has yet
@@ -458,12 +698,115 @@ The reason gives the turn and each refusal, the turn's error or the worker's
 words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
-refused.
+refused, and so is one whose `role` the contract does not have (#4161).
+
+The deputy, the control seat that answers the owner, works on no task (#3857).
+Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
+where a turn names the task that the owner's thread is about. A task whose
+turns name it as a writer gets no review and no landing.
 
 IDs come from the event's place. What to say is saved in the task's row with
 the event, and the task's end takes back what is not out. The note is kept
 back, as every escalation's is, until a live service sends `note.escalate`. It
 then goes out, unless the worker's next turn has started.
+
+### One more turn at the controller's word
+
+`hgl-ai coordinator again ESCALATION --reason TEXT` answers one of these
+escalations from the controller's turn (#3683). It sends `req.coordinator.again`
+by the relay of the turn. The text of an escalation that it can answer names the
+command. The relay reads no event, so the command finds the task by the end of
+the escalation's ID, among the tasks that state has.
+
+The worker keeps its binding, session and branch. An implementor gets a
+`note.assign`, a reviewer its standing `note.review` again, for the same head and
+with the same stamp. The text has the controller's reason. The decision has the
+rule `asked`, names the request, the seat, the worker and the note, and
+supersedes the escalation. IDs come from the request, so the same one twice is
+one note. A cut one is finished as an operator's step is (see below).
+
+It is refused, with the reason, if
+
+- the escalation has another rule than the three above, or is of another task;
+- it was answered before, or a later turn of the worker for a note has started,
+  the worker was bound again, or its review request was replaced;
+- the worker had such a turn at this head before;
+- a turn of the worker runs, its last note is not over, or the task is over;
+- the landing settings follow the repository. The controller is still told of a
+  worker there, and the text names no command.
+
+An implementor's head is where its last turn ended, a reviewer's the one that it
+is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states where it started fills it in.
+An implementor that had such a turn and says that it is blocked can still move
+its head in that turn, so the escalation is judged and told at the turn's end.
+
+After such a turn the next escalation of the worker at that head is the owner's:
+it is `applied`, its `to` is null, its reason starts with that, and no note goes
+out for it. State shows the task as waiting for the owner. A new head makes the
+next one the controller's again. An operator's step does not count as such a
+turn, and is not refused by this rule.
+
+### A turn that failed
+
+The bridge ends a turn's note when the turn fails, and nothing else retries it.
+So the coordinator sends the request once more, at once, to the binding that the
+worker has (#3645):
+
+- an implementor gets the coordinator's last note to it again under a new ID,
+  with the rule `failed-turn-again`;
+- a reviewer's request that stands and has no receipt is planned anew, as after
+  a spent allowance.
+
+After `failed_turn_tries` tries in a row the next failure gives the `turn-failed`
+escalation and no note. A clean turn that took in a note sets the worker's count
+back. A round end alone does not. An implementor's later note or next turn takes
+the place of a request that is not out yet.
+
+A failed turn is not run again, and is told at once, if it took in no note, if
+its binding is no longer in force, if the implementor's Ready is in hand or
+another turn has followed, if the reviewer owes no receipt, or if the worker is
+a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
+its own way and counts as no failure.
+
+A turn that ended `prep-failed` did not run: the role could not prepare it, for
+example its checkout (#4419). It is treated as a failed turn, but the second one
+in a row gives the escalation, with the turn's `error`, and no further try. With
+`failed_turn_tries` 0 the first one does. A clean turn that took in a note sets
+this count back, and so does a turn that failed in another way. Until then each
+further `prep-failed` turn is told at once.
+
+The way out: repair the cause, then start the worker again. The escalation names
+the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
+an implementor, the step `review` for a review that is still owed. A note to the
+worker starts it too.
+
+A turn that a person or the controller ended (`controller-ended`) is settled, as
+one that a bind displaced is (#4254). It is told at once and not run again.
+`why` says that a person or the controller ended the turn, and what is next:
+
+- an implementor's task waits for an assign or a note, unless its Ready is in
+  hand: that goes on;
+- a review that is still owed waits for the step `review` (see "Ask a reviewer
+  again"). An `assign` goes to the implementor and does not restart it.
+
+### A commit that was refused
+
+`evt.roles.blocked` with `commit_refused` says that the role refused what the
+implementor's turn left (#4243). It is no crash, and the request does not go out
+again unchanged, also where the turn failed as well:
+
+- the first gives the same worker, in the binding that it has, one
+  `note.sendback` with each rule, file and line, and a `sendback` decision with
+  the rule `commit-refused`. It goes out once no turn runs. The round end that
+  the bridge runs alone does not take it up;
+- the next one before a clean turn gives a `park` with the same rule, `for`
+  `change` and the reason. No note goes out and nothing runs until an `assign`
+  or another note. A clean turn that took in a note sets the count back.
+
+A turn that also spent its allowance goes the way of `quota`, and the next
+turn's prompt has the refusal. If a person or the controller ended the turn,
+that is told and nothing goes back.
 
 ### Work that was not run
 
@@ -500,10 +843,39 @@ the records. The request's ID comes from the build or run, so a restart or the
 same event again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
 An invalid request, or one that the builder or the tester refuses, goes to the
-controller at once. Work of a control seat, a gate or a release is not the
-coordinator's to repeat. Nor is a build or run whose event came before the
+controller at once. A Ready that was refused for its change does not (below).
+Work of a control seat, a gate or a release is not the coordinator's to repeat. Nor is a build or run whose event came before the
 coordinator consumed these events: it needs `build again` or `test again` by
 hand.
+
+### A Ready that the builder refused
+
+A Ready build that ends as not run with the cause `invalid-request` was refused
+by the check of its change, since a Ready names no steps (#4507). `checks change`
+judges the changed paths by its rules `one-area` and `unit-name`, and the builder
+compares the area with the unit that was asked for. The first two in a row go
+back to the implementor, as a failed Ready does:
+
+- one `note.assign` with the builder's words, and an `assign` decision with the
+  rule `build-refused`. The worker keeps its binding, and the turn is one of its
+  rounds. The bridge ends the wait for the build for an `assign` alone, so it is
+  no `note.sendback`;
+- it goes out once no turn runs, also after a turn that another note started,
+  since that note does not say why the Ready was refused. Only a newer Ready or
+  the task's end takes it back;
+- each note has a turn of its own. A request that is repeated after a failed
+  turn or a spent allowance, the send-back of a refused commit and an `assign`
+  that is still open go first, and the refusal follows at the end of their turn.
+  A note that the bridge holds behind the refused build does not go first: it
+  waits for this one.
+
+The builder gives the same cause where `checks change` itself fails, which no
+worker can mend, and no field tells the two apart. So from the third refusal in
+a row on, the controller is told and not the worker. A Ready that passes its
+build and tests sets the count back. One that fails them does not: the
+coordinator does not hear of it.
+
+If no implementor is bound, the controller is told at once.
 
 ### Not ported
 
@@ -675,7 +1047,9 @@ A task ends once, by the first of these:
 - Its issue is closed and no landing can follow: each of its PRs, if it has
   any, closed without a merge and is not open again. While one is open or
   merged the task waits, and its `park` decision says for what. Only the
-  lander's record ends the task of a merged PR.
+  lander's record ends the task of a merged PR, or the operator's step
+  `closed` where that record never comes (see "End a task whose merge has no
+  record").
 
 The later EVT place says whether the issue, or a PR, is open or closed,
 whatever comes first.
@@ -730,19 +1104,65 @@ old PRs opened and closed since the end. A landing that comes before the PR's
 opening is kept until that is known. The PR then needs the same fresh evidence as any PR
 that opens again. A PR that merged or landed stays with its lifetime.
 
+Each bind of a lifetime after the first says `again`, which lets the bridge
+take a worker that it cleared, under the next number (#3604). While the bridge
+has yet to clear the worker no bind is asked for: the task waits, with a `park`
+that says so, and `evt.bridge.seat` with `cleared` tries it again.
+
+### Take a task back
+
+There is no command for it (#3604):
+
+1. Take the label `ready` off the issue.
+2. Close the issue, and its pull request if it has one: the task ends only when
+   both are closed. The end frees the place in N, tells each worker and clears
+   it. A turn that is running ends first.
+3. Open the issue again, then the pull request. The task waits until it has
+   `ready`, and then gets a worker.
+
+## Ways out
+
+Each state in which the coordinator refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4308). `step` stands for `hgl-ai coordinator override
+step REPO#N`, and each takes `--reason TEXT`. `merge` stands for `hgl-ai land
+override merge REPO#PR HEAD`.
+
+| State | Way past it |
+| --- | --- |
+| No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
+| No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
+| The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
+| The worker's host is gone, with a turn, an owed push or an open bind there | `step assign --account ACCOUNT --over` |
+| The worker's host is gone and a note waits there that no turn took | none yet: the bridge has to serve `drop` (the bridge's part of #4301) |
+| The reviewer gave no receipt | `step review` |
+| No reviewer can be picked, the reviewer's host is gone, the evidence conflicts, or the designer's read fails | a new head or other rules where that helps, or `merge` |
+| The landing's ask ended, or its gate was not run | `step land` |
+| The operator dropped this head's ask | a new head, or `merge` |
+| No row of the landing settings gives a gate, or the settings follow the repository | the owner's settings; for a gate also `merge` |
+| The issue is closed and its pull request open | close the pull request |
+| The forge's word on an issue or a pull request was lost, or a landing waits for it | `hgl-ai forge override read REPO N` |
+| The pull request merged and the lander never records it | `step closed`, once the issue is closed |
+| The task's document in state is behind or wrong | `hgl-ai state override rebuild KEY` |
+| A seat document cannot be read | none here: it is the bridge's. It holds its own task alone, and `seat-documents` names it |
+| The issue was opened again and the bridge does not clear the earlier worker | none here: the bridge clears it |
+| An event that the coordinator cannot get past, which stops every task | `hgl-ai coordinator override skip MESSAGE` |
+| `blocked` with `unblock` | nothing writes this state, so nothing waits in it |
+
 ## An operator's step
 
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
-ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
+ACCOUNT [--model MODEL] [--over]]` starts one task, or gives its worker one more turn
 (#3644). `hgl-ai coordinator override step REPO#N land --reason TEXT` asks for
-its landing again (#3908), and `review` asks its reviewer again (#3722, below).
+its landing again (#3908), `review` asks its reviewer again (#3722, below), and
+`closed` ends a task whose merge has no record (#4308, below).
 Each sends `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer (300 seconds).
 
-`assign`, `land` and `review` are served. Every other step, the way `unblock`,
-and an `assign` with `to`, `over`, `carried` or `wrote` are refused as not
-served yet.
+`assign`, `land`, `review` and `closed` are served. Every other step, the way
+`unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
+served yet. Nothing writes the state that `unblock` clears.
 So `unit.toml` does not list the contract in `provides`.
 
 | The task | The step |
@@ -763,15 +1183,19 @@ review plan (room for every review, by a reviewer who stays independent). The
 command prints what was set aside, from the kit's record of the request, and
 the decision's reason names it too. Where N is full, the repository cap is not
 looked at. The candidate with the fewest against it is taken, then the order
-of the mix. The task counts toward N from then on. A step that binds needs a
+of the mix. One on a host whose bridge does not answer a bind comes last. The task counts toward N from then on. A step that binds needs a
 class, and an account and model that the mix offers: for that class, or for
 any class if `--model` names the model.
 
 If the newest fault that the lander found at the current head is a merge
 conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
 each of the three cases (#3086). The base is the `main` of that refusal, also
-where `main` has moved on since. A conflict that only the forge knows of is not
-named: no refusal gives its commit.
+where `main` has moved on since. The same holds where the forge says that the
+head does not merge, with the newest `main` as the base, also with no Ready and
+whatever `forge_conflicts` is (#4428). If the forge has not said so yet, `hgl-ai
+forge override read REPO PR --reason TEXT` makes it state the pull request as it
+is now. It can say so of a head that it still checks. The worker then merges a
+`main` that does not conflict, and nothing else is held up.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
@@ -796,6 +1220,44 @@ the step waits for the next time. If the bridge refuses the bind, one `park`
 decision says so, and the task waits on as before. Then the tasks that wait are
 offered the room. The health check `open-steps` warns while a step has no
 answer, and `why` shows each new try.
+
+### An event that stops the unit
+
+`hgl-ai coordinator override skip MESSAGE --reason TEXT` sets aside one message
+that the unit cannot get past, which holds up every task. `unskip MESSAGE` gives
+it again. The kit serves both, and its health check names the message.
+
+### A worker on a host that is gone
+
+`assign --account ACCOUNT --over` is for a worker whose host does not answer and
+will not soon (#4308). The account is one on another host. By `--over` the
+operator vouches that the first host is away. What it goes over is printed and
+in the decision:
+
+- **a turn that the worker's document shows.** The bridge of the new host writes
+  the binding over it, and the turn's end as `displaced`. If the first host still
+  runs, that turn can push until it ends;
+- **a round end that the first host owes.** The next turn starts without it;
+- **a bind that got no answer**, by rule or by a step. The bridge of the new host
+  makes its number void, so it binds nothing if it still arrives. Then the worker
+  is bound anew. If the first host wrote it after all, that step is finished
+  instead, and the command says so.
+
+If the step is refused after a bind was made void, the refusal names that bind.
+A last note that no turn has taken still refuses the step.
+
+### End a task whose merge has no record
+
+`hgl-ai coordinator override step REPO#N closed --reason TEXT` ends a task whose
+pull request merged and which the lander never records, as after `hgl-ai land
+override skip-merge` (#4308). It frees the task's place and tells each seat with
+`note.closed`, as any end does. It states no landing: the decision is `closed`,
+has the rule `override` and names the merge that has no record. If the lander
+records the merge later, that corrects the end.
+
+It is refused, with the reason, while the issue is open, while a pull request of
+the task can still land, and once the task is over. It is served for a followed
+repository too, since it starts and lands nothing.
 
 ### Ask a reviewer again
 

@@ -239,8 +239,11 @@ nothing that the unit's build reads has changed.
 **A release (landing 10, in part).** `design/`: "A release is a landing." The version
 change goes through the same gate, with every integration step run.
 v3: a release publishes a commit that has already landed, once every unit's whole recipe
-has passed there. The owner's tag marks it and what was published is checked, as written.
-Why: a unit's version is its commit, so there is no version change to land.
+has passed there. `design/` has the owner's tag mark it. In v3 the release unit tags it,
+with no question to the owner when every proof is there. What was published is checked, as
+written.
+Why: a unit's version is its commit, so there is no version change to land. The owner
+decided on 2026-12-24 that a release with every proof there needs no yes (hgl-ai#4341).
 
 **What a gate runs (builder 2 and 9; requirement 3).** `design/`: one recipe for each
 repository; the changed paths choose the steps.

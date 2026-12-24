@@ -179,7 +179,10 @@ impl Worker {
                                 }
                             }
                         };
-                        let why = format!("waits until {host} starts builds again: it is drained");
+                        let why = format!(
+                            "waits until {host} starts builds again: it is drained, and \
+                             `hgl-ai builder resume` there ends that"
+                        );
                         self.wait_for(h, &mut row, &mut place, (For::Resume, why), resumed)
                             .await?;
                         continue;
@@ -190,7 +193,10 @@ impl Worker {
             }
             // All the units of a landing use the same main tree. Wait
             // for it outside the execution slots.
-            let why = format!("waits for the checkout of {in_tree}, which an earlier build has");
+            let why = format!(
+                "waits for the checkout of {in_tree}, which an earlier build has: \
+                 `hgl-ai build list` shows it"
+            );
             let tree = acquire(tree_lock, cancel);
             let tree = self.wait_for(h, &mut row, &mut place, (For::Tree, why), tree);
             let tree = Some(tree.await?);

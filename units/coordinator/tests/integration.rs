@@ -442,6 +442,29 @@ async fn the_built_program_ends_each_task_once_and_frees_its_place() {
     );
 }
 
+#[tokio::test]
+async fn the_built_program_states_each_account_and_follows_the_rules() {
+    let (live, _played, _dir, settings) = rig(|_| ()).await;
+    let clock = || Arc::new(UtcClock);
+    let hub = live.connect("coordinator", clock()).await.unwrap();
+    let mut docs = hub.doc_watch("doc.coordinator.accounts").await.unwrap();
+    let _program = Program::start(&settings);
+    let first = docs.next().await.unwrap().unwrap().value;
+    let held = &first["accounts"]["claude-b"];
+    assert_eq!(held["cause"], "hold", "{first}");
+    assert_eq!(held["detail"], "plan change");
+
+    let rules = live.connect("rules", clock()).await.unwrap();
+    let mut doc = rules.doc_get("doc.rules.rules").await.unwrap().unwrap();
+    doc.value["dispatch_hold"]["holds"] = json!([]);
+    rules
+        .doc_update("doc.rules.rules", doc.value, doc.revision)
+        .await
+        .unwrap();
+    let next = docs.next().await.unwrap().unwrap().value;
+    assert_eq!(next["accounts"]["claude-b"]["open"], true, "{next}");
+}
+
 const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
 const NEXT: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
 const MAIN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
@@ -977,7 +1000,10 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
     let aside: Vec<_> = said.lines().collect();
     assert_eq!(
         aside[..2],
-        ["done ov-1", "  set aside: tasks in hand: 1 of 1"]
+        [
+            "done ov-1",
+            "  set aside: tasks in hand: 1 of 1 (hgl-ai#2385)"
+        ]
     );
     assert_eq!(aside.len(), 3, "{said}");
     assert!(aside[2].starts_with("  set aside: hgl-ai#2386 review-final needs"));

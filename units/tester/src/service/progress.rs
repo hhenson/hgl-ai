@@ -323,9 +323,7 @@ mod tests {
 
     fn host_file(dir: &Path, wait: u32) -> PathBuf {
         let path = dir.join("host.toml");
-        let text = format!(
-            "[tester]\nhost='test-a'\nroot={dir:?}\ncontracts={dir:?}\nprogress_wait_seconds={wait}\n"
-        );
+        let text = format!("[tester]\nhost='test-a'\nroot={dir:?}\nprogress_wait_seconds={wait}\n");
         std::fs::write(&path, text).unwrap();
         path
     }
