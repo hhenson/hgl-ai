@@ -268,9 +268,13 @@ impl View {
         self.answers_to(name, ask).first()
     }
 
-    /// The hold of the rules that keeps back a turn of `by` on `task`: a topic is held as
-    /// its desk is, and by name too.
-    fn hold(&self, by: &str, task: &Value) -> Option<Hold> {
+    /// Each hold of the rules that keeps back a turn of `by` on `task`: a topic is held as
+    /// its desk is, and by name too. The hold that a desk states can be of another task.
+    fn holds(&self, by: &str, task: &Value) -> Vec<Hold> {
+        self.covering(by, task).unwrap_or_default()
+    }
+
+    fn covering(&self, by: &str, task: &Value) -> Option<Vec<Hold>> {
         let holds = self.rules["dispatch_hold"]["holds"].clone();
         let holds: Vec<Hold> = serde_json::from_value(holds).ok()?;
         let seat = seat::parts(by).ok()?;
@@ -295,8 +299,8 @@ impl View {
             text: String::new(),
         };
         let seats = [config(desk), config(by)];
-        let mut holds = holds.into_iter();
-        holds.find(|hold| seats.iter().any(|seat| hold.covers(seat, task)))
+        let covers = |hold: &Hold| seats.iter().any(|seat| hold.covers(seat, task));
+        Some(holds.into_iter().filter(covers).collect())
     }
 
     /// That `name` waits for `ask`, of the task `of`, and what ends that. A reply that is
@@ -339,19 +343,16 @@ impl View {
             answer.note, answer.at
         );
         let said = self.said(&desk);
-        let held = &said["held"];
-        match (said["state"].as_str(), held["id"].as_u64()) {
-            (Some("held"), Some(hold)) => format!("`hgl-ai hold clear {hold}`, or {deliver}"),
-            (Some("held"), None) if held["reason"] == passed::UNREAD => {
+        let holds = self.holds(&answer.by, &answer.task);
+        match said["state"].as_str() {
+            Some("stopped") => "restart its host".into(),
+            Some("held") if said["held"]["reason"] == passed::UNREAD => {
                 "correct the rules with `hgl-ai rules`".into()
             }
-            (Some("held" | "limited"), _) => deliver,
-            (Some("stopped"), _) => "restart its host".into(),
-            // The desk states no hold of one of its topics.
-            _ => match self.hold(&answer.by, &answer.task) {
-                Some(hold) => format!("`hgl-ai hold clear {}`, or {deliver}", hold.id),
-                None => "nothing here holds it back".into(),
-            },
+            _ if !holds.is_empty() => format!("{}, or {deliver}", clear(&holds)),
+            Some("held") if said["held"]["id"].is_null() => deliver,
+            Some("limited") => deliver,
+            _ => "nothing here holds it back".into(),
         }
     }
 
@@ -559,21 +560,33 @@ impl View {
             return Ok(why);
         }
         let deliver = way(ways::DELIVER);
+        let task = match open.msg.as_ref().map(dispatch::task) {
+            Some(task) if task.is_object() => task,
+            _ => seat::task(&seat::parts(&by)?),
+        };
+        let holds = self.holds(&by, &task);
+        let reason = said["held"]["reason"].as_str();
         match said["state"].as_str() {
-            Some("held") => {
-                let held = &said["held"];
-                let reason = held["reason"].as_str().unwrap_or("no reason is given");
-                let text = match held["id"].as_u64() {
-                    Some(hold) => format!(
-                        "held by hold {hold} ({reason}): `hgl-ai hold clear {hold}`, or {deliver}"
-                    ),
-                    // No turn starts without them, for a `deliver` neither.
-                    None if reason == passed::UNREAD => {
-                        format!("held: {reason}. Correct them with `hgl-ai rules`, or {past}")
-                    }
-                    None => format!("held: {reason}. End that, or {deliver}"),
-                };
-                return Ok(Why::new("held", format!("{served} is {text}")));
+            // No turn starts without them, for a `deliver` neither.
+            Some("held") if reason == Some(passed::UNREAD) => {
+                let text = format!("{served} is held: {}", passed::UNREAD);
+                let text = format!("{text}. Correct them with `hgl-ai rules`, or {past}");
+                return Ok(Why::new("held", text));
+            }
+            _ if !holds.is_empty() => {
+                let by_hold = holds
+                    .iter()
+                    .map(|h| format!("hold {} ({})", h.id, h.reason));
+                let by_hold = by_hold.collect::<Vec<_>>().join(" and ");
+                let clear = clear(&holds);
+                let text = format!("{by} is held by {by_hold}: {clear}, or {deliver}");
+                return Ok(Why::new("held", text));
+            }
+            // Its login: a hold has an id.
+            Some("held") if said["held"]["id"].is_null() => {
+                let reason = reason.unwrap_or("no reason is given");
+                let text = format!("{served} is held: {reason}. End that, or {deliver}");
+                return Ok(Why::new("held", text));
             }
             Some("limited") => {
                 let text = "is spent: it goes on at the reset, or";
@@ -584,15 +597,6 @@ impl View {
                 return Ok(Why::new("off", format!("{served} is off: {past}")));
             }
             _ => {}
-        }
-        let task = match open.msg.as_ref().map(dispatch::task) {
-            Some(task) if task.is_object() => task,
-            _ => seat::task(&seat::parts(&by)?),
-        };
-        if let Some(hold) = self.hold(&by, &task) {
-            let (id, reason) = (hold.id, &hold.reason);
-            let text = format!("held by hold {id} ({reason}): `hgl-ai hold clear {id}`");
-            return Ok(Why::new("held", format!("{by} is {text}, or {deliver}")));
         }
         if let Some(why) = self.tree(&name, seat, host) {
             return Ok(why);
@@ -707,6 +711,12 @@ impl View {
         }
         owed
     }
+}
+
+/// The command that clears `holds`.
+fn clear(holds: &[Hold]) -> String {
+    let ids: Vec<_> = holds.iter().map(|hold| hold.id.to_string()).collect();
+    format!("`hgl-ai hold clear {}`", ids.join(" "))
 }
 
 fn merge(row: &mut Value, more: Value) {
@@ -1076,11 +1086,8 @@ mod tests {
         let asks = json!([{"id":"a-2","kind":"test","task":task(15)}]);
         let doc = json!({"seat":desk,"serving":"one","asks":asks});
         rig.doc("doc.bridge.seat.control.desk", doc).await;
-        let held = json!({"host":"one","seat":worker("impl", 14),"role":"implementor",
-            "state":"held","task":task(14),
-            "held":{"id":7,"rules":3,"reason":"maintenance","queued":1}});
-        let event = Draft::new("evt.bridge.seat", held);
-        rig.bridge.publish(event).await.unwrap();
+        let hold = json!({"id":7,"rules":3,"reason":"maintenance","queued":1});
+        rig.held(worker("impl", 14), hold).await;
         // The desk's wait keeps the tree of demo#15 from its worker.
         rig.bound("impl", 15, "one", json!({})).await;
         // So does that of a topic whose desk moved here since its last note.
@@ -1144,7 +1151,13 @@ mod tests {
     const BUILD: &str = "20261217-000000-000001";
 
     impl Rig {
+        /// `seat` states `held`, and the rules have the hold that it names.
         async fn held(&self, seat: Value, held: Value) {
+            if held["id"].is_u64() {
+                let covers = json!({"kind":"seat","seat":seat});
+                self.holds(json!([{"id":held["id"],"reason":held["reason"],"covers":covers}]))
+                    .await;
+            }
             let role = ["designer", "implementor"][usize::from(seat["kind"] == "worker")];
             let mut body = json!({"host":"one","seat":seat,"role":role,"state":"held"});
             body["held"] = held;
@@ -1200,6 +1213,15 @@ mod tests {
             let name = format!("doc.builder.build.{}", record["id"].as_str().unwrap());
             let builder = self.p.hub.connect("builder.build-a");
             builder.doc_create(&name, record).await.unwrap();
+        }
+
+        /// The rules have these holds, and no other.
+        async fn holds(&self, holds: Value) {
+            let hub = self.p.connect("rules");
+            let live = hub.doc_get(RULES).await.unwrap().unwrap();
+            let mut rules = live.value;
+            rules["dispatch_hold"] = json!({ "holds": holds });
+            hub.doc_update(RULES, rules, live.revision).await.unwrap();
         }
 
         async fn desk(&self, asks: Value) -> Value {
@@ -1314,12 +1336,9 @@ mod tests {
         rig.recorded(record).await;
         rig.bound("impl", 21, "one", json!({})).await;
         rig.taken("tree", &worker("impl", 21)).await;
-        let hub = rig.p.connect("rules");
-        let live = hub.doc_get(RULES).await.unwrap().unwrap();
-        let mut rules = live.value;
-        rules["dispatch_hold"] = json!({"holds":[{"id":11,"reason":"maintenance",
-            "covers":{"kind":"seat","seat":seat}}]});
-        hub.doc_update(RULES, rules, live.revision).await.unwrap();
+        let covers = json!({"kind":"seat","seat":seat});
+        rig.holds(json!([{"id":11,"reason":"maintenance","covers":covers}]))
+            .await;
 
         let done = rig.look().await;
         assert_eq!(note(&done, "tree")["waits"], "tree");
@@ -1387,5 +1406,43 @@ mod tests {
         assert!(!done.text.contains("deliver assign"), "{}", done.text);
         let after = "which note assign gives up once the wait for a-11 is over";
         assert!(done.text.contains(after), "{}", done.text);
+    }
+
+    /// The desk states the hold of demo#31, whose note waits there. The reply of its topic of
+    /// demo#32 is under another: to clear the first would let go what the second does not
+    /// keep, and not the reply.
+    #[tokio::test(start_paused = true)]
+    async fn of_two_holds_at_one_desk_each_note_names_its_own() {
+        let mut rig = Rig::new().await;
+        rig.alive("one").await;
+        let desk = rig.desk(json!([])).await;
+        let seat = json!({"kind":"topic","name":"desk","repo":"demo","issue":32});
+        let (row, summary, record) = Rig::build(&seat, "a-13", BUILD);
+        rig.topic(32, json!([row])).await;
+        rig.replied(&seat, "a-13", "reply", summary).await;
+        rig.recorded(record).await;
+        rig.bound("impl", 32, "one", json!({})).await;
+        rig.taken("tree", &worker("impl", 32)).await;
+        let said = Draft::new("note.said", json!({"text":"work"}));
+        rig.sent("builder.build-a", desk.clone(), "other", task(31), said)
+            .await;
+        let stated = json!({"id":7,"rules":3,"reason":"maintenance","queued":2});
+        rig.held(desk, stated).await;
+        rig.holds(json!([
+            {"id":7,"reason":"task","covers":{"kind":"task","task":task(31)}},
+            {"id":11,"reason":"topic","covers":{"kind":"seat","seat":seat}}]))
+            .await;
+
+        let done = rig.look().await;
+        for (id, waits, hold) in [
+            ("reply", "held", "`hgl-ai hold clear 11`"),
+            ("tree", "tree", "`hgl-ai hold clear 11`"),
+            ("other", "held", "`hgl-ai hold clear 7`"),
+        ] {
+            assert_eq!(note(&done, id)["waits"], waits, "{id}");
+            let text = text_of(&done, id);
+            assert!(text.contains(hold), "{text}");
+            assert_eq!(text.matches("hold clear").count(), 1, "{text}");
+        }
     }
 }
