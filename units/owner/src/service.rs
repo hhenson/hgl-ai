@@ -18,7 +18,9 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{Body, Event, Sender},
-    find, import,
+    find,
+    gate::{self, Work},
+    import,
     index::{Index, Noted},
     model::OPERATOR,
     schema,
@@ -32,7 +34,9 @@ const QUESTION: &str = "evt.roles.question";
 const NOTE: &str = "evt.bridge.note";
 /// A change of the rules, which can name the thread that it comes from.
 const RULES_CHANGED: &str = "evt.rules.changed";
-const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
+/// What the deputy wants done.
+const PROPOSED: &str = "evt.roles.proposed";
+const READ: [&str; 6] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED, PROPOSED];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
 const IMPORT: &str = "req.owner.import";
@@ -42,8 +46,10 @@ struct Owner {
     /// An input may be between its steps: [`store::resume`] before anything else.
     unfinished: AtomicBool,
     index: Arc<Index>,
-    /// It ends with the service.
+    work: Arc<Work>,
+    /// They end with the service.
     _days: Following,
+    _acts: Following,
 }
 
 /// The reply to what is recorded.
@@ -59,7 +65,8 @@ fn done(taken: Taken) -> Reply {
     }
 }
 
-/// The task that follows the lines of the day.
+/// A task beside the service: the one that follows the lines of the day, and the one that
+/// sends the acts.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -88,11 +95,18 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
         tokio::spawn(async move { index.follow_days(hub.as_ref(), &live).await })
     };
+    let work = Arc::new(Work::default());
+    let acts = {
+        let (hub, live, index, work) = (hub.clone(), live.clone(), index.clone(), work.clone());
+        tokio::spawn(async move { work.run(hub.as_ref(), &live, &index).await })
+    };
     let unit = Owner {
         live,
         unfinished: AtomicBool::new(false),
         index,
+        work,
         _days: Following(days),
+        _acts: Following(acts),
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
@@ -186,7 +200,8 @@ impl Unit for Owner {
             Err(e) => Check::warn("controller", e.to_string(), "see hgl-ai rules show"),
         };
         let [search, texts] = self.index.checks(self.live.refresh().slow());
-        vec![self.live.check(), inputs, seat, search, texts]
+        let acts = self.work.check();
+        vec![self.live.check(), inputs, seat, acts, search, texts]
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -206,6 +221,12 @@ impl Unit for Owner {
             QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
             RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
+            PROPOSED => {
+                let console = self.live.console();
+                let done = gate::proposed(hub, msg, &limits, console.as_deref()).await;
+                self.work.wake();
+                done
+            }
             _ => store::deliver(hub, msg, &limits).await,
         };
         match done {
@@ -220,8 +241,14 @@ impl Unit for Owner {
         if ![INPUT, FIND, IMPORT].contains(&kind) {
             return Reply::refused(format!("{kind} is not a request of this unit"));
         }
-        if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
-            return Reply::refused(format!("not {kind}.v1"));
+        // The owner's input alone has a second version.
+        let v = msg.env.v;
+        let read = v == 1 || (v == 2 && kind == INPUT);
+        if !read || !schema::accepts(&format!("{kind}.v{v}"), &msg.body) {
+            return Reply::refused(format!("not a {kind} that is read here (v{v})"));
+        }
+        if msg.body["type"] == "act" && kind == INPUT {
+            return Reply::refused("the plain button of a page is not taken here yet");
         }
         let hub = &self.noted(ctx);
         if kind == FIND {
@@ -234,7 +261,9 @@ impl Unit for Owner {
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
-        match store::take(hub, msg, &self.live.refresh().limits()).await {
+        let taken = store::take(hub, msg, &self.live.refresh().limits()).await;
+        self.work.wake();
+        match taken {
             Ok(Outcome::Taken(taken)) => done(taken),
             Ok(Outcome::Unfinished(e)) => {
                 tracing::warn!(request = msg.env.id, "an input is not finished: {e}");

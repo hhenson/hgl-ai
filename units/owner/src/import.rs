@@ -346,6 +346,7 @@ async fn decision(
             day: Some(day.to_owned()),
             decisions: vec![],
             changes: vec![],
+            proposals: vec![],
             seq: 0,
             older: 0,
             cut: false,

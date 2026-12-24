@@ -7,7 +7,7 @@ use std::{
 };
 
 use hgl_ai_kit::{
-    Hub, Seat,
+    Hub, Reply, Seat,
     testing::{contract, hub_process::OwnedDir, player::Fixtures, player::Player, schema::Schemas},
 };
 use hgl_ai_owner::{
@@ -25,19 +25,29 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 6] = ["common", "owner", "roles", "rules", "bridge", "state"];
+const UNITS: [&str; 8] = [
+    "common", "owner", "roles", "rules", "bridge", "state", "forge", "usage",
+];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
 /// It goes on with a search: `after` is what this unit gave, and no example gives it. The unit
 /// tests go on with a search.
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
-/// A good example of a form that the unit does not take yet: the owner's tap and a plain
-/// button (hgl-ai#3969, hgl-ai#3974). The bad ones are played.
-fn is_later(name: &str, text: &str) -> bool {
-    name.starts_with("owner/req.owner.answer.v1.examples/ok/") && {
-        let value: Value = serde_json::from_str(text).unwrap();
-        ["accept", "decline", "act"].contains(&value["body"]["type"].as_str().unwrap())
-    }
+/// The good examples of what the unit does not do yet: a plain button (hgl-ai#3974), and the
+/// tap on a proposal of a rule, a landing or a roll, which it refuses as it comes. The unit
+/// tests decline one that waits.
+const LATER: [&str; 5] = [
+    "act-land-in-a-thread",
+    "act-rule",
+    "accept",
+    "accept-a-rule",
+    "decline",
+];
+
+fn is_later(name: &str) -> bool {
+    let example = name.strip_prefix("owner/req.owner.answer.v2.examples/ok/");
+    let example = example.and_then(|name| name.strip_suffix(".json"));
+    example.is_some_and(|name| LATER.contains(&name))
 }
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
@@ -45,7 +55,7 @@ fn staged(without: &[&str], unit: &str) -> OwnedDir {
     let dir = OwnedDir::new("owner-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
-        if !UNITS.contains(&owner) || without.contains(&name.as_str()) || is_later(name, text) {
+        if !UNITS.contains(&owner) || without.contains(&name.as_str()) || is_later(name) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -69,6 +79,8 @@ async fn seed(hub: &dyn Hub) {
         // An example of `evt.rules.changed` names it.
         ("q-48e3329e", "question"),
         ("c-39470001", "conversation"),
+        // The examples of a proposal are of this one.
+        ("c-39640001", "conversation"),
         // An example puts an old decision into it, and then another brings it in: so it is
         // an open one of v2 until then.
         ("q-39480001", "question"),
@@ -76,7 +88,7 @@ async fn seed(hub: &dyn Hub) {
     for (id, kind) in threads {
         // The deputy's examples are of its own thread.
         let seat = match id {
-            "c-39470001" => "deputy",
+            "c-39470001" | "c-39640001" => "deputy",
             _ => "seat-a",
         };
         let mut record = json!({
@@ -93,6 +105,10 @@ async fn seed(hub: &dyn Hub) {
                 record["decisions"] = json!([decision("dec-3947-0002"), decision("dec-3947-0003")]);
                 record["messages"] = json!([{ "id": "req-3947-0003", "sender": "owner",
                     "at": "20261127T100000Z", "body": "Every two weeks, please." }]);
+            }
+            "c-39640001" => {
+                record["messages"] = json!([{ "id": "req-3964-0001", "sender": "owner",
+                    "at": "20261223T160000Z", "body": "A release every two weeks." }]);
             }
             "q-39480001" => {
                 record["title"] = json!("Keep the old log format?");
@@ -126,13 +142,23 @@ async fn seed(hub: &dyn Hub) {
 /// matches its contract.
 async fn play(dir: &OwnedDir) {
     let prepare = |player: &mut Player| {
-        let rules = json!({ "seat": [{ "name": "seat-ctl", "role": "controller",
-            "account": "claude-a", "model": "model-b" }],
+        let tap = json!({ "asked": "tap", "alone": "tap" });
+        let rules = json!({ "seat": [
+                { "name": "seat-ctl", "role": "controller", "account": "claude-a",
+                    "model": "model-b" },
+                { "name": "architect", "role": "architect", "account": "claude-a",
+                    "model": "model-b" }],
+            // A decision waits: done, it would replace the one that another example replaces.
+            "powers": { "task": tap, "priority": tap, "decision": tap,
+                "pass": { "asked": "at_once", "alone": "at_once" } },
             // The examples of the owner's words choose of this menu.
             "deputy": { "host": "host-a", "default": "quick", "models": {
                 "quick": { "model": "model-a", "accounts": ["claude-a"] },
                 "deep": { "model": "model-b", "accounts": ["claude-a"] } } } });
-        player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules);
+        let filed = json!({ "op": "create_issue", "key": "k", "number": 40, "created": true });
+        player.fixtures = Fixtures::new()
+            .doc("doc.rules.v2", "rules", rules)
+            .reply("req.forge.write.v2", Reply::value(filed));
     };
     let start = |hub: Arc<dyn Hub>| async move {
         seed(hub.as_ref()).await;
@@ -147,12 +173,18 @@ async fn play(dir: &OwnedDir) {
 /// and every event is played before the requests: so it has a run of its own.
 #[tokio::test]
 async fn the_owners_words() {
-    play(&staged(&[WITHDRAW, NEXT], include_str!("../unit.toml"))).await;
+    // Each version answers the same question, so each has a run of its own.
+    for other in ["v1", "v2"] {
+        let unit = include_str!("../unit.toml");
+        let without = unit.replace(&format!("\"req.owner.answer.{other}\","), "");
+        assert_ne!(without, unit);
+        play(&staged(&[WITHDRAW, NEXT], &without)).await;
+    }
 }
 
 #[tokio::test]
 async fn the_agents_words() {
-    let requests = "\"req.owner.answer.v1\", \"req.owner.find.v1\",";
+    let requests = "\"req.owner.answer.v1\", \"req.owner.answer.v2\", \"req.owner.find.v1\",";
     let unit = include_str!("../unit.toml").replace(requests, "");
     let unit = unit.replace("\"req.owner.import.v1\",", "");
     assert_ne!(unit, include_str!("../unit.toml"));
@@ -174,8 +206,6 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
             // A field that it does not know is not written again.
             let fields = value.as_object_mut().unwrap();
             fields.remove("a_field_a_later_version_adds");
-            // hgl-ai#3969 records them.
-            fields.remove("proposals");
             assert_eq!(
                 serde_json::to_value(read.unwrap()).unwrap(),
                 value,
@@ -331,6 +361,28 @@ fn the_ways_match_their_contract() {
         &["skip", "evt-1", "--reason", "r", "--now", "1"],
     ] {
         assert!(way::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The owner's tap as the operator relays it is of the second version.
+#[test]
+fn the_taps_match_their_contract() {
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir
+        .path()
+        .join("contracts/owner/req.owner.answer.v2.schema.json");
+    for verb in ["accept", "decline"] {
+        let args = ["thread", verb, "c-89ab4567", "prop-1"];
+        let Cmd::Order(order) = command::parse(&args).unwrap() else {
+            panic!("{verb}")
+        };
+        let expected = json!({ "id": "c-89ab4567", "type": verb, "proposal": "prop-1",
+            "user": "owner", "relayed": true });
+        assert_eq!(*order.body(), expected);
+        let errors = schemas.validate(&schema, order.body());
+        assert!(errors.is_empty(), "{verb}: {errors:?}");
+        assert!(command::parse(&["thread", verb, "c-89ab4567"]).is_err());
     }
 }
 

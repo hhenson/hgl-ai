@@ -12,6 +12,9 @@
 //! says is fixed in the pending document before the record is written, since the record then
 //! no longer shows what a correction changed.
 //!
+//! The owner's tap on a proposal is an input too, and its steps are the gate's
+//! ([`crate::gate`]).
+//!
 //! Words of the terminal are recorded on the thread of their day, and that is all: they have
 //! no event and no note.
 
@@ -25,6 +28,7 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
+    gate,
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
         OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
@@ -37,8 +41,8 @@ pub const RULES: &str = "doc.rules.rules";
 pub const ANSWER: &str = "evt.owner.answer";
 pub const SAID: &str = "evt.owner.said";
 /// The deputy's role, and its name where its section of the rules states none.
-const DEPUTY: &str = "deputy";
-const DECIDED: &str = "evt.owner.decided";
+pub(crate) const DEPUTY: &str = "deputy";
+pub(crate) const DECIDED: &str = "evt.owner.decided";
 pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
 pub const OPENED: &str = "doc.owner.opened.";
@@ -52,7 +56,7 @@ const DECISION: &str = "doc.owner.decision.";
 const CHANGE: &str = "doc.owner.change.";
 const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
-const NOTE: &str = "doc.owner.note.";
+pub(crate) const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
 pub const ENVELOPE_ROOM: usize = 4096;
 
@@ -105,33 +109,40 @@ struct Dropped {
 
 /// The owner's words that a note carries: the bridge says what became of it by its id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Carried {
-    thread: String,
-    message: String,
+pub(crate) struct Carried {
+    pub thread: String,
+    pub message: String,
     /// They are the thread's answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    answer: bool,
+    pub answer: bool,
     /// The row of the menu that the deputy is to answer with; `None`: the menu's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
+    pub model: Option<String>,
+    /// The proposal that passed them on: what became of the note goes there, and not on the
+    /// owner's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<String>,
 }
 
-fn encode<T: Serialize>(v: &T) -> Value {
+pub(crate) fn encode<T: Serialize>(v: &T) -> Value {
     to_value(v).expect("a record is JSON")
 }
 
-fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(doc: Doc) -> Result<T> {
     let name = doc.name;
     serde_json::from_value(doc.value)
         .map_err(|e| HubError::Invalid(format!("{name} cannot be read: {e}")).into())
 }
 
-async fn read<T: serde::de::DeserializeOwned>(hub: &dyn Hub, name: &str) -> Result<Option<T>> {
+pub(crate) async fn read<T: serde::de::DeserializeOwned>(
+    hub: &dyn Hub,
+    name: &str,
+) -> Result<Option<T>> {
     hub.doc_get(name).await?.map(decode).transpose()
 }
 
 /// `false`: it was there.
-async fn create<T: Serialize>(hub: &dyn Hub, name: &str, value: &T) -> Result<bool> {
+pub(crate) async fn create<T: Serialize>(hub: &dyn Hub, name: &str, value: &T) -> Result<bool> {
     match hub.doc_create(name, encode(value)).await {
         Ok(_) => Ok(true),
         Err(HubError::Conflict { .. }) => Ok(false),
@@ -161,7 +172,7 @@ pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread
     Ok(Some((decode(doc)?, revision)))
 }
 
-async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
+pub(crate) async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
     Ok(opened_at(hub, id).await?.map(|(how, _)| how))
 }
 
@@ -267,6 +278,9 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             }
         }
     }
+    for p in &left.proposals {
+        gate::keep(hub, id, p).await?;
+    }
     if let Some(a) = &left.answer {
         create(hub, &format!("{ANSWERED}{id}"), a).await?;
     }
@@ -313,7 +327,8 @@ async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> 
 
 /// Whether the seat that sent `msg` may speak in the thread that `how` opened: in the
 /// deputy's the deputy alone answers. It is known by its role, which its bridge stamps, so
-/// also under a new name. This is the one place of the check.
+/// also under a new name. A seat to which a question was passed answers too
+/// ([`gate::passed_to`]).
 fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Refused> {
     if how.is_none_or(|how| !how.deputy) || msg.env.role.as_deref() == Some(DEPUTY) {
         return Ok(());
@@ -400,7 +415,7 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
 
 /// The body of `evt.owner.decided` for `ev`, which makes `after` of `base`; `None` where
 /// `ev` is no decision. Refused where it names a message or a decision that is not there.
-async fn decided(
+pub(crate) async fn decided(
     hub: &dyn Hub,
     ev: &Event,
     base: &Thread,
@@ -670,14 +685,18 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             return Err(refuse(format!("thread {} exists", ev.thread)).into());
         }
     }
-    may_speak(opened(hub, &ev.thread).await?.as_ref(), msg)?;
+    if let Err(why) = may_speak(opened(hub, &ev.thread).await?.as_ref(), msg)
+        && !gate::passed_to(hub, &ev.thread, msg).await?
+    {
+        return Err(why.into());
+    }
     record(hub, &ev, limits).await.map(|_| ())
 }
 
 // ---- The owner's words ----
 
 /// The deputy's name in the rules `rules`; `None` where they have no deputy.
-fn deputy_name(rules: &Value) -> Option<&str> {
+pub(crate) fn deputy_name(rules: &Value) -> Option<&str> {
     let deputy = rules.get("deputy")?;
     Some(deputy["name"].as_str().unwrap_or(DEPUTY))
 }
@@ -770,6 +789,9 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         }
         (false, true) => return Err(refuse("only the operator relays the owner's words").into()),
         _ => {}
+    }
+    if matches!(body, Body::Accept { .. }) {
+        gate::proved(msg)?;
     }
     let id = &msg.env.id;
     let mut sender = Sender::Owner(signed.clone());
@@ -865,6 +887,9 @@ fn fitting(
 /// Whether the input can be taken, before anything is written: the fold, the
 /// model, what a decision names, and the note's size (v2's `owner_event`).
 async fn check(hub: &dyn Hub, i: &Input, limits: &Limits) -> Result<()> {
+    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
+        return gate::may_tap(hub, &i.ev.thread, proposal, &i.ev.id).await;
+    }
     let old = thread_doc(hub, &i.ev.thread).await?.map(|(t, _)| t);
     if let Some(t) = &old
         && has(hub, t, &i.ev.id).await?
@@ -1014,6 +1039,20 @@ async fn finish(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> 
 async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
     let i = input(hub, msg).await?;
     let thread = i.ev.thread.clone();
+    if let Body::Accept { proposal } | Body::Decline { proposal } = &i.ev.body {
+        let user = i.signed.user.clone().filter(|user| !user.is_empty());
+        let tap = gate::Tap {
+            request: i.ev.id.clone(),
+            user,
+            accept: matches!(i.ev.body, Body::Accept { .. }),
+        };
+        let repeated = gate::tap(hub, &thread, proposal, &tap, limits).await?;
+        return Ok(Taken {
+            thread,
+            repeated,
+            decision: None,
+        });
+    }
     if let Some(how) = &i.opening
         && !create(hub, &format!("{OPENED}{thread}"), how).await?
         && opened(hub, &thread).await?.map(|o| o.by).as_ref() != Some(&how.by)
@@ -1052,6 +1091,7 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
         message: i.ev.id.clone(),
         answer: kind == ANSWER,
         model,
+        proposal: None,
     };
     let note = derived("note", &event);
     create(hub, &format!("{NOTE}{note}"), &carried).await?;
@@ -1065,7 +1105,7 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
 }
 
 /// The record's `seq`: its place in the events' stream once the owner's event has one.
-async fn placed(hub: &dyn Hub, id: &str, seq: u64) -> Result<()> {
+pub(crate) async fn placed(hub: &dyn Hub, id: &str, seq: u64) -> Result<()> {
     while let Some((mut t, revision)) = thread_doc(hub, id).await? {
         if t.seq >= seq {
             break;
@@ -1235,6 +1275,10 @@ pub async fn ended(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let Some(carried) = read::<Carried>(hub, &format!("{NOTE}{note}")).await? else {
         return Ok(());
     };
+    if let Some(proposal) = &carried.proposal {
+        let at = utc_stamp(msg.env.time);
+        return gate::note_ended(hub, &carried.thread, proposal, &fate, &at).await;
+    }
     while !mark(hub, &carried, &fate).await? {}
     Ok(())
 }
@@ -1279,7 +1323,7 @@ async fn mark(hub: &dyn Hub, of: &Carried, fate: &Fate) -> Result<bool> {
 }
 
 /// `false`: another write was first.
-fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
+pub(crate) fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
     match done {
         Ok(_) => Ok(true),
         Err(HubError::Conflict { .. }) => Ok(false),
@@ -1342,6 +1386,8 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
         .sort_by(|a, b| (&a.at, &a.id).cmp(&(&b.at, &b.id)));
     t.changes
         .sort_by_key(|c| (c.at.clone(), c.revision, c.id.clone()));
+    // Of one second, those that the record has dropped came first.
+    t.proposals.sort_by(|a, b| a.at.cmp(&b.at));
     Ok(Some(t))
 }
 
@@ -1384,6 +1430,7 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         let there = there.filter(|c| t.changes.iter().all(|kept| kept.id != c.id));
         t.changes.extend(there);
     }
+    gate::whole(hub, &mut t).await?;
     dropped.sort_by_key(|(n, _)| *n);
     t.older -= dropped.len() as u64;
     let kept = std::mem::take(&mut t.messages);
@@ -1430,6 +1477,7 @@ mod tests {
             day: None,
             decisions: vec![],
             changes: vec![],
+            proposals: vec![],
             seq: 1,
             older: 0,
             cut: false,
