@@ -997,3 +997,188 @@ parser='cargo'
     w.shutdown().await;
     server.abort();
 }
+
+/// hgl-ai#3189: `asked` stays with the record, so the result itself must name the seat.
+#[tokio::test(start_paused = true)]
+async fn a_result_after_a_restart_names_the_seat_that_its_record_has_in_asked_alone() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let h = p.connect("tester");
+    let mut runs = Vec::new();
+    for (n, file) in ["ready-worker.json", "ready-control.json"]
+        .iter()
+        .enumerate()
+    {
+        for (m, status) in ["pass", "not-run"].iter().enumerate() {
+            let mut r = fixture(&p, RECORD, file);
+            r["id"] = format!("20261220-14000{n}-cd000{m}").into();
+            r["host"] = "test-a".into();
+            r["status"] = (*status).into();
+            if *status == "not-run" {
+                r["reason"] = "ended".into();
+                r["not_run_cause"] = "ended".into();
+                r["steps"] = json!([]);
+            }
+            for k in ["notify", "notify_parts"] {
+                r.as_object_mut().unwrap().remove(k);
+            }
+            save(h.as_ref(), &r).await;
+            runs.push(r);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+    }
+    for r in &runs {
+        let kind = match r["status"] == "pass" {
+            true => "evt.tester.verdict",
+            false => "evt.tester.not_run",
+        };
+        let sent = events(&p, kind);
+        let sent: Vec<_> = sent.iter().filter(|m| m.body["id"] == r["id"]).collect();
+        assert_eq!(sent.len(), 1, "{r}");
+        let event = &r["asked"]["event"];
+        for k in ["notify", "notify_parts"] {
+            assert_eq!(sent[0].body.get(k), event.get(k), "{r}");
+        }
+        assert_eq!(json!(sent[0].env.about.as_ref().unwrap().ask), event["ask"]);
+    }
+    let errors = p.check_published(&UnitToml::load(&e.manifest()).unwrap());
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Ask again for the stopped run `old` and wait for the end of the retry. Its record.
+async fn retried(p: &mut Player, service: &mut Running, w: &Worker, old: &Value) -> Value {
+    let mut again = fixture(p, "req.tester.again.v1", "deploy.json");
+    again["body"]["id"] = old["id"].clone();
+    let reply = ask(p, service, "req.tester.again.v1", &again).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    w.drained().await;
+    let id = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+    let name = format!("doc.tester.run.{id}");
+    let h = p.connect("tester");
+    h.doc_get(&name).await.unwrap().unwrap().value
+}
+
+/// hgl-ai#3189: the record has its task in the request that it keeps, and nowhere else.
+#[tokio::test]
+async fn a_retry_of_a_direct_ask_is_of_the_task_in_its_request_until_that_closes() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let mut old = fixture(&p, RECORD, "direct-topic.json");
+    assert!(old["about"].is_null());
+    old["published"] = true.into();
+    let b = &built["body"];
+    for k in ["repo", "platform", "arch", "unit", "head", "base_sha"] {
+        old[k] = b[k].clone();
+    }
+    old["builder"] = b["host"].clone();
+    old["build"] = b["id"].clone();
+    old["asked"]["request"]["body"]["build"] = b["id"].clone();
+    save(h.as_ref(), &old).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let row = retried(&mut p, &mut service, &w, &old).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    let task = json!({"repo":"demo","issue":7});
+    for kind in ["evt.tester.run", "evt.tester.progress"] {
+        let sent = events(&p, kind);
+        assert!(!sent.is_empty(), "{kind}");
+        for m in sent {
+            assert_eq!(m.body["task"], task, "{kind}");
+            assert_eq!(m.env.about.unwrap().issue, Some(7), "{kind}");
+        }
+    }
+    let mut closed = fixture(&p, "evt.coordinator.decision.v2", "assign.json");
+    closed["env"]["about"] = task;
+    closed["body"]["action"] = "closed".into();
+    deliver(&mut p, &mut service, "evt.coordinator.decision.v2", &closed).await;
+    let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+    let row = h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(row["gone"], true, "{row}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// hgl-ai#3189: the tests are of one build and run on the artifacts of another, which
+/// the record names in its event alone.
+#[tokio::test]
+async fn a_retry_of_a_custom_run_has_the_build_under_test_beside_its_own() {
+    const CHECK: &str = "artifacts/pack/tests/check";
+    let carrier = "20261220-050100-ab0011";
+    // Passes only by the program of the build under test.
+    let program = r#"#!/bin/sh
+set -eu
+other="$HGL_AI_UNDER_TEST/pack/tests/check"
+if grep -q UNDER_TEST "$other"; then exit 1; fi
+exec "$other"
+"#;
+    for (record, file) in [
+        ("doc.tester.run.v1", "custom-from-built.json"),
+        (RECORD, "custom-final-review-x.json"),
+    ] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let h = p.connect("tester");
+        let own = BTreeMap::from([(format!("{carrier}:{CHECK}"), program.into())]);
+        let (tested, server) = pack_with(&p, own).await;
+        let mut old = fixture(&p, record, file);
+        assert!(old["for"].is_null());
+        let mut built = fixture(&p, BUILT, "custom-final-review-x.json");
+        built["env"]["about"]["repo"] = tested["body"]["repo"].clone();
+        built["env"]["about"]["ask"] = old["asked"]["event"]["ask"].clone();
+        let b = &mut built["body"];
+        b["id"] = carrier.into();
+        b["for"] = tested["body"]["id"].clone();
+        b["test"] = json!({"steps":["unit"],"times":old["times"]});
+        for k in ["repo", "platform", "arch", "steps", "unit"] {
+            b[k] = tested["body"][k].clone();
+        }
+        b.as_object_mut().unwrap().remove("notify_parts");
+        for k in ["notify", "notify_parts"] {
+            if let Some(seat) = old["asked"]["event"].get(k) {
+                b[k] = seat.clone();
+            }
+        }
+        p.connect("builder")
+            .doc_create(
+                &format!("doc.builder.build.{carrier}"),
+                build_doc(&p, &built),
+            )
+            .await
+            .unwrap();
+        let b = &built["body"];
+        for k in ["repo", "platform", "arch", "unit", "head"] {
+            old[k] = b[k].clone();
+        }
+        old["builder"] = b["host"].clone();
+        old["build"] = carrier.into();
+        old["host"] = "test-a".into();
+        old["status"] = "not-run".into();
+        old["reason"] = "ended".into();
+        old["published"] = true.into();
+        let event = &mut old["asked"]["event"];
+        event["build"] = carrier.into();
+        event["steps"] = json!(["unit"]);
+        for k in ["unit", "for"] {
+            event[k] = b[k].clone();
+        }
+        save(h.as_ref(), &old).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        let row = retried(&mut p, &mut service, &w, &old).await;
+        assert_eq!(row["status"], "pass", "{file}: {row}");
+        assert_eq!(row["build"], carrier, "{file}");
+        assert_eq!(row["for"], tested["body"]["id"], "{file}");
+        assert_eq!(row["tests"]["passed"], old["times"], "{file}");
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}

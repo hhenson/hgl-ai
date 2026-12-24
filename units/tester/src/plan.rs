@@ -276,6 +276,11 @@ pub fn repeat(h: &dyn Hub, host: &str, id: &str, old: &Value) -> Value {
             r[k] = v.clone()
         }
     }
+    // A record can name the build under test in its event alone.
+    let under_test = &old["asked"]["event"]["for"];
+    if r["for"].is_null() && !under_test.is_null() {
+        r["for"] = under_test.clone();
+    }
     r
 }
 
@@ -406,4 +411,19 @@ fn a_plan_is_only_for_a_whole_repository_and_a_path_needs_a_comparison() {
         b.as_object_mut().unwrap().remove("test_plan");
         check_plan(&release, &b).unwrap();
     }
+}
+
+#[test]
+fn a_retry_finds_the_build_under_test_in_the_event_alone() {
+    let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+    let h = hub.connect("tester");
+    let again = |old: &Value| repeat(&h, "test-a", "20261224-160000-abcdef", old);
+    let mut old = json!({"build":"carrier","asked":{"event":{"build":"carrier","for":"tested"}}});
+    let r = again(&old);
+    assert_eq!(
+        (&r["build"], &r["for"]),
+        (&json!("carrier"), &json!("tested"))
+    );
+    old["asked"]["event"]["for"] = Value::Null;
+    assert!(again(&old).get("for").is_none());
 }
