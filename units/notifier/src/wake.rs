@@ -28,6 +28,11 @@ use crate::{
 const RULES: &str = "doc.rules.rules";
 /// The wakes, by day and row, and those that still gather. This unit's own.
 pub const RECORD: &str = "doc.notifier.wakes";
+/// What waits for the answer to a note, by the note's id. This unit's own.
+const ASKED: &str = "doc.notifier.wake.";
+/// How the id of each note of a row at `instead` begins. An answer names it, so it is known
+/// for what it is however late it comes, and whatever became of the record or the deputy.
+const INSTEAD: &str = "wake-instead-";
 
 /// The ids kept of the events last taken, and of the items that one wake names.
 const KEPT: usize = 256;
@@ -153,20 +158,26 @@ pub(crate) fn may_wait(rules: &Value, msg: &Message) -> bool {
         && rows.any(|r| r.stage == Stage::Instead)
 }
 
-/// The id of the note that a message of the deputy answers. The bridge wrote it, and refuses
-/// one that the role wrote.
-fn answered<'a>(rules: &Value, msg: &'a Message) -> Option<&'a str> {
-    let b = &msg.body;
-    let counts =
-        msg.env.kind == QUESTION && b["type"] == "message" && is_from(msg, &deputy(rules)?);
-    b["note"].as_str().filter(|_| counts)
+fn is_message(msg: &Message) -> bool {
+    msg.env.kind == QUESTION && msg.body["type"] == "message"
 }
 
-/// That id, and the message's text, where it is for the owner.
+/// The id of the note that a message of the deputy to the owner answers, and its text. The
+/// bridge wrote the id, and refuses one that the role wrote.
 pub(crate) fn answer<'a>(rules: &Value, msg: &'a Message) -> Option<(&'a str, &'a str)> {
-    let note = answered(rules, msg)?;
-    let text = msg.body["text"].as_str()?;
-    (msg.body["thread_only"] != true).then_some((note, text))
+    let b = &msg.body;
+    let counts = is_message(msg) && b["thread_only"] != true && is_from(msg, &deputy(rules)?);
+    counts.then_some(())?;
+    Some((b["note"].as_str()?, b["text"].as_str()?))
+}
+
+/// Whether `msg` is a message for its thread alone, whatever row of `urgent` names it: it
+/// says so, or it answers a note of a row at `instead`. Such an answer goes out above its
+/// event or not at all, whoever is the deputy now.
+pub(crate) fn is_for_thread(msg: &Message) -> bool {
+    let b = &msg.body;
+    let answers = b["note"].as_str().is_some_and(|id| id.starts_with(INSTEAD));
+    is_message(msg) && (b["thread_only"] == true || answers)
 }
 
 /// The event of a wake, as `note.wake.v1` has it.
@@ -259,16 +270,6 @@ struct Record {
     /// The events last taken: one that comes again is not counted again.
     #[serde(default)]
     seen: Vec<String>,
-    /// The last notes of rows at `instead`: an answer to one is no news of its own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    asked: Vec<String>,
-}
-
-/// Add `id` as the latest of those kept.
-fn keep_id(ids: &mut Vec<String>, id: &str) {
-    ids.push(id.to_owned());
-    let over = ids.len().saturating_sub(KEPT);
-    ids.drain(..over);
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -337,7 +338,9 @@ impl Record {
         if self.seen.contains(&event.woke.id) {
             return false;
         }
-        keep_id(&mut self.seen, &event.woke.id);
+        self.seen.push(event.woke.id.clone());
+        let over = self.seen.len().saturating_sub(KEPT);
+        self.seen.drain(..over);
         for g in &mut self.open {
             if g.hold.is_some_and(|hold| hold <= event.at) {
                 g.held.clear();
@@ -397,6 +400,10 @@ impl Record {
             // In whole seconds, as the item and the note have it.
             let hold =
                 (waits && r.stage == Stage::Instead).then(|| event.at.trunc_subsecs(0) + r.wait());
+            let note = match hold {
+                Some(_) => format!("{INSTEAD}{}", new_id()),
+                None => new_id(),
+            };
             let half = hold.map(|_| event.at + r.wait() / 2);
             let held = match hold {
                 Some(_) if event.waits => items.clone(),
@@ -412,7 +419,7 @@ impl Record {
                     at: event.at,
                     until: event.at + Duration::minutes(wakes.gather as i64),
                     due: half,
-                    note: new_id(),
+                    note,
                     post: if waits { Post::Waits } else { Post::None },
                     items,
                     hold,
@@ -425,7 +432,7 @@ impl Record {
                 // Counted only so far, as another row's note told of its events. None tells
                 // of this one, so the note begins with it.
                 g.first = event.woke.clone();
-                (g.more, g.note, g.post, g.items) = (0, new_id(), Post::Waits, items);
+                (g.more, g.note, g.post, g.items) = (0, note, Post::Waits, items);
                 (g.due, g.hold, g.held) = (half, hold, held);
             } else if g.post != Post::None && !told {
                 told = true;
@@ -580,21 +587,53 @@ async fn load(hub: &dyn Hub) -> hub::Result<(Record, Option<Revision>)> {
     Ok((record, Some(doc.revision)))
 }
 
+/// The items of a note at `instead`, and until when they wait. Kept apart from the record,
+/// which can be full: a start finds here what an answer is still for.
+#[derive(Debug, Serialize, Deserialize)]
+struct Asked {
+    #[serde(with = "compact")]
+    until: Time,
+    events: Vec<String>,
+}
+
 /// The items that wait for the deputy, by the ids of their events: read at a start. Without
-/// this each still goes at its time.
+/// this each still goes at its time. What waited until before now is deleted.
 pub(crate) async fn holds(hub: &dyn Hub) -> hub::Result<BTreeMap<String, Hold>> {
-    let record = match load(hub).await {
-        Ok((record, _)) => record,
-        Err(HubError::Invalid(why)) => {
-            tracing::error!("{why}");
-            return Ok(BTreeMap::new());
+    let mut holds = BTreeMap::new();
+    // Those whose note is not out yet.
+    match load(hub).await {
+        Ok((record, _)) => {
+            let held = record.open.iter().flat_map(|g| &g.held);
+            holds.extend(held.filter_map(|id| Some((id.clone(), record.hold(id)?))));
         }
+        Err(HubError::Invalid(why)) => tracing::error!("{why}"),
         Err(e) => return Err(e),
-    };
-    let held = record.open.iter().flat_map(|g| &g.held);
-    Ok(held
-        .filter_map(|id| Some((id.clone(), record.hold(id)?)))
-        .collect())
+    }
+    let now = hub.clock().now();
+    for name in hub.doc_keys(ASKED).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        let asked = match serde_json::from_value::<Asked>(doc.value) {
+            Ok(asked) => asked,
+            Err(e) => {
+                tracing::error!("{name} does not say what waits, left as it is: {e}");
+                continue;
+            }
+        };
+        if asked.until <= now {
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) | Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let hold = Hold {
+            note: name[ASKED.len()..].to_owned(),
+            until: asked.until,
+        };
+        holds.extend(asked.events.into_iter().map(|id| (id, hold.clone())));
+    }
+    Ok(holds)
 }
 
 /// Change the record, unless `change` says that there is nothing to write. This gives the
@@ -690,26 +729,6 @@ impl Waker {
         }
     }
 
-    /// Whether `msg` is for its thread alone, whatever row of `urgent` names it: it says so,
-    /// or it answers a wake of a row at `instead`. Such an answer goes out above its event
-    /// or not at all.
-    pub(crate) async fn is_for_thread(&self, rules: &Value, msg: &Message) -> hub::Result<bool> {
-        if msg.env.kind == QUESTION && msg.body["thread_only"] == true {
-            return Ok(true);
-        }
-        let Some(note) = answered(rules, msg) else {
-            return Ok(false);
-        };
-        match load(self.hub.as_ref()).await {
-            Ok((record, _)) => Ok(record.asked.iter().any(|id| id == note)),
-            Err(HubError::Invalid(why)) => {
-                tracing::error!("{why}");
-                Ok(false)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     /// Send each note once its events are gathered, for as long as the service runs. It
     /// waits for the end of a gathering only: no time by itself wakes the deputy.
     pub(crate) async fn run(&self) {
@@ -791,10 +810,6 @@ impl Waker {
             let first = g.post == Post::Waits;
             g.post = Post::Sending;
             fixed = Some(g.clone());
-            // Before it is out, so that no answer comes first.
-            if first && g.hold.is_some() {
-                keep_id(&mut record.asked, id);
-            }
             first
         })
         .await?;
@@ -811,6 +826,15 @@ impl Waker {
                     Some(t) if any_waits(hub, &g.held, t).await? => Some(t),
                     _ => None,
                 };
+                if let Some(until) = until {
+                    // Before the note is out. Sent again, it says the same.
+                    let events = g.held.clone();
+                    let asked = to_value(Asked { until, events }).expect("it is JSON");
+                    match hub.doc_create(&format!("{ASKED}{id}"), asked).await {
+                        Ok(_) | Err(HubError::Conflict { .. }) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let mut body = match until {
                     Some(t) => json!({ "event": g.first, "stage": Stage::Instead,
                         "until": utc_stamp(t) }),
@@ -1142,8 +1166,8 @@ mod tests {
         assert_eq!(bytes(&record), most);
     }
 
-    /// Those at `instead` whose note is out go last of all: the deputy's answer is matched by
-    /// them after a restart. An event whose gathering did not fit does not wait.
+    /// Those at `instead` whose note is out go last of all: their items are still to name it,
+    /// and later events to join them. An event whose gathering did not fit does not wait.
     #[test]
     fn a_full_record_keeps_what_waits_for_an_answer() {
         let rules = json!({ "deputy": {}, "wakes": { "gather_minutes": 1440, "rows": [

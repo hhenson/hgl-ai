@@ -138,7 +138,10 @@ when the hub took it. One that joins a wake waits until the end of that wake's f
   turn, and after a restart. If that time passed while the unit was down, it goes at the start.
 - **A later message is not sent,** also where the event went out and no channel has taken it
   yet. It is in the thread. Nor is an answer to such a wake, or a `thread_only` message, sent
-  as an event of its own where a row of `urgent` names it. The record has the last 256 notes.
+  as an event of its own where a row of `urgent` names it. The id of such a wake's note begins
+  with `wake-instead-`, by which its answer is known at any time.
+- `doc.notifier.wake.<note id>`, this unit's own, holds which events wait for the answer and
+  until when, so a restart needs no record of wakes for it. A start deletes those that are over.
 - **What never waits:** a `p1`; an event past `per_day` or without a deputy; one read after its
   wake's note went; and one whose wait cannot be recorded. Where no event of a wake waits, its
   note says `beside`.

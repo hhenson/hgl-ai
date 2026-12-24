@@ -365,10 +365,64 @@ async fn what_the_deputy_says_of_a_wake_is_never_sent_alone() {
     for id in ["m-1", "m-2", "m-3", "m-4", "m-5"] {
         assert_eq!(fleet.item(id).await, None, "{id}");
     }
+    // Nor where the deputy has another name since, or the record of wakes is lost.
+    let aide = json!({ "name": "aide", "host": "host-a", "models": {}, "default": "quick" });
+    fleet.rule("deputy", aide).await;
+    fleet.says(&mut up, "deputy", "m-7", message(&note)).await;
+    let hub = fleet.notifier();
+    let at = hub.doc_get(wake::RECORD).await.unwrap().unwrap().revision;
+    let lost = json!({ "days": 1 });
+    hub.doc_update(wake::RECORD, lost, at).await.unwrap();
+    fleet.says(&mut up, "deputy", "m-8", message(&note)).await;
+    fleet.quiet().await;
+    for id in ["m-7", "m-8"] {
+        assert_eq!(fleet.item(id).await, None, "{id}");
+    }
     let body = message("a-note-of-the-owner");
     fleet.says(&mut up, "deputy", "m-6", body).await;
     let sent = fleet.attempts.recv().await.unwrap();
     assert!(sent.title.ends_with(HARMLESS), "{}", sent.title);
+}
+
+/// The contract lets a question carry the flag of a message. It is asked all the same.
+#[tokio::test]
+async fn a_p1_question_marked_for_the_thread_only_is_sent() {
+    let mut fleet = Fleet::holding().await;
+    let _up = fleet.start().await;
+    let mut body = ask("p1", "Now");
+    body["thread_only"] = json!(true);
+    assert!(schema::accepts("evt.roles.question.v1", &body));
+    fleet.question("ask-1", "q-00000001", body).await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.title, "p1 question: Now");
+}
+
+/// The record was full and dropped the wake while its event waited: an answer after a
+/// restart still finds the event.
+#[tokio::test]
+async fn an_answer_finds_its_event_without_the_record() {
+    let mut fleet = Fleet::holding().await;
+    let mut up = fleet.start().await;
+    let note = fleet.held(&mut up).await;
+    up.stop().await;
+    let hub = fleet.notifier();
+    let mut doc = hub.doc_get(wake::RECORD).await.unwrap().unwrap();
+    doc.value["open"] = json!([]);
+    let written = hub.doc_update(wake::RECORD, doc.value, doc.revision).await;
+    written.unwrap();
+    let mut up = fleet.start().await;
+    fleet.quiet().await;
+    fleet.says(&mut up, "deputy", "m-1", message(&note)).await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.said.as_deref(), Some(HARMLESS));
+    fleet.settled("e1", "sent", "").await;
+    // Once its time is over, the next start has no more use for it.
+    let waits = "doc.notifier.wake.";
+    assert_eq!(hub.doc_keys(waits).await.unwrap().len(), 1);
+    up.stop().await;
+    fleet.after(300);
+    let _up = fleet.start().await;
+    assert!(hub.doc_keys(waits).await.unwrap().is_empty());
 }
 
 /// The note is out before the hub takes the item: the item still names it, also where the
