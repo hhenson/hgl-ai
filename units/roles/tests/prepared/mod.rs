@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     io::Read as _,
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::process::ExitStatusExt as _,
     process::{Child, ChildStdin, Output},
     sync::{
@@ -51,19 +51,37 @@ impl Shared {
         let mut stdout = Vec::new();
         out.read_to_end(&mut stdout).unwrap();
         let stderr = stderr.join().unwrap();
-        // SAFETY: waitid(2) writes only `info`, for which zeros are valid. With WNOWAIT the
-        // child stays unreaped, and its id its own.
-        let seen = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
-        };
-        assert_eq!(seen, 0, "{}", std::io::Error::last_os_error());
+        loop {
+            // SAFETY: waitid(2) writes only `info`, for which zeros are valid. With WNOWAIT
+            // the child stays unreaped, and its id its own.
+            let seen = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+            };
+            if seen == 0 {
+                break;
+            }
+            // A signal can interrupt it, as `Child::wait` allows for too.
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "waitid: {e}");
+        }
         let status = self.0.lock().unwrap().as_mut().unwrap().wait().unwrap();
         Output {
             status,
             stdout,
             stderr,
         }
+    }
+}
+
+/// Wakes the listener at this address when it goes, also by a panic, so that nobody waits
+/// there for a role that nobody watches.
+struct Wake(SocketAddr);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        // Refused where the listener is gone, and then nobody waits.
+        let _ = TcpStream::connect(self.0);
     }
 }
 
@@ -166,9 +184,8 @@ impl Fixture {
         let role = self.asking.clone();
         // Its end wakes the listener, whether it asked or not.
         let done = thread::spawn(move || {
-            let output = role.output();
-            drop(TcpStream::connect(address).unwrap());
-            output
+            let _wake = Wake(address);
+            role.output()
         });
         let prepared = serve(&listener, |p| reply(p, &mut asking));
         if prepared.is_some() {
