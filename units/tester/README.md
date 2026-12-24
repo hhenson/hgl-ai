@@ -245,6 +245,19 @@ from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
+## In a seat's turn
+
+Each command but `serve`, `recipe` and `health` takes its hub from the kit
+(hgl-ai#3675): in a turn that is the turn's relay, and no host file is read. Roles decides
+what a turn may send. An `again` without an answer says that its outcome is unknown and
+names the request.
+
+A worker reads the logs of its own task alone (hgl-ai#4334): the run that it names must be
+of its task. A reused result is read under the ID of the task's own run. An artifact,
+release, nightly or rehearsal run is of no task. A control seat, a topic and the operator
+read any log. A `log` for a step that has none is refused with the names of the steps that
+have one. `hgl-ai test --help` prints the commands and reads no settings.
+
 ## A tester on each host
 
 Each host can have a tester with a hub identity of its own, `tester.<host>`

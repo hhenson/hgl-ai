@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, Running, State, UtcClock,
-    command::{Command, Ctx, Done},
+    command::{self, Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
@@ -20,6 +20,23 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{sync::Arc, task::Poll};
 pub struct Test;
+/// What `--help` prints.
+const HELP: &str = "\
+hgl-ai test COMMAND [--json]
+status RUN                                  a run, and the command that gets past its state
+list [UNIT]                                 the runs
+flakes [UNIT]                               how often each test gives another result
+log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
+                                            the end of the first step that did not pass.
+                                            STEP@first: its first attempt
+again RUN                                   run it again
+run --repo REPO --build BUILD [--steps A,B] [--times N] [--keep-going]
+                                            run the tests of a build
+override                                    the ways past a stall
+recipe FILE                                 read a tests.toml
+health                                      check the settings of this host
+serve                                       be this host's tester
+A worker reads the logs of its own task alone.";
 /// `test override` alone. `skip` and `unskip` are the kit's.
 const WAYS: &str = "\
 end RUN [--host HOST]    end it as not run; HOST: a tester that acts for one that is gone
@@ -56,6 +73,9 @@ impl Command for Test {
             args = &args[1..];
         }
         let (cmd, args) = args.split_first().context("expected test command")?;
+        if matches!(cmd.as_str(), "--help" | "-h") {
+            return Ok(Done::new(json!({"help":HELP}), HELP));
+        }
         if cmd == "override" && args.is_empty() && ctx.request.is_none() {
             let ways = [Tester::WAYS, &[SKIP, UNSKIP]].concat();
             return Ok(Done::new(json!(ways), WAYS));
@@ -76,22 +96,21 @@ impl Command for Test {
             }
             return display(value);
         }
-        let path = ctx.host_file()?;
-        let config: HubSettings = settings::load_from(&path, "hub")?;
         tokio::runtime::Runtime::new()?.block_on(async {
-            let hub = Arc::new(
-                NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
-                    .await?,
-            );
-            match cmd.as_str() {
-                "serve" => {
-                    ensure!(args.is_empty(), "unexpected arguments");
-                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
-                    cfg.host_file = Some(path);
-                    serve(hub, cfg, stops()?).await
-                }
-                _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
+            if cmd != "serve" {
+                // In a turn this is the turn's relay, and no setting is read.
+                let hub = command::hub(ctx, || Ok(settings::load_from(&ctx.host_file()?, "hub")?))
+                    .await?;
+                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
             }
+            ensure!(args.is_empty(), "unexpected arguments");
+            let path = ctx.host_file()?;
+            let config: HubSettings = settings::load_from(&path, "hub")?;
+            let credential = config.credential_path()?;
+            let hub = NatsHub::connect(&config.url, &credential, Arc::new(UtcClock)).await?;
+            let mut cfg: Settings = settings::load_from(&path, "tester")?;
+            cfg.host_file = Some(path);
+            serve(Arc::new(hub), cfg, stops()?).await
         })
     }
 }
@@ -438,6 +457,121 @@ fn bare_override_lists_ways_without_a_hub() {
     let first = |line: &str| line.split(' ').next().unwrap().to_owned();
     let shown: Vec<_> = done.text.lines().map(first).collect();
     assert_eq!(shown[..4], ways);
+}
+
+#[test]
+fn help_reads_no_host_file_and_no_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let ctx = Ctx {
+            args: vec!["test".into(), flag.into()],
+            host_file: Some(dir.path().join("missing.toml")),
+            env: [("HGL_AI_RELAY".into(), "nothing".into())].into(),
+            ..Ctx::default()
+        };
+        let done = Test.run(&ctx).unwrap();
+        for command in ["status RUN", "log RUN [--step STEP]", "again RUN"] {
+            assert!(done.text.contains(command), "{}", done.text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod in_a_turn {
+    use super::*;
+    use hgl_ai_kit::{
+        ScriptedClock,
+        hub::memory::{MemoryClient, MemoryHub},
+        testing::relay::PlayedRelay,
+    };
+
+    const RUN: &str = "20261218-181500-6e7f80";
+
+    /// A hub with the tester's rights and one run, and a controller's turn on it.
+    async fn turn() -> (MemoryHub, ScriptedClock, MemoryClient, PlayedRelay) {
+        let (hub, clock) = MemoryHub::scripted();
+        let rights = include_str!("../../../contracts/tester/hub.toml");
+        let mut rights: Value = toml::from_str(rights).unwrap();
+        rights["per_host"] = true.into();
+        hub.rights(&rights);
+        hub.unit("bridge", "bridge", true);
+        let run = include_str!(
+            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-from-built.json"
+        );
+        let mut run: Value = serde_json::from_str(run).unwrap();
+        run["id"] = RUN.into();
+        let tester = hub.connect("tester.test-a");
+        let name = format!("doc.tester.run.{RUN}");
+        tester.doc_create(&name, run).await.unwrap();
+        let sends = [("req.tester.log", 1), ("req.tester.again", 1)];
+        let bridge = Arc::new(hub.connect("bridge.host-a"));
+        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends).await;
+        (hub, clock, tester, relay.unwrap())
+    }
+
+    /// The command as the turn runs it. It has no host file.
+    async fn run(relay: &PlayedRelay, args: &[&str]) -> Result<Done> {
+        let words = ["test"].iter().chain(args);
+        let ctx = Ctx {
+            args: words.map(|a| (*a).to_owned()).collect(),
+            host_file: Some("missing.toml".into()),
+            env: relay.env(),
+            ..Ctx::default()
+        };
+        let run = tokio::task::spawn_blocking(move || Test.run(&ctx));
+        run.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_gives_what_it_gives_on_the_hub() {
+        let (hub, _clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        tokio::spawn(async move {
+            while let Some(given) = requests.next().await {
+                let given = given.unwrap();
+                let m = given.message.clone().unwrap();
+                let value = match m.env.kind.as_str() {
+                    "req.tester.log" => json!({"data":STANDARD.encode("test unit ... ok\n")}),
+                    _ => json!({"id":"20261218-181501-6e7f80"}),
+                };
+                let reply = Reply::value(value).body(&m.env.id);
+                tester.answer(&m, reply).await.unwrap();
+                given.ack().await.unwrap();
+            }
+        });
+        let operator = hub.connect("operator");
+        for args in [
+            &["status", RUN][..],
+            &["list"],
+            &["list", "builder"],
+            &["log", RUN, "--step", "unit"],
+            &["again", RUN],
+        ] {
+            let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
+            let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
+            // An empty list is `[]`.
+            assert!(on_the_hub.text.len() > 2, "{args:?}");
+            let before = relay.exchanges().len();
+            assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
+            assert!(relay.exchanges().len() > before, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_again_with_no_answer_names_its_request() {
+        let (_hub, clock, tester, relay) = turn().await;
+        let mut requests = tester.requests("tester").await.unwrap();
+        let taken = async {
+            let given = requests.next().await.unwrap().unwrap();
+            let id = given.message.as_ref().unwrap().env.id.clone();
+            given.ack().await.unwrap();
+            clock.advance(chrono::Duration::minutes(5));
+            id
+        };
+        let (lost, id) = tokio::join!(run(&relay, &["again", RUN]), taken);
+        let lost = lost.unwrap_err().to_string();
+        assert_eq!(lost, format!("outcome unknown for {id}"));
+    }
 }
 
 #[test]

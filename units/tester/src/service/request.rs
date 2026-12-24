@@ -2,6 +2,7 @@
 //! have committed, resolve the write and finish the saved submission.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hgl_ai_kit::hub::Seat;
 use std::collections::BTreeMap;
 
 const RUN: &str = "doc.tester.request.";
@@ -54,6 +55,21 @@ async fn before_deadline<T>(
     }
 }
 
+/// A worker reads the logs of its own task's runs alone (hgl-ai#4334). `run` is the record
+/// that it names: one that reuses another task's work is still its own.
+fn check_reader(m: &Message, run: &Value) -> Result<()> {
+    let Some(Seat::Worker { repo, issue, .. }) = m.env.from_seat() else {
+        return Ok(());
+    };
+    ensure!(
+        !crate::asker::from_bridge(&m.env.sender)
+            || task(run) == Some(json!({"repo":repo,"issue":issue})),
+        "no run of your task {repo}#{issue}: a worker reads the logs of its own task alone, \
+         and a reused result under the ID of the run of its own task"
+    );
+    Ok(())
+}
+
 impl Worker {
     pub(super) async fn request(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         if m.env.kind == "req.tester.log" {
@@ -86,6 +102,7 @@ impl Worker {
 
     async fn log_reply(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
+        check_reader(m, &d.value)?;
         let leader = get(h, work(&d.value)).await?.value;
         ensure!(
             self.owns(&leader),
