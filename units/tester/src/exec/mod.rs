@@ -153,6 +153,10 @@ impl Workspace {
 pub(crate) fn step_tmp(root: &str, index: usize) -> String {
     format!("{root}/s{index}")
 }
+/// The `HOME` of the step whose `TMPDIR` is `scratch`: beside it, so both start empty.
+pub(crate) fn step_home(scratch: &str) -> String {
+    format!("{scratch}.home")
+}
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {

@@ -69,6 +69,8 @@ pub struct Local {
     pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
     pub sdk: BTreeMap<String, String>,
+    /// The host's rustup home, which each step may read. Never one that a recipe names.
+    pub rustup_home: Option<PathBuf>,
     pub states: state::States,
 }
 
@@ -116,7 +118,8 @@ impl Local {
     fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
         let mut roots = vec![PathBuf::from(&ws.src), PathBuf::from(&ws.build)];
         if let Some(dir) = &step.scratch {
-            roots.push(dir.into())
+            roots.push(dir.into());
+            roots.push(super::step_home(dir).into());
         }
         Ok(roots)
     }
@@ -142,6 +145,7 @@ impl Local {
             let dir = dir.map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
+        launch.readable.extend(self.rustup_home.clone());
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);
         }

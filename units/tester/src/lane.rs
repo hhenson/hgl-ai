@@ -291,6 +291,8 @@ impl Lane {
         // Also without a pool, so that turning it on later cannot stop the start.
         cfg.resources.min_jobs()?;
         tracing::info!(figures = %cfg.figures, "settings in force");
+        let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
+        tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -368,6 +370,9 @@ impl Lane {
                 "correct [tester] in the host file, the tester's log says why",
             ),
         }
+    }
+    pub(crate) fn rustup_check(&self) -> hgl_ai_kit::Check {
+        self.figures().rustup_check(|name| std::env::var(name).ok())
     }
     /// After how long the hub gives a request again that a standby returned.
     pub(crate) fn standby_return(&self) -> std::time::Duration {
@@ -746,6 +751,10 @@ impl Lane {
                 }
             }
         }
+        let figures = self.figures();
+        let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
+        // The last value of a name counts: the tester's and the recipe's come after these.
+        env = taken.into_iter().chain(env).collect();
         let tmp = dir.join("scratch");
         let out = dir.join("output");
         fs::create_dir(&tmp)?;
@@ -783,8 +792,8 @@ impl Lane {
             keep_going: r["kind"] == "release"
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             env,
-            artifact_limit: self.figures().step_artifacts(),
-            failed: self.figures().failed,
+            artifact_limit: figures.step_artifacts(),
+            failed: figures.failed,
             log_dir: dir,
             ..Default::default()
         };
@@ -800,6 +809,7 @@ impl Lane {
             input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
+            rustup_home,
             states: Default::default(),
         };
         Ok(Prepared {

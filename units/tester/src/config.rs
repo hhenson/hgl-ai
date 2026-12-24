@@ -1,5 +1,9 @@
 use serde::Deserialize;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Builder {
@@ -89,6 +93,17 @@ impl Failed {
     }
 }
 
+const RUSTUP_HOME: &str = "RUSTUP_HOME";
+/// What each step has of its own, or has not so that it follows `HOME`.
+const OWN: [&str; 6] = [
+    "HOME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+];
+
 /// The figures that the running service follows. It reads them again from
 /// `[tester]` of the host file before each use.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -108,6 +123,10 @@ pub struct Figures {
     pub build_artifacts_gib: u32,
     /// After how long the hub gives a request again that a standby returned.
     pub standby_return_seconds: u32,
+    /// The variables that a step takes over from the tester's own environment.
+    pub step_env: Vec<String>,
+    /// The `RUSTUP_HOME` of a step where the tester's environment has none.
+    pub rustup_home: Option<String>,
     /// What a result shows of its failed tests.
     #[serde(flatten)]
     pub failed: Failed,
@@ -124,6 +143,8 @@ impl Default for Figures {
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
             standby_return_seconds: 2,
+            step_env: vec![RUSTUP_HOME.into()],
+            rustup_home: None,
             failed: Failed::default(),
             peers: BTreeMap::new(),
         }
@@ -149,6 +170,20 @@ impl Figures {
         if !(1..=300).contains(&self.standby_return_seconds) {
             return Err("standby_return_seconds is not 1 to 300".into());
         }
+        for name in &self.step_env {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            if name.is_empty() || !name.chars().all(word) {
+                return Err("step_env has an invalid name".into());
+            }
+            if OWN.contains(&name.as_str()) {
+                return Err(format!("step_env has {name}, which is never passed on"));
+            }
+        }
+        if let Some(dir) = &self.rustup_home
+            && !Path::new(dir).is_absolute()
+        {
+            return Err("rustup_home is not an absolute path".into());
+        }
         self.failed.check()?;
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
@@ -165,6 +200,57 @@ impl Figures {
     }
 }
 impl Figures {
+    /// The toolchain of the steps on this host, for those who ask the running service.
+    /// It names no path.
+    pub(crate) fn rustup_check(&self, own: impl Fn(&str) -> Option<String>) -> hgl_ai_kit::Check {
+        use hgl_ai_kit::Check;
+        const NAME: &str = "steps' rustup home";
+        if !self.step_env.iter().any(|name| name == RUSTUP_HOME) {
+            return Check::ok(NAME, "none, as step_env does not name RUSTUP_HOME");
+        }
+        let why = match self.taken_over(own) {
+            (_, Some(_)) => return Check::ok(NAME, "has toolchains"),
+            (taken, None) if taken.iter().any(|(name, _)| name == RUSTUP_HOME) => {
+                "has no toolchains directory that the tester can read"
+            }
+            _ => "none: a step that runs rustup's cargo finds no toolchain",
+        };
+        Check::warn(
+            NAME,
+            why,
+            "set rustup_home in [tester] of the host file, or RUSTUP_HOME of the service",
+        )
+    }
+    /// What a step takes over from the tester's environment, which `own` reads, and the
+    /// rustup home in it, which the step may then read.
+    pub(crate) fn taken_over(
+        &self,
+        own: impl Fn(&str) -> Option<String>,
+    ) -> (Vec<(String, String)>, Option<PathBuf>) {
+        let mut taken = Vec::new();
+        let mut readable = None;
+        for name in &self.step_env {
+            let set = own(name).filter(|v| !v.is_empty());
+            if name != RUSTUP_HOME {
+                taken.extend(set.map(|v| (name.clone(), v)));
+                continue;
+            }
+            let Some(mut dir) = set.or_else(|| self.rustup_home.clone()) else {
+                continue;
+            };
+            // cap takes no link. A directory without toolchains is no rustup home, and
+            // could be one that a test must not read.
+            if let Ok(real) = Path::new(&dir).canonicalize()
+                && real.join("toolchains").is_dir()
+                && let Some(text) = real.to_str()
+            {
+                dir = text.to_owned();
+                readable = Some(real);
+            }
+            taken.push((name.clone(), dir));
+        }
+        (taken, readable)
+    }
     pub(crate) fn step_artifacts(&self) -> crate::exec::ArtifactLimit {
         crate::exec::ArtifactLimit(match self.step_artifacts_mib {
             0 => u64::MAX,
@@ -181,6 +267,8 @@ impl std::fmt::Display for Figures {
             step_artifacts_mib: step,
             build_artifacts_gib: build,
             standby_return_seconds: standby,
+            step_env,
+            rustup_home,
             failed,
             peers,
         } = self;
@@ -189,12 +277,16 @@ impl std::fmt::Display for Figures {
             failed_lines: lines,
             failed_line_bytes: bytes,
         } = failed;
+        let step_env = step_env.join(",");
+        // Asked for over the hub, which gets no path of this host.
+        let rustup_home = rustup_home.as_ref().map_or("unset", |_| "set");
         write!(
             f,
             "artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build} \
-             standby_return_seconds={standby} failed_tests={tests} \
+             standby_return_seconds={standby} step_env={step_env} \
+             rustup_home={rustup_home} failed_tests={tests} \
              failed_lines={lines} failed_line_bytes={bytes}"
         )?;
         for (host, peer) in peers {
@@ -271,6 +363,77 @@ fn the_limits_and_waits_are_settings() {
         ("failed_line_bytes=4097", "failed_line_bytes"),
     ] {
         assert!(read(text).check().unwrap_err().starts_with(name), "{text}");
+    }
+}
+
+#[test]
+fn a_step_takes_over_only_the_variables_that_the_settings_name() {
+    let read = |text: &str| toml::from_str::<Figures>(text).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let real = root.join("rustup");
+    std::fs::create_dir_all(real.join("toolchains")).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real_text = real.to_str().unwrap();
+    let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    // The tester's own environment, with or without a rustup home.
+    let own = |rustup: Option<&Path>| {
+        let rustup = rustup.map(|p| p.to_str().unwrap().to_owned());
+        move |name: &str| match name {
+            "RUSTUP_HOME" => rustup.clone(),
+            "CARGO_HOME" | "HOME" | "OTHER" => Some(name.to_lowercase()),
+            _ => None,
+        }
+    };
+    let named = format!("rustup_home={real_text:?}");
+
+    let (taken, readable) = read("").taken_over(own(Some(&link)));
+    assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
+    assert_eq!(readable.as_ref(), Some(&real));
+    // The tester's own comes before the one of the settings.
+    let (taken, readable) = read(&named).taken_over(own(Some(&root)));
+    assert_eq!(taken, [pair("RUSTUP_HOME", root.to_str().unwrap())]);
+    assert_eq!(readable, None, "it has no toolchains");
+    for unset in [None, Some(Path::new(""))] {
+        let (taken, readable) = read(&named).taken_over(own(unset));
+        assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
+        assert_eq!(readable.as_ref(), Some(&real));
+        assert_eq!(read("").taken_over(own(unset)), (vec![], None));
+    }
+    let shown = |text: &str, rustup: Option<&Path>| {
+        let line = read(text).rustup_check(own(rustup)).line();
+        assert!(!line.contains(root.to_str().unwrap()), "{line}");
+        line
+    };
+    for (text, rustup, ok, says) in [
+        ("", Some(real.as_path()), true, "has toolchains"),
+        (named.as_str(), None, true, "has toolchains"),
+        ("", Some(root.as_path()), false, "no toolchains directory"),
+        ("", None, false, "finds no toolchain"),
+        ("step_env=[]", None, true, "does not name RUSTUP_HOME"),
+    ] {
+        let line = shown(text, rustup);
+        assert_eq!(line.starts_with("ok"), ok, "{line}");
+        assert!(line.contains(says), "{line}");
+    }
+    let list = read(&format!("step_env=['OTHER','ABSENT']\n{named}"));
+    list.check().unwrap();
+    let want = (vec![pair("OTHER", "other")], None);
+    assert_eq!(list.taken_over(own(Some(&real))), want);
+
+    let shown = list.to_string();
+    assert!(shown.contains(" step_env=OTHER,ABSENT rustup_home=set "));
+    assert!(!shown.contains(real_text), "{shown}");
+    for bad in [
+        "step_env=['HOME']",
+        "step_env=['XDG_CONFIG_HOME']",
+        "step_env=['A=B']",
+        "step_env=['']",
+        "rustup_home='.rustup'",
+    ] {
+        let why = read(bad).check().unwrap_err();
+        assert!(why.starts_with(bad.split('=').next().unwrap()), "{why}");
     }
 }
 

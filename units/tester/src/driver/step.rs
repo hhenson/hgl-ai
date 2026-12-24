@@ -259,7 +259,10 @@ impl StepContext<'_> {
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
-        let paths = [("TMPDIR".to_owned(), scratch.clone())];
+        let paths = [
+            ("TMPDIR".to_owned(), scratch.clone()),
+            ("HOME".to_owned(), crate::exec::step_home(&scratch)),
+        ];
         let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
         env.retain(|(key, _)| !reserved(key));
@@ -930,6 +933,7 @@ fn packed_completion(
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {
@@ -1898,6 +1902,7 @@ esac
         input_root: root.clone(),
         inputs: Default::default(),
         sdk: Default::default(),
+        rustup_home: None,
         states: Default::default(),
     };
     let opts = Options {
