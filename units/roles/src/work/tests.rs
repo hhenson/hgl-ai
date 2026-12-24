@@ -2547,9 +2547,14 @@ fn a_merge_begins_again_only_while_it_is_wanted_and_no_step_runs() {
     let merged = text();
     e.write("both.txt", "spoiled\n");
     let record = e.record();
-    for file in [None, Some("both.txt")] {
-        let why = e.trees.merge_again(&e.dir, file, || false).unwrap_err();
-        assert!(why.to_string().contains("nothing was changed"), "{why}");
+    // The command goes away during the last Git command before the first change.
+    let gone = e.root.join("gone");
+    for (file, last) in [(None, "write-tree"), (Some("both.txt"), "ls-tree")] {
+        e.at(last, &format!(": >'{}'\n", gone.display()));
+        let why = e.trees.merge_again(&e.dir, file, || !gone.exists());
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("the command that asked is gone"), "{why}");
+        std::fs::remove_file(&gone).unwrap();
         let step = WorkLock::take(&e.dir, Duration::ZERO).unwrap();
         let why = e.trees.merge_again(&e.dir, file, || true).unwrap_err();
         assert!(why.to_string().contains("held by another step"), "{why}");

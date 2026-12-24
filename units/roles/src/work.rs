@@ -2040,16 +2040,12 @@ impl Trees {
         let before = self
             .work_tree(src, &git_dir)
             .unwrap_or_else(|e| format!("not kept ({e})"));
-        if !wanted() {
-            return Err(TreeError::Invalid(
-                "the command that asked is gone, and nothing was changed".into(),
-            ));
-        }
         tracing::warn!(?file, %base, "merge-again: the files before it are tree {before}");
         if let Some(file) = file {
-            self.put_back(src, &tree, file)?;
+            self.put_back(src, &tree, file, wanted)?;
             return self.conflicts(src);
         }
+        still(wanted)?;
         self.undo_merge(dir, &mut rec)?;
         let not = match self.merge_locked(dir, &mut rec, &base, false) {
             Ok(Merged::Yes) => None,
@@ -2070,7 +2066,13 @@ impl Trees {
     }
 
     /// Write `file` as `tree` has it. The index keeps its unmerged entries.
-    fn put_back(&self, src: &Path, tree: &str, file: &str) -> Result<()> {
+    fn put_back(
+        &self,
+        src: &Path,
+        tree: &str,
+        file: &str,
+        wanted: impl Fn() -> bool,
+    ) -> Result<()> {
         let file = file.strip_prefix("./").unwrap_or(file);
         let listed = self.git.run_bytes_env(
             src,
@@ -2098,6 +2100,8 @@ impl Trees {
             )));
         }
         let source = format!("--source={tree}");
+        // Last of all: the checks before it run Git, and take their time.
+        still(wanted)?;
         self.git.run(
             src,
             args(&[
@@ -2664,6 +2668,16 @@ fn os_path(p: &[u8]) -> PathBuf {
     {
         PathBuf::from(String::from_utf8_lossy(p).into_owned())
     }
+}
+
+/// Asked right before the first change of a merge-again.
+fn still(wanted: impl Fn() -> bool) -> Result<()> {
+    if wanted() {
+        return Ok(());
+    }
+    Err(TreeError::Invalid(
+        "the command that asked is gone, and nothing was changed".into(),
+    ))
 }
 
 /// What Git would remove to write `file`, with all that it holds: a directory in its place,

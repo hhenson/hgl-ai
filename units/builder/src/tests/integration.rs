@@ -1247,13 +1247,13 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
 /// directory this build would replace ring and all that uses it, async-nats included,
 /// while another unit's doc tests read those files (hgl-ai#3474). `units/cli` also builds
 /// a program named `hgl-ai`, and there it would take this one's place (hgl-ai#3445).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn real_cap() -> String {
     real_program("cap", "hgl-ai")
 }
 
 /// The program `bin` of `units/<unit>` of this tree, built apart as the cap is.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn real_program(unit: &str, bin: &str) -> String {
     let test = std::env::current_exe().unwrap();
     let own = test.parent().unwrap().join(format!("real-{unit}"));
@@ -1721,7 +1721,7 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     let ran = |cargo| {
         let fetch = FetchChild {
             home: &home,
-            src: &src,
+            checkout: &src,
             layout: &layout,
             run: &run,
             rustup_home: None,
@@ -1740,6 +1740,142 @@ fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
     // The control: it is this grant that lets it run.
     let (without, text) = ran(None);
     assert_ne!(without.exit, Some(0), "{without:?}\n{text}");
+}
+
+/// hgl-ai#4609: a unit is a Cargo workspace of its own whose manifest names a package beside
+/// it. The dependency fetch reads the checkout that has both, and nothing beside that. On
+/// macOS the rest of the way to a build runs under its profiles too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
+    use crate::{
+        cap::Method,
+        exec::{
+            Executor,
+            local::{FetchChild, Local},
+        },
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let checkout = root.join("tree/src");
+    let put = |path: &str, text: &str| {
+        let path = checkout.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let package = "version = \"0.1.0\"\nedition = \"2024\"\n";
+    let library = format!("[package]\nname = \"near\"\n{package}");
+    put("near/Cargo.toml", &library);
+    put("near/src/lib.rs", "pub fn one() -> u8 { 1 }\n");
+    put(
+        "units/demo/Cargo.toml",
+        &format!(
+            "[workspace]\n[package]\nname = \"demo\"\n{package}\
+             [dependencies]\nnear = {{ path = \"../../near\" }}\n"
+        ),
+    );
+    put(
+        "units/demo/src/lib.rs",
+        "pub fn two() -> u8 { near::one() * 2 }\n",
+    );
+    put(
+        "units/demo/Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"near\",\n]\n\n[[package]]\nname = \"near\"\nversion = \"0.1.0\"\n",
+    );
+    put(".git/config", "secret");
+    put("near/.git", "secret");
+    fs::write(root.join("tree/beside"), "beside").unwrap();
+
+    let local = Local::new(
+        root.join("service"),
+        Default::default(),
+        crate::git::Git::isolated(&root.join("none")),
+    )
+    .require_seatbelt(cfg!(target_os = "macos"))
+    .recorded_with(Method::Rlimit)
+    .unwrap();
+    // As the service does before its first job: a lane can have a rustup home of its own.
+    local.take_over(&Default::default()).unwrap();
+    let layout = local.fetch_layout().unwrap();
+    let cap = real_cap();
+    fs::write(layout.root.join("real-cap"), &cap).unwrap();
+    put("real-cap", &cap);
+    let [build, tmp, logs] = ["build", "tmp", "logs"].map(|d| root.join("tree").join(d));
+    for dir in [&build, &tmp, &logs] {
+        fs::create_dir(dir).unwrap();
+    }
+    let ws = crate::exec::Workspace {
+        src: checkout.display().to_string(),
+        build: build.display().to_string(),
+        tmp: tmp.display().to_string(),
+        job: Some(root.join("tree").display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: true,
+    };
+    let cancel = Default::default();
+    let fetched = local.profiled_fetch(&ws, "units/demo", None, &[], &logs, &cancel);
+    let text = fs::read_to_string(logs.join("fetch-cargo-offline.log")).unwrap_or_default();
+    assert_eq!(fetched, Ok(Vec::new()), "{text}");
+
+    // What a child of the fetch can read, by the words that it prints.
+    let run = layout.root.join("runs/one");
+    fs::create_dir(&run).unwrap();
+    let read = |path: &Path| {
+        let mut cmd = Command::new("/bin/cat");
+        cmd.arg(path).current_dir(&run);
+        let log = logs.join("read.log");
+        let fetch = FetchChild {
+            home: &root.join("home"),
+            checkout: &checkout,
+            layout: &layout,
+            run: &run,
+            rustup_home: None,
+            cargo: None,
+        };
+        let ran = local.fetch_child(&fetch, &cmd, &log, &cancel);
+        assert_eq!(ran.error, None, "{path:?}");
+        (ran.exit == Some(0)).then(|| fs::read_to_string(&log).unwrap())
+    };
+    assert_eq!(read(&checkout.join("near/Cargo.toml")), Some(library));
+    assert_eq!(read(&root.join("tree/beside")), None);
+    // Linux has no rule that hides a part of a directory.
+    #[cfg(target_os = "macos")]
+    {
+        for git in [".git/config", "near/.git"] {
+            assert_eq!(read(&checkout.join(git)), None, "{git}");
+        }
+        let log = logs.join("cargo-preflight.log");
+        let why = local.gate_preflight(&ws, "units/demo", &log, &cancel);
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(why, None, "{text}");
+        assert!(!text.contains("error"), "{text}");
+        let indices = local.prepare_step_dirs(&ws, &[0]).unwrap();
+        let step = crate::exec::StepSpec {
+            cxx_seed: None,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: Some(crate::exec::step_tmp(&indices, 0)),
+            cargo: None,
+            name: "compile".into(),
+            script: "cargo build --locked --offline".into(),
+            cwd: "units/demo".into(),
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                build.join("target").display().to_string(),
+            )],
+            mem_bytes: 4 << 30,
+            time: std::time::Duration::from_secs(300),
+            address_limit: false,
+            macos_debug: false,
+        };
+        let log = logs.join("compile.log");
+        let ran = local.run_step(&ws, &step, &log, &cancel);
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(ran.exit, Some(0), "{ran:?}\n{text}");
+    }
 }
 
 /// The version check starts the real `rustc` of a plain Rust, which loads its libraries
