@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PULLS: &str = "evt.forge.pr";
 const LANDED: &str = "evt.lander.landed";
@@ -65,6 +65,9 @@ pub(crate) fn is_followed(file: &Value, repo: &str) -> bool {
     file["github"]["gate"][repo]["followed"] == true
 }
 
+/// Units, each with the step of `main` that is its version.
+type Versions = BTreeMap<String, String>;
+
 /// How far the merges of a repository are recorded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Cursor {
@@ -77,6 +80,31 @@ struct Cursor {
     /// merge brought are named there.
     #[serde(default)]
     named: Vec<String>,
+    /// The last version of each unit that a landing in the present EVT names. Forge can
+    /// tell late of a merge whose steps a later one has covered (hgl-ai#4683).
+    #[serde(default)]
+    versions: Versions,
+}
+
+/// A merge that is stated.
+struct Recorded {
+    /// The `main` that it left.
+    main: String,
+    /// It was not stated before.
+    new: bool,
+    /// What its landing names, as far as the cursor has to learn it.
+    versions: Versions,
+}
+
+impl Recorded {
+    fn new(main: &str, new: bool, versions: Versions) -> Self {
+        let main = main.into();
+        Self {
+            main,
+            new,
+            versions,
+        }
+    }
 }
 
 impl Cursor {
@@ -87,6 +115,7 @@ impl Cursor {
             through: 0,
             mains: Vec::new(),
             named: Vec::new(),
+            versions: Versions::new(),
         }
     }
 
@@ -95,6 +124,7 @@ impl Cursor {
         if self.made != made {
             (self.made, self.through) = (made, 0);
             self.named.clear();
+            self.versions.clear();
         }
     }
 }
@@ -405,12 +435,13 @@ pub(crate) async fn look(
         match step {
             EventStep::Event(m) if is_merge(&m, repo) && !skips.has(&m.env.id) => {
                 let recorded = record(hub, remotes, file, &m, &cursor, by).await;
-                let (main, new) = recorded.map_err(|e| waits(&m, repo, e))?;
-                keep(&mut cursor.mains, &main);
-                keep(&mut cursor.named, &main);
+                let done = recorded.map_err(|e| waits(&m, repo, e))?;
+                keep(&mut cursor.mains, &done.main);
+                keep(&mut cursor.named, &done.main);
+                cursor.versions.extend(done.versions);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
-                if by == By::Owner && new {
+                if by == By::Owner && done.new {
                     return Ok(place.seq < tail.seq);
                 }
             }
@@ -457,8 +488,7 @@ fn is_merge(m: &Message, repo: &str) -> bool {
 }
 
 /// State one merge, unless it is stated or, on a served repository, this lander's.
-/// Returns the `main` that it left, and whether it was not stated before.
-/// `cursor` has `main` after each of the merges recorded before it.
+/// `cursor` has `main` after each of the merges recorded before it, and what they named.
 async fn record(
     hub: &dyn Hub,
     remotes: &Remotes,
@@ -466,7 +496,7 @@ async fn record(
     m: &Message,
     cursor: &Cursor,
     by: By,
-) -> Result<(String, bool)> {
+) -> Result<Recorded> {
     let about = m.env.about.as_ref().context("missing merge target")?;
     let repo = about.repo.as_deref().context("missing repository")?;
     let pr = about.pr.context("missing pull request")?;
@@ -475,7 +505,8 @@ async fn record(
     let (merge, main) = (sha("merge_commit")?, sha("resulting_main")?);
     let id = landed_id(repo, pr, merge);
     if stated(hub, &id, merge).await? {
-        return Ok((main.into(), false));
+        let versions = named_by(hub, remotes, cursor, &id).await?;
+        return Ok(Recorded::new(main, false, versions));
     }
     let way = match by {
         By::Followed => ": serve the repository again until it is",
@@ -507,7 +538,7 @@ async fn record(
         let Some(mut body) = brought(hub, ws, repo, (pr, head), merge, &lands).await? else {
             // Its own event is gone from EVT, or an operator set the attempt aside as missed.
             tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
-            return Ok((main.into(), true));
+            return Ok(Recorded::new(main, true, Versions::new()));
         };
         body["merge"] = json!({
             "merge_commit": merge,
@@ -515,25 +546,29 @@ async fn record(
             "previous_main": land.base
         });
         state(hub, m, id, body).await?;
-        return Ok((main.into(), true));
+        return Ok(Recorded::new(main, true, Versions::new()));
     }
     // A reader takes the last landing stated for the present `main`. This one can
     // be stated after others that came later, so it names `main` as it is now.
     let shown = now.as_str();
     let (base, previous) = before(ws, main, head, &cursor.mains).await?;
     // Of a stack that came in one merge, the first one recorded names the units.
-    let mut units = match cursor.named.iter().any(|known| known == main) {
-        true => Vec::new(),
-        false => touched(ws, file, repo, (base.as_str(), main), shown).await?,
+    let mut steps = match cursor.named.iter().any(|known| known == main) {
+        true => Versions::new(),
+        false => stepped(ws, (base.as_str(), main), &["units/".into()]).await?,
     };
+    // A later merge that Forge told of first can have covered these steps.
+    steps.retain(|unit, step| cursor.versions.get(unit) != Some(&*step));
+    let mut units = gated(ws, file, repo, (main, shown), &steps).await?;
     // Two landings of one version of a unit are more than deploy can tell apart, so the
     // landing of a later step names it: that one reads its steps in the same way.
     let dirs = units.iter().map(|unit| format!("units/{}/", unit.unit));
     let dirs: Vec<_> = dirs.collect();
     if !dirs.is_empty() {
         let later = stepped(ws, (main, shown), &dirs).await?;
-        units.retain(|unit| !later.contains(&unit.unit));
+        units.retain(|unit| !later.contains_key(&unit.unit));
     }
+    steps.retain(|unit, _| units.iter().any(|named| named.unit == *unit));
     let mut body = json!({
         "merge": {"merge_commit": merge, "resulting_main": shown},
         "units": units,
@@ -543,7 +578,7 @@ async fn record(
         body["merge"]["previous_main"] = json!(base);
     }
     state(hub, m, id, body).await?;
-    Ok((main.into(), true))
+    Ok(Recorded::new(main, true, steps))
 }
 
 /// The mark of another pull request that Forge names this lander's merge for. One whose
@@ -623,42 +658,103 @@ async fn state(hub: &dyn Hub, m: &Message, id: String, body: Value) -> Result<()
     Ok(())
 }
 
+/// The units that one step of `main` changes, against its first parent.
+async fn changed(ws: &GitWorkspace, step: &str) -> Result<BTreeSet<String>> {
+    let parents = ws.parents_of(step).await?;
+    Ok(match parents.first() {
+        Some(first) => plan::units(&paths(ws, first, step).await?),
+        None => BTreeSet::new(),
+    })
+}
+
 /// The units that the steps of `main` from `base` to `main` change, of the steps that
-/// touch `dirs`. The builder takes the version of a unit from these steps too. Each is
-/// read by itself: one that puts a unit back as it was is a new version of it, and a
-/// refresh of the kit names no unit, whatever came with it.
+/// touch `dirs`, each at the last one that does. That is the builder's version of the
+/// unit: one that puts a unit back as it was is a new version of it.
 async fn stepped(
     ws: &GitWorkspace,
     (base, main): (&str, &str),
     dirs: &[String],
-) -> Result<BTreeSet<String>> {
+) -> Result<Versions> {
     let range = format!("{base}..{main}");
     let mut args = vec!["rev-list", "--first-parent", &range, "--"];
     args.extend(dirs.iter().map(String::as_str));
     let steps = ws.run_checked(&args, None, None).await?;
-    let mut units = BTreeSet::new();
+    let mut units = Versions::new();
     for step in steps.lines() {
-        let parents = ws.parents_of(step).await?;
-        let Some(first) = parents.first() else {
-            continue;
-        };
-        units.extend(plan::units(&paths(ws, first, step).await?));
+        for unit in changed(ws, step).await? {
+            units.entry(unit).or_insert_with(|| step.into());
+        }
     }
     Ok(units)
 }
 
-/// The units that a step from `base` to `main` changed, each with its gate's platforms as
-/// the tree of `shown` has them: `main`, or a later one.
-/// No gate of this lander has judged their manifests. One that the landed event cannot
-/// name does not hold up the others.
+/// The versions that the recorded landing `id` named, where `cursor` lacks them: its
+/// place was not saved, or the cursor began anew.
+async fn named_by(hub: &dyn Hub, remotes: &Remotes, cursor: &Cursor, id: &str) -> Result<Versions> {
+    let mut versions = Versions::new();
+    let landed = hub.fetch(id).await?.context("lost landing")?;
+    let marks = [By::Followed.mark(), By::Owner.mark()];
+    let units = landed.body["units"].as_array().into_iter().flatten();
+    let units: Vec<_> = units.filter_map(|row| row["unit"].as_str()).collect();
+    // This lander's own landing is one step, and names a unit of that step alone.
+    if units.is_empty() || !marks.iter().any(|mark| landed.body["mark"] == *mark) {
+        return Ok(versions);
+    }
+    let main = landed.body["merge"]["resulting_main"].as_str();
+    let (main, ws) = (main.context("missing main")?, &remotes.ws);
+    if !ws.commit_exists(main).await? {
+        ws.fetch_ref_history(&remotes.forge, MAIN, "refs/hgl/main")
+            .await?;
+        if !ws.commit_exists(main).await? {
+            // `main` was rewritten, and no merge on it has this version.
+            return Ok(versions);
+        }
+    }
+    for unit in units {
+        let dir = format!("units/{unit}/");
+        let args = ["rev-list", "--first-parent", main, "--", &dir];
+        let steps = ws.run_checked(&args, None, None).await?;
+        for step in steps.lines() {
+            if !changed(ws, step).await?.contains(unit) {
+                continue;
+            }
+            // Forge can tell again of a merge from before the last one that named it.
+            let older = match cursor.versions.get(unit) {
+                Some(known) => ws.is_ancestor(step, known).await?,
+                None => false,
+            };
+            if !older {
+                versions.insert(unit.into(), step.into());
+            }
+            break;
+        }
+    }
+    Ok(versions)
+}
+
+/// The units that a step from `base` to `main` changed, each with its gate's platforms.
 pub(crate) async fn touched(
     ws: &GitWorkspace,
     file: &Value,
     repo: &str,
     (base, main): (&str, &str),
-    shown: &str,
 ) -> Result<Vec<GateUnit>> {
-    let units = stepped(ws, (base, main), &["units/".into()]).await?;
+    let steps = stepped(ws, (base, main), &["units/".into()]).await?;
+    gated(ws, file, repo, (main, main), &steps).await
+}
+
+/// These units of the merge that left `main`, each with its gate's platforms as the tree
+/// of `shown` has them: `main`, or a later one.
+/// No gate of this lander has judged their manifests. One that the landed event cannot
+/// name does not hold up the others.
+async fn gated(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    (main, shown): (&str, &str),
+    steps: &Versions,
+) -> Result<Vec<GateUnit>> {
+    let units = steps.keys().cloned().collect();
     let mut units = required::touched(ws, file, repo, shown, units).await?;
     units.retain(|unit| {
         let body = json!({
