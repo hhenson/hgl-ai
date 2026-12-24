@@ -195,13 +195,18 @@ impl<'a> Control<'a> {
         };
         let answer = self.step(bridge.ask(prepared)).await;
         self.bridge = Some(bridge);
-        // An end that came before the answer applies before a launch.
+        self.heard();
+        answer
+    }
+
+    /// Take in the lines that are here: an end that came during a step which then finished
+    /// applies before a launch.
+    pub fn heard(&mut self) {
         while let Ok(line) = self.replies.try_recv() {
             if let Some(reason) = self.apply(&line) {
                 self.ended.get_or_insert(reason);
             }
         }
-        answer
     }
 
     /// Wait for the model's run, and warn at its soft limits.

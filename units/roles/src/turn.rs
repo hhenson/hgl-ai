@@ -714,7 +714,7 @@ async fn run_held(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let mut ck = Checkout::lock_primary(made, j)?;
-    ck.trees.git.stop = control.stop.clone();
+    ck.trees.git.under(control.stop.clone());
     if let Some(review) = &j.review {
         return review_turn(env, j, review, &ck, idle, out, control).await;
     }

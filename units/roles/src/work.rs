@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::child::Stop;
-use crate::limits::{CHECKOUT_GIT, CHECKOUT_GIT_RETRY, Limits};
+use crate::limits::{CHECKOUT_GIT, CHECKOUT_GIT_RETRY, DIAGNOSTIC_BYTES, Limits};
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -681,6 +681,12 @@ fn added_lines(diff: &str) -> (Vec<(usize, u64, &str)>, usize) {
 }
 
 impl Trees {
+    /// What git said of a failure, as one line for a message.
+    pub(crate) fn diagnostic(&self, text: &str) -> String {
+        let most = Limits::read(&self.git.stop.env).count(&DIAGNOSTIC_BYTES);
+        single_line(text.trim(), most as usize)
+    }
+
     /// Record the turn's stamp before the agent starts (assist and bridge modes), and return
     /// the record: its `held` opens the prompt.
     pub fn work_begin(&self, dir: &Path, stamp: Stamp) -> Result<WorkRecord> {
@@ -1314,7 +1320,7 @@ impl Trees {
             if self.rev(src, format!("refs/heads/{local}"))? == j.parent {
                 return Err(TreeError::Invalid(format!(
                     "the branch could not be moved ({}); the journal is kept",
-                    single_line(moved.stderr.trim(), 300)
+                    self.diagnostic(&moved.stderr)
                 )));
             }
             return Ok(Err(format!(
@@ -1718,7 +1724,7 @@ impl Trees {
             code => Err(TreeError::Git {
                 args: "merge-base --is-ancestor".into(),
                 code,
-                stderr: single_line(out.stderr.trim(), 300),
+                stderr: self.diagnostic(&out.stderr),
             }),
         }
     }
@@ -1949,7 +1955,7 @@ impl Trees {
             return Err(TreeError::Git {
                 args: "merge-tree".into(),
                 code: out.code,
-                stderr: single_line(why.unwrap_or("no tree").trim(), 300),
+                stderr: self.diagnostic(why.unwrap_or("no tree")),
             });
         }
         let added = self.git.run_bytes_env(
@@ -2079,7 +2085,7 @@ impl Trees {
         let lost = match self.in_the_way(src, &head, base) {
             Ok(lost) if lost.is_empty() => None,
             Ok(lost) => Some(format!("it would overwrite ignored local files: {lost}")),
-            Err(e) => Some(single_line(&e.to_string(), 300)),
+            Err(e) => Some(self.diagnostic(&e.to_string())),
         };
         if let Some(why) = lost {
             return Ok(Merged::No(why));
@@ -2107,7 +2113,7 @@ impl Trees {
         )?;
         let not = if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
             let why = out.stderr.lines().find(|l| !l.trim().is_empty());
-            Merged::No(single_line(why.unwrap_or("git merge failed").trim(), 300))
+            Merged::No(self.diagnostic(why.unwrap_or("git merge failed")))
         } else {
             let conflicts = self.conflicts(src)?;
             if clean && !conflicts.is_empty() {
@@ -2444,7 +2450,7 @@ impl Trees {
         Ok(Err(Refused::Push {
             local: head.to_string(),
             remote: now,
-            why: single_line(why.trim(), 300),
+            why: self.diagnostic(why),
         }))
     }
 
@@ -2481,7 +2487,7 @@ impl Trees {
         let pushed = self
             .origin_head(file, branch)
             .await
-            .map_err(|e| single_line(&e.to_string(), 300));
+            .map_err(|e| self.diagnostic(&e.to_string()));
         let record = read_work(dir)?;
         let status = self.changed(&src, &record.behind)?;
         let mut changed = Named::default();

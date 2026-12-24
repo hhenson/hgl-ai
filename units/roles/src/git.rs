@@ -4,7 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Result, TreeError, child::Stop};
+use crate::{
+    Env, Result, TreeError,
+    child::Stop,
+    limits::{GIT_BUSY_TRIES, Limits},
+};
 
 /// How to run `git`: the program and extra environment (tests isolate the user's config).
 #[derive(Debug, Clone)]
@@ -13,6 +17,14 @@ pub struct Git {
     pub(crate) script: Option<crate::scripted::Script>,
     pub program: PathBuf,
     pub env: Vec<(OsString, OsString)>,
+    /// Names the host file with the settings.
+    pub(crate) host: Stop,
+}
+
+/// Whether a program that was busy once more is started again.
+fn try_again(tries: &mut u64, host: &Stop) -> bool {
+    *tries += 1;
+    *tries < Limits::read(&host.env).count(&GIT_BUSY_TRIES)
 }
 
 impl Default for Git {
@@ -22,6 +34,7 @@ impl Default for Git {
             script: None,
             program: PathBuf::from("git"),
             env: Vec::new(),
+            host: Stop::new(&Env::new()),
         }
     }
 }
@@ -60,6 +73,7 @@ impl Git {
                 ),
                 ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ],
+            host: Stop::new(&Env::new()),
         }
     }
 
@@ -101,21 +115,19 @@ impl Git {
         // opened for writing again by another process between its write and its first
         // exec). Nothing ran, so retrying is side-effect-free; a program that stays
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
-        let mut busy = None;
-        for _ in 0..200 {
+        let mut tries = 0;
+        loop {
             match self.command(cwd, &args, env).output() {
                 Ok(out) => return Ok(out),
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    busy = Some(e);
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && try_again(&mut tries, &self.host) =>
+                {
                     std::thread::yield_now();
                 }
                 Err(e) => return Err(TreeError::io(&self.program, e)),
             }
         }
-        Err(TreeError::io(
-            &self.program,
-            busy.expect("busy after 200 attempts"),
-        ))
     }
 
     fn command(&self, cwd: &Path, args: &[OsString], env: &[(&str, &OsStr)]) -> Command {
@@ -156,8 +168,10 @@ impl Git {
             match crate::child::output(&mut cmd, stop, Some(&crate::limits::FORGE_ANSWER)).await {
                 Ok(Ok(out)) => return Ok(out),
                 Ok(Err(why)) => return Err(failed(args, None, &why)),
-                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
-                    tries += 1;
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && try_again(&mut tries, stop) =>
+                {
                     tokio::task::yield_now().await;
                 }
                 Err(e) => return Err(TreeError::io(&self.program, e)),
@@ -258,6 +272,12 @@ pub(crate) struct TreeGit {
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
 
 impl TreeGit {
+    /// Run under the turn's `stop`, with the settings of its host.
+    pub(crate) fn under(&mut self, stop: Stop) {
+        self.git.host = stop.clone();
+        self.stop = stop;
+    }
+
     pub(crate) fn checkout_git_dir(&self, cwd: &Path) -> Result<Option<PathBuf>> {
         let dotgit = cwd.join(".git");
         let dir = if dotgit.is_dir() {

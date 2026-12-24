@@ -469,15 +469,22 @@ pub async fn launch(
 ) -> Result<()> {
     let j = handler.job;
     let copy = j.copy();
-    let where_ = request(
-        env,
-        &format!("seat-{}", j.binding.runtime),
-        &["where"],
-        &json!({"account":j.binding.account,"binding":copy}),
-        &Stop::new(env),
-    )
-    .await?;
-    let mut session = path(&where_)?;
+    let stop = control.stop.clone();
+    let where_ = control
+        .step(request(
+            env,
+            &format!("seat-{}", j.binding.runtime),
+            &["where"],
+            &json!({"account":j.binding.account,"binding":copy}),
+            &stop,
+        ))
+        .await;
+    control.heard();
+    if let Some((why, ending)) = control.ended() {
+        run.ending = Some(ending);
+        bail!("{why}");
+    }
+    let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
     if !j.writes() {
