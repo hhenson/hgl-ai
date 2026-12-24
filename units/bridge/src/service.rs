@@ -302,20 +302,26 @@ impl Bridge {
         }
         Ok(())
     }
-    async fn drain(&mut self, current: bool) -> Result<()> {
-        let bus = self.bus.waiting();
-        let host = &self.opts.host;
-        let mut changed = false;
-        // A seat that its document holds runs nothing, and keeps no host from its
-        // restart. The document is there after it.
+
+    /// Whether no seat is still to be taken or retired, but for those that their
+    /// documents hold. Such a seat runs nothing, and keeps no host from its restart:
+    /// the document is there after it.
+    fn settled_but_unread(&self) -> bool {
         let unread = |name: &str| {
             self.state.unread.contains_key(name)
                 || self.bound.get(name).is_some_and(|b| b.unread.is_some())
         };
         let mut retiring = self.state.retiring_docs.iter();
-        let settled = self.astray.iter().all(|name| unread(name))
+        self.astray.iter().all(|name| unread(name))
             && self.state.unavailable.iter().all(|s| unread(&s.name))
-            && retiring.all(|key| unread(seat::name_of(key)));
+            && retiring.all(|key| unread(seat::name_of(key)))
+    }
+
+    async fn drain(&mut self, current: bool) -> Result<()> {
+        let bus = self.bus.waiting();
+        let host = &self.opts.host;
+        let mut changed = false;
+        let settled = self.settled_but_unread();
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
                 if !self
