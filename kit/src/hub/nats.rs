@@ -176,8 +176,33 @@ struct Ids {
     made: Option<time::OffsetDateTime>,
     /// Every message through this sequence has been read.
     through: u64,
-    /// The first place of each id.
-    first: HashMap<String, u64>,
+    /// The stream's first sequence, below which no place is kept.
+    from: u64,
+    /// The first and the last place of each id.
+    places: HashMap<String, (u64, u64)>,
+}
+
+impl Ids {
+    fn first(&self, id: &str) -> Option<u64> {
+        self.places.get(id).map(|p| p.0)
+    }
+
+    fn add(&mut self, id: Option<&str>, seq: u64) {
+        if let Some(id) = id {
+            let place = self.places.entry(id.to_owned()).or_insert((seq, seq));
+            place.1 = seq;
+        }
+        self.through = seq;
+    }
+
+    /// Drop the ids whose messages are all below `from`. One with a later message stays,
+    /// and [`NatsHub::find`] reads all again when it finds the first one gone.
+    fn drop_below(&mut self, from: u64) {
+        if self.from < from {
+            self.places.retain(|_, (_, last)| *last >= from);
+            self.from = from;
+        }
+    }
 }
 
 impl std::fmt::Debug for NatsHub {
@@ -752,7 +777,7 @@ impl NatsHub {
     async fn find(&self, stream: &str, id: &str) -> Result<Option<Message>> {
         let mut ids = self.ids[usize::from(stream == NOTES)].lock().await;
         // An id that is known has its first place, whatever came later.
-        if let Some(&seq) = ids.first.get(id) {
+        if let Some(seq) = ids.first(id) {
             if let Some(raw) = self.raw(stream, seq).await?
                 && msg_id(&raw.headers) == Some(id)
             {
@@ -762,7 +787,7 @@ impl NatsHub {
             *ids = Ids::default();
         }
         self.read_ids(stream, &mut ids).await?;
-        let Some(&seq) = ids.first.get(id) else {
+        let Some(seq) = ids.first(id) else {
             return Ok(None);
         };
         match self.raw(stream, seq).await? {
@@ -796,6 +821,8 @@ impl NatsHub {
     }
 
     /// Read the headers of `stream` that came after those in `ids`, through its last one.
+    /// The hub does not send a lost one again: the read fails there, and the next goes on
+    /// from it.
     async fn read_ids(&self, stream: &str, ids: &mut Ids) -> Result<()> {
         let info = self.conn.stream_info(stream).await?;
         let last = info.state.last_sequence;
@@ -805,6 +832,7 @@ impl NatsHub {
                 ..Ids::default()
             };
         }
+        ids.drop_below(info.state.first_sequence);
         // No reader where nothing is new: the hub keeps each one a while.
         if last == ids.through {
             return Ok(());
@@ -825,15 +853,25 @@ impl NatsHub {
             ids.through = last;
             return Ok(());
         }
-        self.read_to_end(&reader, stream, &format!("reading {stream}"), |m| {
-            let Ok(i) = m.info() else { return false };
-            if let Some(id) = m.headers.as_ref().and_then(msg_id) {
-                ids.first.entry(id.to_owned()).or_insert(i.stream_sequence);
+        let what = format!("reading {stream}");
+        let (mut read, mut lost) = (0, false);
+        self.read_to_end(&reader, stream, &what, |m| {
+            match m.info() {
+                Ok(i) if i.consumer_sequence == read + 1 => {
+                    read += 1;
+                    ids.add(m.headers.as_ref().and_then(msg_id), i.stream_sequence);
+                }
+                _ => lost = true,
             }
-            ids.through = i.stream_sequence;
-            false
+            lost
         })
-        .await
+        .await?;
+        match lost {
+            true => Err(self
+                .conn
+                .away(format!("{what}: a message after {} was lost", ids.through))),
+            false => Ok(()),
+        }
     }
 
     async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
@@ -2065,6 +2103,22 @@ impl Hub for NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn an_id_is_kept_while_the_stream_may_have_a_message_of_it() {
+        let mut ids = Ids::default();
+        for (seq, id) in [(1, "a"), (2, "b"), (3, "a"), (4, "c")] {
+            ids.add(Some(id), seq);
+        }
+        ids.add(None, 5);
+        assert_eq!((ids.first("a"), ids.through), (Some(1), 5));
+        ids.drop_below(3);
+        assert_eq!(ids.first("b"), None);
+        assert_eq!((ids.first("a"), ids.first("c")), (Some(1), Some(4)));
+        ids.drop_below(6);
+        assert!(ids.places.is_empty());
+        assert_eq!(ids.through, 5);
+    }
 
     #[cfg(feature = "integration")]
     #[tokio::test]

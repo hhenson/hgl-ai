@@ -75,7 +75,7 @@ test("a parked task waits for what its state says, with a worker or without", ()
 
 test("a task blocked by a clash with newer code says so, in the words that its state has", () => {
   // The coordinator's reason for its `escalate`, as unit state writes it.
-  const detail = "rules r7: merge conflict: the author is gone";
+  const detail = "rules r7: merge conflict: the implementor that wrote the change is not bound";
   const all = docs(task(1, { name: "WAITING", for: "owner", since: "20261223T100000Z", detail }));
   const [row] = model.tasks(all, STATUS, NOW).active;
   assert.deepEqual([row.step, row.detail, row.person], ["Waits for a person", detail, true]);

@@ -73,8 +73,9 @@ Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
-- `doc.state.task`: that a clash with newer code blocks a task (hgl-ai#4139). After an
-  `evt.lander.refused` of kind `CONFLICT`, `state.detail` has only its `failure`, `blocked`.
+- `doc.state.task`: that a clash with newer code blocks a task. Wanted of unit state: after
+  an `evt.lander.refused` of kind `CONFLICT`, `state.detail` with the event's `line`, which
+  names the clash. Now it has only the `failure`, `blocked`.
   The page names the clash only where the coordinator's reason, in `state.detail`, does.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
