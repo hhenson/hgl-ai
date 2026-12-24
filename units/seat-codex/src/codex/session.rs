@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, fchmod, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, mkdirat, openat,
+    renameat, statat, unlinkat,
 };
-use rustix::io::Errno;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::path::Arg;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -499,8 +500,9 @@ fn ended_dir(login: &Path) -> PathBuf {
 /// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
 const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
 /// Where `forget` makes a transcript whole before it is among the ended ones, each in
-/// `<binding's key>.<a new id>`: beside the bindings, where no turn can write.
-const ENDING: &str = ".ending";
+/// `<binding's key>.<a new id>`: beside the bindings, where no turn can write. One `forget`
+/// of a login at a time has the lock on it, so what is there is its own or was cut off.
+pub(super) const ENDING: &str = ".ending";
 
 /// Open a directory, and not through a link.
 const DIR: OFlags = OFlags::RDONLY
@@ -630,24 +632,28 @@ fn each_day(
 /// goes. A turn, or what it left running, can write in `home` at any time: each directory
 /// is held open and never reached through a link, and what is kept is a copy that nothing
 /// but the adaptor has open, checked as such. What is no rollout could be the sign-in.
-fn keep(sessions: &OwnedFd, home: &OwnedFd, b: &Binding, now: DateTime<Utc>) -> io::Result<()> {
+fn keep(
+    sessions: &OwnedFd,
+    ending: &OwnedFd,
+    home: &OwnedFd,
+    b: &Binding,
+    now: DateTime<Utc>,
+) -> io::Result<()> {
     let Some(rollouts) = turns_dir(home, "sessions")? else {
         return Ok(());
     };
-    let ending = own_dir(sessions, ENDING)?;
-    // Its own name: a second `forget` of this binding can remove it, and not fill it.
     let whole = format!("{}.{}", b.key(), uuid::Uuid::new_v4());
-    let to = own_dir(&ending, &whole)?;
+    let to = own_dir(ending, &whole)?;
     let kept = each_day(&rollouts, "", &mut |day, date| copy_day(day, date, &to)).and_then(|()| {
         if names(&to)?.is_empty() {
             return Ok(());
         }
         let ended = own_dir(sessions, ".ended")?;
         let name = format!("{}.{}", b.key(), now.format(ENDED));
-        Ok(renameat(&ending, &whole, &ended, name)?)
+        Ok(renameat(ending, &whole, &ended, name)?)
     });
     // Nothing is there any more where it was kept.
-    let cleared = remove(&ending, whole.as_str());
+    let cleared = remove(ending, whole.as_str());
     kept.and(cleared)
 }
 
@@ -686,16 +692,12 @@ fn copy_day(day: &OwnedFd, date: &str, to: &OwnedFd) -> io::Result<()> {
 }
 
 /// Remove what a `forget` of this binding left when it was cut off.
-fn clear_cut_off(sessions: &OwnedFd, b: &Binding) -> io::Result<()> {
-    let ending = match open_dir(sessions, ENDING) {
-        Err(Errno::NOENT) => return Ok(()),
-        ending => ending?,
-    };
+fn clear_cut_off(ending: &OwnedFd, b: &Binding) -> io::Result<()> {
     let key = b.key();
-    for name in names(&ending)? {
+    for name in names(ending)? {
         let of = name.to_str().ok().and_then(|n| n.rsplit_once('.'));
         if of.is_some_and(|(of, _)| of == key) {
-            remove(&ending, name.as_c_str())?;
+            remove(ending, name.as_c_str())?;
         }
     }
     Ok(())
@@ -759,6 +761,9 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
     }
     let sessions = open_dir(open_dir(CWD, login)?, "sessions")?;
     let key = b.key();
+    // Held to the end. After a wait, another `forget` can have done the work.
+    let ending = own_dir(&sessions, ENDING)?;
+    retry_on_intr(|| flock(&ending, FlockOperation::LockExclusive))?;
     // Usable again, before the tag in it is read.
     let Some(home) = turns_dir(&sessions, key.as_str())? else {
         return Ok(false);
@@ -776,9 +781,9 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
             .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
-    clear_cut_off(&sessions, b)?;
+    clear_cut_off(&ending, b)?;
     if kept {
-        keep(&sessions, &home, b, now)?;
+        keep(&sessions, &ending, &home, b, now)?;
     }
     remove(&sessions, key.as_str())?;
     Ok(true)
@@ -993,6 +998,68 @@ mod tests {
         assert_eq!(kept.read_dir().unwrap().count(), 1);
         let text = fs::read_to_string(kept.join(file.file_name().unwrap())).unwrap();
         assert_eq!(text, bundle("one"));
+    }
+
+    /// A second `forget` of a binding waits for the first, which has a transcript half made,
+    /// and then has nothing to do: it takes no file from what the first one published.
+    #[test]
+    fn a_second_forget_leaves_the_transcript_of_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let dir = prepare(login, &b).unwrap();
+        // The first one, by hand: it has the lock and its files.
+        let sessions = open_dir(CWD, login.join("sessions")).unwrap();
+        let ending = own_dir(&sessions, ENDING).unwrap();
+        flock(&ending, FlockOperation::LockExclusive).unwrap();
+        let making = login.join("sessions/.ending/worker.impl.demo.12.1.first");
+        private_dir(&making).unwrap();
+        fs::write(making.join("rollout"), "x").unwrap();
+        let kept = ended_dir(login).join("worker.impl.demo.12.1.20261223T000000000Z");
+        std::thread::scope(|s| {
+            let second = s.spawn(|| forget(login, &b, true, at(1)));
+            private_dir(&ended_dir(login)).unwrap();
+            fs::rename(&making, &kept).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+            drop(ending);
+            assert!(!second.join().unwrap().unwrap());
+        });
+        assert_eq!(fs::read_to_string(kept.join("rollout")).unwrap(), "x");
+        assert_eq!(ended_dir(login).read_dir().unwrap().count(), 1);
+    }
+
+    /// Two at once: one does the work, and its transcript stays.
+    #[test]
+    fn of_two_forgets_at_once_one_keeps_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        import(
+            login,
+            &b,
+            bundle("one").as_bytes(),
+            Level::Full,
+            "m",
+            "1",
+            "m",
+        )
+        .unwrap();
+        let start = std::sync::Barrier::new(2);
+        let done = std::thread::scope(|s| {
+            let run = |time| {
+                let (start, b) = (&start, &b);
+                s.spawn(move || {
+                    start.wait();
+                    forget(login, b, true, at(time)).unwrap()
+                })
+            };
+            [run(0), run(1)].map(|one| one.join().unwrap())
+        });
+        assert_eq!(done.iter().filter(|done| **done).count(), 1);
+        let ended: Vec<_> = ended_dir(login).read_dir().unwrap().collect();
+        assert_eq!(ended.len(), 1);
+        let kept = ended[0].as_ref().unwrap().path();
+        assert_eq!(kept.read_dir().unwrap().count(), 1);
     }
 
     /// What a turn left running still has the rollout open, and can put anything under any

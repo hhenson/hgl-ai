@@ -216,7 +216,8 @@ fn read_rollout(p: &Path, tail: u64) -> std::io::Result<Rollout> {
 }
 
 /// Files over `dir` and its subdirectories (symbolic links not followed), with each
-/// file's modification time.
+/// file's modification time. Not what `forget` still copies: it is in the binding too, or
+/// was cut off, and its time can be that of the copy.
 fn newest_tree(
     dir: &Path,
     keep: impl Fn(&str) -> bool,
@@ -234,7 +235,9 @@ fn newest_tree(
         for e in rd.flatten() {
             let Ok(t) = e.file_type() else { continue };
             if t.is_dir() {
-                todo.push(e.path());
+                if d != dir || e.file_name() != super::session::ENDING {
+                    todo.push(e.path());
+                }
             } else if t.is_file() && e.file_name().to_str().is_some_and(&keep) {
                 found.push((mtime(&e.path()), e.path()));
             }
@@ -561,6 +564,14 @@ mod tests {
                 .join("sessions")
                 .exists()
         );
+        assert_eq!(used(), 40.0);
+        // A `forget` that was cut off left more files than are read, all newer.
+        let left = login.join("sessions/.ending/worker.impl.demo.12.9.x");
+        std::fs::create_dir_all(&left).unwrap();
+        for n in 0..=ROLLOUTS_TRIED {
+            let name = format!("rollout-2026-11-27T09-00-00-c{n}.jsonl");
+            rollout(&left, &name, &[meta_line("acct-1")], "2026-11-30T00:00:00Z");
+        }
         assert_eq!(used(), 40.0);
         turn(3, 50.0, "2026-11-27T14:00:00Z");
         assert_eq!(used(), 50.0);
