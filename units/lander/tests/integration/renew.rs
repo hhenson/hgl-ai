@@ -370,18 +370,18 @@ async fn an_attempt_that_is_over_and_blocks_is_set_aside() -> Result<()> {
 /// The lander stops between its own write and the kit's record of the override.
 #[tokio::test]
 async fn a_repeated_override_records_all_that_was_set_aside() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     left_open(&fleet, &hub, false).await?;
     let open = attempt_of(&hub);
     let renewed = renew(&fleet)?;
     // No loop runs, so the only writes are those of the override.
-    let (_lander, running) = fleet.start(fleet.site()).await?;
-    let _ = futures::FutureExt::now_or_never(idle.notified());
+    let (_lander, mut running) = fleet.start(fleet.site()).await?;
     // The public queue is written with the lease, and again after the save.
     hub.cut(QUEUE, 1);
     let words = [("outcome", "missed")];
     let (reply, ()) = tokio::join!(aside(&fleet, "aside", &open, &words), async {
-        idle.notified().await;
+        // Put off, and the kit asks again.
+        running.wait(|s| s.deferred.len() == 1).await;
         assert_eq!(attempt_of(&hub), Value::Null);
         fleet.clock.advance(seconds(RETRY));
     });

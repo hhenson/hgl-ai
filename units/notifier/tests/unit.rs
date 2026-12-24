@@ -13,7 +13,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_notifier::{
     channel::Notify,
-    notify::{Error, Failure, Notification},
+    notify::{Error, Failure, Notification, Priority},
     sender::{Channels, Deliver},
     service,
     settings::{Live, Settings},
@@ -408,6 +408,201 @@ async fn a_fault_in_main_without_its_row_sends_nothing() {
         assert_eq!(fleet.item(id).await, None);
     }
     assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// The `ok` example `name` of a release that is out.
+fn release(name: &str) -> Value {
+    let path = format!("release/evt.release.published.v1.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+impl Fleet {
+    fn published(&self, event: &Value) -> hgl_ai_kit::Place {
+        let bytes = serde_json::to_vec(event).unwrap();
+        self.bus.inject("evt.release.published", bytes)
+    }
+}
+
+/// hgl-ai#4341: no row of the rules names a release here.
+#[tokio::test]
+async fn a_release_without_a_question_is_told_at_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet.published(&release("without-a-question"));
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent,
+        Notification {
+            title: "hgraph 0.9.42 is out\n\
+                    PyPI: hgraph: https://pypi.example/project/hgraph/0.9.42\n\
+                    Release page:"
+                .into(),
+            priority: Priority::Normal,
+            link: "https://github.example/hgraph/releases/0.9.42".into(),
+        }
+    );
+    assert_eq!(sent.headline(), "hgraph 0.9.42 is out");
+    let item = fleet
+        .settled("01JFX450100000000000000001", "sent", "")
+        .await;
+    assert_eq!(item["title"], sent.title);
+}
+
+#[tokio::test]
+async fn a_release_names_what_was_let_pass() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    // After the owner's yes, with a check set aside, and no links.
+    fleet.published(&release("at-the-owners-yes"));
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "hgraph 0.9.42 is out\nSet aside, not checked: check-pypi"
+    );
+    assert_eq!(sent.link, "https://console.example/");
+    // By an override, which states no repository and no version.
+    fleet.published(&release("v2-confirmed-by-override"));
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "Release 0123456789ab is out\n\
+         Let out by an override. Missing: integration on macos-arm64: not run"
+    );
+}
+
+#[tokio::test]
+async fn a_release_shows_headlines_up_to_the_limit_and_counts_the_rest() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut settings = settings();
+    settings.tuning.release_headlines = 2;
+    fleet.live = Arc::new(Live::fixed(settings));
+    let _up = fleet.start().await;
+    let mut event = release("published");
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "Release 2026.12.12 is out\nNew:\n- Add the rules unit"
+    );
+    let entry = event["body"]["manifest"]["entries"][0].clone();
+    let entries = ["One", "Two\nlines", "Three", "Four", "Five"].map(|title| {
+        let mut entry = entry.clone();
+        entry["title"] = json!(title);
+        entry
+    });
+    event["body"]["manifest"]["entries"] = json!(entries);
+    event["env"]["id"] = json!("release-2");
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "Release 2026.12.12 is out\nNew:\n- One\n- Two lines\nand 3 more"
+    );
+}
+
+/// An ntfy server refuses more than 4096 bytes, and the item would be tried for ever.
+#[tokio::test]
+async fn a_release_with_very_much_to_tell_fits_a_channel() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut settings = settings();
+    settings.tuning.release_headlines = 20;
+    settings.tuning.title_chars = 1000;
+    fleet.live = Arc::new(Live::fixed(settings));
+    let _up = fleet.start().await;
+    let mut event = release("without-a-question");
+    let page = event["body"]["links"][0]["url"].clone();
+    let commit = event["body"]["fork_commit"].clone();
+    // Four bytes for each character: the most that a cut part can have.
+    let long = "\u{1f600}".repeat(1000);
+    let url = format!("https://pypi.example/{}", "a".repeat(900));
+    let entry = json!({ "merge_commit": commit, "title": long });
+    let mut links = vec![json!({ "name": "Release page", "url": page })];
+    links.extend(vec![json!({ "name": long, "url": url }); 29]);
+    let body = &mut event["body"];
+    body["missing"] = json!(vec![long.clone(); 30]);
+    body["set_aside"] = json!(vec![json!({ "step": "check-pypi", "override": "o1" }); 30]);
+    body["manifest"] = json!({ "from_fork_commit": commit, "to_fork_commit": commit,
+        "entries": vec![entry; 30] });
+    body["links"] = json!(links);
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    let bytes = format!("{}\n{}\n", sent.title, sent.link).len();
+    assert!(bytes <= 4096, "{bytes}");
+    assert_eq!(sent.headline(), "hgraph 0.9.42 is out");
+    assert_eq!(json!(sent.link), page);
+    assert!(sent.title.ends_with("\nRelease page:"), "{}", sent.title);
+    for part in [
+        "Missing: ",
+        "aside, not checked: check-pypi; ",
+        "\n- ",
+        "\nand 29 more\n",
+    ] {
+        assert!(sent.title.contains(part), "{part}: {}", sent.title);
+    }
+}
+
+/// What is listed is counted beyond ten, and an address is whole or not there.
+#[tokio::test]
+async fn a_release_counts_what_it_does_not_list() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = release("without-a-question");
+    let steps: Vec<_> = (1..=12).map(|n| format!("step {n}")).collect();
+    event["body"]["missing"] = json!(steps);
+    let url = format!("https://github.example/{}", "a".repeat(1000));
+    event["body"]["links"][0]["url"] = json!(url);
+    fleet.published(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "hgraph 0.9.42 is out\n\
+         Let out by an override. Missing: step 1; step 2; step 3; step 4; step 5; step 6; \
+         step 7; step 8; step 9; step 10; and 2 more\n\
+         Links not shown: 1\n\
+         PyPI: hgraph:"
+    );
+    assert_eq!(sent.link, "https://pypi.example/project/hgraph/0.9.42");
+}
+
+/// The first attempt fails, so it is tried again; then neither the event given again nor
+/// a restart sends it once more.
+#[tokio::test]
+async fn a_release_is_tried_again_and_told_once() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    let event = release("without-a-question");
+    let id = "01JFX450100000000000000001";
+    fleet.published(&event);
+    let first = fleet.attempts.recv().await.unwrap();
+    fleet.settled(id, "unsent", "down").await;
+    let (level, detail) = fleet.check("delivery").await;
+    assert_eq!(level, Level::Warn);
+    assert!(
+        detail.contains("hgraph 0.9.42 is out (every notification"),
+        "{detail}"
+    );
+    // Its headline alone: health is one line for each check.
+    assert!(!detail.contains('\n'), "{detail}");
+    fleet.after(30);
+    assert_eq!(fleet.attempts.recv().await.unwrap(), first);
+    fleet.settled(id, "sent", "").await;
+    for restart in [false, true] {
+        if restart {
+            up.stop().await;
+            up = fleet.start().await;
+        }
+        let again = fleet.published(&event);
+        let status = up
+            .running
+            .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+            .await;
+        let last = status.handled.last().unwrap();
+        assert_eq!((last.1.as_str(), &last.2), (id, &Handled::Done));
+        fleet.check("delivery").await;
+        assert!(fleet.attempts.try_recv().is_err(), "told once");
+    }
+    let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
+    assert_eq!(items.unwrap(), [format!("doc.notifier.item.{id}")]);
 }
 
 /// v2's `an_undelivered_p1_is_kept_and_retried` and `disk_notifications_are_kept_until_

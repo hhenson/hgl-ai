@@ -11,33 +11,34 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact, is_news},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
+    journal::{Asked, Gate, GateUnit, Journal, Saved, Stuck, Works, left},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::{Aside, SET_ASIDE, SKIP_MERGE},
     plan::{self, State, Told},
-    queue::{LandAsk, NotNow, Withdrawal, public_key},
+    queue::{LandAsk, NotNow, Queue, public_key},
     redact::redact,
     required::Source,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, LINE, Standing, Unmet, blocked, gone, of_target, on, refused, way_past},
     unread::Mended,
-    visits::{self, Visits},
+    visits::{self, Pull, Visits},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
 use hgl_ai_kit::{
     Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
-    Place, Reply, Running, Service, State as Said, Time, Unit, WayOutcome, hub, way::Check,
+    Place, Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
+    way::Check,
 };
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, MutexGuard, Notify, mpsc, watch};
 
 mod merge;
 
@@ -204,6 +205,8 @@ pub struct Lander {
     /// The newest EVT place that this run knows of: of an own event, or of the
     /// tail that each attempt reads.
     tail: AtomicU64,
+    /// The overrides that were allowed and wait for the journal.
+    waiting: std::sync::Mutex<BTreeSet<String>>,
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
@@ -262,6 +265,20 @@ fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
 }
 
+/// Whether waiting can end this fault. A missing right or a document that
+/// cannot be read stays as it is.
+fn passes(e: &anyhow::Error) -> bool {
+    let hub = match e.downcast_ref::<LeaseError>() {
+        Some(LeaseError::Hub(hub)) => Some(hub),
+        Some(_) => return true,
+        None => e.downcast_ref::<HubError>(),
+    };
+    matches!(
+        hub,
+        Some(HubError::Unreachable { .. } | HubError::Conflict { .. })
+    )
+}
+
 /// A fault of this lander. It says nothing of the change, so the refusal is
 /// marked, and the asker asks again under a new id (#3407): the hub keeps the
 /// answer to this one.
@@ -282,6 +299,28 @@ fn no(e: &anyhow::Error) -> Reply {
 /// word of a person, and that is the way to admit a dropped head again.
 const DROPPED: &str = "an operator dropped this head: only the owner or the operator can ask for \
                        it again, until it is pushed anew";
+
+/// The answer to an ask that was saved. The public view can lag, so it names
+/// the entry (#3389).
+fn taken(queue: &Queue, entry: &str) -> Reply {
+    let mut value = json!({"request":entry});
+    if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
+        value["place"] = json!(i + 1);
+        value["of"] = json!(queue.asks().len());
+    }
+    let mut reply = Reply::accepted();
+    reply.value = Some(value);
+    reply
+}
+
+/// The answer to a `drop` or `set-aside` that was saved.
+fn dropped(ask: &LandAsk, after: Value) -> Changed {
+    Changed {
+        before: Some(json!(ask)),
+        after: Some(after),
+        ..Default::default()
+    }
+}
 
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
@@ -334,6 +373,7 @@ impl Lander {
             mended,
             leases: Default::default(),
             tail: AtomicU64::new(0),
+            waiting: Default::default(),
             counted: Default::default(),
         }))
     }
@@ -399,8 +439,32 @@ impl Lander {
         }
     }
 
-    /// The journal under its lease. A lander that stopped without letting go
-    /// is waited for once, to the end of its lease.
+    /// The slot with its journal. A lander that stopped without letting go is
+    /// waited for once, to the end of its lease. The slot is free meanwhile.
+    async fn open_slot<'a>(
+        &self,
+        r: &'a Repo,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<MutexGuard<'a, Slot>> {
+        let mut slot = r.slot.lock().await;
+        let taken = self.journal(&mut slot, repo, figures).await.map(|_| ());
+        match taken {
+            Ok(()) => return Ok(slot),
+            Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {}
+            Err(e) => return Err(e),
+        }
+        drop(slot);
+        if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
+            tracing::info!(repo, "waiting for the previous lease");
+            self.hub.clock().until(until).await;
+        }
+        let mut slot = r.slot.lock().await;
+        self.journal(&mut slot, repo, figures).await?;
+        Ok(slot)
+    }
+
+    /// The journal under its lease, which is taken if it is free.
     async fn journal<'a>(
         &self,
         slot: &'a mut Slot,
@@ -410,17 +474,7 @@ impl Lander {
         if slot.journal.is_none() {
             slot.fenced = false;
             let ttl = seconds(figures.lease_seconds);
-            let take = || Journal::acquire(self.hub.clone(), repo, &self.holder, ttl);
-            let taken = match take().await {
-                Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {
-                    if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
-                        tracing::info!(repo, "waiting for the previous lease");
-                        self.hub.clock().until(until).await;
-                    }
-                    take().await?
-                }
-                taken => taken?,
-            };
+            let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
             self.show_count(repo, &taken);
             slot.journal = Some(taken);
             slot.lease_seconds = figures.lease_seconds;
@@ -448,6 +502,40 @@ impl Lander {
         }
     }
 
+    /// [Self::take_ask]. An ask that comes again can be saved already, by a
+    /// lander that stopped before its reply. The hub keeps the answer, so none
+    /// is a refusal before the saved queue was read.
+    async fn answer_ask(&self, msg: &Message) -> Reply {
+        let e = match self.take_ask(msg).await {
+            Ok(reply) => return reply,
+            Err(e) => e,
+        };
+        let about = msg.env.about.as_ref();
+        let repo = about.and_then(|a| a.repo.as_deref());
+        let Some(repo) = repo.filter(|r| hub::is_repo(r)) else {
+            return no(&e);
+        };
+        loop {
+            match Journal::saved(self.hub.as_ref(), repo, Revision(0), msg).await {
+                Ok(Saved::Taken(queue, entry)) => {
+                    self.poke(Some(repo));
+                    return taken(&queue, &entry);
+                }
+                Ok(_) => return no(&e),
+                Err(unread) => {
+                    let why = redact(&unread.to_string());
+                    tracing::warn!(repo, id = %msg.env.id, %why, "the saved queue is unread");
+                    // Every other request waits behind this one.
+                    if !passes(&unread) {
+                        return no(&unread.context(NotNow("the lander cannot read its queue")));
+                    }
+                }
+            }
+            let retry = self.settings.current().figures.retry_seconds;
+            self.hub.clock().until(self.now() + seconds(retry)).await;
+        }
+    }
+
     async fn take_ask(&self, msg: &Message) -> Result<Reply> {
         let about = msg.env.about.as_ref().context("the ask names no target")?;
         let repo = about
@@ -467,22 +555,61 @@ impl Lander {
             "no landing settings for this repository"
         );
         ensure!(!follow::is_followed(&landing, repo), follow::REFUSED);
+        let named = about.issue.unwrap_or(pr);
+        let binds = |task: Option<u64>| match task.filter(|t| *t != named) {
+            Some(task) => {
+                anyhow::bail!("name the task of this pull request in about.issue: {task}")
+            }
+            None => Ok(()),
+        };
+        // The copy can be behind, so it alone refuses and ends nothing.
         let (task, made) = {
             let mut history = self.history.lock().await;
             (history.task_of(repo, pr).await, history.made())
         };
         let task = task.context(NotNow("the lander cannot read its evidence"))?;
-        if let Some(task) = task
-            && task != about.issue.unwrap_or(pr)
-        {
-            anyhow::bail!("name the task of this pull request in about.issue: {task}");
+        if binds(task).is_err() {
+            binds(self.task_now(repo, pr).await?)?;
         }
         let r = self.repo(repo);
-        let mut slot = r.slot.lock().await;
         let mut tries = 0;
+        // The last failed try, and the revision that its save was sent at.
+        let mut failed: Option<(Revision, anyhow::Error)> = None;
         loop {
-            let journal = self.journal(&mut slot, repo, &s.figures).await;
-            let journal = journal.context(NotNow("the lander cannot open its queue"))?;
+            let mut slot = match self.open_slot(&r, repo, &s.figures).await {
+                Ok(slot) => slot,
+                Err(e) => {
+                    let e = e.context(NotNow("the lander cannot open its queue"));
+                    let Some((sent, _)) = &failed else {
+                        return Err(e);
+                    };
+                    // The hub keeps the answer, so there is none while the ask
+                    // can be saved without this lander knowing.
+                    match Journal::saved(self.hub.as_ref(), repo, *sent, msg).await {
+                        Ok(Saved::Taken(queue, entry)) => {
+                            r.news.send_modify(|n| *n += 1);
+                            return Ok(taken(&queue, &entry));
+                        }
+                        Ok(Saved::No) => return Err(e),
+                        Err(e) if !passes(&e) => {
+                            return Err(e.context(NotNow("the lander cannot read its queue")));
+                        }
+                        Ok(Saved::Unknown) if !passes(&e) => return Err(e),
+                        Ok(Saved::Unknown) | Err(_) => {}
+                    }
+                    self.note(repo, Some(format!("ask {}: {e:#}", msg.env.id)));
+                    let again = self.now() + seconds(s.figures.retry_seconds);
+                    self.hub.clock().until(again).await;
+                    continue;
+                }
+            };
+            let journal = self.journal(&mut slot, repo, &s.figures).await?;
+            if tries > s.figures.lease_retries
+                && let Some((_, e)) = failed.take()
+                && journal.taken(msg).await?.is_none()
+            {
+                return Err(e);
+            }
             let result = async {
                 // Sent before its sender knew of the drop (#3384).
                 if msg.env.sender == "coordinator" && journal.taken(msg).await?.is_none() {
@@ -497,16 +624,19 @@ impl Lander {
                 // must not hold off the ask that names the right one.
                 let asks = journal.queue().asks();
                 let old = asks.iter().find(|a| a.pr == pr && !a.under_way).cloned();
-                if let (Some(old), Some(task)) = (old, task)
-                    && old.task() != task
-                {
-                    let end = End {
-                        failure: "blocked",
-                        kind: "BLOCKED",
-                    };
-                    let body = refused(&old, end, &wrong_task(task), None);
-                    let ended = journal.refuse(&old, body).await;
-                    ended.context(NotNow("the earlier ask is not ended yet"))?;
+                if let Some(old) = old.filter(|a| a.task() != named) {
+                    // Also where the copy has no task yet.
+                    let task = self.task_now(repo, pr).await?;
+                    binds(task)?;
+                    if task.is_some() {
+                        let end = End {
+                            failure: "blocked",
+                            kind: "BLOCKED",
+                        };
+                        let body = refused(&old, end, &wrong_task(named), None);
+                        let ended = journal.refuse(&old, body).await;
+                        ended.context(NotNow("the earlier ask is not ended yet"))?;
+                    }
                 }
                 journal.enqueue(msg, intake).await
             }
@@ -515,17 +645,8 @@ impl Lander {
             // publishes it. A refusal here would be about a queued ask.
             let e = match (journal.taken(msg).await, result) {
                 (Ok(Some(entry)), _) => {
-                    // The public view can lag, so the reply names the entry (#3389).
-                    let queue = journal.queue();
-                    let mut value = json!({"request":entry});
-                    if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
-                        value["place"] = json!(i + 1);
-                        value["of"] = json!(queue.asks().len());
-                    }
-                    let mut reply = Reply::accepted();
-                    reply.value = Some(value);
                     r.news.send_modify(|n| *n += 1);
-                    return Ok(reply);
+                    return Ok(taken(journal.queue(), &entry));
                 }
                 (Ok(None), Ok(())) => anyhow::bail!("no accepted ask"),
                 (_, Err(e)) | (Err(e), Ok(())) => e,
@@ -533,20 +654,42 @@ impl Lander {
             if !lease_lost(&e) {
                 return Err(e);
             }
+            failed = Some((journal.revision(), e));
             self.let_go(repo, &mut slot).await;
-            if tries >= s.figures.lease_retries {
-                return Err(e);
-            }
             tries += 1;
         }
+    }
+
+    /// The task that Forge names for this pull request, read to the EVT tail.
+    async fn task_now(&self, repo: &str, pr: u64) -> Result<Option<u64>> {
+        let same = self.same_evt().await;
+        same.context(NotNow("the evidence is not known to be of this EVT"))?;
+        let mut pull = Pull::default();
+        for m in &self.pulls(repo, pr).await? {
+            if let Some((name, new)) = Pull::of(m)
+                && name == (repo.to_owned(), pr)
+            {
+                pull.add(&new);
+            }
+        }
+        Ok(pull.task())
     }
 
     /// Whether the branch has left this head and come back since an EVT place.
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
+        let (repo, pr, _) = change;
+        let pulls = self.pulls(repo, pr).await?;
+        Ok(visits::came_back(pulls.iter(), change, after))
+    }
+
+    /// The facts of the copy that name this pull request, then each
+    /// `evt.forge.pr` after them up to the EVT tail.
+    async fn pulls(&self, repo: &str, pr: u64) -> Result<Vec<Message>> {
         let (mut facts, through) = {
             let mut history = self.history.lock().await;
-            let facts = history.of_pull(change.0, change.1).await?;
+            let facts = history.of_pull(repo, pr).await;
+            let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
             (facts, history.through())
         };
         let tail = self.hub.events_tail().await?;
@@ -560,63 +703,79 @@ impl Lander {
                 facts.push(*m);
             }
         }
-        Ok(visits::came_back(facts.iter(), change, after))
+        Ok(facts)
     }
 
-    /// The ways `drop` and `set-aside`.
-    async fn drop_(&self, req: &Message, ov: &Override) -> Result<Changed> {
+    /// The ways `drop` and `set-aside`. `None`: not known yet whether it was done.
+    /// The kit asks again and takes other messages meanwhile.
+    async fn drop_(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+        let id = &req.env.id;
+        let waited = self.waiting.lock().expect("overrides").remove(id);
         let s = self.settings.current();
-        let (_, repo) = permitted(&s, req, ov)?;
+        // One that this run allowed can be saved by now, whatever changed since.
+        if !waited && let Err(no) = permitted(&s, req, ov) {
+            // So can one that an earlier run or another instance allowed.
+            let Some(repo) = ov.item.repo.as_deref() else {
+                return Err(no);
+            };
+            return match Journal::dropped(self.hub.as_ref(), repo, id).await {
+                Ok(Some((ask, after))) => {
+                    self.poke(Some(repo));
+                    Ok(Some(dropped(&ask, after)))
+                }
+                Err(e) if lease_lost(&e) => Ok(None),
+                _ => Err(no),
+            };
+        }
+        let repo = ov.item.repo.as_deref().context("missing repository")?;
+        let later = |e: &anyhow::Error| {
+            self.note(repo, Some(format!("override {id}: {e:#}")));
+            self.waiting.lock().expect("overrides").insert(id.clone());
+        };
         let aside = match Aside::of(&ov.way, &ov.item)? {
-            Some(named) => Some((named, self.own_remotes(repo, &s, None).await?)),
             None => None,
+            Some(named) => match self.own_remotes(repo, &s, None).await {
+                Ok(remotes) => Some((named, remotes)),
+                // It can be saved by now, so this is no refusal.
+                Err(e) if waited => {
+                    later(&e);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            },
         };
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
+        let tried = async {
+            let journal = self.journal(&mut slot, repo, &s.figures).await?;
+            let tail = self.hub.stream_state("evt.>").await?;
+            let item = json!(ov.item);
+            if let Some((named, remotes)) = &aside {
+                let done = journal.set_aside(id, &item, &tail, remotes, named);
+                return done.await.map(Some);
+            }
+            let done = journal.drop_ask(id, &item, &tail).await?;
+            Ok(done.map(|(ask, action)| {
+                let after = left(&ask, action);
+                (ask, after)
+            }))
+        }
+        .await;
         // The kit records this answer for good, so give it only once the
         // journal says whether the entry was dropped.
-        let (ask, after) = loop {
-            let tried = async {
-                let journal = self.journal(&mut slot, repo, &s.figures).await?;
-                let tail = self.hub.stream_state("evt.>").await?;
-                let (by, item) = (&req.env.id, json!(ov.item));
-                if let Some((named, remotes)) = &aside {
-                    let done = journal.set_aside(by, &item, &tail, remotes, named);
-                    return done.await.map(Some);
-                }
-                let dropped = journal.drop_ask(by, &item, &tail).await?;
-                Ok(dropped.map(|(ask, action)| {
-                    // An unsettled push is settled first: landed, or dropped.
-                    let after = match action {
-                        Withdrawal::Removed => Value::Null,
-                        Withdrawal::Reconcile => json!({"dropping":ask.request}),
-                    };
-                    (ask, after)
-                }))
+        let (ask, after) = match tried {
+            Ok(done) => done.context("entry changed")?,
+            Err(e) if lease_lost(&e) => {
+                later(&e);
+                self.let_go(repo, &mut slot).await;
+                return Ok(None);
             }
-            .await;
-            match tried {
-                Ok(dropped) => break dropped.context("entry changed")?,
-                Err(e) if lease_lost(&e) => {
-                    self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
-                    self.let_go(repo, &mut slot).await;
-                    let figures = self.settings.current().figures;
-                    let clock = self.hub.clock();
-                    clock
-                        .until(self.now() + seconds(figures.retry_seconds))
-                        .await;
-                }
-                Err(e) => return Err(e),
-            }
+            Err(e) => return Err(e),
         };
         // The mark can have moved.
         slot.fenced &= aside.is_none();
         r.news.send_modify(|n| *n += 1);
-        Ok(Changed {
-            before: Some(json!(ask)),
-            after: Some(after),
-            ..Default::default()
-        })
+        Ok(Some(dropped(&ask, after)))
     }
 
     /// Remotes with a workspace of their own, beside the one of the loop: those `held`
@@ -794,18 +953,23 @@ impl Lander {
         let mut trouble = None;
         lane.stuck = None;
         let (asks, refusing, stated) = {
-            let mut slot = r.slot.lock().await;
-            // A changed lease length needs another lease.
-            if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
-                self.let_go(&lane.repo, &mut slot).await;
+            {
+                let mut slot = r.slot.lock().await;
+                // A changed lease length needs another lease.
+                if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
+                    self.let_go(&lane.repo, &mut slot).await;
+                }
             }
+            let mut slot = self.open_slot(&r, &lane.repo, &s.figures).await?;
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let show = |j: &Journal| self.show_count(&lane.repo, j);
-            let settled = match settle(journal, remotes, show).await {
-                Ok(()) => journal.state_refusal().await,
-                e => e,
-            };
+            let settled = settle(journal, remotes, show).await;
             self.show_count(&lane.repo, journal);
+            let unsettled = settled.is_err();
+            let stated = match settled {
+                Ok(()) => journal.state_refusal().await,
+                Err(e) => Err(e),
+            };
             let queue = journal.queue();
             let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
             lane.words = queue.asks().iter().filter_map(word).collect();
@@ -814,11 +978,11 @@ impl Lander {
             let all = queue.asks().iter().cloned().enumerate();
             let mut asks: Vec<_> = all.map(|(i, ask)| (ask, (i + 1, of))).collect();
             let refusing = journal.refusing().cloned();
-            match settled {
+            match stated {
                 Ok(()) => {}
                 // Its event cannot be stated. It is over all the same, and
                 // holds up no other ask. A push that is not settled does.
-                Err(e) if refusing.is_some() && !journal.outstanding() && !lease_lost(&e) => {
+                Err(e) if refusing.is_some() && !unsettled && !lease_lost(&e) => {
                     let said = refusing.as_ref().map(|ask| unstated(ask, &e));
                     let e = said.unwrap_or(e);
                     let is_over = |a: &mut (LandAsk, _)| Some(&a.0) == refusing.as_ref();
@@ -1191,10 +1355,12 @@ impl Lander {
                 judged.unproven(ask, place, why.map_or(UNPROVEN, String::as_str))?
             }
         };
-        // An end and a landing both rest on the whole record so far. The
-        // place of this status fixes how far that is.
-        let through = self.tell(ask, &said).await?;
-        lane.told.insert(ask.request.clone(), said);
+        if lane.told.get(&ask.request) != Some(&said) {
+            self.tell(ask, &said).await?;
+            lane.told.insert(ask.request.clone(), said);
+        }
+        // An end and a landing both rest on the whole record so far.
+        let through = self.newest().await?;
         if view.extend(self.hub.as_ref(), through).await? {
             // Saving that fact wakes this loop.
             return Ok(Next::Waits);
@@ -1225,16 +1391,23 @@ impl Lander {
         same
     }
 
-    /// The place of the status bounds what a judgement rests on. In an EVT
-    /// made again it would be a low one, with nothing left to read before it.
-    async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
+    /// The EVT tail bounds what a judgement rests on. In an EVT made again it
+    /// would be a low one, with nothing left to read before it.
+    async fn newest(&self) -> Result<u64> {
+        let place = self.hub.events_tail().await?.seq;
+        self.same_evt().await?;
+        self.tail.fetch_max(place, Ordering::Relaxed);
+        Ok(place)
+    }
+
+    async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<()> {
         let event = Draft::new("evt.lander.status", body.clone())
             .id(format!("status-{}", hub::new_id()))
             .about(ask.about());
         let place = self.hub.publish(event).await?.place.seq;
         self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
-        Ok(place)
+        Ok(())
     }
 
     /// Each ask waits for the same reason, before any of it is judged. Line 1 has
@@ -1479,7 +1652,13 @@ impl Lander {
                 };
                 let state = match gate.state(self.hub.as_ref(), platform).await {
                     Ok(state) => state,
-                    Err(e) if !many => return Err(e),
+                    Err(e) if !many => {
+                        // A gate that cannot be planned whole claims no turn.
+                        j.gating = false;
+                        j.open.clear();
+                        j.held = None;
+                        return Err(e);
+                    }
                     Err(e) => {
                         let e = of_target(unit, e);
                         if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) {
@@ -2040,10 +2219,7 @@ impl Unit for Front {
         if msg.env.kind != "req.lander.land" || msg.env.v != 1 {
             return Reply::refused("not a request of the lander");
         }
-        match self.0.take_ask(msg).await {
-            Ok(reply) => reply,
-            Err(e) => no(&e),
-        }
+        self.0.answer_ask(msg).await
     }
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
@@ -2055,7 +2231,7 @@ impl Unit for Front {
             };
         }
         match self.0.drop_(req, ov).await {
-            Ok(changed) => Some(WayOutcome::Done(changed)),
+            Ok(changed) => changed.map(WayOutcome::Done),
             Err(e) => refused(e.to_string()),
         }
     }
