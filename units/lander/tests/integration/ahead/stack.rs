@@ -42,6 +42,18 @@ async fn end(run: &Run, pr: u64, work: Work) -> Result<()> {
     answer_gate(builder.as_ref(), tester.as_ref(), work, m, id, &tree).await
 }
 
+/// The build of the newest gate of this pull request counts no more.
+async fn replace(run: &Run, pr: u64) -> Result<()> {
+    let builder = run.fleet.hub("builder");
+    let all = stated(&run.hub, GATE);
+    let m = all.iter().rfind(|m| m.body["issue"] == pr).unwrap();
+    let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
+    let mut doc = builder.doc_get(&key).await?.unwrap();
+    doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
+    builder.doc_update(&key, doc.value, doc.revision).await?;
+    Ok(())
+}
+
 async fn leaves(run: &Run, pr: u64) -> Result<()> {
     let head = run.fleet.on(&format!("refs/pull/{pr}/head")).await?;
     let item = json!({"repo":"demo","pr":pr,"head":head,"at":1,"id":format!("land-{pr}")});
@@ -311,13 +323,7 @@ async fn nothing_new_is_asked_for_past_a_figure_that_fell() -> Result<()> {
     run.until_or_refused(|hub| says(hub, 36, "passed on top of #34, #35"))
         .await?;
     figures(&run.fleet, 6, 1)?;
-    let builder = run.fleet.hub("builder");
-    let all = stated(&run.hub, GATE);
-    let m = all.iter().rfind(|m| m.body["issue"] == 36).unwrap();
-    let key = format!("doc.builder.build.{}", m.body["id"].as_str().unwrap());
-    let mut doc = builder.doc_get(&key).await?.unwrap();
-    doc.value["replaced"] = json!({"by":"20261220-070100-ab0009"});
-    builder.doc_update(&key, doc.value, doc.revision).await?;
+    replace(&run, 36).await?;
     let deep = "stand on 2 changes (#34, #35), and figures.stack_ahead is 1";
     run.until_or_refused(|hub| says(hub, 36, deep)).await?;
     assert_eq!(asked_for(&run.hub), [34, 35, 36]);
@@ -328,18 +334,92 @@ async fn nothing_new_is_asked_for_past_a_figure_that_fell() -> Result<()> {
     Ok(())
 }
 
+/// The moves of the staged bases and their fence that reached the forge, one row a push.
+/// Each move is its old commit, its new one and the ref.
+fn moved(run: &Run) -> Vec<Vec<[String; 3]>> {
+    let file = run.fleet.rig.primary.path().join("hooks/ahead");
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let words = |line: &str| -> Vec<String> { line.split(' ').skip(1).map(String::from).collect() };
+    let row = |line| {
+        let words = words(line);
+        let moves = words.chunks_exact(3);
+        moves.map(|m| [0, 1, 2].map(|n| m[n].clone())).collect()
+    };
+    text.lines().map(row).collect()
+}
+
+/// An unrelated landing makes the planned base another one than the saved one, which counts
+/// and is asked for again. The forge lost it, and does not take it at first.
 #[tokio::test]
-async fn a_base_that_the_forge_lost_is_pushed_again() -> Result<()> {
+async fn no_request_leaves_before_the_forge_has_its_saved_base_again() -> Result<()> {
+    let run = begun(&[SAME[2], SAME[0], SAME[1]], (6, 3), "").await?;
+    run.until(|hub| gates(hub).len() == 3).await?;
+    let (pr, base) = gates(&run.hub).remove(2);
+    assert_eq!(pr, 36);
+    end(&run, 36, Work::Pass).await?;
+    replace(&run, 36).await?;
+    let primary = &run.fleet.rig.primary;
+    let name = format!("refs/landing/ahead/{base}");
+    let args = ["update-ref", "-d", &name];
+    primary.run_checked(&args, None, None).await?;
+    let refusing = primary.path().join("hooks/no-ahead");
+    std::fs::write(&refusing, "")?;
+    // The first push was before the loss. After the second refusal the look of the first
+    // one is over, and has sent all that it was to send.
+    let pushes = || {
+        let all = moved(&run).into_iter().flatten();
+        all.filter(|[_, new, _]| *new == base).count()
+    };
+    run.until(|hub| landings(hub).len() == 1 && pushes() >= 3)
+        .await?;
+    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+    assert_eq!(kept(&run).await?, [""; 0]);
+    std::fs::remove_file(refusing)?;
+    run.until(|hub| gates(hub).len() == 4).await?;
+    assert_eq!(gates(&run.hub)[3], (36, base.clone()));
+    assert_eq!(primary.resolve_commit(&name).await?, base);
+    assert!(stated(&run.hub, REFUSED).is_empty());
+    run.running.stop().await?;
+    Ok(())
+}
+
+/// A later holder of the lease moves the fence right after this one did.
+#[tokio::test]
+async fn a_holder_whose_fence_has_moved_deletes_no_base() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let run = begun(&SAME, (6, 3), "").await?;
     run.until(|hub| gates(hub).len() == 3).await?;
     let primary = &run.fleet.rig.primary;
+    let hooks = primary.path().join("hooks");
+    std::fs::remove_file(hooks.join("ahead"))?;
+    let (fence, other) = ("refs/landing/ahead-fence", first(&run));
+    let hook = hooks.join("post-receive");
+    let text = format!(
+        "#!/bin/sh\ngrep -q ' {fence}$' || exit 0\n[ ! -e hooks/taken ] || exit 0\n\
+         : >hooks/taken\ngit update-ref {fence} {other}\n"
+    );
+    std::fs::write(&hook, text)?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
     let name = format!("refs/landing/ahead/{}", gates(&run.hub)[1].1);
-    let args = ["update-ref", "-d", &name];
-    primary.run_checked(&args, None, None).await?;
     let file = primary.path().join(&name);
-    assert!(!file.exists());
-    run.until_or_refused(|_| file.exists()).await?;
-    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
+    assert!(file.exists());
+    leaves(&run, 34).await?;
+    run.until(|_| !file.exists()).await?;
+    // The push with the old fence did not reach the forge. The fence moved anew from where
+    // the other holder had left it, and only then went the base, with the fence.
+    let all = moved(&run);
+    assert_eq!(all.len(), 3, "{all:?}");
+    let [[_, _, at]] = all[0].as_slice() else {
+        panic!("{all:?}")
+    };
+    assert_eq!(at, fence);
+    let [[old, next, at]] = all[1].as_slice() else {
+        panic!("{all:?}")
+    };
+    assert_eq!((old, at.as_str()), (&other, fence));
+    assert_eq!(all[2].len(), 2);
+    assert!(all[2].iter().any(|[old, _, at]| old == next && at == fence));
+    assert!(all[2].iter().any(|[_, _, at]| *at == name));
     run.running.stop().await?;
     Ok(())
 }

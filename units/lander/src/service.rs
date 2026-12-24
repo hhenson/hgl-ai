@@ -83,6 +83,8 @@ struct Slot {
     lease_seconds: u32,
     /// The mark moved since the lease was taken.
     fenced: bool,
+    /// Where the fence of the staged bases is, once it moved under this lease.
+    fence: Option<String>,
 }
 
 struct Repo {
@@ -123,6 +125,10 @@ struct Lane {
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
     mirrored: Option<String>,
+    /// The `main`s that Forge has told of.
+    mains: follow::Mains,
+    /// They are not all read. The next round reads on at once.
+    unread: bool,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -146,13 +152,37 @@ impl Lane {
             kept: None,
             owed: None,
             mirrored: None,
+            mains: follow::Mains::default(),
+            unread: false,
             served: false,
         }
+    }
+
+    /// Each commit that a merge is known to have left as `main`. Forge tells of this
+    /// lander's last landing a little later.
+    fn known_mains(&self) -> BTreeSet<&str> {
+        let own = self.owed.iter().map(|(merge, _)| merge);
+        let own = own.chain(&self.mirrored).map(String::as_str);
+        self.mains.known().chain(own).collect()
     }
 }
 
 /// In the health check, before the reason.
 const UNRECORDED: &str = "a merge by hand is not recorded";
+/// Line 1 where the head merged a newer `main` than the one that the forge gave (#4815).
+fn older_main(main: &str, newer: &str) -> String {
+    format!(
+        "the head holds {newer}, which a merge left as main, and main was read at {main}, which \
+         lacks it: main is read again"
+    )
+}
+
+/// How often a head is compared in one turn before a refusal, where each time another merge
+/// came meanwhile.
+const COMPARISONS: usize = 3;
+/// Line 1 while a merge that Forge has told of can still be unread (#4815).
+const UNREAD: &str = "the merges that Forge has told of are still read: the change is judged \
+                      against main once they are";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The reason can be another at each look, so the
@@ -165,6 +195,8 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start.
 struct Judged {
     standing: Standing,
     main: Option<String>,
+    /// The change was judged against `main`, and both are in the workspace.
+    fetched: bool,
     /// All that the change has to prove, the changed target first.
     targets: Vec<GateUnit>,
     staged: Option<Staged>,
@@ -216,6 +248,26 @@ struct Asking {
     ask: LandAsk,
     requests: Vec<Draft>,
     base: Option<(String, Vec<String>)>,
+}
+
+impl Asking {
+    /// The base of this request, if it is a staged merge.
+    fn staged<'a>(&self, request: &'a Draft, gates: &[AskedOn]) -> Option<&'a str> {
+        let base = request.body["base"].as_str()?;
+        let planned = self
+            .base
+            .as_ref()
+            .is_some_and(|(planned, _)| planned == base);
+        let mut saved = gates.iter().filter(|row| row.is_staged());
+        (planned || saved.any(|row| row.main == base)).then_some(base)
+    }
+
+    fn unkept(&self) -> String {
+        format!(
+            "{}#{}: its staged base is not kept",
+            self.ask.repo, self.ask.pr
+        )
+    }
 }
 
 impl Judged {
@@ -583,7 +635,7 @@ impl Lander {
         figures: &Figures,
     ) -> Result<&'a mut Journal> {
         if slot.journal.is_none() {
-            slot.fenced = false;
+            (slot.fenced, slot.fence) = (false, None);
             let ttl = seconds(figures.lease_seconds);
             let taken = Journal::acquire(self.hub.clone(), repo, &self.holder, ttl).await?;
             self.show_count(repo, &taken);
@@ -604,7 +656,7 @@ impl Lander {
 
     /// Give up this lease, so the next use reads the saved state again.
     async fn let_go(&self, repo: &str, slot: &mut Slot) {
-        slot.fenced = false;
+        (slot.fenced, slot.fence) = (false, None);
         self.leases.lock().expect("leases").remove(repo);
         if let Some(journal) = slot.journal.take()
             && let Err(e) = journal.release().await
@@ -1072,7 +1124,8 @@ impl Lander {
         let new = self.site.remotes(&lane.repo, &s, held).await?;
         if let Some(new) = new {
             lane.remotes = Some(new);
-            lane.mark = None;
+            (lane.mark, lane.kept) = (None, None);
+            r.slot.lock().await.fence = None;
         }
         let remotes = lane.remotes.as_mut().context("no Git remotes")?;
         remotes
@@ -1107,6 +1160,7 @@ impl Lander {
         }
         let mut trouble = None;
         lane.stuck = None;
+        lane.unread = false;
         let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
@@ -1278,6 +1332,11 @@ impl Lander {
             (Some(why), Some(merge)) => Some(beside(&why, &merge)),
             (why, merge) => why.or(merge),
         };
+        // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
+        if lane.unread {
+            self.note(&lane.repo, trouble.clone());
+            return Ok((true, trouble));
+        }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
@@ -1291,9 +1350,8 @@ impl Lander {
     /// forge that no gate names. One that stays is tried again at the next look, and holds
     /// nothing up. With `most` 0 there is nothing more to read once none is left.
     ///
-    /// The receiver takes no other ref with the mark, so no mark can fence a deletion. The
-    /// lease is confirmed after the list was read and before each one: what a later holder
-    /// pushes is not in the list. Should one still go that a gate names, it is pushed again.
+    /// Under a new lease the fence moves before anything else, and the lease is confirmed
+    /// after that. So no earlier holder can delete what is listed or pushed from then on.
     async fn bases(&self, lane: &mut Lane, r: &Repo, most: u32) -> Result<()> {
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let staged = lane.gates.iter().filter(|row| row.is_staged());
@@ -1301,50 +1359,71 @@ impl Lander {
         for base in &named {
             remotes.fetch_ahead(base).await?;
         }
-        if most == 0 && named.is_empty() && lane.kept.as_ref().is_some_and(BTreeSet::is_empty) {
+        let unused = most == 0 && named.is_empty();
+        if unused && lane.kept.as_ref().is_some_and(BTreeSet::is_empty) {
             return Ok(());
         }
+        // Not known until it is read again.
+        lane.kept = None;
         let warn = |e: anyhow::Error| {
             let why = redact(&format!("{e:#}"));
-            tracing::warn!(repo = lane.repo, %why, "a staged merge can be left on the forge");
+            tracing::warn!(repo = lane.repo, %why, "the staged merges on the forge are not in order");
+        };
+        if unused {
+            match remotes.kept_ahead().await {
+                Ok(kept) if !kept.is_empty() => {}
+                Ok(none) => {
+                    lane.kept = Some(none);
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn(e);
+                    return Ok(());
+                }
+            }
+        }
+        let mut slot = r.slot.lock().await;
+        let slot = &mut *slot;
+        // Without a lease the next look does this.
+        let Some(journal) = slot.journal.as_mut() else {
+            return Ok(());
+        };
+        let fence = match slot.fence.take() {
+            Some(fence) => fence,
+            None => match remotes.fence_ahead().await {
+                Ok(fence) => {
+                    if let Err(e) = journal.refresh().await {
+                        self.let_go(&lane.repo, slot).await;
+                        return Err(e);
+                    }
+                    fence
+                }
+                Err(e) => {
+                    warn(e);
+                    return Ok(());
+                }
+            },
         };
         let mut kept = match remotes.kept_ahead().await {
             Ok(kept) => kept,
             Err(e) => {
+                slot.fence = Some(fence);
                 warn(e);
                 return Ok(());
             }
         };
-        for base in named {
-            if !kept.contains(base) && remotes.ws.commit_exists(base).await? {
-                match remotes.keep_ahead(base).await {
-                    Ok(()) => {
-                        kept.insert(base.to_owned());
-                    }
-                    Err(e) => warn(e),
+        let gates = journal.gates();
+        let over = |base: &&String| !gates.iter().any(|row| row.main == **base);
+        let over: Vec<_> = kept.iter().filter(over).cloned().collect();
+        if over.is_empty() {
+            slot.fence = Some(fence);
+        } else {
+            match remotes.drop_ahead(&over, &fence).await {
+                Ok(next) => {
+                    slot.fence = Some(next);
+                    kept.retain(|base| !over.contains(base));
                 }
-            }
-        }
-        let is_named = |gates: &[AskedOn], base: &String| gates.iter().any(|row| row.main == *base);
-        let over = kept.iter().filter(|base| !is_named(&lane.gates, base));
-        let over: Vec<_> = over.cloned().collect();
-        for base in over {
-            let mut slot = r.slot.lock().await;
-            // Without a lease the next look deletes it.
-            let Some(journal) = slot.journal.as_mut() else {
-                break;
-            };
-            if let Err(e) = journal.refresh().await {
-                self.let_go(&lane.repo, &mut slot).await;
-                return Err(e);
-            }
-            if is_named(journal.gates(), &base) {
-                continue;
-            }
-            match remotes.drop_ahead(&base).await {
-                Ok(()) => {
-                    kept.remove(&base);
-                }
+                // The next look moves the fence anew.
                 Err(e) => warn(e),
             }
         }
@@ -1583,9 +1662,48 @@ impl Lander {
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
+        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+        Box::pin(read).await?;
+        lane.unread |= !lane.mains.whole();
         let said = asked.as_ref().map_err(String::as_str);
         let judged = self.judge(lane, s, ask, said, &view, task).await?;
         Ok((asked, view, judged))
+    }
+
+    /// Why this judgement cannot end the ask: it was made against an older `main` than the
+    /// head merged, or that is not known yet. Forge can have told of the merge since.
+    async fn unsure(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        judged: &Judged,
+    ) -> Result<Option<String>> {
+        if !judged.fetched || judged.standing.end().is_none() {
+            return Ok(None);
+        }
+        let main = judged.main.as_deref().context("missing main")?;
+        let mut compared: Option<BTreeSet<String>> = None;
+        for _ in 0..COMPARISONS {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+            if !lane.mains.whole() {
+                break;
+            }
+            // Only a merge that came since the comparison calls for another, so other
+            // events hold up nothing.
+            let known = lane.known_mains();
+            let is_old = |of: &BTreeSet<String>| known.iter().all(|main| of.contains(*main));
+            if compared.as_ref().is_some_and(is_old) {
+                return Ok(None);
+            }
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
+                return Ok(Some(older_main(main, &newer)));
+            }
+            compared = Some(known.into_iter().map(str::to_owned).collect());
+        }
+        lane.unread = true;
+        Ok(Some(UNREAD.into()))
     }
 
     async fn consider(
@@ -1600,6 +1718,13 @@ impl Lander {
         self.same_evt().await?;
         lane.stack.busy = ahead.first.is_some();
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        if let Some(why) = self.unsure(lane, ask, &judged).await? {
+            judged = Judged {
+                main: judged.main.take(),
+                ..Default::default()
+            };
+            judged.standing.take::<()>(1, Err(on(1, why)));
+        }
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
@@ -1681,6 +1806,11 @@ impl Lander {
         let through = self.newest().await?;
         if view.extend(self.hub.as_ref(), through).await? {
             // Saving that fact wakes this loop.
+            return Ok(Next::Waits);
+        }
+        // The other asks have their turn first. The next round follows at once and says why.
+        if self.unsure(lane, ask, &judged).await?.is_some() {
+            lane.unread = true;
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
@@ -1812,7 +1942,30 @@ impl Lander {
             j.standing.take::<()>(1, Err(e));
             return Ok(j);
         }
-        let staged = match remotes.stage(ask.pr, &main, &ask.head, self.now()).await {
+        let ends = remotes.fetch_ends(ask.pr, &main, &ask.head).await;
+        if ends.is_ok() {
+            j.fetched = true;
+            // Against an older `main` its own landings would count as the change's (#4815).
+            let known = lane.known_mains();
+            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+                let why = older_main(&main, &newer);
+                j.standing.take::<()>(1, Err(on(1, why)));
+                return Ok(j);
+            }
+            // Nor is a gate asked for or a merge staged on one that can be older.
+            if !lane.mains.whole() {
+                j.standing.take::<()>(1, Err(on(1, UNREAD)));
+                return Ok(j);
+            }
+        }
+        let staged = match ends {
+            Ok(()) => {
+                let now = self.now();
+                remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
+            }
+            Err(e) => Err(e),
+        };
+        let staged = match staged {
             Ok(staged) => staged,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));
@@ -2190,24 +2343,27 @@ impl Lander {
         Ok(())
     }
 
-    /// Have the forge keep the staged merge under each of these gates. One that it does not
-    /// take is asked for at a later look, and the others go on.
+    /// Have the forge keep the staged merge that each of these requests names, planned now or
+    /// saved before. A request whose base it does not take leaves at a later look, and the
+    /// others go on.
     async fn keep_bases(&self, lane: &mut Lane, open: &mut Vec<Asking>) -> Option<anyhow::Error> {
         let remotes = lane.remotes.as_ref()?;
         let (kept, mut trouble) = (lane.kept.get_or_insert_default(), None);
-        for asking in std::mem::take(open) {
-            let on = |base: &String| asking.requests.iter().any(|m| m.body["base"] == **base);
-            let base = asking.base.as_ref().map(|(base, _)| base);
-            if let Some(base) = base.filter(|base| on(base) && !kept.contains(*base)) {
-                if let Err(e) = remotes.keep_ahead(base).await {
-                    let ask = &asking.ask;
-                    let what = format!("{}#{}: its staged base is not kept", ask.repo, ask.pr);
-                    trouble.get_or_insert(e.context(what));
-                    continue;
+        for mut asking in std::mem::take(open) {
+            for request in std::mem::take(&mut asking.requests) {
+                let base = asking.staged(&request, &lane.gates).map(str::to_owned);
+                if let Some(base) = base.filter(|base| !kept.contains(base)) {
+                    if let Err(e) = remotes.keep_ahead(&base).await {
+                        trouble.get_or_insert(e.context(asking.unkept()));
+                        continue;
+                    }
+                    kept.insert(base);
                 }
-                kept.insert(base.clone());
+                asking.requests.push(request);
             }
-            open.push(asking);
+            if !asking.requests.is_empty() {
+                open.push(asking);
+            }
         }
         trouble
     }
@@ -2224,12 +2380,12 @@ impl Lander {
         s: &Settings,
         mut open: Vec<Asking>,
     ) -> Result<bool> {
-        let unkept = self.keep_bases(lane, &mut open).await;
+        let mut unkept = self.keep_bases(lane, &mut open).await;
         if open.is_empty() {
             return unkept.map_or(Ok(false), Err);
         }
-        if !self.save_gates(lane, r, s, &mut open).await? {
-            return Ok(true);
+        if !self.save_gates(lane, r, s, &mut open, &mut unkept).await? {
+            return unkept.map_or(Ok(true), Err);
         }
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
         let answers = join_all(open.into_iter().map(|asking| async move {
@@ -2276,16 +2432,34 @@ impl Lander {
     }
 
     /// Save the main of each of these gates, as a restart has to ask by the same one.
-    /// Entries that left meanwhile are dropped from `open`. `false`: none is left.
+    /// Entries that left meanwhile are dropped from `open`. So are requests on a staged base
+    /// under a lease that has not moved the fence: an earlier holder could still delete it.
+    /// `false`: none is left.
     async fn save_gates(
         &self,
         lane: &mut Lane,
         r: &Repo,
         s: &Settings,
         open: &mut Vec<Asking>,
+        unkept: &mut Option<anyhow::Error>,
     ) -> Result<bool> {
         let mut slot = r.slot.lock().await;
-        let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        self.journal(&mut slot, &lane.repo, &s.figures).await?;
+        let fenced = slot.fence.is_some();
+        let journal = slot.journal.as_mut().context("no lease")?;
+        if !fenced {
+            for asking in open.iter_mut() {
+                let all = std::mem::take(&mut asking.requests);
+                let on_main = |m: &Draft| asking.staged(m, &lane.gates).is_none();
+                let (left, held): (Vec<_>, Vec<_>) = all.into_iter().partition(on_main);
+                asking.requests = left;
+                if !held.is_empty() {
+                    let e = anyhow::anyhow!("the fence of the staged bases has not moved");
+                    unkept.get_or_insert(e.context(asking.unkept()));
+                }
+            }
+            open.retain(|asking| !asking.requests.is_empty());
+        }
         let saved = async {
             journal.refresh().await?;
             open.retain(|asking| journal.queue().asks().contains(&asking.ask));

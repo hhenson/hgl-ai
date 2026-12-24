@@ -40,6 +40,10 @@ pub(crate) fn landing_ref(number: u64) -> String {
 
 const AHEAD: &str = "refs/landing/ahead/";
 
+/// It moves with each deletion below [AHEAD], and first of all under each new lease. So an
+/// earlier holder deletes nothing any more. The receiver takes no other ref with the mark.
+const FENCE: &str = "refs/landing/ahead-fence";
+
 /// The staged merge of the asks under a gate, on the forge (hgl-ai#4864). It is no branch,
 /// as the forge writes on each issue that a commit pushed to a branch names. Its name has
 /// the commit, so it never moves.
@@ -144,6 +148,22 @@ impl Remotes {
             .collect())
     }
 
+    /// The newest of these `main`s that `head` holds and `main` lacks: the
+    /// head merged a newer `main` than this one. Call it after [Self::fetch_ends].
+    pub(crate) async fn newer_main(
+        &self,
+        main: &str,
+        head: &str,
+        known: &BTreeSet<&str>,
+    ) -> Result<Option<String>> {
+        ensure!(full_head(main) && full_head(head), "not a full commit");
+        let range = format!("{main}..{head}");
+        let args = ["rev-list", "--topo-order", &range];
+        let own = self.ws.run_checked(&args, None, None).await?;
+        let newest = own.lines().find(|commit| known.contains(commit));
+        Ok(newest.map(str::to_owned))
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.
@@ -199,6 +219,12 @@ impl Remotes {
     }
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
+        self.fetch_ends(pr, main, head).await?;
+        self.stage_fetched(pr, main, head, now).await
+    }
+
+    /// Fetch `main` and the pull request's head, which have to be these.
+    pub(crate) async fn fetch_ends(&self, pr: u64, main: &str, head: &str) -> Result<()> {
         ensure!(
             pr > 0 && full_head(main) && full_head(head),
             "invalid target"
@@ -218,6 +244,17 @@ impl Remotes {
             at_main.as_deref() == Some(main) && at_head.as_deref() == Some(head),
             "head or main moved"
         );
+        Ok(())
+    }
+
+    /// Merge the ends that [Self::fetch_ends] fetched, on the second host.
+    pub(crate) async fn stage_fetched(
+        &self,
+        pr: u64,
+        main: &str,
+        head: &str,
+        now: Time,
+    ) -> Result<Staged> {
         if self.ws.is_ancestor(head, main).await? {
             return Err(gone("BLOCKED", "already on main"));
         }
@@ -336,10 +373,37 @@ impl Remotes {
             .await
     }
 
-    pub(crate) async fn drop_ahead(&self, base: &str) -> Result<()> {
-        self.ws
-            .delete_ref(&self.forge, &ahead_ref(base), base)
+    async fn next_fence(&self) -> Result<String> {
+        self.empty_commit(&format!("lander fence {}", hub::new_id()), &[])
             .await
+    }
+
+    /// Move the fence from wherever it is. It holds for a lease that is confirmed after this.
+    pub(crate) async fn fence_ahead(&self) -> Result<String> {
+        let last = self.ws.remote_ref(&self.forge, FENCE).await?;
+        let next = self.next_fence().await?;
+        let last = last.unwrap_or_default();
+        self.ws
+            .push_ref(&self.forge, &next, FENCE, Some(&last))
+            .await?;
+        Ok(next)
+    }
+
+    /// Delete these staged merges, all or none, and only while the fence is still this one.
+    /// Gives the next fence. After an error it is not known where the fence is.
+    pub(crate) async fn drop_ahead(&self, bases: &[String], fence: &str) -> Result<String> {
+        let next = self.next_fence().await?;
+        let names: Vec<_> = bases.iter().map(|base| ahead_ref(base)).collect();
+        let mut moves = vec![(next.as_str(), FENCE, fence)];
+        let over = names.iter().zip(bases);
+        moves.extend(over.map(|(name, base)| ("", name.as_str(), base.as_str())));
+        let pushed = self.ws.push_together(&self.forge, &moves, &[]).await?;
+        ensure!(
+            pushed.taken,
+            "staged merges not deleted: {}",
+            pushed.output.trim()
+        );
+        Ok(next)
     }
 
     /// Bring a kept staged merge into the workspace, which is empty after a restart. One

@@ -7,6 +7,8 @@
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
 # without a landing; `attempts` keeps what each landing stated, and `questions` the pull
 # request of each question about one; `moves` leaves the next of those without an answer;
+# `ahead` keeps each move of the staged bases and their fence, and none of the bases is taken
+# while `no-ahead` is there;
 # `on-identity` is run at each question that is about none, before its answer.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
@@ -25,15 +27,25 @@ refuse() {
 field() {
   printf '%s\n' "$text" | sed -n "s/^.*\"$1\":\"\{0,1\}\([^\",}]*\).*\$/\1/p"
 }
-count=0 main= mark= probe=
+count=0 main= mark= probe= base= moved=
 while read -r old new name; do
   count=$((count + 1))
   case $name in
     refs/heads/main) main=$new main_old=$old ;;
     refs/lander/mark) mark=$new mark_old=$old ;;
     refs/lander/probe/*) probe=$old ;;
+    refs/landing/ahead/*) [ "$new" = "$zero" ] || base=$new ;;
+  esac
+  # Those of one push are on one line.
+  case $name in
+    refs/landing/ahead*) moved="$moved $old $new $name" ;;
   esac
 done
+[ -z "$moved" ] || echo "$moved" >>"$here/ahead"
+if [ -n "$base" ] && [ -e "$here/no-ahead" ]; then
+  echo "no staged base is taken" >&2
+  exit 1
+fi
 if [ -n "$probe" ]; then
   [ "$count$probe" = "1$zero" ] || refuse "one new question a push"
   pr=
