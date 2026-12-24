@@ -7,14 +7,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Duration;
 use hgl_ai_kit::{
-    Check, Ctx, Handled, Hub, HubError, Message, Running, Service, Time, Unit,
+    Check, Ctx, Handled, Hub, HubError, Message, Place, Running, Service, Time, Unit,
     clock::{parse_stamp, utc_stamp},
-    hub,
+    hub::{self, EVENTS},
 };
 use serde_json::{Value, json, to_value};
 
 use crate::{
-    item::{Item, ItemState, PREFIX, Row, rows},
+    item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Source, rows},
     release, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
@@ -22,7 +22,6 @@ use crate::{
 };
 
 const DECISION: &str = "evt.coordinator.decision";
-const QUESTION: &str = "evt.roles.question";
 const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 const REPORT: &str = "evt.receiver.report";
 const FAULT: &str = "evt.builder.fault";
@@ -155,6 +154,19 @@ async fn urgent_rows(hub: &dyn Hub) -> Result<(Value, Vec<Row>), String> {
     Ok((doc.value, rows))
 }
 
+/// Whose question an item is that an earlier version wrote without it. It is read by its
+/// place: a `fetch` looks among the notes too, which this unit may not read. `None`: the
+/// event has expired.
+async fn asked_at(hub: &dyn Hub, source: &Source) -> hub::Result<Option<Asked>> {
+    let Some(seq) = source.seq else {
+        return Ok(None);
+    };
+    let msg = hub.read_at(&Place::new(EVENTS, seq)).await?;
+    Ok(msg
+        .filter(|m| m.env.id == source.id)
+        .and_then(|m| Asked::of(&m)))
+}
+
 impl Notify {
     /// Record the item and hand it to the sender. An event that comes again finds its
     /// item, and one that is not delivered is still tried.
@@ -178,8 +190,9 @@ impl Notify {
     }
 
     /// Drop the question that was withdrawn, where it is not delivered yet (v2's
-    /// `p1_retry`: a question no longer open is not sent).
-    async fn withdrawn(&self, hub: &dyn Hub, ask: &str) -> hub::Result<()> {
+    /// `p1_retry`: a question no longer open is not sent). Only the seat that asked can
+    /// withdraw it: the owner unit refuses any other, and the question stays open.
+    async fn withdrawn(&self, hub: &dyn Hub, by: &Asked) -> hub::Result<()> {
         for name in self.queue.names() {
             loop {
                 let Some(doc) = hub.doc_get(&name).await? else {
@@ -192,8 +205,11 @@ impl Notify {
                 let (ItemState::Unsent, Some(source)) = (item.state, of) else {
                     break;
                 };
-                let asked = hub.fetch(&source.id).await?.and_then(|m| m.env.about?.ask);
-                if asked.as_deref() != Some(ask) {
+                let asked = match item.asked.clone() {
+                    Some(asked) => Some(asked),
+                    None => asked_at(hub, source).await?,
+                };
+                if asked.as_ref() != Some(by) {
                     break;
                 }
                 item.state = ItemState::Dropped;
@@ -246,11 +262,10 @@ impl Unit for Notify {
             return Handled::Refused(format!("not {id}"));
         }
         let hub = ctx.hub.as_ref();
-        let ask = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
         if kind == QUESTION
             && msg.body["type"] == "withdraw"
-            && let Some(ask) = ask
-            && let Err(e) = self.withdrawn(hub, ask).await
+            && let Some(by) = Asked::of(msg)
+            && let Err(e) = self.withdrawn(hub, &by).await
         {
             return Handled::Stuck(e.to_string());
         }
