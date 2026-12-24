@@ -1657,17 +1657,25 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
     let Some((t, _)) = thread_doc(hub, id).await? else {
         return Ok(None);
     };
-    let mut t = match t.partial() {
+    match all_of(hub, t.clone()).await {
+        Ok(whole) => Ok(Some(whole)),
+        Err(Error::Hub(e @ HubError::Unreachable { .. })) => Err(e.into()),
+        Err(why) => {
+            tracing::warn!(thread = id, %why, "only the record can be read here");
+            Ok(Some(in_order(t)))
+        }
+    }
+}
+
+/// The whole of the record `t`, or an error where a part of it cannot be read.
+pub(crate) async fn all_of(hub: &dyn Hub, t: Thread) -> Result<Thread> {
+    Ok(in_order(match t.partial() {
         false => t,
-        true => match whole(hub, t.clone()).await {
-            Ok(whole) => whole,
-            Err(Error::Hub(e @ HubError::Unreachable { .. })) => return Err(e.into()),
-            Err(why) => {
-                tracing::warn!(thread = id, %why, "only the record can be read here");
-                t
-            }
-        },
-    };
+        true => whole(hub, t).await?,
+    }))
+}
+
+fn in_order(mut t: Thread) -> Thread {
     // The record has them as they were written; a reader wants them as they were made.
     t.decisions
         .sort_by(|a, b| (&a.at, &a.id).cmp(&(&b.at, &b.id)));
@@ -1675,7 +1683,7 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
         .sort_by_key(|c| (c.at.clone(), c.revision, c.id.clone()));
     // Of one second, those that the record has dropped came first.
     t.proposals.sort_by(|a, b| a.at.cmp(&b.at));
-    Ok(Some(t))
+    t
 }
 
 async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {

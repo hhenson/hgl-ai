@@ -784,18 +784,68 @@ async fn a_stopped_answer_and_then_a_close() {
     }
 }
 
+/// [`answered`] with `n` messages.
+fn long(n: u32) -> Value {
+    let mut t = answered(Q);
+    let said = (3..n).map(
+        |n| json!({ "sender": "w7", "at": "20261201T100000Z", "body": format!("message {n}") }),
+    );
+    t["messages"].as_array_mut().unwrap().extend(said);
+    t
+}
+
+/// The first import of a long file is stopped, and that of a shorter one too: the long one
+/// then still brings in all that it has.
+#[tokio::test]
+async fn a_long_file_after_two_stopped_ones() {
+    for doc in ["opened", "thread"] {
+        let fleet = Fleet::new().await;
+        let _up = fleet.start().await;
+        fleet.bus.cut(&format!("doc.owner.thread.{Q}"), 0);
+        assert!(!fleet.brings(&text(&[long(150)]), false).await.1);
+        fleet.bus.cut(&format!("doc.owner.{doc}.{Q}"), 0);
+        assert!(!fleet.brings(&text(&[long(60)]), false).await.1);
+        let (v, ok) = fleet.brings(&text(&[long(150)]), false).await;
+        assert!(ok && counts(&v, "threads") == [1, 0, 0], "{doc}: {v}");
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        let said = bodies(&full);
+        assert_eq!((said.len(), &*said[149]), (150, "message 149"), "{doc}");
+    }
+}
+
+/// Where a file needs more than one step, one that is refused writes none: its seat has no
+/// name of a seat, or a part of the thread here cannot be read.
+#[tokio::test]
+async fn a_refused_file_takes_no_step() {
+    let tuning = Tuning {
+        messages_kept: 1,
+        ..Tuning::default()
+    };
+    let mut bad = answered(Q);
+    bad["seat"] = json!("bad.name");
+    for (file, broken) in [(bad, false), (answered(Q), true)] {
+        let fleet = Fleet::new().await;
+        let live = Arc::new(Live::fixed(tuning));
+        let _up = service::start(fleet.owner(), live).await.unwrap();
+        fleet.brings(&text(&[open(Q)]), false).await;
+        if broken {
+            let name = format!("doc.owner.decision.{Q}.dec-1");
+            let hub = fleet.owner();
+            hub.doc_create(&name, json!({ "of": "?" })).await.unwrap();
+        }
+        let before = (fleet.thread(Q).await, fleet.written());
+        let (v, ok) = fleet.brings(&text(&[file]), false).await;
+        assert!(!ok, "{v}");
+        let why = if broken { "cannot be read" } else { "its seat" };
+        assert!(v.to_string().contains(why), "{v}");
+        assert_eq!((fleet.thread(Q).await, fleet.written()), before);
+    }
+}
+
 /// A first import is stopped before its record, and an older and shorter file comes in: none
 /// of the words that only the longer one had is shown.
 #[tokio::test]
 async fn a_shorter_file_after_a_stopped_one() {
-    let long = |n: u32| {
-        let mut t = answered(Q);
-        let said = (3..n).map(
-            |n| json!({ "sender": "w7", "at": "20261201T100000Z", "body": format!("message {n}") }),
-        );
-        t["messages"].as_array_mut().unwrap().extend(said);
-        t
-    };
     let fleet = Fleet::new().await;
     let _up = fleet.start().await;
     fleet.bus.cut(&format!("doc.owner.thread.{Q}"), 0);

@@ -166,6 +166,25 @@ no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
 
+A worker that spoiled the merge asks for it afresh from its turn (#4572):
+
+| `hgl-ai roles merge-again` | Then |
+| --- | --- |
+| `--file FILE` | the role writes that file as the merge left it, with its markers. The path is from the root of the checkout. No other file changes |
+| without `--file` | the role undoes the merge and begins it again with the same `main`. What was changed since the last commit is lost |
+
+It acts at once and names the conflicts of the merge. The journal names the
+merge's files, so it works in a later turn too. The log has the Git tree of the
+files as they were before. Where no merge waits it is refused, as it is for a
+review. `--file` is refused too where a directory stands in the file's place, or
+something else in that of a directory of its path: Git would remove it with all
+that it holds.
+
+It runs beside the turn, under the work lock, and does not wait for that lock.
+Nothing is changed for a command that ended before Git began. The round end
+waits for what has begun. Only the worker in its turn can ask so far. The operator's command
+needs a way of the bridge, which runs roles and publishes the record.
+
 The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
 

@@ -92,15 +92,15 @@ pub async fn take(
 async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Taken> {
     let id = &plan.taken.thread;
     let name = format!("{OPENED}{id}");
-    // A new thread begins with its opening. For one that is there it comes last: it says that
-    // this version is in.
+    // A new thread begins with its opening, also over one that a stopped import left. For one
+    // that is there it comes last: it says that this version is in.
+    let new = matches!(plan.record, Some((_, None)));
     let (first, last) = match plan.opening {
-        Some((opening, None)) => (Some(opening), None),
-        Some((opening, revision)) => (None, Some((opening, revision))),
-        None => (None, None),
+        opening if new => (opening, None),
+        opening => (None, opening),
     };
-    if let Some(opening) = first {
-        store::put(hub, &name, &opening, None).await?;
+    if let Some((opening, revision)) = first {
+        store::put(hub, &name, &opening, revision).await?;
     }
     if let Some((mut t, revision)) = plan.record {
         if revision.is_none() {
@@ -157,7 +157,8 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
         .as_ref()
         .is_some_and(|(o, _)| o.import.as_ref() == Some(&digest));
     let mut new = whole(old)?;
-    let mut ended = !new.is_open();
+    // Made before any step is written: it can refuse the file.
+    let mut opening = opening(&new, by, digest, !new.is_open())?;
     let (record, revision) = match record {
         None => (new, None),
         Some(_) if same => return Ok(nothing(true)),
@@ -170,11 +171,9 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
             }
             let how = there.as_ref().map(|(how, _)| how);
             let v2s = store::is_v2s(hub, &t, how).await?;
-            ended |= !v2s;
-            // The whole of it, with the messages that the record has dropped.
-            let there = store::show_full(hub, &id)
-                .await?
-                .unwrap_or_else(|| t.clone());
+            opening.ended |= !v2s;
+            // With the messages that the record has dropped. Without them they would come in anew.
+            let there = store::all_of(hub, t.clone()).await?;
             stays(&mut new, &t, there, v2s);
             if let Some(step) = step(&t, &new, limits) {
                 return Ok(Plan {
@@ -188,7 +187,7 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
     };
     let opening = match there {
         Some(_) if same => None,
-        there => Some((opening(&record, by, digest, ended)?, there.map(|(_, r)| r))),
+        there => Some((opening, there.map(|(_, r)| r))),
     };
     Ok(Plan {
         opening,

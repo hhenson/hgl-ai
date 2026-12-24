@@ -919,6 +919,7 @@ async fn run_held(
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
+        dir: &ck.dir,
         scope: None,
         kept: &kept,
         out: Default::default(),
@@ -1198,6 +1199,7 @@ async fn review_turn(
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
+        dir: &ck.dir,
         scope: Some(&scope),
         kept: &prior,
         out: Default::default(),
