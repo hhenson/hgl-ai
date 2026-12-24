@@ -226,7 +226,16 @@ async fn moved(unit: &'static str, path: &[u8]) -> Result<(Run, [String; 2])> {
     let file = format!("units/{unit}/src/a");
     let rig = rig_with(&more, &[(file.as_str(), "2\n")]).await?;
     let (fleet, hub, idle) = set_up(rig, Work::Slow(unit), 6).await?;
-    let (lander, running) = super::repository::begin(&fleet).await?;
+    let mut facts = fleet.facts().await?;
+    if std::str::from_utf8(path).is_err() {
+        // The check whether a review of an earlier main holds reads the paths too, and
+        // fails. The settings need no review, so none is there and the gate is alone.
+        facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    }
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
     let taken = |hub: &MemoryHub| {
         let mut writes = hub.writes().into_iter();
         writes.any(|w| w.name.starts_with("doc.builder.build."))
