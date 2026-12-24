@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/bounds.rs"]
+mod bounds;
 #[path = "contracts/outage.rs"]
 mod outage;
 #[path = "contracts/replies.rs"]
