@@ -141,6 +141,7 @@ struct Gathering {
     row: Row,
     stage: Stage,
     subject: String,
+    /// The first event that its note tells of.
     first: Woke,
     /// How many more events its note tells of.
     more: u64,
@@ -247,52 +248,57 @@ impl Record {
         let mut free = wakes.deputy.is_some() && !joins.iter().flatten().any(noted);
         let mut told = false;
         for (r, joined) in rows.iter().zip(joins) {
-            if let Some(i) = joined {
-                let g = &mut self.open[i];
-                if g.post != Post::None && !told {
-                    told = true;
-                    // One that comes after the note is fixed is not in its number.
-                    if g.post == Post::Waits {
-                        g.more += 1;
-                    }
-                    if event.item && g.items.len() < KEPT {
-                        g.items.push(event.woke.id.clone());
-                    }
-                }
-                let of = day(g.at);
-                self.row_mut(of, &r.row, r.stage).events += 1;
-                continue;
-            }
-            let today = day(event.at);
+            // The day of a wake is that of its first event.
+            let of = day(joined.map_or(event.at, |i| self.open[i].at));
             let due = |g: &&Gathering| {
                 g.row == r.row
                     && g.stage == r.stage
                     && matches!(g.post, Post::Waits | Post::Sending)
-                    && day(g.at) == today
+                    && day(g.at) == of
             };
             let due = self.open.iter().filter(due).count() as u64;
-            let counted = self.row_mut(today, &r.row, r.stage);
-            counted.wakes += 1;
+            let counted = self.row_mut(of, &r.row, r.stage);
+            counted.wakes += u64::from(joined.is_none());
             counted.events += 1;
             let room = counted.notes + due < r.per_day;
             let waits = free && r.stage == Stage::Beside && room;
             free &= !waits;
-            self.open.push(Gathering {
-                row: r.row.clone(),
-                stage: r.stage,
-                subject: event.subject.clone(),
-                first: event.woke.clone(),
-                more: 0,
-                at: event.at,
-                until: event.at + Duration::minutes(wakes.gather as i64),
-                note: new_id(),
-                post: if waits { Post::Waits } else { Post::None },
-                items: if event.item && waits {
-                    vec![event.woke.id.clone()]
-                } else {
-                    Vec::new()
-                },
-            });
+            let items = if event.item && waits {
+                vec![event.woke.id.clone()]
+            } else {
+                Vec::new()
+            };
+            let Some(i) = joined else {
+                self.open.push(Gathering {
+                    row: r.row.clone(),
+                    stage: r.stage,
+                    subject: event.subject.clone(),
+                    first: event.woke.clone(),
+                    more: 0,
+                    at: event.at,
+                    until: event.at + Duration::minutes(wakes.gather as i64),
+                    note: new_id(),
+                    post: if waits { Post::Waits } else { Post::None },
+                    items,
+                });
+                continue;
+            };
+            let g = &mut self.open[i];
+            if waits {
+                // Counted only so far, as another row's note told of its events. None tells
+                // of this one, so the note begins with it.
+                g.first = event.woke.clone();
+                (g.more, g.note, g.post, g.items) = (0, new_id(), Post::Waits, items);
+            } else if g.post != Post::None && !told {
+                told = true;
+                // One that comes after the note is fixed is not in its number.
+                if g.post == Post::Waits {
+                    g.more += 1;
+                }
+                if event.item && g.items.len() < KEPT {
+                    g.items.push(event.woke.id.clone());
+                }
+            }
         }
         true
     }

@@ -71,8 +71,9 @@ gets it as if there were no `wakes`.
   builder's fault, the message of an override or the repository; else the event itself.
 - **The day** is that of a wake's first event, in UTC, also for the limit. Past the limit the
   count goes on.
-- Each row that an event matches counts it. One note at most tells of it, by the first
-  `beside` row with room for one. What the deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
+- Each row that an event matches counts it. One note at most tells of it: one that already
+  gathers its subject, or else that of the first `beside` row with room for one.
+- What the deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
 - The item of each event of a wake gets the note's id as `wake`.
 - An event that is read after its wake's note went, as after a restart, is counted in that
   wake and its item names the note. The note's `more` does not have it.

@@ -34,9 +34,13 @@ impl Fleet {
     }
 
     async fn rolled_back(&self, id: &str, unit: &str) {
+        self.rolled_back_on("host-a", id, unit).await;
+    }
+
+    async fn rolled_back_on(&self, host: &str, id: &str, unit: &str) {
         let commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
         let build = "20261218-021501-7f3a01";
-        let body = json!({ "host": "host-a", "unit": unit, "version": commit, "prior": commit,
+        let body = json!({ "host": host, "unit": unit, "version": commit, "prior": commit,
             "build": build, "prior_build": build, "reason": "health" });
         self.publish("deploy", BACK, id, About::default(), body)
             .await;
@@ -280,6 +284,46 @@ async fn an_event_of_two_rows_counts_for_both_and_sends_one_note() {
     let notes = notes_of(&fleet.bus);
     let woke: Vec<_> = notes.iter().map(|n| &n.body["event"]["id"]).collect();
     assert_eq!(woke, ["e1", "e2"]);
+}
+
+/// The second event joins what the later row only counted, as the first row's note told of
+/// it. No note tells of the second, so the later row sends one.
+#[tokio::test]
+async fn an_event_that_only_the_later_row_matches_has_its_note() {
+    let rows = json!([
+        { "event": BACK, "when": { "host": ["host-a"] }, "stage": "beside", "per_day": 10 },
+        { "event": BACK, "stage": "beside", "per_day": 10 },
+    ]);
+    let fleet = Fleet::waking(rows, 5).await;
+    let mut up = fleet.start().await;
+    // The third is of both rows, and the first row's note tells of it.
+    for (id, host) in [("e1", "host-a"), ("e2", "host-b"), ("e3", "host-a")] {
+        fleet.rolled_back_on(host, id, "bridge").await;
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+    }
+    fleet.after(300);
+    let notes = fleet.noted(2).await;
+    let told: Vec<_> = notes
+        .iter()
+        .map(|n| (&n.body["event"]["id"], n.body.get("more")))
+        .collect();
+    assert_eq!(
+        told,
+        [(&json!("e1"), Some(&json!(1))), (&json!("e2"), None)]
+    );
+    for (id, note) in [("e1", 0), ("e3", 0), ("e2", 1)] {
+        let name = format!("doc.notifier.item.{id}");
+        let named = |v: &Value| v["wake"] == notes[note].env.id;
+        fleet.once(&name, named).await;
+    }
+    let sent = |v: &Value| {
+        let rows = &v["days"]["20261218"];
+        rows[0]["notes"] == 1 && rows[1]["notes"] == 1
+    };
+    let record = fleet.once(wake::RECORD, sent).await;
+    let rows = &record["days"]["20261218"];
+    let counts = [&rows[0], &rows[1]].map(|r| (r["wakes"].as_u64(), r["events"].as_u64()));
+    assert_eq!(counts, [(Some(1), Some(2)), (Some(1), Some(3))]);
 }
 
 /// The deputy's answer to a wake is an event too.
