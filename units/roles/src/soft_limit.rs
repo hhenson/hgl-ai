@@ -195,13 +195,18 @@ impl<'a> Control<'a> {
         };
         let answer = self.step(bridge.ask(prepared)).await;
         self.bridge = Some(bridge);
-        self.heard();
+        self.heard().await;
         answer
     }
 
-    /// Take in the lines that are here: an end that came during a step which then finished
-    /// applies before a launch.
-    pub fn heard(&mut self) {
+    /// Take in the lines that are here, also those that the bridge wrote while this turn did
+    /// not wait: an end among them applies before a launch.
+    pub async fn heard(&mut self) {
+        // The reader of the bridge's lines shares this task. The first yield polls the
+        // input, and by the end of the next one the reader has run.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
         while let Ok(line) = self.replies.try_recv() {
             if let Some(reason) = self.apply(&line) {
                 self.ended.get_or_insert(reason);
@@ -262,6 +267,20 @@ mod tests {
             .await;
         assert_eq!(result, (42, None));
         assert!(lines.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_waits_to_be_read_applies_before_a_launch() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let (send, replies) = mpsc::channel(1);
+        let mut control = Control::new(&j, replies);
+        let end = json!({"turn":j.turn_id,"reason":"stop","decision":{"action":"end"}});
+        let reader = async {
+            tokio::task::yield_now().await;
+            send.send(end).await.unwrap();
+        };
+        tokio::join!(control.heard(), reader);
+        assert_eq!(control.ended().unwrap().0, "controller ended: stop");
     }
 
     #[tokio::test(start_paused = true)]

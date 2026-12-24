@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use crate::{
     Env, Result, TreeError,
     child::Stop,
-    limits::{GIT_BUSY_TRIES, Limits},
+    limits::{FORGE_ANSWER, GIT_BUSY_TRIES, Limits, Wait},
 };
 
 /// How to run `git`: the program and extra environment (tests isolate the user's config).
@@ -148,14 +148,16 @@ impl Git {
         cmd
     }
 
-    /// [`Git::output_env`] for a command that reaches the forge, which can accept a
-    /// connection and never answer. An error where it was ended: its outcome is unknown.
-    async fn remote_env(
+    /// [`Git::output_env`] for a command that `stop` or its `limit` ends, as one that reaches
+    /// the forge, which can accept a connection and never answer. An error where it was
+    /// ended: its outcome is unknown.
+    async fn stoppable_env(
         &self,
         cwd: &Path,
         args: &[OsString],
         env: &[(&str, &OsStr)],
         stop: &Stop,
+        limit: Option<&Wait>,
     ) -> Result<std::process::Output> {
         #[cfg(test)]
         if let Some(script) = &self.script {
@@ -165,7 +167,7 @@ impl Git {
         let mut tries = 0;
         loop {
             let mut cmd = self.command(cwd, args, env).into();
-            match crate::child::output(&mut cmd, stop, Some(&crate::limits::FORGE_ANSWER)).await {
+            match crate::child::output(&mut cmd, stop, limit).await {
                 Ok(Ok(out)) => return Ok(out),
                 Ok(Err(why)) => return Err(failed(args, None, &why)),
                 Err(e)
@@ -186,7 +188,8 @@ impl Git {
         S: AsRef<OsStr>,
     {
         let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-        let out = Out::from(self.remote_env(cwd, &args, &[], stop).await?);
+        let out = self.stoppable_env(cwd, &args, &[], stop, Some(&FORGE_ANSWER));
+        let out = Out::from(out.await?);
         if out.ok {
             Ok(out.stdout)
         } else {
@@ -332,8 +335,30 @@ impl TreeGit {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
-        let out = self.git.remote_env(cwd, &args, &vars, &self.stop).await?;
-        Ok(Out::from(out))
+        let limit = Some(&FORGE_ANSWER);
+        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, limit);
+        Ok(Out::from(out.await?))
+    }
+
+    /// [`TreeGit::run_bytes_env`] for a local command that a controller's end stops.
+    pub(crate) async fn stoppable_bytes<I, S>(&self, cwd: &Path, args: I) -> Result<Vec<u8>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        let out = self.git.stoppable_env(cwd, &args, &vars, &self.stop, None);
+        let out = out.await?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(failed(&args, out.status.code(), &stderr))
+        }
     }
 
     /// [`TreeGit::run`] for a command that reaches the forge.

@@ -206,6 +206,12 @@ pub struct Journal {
     pub pins: bool,
 }
 
+/// A path as its worker is told of it: escaped and never cut, for the worker has no Git to
+/// tell two long names apart.
+fn whole(path: &[u8]) -> String {
+    single_line(&String::from_utf8_lossy(path), usize::MAX)
+}
+
 /// One unmerged path of a merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
@@ -2034,7 +2040,7 @@ impl Trees {
         let ours: std::collections::BTreeSet<_> = crate::nul_paths(&ours).collect();
         Ok(crate::nul_paths(&theirs)
             .filter(|p| ours.contains(p))
-            .map(|p| single_line(&String::from_utf8_lossy(p), MAX_LABEL))
+            .map(whole)
             .collect())
     }
 
@@ -2345,7 +2351,7 @@ impl Trees {
                     _ => "both sides deleted or renamed it",
                 };
                 Conflict {
-                    path: single_line(&String::from_utf8_lossy(path), MAX_LABEL),
+                    path: whole(path),
                     kind,
                     marked,
                     pin,

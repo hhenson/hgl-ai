@@ -637,7 +637,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             if !both.is_empty() {
                 s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
                 for path in both {
-                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                    let _ = writeln!(s, "- {}", single_line(path, usize::MAX));
                 }
             }
         }

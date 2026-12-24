@@ -170,7 +170,11 @@ fn an_end_while_the_adaptor_names_its_directory_starts_no_run() {
         assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
         assert_eq!(f.free.runs().len(), 1);
         assert_eq!(f.head(), head);
-        if !reviews {
+        if reviews {
+            // The reviewer's own look at the checkout, right before its run.
+            f.ended_at(&req, "--git-common-dir");
+            assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+        } else {
             f.pushed(&r);
             assert_eq!(f.turn(&req)["outcome"], "clean");
         }

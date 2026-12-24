@@ -9,7 +9,8 @@ use crate::{
     Env,
     limits::{Limits, RUN_GRACE, RUN_KILL_WAIT, RUN_POLL_MS},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, TryLockError},
@@ -32,62 +33,84 @@ pub struct RunLock {
 pub struct Idle(File);
 
 /// One process. Its number alone can be another one's by the time it is signalled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Proc {
     pid: i32,
-    /// When it started, in the system's own unit.
-    started: u64,
+    /// What no later process with the number has: when it started (Linux), its unique ID,
+    /// which only rises until the next boot (macOS).
+    token: u64,
 }
 
 impl Proc {
-    fn of(pid: i32) -> Option<Self> {
-        let started = started(pid)?;
-        Some(Self { pid, started })
-    }
     fn lives(&self) -> bool {
-        Self::of(self.pid) == Some(*self)
+        imp::of(self.pid) == Some(*self)
     }
 }
 
-/// What is left of a run and may be signalled.
-#[derive(Debug, Default)]
-struct Left {
-    procs: Vec<Proc>,
-    groups: Vec<i32>,
+/// A live process of a group, and the token of the process that started it.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+struct Member {
+    proc: Proc,
+    parent: u64,
+}
+
+/// One look at a group.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+struct Now {
+    live: Vec<Member>,
+    /// Proven to have no process that can run. Finding none alive is no proof: one can start
+    /// another and end while it is looked up.
+    gone: bool,
 }
 
 /// The process groups that holders of the lock were seen in, each with the processes known
 /// to be of the run. A child that closed the lock is found by its group alone where there
 /// is no `/proc`, also once the holder is gone.
-#[derive(Default)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Groups(BTreeMap<i32, BTreeSet<Proc>>);
 
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 impl Groups {
-    fn hold(&mut self, group: i32, holder: Proc) {
-        self.0.entry(group).or_default().insert(holder);
+    fn hold(&mut self, group: i32, holder: Option<Proc>) {
+        self.0.entry(group).or_default().extend(holder);
     }
 
-    /// The groups that are still the run's, by the live processes `all` with their groups:
-    /// a known one is in it, so its number was not given to another. One with only unknown
-    /// processes stays here, unproven: it is not signalled, and the run is not gone. One
-    /// without any is dropped.
-    fn proven(&mut self, all: &[(i32, Proc)]) -> Vec<i32> {
+    /// The live processes of the groups that are still the run's: a known process is in the
+    /// group, or one that a known process started. A group with only unknown ones stays
+    /// here, unproven: nothing in it is signalled, and the run is not gone.
+    fn proven(&mut self, mut see: impl FnMut(i32) -> Result<Now>) -> Result<Vec<Proc>> {
         let mut proven = Vec::new();
-        self.0.retain(|group, known| {
-            let now: Vec<Proc> = all
-                .iter()
-                .filter(|(of, _)| of == group)
-                .map(|(_, p)| *p)
-                .collect();
-            if now.iter().any(|p| known.contains(p)) {
-                known.extend(&now);
-                proven.push(*group);
+        let groups: Vec<i32> = self.0.keys().copied().collect();
+        for group in groups {
+            let now = see(group)?;
+            let known = self.0.entry(group).or_default();
+            let of_run =
+                |m: &Member| known.contains(&m.proc) || known.iter().any(|k| k.token == m.parent);
+            if now.live.iter().any(of_run) {
+                let live = now.live.iter().map(|m| m.proc);
+                known.extend(live.clone());
+                proven.extend(live);
+                continue;
             }
-            !now.is_empty()
-        });
-        proven
+            // No process gets the number of a group that there is. So a leader that is
+            // younger than all of the run leads another group.
+            let younger = |m: &Member| known.iter().all(|k| k.token < m.proc.token);
+            let mut live = now.live.iter();
+            let anew = !known.is_empty() && live.any(|m| m.proc.pid == group && younger(m));
+            if now.gone || anew {
+                self.0.remove(&group);
+            }
+        }
+        Ok(proven)
     }
+}
+
+/// The groups of a run that could not be ended, for the next try.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    /// Numbers and tokens hold for one boot.
+    boot: String,
+    groups: Groups,
 }
 
 impl RunLock {
@@ -99,6 +122,44 @@ impl RunLock {
         })
     }
 
+    fn kept(&self) -> PathBuf {
+        self.path.with_extension("groups")
+    }
+
+    fn load(&self) -> Result<Groups> {
+        let text = match std::fs::read(self.kept()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Groups::default()),
+            Err(e) => return Err(e).context("the process groups of an earlier run"),
+        };
+        let kept: Kept =
+            serde_json::from_slice(&text).context("the process groups of an earlier run")?;
+        Ok(if kept.boot == imp::boot()? {
+            kept.groups
+        } else {
+            Groups::default()
+        })
+    }
+
+    fn keep(&self, groups: &Groups) -> Result<()> {
+        let file = self.kept();
+        if groups.0.is_empty() {
+            return match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let kept = Kept {
+            boot: imp::boot()?,
+            groups: groups.clone(),
+        };
+        let dir = file.parent().context("no state directory")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(&serde_json::to_vec(&kept)?)?;
+        tmp.persist(file)?;
+        Ok(())
+    }
+
     /// Take the lock, ending what is left of an earlier run. `in-use` where a process
     /// survives or cannot be found: nothing may read or commit the tree then.
     pub async fn settle(&self) -> Result<Idle> {
@@ -106,17 +167,24 @@ impl RunLock {
         let mut run = String::new();
         (&file).take(64).read_to_string(&mut run)?;
         let run = Some(run).filter(|r| !r.is_empty());
-        let mut groups = Groups::default();
-        // The processes left, or none once this role has the lock. A lock that is held
-        // with no holder found is never taken for free.
-        let mut left = || -> Result<Option<Left>> {
+        let mut groups = self.load()?;
+        let mut saved = groups.clone();
+        // The processes left that may be signalled, or none once this role has the lock. A
+        // lock that is held with no holder found is never taken for free.
+        let mut left = || -> Result<Option<BTreeSet<Proc>>> {
             let taken = taken(&file)?;
-            if taken && run.is_none() {
+            if taken && run.is_none() && groups.0.is_empty() {
                 return Ok(None);
             }
-            let left = members(&self.path, &file, run.as_deref(), &mut groups)?;
-            let some = !left.procs.is_empty() || !groups.0.is_empty();
-            Ok((!taken || some).then_some(left))
+            let found = imp::members(&self.path, &file, run.as_deref(), &mut groups);
+            // Before any signal, and also where the look failed: a later try goes on from it.
+            if groups != saved {
+                self.keep(&groups)?;
+                saved = groups.clone();
+            }
+            let found = found?;
+            let some = !found.is_empty() || !groups.0.is_empty();
+            Ok((!taken || some).then_some(found))
         };
         for (signal, wait) in [(libc::SIGTERM, RUN_GRACE), (libc::SIGKILL, RUN_KILL_WAIT)] {
             if left()?.is_none() {
@@ -124,23 +192,39 @@ impl RunLock {
             }
             // This can wait for the settings' lock. So look again before the signal.
             let limits = Limits::read(&self.env);
-            let Some(found) = left()? else { break };
-            end(&found, signal);
+            let Some(first) = left()? else { break };
             let shown = limits.shown(&wait);
             tracing::warn!(
-                ?found,
+                ?first,
                 signal,
                 "ending a run that outlived its role; {shown}"
             );
             let poll = Duration::from_millis(limits.count(&RUN_POLL_MS));
             let until = Instant::now() + limits.get(&wait);
-            while left()?.is_some() && Instant::now() < until {
+            let mut sent = BTreeSet::new();
+            let mut found = first.clone();
+            loop {
+                for p in &found {
+                    // What the run starts to clean up after TERM may finish.
+                    let meant = signal == libc::SIGKILL || first.contains(p);
+                    if meant && !sent.contains(p) && imp::signal(p, signal) {
+                        sent.insert(*p);
+                    }
+                }
+                if Instant::now() >= until {
+                    break;
+                }
                 sleep(poll).await;
+                match left()? {
+                    Some(now) => found = now,
+                    None => break,
+                }
             }
         }
         if left()?.is_some() {
             bail!("in-use");
         }
+        self.keep(&Groups::default())?;
         file.set_len(0)?;
         file.rewind()?;
         Ok(Idle(file))
@@ -178,156 +262,303 @@ fn taken(file: &File) -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn started(pid: i32) -> Option<u64> {
-    hgl_ai_kit::adaptor::proc::started(pid)
-}
-
-/// The live processes of the run, never this one: those that hold the lock's file, and
-/// those that carry the run's name.
-#[cfg(target_os = "linux")]
-fn members(_path: &Path, file: &File, run: Option<&str>, _groups: &mut Groups) -> Result<Left> {
-    use std::os::unix::fs::MetadataExt as _;
-    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-    let lock = id(file.metadata()?);
-    let name = run.map(|r| format!("{RUN_ENV}={r}").into_bytes());
-    let me = std::process::id() as i32;
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        if pid == me {
-            continue;
-        }
-        let Some(proc) = Proc::of(pid) else {
-            continue;
-        };
-        // Another user's process, a zombie and one that just ended read as empty.
-        let holds = std::fs::read_dir(entry.path().join("fd")).is_ok_and(|fds| {
-            fds.flatten()
-                .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == lock))
-        });
-        let named = || {
-            name.as_ref().is_some_and(|name| {
-                std::fs::read(entry.path().join("environ"))
-                    .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == name))
-            })
-        };
-        // The same process before and after: what was read is of no other one.
-        if (holds || named()) && proc.lives() {
-            found.push(proc);
-        }
-    }
-    Ok(Left {
-        procs: found,
-        groups: Vec::new(),
-    })
-}
-
-/// What libproc says of a live process, not of a zombie.
-#[cfg(not(target_os = "linux"))]
-fn info(pid: i32) -> Option<libc::proc_bsdinfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `info` has room for `size` bytes, and any bytes are a valid value of it.
-    let (n, info) = unsafe {
-        let to = info.as_mut_ptr().cast();
-        let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size);
-        (n, info.assume_init())
+mod imp {
+    //! `/proc` and pidfds.
+    use super::{Groups, Proc, RUN_ENV};
+    use anyhow::Result;
+    use std::{
+        collections::BTreeSet,
+        fs::File,
+        os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        path::Path,
     };
-    (n == size && info.pbi_status != libc::SZOMB).then_some(info)
+
+    pub fn boot() -> Result<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        Ok(id.trim().to_owned())
+    }
+
+    pub fn of(pid: i32) -> Option<Proc> {
+        let token = hgl_ai_kit::adaptor::proc::started(pid)?;
+        Some(Proc { pid, token })
+    }
+
+    /// Whether this process, and no later one with its number, got the signal.
+    pub fn signal(p: &Proc, signal: libc::c_int) -> bool {
+        // SAFETY: pidfd_open(2) takes a number and flags, and returns a new descriptor.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid, 0) };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: the descriptor is new and owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        // The descriptor is bound to one process. Alive after that, it is this one.
+        if !p.lives() {
+            return false;
+        }
+        let info = std::ptr::null::<libc::siginfo_t>();
+        // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
+        let sent =
+            unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0) };
+        sent == 0
+    }
+
+    /// The live processes of the run, never this one: those that hold the lock's file, and
+    /// those that carry the run's name.
+    pub fn members(
+        _path: &Path,
+        file: &File,
+        run: Option<&str>,
+        _groups: &mut Groups,
+    ) -> Result<BTreeSet<Proc>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        let lock = id(file.metadata()?);
+        let name = run.map(|r| format!("{RUN_ENV}={r}").into_bytes());
+        let me = std::process::id() as i32;
+        let mut found = BTreeSet::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let Some(proc) = of(pid) else {
+                continue;
+            };
+            // Another user's process, a zombie and one that just ended read as empty.
+            let holds = std::fs::read_dir(entry.path().join("fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == lock))
+            });
+            let named = || {
+                name.as_ref().is_some_and(|name| {
+                    std::fs::read(entry.path().join("environ"))
+                        .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == name))
+                })
+            };
+            // The same process before and after: what was read is of no other one.
+            if (holds || named()) && proc.lives() {
+                found.insert(proc);
+            }
+        }
+        Ok(found)
+    }
 }
 
-/// In microseconds.
 #[cfg(not(target_os = "linux"))]
-fn started(pid: i32) -> Option<u64> {
-    let info = info(pid)?;
-    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
-}
+mod imp {
+    //! Without `/proc`: `lsof` and libproc. The declarations that libc lacks are as in
+    //! `units/cap/src/procs.rs`.
+    use super::{Groups, Member, Now, Proc};
+    use anyhow::Result;
+    use std::{collections::BTreeSet, ffi::c_int, ffi::c_void, fs::File, path::Path};
 
-/// Every live process that can be seen, with its group.
-#[cfg(not(target_os = "linux"))]
-fn all() -> Result<Vec<(i32, Proc)>> {
-    let mut pids: Vec<libc::pid_t> = vec![0; 1024];
-    loop {
-        let size = size_of_val(pids.as_slice()) as libc::c_int;
-        // SAFETY: `pids` has room for `size` bytes, and the call writes no more.
-        let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-        if n <= 0 {
+    /// `PROC_PIDUNIQIDENTIFIERINFO` and its struct, from xnu's `bsd/sys/proc_info.h`.
+    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+    #[repr(C)]
+    struct Unique {
+        uuid: [u8; 16],
+        uniqueid: u64,
+        /// Of the process that started it, also once it has another parent.
+        puniqueid: u64,
+        idversion: i32,
+        orig_ppidversion: i32,
+        reserve2: u64,
+        reserve3: u64,
+    }
+
+    /// `audit_token_t`: `val[5]` is the number and `val[7]` its version, which no later
+    /// process with the number has.
+    #[repr(C)]
+    struct AuditToken {
+        val: [u32; 8],
+    }
+
+    unsafe extern "C" {
+        /// 0 or an errno value. The kernel compares the version as it signals.
+        fn proc_signal_with_audittoken(token: *mut AuditToken, signal: c_int) -> c_int;
+        /// How many numbers it wrote. The kernel takes the list under one lock.
+        fn proc_listpgrppids(group: libc::pid_t, buffer: *mut c_void, size: c_int) -> c_int;
+    }
+
+    pub fn boot() -> Result<String> {
+        let mut id = [0u8; 64];
+        let mut size = id.len();
+        let name = c"kern.bootsessionuuid";
+        // SAFETY: `id` has room for `size` bytes, and nothing is set.
+        let done = unsafe {
+            let to = id.as_mut_ptr().cast();
+            libc::sysctlbyname(name.as_ptr(), to, &mut size, std::ptr::null_mut(), 0)
+        };
+        if done != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        // A full buffer may lack some.
-        if (n as usize) < pids.len() {
-            pids.truncate(n as usize);
-            break;
-        }
-        pids.resize(pids.len() * 2, 0);
+        let id = String::from_utf8_lossy(&id[..size.min(id.len())]).into_owned();
+        Ok(id.trim_end_matches('\0').to_owned())
     }
-    let of = |pid: i32| {
-        let info = info(pid)?;
-        let started = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
-        Some((info.pbi_pgid as i32, Proc { pid, started }))
-    };
-    Ok(pids.into_iter().filter_map(of).collect())
-}
 
-/// Without `/proc`: the holders of the lock's file, by `lsof`, and their groups.
-#[cfg(not(target_os = "linux"))]
-fn members(path: &Path, _file: &File, _run: Option<&str>, groups: &mut Groups) -> Result<Left> {
-    let mut procs: Vec<Proc> = holders(path)?.into_iter().filter_map(Proc::of).collect();
-    if !procs.is_empty() {
-        // The same process before and after a list that has it: it is the holder.
-        let again = holders(path)?;
-        procs.retain(|p| again.contains(&p.pid) && p.lives());
+    fn pidinfo<T>(pid: i32, flavor: c_int, arg: u64) -> Option<T> {
+        let size = size_of::<T>() as c_int;
+        let mut info = std::mem::MaybeUninit::<T>::zeroed();
+        // SAFETY: `info` has room for `size` bytes, and T is the plain struct of `flavor`.
+        let n = unsafe { libc::proc_pidinfo(pid, flavor, arg, info.as_mut_ptr().cast(), size) };
+        // SAFETY: the call filled the whole struct.
+        (n == size).then(|| unsafe { info.assume_init() })
     }
-    for p in &procs {
-        // SAFETY: getpgid(2) and getpgrp(2) read and write no memory.
-        let (group, own) = unsafe { (libc::getpgid(p.pid), libc::getpgrp()) };
+
+    fn unique(pid: i32) -> Option<Unique> {
+        pidinfo(pid, PROC_PIDUNIQIDENTIFIERINFO, 0)
+    }
+
+    /// A live process, with its group.
+    fn look(pid: i32) -> Option<(i32, Member)> {
+        let first = unique(pid)?;
+        let info: libc::proc_bsdinfo = pidinfo(pid, libc::PROC_PIDTBSDINFO, 0)?;
+        // The same process before and after: the group is of no other one.
+        let same = unique(pid)?.uniqueid == first.uniqueid;
+        (same && info.pbi_status != libc::SZOMB).then(|| {
+            let token = first.uniqueid;
+            let member = Member {
+                proc: Proc { pid, token },
+                parent: first.puniqueid,
+            };
+            (info.pbi_pgid as i32, member)
+        })
+    }
+
+    /// Ended and not collected yet. The argument 1 makes the call answer for one.
+    fn zombie(pid: i32) -> bool {
+        pidinfo::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO, 1)
+            .is_some_and(|info| info.pbi_status == libc::SZOMB)
+    }
+
+    pub fn of(pid: i32) -> Option<Proc> {
+        Some(look(pid)?.1.proc)
+    }
+
+    /// Whether this process, and no later one with its number, got the signal. An exec
+    /// gives it another version: then the next look tries again.
+    pub fn signal(p: &Proc, signal: libc::c_int) -> bool {
+        let Some(now) = unique(p.pid).filter(|now| now.uniqueid == p.token) else {
+            return false;
+        };
+        let mut token = AuditToken { val: [0; 8] };
+        token.val[5] = p.pid as u32;
+        token.val[7] = now.idversion as u32;
+        // SAFETY: the token is a plain value, and the kernel checks its version.
+        unsafe { proc_signal_with_audittoken(&mut token, signal) == 0 }
+    }
+
+    /// The numbers of a group's processes at one instant, with those not collected yet.
+    fn listed(group: i32) -> Result<Vec<i32>> {
+        let mut pids: Vec<libc::pid_t> = vec![0; 256];
+        loop {
+            let size = size_of_val(pids.as_slice()) as c_int;
+            // SAFETY: `pids` has room for `size` bytes, and errno is this thread's own.
+            let n = unsafe {
+                // 0 is an empty group and a refusal too: only errno tells them apart.
+                *libc::__error() = 0;
+                proc_listpgrppids(group, pids.as_mut_ptr().cast(), size)
+            };
+            if n <= 0 {
+                let e = std::io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(0 | libc::ESRCH) => Ok(Vec::new()),
+                    _ => Err(e.into()),
+                };
+            }
+            // A full buffer may lack some.
+            if (n as usize) < pids.len() {
+                pids.truncate(n as usize);
+                return Ok(pids);
+            }
+            pids.resize(pids.len() * 2, 0);
+        }
+    }
+
+    fn see(group: i32) -> Result<Now> {
+        let pids = listed(group)?;
+        let looked = pids.iter().filter_map(|pid| look(*pid));
+        let live: Vec<Member> = looked
+            .filter(|(of, _)| *of == group)
+            .map(|(_, member)| member)
+            .collect();
+        let gone = live.is_empty() && {
+            // One that was listed can have started another before it ended. What had ended
+            // before the second list has not, so a list of these alone is the proof.
+            let ended: BTreeSet<i32> = pids.into_iter().filter(|pid| zombie(*pid)).collect();
+            listed(group)?.iter().all(|pid| ended.contains(pid))
+        };
+        Ok(Now { live, gone })
+    }
+
+    /// The live processes of the run, never this one: the holders of the lock's file, and
+    /// what is in their groups.
+    pub fn members(
+        path: &Path,
+        _file: &File,
+        _run: Option<&str>,
+        groups: &mut Groups,
+    ) -> Result<BTreeSet<Proc>> {
+        let first: Vec<_> = holders(path)?
+            .into_iter()
+            .map(|(pid, group)| (group, of(pid)))
+            .collect();
+        // SAFETY: getpgrp(2) reads and writes no memory.
+        let own = unsafe { libc::getpgrp() };
         // Cap leads a group of its own.
-        if group > 1 && group != own && p.lives() {
-            groups.hold(group, *p);
+        let apart = |group: i32| group > 1 && group != own;
+        for (group, _) in first.iter().filter(|(group, _)| apart(*group)) {
+            // Also of a holder that ended meanwhile.
+            groups.hold(*group, None);
         }
+        let mut found = BTreeSet::new();
+        if !first.is_empty() {
+            // The same process before and after a list that has it: it is the holder.
+            let again = holders(path)?;
+            for (group, p) in first {
+                let Some(p) = p.filter(|p| again.contains(&(p.pid, group)) && p.lives()) else {
+                    continue;
+                };
+                found.insert(p);
+                if apart(group) {
+                    groups.hold(group, Some(p));
+                }
+            }
+        }
+        found.extend(groups.proven(see)?);
+        Ok(found)
     }
-    let proven = if groups.0.is_empty() {
-        Vec::new()
-    } else {
-        groups.proven(&all()?)
-    };
-    Ok(Left {
-        procs,
-        groups: proven,
-    })
-}
 
-#[cfg(not(target_os = "linux"))]
-fn holders(path: &Path) -> Result<Vec<i32>> {
-    let list = |program: &str| {
-        std::process::Command::new(program)
-            .args(["-F", "p", "--"])
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-    };
-    // lsof exits 1 when nothing matches.
-    let out = list("/usr/sbin/lsof").or_else(|_| list("lsof"))?;
-    let me = std::process::id() as i32;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix('p')?.parse().ok())
-        .filter(|pid| *pid != me && *pid > 1)
-        .collect())
-}
-
-fn end(left: &Left, signal: libc::c_int) {
-    for group in &left.groups {
-        // SAFETY: kill(2) reads and writes no memory.
-        unsafe { libc::kill(-group, signal) };
-    }
-    for p in left.procs.iter().filter(|p| p.lives()) {
-        // SAFETY: as above.
-        unsafe { libc::kill(p.pid, signal) };
+    /// Each holder of the lock's file with its group.
+    fn holders(path: &Path) -> Result<Vec<(i32, i32)>> {
+        let list = |program: &str| {
+            std::process::Command::new(program)
+                .args(["-g", "-F", "pg", "--"])
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+        };
+        // lsof exits 1 when nothing matches.
+        let out = list("/usr/sbin/lsof").or_else(|_| list("lsof"))?;
+        let me = std::process::id() as i32;
+        let mut found = Vec::new();
+        let mut pid = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(n) = line.strip_prefix('p') {
+                pid = n.parse::<i32>().ok().filter(|pid| *pid != me && *pid > 1);
+            } else if let Some(n) = line.strip_prefix('g')
+                && let (Some(pid), Ok(group)) = (pid, n.parse())
+            {
+                found.push((pid, group));
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -337,35 +568,84 @@ mod left {
 
     #[test]
     fn a_number_that_another_process_has_now_is_not_signalled() {
-        let me = Proc::of(std::process::id() as i32).unwrap();
+        let me = imp::of(std::process::id() as i32).unwrap();
         assert!(me.lives());
         let gone = Proc {
-            started: me.started + 1,
+            token: me.token + 1,
             ..me
         };
         assert!(!gone.lives());
-        let left = Left {
-            procs: vec![gone],
-            groups: vec![],
-        };
         // It would end this test.
-        end(&left, libc::SIGKILL);
+        assert!(!imp::signal(&gone, libc::SIGKILL));
+        assert!(imp::signal(&me, libc::SIGWINCH));
+    }
+
+    fn p(pid: i32, token: u64) -> Proc {
+        Proc { pid, token }
+    }
+
+    /// The live processes of a group as (number, token, the parent's token).
+    fn now(live: &[(i32, u64, u64)]) -> impl FnMut(i32) -> Result<Now> {
+        let of = |(pid, token, parent): &(i32, u64, u64)| Member {
+            proc: p(*pid, *token),
+            parent: *parent,
+        };
+        let mut live = Some(live.iter().map(of).collect());
+        move |_| {
+            Ok(Now {
+                live: live.take().unwrap(),
+                gone: false,
+            })
+        }
     }
 
     #[test]
-    fn a_group_is_the_run_s_for_as_long_as_a_known_process_is_in_it() {
-        let p = |pid, started| Proc { pid, started };
+    fn a_group_is_the_run_s_for_as_long_as_a_process_of_the_run_is_in_it() {
         let mut groups = Groups::default();
-        groups.hold(10, p(10, 1));
+        groups.hold(10, Some(p(10, 5)));
         // The holder's child closed the lock. It is known from here on.
-        assert_eq!(groups.proven(&[(10, p(10, 1)), (10, p(11, 2))]), [10]);
-        // The holder is gone and the child has a child.
-        assert_eq!(groups.proven(&[(10, p(11, 2)), (10, p(12, 3))]), [10]);
+        let found = groups.proven(now(&[(10, 5, 1), (11, 6, 5)])).unwrap();
+        assert_eq!(found, [p(10, 5), p(11, 6)]);
+        // The holder is gone, and so is the child, which started another one.
+        let found = groups.proven(now(&[(12, 7, 6)])).unwrap();
+        assert_eq!(found, [p(12, 7)]);
         // Only processes that nobody knows: no signal, and the run is not gone.
-        assert!(groups.proven(&[(10, p(10, 9)), (20, p(12, 3))]).is_empty());
+        assert!(groups.proven(now(&[(13, 9, 8)])).unwrap().is_empty());
         assert_eq!(groups.0.len(), 1);
-        assert!(groups.proven(&[(20, p(20, 1))]).is_empty());
+        // None was seen alive, which is no proof.
+        assert!(groups.proven(now(&[])).unwrap().is_empty());
+        assert_eq!(groups.0.len(), 1);
+        let gone = |_| {
+            Ok(Now {
+                live: vec![],
+                gone: true,
+            })
+        };
+        let mut ended = groups.clone();
+        assert!(ended.proven(gone).unwrap().is_empty());
+        assert!(ended.0.is_empty());
+        // A younger leader has the number now, so the run's group is gone.
+        assert!(groups.proven(now(&[(10, 20, 1)])).unwrap().is_empty());
         assert!(groups.0.is_empty());
+    }
+
+    #[test]
+    fn groups_that_were_not_ended_are_there_for_the_next_try_of_this_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
+        let runs = RunLock::new(&env, "host-a=demo=12").unwrap();
+        assert_eq!(runs.load().unwrap(), Groups::default());
+        let mut groups = Groups::default();
+        groups.hold(10, Some(p(10, 5)));
+        groups.hold(20, None);
+        runs.keep(&groups).unwrap();
+        assert_eq!(runs.load().unwrap(), groups);
+        let boot = "another".into();
+        let old = serde_json::to_vec(&Kept { boot, groups }).unwrap();
+        std::fs::write(runs.kept(), old).unwrap();
+        assert_eq!(runs.load().unwrap(), Groups::default());
+        runs.keep(&Groups::default()).unwrap();
+        assert!(!runs.kept().exists());
     }
 }
 

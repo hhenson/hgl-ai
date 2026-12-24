@@ -456,6 +456,15 @@ async fn lines(
     error
 }
 
+/// The failure of a launch that the controller ended before cap was started.
+fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> {
+    if let Some((why, ending)) = control.ended() {
+        run.ending = Some(ending);
+        bail!("{why}");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn launch(
     env: &Env,
@@ -479,11 +488,7 @@ pub async fn launch(
             &stop,
         ))
         .await;
-    control.heard();
-    if let Some((why, ending)) = control.ended() {
-        run.ending = Some(ending);
-        bail!("{why}");
-    }
+    unless_ended(control, run)?;
     let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
@@ -497,11 +502,14 @@ pub async fn launch(
             let git_dir = git
                 .checkout_git_dir(cwd)?
                 .context("missing Git directory")?;
-            let common = git.run_bytes_env(
-                cwd,
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                &[],
-            )?;
+            let common = control
+                .step(git.stoppable_bytes(
+                    cwd,
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                ))
+                .await;
+            unless_ended(control, run)?;
+            let common = common?;
             let common = OsStr::from_bytes(
                 common
                     .strip_suffix(b"\n")
@@ -549,6 +557,9 @@ pub async fn launch(
             cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, repo);
         }
     }
+    // Nothing waits from here to the spawn. A later end stops the run.
+    control.heard().await;
+    unless_ended(control, run)?;
     idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.

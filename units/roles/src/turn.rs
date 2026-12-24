@@ -245,7 +245,7 @@ impl Checkout {
         let tip = match self.trees.main_tip().await {
             Ok(tip) => tip,
             Err(e) => {
-                let why = single_line(&e.to_string(), 300);
+                let why = self.trees.diagnostic(&e.to_string());
                 return Ok(Some((format!("it could not be fetched ({why})"), vec![])));
             }
         };

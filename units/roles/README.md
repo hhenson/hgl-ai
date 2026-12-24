@@ -19,8 +19,10 @@ cannot release the active turn's claim. Beside it is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
-a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
-the commit and push facts and restores the previous waits.
+a new turn answers `in-use` and a round end stays owed. On macOS the
+process groups of such a run are kept beside the lock for the next try.
+If release fails, the role keeps the commit and push facts and restores
+the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
