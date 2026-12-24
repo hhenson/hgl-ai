@@ -1839,6 +1839,7 @@ fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
             let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             let after = mark["opened"][0]["after"].as_object_mut().unwrap();
             after.remove("saved").unwrap();
+            after.remove("files").unwrap();
             fs::write(path, mark.to_string()).unwrap();
         }
 
@@ -1942,7 +1943,9 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
 fn unname_salvage(f: &Fixture) {
     let path = f.root.join("work/.tasks/.removed-demo#12");
     let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    mark.as_object_mut().unwrap().remove("saved").unwrap();
+    for list in ["saved", "files"] {
+        mark.as_object_mut().unwrap().remove(list).unwrap();
+    }
     fs::write(path, mark.to_string()).unwrap();
 }
 

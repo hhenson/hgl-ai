@@ -395,6 +395,40 @@ fn a_kept_place_of_an_earlier_life_still_counts() {
     assert_eq!(f.ok(&["make"], of(72))["reused"], false);
 }
 
+/// A mark that lost `saved` still lists each file. A later life takes that list over, also
+/// where only the separate patch of staged changes is left.
+#[test]
+fn a_staged_patch_of_an_earlier_life_still_counts() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    f.git
+        .run(&src, ["restore", "--source=HEAD", "--worktree", "base"])
+        .unwrap();
+    f.free(KEY, turn("impl"));
+    let gone = f.ok(&SALVAGE, Value::Null);
+    let patch = Path::new(gone["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(patch).unwrap();
+    let mut lines = text.lines();
+    let staged = lines.find_map(|line| line.strip_prefix("# staged patch: "));
+    let staged = Path::new(staged.unwrap());
+    let path = f.root.join("work/.tasks/.removed-demo#12");
+    let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    mark.as_object_mut().unwrap().remove("saved").unwrap();
+    fs::write(&path, mark.to_string()).unwrap();
+    fs::remove_file(patch).unwrap();
+
+    goes_on(&f, 70);
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let name = staged.file_name().unwrap().to_str().unwrap();
+    let left = format!("unsaved work in salvage/{name}");
+    stalled(&f, &REOPEN, Value::Null, &left);
+    fs::remove_file(staged).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}
+
 /// The first request of the next life can be for a copy.
 #[test]
 fn a_copy_finishes_a_removal_that_was_cut_short() {

@@ -200,10 +200,10 @@ impl Place {
     fn open(&self, life: Option<u64>, mut why: Value) -> Result<Life> {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
-        // Without its own list, as from an earlier version, a reopening completes it.
-        let saved = mark["saved"].is_array().then(|| saved_files(&mark));
+        // As the mark has them: each alone can name what is left, and a reopening completes
+        // a record without `saved`, as from an earlier version.
         why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"],
-            "saved":saved});
+            "saved":mark["saved"],"files":mark["files"],"kept":mark["kept"]});
         now.life = life.unwrap_or(now.life);
         now.unknown = false;
         now.opened.push(why);
