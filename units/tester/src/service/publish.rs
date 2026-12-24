@@ -111,6 +111,8 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "sent_start",
         "starting",
         "gone",
+        "closed",
+        "ended_by",
         "kept",
         "retry_of",
         "retry_request",

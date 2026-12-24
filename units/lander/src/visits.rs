@@ -27,6 +27,19 @@ struct Seen {
     first: bool,
 }
 
+/// The receiver did not answer about a pull request: it is not open onto `main`, or its
+/// source branch is gone. It is asked again once Forge tells of the head again, or of an
+/// edit that can have moved the base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Refused {
+    /// The newest place that told of the head when it was asked.
+    told: u64,
+    made: Time,
+    /// Its row can be one of those that were lost: see [Unsure].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsure: bool,
+}
+
 /// Rows were lost, and EVT had come this far then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Unsure {
@@ -47,6 +60,7 @@ pub struct Visits {
     hub: Arc<dyn Hub>,
     name: String,
     seen: BTreeMap<u64, Seen>,
+    refused: BTreeMap<u64, Refused>,
     /// Until the lander has looked at every pull request told of by then, one without a row
     /// can have had an earlier visit.
     unsure: Option<Unsure>,
@@ -55,11 +69,18 @@ pub struct Visits {
     mended: Option<String>,
 }
 
+type Whole = (BTreeMap<u64, Seen>, BTreeMap<u64, Refused>, Option<Unsure>);
+
 /// The document's rows and its `unsure`. `None`: a part of it cannot be read.
-fn whole(value: &Value) -> Option<(BTreeMap<u64, Seen>, Option<Unsure>)> {
+fn whole(value: &Value) -> Option<Whole> {
     let seen = serde_json::from_value(value["seen"].clone()).ok()?;
     let unsure = serde_json::from_value(value["unsure"].clone()).ok()?;
-    Some((seen, unsure))
+    // An earlier lander wrote none.
+    let refused = match value.get("refused") {
+        Some(rows) => serde_json::from_value(rows.clone()).ok()?,
+        None => BTreeMap::new(),
+    };
+    Some((seen, refused, unsure))
 }
 
 impl Visits {
@@ -72,6 +93,7 @@ impl Visits {
             hub,
             name,
             seen: BTreeMap::new(),
+            refused: BTreeMap::new(),
             unsure: None,
             revision: doc.as_ref().map(|d| d.revision),
             mended: None,
@@ -79,8 +101,8 @@ impl Visits {
         let Some(doc) = doc else {
             return Ok(visits);
         };
-        if let Some((seen, unsure)) = whole(&doc.value) {
-            (visits.seen, visits.unsure) = (seen, unsure);
+        if let Some(read) = whole(&doc.value) {
+            (visits.seen, visits.refused, visits.unsure) = read;
             return Ok(visits);
         }
         let kept = unread::keep(visits.hub.as_ref(), &doc).await?;
@@ -134,24 +156,42 @@ impl Visits {
         seen.is_some_and(|s| s.told >= told && s.made == evt.created)
     }
 
+    /// Whether the receiver did not answer since this place of `evt` told of the head.
+    pub fn refused(&self, pr: u64, told: u64, evt: &StreamState) -> bool {
+        let row = self.refused.get(&pr);
+        row.is_some_and(|r| r.told >= told && r.made == evt.created)
+    }
+
+    /// Keep that the receiver does not answer about this pull request.
+    pub async fn refuse(&mut self, pr: u64, told: u64, evt: &StreamState) -> Result<()> {
+        let unsure = self.unsure.is_some() || self.refused.get(&pr).is_some_and(|r| r.unsure);
+        let made = evt.created;
+        let row = Refused { told, made, unsure };
+        self.refused.insert(pr, row);
+        Ok(self.save(self.seen.clone()).await?)
+    }
+
     /// The place after which evidence counts for `visit`, which the receiver
     /// has just named. It is saved before it is used.
     pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
         let evt = self.evt().await?;
+        // It answers now.
+        let refused = self.refused.remove(&pr);
         let old = self.seen.get(&pr);
         let old = old.filter(|s| s.visit == visit && s.made == evt.created);
-        if let Some(old) = old.filter(|s| s.told >= told) {
+        if let Some(old) = old.filter(|s| s.told >= told && refused.is_none()) {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
-        let new = self.unsure.is_none() && !self.seen.contains_key(&pr);
+        let unsure = self.unsure.is_some() || refused.is_some_and(|r| r.unsure);
+        let new = !unsure && !self.seen.contains_key(&pr);
         let first = old.map_or(new, |old| old.first);
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
             after,
             made: evt.created,
-            told,
+            told: old.map_or(told, |old| old.told.max(told)),
             first,
         };
         seen.insert(pr, new);
@@ -168,16 +208,21 @@ impl Visits {
         Some(if seen.first { 0 } else { seen.after + 1 })
     }
 
-    /// The pull requests with a visit.
+    /// The pull requests with a visit, and those that the receiver does not answer about.
     pub fn pulls(&self) -> Vec<u64> {
-        self.seen.keys().copied().collect()
+        self.seen
+            .keys()
+            .chain(self.refused.keys())
+            .copied()
+            .collect()
     }
 
     /// Forget the pull requests that are over.
     pub async fn forget(&mut self, over: impl Fn(u64) -> bool) -> Result<()> {
-        if !self.seen.keys().any(|pr| over(*pr)) {
+        if !self.pulls().into_iter().any(&over) {
             return Ok(());
         }
+        self.refused.retain(|pr, _| !over(*pr));
         let mut seen = self.seen.clone();
         seen.retain(|pr, _| !over(*pr));
         Ok(self.save(seen).await?)
@@ -186,6 +231,9 @@ impl Visits {
     /// An error can hide a write that was stored: load again after one.
     async fn save(&mut self, seen: BTreeMap<u64, Seen>) -> Result<(), HubError> {
         let mut value = json!({"seen": seen});
+        if !self.refused.is_empty() {
+            value["refused"] = json!(self.refused);
+        }
         if let Some(at) = self.unsure {
             value["unsure"] = json!(at);
         }
@@ -213,6 +261,10 @@ pub struct Pull {
     /// The first read, for one that was open before the hub was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<u64>,
+    /// The newest edit that can have moved its base: the receiver answers only about one
+    /// that is open onto `main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<u64>,
     /// The newest place that named its task, and the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<(u64, u64)>,
@@ -232,13 +284,20 @@ impl Pull {
             Some("pull-request-read") => (None, Some(seq)),
             _ => (None, None),
         };
-        let task = a.issue.map(|task| (seq, task));
-        Some((name, Self { head, read, task }))
+        let edited = m.body["kind"] == "pull-request-edited" && m.body["base_changed"] != false;
+        let pull = Self {
+            head,
+            read,
+            base: edited.then_some(seq),
+            task: a.issue.map(|task| (seq, task)),
+        };
+        Some((name, pull))
     }
 
     pub fn add(&mut self, other: &Self) {
         self.head = self.head.max(other.head);
         self.read = self.read.into_iter().chain(other.read).min();
+        self.base = self.base.max(other.base);
         self.task = self.task.max(other.task);
     }
 
@@ -247,12 +306,14 @@ impl Pull {
         self.task.map(|(_, task)| task)
     }
 
-    /// The newest place that told of its head, `Some(None)` if it is over.
+    /// The newest place that told of its head or its base, `Some(None)` if it is over. An
+    /// edit alone does not say that it is open.
     pub fn told(&self) -> Option<Option<u64>> {
-        match self.head {
-            Some((at, open)) => Some(open.then_some(at)),
-            None => self.read.map(Some),
-        }
+        let at = match self.head {
+            Some((at, open)) => open.then_some(at),
+            None => Some(self.read?),
+        };
+        Some(at.map(|at| at.max(self.base.unwrap_or(0))))
     }
 }
 

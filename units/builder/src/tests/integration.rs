@@ -938,9 +938,7 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     // Each runs in the clone, and needs no grant of its checkout.
     assert!(fetches.lines().all(|line| Path::new(line) == common));
     // The cap stub can now protect the shared objects without racing fetch.
-    let job = lane
-        .prepare(&record, Value::Null, &Default::default())
-        .unwrap();
+    let job = lane.prepare(&record, &[], &Default::default()).unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -994,7 +992,7 @@ async fn linked_gate_verifies_merge_with_read_only_objects() {
         "base":base,"head":head,"unit":"demo","purpose":"gate"}}}});
     let job = fixture
         .lane
-        .prepare(&record, Value::Null, &Default::default())
+        .prepare(&record, &[], &Default::default())
         .unwrap();
     assert_eq!(job.tree, git(&origin, &["rev-parse", "HEAD^{tree}"]));
     assert_proofs(&gate, &["merge-tree", "write-tree"]);
@@ -1049,11 +1047,11 @@ async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
     let (one, two) = ("20261218-163500-4c2a30", "20261218-163500-4c2a31");
     let first = fixture
         .lane
-        .prepare(&record(one), Value::Null, &Default::default())
+        .prepare(&record(one), &[], &Default::default())
         .unwrap();
     let second = fixture
         .lane
-        .prepare(&record(two), Value::Null, &Default::default())
+        .prepare(&record(two), &[], &Default::default())
         .unwrap();
     assert!(first.ws.base_sha.is_none());
     assert_eq!(
@@ -1271,7 +1269,7 @@ denied 'cat "$common/../../../secret"'
         "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
     let job = fixture
         .lane
-        .prepare(&record, Value::Null, &Default::default())
+        .prepare(&record, &[], &Default::default())
         .unwrap();
     assert_eq!(
         git(&task, &["rev-parse", "origin/main"]),
@@ -1297,6 +1295,96 @@ denied 'cat "$common/../../../secret"'
     let built = Path::new(&job.ws.build).join("out");
     assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// hgl-ai#4453: under the real cap a step runs the program of `units/checks` that main has,
+/// and not the installed one, and cannot write it. What the real rules find in main is
+/// compared there, in a checkout that borrows the clone's objects.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_judges_by_the_program_of_main_and_excuses_the_faults_of_main() {
+    let fixture = LinkedFixture::with_recipe(
+        r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='confined'
+env={HGL_AI_CHECKS='false'}
+run="""
+set -eu
+"$HGL_AI_CHECKS" health > /dev/null
+if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
+"""
+"#,
+    )
+    .await;
+    let LinkedFixture { root, common, .. } = &fixture;
+    let origin = root.join("origin");
+    let home = ["", "home", "someone", "key"].join("/");
+    for (path, text) in [
+        ("units/checks/src/rules.txt", "rules\n".to_owned()),
+        ("units/next/notes.md", format!("see {home}\n")),
+    ] {
+        fs::create_dir_all(origin.join(path).parent().unwrap()).unwrap();
+        fs::write(origin.join(path), text).unwrap();
+    }
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "a fault of main"]);
+    let version = git(&origin, &["rev-parse", "HEAD"]);
+    let branch = git(&origin, &["branch", "--show-current"]);
+    git(&origin, &["switch", "-c", "topic"]);
+    let change = |path: &str, text: &str| {
+        fs::write(origin.join(path), text).unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "change"]);
+        git(&origin, &["rev-parse", "HEAD"])
+    };
+    let clean = change("units/demo/notes.md", "clean\n");
+    let own = change("units/demo/notes.md", &format!("see {home}\n"));
+    git(&origin, &["switch", &branch]);
+    git(common, &["fetch", "origin", "topic"]);
+
+    let build = "20261218-163500-4c2a60";
+    let packed = root.join("service/artifacts").join(build).join("pack/bin");
+    fs::create_dir_all(&packed).unwrap();
+    fs::copy(
+        real_program("checks", "hgl-ai-checks"),
+        packed.join("hgl-ai-checks"),
+    )
+    .unwrap();
+    let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
+    let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
+    fixture.use_real_cap();
+    for (n, head, passes) in [(1, clean, true), (2, own, false)] {
+        let task = fixture.linked(&format!("task-{n}"), &format!(".tasks/hgl-ai#1{n}"), &head);
+        fixture.play("make", &format!("host-a=hgl-ai=1{n}"), &task);
+        let record = json!({"id":format!("20261218-163500-4c2a7{n}"),"repo":"hgl-ai",
+            "issue":10 + n,"head":head,"unit":"demo","purpose":"iterate","asked":{"request":{
+            "body":{"issue":10 + n,"repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate",
+            "keep_going":true}}}});
+        let lane = &fixture.lane;
+        let job = lane.prepare(&record, &landed, &Default::default()).unwrap();
+        let cancel = crate::exec::Cancel::default();
+        let summary = lane.execute_job(&job, &cancel, &mut |_| {}).unwrap();
+        let step = |name: &str| summary.steps.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            step("confined").status,
+            crate::build::StepStatus::Pass,
+            "{summary:?}"
+        );
+        let literals = step("checks-literals");
+        assert_eq!(literals.exit, Some(3), "{literals:?}");
+        assert_eq!(
+            literals.status == crate::build::StepStatus::Pass,
+            passes,
+            "{literals:?}"
+        );
+        let why = literals.reason.clone().unwrap_or_default();
+        assert_eq!(
+            why.contains("units/next/notes.md") && why.contains(build),
+            passes,
+            "{why}"
+        );
+    }
 }
 
 /// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
@@ -1332,9 +1420,7 @@ async fn real_cap_gives_a_step_no_compiler_wrapper() {
         "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{
         "issue":12,"repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
     let lane = &fixture.lane;
-    let job = lane
-        .prepare(&record, Value::Null, &Default::default())
-        .unwrap();
+    let job = lane.prepare(&record, &[], &Default::default()).unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -1403,7 +1489,7 @@ parser='cargo'
         record["asked"] = json!({"request":{"env":{"about":{"issue":issue}},"body":body}});
         let job = fixture
             .lane
-            .prepare(&record, Value::Null, &Default::default())
+            .prepare(&record, &[], &Default::default())
             .unwrap();
         let summary = fixture
             .lane
@@ -1529,6 +1615,128 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
     let header = run(&["config", "--get", "http.extraHeader"]);
     assert_eq!(header.status.code(), Some(1));
     assert!(header.stdout.is_empty());
+}
+
+/// hgl-ai#4539: a Mac build home has a plain Rust in `toolchain` and no rustup. Its Cargo
+/// runs in the dependency fetch, which reads that directory and nothing beside it.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
+    use crate::{
+        cap::Method,
+        exec::local::{FetchChild, Local},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let toolchain = home.join("toolchain");
+    for dir in ["toolchain/bin", "toolchain/lib/rustlib", "src"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(home.join("src/real-cap"), real_cap()).unwrap();
+    fs::write(toolchain.join("lib/library"), "library").unwrap();
+    fs::write(home.join("private"), "private").unwrap();
+    let cargo = toolchain.join("bin/cargo");
+    let script = format!(
+        "#!/bin/sh\nset -eu\ncat '{0}/lib/library'\n\
+         if cat '{1}/private'; then exit 11; fi\n\
+         if echo no > '{0}/lib/new'; then exit 12; fi\necho; echo done\n",
+        toolchain.display(),
+        home.display()
+    );
+    fs::write(&cargo, script).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let local = Local::new(
+        root.join("service"),
+        Default::default(),
+        crate::git::Git::isolated(&home.join("none")),
+    )
+    .recorded_with(Method::Rlimit)
+    .unwrap();
+    let layout = local.fetch_layout().unwrap();
+    let run = layout.root.join("runs/one");
+    fs::create_dir(&run).unwrap();
+    let src = home.join("src");
+    let log = root.join("fetch.log");
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(&src);
+    let ran = |cargo| {
+        let fetch = FetchChild {
+            home: &home,
+            src: &src,
+            layout: &layout,
+            run: &run,
+            rustup_home: None,
+            cargo,
+        };
+        let ran = local.fetch_child(&fetch, &cmd, &log, &Default::default());
+        (ran, fs::read_to_string(&log).unwrap_or_default())
+    };
+    let (with, text) = ran(Some(&*cargo));
+    assert_eq!(with.exit, Some(0), "{with:?}\n{text}");
+    assert!(
+        text.contains("library") && text.ends_with("done\n"),
+        "{text}"
+    );
+    assert!(!toolchain.join("lib/new").exists());
+    // The control: it is this grant that lets it run.
+    let (without, text) = ran(None);
+    assert_ne!(without.exit, Some(0), "{without:?}\n{text}");
+}
+
+/// The version check starts the real `rustc` of a plain Rust, which loads its libraries
+/// from the directory above its `bin` (hgl-ai#4539).
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_runs_a_plain_rustc_for_its_version() {
+    use crate::{
+        cap::Method,
+        exec::{
+            launch::Launcher,
+            toolchain::{Ensure, ensure},
+        },
+    };
+    let says = |args: &[&str]| {
+        let out = Command::new("rustc").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let bin = Path::new(says(&["--print", "sysroot"]).trim()).join("bin");
+    let version = says(&["-vV"]);
+    let release = version.lines().find_map(|l| l.strip_prefix("release: "));
+    let release = release.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["home", "src", "fetch"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("fetch/real-cap"), real_cap()).unwrap();
+    let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+    let check = |channel: &str| {
+        let pin = format!("[toolchain]\nchannel = \"{channel}\"\n");
+        fs::write(root.join("src/rust-toolchain.toml"), pin).unwrap();
+        let e = Ensure {
+            src: &root.join("src"),
+            cargo: Some(&bin.join("cargo")),
+            home: &root.join("home"),
+            rustup_home: None,
+            path: bin.as_os_str(),
+            root: &root.join("fetch"),
+            lock: &root.join("fetch/lock"),
+            log_dir: &root,
+            launcher: &launcher,
+        };
+        ensure(&e, &Default::default())
+    };
+    let log = || fs::read_to_string(root.join("rustc-version.log")).unwrap_or_default();
+    assert_eq!(check(release), Ok(()), "{}", log());
+    let err = check("1.1").unwrap_err();
+    assert!(
+        err.contains("names Rust 1.1,") && err.contains(&format!("is {release}.")),
+        "{err}"
+    );
 }
 
 /// The fetch of main runs in the shared clone. An account's settings for the checkout or

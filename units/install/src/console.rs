@@ -265,6 +265,8 @@ pub fn manager(host: &Host) -> impl Fn(&[&str]) -> Result<String> {
 mod tests {
     use super::*;
     use crate::sys::Output;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+    use std::os::unix::fs::PermissionsExt;
 
     const USERS: &str = "[sign_in]\nusers = [{ email = 'o@example.com' }]\n";
 
@@ -312,12 +314,21 @@ mod tests {
             closed(&sys, NAME, "svc").level
         };
         use hgl_ai_kit::Level;
+        let made = OwnedDir::new("console-login").unwrap();
+        let of = |name: &str| made.path().join(name).to_str().unwrap().to_owned();
+        let (open, shut) = (of("open"), of("shut"));
+        for (dir, mode) in [(&open, 0o700), (&shut, 0o000)] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // The one good answer: reading is refused.
+        assert_eq!(level("own", &shut), Level::Ok);
         // This process can open it, so an agent beside it could too.
-        assert_eq!(level("own", "/"), Level::Fail);
-        assert_eq!(level("own", "/no/such/directory"), Level::Fail);
+        assert_eq!(level("own", &open), Level::Fail);
+        assert_eq!(level("own", &of("none")), Level::Fail);
         assert_eq!(level("own", ""), Level::Fail);
-        assert_eq!(level("", "/root"), Level::Fail);
-        assert_eq!(level("svc", "/root"), Level::Fail);
-        assert_eq!(level("root", "/root"), Level::Fail);
+        for user in ["", "svc", "root"] {
+            assert_eq!(level(user, &shut), Level::Fail, "{user}");
+        }
     }
 }

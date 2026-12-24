@@ -112,6 +112,8 @@ impl Rules {
                 ".local/bin",
                 ".rustup",
                 ".local/share/claude/versions",
+                // The Rust of a Mac build home (hgl-ai#4540).
+                "toolchain",
             ] {
                 let path = Path::new(&home).join(path);
                 if path.is_dir() && !path.is_symlink() {

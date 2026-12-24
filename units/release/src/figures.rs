@@ -1,6 +1,6 @@
 //! The tables of `[release]` that are read again at each use, so that a change needs no
 //! restart ([`Live`]): `prepare` here, whose releases the unit prepares and every figure it
-//! goes by, and `public` in [`crate::github::figures`]. A table that cannot be taken changes
+//! goes by, `sync` in [`crate::sync`], and `public` in [`crate::github::figures`]. A table that cannot be taken changes
 //! nothing: the last good one stays in force, and `health` says so with what is in force.
 
 use std::{

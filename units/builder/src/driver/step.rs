@@ -191,7 +191,8 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) || k.eq_ignore_ascii_case(super::STAMP_ENV) {
+            let own = [super::STAMP_ENV, super::known::CHECKS_ENV];
+            if reserved(k) || own.iter().any(|own| k.eq_ignore_ascii_case(own)) {
                 continue;
             }
             let v = expand_vars(v, &env);
@@ -334,6 +335,12 @@ impl StepContext<'_> {
             || first.left_out
             || cancel.is_cancelled()
         {
+            return first;
+        }
+        if let Some(why) = self.of_main(step, &spec, first.summary.exit, cancel) {
+            first.summary.status = StepStatus::Pass;
+            first.summary.reason = Some(why);
+            first.parsed = Parsed::default();
             return first;
         }
         // Verification and the second execution share a fresh attempt budget.

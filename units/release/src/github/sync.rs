@@ -1,0 +1,122 @@
+//! Bringing GitHub's `main` up to the forge's (hgl-ai#4350; the design on hgl-ai#4341,
+//! section 2): one commit with the forge's tree and both as its parents, pushed only
+//! forward and only from where GitHub's `main` was seen. No repository is made, and none
+//! changes its visibility.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+
+use super::{Client, Session, Step};
+use crate::sources::{Extra, Foreign, wrong};
+
+/// The first commit of GitHub's `main` that is not an earlier sync commit. `extra` is all
+/// that the forge's `main` lacks, the oldest first. A sync commit has the tree of its second
+/// parent, which the forge's `main` holds, so it adds nothing.
+pub fn foreign(extra: &[Extra]) -> Option<Foreign> {
+    let lacking: BTreeSet<&str> = extra.iter().map(|e| e.commit.as_str()).collect();
+    let is_sync = |e: &&Extra| {
+        let second = e.second.as_ref();
+        second.is_some_and(|(at, tree)| *tree == e.tree && !lacking.contains(at.as_str()))
+    };
+    extra.iter().find(|e| !is_sync(e)).map(|e| Foreign {
+        commit: e.commit.clone(),
+        at: e.at,
+    })
+}
+
+fn message(main: &str) -> String {
+    format!(
+        "Sync from the forge\n\nBrings main up to {main}, the second parent, and has its tree.\n"
+    )
+}
+
+impl Session<'_> {
+    async fn main_at(&self) -> Result<String> {
+        let main = self.at("heads/main").await?;
+        // One that is not there is not made: its repository was not set up for this.
+        main.ok_or_else(|| {
+            wrong(format!(
+                "GitHub's {} has no main, and the unit makes none",
+                self.repo
+            ))
+        })
+    }
+
+    /// Whether what GitHub has as `commit` has the tree that the copy has under `main`.
+    async fn same_tree(&self, commit: &str, main: &str) -> Result<bool> {
+        let held = self.get(&["git", "commits", commit], &[]).await?;
+        let held = held.context("GitHub does not have the commit of its main")?;
+        let ours = self.client.git.tree(&self.repo, main).await?;
+        Ok(held["tree"]["sha"] == ours.as_str())
+    }
+}
+
+impl Client {
+    pub(super) async fn sync(&self, repo: &str, main: &str, by: &str) -> Result<String> {
+        let sync = self.step(repo, Step::Sync).await?;
+        let git = &self.git;
+        // Before anything is fetched: a repository without a `main` stops here.
+        sync.main_at().await?;
+        let seen = git.fetch(repo, &sync.remote().await?).await?;
+        // Synced since the caller looked, maybe to a later one. That is no commit of its
+        // own, and its tree must not go back.
+        if git.beyond(repo, main, &seen).await?.is_empty() {
+            return Ok(seen);
+        }
+        if let Some(foreign) = foreign(&git.beyond(repo, &seen, main).await?) {
+            return Err(foreign.into());
+        }
+        let commit = git.join(repo, &seen, main, by, &message(main)).await?;
+        sync.put("heads/main", &commit, Some(&seen)).await?;
+        let there = sync.main_at().await?;
+        ensure!(
+            sync.same_tree(&there, main).await?,
+            "GitHub's main of {repo} is at {there}, and its tree is not that of the forge's {main}"
+        );
+        Ok(there)
+    }
+
+    pub(super) async fn take(&self, repo: &str) -> Result<String> {
+        let read = self.step(repo, Step::Read).await?;
+        read.main_at().await?;
+        let remote = read.remote().await?;
+        let taken = self.git.fetch(repo, &remote).await;
+        taken.map_err(|e| anyhow!("GitHub's {repo} cannot be fetched: {e:#}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extra(commit: &str, tree: &str, second: Option<(&str, &str)>) -> Extra {
+        Extra {
+            commit: commit.into(),
+            tree: tree.into(),
+            at: chrono::DateTime::UNIX_EPOCH,
+            second: second.map(|(at, tree)| (at.into(), tree.into())),
+        }
+    }
+
+    #[test]
+    fn only_a_commit_that_adds_nothing_is_a_sync_commit() {
+        let first = |extra: &[Extra]| foreign(extra).map(|f| f.commit);
+        let s1 = extra("s1", "t1", Some(("m1", "t1")));
+        let s2 = extra("s2", "t2", Some(("m2", "t2")));
+        assert_eq!(first(&[]), None);
+        assert_eq!(first(&[s1.clone(), s2.clone()]), None);
+        // An ordinary commit; a merge that changes something; and one whose second parent
+        // the forge lacks too, which is then the first that is named.
+        let own = extra("own", "t9", None);
+        let changed = extra("changed", "t9", Some(("m1", "t1")));
+        let of_own = extra("of-own", "t9", Some(("own", "t9")));
+        assert_eq!(first(&[s1.clone(), changed, s2]).unwrap(), "changed");
+        assert_eq!(first(&[s1, own, of_own.clone()]).unwrap(), "own");
+        assert_eq!(first(std::slice::from_ref(&of_own)), None);
+        assert_eq!(
+            first(&[extra("own", "t9", Some(("m1", "t9"))), of_own]).unwrap(),
+            "of-own"
+        );
+    }
+}

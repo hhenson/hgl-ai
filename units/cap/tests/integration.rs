@@ -682,6 +682,54 @@ fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
     }
 }
 
+// The Rust of a Mac build home (hgl-ai#4540): `$HOME/toolchain` runs under build and
+// test, cannot be changed there, and is refused under fetch and source. A link
+// grants nothing.
+#[test]
+fn the_toolchain_of_the_home_runs_under_build_and_test_and_nowhere_else() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let program = |tree: &std::path::Path| {
+        std::fs::create_dir_all(tree.join("bin")).unwrap();
+        let tool = tree.join("bin/tool");
+        std::fs::write(&tool, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let real = root.join("real-home");
+    program(&real.join("toolchain"));
+    let linked = root.join("linked-home");
+    program(&root.join("elsewhere"));
+    std::fs::create_dir(&linked).unwrap();
+    symlink(root.join("elsewhere"), linked.join("toolchain")).unwrap();
+    let runs = r#"out=$("$1/toolchain/bin/tool") || exit 11
+test "$out" = ok || exit 12
+if (echo x >> "$1/toolchain/bin/tool") 2>/dev/null; then exit 13; fi"#;
+    let refused = r#"if "$1/toolchain/bin/tool" >/dev/null 2>&1; then exit 14; fi"#;
+    for (home, profile, script) in [
+        (&real, "build", runs),
+        (&real, "test", runs),
+        (&real, "fetch", refused),
+        (&real, "source", refused),
+        (&linked, "build", refused),
+        (&linked, "test", refused),
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            home.to_str().unwrap(),
+        ];
+        let out = cap(&args).env("HOME", home).output().unwrap();
+        checked_sandbox_run(&args, &out);
+    }
+}
+
 // From its build directory a step's source is the directory above.
 #[test]
 fn a_parent_directory_can_be_named_by_two_dots() {

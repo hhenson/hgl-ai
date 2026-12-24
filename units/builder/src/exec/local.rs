@@ -583,6 +583,10 @@ impl Local {
         readable.extend(step.cxx_seed.iter().filter(|p| p.is_dir()).cloned());
         readable.extend(self.toolchain_dir().filter(|p| p.is_dir()));
         readable.extend(self.programs.iter().flat_map(|p| super::program_dirs(p)));
+        let judge = Path::new(&ws.tmp).join(super::JUDGE_DIR);
+        if judge.is_dir() {
+            readable.push(judge.canonicalize()?);
+        }
         let mut roots = vec![PathBuf::from(&ws.build)];
         if let Some(path) = &step.scratch {
             let scratch = Path::new(path);
@@ -844,6 +848,7 @@ impl Local {
                 layout: &layout,
                 run,
                 rustup_home: paths.rust.rustup_home.as_deref(),
+                cargo: tools.cargo.as_deref(),
             };
             self.fetch_child(&fetch, cmd, log, cancel)
         };
@@ -912,12 +917,18 @@ impl Local {
         cancel: &Cancel,
     ) -> StepRun {
         let roots = [f.layout.cargo.as_path(), f.layout.npm.as_path(), f.run];
-        // The checkout, npm's configuration, and rustup with its toolchains.
+        // The checkout, npm's configuration, and rustup with its toolchains, or the plain
+        // Rust that Cargo is of (hgl-ai#4539).
         let bin = f.home.join(".cargo/bin");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let rust = f
+            .cargo
+            .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, &path).is_none())
+            .and_then(|cargo| super::toolchain::distribution(cargo, f.home));
         let config = f.layout.npm_globalconfig.parent();
         let mut readable = vec![f.src];
         readable.extend(
-            [config, f.rustup_home, Some(&bin)]
+            [config, f.rustup_home, Some(&bin), rust.as_deref()]
                 .into_iter()
                 .flatten()
                 .filter(|p| p.is_dir()),
@@ -1001,13 +1012,14 @@ fn paths(roots: &[PathBuf]) -> Vec<&Path> {
 }
 
 /// What a profiled fetch child runs in: the builder's home, the checkout, the fetch
-/// layout, the child's run directory, and the rustup home it names.
+/// layout, the child's run directory, the rustup home it names, and the builder's `cargo`.
 pub struct FetchChild<'a> {
     pub home: &'a Path,
     pub src: &'a Path,
     pub layout: &'a crate::cache::FetchLayout,
     pub run: &'a Path,
     pub rustup_home: Option<&'a Path>,
+    pub cargo: Option<&'a Path>,
 }
 
 /// The Cargo home a profiled step uses: the task's, else the builder cache's.

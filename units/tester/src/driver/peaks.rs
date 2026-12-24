@@ -5,9 +5,12 @@ use crate::config::{MOST_PEAK_RUNS, Peer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// A peak, and the jobs that the step had. 0: not known.
+type Measured = (u64, usize);
+
 /// By scope and step, the peak of each run. A run's id starts with its time.
 #[derive(Default)]
-pub(crate) struct Peaks(BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>);
+pub(crate) struct Peaks(BTreeMap<String, BTreeMap<String, BTreeMap<String, Measured>>>);
 
 /// The runs that `run` is measured with. This host runs one platform, so it is not named.
 pub(crate) fn scope(run: &Value) -> String {
@@ -32,7 +35,8 @@ impl Peaks {
                     && let Some(step) = row["name"].as_str()
                     && let Some(peak) = row["peak_bytes"].as_u64()
                 {
-                    peaks.add(&scope, step, id, peak);
+                    let jobs = row["jobs"].as_u64().unwrap_or(0) as usize;
+                    peaks.add(&scope, step, id, (peak, jobs));
                 }
             }
         }
@@ -54,17 +58,18 @@ impl Peaks {
         if matches!(step.status, StepStatus::Pass | StepStatus::Fail)
             && let Some(peak) = step.peak_bytes
         {
-            self.add(scope, &step.name, run, peak);
+            self.add(scope, &step.name, run, (peak, step.jobs.unwrap_or(0)));
         }
     }
 
-    fn add(&mut self, scope: &str, step: &str, run: &str, peak: u64) {
-        if peak == 0 {
+    fn add(&mut self, scope: &str, step: &str, run: &str, peak: Measured) {
+        if peak.0 == 0 {
             return;
         }
         let steps = self.0.entry(scope.into()).or_default();
         let runs = steps.entry(step.into()).or_default();
         let known = runs.entry(run.into()).or_default();
+        // The jobs are those of the higher peak.
         *known = peak.max(*known);
         // As many as the setting can ask for.
         if runs.len() > MOST_PEAK_RUNS as usize {
@@ -72,10 +77,11 @@ impl Peaks {
         }
     }
 
-    /// The highest peak of the last `runs` measured runs.
-    pub fn highest(&self, scope: &str, step: &str, runs: u32) -> Option<u64> {
-        let known = self.0.get(scope)?.get(step)?;
-        known.values().rev().take(runs as usize).max().copied()
+    /// The last `runs` measured runs.
+    pub fn recent(&self, scope: &str, step: &str, runs: u32) -> Vec<Measured> {
+        let known = self.0.get(scope).and_then(|steps| steps.get(step));
+        let newest = known.into_iter().flat_map(|k| k.values().rev());
+        newest.take(runs as usize).copied().collect()
     }
 }
 
@@ -150,6 +156,73 @@ mod tests {
         assert_eq!(pool.reserved("gate", &plain), 11 * GIB);
         // Never more than its limit, which it cannot pass.
         assert_eq!(pool.reserved("gate", &capped), 4 * GIB);
+    }
+
+    /// hgl-ai#4461: a peak says what the jobs of its run used. A run on a busy host has few,
+    /// and the next may have many.
+    #[test]
+    fn a_measured_peak_counts_with_the_jobs_of_its_run() {
+        const MIB: u64 = 1 << 20;
+        let (pool, _) = Pool::new(48);
+        let unit = step("unit", "memcap_gb=32\nmemory_per_job_mib=1024");
+        let client = pool.client();
+        let grant = |step: &Step| {
+            let permit = ask(&client, "gate", step).unwrap();
+            (permit.jobs, permit.reserved / MIB)
+        };
+        let ran = |run: &str, jobs, peak| {
+            let mut row = StepSummary::new("unit", StepStatus::Pass);
+            (row.peak_bytes, row.jobs) = (Some(peak), jobs);
+            pool.host.record("gate", run, &row);
+        };
+        // Without a measured run, the estimate for each job.
+        assert_eq!(grant(&unit), (32, 32 * 1024));
+        // The jobs that the measured run did not have add the estimate, up to the limit.
+        ran("r01", Some(2), 2 * GIB);
+        assert_eq!(grant(&unit), (32, 32 * 1024));
+        let few = step(
+            "unit",
+            "memcap_gb=32\nmemory_per_job_mib=1024\njob_budget_mib=16384",
+        );
+        assert_eq!(grant(&few), (16, 2048 + 256 + 14 * 1024));
+        // With 10 GiB free, it gets as many as fit.
+        let held = pool.client().take(38 * GIB, false).unwrap();
+        assert_eq!(grant(&unit), (9, 2048 + 256 + 7 * 1024));
+        drop(held);
+        // The run that asks for the most counts, whichever peak is the highest.
+        ran("r02", Some(16), 4 * GIB);
+        assert_eq!(grant(&few), (16, 2048 + 256 + 14 * 1024));
+        // Once a run had as many jobs, its peak counts, whatever the estimate says.
+        pool.set.lock().unwrap().step_peak_runs = 1;
+        ran("r03", Some(16), GIB);
+        assert_eq!(grant(&few), (16, 1024 + 256));
+        // An old record does not say how many: each job adds the estimate.
+        ran("r04", None, GIB);
+        assert_eq!(grant(&few), (16, 1024 + 256 + 16 * 1024));
+        // Without an estimate the peak is all there is to go by.
+        let plain = step("unit", "");
+        assert_eq!(grant(&plain), (32, 1024 + 256));
+    }
+
+    /// Its share of the cores is fixed, and what it reserves is not more than the pool.
+    #[test]
+    fn a_measured_step_of_a_session_reserves_for_the_jobs_it_gets() {
+        let mut host = Host::new(24 * GIB, 32, false);
+        host.session(8);
+        let unit = step("unit", "memcap_gb=20\nmemory_per_job_mib=2048");
+        let client = host.build().client(|| {});
+        let mut row = StepSummary::new("unit", StepStatus::Pass);
+        (row.peak_bytes, row.jobs) = (Some(2 * GIB), Some(4));
+        host.record("gate", "r01", &row);
+        let held = ask(&client, "gate", &unit).unwrap();
+        assert_eq!((held.jobs, held.reserved), (8, 10 * GIB + (256 << 20)));
+        // Beside it, only so many jobs fit.
+        let beside = ask(&host.build().client(|| {}), "gate", &unit).unwrap();
+        assert_eq!((beside.jobs, beside.reserved), (8, 10 * GIB + (256 << 20)));
+        drop(held);
+        let _other = host.build().client(|| {}).take(8 * GIB, false).unwrap();
+        let few = ask(&client, "gate", &unit).unwrap();
+        assert_eq!((few.jobs, few.reserved), (5, 4 * GIB + (256 << 20)));
     }
 
     #[test]
@@ -239,7 +312,7 @@ mod tests {
         let run = |id: &str, change: &dyn Fn(&mut Value)| {
             let mut run = json!({"id":id,"repo":"demo","unit":"builder","purpose":"gate",
                 "platform":here.platform,"arch":here.arch,"steps":[
-                    {"name":"unit","status":"pass","peak_bytes":GIB},
+                    {"name":"unit","status":"pass","peak_bytes":GIB,"jobs":2},
                     {"name":"night","status":"skipped"}]});
             change(&mut run);
             run
@@ -277,5 +350,11 @@ mod tests {
             2 * GIB + (256 << 20)
         );
         assert_eq!(pool.reserved(&scope, &step("night", "")), 32 * GIB);
+        // The records have the jobs too.
+        let four = "memory_per_job_mib=1024\njob_budget_mib=4096";
+        assert_eq!(
+            pool.reserved(&scope, &step("unit", four)),
+            4 * GIB + (256 << 20)
+        );
     }
 }

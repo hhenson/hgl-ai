@@ -242,6 +242,14 @@ fn hub_away() -> Stop {
     retry("a record on the hub could not be read or written")
 }
 
+/// Where only the hub's saved records of the pull request are read or finished.
+fn unfinished(status: StatusCode) -> Stop {
+    match status {
+        StatusCode::LOCKED => retry("an unskip of the pull request has yet to finish"),
+        _ => hub_away(),
+    }
+}
+
 /// `what` names the read of the forge.
 fn unread(what: &str) -> Stop {
     retry(format_args!("the forge gave no usable answer on {what}"))
@@ -256,9 +264,25 @@ fn failed(status: StatusCode, what: &str, branch: &str) -> Stop {
              The adaptor's user may not be allowed to see the pusher's activity: an account that is \
              `private` or hides its activity is left out. Set it to `limited`, or let it show its activity"
         )),
-        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR => hub_away(),
+        StatusCode::LOCKED
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::INTERNAL_SERVER_ERROR => unfinished(status),
         _ => unread(what),
     }
+}
+
+/// The forge can still show the push late, so the Ready waits.
+fn holed(hole: &sync::Hole, branch: &str) -> Stop {
+    let sync::Hole {
+        before,
+        missing,
+        after,
+    } = hole;
+    retry(format_args!(
+        "the repository's activity feed has no push of branch {branch} to commit {missing}, though \
+         the branch was at it: the recorded push before it is to {before}, and the next one goes \
+         from {missing} to {after}. The head cannot be confirmed until the forge shows that push"
+    ))
 }
 
 /// `why` says what is wrong and what to do. Text from the forge or a note is
@@ -640,7 +664,7 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
         if ingress
             .finish_request(hub, &pending, &attempt.request(&msg.env.id))
             .await
-            .map_err(|e| publication_error(e, &intent.branch))?
+            .map_err(unfinished)?
         {
             return Ok(true);
         }
@@ -712,7 +736,7 @@ async fn is_published(
         let request = attempt.request(id);
         if record::completed(hub, &ingress.docs, &pending, &request)
             .await
-            .map_err(|e| failed(e, "the last publication", &intent.branch))?
+            .map_err(unfinished)?
         {
             return Ok(true);
         }
@@ -734,7 +758,11 @@ async fn publish(
     let _task = ingress.turns.of(&key).await;
     // A Ready whose row has left the settings has no authority to go on. It
     // waits for the row or a skip, as does one whose repository is only followed now.
+    // One that is published already is done.
     let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
+        if is_published(ingress, hub, name, issue, &work.id).await? {
+            return Ok(());
+        }
         let followed = ingress.rows.followed().has(name);
         let why = if followed {
             queue::FOLLOWED
@@ -778,11 +806,15 @@ async fn publish(
                 return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {
-                if let Some(pr) = intent.pr.or(intent.created)
-                    && record::closed(hub, name, pr)
+                let closed = match intent.pr.or(intent.created) {
+                    Some(pr) => record::closed(hub, name, pr)
                         .await
                         .map_err(|_| hub_away())?
-                {
+                        .then_some(pr),
+                    None if intent.is_lost() => ready.lost_closed(&intent).await?,
+                    None => None,
+                };
+                if let Some(pr) = closed {
                     return Err(refuse(
                         Cause::Branch,
                         format!(
@@ -898,13 +930,13 @@ async fn publish(
         if attempt == Attempt::Delivery
             && record::completed(hub, &ingress.docs, &pending, &request)
                 .await
-                .map_err(|e| failed(e, "the last publication", &work.branch))?
+                .map_err(unfinished)?
         {
             return Ok(());
         }
         record::resume(hub, &ingress.docs, &pending)
             .await
-            .map_err(|e| failed(e, "the last publication", &work.branch))?;
+            .map_err(unfinished)?;
         let verifying_claim = intent.pr.is_none();
         if verifying_claim {
             let pull = ready.current(&intent, pr).await?;
@@ -1069,7 +1101,7 @@ async fn publish(
     ingress.pulls.due(name, number, hub.clock().now());
     record::resume(hub, &ingress.docs, &pending)
         .await
-        .map_err(|e| failed(e, "the last publication", &work.branch))?;
+        .map_err(unfinished)?;
     let pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
         intent
@@ -1128,12 +1160,13 @@ async fn publish(
         anchor,
     } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
-        .map_err(|e| {
-            failed(
-                e,
+        .map_err(|e| match e {
+            sync::Unplaced::Hole(hole) => holed(&hole, &work.branch),
+            sync::Unplaced::Status(status) => failed(
+                status,
                 "the branch's history in the timeline and the activity feed",
                 &work.branch,
-            )
+            ),
         })?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {
@@ -1168,7 +1201,7 @@ async fn publish(
         && ingress
             .finish_request(hub, &pending, &request)
             .await
-            .map_err(|e| publication_error(e, &work.branch))?
+            .map_err(unfinished)?
     {
         return Ok(());
     }

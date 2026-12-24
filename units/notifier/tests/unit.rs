@@ -21,6 +21,10 @@ use hgl_ai_notifier::{
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle};
 
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
 const RULES: &str = "doc.rules.rules";
 
 /// Tells the test of each attempt, and answers it as scripted: `Some(why)` fails, and
@@ -101,6 +105,7 @@ impl Fleet {
             { "event": "evt.roles.question", "when": { "priority": ["p1"] } },
             { "event": "evt.deploy.rolled_back" },
             { "event": "evt.receiver.report" },
+            { "event": "evt.builder.fault" },
             { "event": "evt.watcher.stall" },
             { "event": "evt.lander.override", "when": { "way": ["merge"] } },
         ]});
@@ -344,6 +349,65 @@ async fn each_urgent_event_says_what_happened() {
             "override lander merge demo#12 refused, the head has moved: the builder is down",
         ]
     );
+}
+
+/// The `ok` example `name` of the builder's fault, as the hub has it.
+fn fault(name: &str) -> Vec<u8> {
+    CONTRACTS[&format!("builder/evt.builder.fault.v1.examples/ok/{name}.json")]
+        .clone()
+        .into_bytes()
+}
+
+/// hgl-ai#4563: one item for a fault, also where the event is stored twice.
+#[tokio::test]
+async fn a_fault_in_main_is_told_once_with_its_own_title() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    fleet.bus.inject("evt.builder.fault", fault("installed"));
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "demo checks-literals: checks-literals finds 1 fault in main, in units/demo/list.toml, \
+         by the installed checks. No change is held up by it. Check whether main or the rule is \
+         wrong"
+    );
+    assert_eq!(sent.link, "https://console.example/");
+    fleet.settled("fault-1", "sent", "").await;
+    let again = fleet.bus.inject("evt.builder.fault", fault("installed"));
+    let status = up
+        .running
+        .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+        .await;
+    let last = status.handled.last().unwrap();
+    assert_eq!((last.1.as_str(), &last.2), ("fault-1", &Handled::Done));
+    // The next that a channel gets is the next fault, and each has one item.
+    fleet.bus.inject("evt.builder.fault", fault("landed-cut"));
+    let sent = fleet.attempts.recv().await.unwrap();
+    let start = "demo checks-units: checks-units finds 40 faults in main, the first in \
+                 units/demo/recipe.toml, by checks 2a0d3c4b5a69 of build ";
+    assert!(sent.title.starts_with(start), "{}", sent.title);
+    fleet.settled("fault-2", "sent", "").await;
+    let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
+    assert_eq!(
+        items.unwrap(),
+        ["doc.notifier.item.fault-1", "doc.notifier.item.fault-2"]
+    );
+}
+
+#[tokio::test]
+async fn a_fault_in_main_without_its_row_sends_nothing() {
+    let mut fleet = Fleet::new(&[]).await;
+    let rules = fleet.bus.connect("rules");
+    let now = rules.doc_get(RULES).await.unwrap().unwrap();
+    let urgent = json!({ "urgent": [{ "event": "evt.receiver.report" }] });
+    rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+    let mut up = fleet.start().await;
+    for (name, id) in [("installed", "fault-1"), ("landed-cut", "fault-2")] {
+        fleet.bus.inject("evt.builder.fault", fault(name));
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
 }
 
 /// v2's `an_undelivered_p1_is_kept_and_retried` and `disk_notifications_are_kept_until_

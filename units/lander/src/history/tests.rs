@@ -182,9 +182,9 @@ async fn another_writer_is_a_conflict_and_a_reload_sees_its_facts() {
 }
 
 #[tokio::test]
-async fn an_event_that_names_no_work_concerns_every_change() {
+async fn an_event_that_names_no_work_concerns_every_change_only_where_its_kind_can() {
     let (hub, _) = MemoryHub::scripted();
-    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    let mut m = event(&hub, "evt.forge.comment", 1).await;
     assert!(concerns(&m, "demo", 101, 1) && concerns(&m, "demo", 1, 9));
     assert!(!concerns(&m, "demo", 102, 2) && !concerns(&m, "other", 101, 1));
     m.env.about = None;
@@ -192,6 +192,12 @@ async fn an_event_that_names_no_work_concerns_every_change() {
     assert!(concerns(&m, "demo", 102, 2) && concerns(&m, "other", 1, 1));
     m.body = json!({"task":{"repo":"demo","issue":7}});
     assert!(concerns(&m, "demo", 7, 2) && !concerns(&m, "demo", 8, 2));
+    // The judge takes a turn only for the task that it names, and wakes for no other.
+    m.env.kind = "evt.bridge.turn".into();
+    assert!(is_news(&m) && concerns(&m, "demo", 7, 2));
+    m.body = json!({"seat":{"kind":"control","name":"controller"}});
+    assert!(is_fact(&m) && !is_news(&m));
+    assert!(!concerns(&m, "demo", 7, 2) && !concerns(&m, "other", 1, 1));
 }
 
 #[tokio::test]
@@ -627,7 +633,7 @@ async fn a_long_name_makes_no_large_document_of_the_index() {
 #[tokio::test]
 async fn the_index_finds_each_fact_that_concerns_a_change() {
     let (hub, _) = MemoryHub::scripted();
-    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    let mut m = event(&hub, "evt.forge.comment", 1).await;
     let about = m.env.about.clone();
     for (repo, body) in [
         (Some("demo"), json!({"pr":1})),

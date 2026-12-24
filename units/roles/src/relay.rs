@@ -4,7 +4,7 @@
 use crate::{
     Env,
     job::Job,
-    limits::{Limits, RELAY_ANSWER},
+    limits::{BUNDLE_LEAST, BUNDLE_MOST, BUNDLE_NEW_ISSUES, BUNDLE_PASSES, Limits, RELAY_ANSWER},
     prepared::{Bridge, exchange},
     redact::single_line,
 };
@@ -51,8 +51,8 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
     Some(format!("the role {role} may not send {kind}{why}"))
 }
 
-/// The commands of a run that has the relay, for its prompt.
-pub fn commands(role: &str) -> String {
+/// The commands of a run that has the relay, for its prompt, and triage's rule on bundles.
+pub fn commands(role: &str, limits: &Limits) -> String {
     let mut text = format!(
         "Commands that reach the hub from this turn\n{}",
         include_str!("../skills/control.md")
@@ -60,7 +60,26 @@ pub fn commands(role: &str) -> String {
     if role == "controller" {
         text += include_str!("../skills/controller.md");
     }
-    text + include_str!("../skills/relay.md")
+    text += include_str!("../skills/relay.md");
+    if role == "triage" {
+        text += &bundles(limits);
+    }
+    text
+}
+
+/// ROLE-28 of v2's `docs/roles.md`, with the figures in force.
+fn bundles(limits: &Limits) -> String {
+    let mut text = include_str!("../skills/triage.md").to_owned();
+    for (place, count) in [
+        ("{passes}", &BUNDLE_PASSES),
+        ("{new}", &BUNDLE_NEW_ISSUES),
+        ("{least}", &BUNDLE_LEAST),
+        ("{most}", &BUNDLE_MOST),
+    ] {
+        text = text.replace(place, &limits.count(count).to_string());
+    }
+    let figures = limits.counts();
+    format!("Bundle related issues\n{text}- The figures in force: {figures}.\n")
 }
 
 /// Pass one operation of the turn on. `Ok(None)` is a `send` that may be with its unit and
@@ -183,7 +202,8 @@ mod tests {
     #[test]
     fn the_prompt_names_the_commands_of_the_row() {
         for (role, more) in [("controller", true), ("architect", false)] {
-            let text = commands(role);
+            let text = commands(role, &Limits::default());
+            assert!(!text.contains("bundle"), "{role}: {text}");
             for command in ["hgl-ai status", "hgl-ai build log", "hgl-ai test log"] {
                 assert!(text.contains(command), "{role}: {text}");
             }
@@ -191,6 +211,52 @@ mod tests {
                 assert_eq!(text.contains(command), more, "{role}: {command}");
             }
         }
+    }
+
+    #[test]
+    fn triage_has_the_rule_on_bundles_with_the_figures_in_force() {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("host.toml");
+        let env = Env::from([
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), state.path().into()),
+        ]);
+        let told = |table: &str, figures: [&str; 4]| {
+            std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
+            let text = commands("triage", &Limits::read(&env));
+            assert!(text.contains("hgl-ai status") && !text.contains("rules set"));
+            assert!(!text.contains(['{', '}']), "{text}");
+            for part in figures {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            text
+        };
+        told(
+            "",
+            [
+                "Passes a day for each repository: 1,",
+                "has 10 new open issues",
+                "Start with 4 to 8 issues",
+                "bundle_least is 4, bundle_most is 8.",
+            ],
+        );
+        let set = "bundle_passes = 2\nbundle_new_issues = 25\nbundle_least = 3\nbundle_most = 6";
+        let figures = [
+            "Passes a day for each repository: 2,",
+            "has 25 new open issues",
+            "Start with 3 to 6 issues",
+            "bundle_least is 3, bundle_most is 6",
+        ];
+        let text = told(set, figures);
+        // Items 7 and 9 of the rule (hgl-ai#4523).
+        for part in [
+            "neither bundled nor given out alone: it waits",
+            "A work place for the compiler takes one bundle",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let kept = told("bundle_most = 0", figures);
+        assert!(kept.contains("the last good value; the host file is refused: bundle_most"));
     }
 
     /// Ask a played bridge at the other end of a pipe that holds `room` bytes.

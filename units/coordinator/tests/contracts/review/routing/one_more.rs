@@ -101,6 +101,22 @@ async fn each_escalation_of_an_implementor_is_answered_once_in_its_binding() {
     }
 }
 
+/// The turn is new work, which the owner's answer comes before (#4503).
+#[tokio::test]
+async fn a_worker_gets_no_turn_while_a_question_to_the_owner_is_open() {
+    use crate::question::{answer, ask};
+    let (p, _, ctx) = coding().await;
+    play(&ctx, &idle(&p, "stop-1", |_| ())).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    let turn = again("ask-1", &last(&p));
+    let why = refused(&service(), &ctx, &turn).await;
+    assert!(why.contains("the owner to answer q-0123abcd"), "{why}");
+    assert!(assigns(&p).is_empty());
+    answer(&p, "q-0123abcd", "withdrawn").await;
+    given(&ctx, &turn).await;
+    assert_eq!(assigns(&p).len(), 1);
+}
+
 #[tokio::test]
 async fn each_escalation_of_a_reviewer_repeats_its_request_once() {
     for how in ["idle", "failed", "blocked"] {

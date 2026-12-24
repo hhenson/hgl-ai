@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "fault-3",
+    "kind": "evt.builder.fault",
+    "v": 1,
+    "time": "20261224T074700Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "step": "checks-literals",
+    "build": "20261224-074633-8fbda4",
+    "findings": [
+      {
+        "rule": "deployment-literal",
+        "file": "units/demo/list.toml",
+        "line": 3,
+        "message": "a repository name"
+      }
+    ],
+    "total": 1,
+    "text": "checks-literals finds 1 fault in main, in units/demo/list.toml, by the installed checks. No change is held up by it. Check whether main or the rule is wrong"
+  }
+}

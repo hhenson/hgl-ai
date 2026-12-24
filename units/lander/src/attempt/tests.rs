@@ -215,3 +215,46 @@ fn answers_and_refusals_are_read_as_their_contracts_have_them() -> Result<()> {
     }
     Ok(())
 }
+
+/// As the receiver prints an error, and Git passes it on.
+#[test]
+fn only_a_refusal_that_stays_is_kept() {
+    let lasts = |why: &str, cause: &str| {
+        let why = why.to_owned();
+        let e = match cause {
+            "" => anyhow::Error::msg(why),
+            cause => anyhow::Error::msg(cause.to_owned()).context(why),
+        };
+        let lines = format!("Error: {e:?}");
+        let lines: String = lines.lines().map(|l| format!("remote: {l}\n")).collect();
+        NoAnswer(format!("{lines}error: failed to push some refs\n")).lasts(12)
+    };
+    let gone = "the source branch refs/heads/a is gone";
+    let bare = "the source branch has no history";
+    let full = "Too many open files (os error 24)";
+    for (why, cause) in [
+        ("pull request 12 is not open onto main", ""),
+        ("pull request 12 has no source branch", ""),
+        (gone, "git failed: fatal: Needed a single revision"),
+        (bare, "No such file or directory (os error 2)"),
+        (
+            "the source branch's history is empty or expired: push a new commit to it",
+            "",
+        ),
+        ("the forge has no repository 7", ""),
+    ] {
+        assert!(lasts(why, cause), "{why}");
+    }
+    for (why, cause) in [
+        ("", ""),
+        ("pull request 13 is not open onto main", ""),
+        ("the source branch still moves: ask again", ""),
+        ("the branch history does not end at the head", ""),
+        (gone, full),
+        (bare, full),
+        ("database is locked", ""),
+    ] {
+        assert!(!lasts(why, cause), "{why}");
+    }
+    assert!(!NoAnswer("fatal: the remote end hung up unexpectedly\n".into()).lasts(12));
+}

@@ -50,7 +50,7 @@ fn key(repo: &str, pr: u64) -> Result<String> {
 }
 
 /// An answered refresh. It proves one dispatch and is never saved.
-pub(crate) struct Proof {
+pub struct Proof {
     request: String,
     refresh: String,
     revision: Revision,

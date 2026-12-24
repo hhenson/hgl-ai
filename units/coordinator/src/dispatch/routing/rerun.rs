@@ -230,8 +230,9 @@ impl Dispatch {
             }
             return Ok(());
         }
-        if self.landing.followed(&task.repo) {
-            // Kept in the row until the repository is served.
+        if self.landing.followed(&task.repo) || j.row.held {
+            // Kept in the row until the repository is served, or the owner has
+            // answered.
             return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {

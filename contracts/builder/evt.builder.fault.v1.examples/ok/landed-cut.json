@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "fault-2",
+    "kind": "evt.builder.fault",
+    "v": 1,
+    "time": "20261224T074700Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "step": "checks-units",
+    "main": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "build": "20261224-074633-8fbda4",
+    "findings": [
+      {
+        "rule": "recipe",
+        "file": "units/demo/recipe.toml",
+        "message": "no step"
+      }
+    ],
+    "total": 40,
+    "text": "checks-units finds 40 faults in main, the first in units/demo/recipe.toml, by checks 2a0d3c4b5a69 of build 20261224-074525-e48686. No change is held up by them. Check whether main or the rule is wrong",
+    "program": {
+      "version": "2a0d3c4b5a69788796a5b4c3d2e1f00112233445",
+      "build": "20261224-074525-e48686"
+    }
+  }
+}
