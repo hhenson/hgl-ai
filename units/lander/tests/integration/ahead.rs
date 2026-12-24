@@ -13,12 +13,12 @@ fn units() -> String {
 }
 
 /// A lander whose every wait between two looks is over at once.
-struct Run {
-    fleet: Fleet,
-    hub: MemoryHub,
-    idle: Arc<tokio::sync::Notify>,
-    lander: Arc<Lander>,
-    running: Running,
+pub(super) struct Run {
+    pub fleet: Fleet,
+    pub hub: MemoryHub,
+    pub idle: Arc<tokio::sync::Notify>,
+    pub lander: Arc<Lander>,
+    pub running: Running,
 }
 
 /// More waits than any of these tests has. None of them ends without this bound.
@@ -26,7 +26,7 @@ const WAITS: usize = 50;
 
 impl Run {
     /// Run the landing loops until `done`, then drop them as a crash would.
-    async fn until(&self, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
+    pub async fn until(&self, done: impl Fn(&MemoryHub) -> bool) -> Result<()> {
         let act = async {
             for _ in 0..WAITS {
                 tokio::select! {
@@ -52,7 +52,7 @@ impl Run {
             .await
     }
 
-    async fn restarted(self) -> Result<Self> {
+    pub async fn restarted(self) -> Result<Self> {
         self.running.stop().await?;
         drop(self.lander);
         self.fleet.clock.advance(seconds(600));
@@ -92,7 +92,7 @@ async fn set_up(
 
 /// Three pull requests from 34 on that write these files, each asked for, and the
 /// lander with this figure.
-async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Run> {
+pub(super) async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Run> {
     let (fleet, hub, idle) = set_up(rig(&files[..1]).await?, work, gates).await?;
     let s = &fleet.rig.staged;
     let ws = &fleet.rig.primary;
@@ -131,7 +131,7 @@ async fn asked(work: Work, files: [&str; 3], gates: u32) -> Result<Run> {
     })
 }
 
-const THREE: [&str; 3] = [
+pub(super) const THREE: [&str; 3] = [
     "units/demo/src/a",
     "units/next/src/a",
     "units/builder/src/a",

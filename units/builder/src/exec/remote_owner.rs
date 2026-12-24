@@ -936,7 +936,7 @@ exit 0",
 
 /// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`. On POSIX it
 /// fails if it could not read all of them. An entry that goes meanwhile can fail a listing,
-/// so each has a second try.
+/// so each has a second try. [`whole_listing`] reads the answer.
 pub fn list_records(
     dialect: Dialect,
     work_dir: &str,
@@ -953,7 +953,7 @@ hgl_unread() {{ echo \"cannot read $1\" >&2; exit 1; }}\n\
 IFS='\n'\n\
 set -f\n\
 dirs=$(hgl_dirs) || dirs=$(hgl_dirs) || {{\n\
-  hgl_absent {work_q} records && exit 0\n\
+  hgl_absent {work_q} records && echo {LISTED} && exit 0\n\
   hgl_unread \"$rdir\"\n\
 }}\n\
 for d in $dirs; do\n\
@@ -965,13 +965,14 @@ for d in $dirs; do\n\
   printf 'DIR %s\\n' \"$m\"\n\
   for f in $files; do printf 'FILE %s %s\\n' \"$m\" \"${{f##*/}}\"; done\n\
 done\n\
+echo {LISTED}\n\
 exit 0",
             work_q = dialect.quote(work_dir),
             rdir_q = dialect.quote(&rdir),
         ),
         Dialect::PowerShell => format!(
             "$rdir = {rdir_q}\n\
-if (!(Test-Path -LiteralPath $rdir -PathType Container)) {{ exit 0 }}\n\
+if (!(Test-Path -LiteralPath $rdir -PathType Container)) {{ Write-Output '{LISTED}'; exit 0 }}\n\
 foreach ($d in @(Get-ChildItem -LiteralPath $rdir -Directory -Force -ErrorAction SilentlyContinue)) {{\n\
   if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ continue }}\n\
   Write-Output ('DIR ' + $d.Name)\n\
@@ -980,11 +981,25 @@ foreach ($d in @(Get-ChildItem -LiteralPath $rdir -Directory -Force -ErrorAction
     Write-Output ('FILE ' + $d.Name + ' ' + $f.Name)\n\
   }}\n\
 }}\n\
+Write-Output '{LISTED}'\n\
 exit 0",
             rdir_q = dialect.quote(&rdir),
         ),
     };
     guarded_script(dialect, work_dir, owner, &body)
+}
+
+/// The last line of a listing.
+const LISTED: &str = "END";
+
+/// The lines of an answer to [`list_records`], if all of it came: a command can succeed and
+/// its output still be cut off on the way.
+pub fn whole_listing(stdout: &str) -> Result<std::str::Lines<'_>, String> {
+    let entries = stdout.trim_end().strip_suffix(LISTED);
+    match entries.filter(|entries| entries.is_empty() || entries.ends_with('\n')) {
+        Some(entries) => Ok(entries.lines()),
+        None => Err("the answer is not complete".into()),
+    }
 }
 
 /// Guarded read of a single record file (bounded to 64 KiB).
@@ -1405,6 +1420,24 @@ mod tests {
             Some(1),
             "hgl-ai-fenced: owner 101.1 != 100.2\n"
         ));
+    }
+
+    #[test]
+    fn a_listing_that_was_cut_off_is_not_an_empty_one() {
+        let lines = |s| whole_listing(s).map(|lines| lines.collect::<Vec<_>>());
+        assert!(lines("END\n").unwrap().is_empty());
+        assert_eq!(
+            lines("DIR 1.1\r\nFILE 1.1 a.json\r\nEND\r\n").unwrap(),
+            ["DIR 1.1", "FILE 1.1 a.json"]
+        );
+        for cut in [
+            "",
+            "DIR 1.1\n",
+            "DIR 1.1\nFILE 1.1 a.json\n",
+            "FILE 1.1 END\n",
+        ] {
+            assert!(lines(cut).is_err(), "{cut:?}");
+        }
     }
 
     #[test]

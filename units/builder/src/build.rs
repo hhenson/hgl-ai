@@ -566,7 +566,7 @@ pub enum AdmissionBlock {
     /// An earlier request goes first: it fits, or it has waited past the backfill bound.
     Backfill,
     /// Admission is closed for now: another builder process's protected waiter during a
-    /// handover, a step cleanup, or a failed ledger or memory read.
+    /// handover, or a failed ledger or memory read.
     Paused,
 }
 

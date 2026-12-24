@@ -135,7 +135,35 @@ pub const COMMENT_BYTES: Count = Count {
     least: 1 << 10,
     most: 8 << 20,
 };
-const COUNTS: [&Count; 3] = [&BUNDLE_LEAST, &BUNDLE_MOST, &COMMENT_BYTES];
+/// Between two looks at whether a run that outlived its role is gone, in milliseconds.
+pub const RUN_POLL_MS: Count = Count {
+    name: "run_poll_ms",
+    default: 50,
+    least: 10,
+    most: 1000,
+};
+/// How often a git program that another process has open for writing is started.
+pub const GIT_BUSY_TRIES: Count = Count {
+    name: "git_busy_tries",
+    default: 200,
+    least: 1,
+    most: 10_000,
+};
+/// The bytes that a message has at most of what git said of a failure.
+pub const DIAGNOSTIC_BYTES: Count = Count {
+    name: "diagnostic_bytes",
+    default: 300,
+    least: 100,
+    most: 2048,
+};
+const COUNTS: [&Count; 6] = [
+    &BUNDLE_LEAST,
+    &BUNDLE_MOST,
+    &COMMENT_BYTES,
+    &RUN_POLL_MS,
+    &GIT_BUSY_TRIES,
+    &DIAGNOSTIC_BYTES,
+];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
 /// (hgl-ai#4555), and the rest of the file still holds.
@@ -278,9 +306,10 @@ pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, Stri
     })
 }
 
-/// Nothing at the path may hold a turn up: a FIFO without a writer would.
+/// The whole file: a part of it could read as a good table that lacks settings. Nothing at
+/// the path may hold a turn up: a FIFO without a writer would.
 fn read_file(path: &Path) -> io::Result<String> {
-    let file = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -288,7 +317,7 @@ fn read_file(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("not a regular file"));
     }
     let mut text = String::new();
-    file.take(1 << 20).read_to_string(&mut text)?;
+    file.read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -440,6 +469,23 @@ mod tests {
     }
 
     #[test]
+    fn a_table_behind_a_long_comment_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let long = format!("# {}\n[roles]\n", "x".repeat(1 << 20));
+        std::fs::write(&file, format!("{long}run_grace = \"2m\"\n")).unwrap();
+        assert_eq!(Limits::read(&env).get(&RUN_GRACE).as_secs(), 120);
+        std::fs::write(&file, format!("{long}run_grace = 1\n")).unwrap();
+        let text = Limits::read(&env).shown(&RUN_GRACE);
+        assert!(text.starts_with("[roles] run_grace is 120s, the last good value"));
+    }
+
+    #[test]
     fn the_forge_s_address_has_a_place_for_the_repository() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
@@ -557,6 +603,21 @@ mod tests {
         ] {
             now(set);
             assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
+        }
+        for (count, default, good, bad) in [
+            (&RUN_POLL_MS, 50, 100, 9),
+            (&GIT_BUSY_TRIES, 200, 5, 0),
+            (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
+        ] {
+            let name = count.name;
+            for (set, held) in [
+                (String::new(), default),
+                (format!("{name} = {good}"), good),
+                (format!("{name} = {bad}"), good),
+            ] {
+                now(&set);
+                assert_eq!(Limits::read(&env).count(count), held, "{set}");
+            }
         }
     }
 }

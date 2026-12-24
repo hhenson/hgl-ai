@@ -533,6 +533,16 @@ pub fn encode_ps(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(utf16)
 }
 
+/// The lines of a listing of the remote records, if it is whole.
+fn listed_records(out: &Out) -> Result<std::str::Lines<'_>, HostError> {
+    let lines = if out.ok {
+        remote_owner::whole_listing(&out.stdout)
+    } else {
+        Err(failure(out))
+    };
+    lines.map_err(|why| HostError::Failed(format!("listing remote records: {why}")))
+}
+
 struct Captured {
     status: Option<i32>,
     out: Vec<u8>,
@@ -1734,15 +1744,12 @@ impl ShellExecutor {
     fn taken_over(&self, owner: OwnerMarker) -> Result<(), HostError> {
         let cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
         let out = self.exec_guarded(&cmd.map_err(HostError::Failed)?, SHORT)?;
-        if !out.ok {
-            let why = format!("listing remote records: {}", failure(&out));
-            return Err(HostError::Failed(why));
-        }
+        let mut lines = listed_records(&out)?;
         let former = |line: &str| {
             let (marker, file) = line.strip_prefix("FILE ")?.trim().split_once(' ')?;
             Some(OwnerMarker::parse(marker)? < owner && file.ends_with(".json"))
         };
-        if out.stdout.lines().any(|line| former(line) == Some(true)) {
+        if lines.any(|line| former(line) == Some(true)) {
             return Err(HostError::Failed(
                 "a builder is still taking this remote over: try again once it has started".into(),
             ));
@@ -3332,14 +3339,8 @@ impl Executor for Ssh {
         for _ in 0..64 {
             let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
             let list_out = run("listing remote records", list_cmd, SHORT)?;
-            if !list_out.ok {
-                return Err(HostError::Failed(format!(
-                    "listing remote records: {}",
-                    failure(&list_out)
-                )));
-            }
             let mut work: Vec<(String, String)> = Vec::new();
-            for line in list_out.stdout.lines() {
+            for line in listed_records(&list_out)? {
                 if let Some(m) = line.strip_prefix("DIR ") {
                     let m = m.trim();
                     if OwnerMarker::parse(m).is_some_and(|mk| mk < owner) {

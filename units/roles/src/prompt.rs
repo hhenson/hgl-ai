@@ -157,7 +157,6 @@ pub fn conflict_line(c: &Conflict) -> String {
 }
 
 fn merging(s: &mut String, merge: &Merge) {
-    const MAX: usize = 200;
     let (base, conflicts, both) = match merge {
         Merge::Waits(base, conflicts, both) => (base, conflicts, both),
         Merge::Without(why, conflicts) => {
@@ -192,11 +191,9 @@ fn merging(s: &mut String, merge: &Merge) {
         return;
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
-    for c in conflicts.iter().take(MAX) {
+    // All of them: the author has no Git to find one that is left out.
+    for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
-    }
-    if conflicts.len() > MAX {
-        let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
     }
 }
 
@@ -640,7 +637,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             if !both.is_empty() {
                 s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
                 for path in both {
-                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                    let _ = writeln!(s, "- {}", single_line(path, usize::MAX));
                 }
             }
         }
@@ -905,6 +902,21 @@ mod tests {
         assert!(s.contains("new to you") && s.contains("said early"), "{s}");
         v.as_object_mut().unwrap().remove("thread");
         assert!(told(&v, &limits).contains("since your last turn are not at hand"));
+    }
+
+    #[test]
+    fn every_conflicted_file_is_named() {
+        let conflict = |n| Conflict {
+            path: format!("file-{n}"),
+            kind: "both changed it",
+            marked: false,
+            pin: false,
+        };
+        let merge = Merge::Waits("main".into(), (0..300).map(conflict).collect(), vec![]);
+        let mut s = String::new();
+        merging(&mut s, &merge);
+        assert_eq!(s.matches("both changed it, no markers\n").count(), 300);
+        assert!(s.contains("- file-299: "), "{s}");
     }
 
     #[test]

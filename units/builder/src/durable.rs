@@ -29,7 +29,7 @@ pub(crate) fn make_dir(dir: &Path) -> Result<()> {
         }
         match sync(above) {
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                if access(above, Access::WRITE_OK | Access::EXEC_OK).is_ok() {
+                if may_write(access(above, Access::WRITE_OK | Access::EXEC_OK))? {
                     #[cfg(target_os = "linux")]
                     return Ok(syncfs(File::open(&dir)?)?);
                     #[cfg(not(target_os = "linux"))]
@@ -44,6 +44,16 @@ pub(crate) fn make_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What `access` says, where only a denial is a no.
+fn may_write(access: rustix::io::Result<()>) -> Result<bool> {
+    use rustix::io::Errno;
+    match access {
+        Ok(()) => Ok(true),
+        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -61,6 +71,14 @@ mod tests {
         }
         std::fs::write(dir.join("file"), "").unwrap();
         assert!(make_dir(&dir.join("file")).is_err());
+    }
+
+    #[test]
+    fn only_a_denial_shows_that_this_user_cannot_write() {
+        use rustix::io::Errno;
+        assert!(may_write(Ok(())).unwrap());
+        assert!(!may_write(Err(Errno::ACCESS)).unwrap());
+        assert!(may_write(Err(Errno::IO)).is_err());
     }
 
     #[test]
