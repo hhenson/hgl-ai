@@ -68,6 +68,18 @@ struct Cursor {
     through: u64,
     /// `main` after each of the last merges recorded, the newest event last.
     mains: Vec<String>,
+    /// Those of `mains` that were read from the present EVT: the units that such a
+    /// merge brought are named there.
+    #[serde(default)]
+    named: Vec<String>,
+}
+
+/// Put `main` last, of at most [MAINS].
+fn keep(mains: &mut Vec<String>, main: &str) {
+    mains.retain(|known| known != main);
+    mains.push(main.into());
+    let old = mains.len().saturating_sub(MAINS);
+    mains.drain(..old);
 }
 
 fn dispatch_key(repo: &str) -> Result<String> {
@@ -111,6 +123,7 @@ pub(crate) async fn look(
                 made: evt.created,
                 through: if served { evt.last } else { 0 },
                 mains: Vec::new(),
+                named: Vec::new(),
             };
             let revision = hub.doc_create(&key, json!(cursor)).await?;
             (cursor, revision)
@@ -118,6 +131,7 @@ pub(crate) async fn look(
     };
     if cursor.made != evt.created {
         (cursor.made, cursor.through) = (evt.created, 0);
+        cursor.named.clear();
     }
     let pulls = [PULLS.to_owned()];
     let tail = Place::new(hub::EVENTS, evt.last);
@@ -136,11 +150,9 @@ pub(crate) async fn look(
         };
         match step {
             EventStep::Event(m) if is_merge(&m, repo) => {
-                let (main, new) = record(hub, remotes, file, &m, &cursor.mains, by).await?;
-                cursor.mains.retain(|known| *known != main);
-                cursor.mains.push(main);
-                let old = cursor.mains.len().saturating_sub(MAINS);
-                cursor.mains.drain(..old);
+                let (main, new) = record(hub, remotes, file, &m, &cursor, by).await?;
+                keep(&mut cursor.mains, &main);
+                keep(&mut cursor.named, &main);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
                 if by == By::Owner && new {
@@ -191,13 +203,13 @@ fn is_merge(m: &Message, repo: &str) -> bool {
 
 /// State one merge, unless it is stated or, on a served repository, this lander's.
 /// Returns the `main` that it left, and whether it was not stated before.
-/// `mains`: `main` after each of the merges recorded before it.
+/// `cursor` has `main` after each of the merges recorded before it.
 async fn record(
     hub: &dyn Hub,
     remotes: &Remotes,
     file: &Value,
     m: &Message,
-    mains: &[String],
+    cursor: &Cursor,
     by: By,
 ) -> Result<(String, bool)> {
     let about = m.env.about.as_ref().context("missing merge target")?;
@@ -230,8 +242,8 @@ async fn record(
         By::Followed => Vec::new(),
     };
     if let Some(land) = lands.first() {
-        let Some(mut body) = brought(hub, repo, pr, merge, &lands).await? else {
-            // Its event is gone from EVT, or an operator set the attempt aside as missed.
+        let Some(mut body) = brought(hub, ws, repo, (pr, head), merge, &lands).await? else {
+            // Its own event is gone from EVT, or an operator set the attempt aside as missed.
             tracing::warn!(repo, pr, merge, "this lander's merge has no landed event");
             return Ok((main.into(), true));
         };
@@ -249,8 +261,12 @@ async fn record(
         By::Followed => main,
         By::Owner => &now,
     };
-    let (base, previous) = before(ws, main, head, mains).await?;
-    let mut units = touched(ws, file, repo, (base.as_str(), main), shown).await?;
+    let (base, previous) = before(ws, main, head, &cursor.mains).await?;
+    // Of a stack that came in one merge, the first one recorded names the units.
+    let mut units = match cursor.named.iter().any(|known| known == main) {
+        true => Vec::new(),
+        false => touched(ws, file, repo, (base.as_str(), main), shown).await?,
+    };
     let mut later = BTreeSet::new();
     for GateUnit { unit, .. } in &units {
         if named_since(ws, unit, main, shown).await? {
@@ -270,34 +286,57 @@ async fn record(
     Ok((main.into(), true))
 }
 
-/// The mark of a pull request whose head came onto `main` inside this lander's landing
-/// of another one, as an earlier one of a stack (hgl-ai#4366): it landed as that one did.
-/// The units are named there alone. `None`: the merge is its own landing, or an
-/// override's whose record is gone.
+/// The mark of another pull request that Forge names this lander's merge for. One whose
+/// head came onto `main` inside that landing, as an earlier one of a stack (hgl-ai#4366),
+/// landed as that one did. Any other was marked by hand. So is one that came with an
+/// override whose record is gone, or its task would never end. The units are named by the
+/// landing alone. `None`: the merge is its own landing.
 async fn brought(
     hub: &dyn Hub,
+    ws: &GitWorkspace,
     repo: &str,
-    pr: u64,
+    (pr, head): (u64, &str),
     merge: &str,
     lands: &[Land],
 ) -> Result<Option<Value>> {
+    let mut landing = None;
     for land in lands.iter().filter(|land| land.pr != pr) {
         let id = landed_id(repo, land.pr, merge);
-        if !stated(hub, &id, merge).await? {
-            continue;
+        if stated(hub, &id, merge).await? {
+            landing = Some(hub.fetch(&id).await?.context("lost landing")?);
+            break;
         }
-        let landing = hub.fetch(&id).await?.context("lost landing")?;
-        let mark = landing.body.get("mark").cloned();
-        let mut body = json!({"units": [], "mark": mark.unwrap_or(json!("rules"))});
-        if let Some(record) = landing.body.get("override") {
-            body["override"] = record.clone();
-        }
-        return Ok(Some(body));
     }
-    // Only the mark on the forge tells of the landing.
-    let own = lands.iter().any(|land| land.pr == pr);
-    let rules = lands.iter().all(|land| land.by == attempt::By::Rules);
-    Ok((!own && rules).then(|| json!({"units": [], "mark": "rules"})))
+    if landing.is_none() && lands.iter().any(|land| land.pr == pr) {
+        return Ok(None);
+    }
+    // Each has the parents of the merge.
+    let land = lands.first().context("no landing")?;
+    let inside =
+        ws.is_ancestor(head, &land.head).await? && !ws.is_ancestor(head, &land.base).await?;
+    let by_hand = json!({"units": [], "mark": By::Owner.mark()});
+    if !inside {
+        return Ok(Some(by_hand));
+    }
+    let Some(landing) = landing else {
+        // Only the mark on the forge tells of the landing.
+        if lands.iter().all(|land| land.by == attempt::By::Rules) {
+            return Ok(Some(json!({"units": [], "mark": "rules"})));
+        }
+        tracing::warn!(
+            repo,
+            pr,
+            merge,
+            "the override's record is gone: recorded as by hand"
+        );
+        return Ok(Some(by_hand));
+    };
+    let mark = landing.body.get("mark").cloned();
+    let mut body = json!({"units": [], "mark": mark.unwrap_or(json!("rules"))});
+    if let Some(record) = landing.body.get("override") {
+        body["override"] = record.clone();
+    }
+    Ok(Some(body))
 }
 
 /// Publish the record of the merge that `m` tells of.
