@@ -557,7 +557,9 @@ impl Worker {
             }
         }
         *self.serving.lock().unwrap() = Some(h.clone());
-        for r in records(h.as_ref()).await? {
+        let runs = records(h.as_ref()).await?;
+        self.lane.learn(&runs);
+        for r in runs {
             if self.owns(&r) && r["status"] == "queued" {
                 self.dispatch(field(&r, "id")?.into())
             }

@@ -178,7 +178,7 @@ the lists in force. An operator's step is not held to them (see below).
 A repository whose row in the landing settings says `followed = true` is not
 served (#3110): another lander lands there. Its events are folded, and a landing
 ends its task, but no task starts, no review, signoff or landing is asked for,
-no review input is published, and an operator's step and the controller's one
+no review input is published, and an operator's step but `closed` and the controller's one
 more turn are refused. Without the line
 it is served. The health check `followed` names each repository of the settings
 as `followed` or `served`, so a mistyped line shows as `served`. The settings are
@@ -286,6 +286,7 @@ up a decision.
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
+| `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -520,8 +521,10 @@ slice 1. Bridge writers and lander events replace forge reads and comments.
 Work goes back for findings in a receipt that answers a request of the
 current visit, for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
-with any other failure is refused as contradictory. Only the typed fields of
-`evt.lander.refused` count, and only with `retry` false at the current head.
+with any other failure is refused as contradictory. It can also go
+back where the forge itself says that the head does not merge (below). Only the
+typed fields of `evt.lander.refused` count, and only with `retry` false at the
+current head.
 The request it answers must first be seen in this visit, in a status or a
 refusal, and no later lander event may have named another main. It must
 also be of the entry that the land step stands in. An event that
@@ -562,6 +565,31 @@ and `class` are left out, since no event here names them.
 For a merge conflict the note's `conflict.base` is the `main` of the newest such
 refusal, which the role merges (#3086). Any other send-back has no `conflict`.
 If the next head conflicts with a newer `main`, its own send-back names that one.
+
+A Ready whose head no longer merges with `main` never gets to the lander, and the
+forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable`
+false in a `pull-request-opened` at the current head is such a conflict too, with
+or without the comparison. There has to be a Ready at that head, and the pull
+request is no draft. The base is the newest `main` that a lander event named. With
+none known, nothing goes back. A gate that failed later ran on a clean merge, so
+then the statement counts no more. If the forge says later that the head merges,
+a send-back for its word alone is withdrawn and the change goes on as it is, also
+with a further Ready.
+
+A head that stays gets one more send-back for a newer `main`, once the author's
+last note is over: where the forge states the conflict again after that `main`, and
+once for each statement where the lander named the `main` only after it.
+
+The key is 0 as long as the adaptor passes on what Forgejo answers: Forgejo says
+false also while it still checks a head, or if the check failed. Three parts are
+for `units/forge`, and then the key can be 1:
+
+- leave `mergeable` out until the check is over;
+- state it again when it changes, also while a Ready is put off (today only a
+  start, a webhook or `forge override read` states it);
+- if it can, name the `main` that was checked, for the base.
+
+With 0 the statement serves the operator's `assign` alone.
 
 ### A dispute of the findings
 
@@ -964,7 +992,9 @@ A task ends once, by the first of these:
 - Its issue is closed and no landing can follow: each of its PRs, if it has
   any, closed without a merge and is not open again. While one is open or
   merged the task waits, and its `park` decision says for what. Only the
-  lander's record ends the task of a merged PR.
+  lander's record ends the task of a merged PR, or the operator's step
+  `closed` where that record never comes (see "End a task whose merge has no
+  record").
 
 The later EVT place says whether the issue, or a PR, is open or closed,
 whatever comes first.
@@ -1035,19 +1065,49 @@ There is no command for it (#3604):
 3. Open the issue again, then the pull request. The task waits until it has
    `ready`, and then gets a worker.
 
+## Ways out
+
+Each state in which the coordinator refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4308). `step` stands for `hgl-ai coordinator override
+step REPO#N`, and each takes `--reason TEXT`. `merge` stands for `hgl-ai land
+override merge REPO#PR HEAD`.
+
+| State | Way past it |
+| --- | --- |
+| No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
+| No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
+| The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
+| The worker's host is gone, with a turn, an owed push or an open bind there | `step assign --account ACCOUNT --over` |
+| The worker's host is gone and a note waits there that no turn took | none yet: the bridge has to serve `drop` (the bridge's part of #4301) |
+| The reviewer gave no receipt | `step review` |
+| No reviewer can be picked, the reviewer's host is gone, the evidence conflicts, or the designer's read fails | a new head or other rules where that helps, or `merge` |
+| The landing's ask ended, or its gate was not run | `step land` |
+| The operator dropped this head's ask | a new head, or `merge` |
+| No row of the landing settings gives a gate, or the settings follow the repository | the owner's settings; for a gate also `merge` |
+| The issue is closed and its pull request open | close the pull request |
+| The forge's word on an issue or a pull request was lost, or a landing waits for it | `hgl-ai forge override read REPO N` |
+| The pull request merged and the lander never records it | `step closed`, once the issue is closed |
+| The task's document in state is behind or wrong | `hgl-ai state override rebuild KEY` |
+| A seat document cannot be read | none here: it is the bridge's. It holds its own task alone, and `seat-documents` names it |
+| The issue was opened again and the bridge does not clear the earlier worker | none here: the bridge clears it |
+| An event that the coordinator cannot get past, which stops every task | `hgl-ai coordinator override skip MESSAGE` |
+| `blocked` with `unblock` | nothing writes this state, so nothing waits in it |
+
 ## An operator's step
 
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
-ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
+ACCOUNT [--model MODEL] [--over]]` starts one task, or gives its worker one more turn
 (#3644). `hgl-ai coordinator override step REPO#N land --reason TEXT` asks for
-its landing again (#3908), and `review` asks its reviewer again (#3722, below).
+its landing again (#3908), `review` asks its reviewer again (#3722, below), and
+`closed` ends a task whose merge has no record (#4308, below).
 Each sends `override.coordinator.v2` as the operator, the one identity whose
 step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer (300 seconds).
 
-`assign`, `land` and `review` are served. Every other step, the way `unblock`,
-and an `assign` with `to`, `over`, `carried` or `wrote` are refused as not
-served yet.
+`assign`, `land`, `review` and `closed` are served. Every other step, the way
+`unblock`, and an `assign` with `to`, `carried` or `wrote` are refused as not
+served yet. Nothing writes the state that `unblock` clears.
 So `unit.toml` does not list the contract in `provides`.
 
 | The task | The step |
@@ -1075,8 +1135,12 @@ any class if `--model` names the model.
 If the newest fault that the lander found at the current head is a merge
 conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
 each of the three cases (#3086). The base is the `main` of that refusal, also
-where `main` has moved on since. A conflict that only the forge knows of is not
-named: no refusal gives its commit.
+where `main` has moved on since. The same holds where the forge says that the
+head does not merge, with the newest `main` as the base, also with no Ready and
+whatever `forge_conflicts` is (#4428). If the forge has not said so yet, `hgl-ai
+forge override read REPO PR --reason TEXT` makes it state the pull request as it
+is now. It can say so of a head that it still checks. The worker then merges a
+`main` that does not conflict, and nothing else is held up.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
@@ -1101,6 +1165,43 @@ the step waits for the next time. If the bridge refuses the bind, one `park`
 decision says so, and the task waits on as before. Then the tasks that wait are
 offered the room. The health check `open-steps` warns while a step has no
 answer, and `why` shows each new try.
+
+### An event that stops the unit
+
+`hgl-ai coordinator override skip MESSAGE --reason TEXT` sets aside one message
+that the unit cannot get past, which holds up every task. `unskip MESSAGE` gives
+it again. The kit serves both, and its health check names the message.
+
+### A worker on a host that is gone
+
+`assign --account ACCOUNT --over` is for a worker whose host does not answer and
+will not soon (#4308). The account is one on another host. By `--over` the
+operator vouches that the first host is away. What it goes over is printed and
+in the decision:
+
+- **a turn that the worker's document shows.** The bridge of the new host writes
+  the binding over it, and the turn's end as `displaced`. If the first host still
+  runs, that turn can push until it ends;
+- **a round end that the first host owes.** The next turn starts without it;
+- **a bind that got no answer**, by rule or by a step. The bridge of the new host
+  makes its number void, so it binds nothing if it still arrives. Then the worker
+  is bound anew. If the first host wrote it after all, that step is finished
+  instead, and the command says so.
+
+A last note that no turn has taken still refuses the step.
+
+### End a task whose merge has no record
+
+`hgl-ai coordinator override step REPO#N closed --reason TEXT` ends a task whose
+pull request merged and which the lander never records, as after `hgl-ai land
+override skip-merge` (#4308). It frees the task's place and tells each seat with
+`note.closed`, as any end does. It states no landing: the decision is `closed`,
+has the rule `override` and names the merge that has no record. If the lander
+records the merge later, that corrects the end.
+
+It is refused, with the reason, while the issue is open, while a pull request of
+the task can still land, and once the task is over. It is served for a followed
+repository too, since it starts and lands nothing.
 
 ### Ask a reviewer again
 

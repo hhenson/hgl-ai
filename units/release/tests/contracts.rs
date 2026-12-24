@@ -1,0 +1,105 @@
+//! Contract tests for `units/release/` against `contracts/`.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use hgl_ai_kit::{
+    command::{Command, Ctx, Done},
+    testing::{contract, hub_process::OwnedDir},
+    way::Check,
+};
+use hgl_ai_release::{List, command, run::Run, service};
+use serde_json::Value;
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+const UNITS: [&str; 2] = ["common", "release"];
+
+/// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest.
+fn staged() -> OwnedDir {
+    let dir = OwnedDir::new("release-contracts").unwrap();
+    let of_units = |name: &str| {
+        UNITS
+            .iter()
+            .any(|unit| name.split('/').next() == Some(unit))
+    };
+    for (name, text) in CONTRACTS.iter().filter(|(name, _)| of_units(name)) {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    dir
+}
+
+fn roots(staged: &Path) -> Vec<PathBuf> {
+    UNITS.map(|name| staged.join("contracts").join(name)).into()
+}
+
+#[tokio::test]
+async fn the_service() {
+    let dir = staged();
+    contract::service(
+        &roots(dir.path()),
+        &dir.path().join("unit.toml"),
+        service::start,
+    )
+    .await
+    .assert_clean();
+}
+
+struct Program;
+impl Command for Program {
+    fn unit(&self) -> &str {
+        "release"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
+        vec![service::check()]
+    }
+    fn run(&self, _ctx: &Ctx) -> anyhow::Result<Done> {
+        command::plan(&List::own()?, "hgraph")
+    }
+}
+
+#[test]
+fn the_health_of_the_command() {
+    let dir = staged();
+    contract::command(&roots(dir.path()), &dir.path().join("unit.toml"), &Program).assert_clean();
+}
+
+/// Each example of `id`: `read` takes the good ones and refuses the bad ones.
+fn examples(id: &str, read: impl Fn(&Value) -> anyhow::Result<()>) {
+    for (kind, good) in [("ok", true), ("bad", false)] {
+        let dir = format!("release/{id}.examples/{kind}/");
+        let of_kind: Vec<_> = CONTRACTS
+            .iter()
+            .filter(|(name, _)| name.starts_with(&dir))
+            .collect();
+        assert!(!of_kind.is_empty(), "{dir}");
+        for (name, text) in of_kind {
+            let got = read(&serde_json::from_str(text).unwrap());
+            assert_eq!(got.is_ok(), good, "{name}: {got:?}");
+        }
+    }
+}
+
+#[test]
+fn every_example_of_the_list_is_read_as_the_contract_says() {
+    examples("file.release.release.v1", |value| {
+        List::parse(&toml::to_string(value)?, "holder").map(drop)
+    });
+}
+
+#[test]
+fn every_example_of_a_run_is_read_as_the_contract_says() {
+    examples("doc.release.run.v1", |value| {
+        Run::read(value.clone()).map(drop)
+    });
+}

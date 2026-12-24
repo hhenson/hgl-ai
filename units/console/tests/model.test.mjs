@@ -35,35 +35,112 @@ test("each task is in one group, by its state", () => {
   );
   assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
     // First what waits for a person, then the nearest to landing.
-    active: ["demo#3", "demo#2", "demo#4", "demo#1"],
+    active: ["demo#3", "demo#11", "demo#12", "demo#2", "demo#4", "demo#1"],
     // A task that only waits for a free place is no question to a person.
-    queue: ["demo#6", "demo#11", "demo#5", "demo#12"],
+    queue: ["demo#6", "demo#5"],
     landed: ["demo#8"],
   });
   assert.equal(model.tasks(all, STATUS, NOW).unready, 1);
 });
 
-test("a task that is parked without a worker waits for a place, and one with a worker for a person", () => {
-  const parked = { name: "WAITING", for: "owner", since: "20261223T100000Z", detail: "claude-a: account limit" };
-  const all = docs(task(1, parked), task(2, parked, { workers: WORKERS }));
+test("a parked task waits for what its state says, with a worker or without", () => {
+  const parked = (reason, detail) => ({ name: "WAITING", for: reason, since: "20261223T100000Z", detail });
+  const all = docs(
+    task(1, parked("owner", "claude-a: signed out")),
+    task(2, parked("owner", "claude-a: signed out"), { workers: WORKERS }),
+    task(3, parked("room", "tasks_in_hand is full")),
+  );
   const { active, queue } = model.tasks(all, STATUS, NOW);
-  assert.deepEqual(queue.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#1", "Waits for a free place", "claude-a: account limit", false]]);
-  assert.deepEqual(active.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#2", "Waits for a person", "claude-a: account limit", true]]);
+  const says = (rows) => rows.map((r) => [r.name, r.step, r.detail, r.person]);
+  assert.deepEqual(says(active), [
+    ["demo#1", "Waits for a person", "claude-a: signed out", true],
+    ["demo#2", "Waits for a person", "claude-a: signed out", true],
+  ]);
+  assert.deepEqual(says(queue), [["demo#3", "Waits for a free place", "tasks_in_hand is full", false]]);
+  // As many wait for a person as the state has.
+  assert.equal(active.filter((r) => r.person).length, Object.values(all).filter((t) => t.state.for === "owner").length);
   // Its own page says the same.
-  assert.equal(model.task(all, "demo.1", STATUS).step, "Waits for a free place");
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Waits for a person");
   // So does its story, for the time before it had a worker.
   const at = (time, kind, from, to, reason) => ({ kind, at: `20261223T${time}Z`, change: { from, to, for: reason } });
   const rows = [
-    at("080000", "evt.coordinator.decision", "QUEUED", "WAITING", "owner"),
+    at("070000", "evt.coordinator.decision", "QUEUED", "WAITING", "room"),
+    at("080000", "evt.coordinator.decision", "WAITING", "WAITING", "owner"),
     at("090000", "evt.bridge.seat", "WAITING", "WAITING", "turn"),
     at("091000", "evt.bridge.turn", "WAITING", "CODING"),
-    at("100000", "evt.roles.blocked", "CODING", "WAITING", "owner"),
-    at("110000", "evt.bridge.turn", "WAITING", "CODING"),
   ];
-  const waits = (rows) => model.story(rows, [], NOW).rounds[0].steps.map((s) => s.waits.map((w) => w.for));
-  assert.deepEqual(waits(rows), [["for a free place", "for its next turn to start"], ["for a person"]]);
-  // A timeline whose beginning is gone still tells that there was a worker.
-  assert.deepEqual(waits(rows.slice(3)), [["for a person"]]);
+  assert.deepEqual(model.story(rows, [], NOW).rounds[0].steps.map((s) => s.waits.map((w) => w.for)),
+    [["for a free place", "for a person", "for its next turn to start"]]);
+});
+
+test("a task blocked by a clash with newer code says so, in the words that its state has", () => {
+  // The coordinator's reason for its `escalate`, as unit state writes it.
+  const detail = "rules r7: merge conflict: the implementor that wrote the change is not bound";
+  const all = docs(task(1, { name: "WAITING", for: "owner", since: "20261223T100000Z", detail }));
+  const [row] = model.tasks(all, STATUS, NOW).active;
+  assert.deepEqual([row.step, row.detail, row.person], ["Waits for a person", detail, true]);
+});
+
+const stopped = (detail) => ({ name: "WAITING", for: "owner", since: "20261223T100000Z", ...(detail && { detail }) });
+const asks = (id, issue, state = "open") => ({ [`doc.owner.thread.${id}`]: {
+  id, kind: "question", title: id, state, seat: "s", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", ...(issue && { issue }),
+} });
+const causes = (of) => ({ "doc.coordinator.accounts": { accounts: Object.fromEntries(Object.entries(of).map(([name, cause]) =>
+  [name, { host: "host-a", runtime: "claude", open: !cause, ...(cause && { cause }), workers: 0, models: {} }])) } });
+const forPerson = (all) => model.forPerson(all, model.tasks(all, STATUS, NOW).active, model.questions(all, STATUS).open);
+
+test("for a person is only what one can act on now, each with what to do", () => {
+  const works = (n, state) => task(n, state, { workers: WORKERS });
+  const all = {
+    ...docs(works(1, stopped("no route for stage review")), works(2, stopped("blocked")), works(3, stopped("blocked")), works(4, stopped()),
+      works(5, { name: "WAITING", for: "review", since: "20261223T100000Z" })),
+    ...asks("q-1", "demo#2"), ...asks("q-2", "demo#3", "answered"),
+    ...causes({ "claude-b": "signed-out", "claude-a": "spent", "claude-c": null }),
+  };
+  const { open, signIns, tasks } = forPerson(all);
+  assert.deepEqual(open.map((q) => [q.id, q.holds]), [["q-1", true]]);
+  assert.deepEqual(signIns.map((s) => s.act), ["Sign claude-b in again on host-a"]);
+  // Task 2 is told by its question, and that of task 3 is answered.
+  assert.deepEqual(tasks.map((r) => [r.name, r.act]), [["demo#1", "Read why it stopped and decide"], ["demo#4", "Look why it stopped"]]);
+  assert.equal(model.task(all, "demo.2", STATUS).act, "Answer its question");
+  assert.equal(model.calls(forPerson(all)), "1 question, 1 sign-in and 2 tasks wait for a person.");
+  assert.equal(model.calls(forPerson(asks("q-1"))), "1 question waits for you.");
+  assert.equal(model.calls(forPerson(causes({ a: "signed-out" }))), "1 sign-in waits for a person.");
+});
+
+test("a reported block is shown as that alone, and is not counted for a person", () => {
+  const all = docs(task(1, stopped("blocked"), { workers: WORKERS }), task(2, stopped("blocked")),
+    task(3, stopped("blocked by a login, see #9"), { workers: WORKERS }));
+  const rows = model.tasks(all, STATUS, NOW).active;
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.name, [r.step, r.person, r.blocked, r.detail]])), {
+    // The word does not say whether other work or a person ends it.
+    "demo#1": ["Reported as blocked", false, true, ""],
+    "demo#2": ["Reported as blocked", false, true, ""],
+    // Other words are the coordinator's, for a person.
+    "demo#3": ["Waits for a person", true, false, "blocked by a login, see #9"],
+  });
+  assert.equal(model.calls(forPerson(all)), "1 task waits for a person.");
+  assert.deepEqual(model.waits(rows.filter((r) => !r.person)), [["reported as blocked", 2]]);
+  // Its story says the same of the wait that goes on.
+  const wait = [{ kind: "evt.roles.blocked", at: "20261223T100000Z", change: { from: "CODING", to: "WAITING", for: "owner" } }];
+  assert.equal(model.story(wait, [], NOW, true).rounds[0].steps[0].says, "Reported as blocked");
+});
+
+test("a blocked task with an open question waits for the answer, also without a worker", () => {
+  const all = { ...docs(task(1, stopped("blocked"))), ...asks("q-1", "demo#1") };
+  const { active, queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual([active.map((r) => [r.name, r.step, r.act]), queue], [[["demo#1", "Waits for a person", "Answer its question"]], []]);
+  assert.equal(model.questions(all, STATUS).open[0].holds, true);
+  assert.equal(model.calls(forPerson(all)), "1 question waits for you.");
+});
+
+test("where nothing waits for a person, the top line says so, and what it does not know", () => {
+  const quiet = { ...docs(task(2, { ...stopped("claude-a is full"), for: "room" })), ...causes({ a: "spent" }), ...asks("q-1", "demo#2", "answered") };
+  assert.equal(model.calls(forPerson(quiet)), "Nothing waits for a person.");
+  assert.equal(model.calls(forPerson({})), "Nothing waits for a person.");
+  const blocked = (...issues) => forPerson({ ...quiet, ...docs(...issues.map((n) => task(n, stopped("blocked"), { workers: WORKERS }))) });
+  assert.equal(model.calls(blocked(1)), "Nothing is known to wait for a person, but 1 task is reported as blocked.");
+  assert.equal(model.calls(blocked(1, 3)), "Nothing is known to wait for a person, but 2 tasks are reported as blocked.");
 });
 
 test("a fault that is mended says so, by the priority in its title", () => {

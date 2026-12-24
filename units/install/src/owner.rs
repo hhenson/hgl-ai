@@ -27,6 +27,7 @@ use std::{
 
 mod console;
 mod pairs;
+mod release;
 mod sudo;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
@@ -234,6 +235,35 @@ struct Forge {
     access: access::Request,
 }
 
+/// The forge as its running service has it.
+struct Running {
+    user: String,
+    pid: String,
+    group: String,
+    program: PathBuf,
+    work: PathBuf,
+    /// Its settings file, and what that holds.
+    file: String,
+    ini: String,
+}
+impl Running {
+    /// The way in for a run, whose administrator's token goes beside `state`.
+    fn door(&self, state: &Path, api: &str, limits: Limits) -> Result<access::Door> {
+        Ok(access::Door {
+            forge: self.program.clone(),
+            config: self.file.clone().into(),
+            work: self.work.clone(),
+            admin_token: state
+                .parent()
+                .context("no directory")?
+                .join(".hgl-v3-admin-token"),
+            administrator: format!("{}{}", access::TEMPORARY, &hgl_ai_kit::hub::new_id()[..8]),
+            api: api.into(),
+            limits,
+        })
+    }
+}
+
 /// The files that hold what this command makes for v3's services.
 struct Secrets {
     lander: PathBuf,
@@ -273,6 +303,16 @@ impl Drop for Temporary<'_> {
         };
         self.left.replace(left);
     }
+}
+
+/// The end of a run, with what became of its administrator as the last line.
+fn ended(result: Result<()>, left: Option<String>) -> Result<()> {
+    match (result, left) {
+        (Ok(()), Some(left)) => report!("{left}"),
+        (Err(e), Some(left)) => bail!("{e:#}\n{left}"),
+        (result, None) => return result,
+    }
+    Ok(())
 }
 
 /// What a snapshot needs of this run.
@@ -334,6 +374,22 @@ fn wait(text: &str) -> Result<Duration> {
     hgl_ai_kit::settings::parse_duration(text)
         .filter(|d| !d.is_zero())
         .with_context(|| format!("{text:?} is not a wait such as 60s or 10m"))
+}
+
+/// A file of the owner's plan that belongs under `home`.
+fn under(home: &str, text: &str, what: &str) -> Result<PathBuf> {
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => Path::new(home).join(rest),
+        None => text.into(),
+    };
+    let plain = path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::RootDir));
+    ensure!(
+        plain && path.starts_with(home) && path != Path::new(home),
+        "{what} must be under {home}"
+    );
+    Ok(path)
 }
 
 fn account_ok(name: &str) -> bool {
@@ -472,30 +528,16 @@ impl Plan {
     }
 
     fn secrets(&self, home: &str) -> Result<Secrets> {
-        let under = |text: &str, what: String| -> Result<PathBuf> {
-            let path = match text.strip_prefix("~/") {
-                Some(rest) => Path::new(home).join(rest),
-                None => text.into(),
-            };
-            let plain = path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::RootDir));
-            ensure!(
-                plain && path.starts_with(home) && path != Path::new(home),
-                "{what} must be under {home}"
-            );
-            Ok(path)
-        };
         let path = |unit: &str, keys: &[&str]| {
             let what = format!("program.{unit}.settings.{}", keys.join("."));
-            under(self.word(unit, keys)?, what)
+            under(home, self.word(unit, keys)?, &what)
         };
         let adaptor = path("forge", &["token_file"])?;
         let made = Secrets {
             lander: path("lander", &["forge", "credential"])?,
             hook: path("forge", &["secret_file"])?,
             worker: match &self.forge.worker_file {
-                Some(file) => under(file, "forge.worker_file".into())?,
+                Some(file) => under(home, file, "forge.worker_file")?,
                 None => adaptor.with_file_name("worker.git"),
             },
             adaptor,
@@ -762,6 +804,42 @@ impl Owner<'_> {
         Ok(bytes)
     }
 
+    /// The forge's service, which must run, and its settings.
+    fn running(&self, service: &str) -> Result<Running> {
+        let shown = self.service(service)?;
+        let field = |name: &str| shown_field(&shown, name);
+        let (user, pid) = (field("User"), field("MainPID"));
+        ensure!(
+            field("ActiveState") == "active"
+                && account_ok(&user)
+                && pid.parse::<u32>().is_ok_and(|n| n > 1),
+            "{service} does not run under a user of its own"
+        );
+        let exec = field("ExecStart");
+        let argv = exec
+            .split_once("argv[]=")
+            .and_then(|(_, a)| a.split_once(" ;"))
+            .map(|(a, _)| a)
+            .unwrap_or_default();
+        let program = argv.split(' ').next().unwrap_or_default();
+        let file = argv
+            .split(' ')
+            .skip_while(|w| !matches!(*w, "--config" | "-c"))
+            .nth(1)
+            .context("the forge's service names no settings file")?;
+        let ini = fs::read_to_string(self.at(Path::new(file)))
+            .context("cannot read the forge's settings")?;
+        Ok(Running {
+            user,
+            pid,
+            group: field("ControlGroup"),
+            program: program.into(),
+            work: field("WorkingDirectory").into(),
+            file: file.into(),
+            ini,
+        })
+    }
+
     fn forge(
         &self,
         plan: &Plan,
@@ -772,34 +850,12 @@ impl Owner<'_> {
     ) -> Result<Forge> {
         let r = &plan.receiver;
         self.go_on()?;
-        let shown = self.service(&r.service)?;
-        let field = |name: &str| shown_field(&shown, name);
-        let (user, pid) = (field("User"), field("MainPID"));
-        ensure!(
-            field("ActiveState") == "active"
-                && account_ok(&user)
-                && pid.parse::<u32>().is_ok_and(|n| n > 1),
-            "{} does not run under a user of its own",
-            r.service
-        );
-        let exec = field("ExecStart");
-        let argv = exec
-            .split_once("argv[]=")
-            .and_then(|(_, a)| a.split_once(" ;"))
-            .map(|(a, _)| a)
-            .unwrap_or_default();
-        let binary = argv.split(' ').next().unwrap_or_default();
-        let file = argv
-            .split(' ')
-            .skip_while(|w| !matches!(*w, "--config" | "-c"))
-            .nth(1)
-            .context("the forge's service names no settings file")?;
-        let ini = fs::read_to_string(self.at(Path::new(file)))
-            .context("cannot read the forge's settings")?;
+        let running = self.running(&r.service)?;
+        let ini = &running.ini;
         let places = match (&r.root, &r.database) {
             (Some(root), Some(database)) => (root.clone(), database.clone()),
             _ => {
-                let (root, database) = crate::forge::places(&ini)?;
+                let (root, database) = crate::forge::places(ini)?;
                 (
                     r.root.clone().unwrap_or(root),
                     r.database.clone().unwrap_or(database),
@@ -825,16 +881,8 @@ impl Owner<'_> {
         let worker = plan.worker(&writes, worker_token)?;
         let access = access::Request {
             step: Step::Check,
-            forge: binary.into(),
-            config: file.into(),
-            work: field("WorkingDirectory").into(),
-            admin_token: state
-                .parent()
-                .context("no directory")?
-                .join(".hgl-v3-admin-token"),
-            administrator: format!("{}{}", access::TEMPORARY, &hgl_ai_kit::hub::new_id()[..8]),
+            door: running.door(&state, plan.word("forge", &["api_base"])?, plan.limits)?,
             wait: wait(&plan.health_wait)?.as_secs().max(1),
-            api: plan.word("forge", &["api_base"])?.into(),
             main: main.unwrap_or("main").into(),
             lander: access::User {
                 name: r.lander.clone(),
@@ -858,7 +906,6 @@ impl Owner<'_> {
             worker,
             database: places.1.clone(),
             feed_rows: plan.forge.feed_rows.get(),
-            limits: plan.limits,
             retires: !undo,
             hook: access::Hook {
                 url: plan.word("forge", &["url"])?.into(),
@@ -875,9 +922,9 @@ impl Owner<'_> {
             ensure!(account_ok(name), "invalid forge user name {name:?}");
         }
         Ok(Forge {
-            hosts: crate::forge::webhook_hosts(&ini)?,
+            hosts: crate::forge::webhook_hosts(ini)?,
             access,
-            ini: file.into(),
+            ini: running.file.clone(),
             request: receiver::Request {
                 program,
                 sha256: r.sha256.clone(),
@@ -894,9 +941,9 @@ impl Owner<'_> {
                 undo: false,
                 limits: plan.limits,
             },
-            user,
-            pid: RefCell::new(pid),
-            group: field("ControlGroup"),
+            user: running.user,
+            pid: RefCell::new(running.pid),
+            group: running.group,
             service: r.service.clone(),
         })
     }
@@ -1092,7 +1139,7 @@ impl Owner<'_> {
     /// Wait until the forge runs no Git command that may write: no push, no
     /// merge, no landing's own. A restart would cut it off.
     fn quiet(&self, forge: &Forge, limit: Duration) -> Result<()> {
-        let between = u64::from(forge.access.limits.retry_seconds);
+        let between = u64::from(forge.access.door.limits.retry_seconds);
         ensure!(
             forge.group.starts_with('/') && forge.group.len() > 1,
             "{} has no control group",
@@ -1112,7 +1159,7 @@ impl Owner<'_> {
                     .any(|w| READS.iter().any(|r| r.as_bytes() == *w));
                 pid != *forge.pid.borrow() && !words.is_empty() && !reads
             });
-            if !busy && !self.serves(&forge.access.forge)? {
+            if !busy && !self.serves(&forge.access.door.forge)? {
                 return Ok(());
             }
             if look == 0 {
@@ -1220,12 +1267,7 @@ impl Owner<'_> {
         let plan = Plan::read(file, self.uid)?;
         let system = plan.limits.within(self.sys);
         let result = self.with(&system).go(plan, undo, &left);
-        match (result, left.take()) {
-            (Ok(()), Some(left)) => report!("{left}"),
-            (Err(e), Some(left)) => bail!("{e:#}\n{left}"),
-            (result, None) => return result,
-        }
-        Ok(())
+        ended(result, left.take())
     }
 
     fn as_root(&self) -> Result<()> {
@@ -1595,7 +1637,7 @@ impl Owner<'_> {
         let close = || ask_forge(Step::Close);
         let _temporary = Temporary {
             close: &close,
-            name: &forge.access.administrator,
+            name: &forge.access.door.administrator,
             left,
         };
         access(&forge.access, Step::Open)?;
@@ -1744,7 +1786,7 @@ impl Owner<'_> {
                 worker: Worker {
                     user: worker.name.clone(),
                     file: secrets.worker.clone(),
-                    api: forge.access.api.clone(),
+                    api: forge.access.door.api.clone(),
                     main: forge.access.main.clone(),
                     writes: worker.writes.clone(),
                     reads: worker
@@ -1831,7 +1873,7 @@ impl Owner<'_> {
         let close = || ask_forge(Step::Close);
         let _temporary = Temporary {
             close: &close,
-            name: &forge.access.administrator,
+            name: &forge.access.door.administrator,
             left,
         };
         let hook_stays = |e: anyhow::Error| {
@@ -2561,7 +2603,7 @@ mod tests {
         assert_eq!(hook.database, Path::new("/f/data/f.db"));
         assert_eq!(kept["/home/svc/s/worker.git"], "v3-worker:tok3");
         assert_eq!(
-            (hook.api.as_str(), hook.main.as_str()),
+            (hook.door.api.as_str(), hook.main.as_str()),
             ("http://127.0.0.1:3/api/v1", "main")
         );
         let on: receiver::Request = serde_json::from_str(&input("receiver", 1)).unwrap();
@@ -2961,7 +3003,7 @@ mod tests {
         for (line, input) in host.ran.borrow().iter() {
             if line == "access" {
                 let r: access::Request = serde_json::from_str(input).unwrap();
-                assert!(r.limits == own && r.retires);
+                assert!(r.door.limits == own && r.retires);
             } else if line == "receiver" {
                 let r: receiver::Request = serde_json::from_str(input).unwrap();
                 assert_eq!(r.limits, own);

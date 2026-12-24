@@ -33,6 +33,21 @@ const V3_DIRS: &[&str] = &["contracts/", "kit/", "units/"];
 const OWN: &str = "units/checks/src/literals.rs";
 /// What a protocol needs (the format is in the file's header).
 const PROTOCOL: &str = include_str!("../protocol.tsv");
+/// The release list (file.release.release.v1): it names the repositories that are released
+/// and synced, so in this file alone a repository's name is no finding (hgl-ai#4348).
+const RELEASE_LIST: &str = "units/release/release.toml";
+/// The names of [`AUDITED_VALUES`] that are repositories, and `hgl-ai`.
+const REPOSITORIES: &[&str] = &[
+    "hgl-ai",
+    "hgl-compiler",
+    "hgl_core",
+    "hgl_spec",
+    "homebrew-hgraph",
+    "hgl-project",
+    "hgl_std",
+    "hgl-runtime",
+    "hgraph",
+];
 
 const TEXT_SUFFIXES: &[&str] = &[
     "css",
@@ -645,6 +660,12 @@ fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit
             !(hit.category == "repository" && hit.literal.eq_ignore_ascii_case("hgl-ai"))
         });
     }
+    if path == RELEASE_LIST {
+        hits.retain(|hit| {
+            !(matches!(hit.category, "repository" | "audited")
+                && REPOSITORIES.contains(&hit.literal.as_str()))
+        });
+    }
     hits
 }
 
@@ -912,6 +933,41 @@ const WINDOWS: &str = "C:\\Users\\actual\\project";
         );
         // A GraphQL alias of v2 is a seat here, as any role id is.
         assert!(has(&found_one("let seat = \"r1\";\n"), "r1"));
+    }
+
+    /// hgl-ai#4348: in the release list alone, and a repository's name alone.
+    #[test]
+    fn the_release_list_names_repositories() {
+        let names: String = REPOSITORIES
+            .iter()
+            .map(|name| format!("[[sync]]\nrepo = \"{name}\"\n[[release]]\npypi = [\"{name}\"]\n"))
+            .collect();
+        assert!(found(&[(RELEASE_LIST, names.as_str())]).is_empty());
+        // Another literal there is still one, also a name that stands for something else.
+        for (text, literal) in [
+            (
+                "forge = \"https://build01.corp.com/\"\n",
+                "build01.corp.com",
+            ),
+            ("lander = \"hgl-lander\"\n", "hgl-lander"),
+            ("owner = \"new-owner\"\n", "new-owner"),
+            ("owner = \"hgraph\"\n", "hgraph"),
+        ] {
+            let text = format!("{names}{text}");
+            let found = found(&[(RELEASE_LIST, text.as_str())]);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(has(&found, literal), "{found:#?}");
+        }
+        // No other file has the exemption, by its name or by its directory.
+        for path in [
+            "units/demo/release.toml",
+            "units/release/unit.toml",
+            "units/release/src/list.rs",
+            "units/release/release.toml/release.toml",
+        ] {
+            let found = found(&[(path, "repo = \"hgraph\"\n")]);
+            assert!(has(&found, "hgraph"), "{path}: {found:#?}");
+        }
     }
 
     fn found_one(text: &str) -> Vec<String> {

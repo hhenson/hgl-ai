@@ -11,9 +11,97 @@ pub struct Builder {
     pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
-    pub step_peak_margin_percent: Option<u32>,
     /// The least jobs of a step whose recipe sets no `min_jobs`.
     pub step_min_jobs: Option<u32>,
+    /// How much memory a step reserves. The running service reads these again.
+    #[serde(flatten)]
+    pub reserve: Reserve,
+}
+
+/// What a step reserves in the pool (hgl-ai#4398). Its limit is the recipe's alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Reserve {
+    /// How many of a step's last measured runs count. 0: none, so each step reserves
+    /// what one without a measured run does.
+    pub step_peak_runs: u32,
+    /// Added to the highest peak of those runs, in percent of it.
+    pub step_peak_margin_percent: u32,
+    /// The least that is added.
+    pub step_peak_margin_mib: u32,
+    /// For a step without a measured run whose recipe sets no `memcap_gb`.
+    pub step_unmeasured_gib: u32,
+}
+impl Default for Reserve {
+    fn default() -> Self {
+        Self {
+            step_peak_runs: 10,
+            step_peak_margin_percent: 10,
+            step_peak_margin_mib: 256,
+            step_unmeasured_gib: LIMIT_GIB,
+        }
+    }
+}
+/// The limit of a step without `memcap_gb`.
+const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
+pub(crate) const MOST_PEAK_RUNS: u32 = 1000;
+
+impl Reserve {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for (name, value, least, most) in [
+            ("step_peak_runs", self.step_peak_runs, 0, MOST_PEAK_RUNS),
+            (
+                "step_peak_margin_percent",
+                self.step_peak_margin_percent,
+                0,
+                1000,
+            ),
+            (
+                "step_peak_margin_mib",
+                self.step_peak_margin_mib,
+                0,
+                1 << 20,
+            ),
+            // More than its limit no step can use.
+            (
+                "step_unmeasured_gib",
+                self.step_unmeasured_gib,
+                1,
+                LIMIT_GIB,
+            ),
+        ] {
+            if !(least..=most).contains(&value) {
+                return Err(format!("resources.{name} is not {least} to {most}"));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn above(&self, peak: u64) -> u64 {
+        let share = peak.saturating_mul(self.step_peak_margin_percent.into());
+        let least = u64::from(self.step_peak_margin_mib) << 20;
+        peak.saturating_add(share.div_ceil(100).max(least))
+    }
+    pub(crate) fn unmeasured(&self, step: &crate::Step) -> u64 {
+        match step.memcap_gb {
+            Some(_) => step.memcap_bytes(),
+            None => u64::from(self.step_unmeasured_gib) << 30,
+        }
+    }
+}
+impl std::fmt::Display for Reserve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            step_peak_runs: runs,
+            step_peak_margin_percent: percent,
+            step_peak_margin_mib: least,
+            step_unmeasured_gib: unmeasured,
+        } = self;
+        write!(
+            f,
+            "step_peak_runs={runs} step_peak_margin_percent={percent} \
+             step_peak_margin_mib={least} step_unmeasured_gib={unmeasured}"
+        )
+    }
 }
 
 pub(crate) const DEFAULT_MIN_JOBS: u32 = 2;
@@ -318,6 +406,36 @@ fn the_least_jobs_of_a_step_are_a_setting() {
     }
     let refused = read("step_min_jobs=1025").unwrap_err().to_string();
     assert!(refused.contains("resources.step_min_jobs"), "{refused}");
+}
+
+#[test]
+fn what_a_step_reserves_is_a_setting() {
+    let read = |text: &str| toml::from_str::<Builder>(text).unwrap().reserve;
+    read("").check().unwrap();
+    assert_eq!(
+        read("").to_string(),
+        "step_peak_runs=10 step_peak_margin_percent=10 step_peak_margin_mib=256 \
+         step_unmeasured_gib=32"
+    );
+    // The share of a large peak, and at least the set amount of a small one.
+    assert_eq!(read("").above(20 << 30), 22 << 30);
+    assert_eq!(read("").above(100 << 20), 356 << 20);
+    for (name, good, bad) in [
+        ("step_peak_runs", &[0, 1, 1000][..], &[1001][..]),
+        ("step_peak_margin_percent", &[0, 1000], &[1001]),
+        ("step_peak_margin_mib", &[0, 1 << 20], &[(1 << 20) + 1]),
+        ("step_unmeasured_gib", &[1, 32], &[0, 33]),
+    ] {
+        for value in good {
+            let set = read(&format!("{name}={value}"));
+            set.check().unwrap();
+            assert!(set.to_string().contains(&format!("{name}={value}")));
+        }
+        for value in bad {
+            let why = read(&format!("{name}={value}")).check().unwrap_err();
+            assert!(why.starts_with(&format!("resources.{name}")), "{why}");
+        }
+    }
 }
 
 #[test]

@@ -806,6 +806,10 @@ pub(crate) struct AskedBy {
     /// step, so that a note which may be out never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<Box<crate::refusal::Conflicted>>,
+    /// `--over`: the bridge of the worker's host does not answer, so the bind
+    /// is written over the turn, or the owed round end, that is shown there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 impl AskedBy {
@@ -838,6 +842,9 @@ impl AskedBy {
             None => {
                 body["rule"] = json!("override");
                 body["override"] = json!({"request":self.request});
+                if self.over {
+                    body["override"]["over"] = json!(true);
+                }
             }
         }
         if let Some(old) = &self.supersedes {
@@ -922,6 +929,7 @@ impl Step {
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
             again: false,
+            over: self.asked.as_ref().is_some_and(|a| a.over),
         }
     }
     pub fn decision_event(&self) -> Draft {
@@ -980,6 +988,8 @@ pub(crate) struct Bind<'a> {
     pub binding: &'a crate::Binding,
     /// The task's issue was opened again: a cleared worker can be bound.
     pub again: bool,
+    /// Write over what a host that does not answer left open.
+    pub over: bool,
 }
 
 impl Bind<'_> {
@@ -996,6 +1006,9 @@ impl Bind<'_> {
         body["step"] = json!(self.id);
         if self.again {
             body["again"] = json!(true);
+        }
+        if self.over {
+            body["over"] = json!(true);
         }
         let request = Draft::new("req.bridge.bind", body)
             .id(new_id())
@@ -1017,7 +1030,15 @@ impl Bind<'_> {
         body.remove("account");
         body.remove("model");
         body.remove("again");
+        body.remove("over");
         body.insert("void".into(), json!(true));
         request
+    }
+    /// The same, asked of the bridge of another host: the worker's document is
+    /// one for all, and any bridge can make a number void that is not written.
+    pub fn void_at(&self, host: &str) -> Draft {
+        let mut request = self.void();
+        request.body["host"] = json!(host);
+        request.host(host)
     }
 }

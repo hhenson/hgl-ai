@@ -232,6 +232,8 @@ pub enum Request {
 pub(crate) struct Named<'a> {
     pub account: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The host that is owed a round end does not answer, so another is taken.
+    pub over: bool,
 }
 
 impl Named<'_> {
@@ -493,6 +495,7 @@ impl Pool<'_> {
                 Some(Named {
                     account: Some(account),
                     model,
+                    ..
                 }) => {
                     let model = model.unwrap_or("model for this class");
                     format!("the mix gives no {model} on {account}")
@@ -534,6 +537,7 @@ impl Pool<'_> {
             return Err(Refusal::plain("no previous binding"));
         }
         let owed = history.and_then(|h| h.owed.as_deref());
+        let owed = owed.filter(|_| !named.is_some_and(|n| n.over));
         let permitted =
             |host: &str| owed.is_none_or(|h| h == host) && required_host.is_none_or(|h| h == host);
         let load = |host: &str| counts.hosts.get(host).copied().unwrap_or_default();
