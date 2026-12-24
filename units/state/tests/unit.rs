@@ -7695,6 +7695,40 @@ async fn a_landing_says_that_its_gate_was_not_run() {
     }
 }
 
+#[tokio::test]
+async fn a_refused_landing_names_a_clash_with_main() {
+    let clash = "demo#18: the head conflicts with main CONFLICT";
+    let long = format!("{clash} {}", "x".repeat(300));
+    for (kind, failure, line, detail) in [
+        ("CONFLICT", "blocked", clash, clash),
+        ("CONFLICT", "blocked", long.as_str(), clash),
+        ("BLOCKED", "blocked", "demo#18: already on main BLOCKED", "blocked"),
+        ("BLOCKED", "unresolved", "demo#18: 1 thread BLOCKED", "unresolved"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let head = "a".repeat(40);
+        let mut link = forge_pr_at("opened", &head);
+        link["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, link, 1).await;
+        let mut refused = example("evt.lander.refused.v1", "unresolved");
+        refused["env"]["about"] = json!({"repo":"demo","pr":18,"head":head});
+        refused["body"]["kind"] = json!(kind);
+        refused["body"]["failure"] = json!(failure);
+        refused["body"]["line"] = json!(line);
+        apply(&p, &c, refused, 2).await;
+        let state = get(&c, "task.demo.17").await["state"].clone();
+        assert_eq!(state["for"], "change");
+        let shown = state["detail"].as_str().unwrap();
+        if line.len() > 200 {
+            assert!(shown.starts_with(detail), "{shown}");
+            assert!(shown.len() <= 200, "{shown}");
+        } else {
+            assert_eq!(shown, detail);
+        }
+    }
+}
+
 // A close as the bridge states it: the first turn admits the closure, and a
 // run again names no note in either half.
 fn close_turn(topic: bool, kind: &str, phase: &str, run: u64, again: bool) -> Value {
