@@ -134,7 +134,9 @@ while a line is unmet and `merge` could land that head. `drop` stands for
   so the receiver reads no hub place and no settings for it.
 - **Its turn.** It goes ahead of each ask that waits. It waits for a push that is under
   way. An earlier push that cannot be settled refuses it, with the command that sets that
-  one aside.
+  one aside. Overrides are served one at a time.
+- **Judged** for at most 60 s, so that evidence which does not come holds up no override.
+  Line 1 then says `not judged in time`.
 - **The settings** are read again for each try and last before the push. An override that
   they no longer allow is refused, unless its push was taken before that.
 - **The record.** An `evt.lander.status` has the lines as they stand. It is of the
@@ -146,8 +148,9 @@ while a line is unmet and `merge` could land that head. `drop` stands for
   landing.
 - **Refused** is final: send a new one. That is after three tries, as `main` can move
   between the judgement and the push, and at once for a head that moved or conflicts.
-- **No answer yet.** While its own push is not settled, or the hub or the lease is lost,
-  the kit asks again every 30 s, also after the command has stopped waiting. Repeat the
+- **No answer yet.** The lander takes other requests and events when an override takes
+  longer than 5 s. Then, and while its own push is not settled, or the hub or the lease is
+  lost, the kit asks again every 30 s, also after the command has stopped waiting. Repeat the
   command with `--id ID` to read the outcome. How an override ended stays in
   `doc.lander.dispatch` until the kit has recorded it, whatever other overrides follow.
 - A lander from before #4306 does not start on the saved attempt of an override, until an

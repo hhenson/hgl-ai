@@ -670,8 +670,10 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let restarted = r.restart().await?;
     let mut second = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
     assert!(journal.finish(&r.remote).await.is_err());
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
-    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
+    let settled = second.recover(&restarted).await?.unwrap();
+    assert_eq!(settled.review, check);
     assert!(h.fetch(&id).await?.is_none());
     // Cut the settlement after both refreshes and publication.
     hub.cut(KEY, 2);

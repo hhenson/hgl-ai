@@ -8,6 +8,14 @@ use tokio::sync::oneshot;
 /// How often one override is judged and pushed. `main` can move between the two, as
 /// can the staged ref, and nothing else is worth another try: the operator reads why.
 const TRIES: usize = 3;
+/// How many seconds the front waits for an override before it takes other requests and
+/// events. The kit then asks again.
+const WAIT: u32 = 5;
+/// How many seconds the judgement of an override can take.
+const JUDGED: u32 = 60;
+
+/// Where the answer to a [Job] comes.
+pub(super) type Answer = oneshot::Receiver<Result<Option<Changed>>>;
 
 /// One request on its way from the front to [Lander::merges].
 pub(super) struct Job {
@@ -56,25 +64,42 @@ fn answer(ended: &Ended) -> Result<Changed> {
 
 impl Lander {
     /// The front's part. The judge is not `Send`, so it runs beside the landing loops
-    /// and never in the kit's task. `None`: not yet, also where those do not run.
+    /// and never in the kit's task, which waits for [WAIT] only. `None`: not yet, also
+    /// where those do not run.
     pub(super) async fn hand_over(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
-        if self.merging.try_lock().is_ok() {
-            return match permitted(&self.settings.current(), req, ov) {
-                Ok(_) => Ok(None),
-                Err(e) => self.barred(req, ov, e).await,
-            };
-        }
-        let (answer, answered) = oneshot::channel();
-        let job = Job {
-            request: req.clone(),
-            over: ov.clone(),
-            answer,
+        let id = &req.env.id;
+        let late = self.late.lock().expect("overrides").remove(id);
+        let mut answered = match late {
+            Some(answered) => answered,
+            None if self.merging.try_lock().is_ok() => {
+                return match permitted(&self.settings.current(), req, ov) {
+                    Ok(_) => Ok(None),
+                    Err(e) => self.barred(req, ov, e).await,
+                };
+            }
+            None => {
+                let (answer, answered) = oneshot::channel();
+                let job = Job {
+                    request: req.clone(),
+                    over: ov.clone(),
+                    answer,
+                };
+                if self.jobs.send(job).is_err() {
+                    return Ok(None);
+                }
+                answered
+            }
         };
-        if self.jobs.send(job).is_err() {
-            return Ok(None);
+        let (clock, until) = (self.hub.clock(), self.now() + seconds(WAIT));
+        tokio::select! {
+            biased;
+            // Unanswered: the loops ended in the middle of it.
+            answer = &mut answered => return answer.unwrap_or(Ok(None)),
+            () = clock.until(until) => {}
         }
-        // Unanswered: the loops ended in the middle of it.
-        answered.await.unwrap_or(Ok(None))
+        let mut late = self.late.lock().expect("overrides");
+        late.insert(id.clone(), answered);
+        Ok(None)
     }
 
     /// The settings do not allow this request now, for this reason. What it did before
@@ -135,12 +160,8 @@ impl Lander {
             return Ok(None);
         }
         // In a workspace of its own: the repository's loop can be at work.
-        let remotes = self.site.remotes(repo, &s, None).await?;
-        let mut remotes = remotes.context("no Git remotes")?;
-        let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
-        remotes.ws.set_timeout(limit);
         let mut lane = Lane::new(repo.to_owned());
-        lane.remotes = Some(remotes);
+        lane.remotes = Some(self.own_remotes(repo, &s).await?);
         // It can have landed before the lander stopped.
         if let Some(settled) = self.settled(&s, &lane, &named).await? {
             return Ok(settled);
@@ -260,14 +281,30 @@ impl Lander {
             revision: 1,
             under_way: true,
         };
-        let standing = match self.look(lane, s, &ask).await {
-            Ok((_, _, judged)) => judged.standing,
-            Err(e) => {
-                let mut none = Standing::default();
-                none.take::<()>(1, Err(on(1, format!("not judged: {e:#}"))));
-                none
+        let (clock, until) = (self.hub.clock(), self.now() + seconds(JUDGED));
+        let looked = tokio::select! {
+            biased;
+            looked = self.look(lane, s, &ask) => Some(looked),
+            () = clock.until(until) => None,
+        };
+        let judged = match looked {
+            Some(Ok((_, _, judged))) => Ok(judged.standing),
+            Some(Err(e)) => Err(format!("not judged: {e:#}")),
+            None => {
+                // Cut short, it can have left a lock in the workspace.
+                let remotes = self.own_remotes(repo, s).await?;
+                let again = remotes.stage(pr, &main, head, self.now()).await?;
+                ensure!(again == staged, "the staged merge changed");
+                lane.remotes = Some(remotes);
+                lane.visits = None;
+                Err("not judged in time".into())
             }
         };
+        let standing = judged.unwrap_or_else(|why: String| {
+            let mut none = Standing::default();
+            none.take::<()>(1, Err(on(1, why)));
+            none
+        });
         let by = &named.request.env.sender;
         let mut body = standing.status(&ask, Some(main.as_str()), &units, (1, 1));
         // It has no place in the queue.
