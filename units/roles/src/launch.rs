@@ -4,6 +4,7 @@ use crate::{
     Env,
     child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
+    issue::{REPO_ENV, TURN_ENV},
     job::Job,
     note_send::TurnHandler,
     redact::single_line,
@@ -518,8 +519,11 @@ pub async fn launch(
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
     let bridge = control.bridge.clone();
-    if j.control() && bridge.is_some() {
+    if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
+        if !j.control() {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, j.repo());
+        }
     }
     idle.give(&mut cmd)?;
     let child = cmd.spawn();

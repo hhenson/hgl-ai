@@ -1,4 +1,4 @@
-//! `cmd.bridge.relay.v2` for a control seat's run (hgl-ai#3671): the turn's endpoint passes
+//! `cmd.bridge.relay.v2` for a run (hgl-ai#3671, hgl-ai#4456): the turn's endpoint passes
 //! its reads and requests to the bridge and gives the answer back as it is. The bridge
 //! checks the role again and stamps what it sends. Its address and token stay here.
 use crate::{
@@ -17,9 +17,16 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
+pub const MAX_REPLY: u64 = MAX_REQUEST_BYTES as u64 * 7 + 128 * 1024;
+/// A search of the forge adaptor's copy of the issues.
+const FIND: &str = "req.forge.find";
+/// A write on the forge. The bridge takes only a new issue of the task's repository from a
+/// worker.
+pub const WRITE: &str = "req.forge.write";
+/// What a worker may send. It reads and lists nothing.
+const WORKER: [&str; 2] = [FIND, WRITE];
 /// What every control seat may send.
-const ANY: [&str; 2] = ["req.builder.log", "req.tester.log"];
+const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
 /// What the controller may send as well.
 const CONTROLLER: [&str; 4] = [
     "req.rules.set",
@@ -30,15 +37,22 @@ const CONTROLLER: [&str; 4] = [
 
 /// Why an operation does not pass, if it does not.
 fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<String> {
-    if !control {
-        return Some(format!(
-            "the role {role} may not {operation}: only a control seat reaches the hub from its turn"
-        ));
-    }
     if operation != "send" {
-        return None;
+        return (!control).then(|| {
+            format!(
+                "the role {role} may not {operation}: only a control seat reads the hub from its turn"
+            )
+        });
     }
     let kind = value["kind"].as_str().unwrap_or_default();
+    if !control {
+        return (!WORKER.contains(&kind)).then(|| {
+            format!(
+                "the role {role} may not send {kind}: a worker's relay is for `hgl-ai issues find` \
+                 and `hgl-ai issue new`"
+            )
+        });
+    }
     if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
         return None;
     }
@@ -166,7 +180,7 @@ mod tests {
             for operation in ["read", "list"] {
                 assert_eq!(refusal(true, role, operation, &json!({})), None);
             }
-            for kind in [LOG, "req.tester.log"] {
+            for kind in [LOG, "req.tester.log", "req.forge.find"] {
                 assert_eq!(refused(true, role, kind), None);
             }
             for kind in only_controller {
@@ -182,6 +196,7 @@ mod tests {
                 ("note.report", "no note to another seat"),
                 ("override.forge", "only the operator"),
                 ("req.builder.run", "may not send req.builder.run"),
+                ("req.forge.write", "may not send req.forge.write"),
                 ("req.bridge.run", "may not send"),
                 ("req.state.override", "may not send"),
                 ("req.builder.log.v1", "may not send"),
@@ -192,15 +207,33 @@ mod tests {
             }
             assert!(refusal(true, role, "send", &json!({"kind":[LOG]})).is_some());
         }
-        // A worker passes nothing, whatever its role is called.
+        // A worker passes the two of the forge, whatever its role is called.
         for role in ["implementor", "reviewer", "pin-updater", "controller"] {
             for operation in ["read", "list"] {
                 let got = refusal(false, role, operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
-            for kind in only_controller.into_iter().chain(ANY) {
-                assert!(refused(false, role, kind).is_some());
+            for kind in ["req.forge.find", "req.forge.write"] {
+                assert_eq!(refused(false, role, kind), None);
             }
+            for kind in only_controller.into_iter().chain([
+                LOG,
+                "req.tester.log",
+                "req.forge.read",
+                "req.forge.write.v1",
+                "req.builder.run",
+                "evt.roles.done",
+                "note.report",
+                "override.forge",
+                "",
+            ]) {
+                let got = refused(false, role, kind).unwrap();
+                assert!(
+                    got.contains(&format!("{role} may not send {kind}")),
+                    "{got}"
+                );
+            }
+            assert!(refusal(false, role, "send", &json!({"kind":[LOG]})).is_some());
         }
     }
 
@@ -209,7 +242,12 @@ mod tests {
         for (role, more) in [("controller", true), ("architect", false)] {
             let text = commands(role, &Limits::default());
             assert!(!text.contains("bundle"), "{role}: {text}");
-            for command in ["hgl-ai status", "hgl-ai build log", "hgl-ai test log"] {
+            for command in [
+                "hgl-ai status",
+                "hgl-ai build log",
+                "hgl-ai test log",
+                "hgl-ai issues find",
+            ] {
                 assert!(text.contains(command), "{role}: {text}");
             }
             for command in ["rules set", "build again", "test again"] {

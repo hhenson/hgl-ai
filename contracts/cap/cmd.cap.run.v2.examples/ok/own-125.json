@@ -1,0 +1,19 @@
+{
+  "args": [
+    "8G",
+    "--",
+    "timeout",
+    "--no-such-option"
+  ],
+  "exit": 125,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 125,
+    "command_status": 125,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

@@ -585,7 +585,7 @@ fn text(view: &View, hosts: &[Value], notes: &[Value], feed: &feed::Feed) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kit::testing::player::Player;
+    use kit::{Clock, testing::player::Player};
 
     const TURN: &str = "20261219T120000Z-one-review-demo-13-1";
 
