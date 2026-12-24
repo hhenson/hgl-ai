@@ -108,7 +108,7 @@ impl Hold {
         self.restart && self.host.as_deref() == Some(host)
     }
 
-    fn covers(&self, seat: &SeatConfig, task: &Value) -> bool {
+    pub fn covers(&self, seat: &SeatConfig, task: &Value) -> bool {
         let host = &seat.binding["host"];
         if !self.restart
             && let Some(scope) = &self.covers
