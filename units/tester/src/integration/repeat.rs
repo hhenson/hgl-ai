@@ -15,6 +15,7 @@ mod planned;
 mod progress;
 mod rehearsals;
 mod reopened;
+mod replaced;
 mod replay;
 mod requests;
 mod reserve;

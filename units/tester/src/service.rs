@@ -416,6 +416,7 @@ mod progress;
 mod publish;
 #[cfg(all(test, feature = "integration"))]
 mod recovery_tests;
+mod replaced;
 mod request;
 mod standby;
 
@@ -1389,7 +1390,8 @@ impl Worker {
                 if crate::asker::of(&r).map_err(refusal)?.is_some() {
                     self.check_asked(h, &r).await?;
                 }
-                self.submit(h, r).await?;
+                self.submit(h, r.clone()).await?;
+                self.drop_replaced(h, &r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;
