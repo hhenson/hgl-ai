@@ -692,8 +692,8 @@ fn on_target(build: &Value, request: &Value) -> bool {
 }
 
 /// Whether `request`, as a record of the work keeps it, is what the seat asked for: the
-/// draft that the row holds until its service takes it, and the scope that the row states.
-/// A row from before states less.
+/// draft that the row holds until its service takes it, and the task and the scope that the
+/// row states. A row from before states less.
 fn as_asked(ask: &Value, request: &Value) -> bool {
     let mut asked = json!({});
     plan(
@@ -704,7 +704,13 @@ fn as_asked(ask: &Value, request: &Value) -> bool {
     let scope = [
         "head", "purpose", "platform", "arch", "for", "unit", "host", "expected", "of_build",
     ];
-    ask.get("request")
+    // A test's request names no issue: its envelope does.
+    let task = &ask["task"];
+    let ours = !task.is_object()
+        || (request["repo"] == task["repo"]
+            && (ask["kind"] != "build" || request["issue"] == task["issue"]));
+    ours && ask
+        .get("request")
         .is_none_or(|draft| draft["body"] == *request)
         && scope
             .iter()
@@ -713,7 +719,8 @@ fn as_asked(ask: &Value, request: &Value) -> bool {
 
 /// Whether an automatic run took over from the work that it names: each retry from an
 /// attempt at the same event that gave no result in force, and a `fresh` run from the one
-/// whose record says so.
+/// whose record commits it. That one can be of another ask, whose result was reused, so
+/// the successor that the tester froze there is what the run has to be.
 async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
     let (mut run, mut seen) = (run.clone(), Vec::new());
     while !run["retry_of"].is_null() {
@@ -742,7 +749,12 @@ async fn took_over(bus: &Bus, run: &Value) -> Result<bool> {
         return Ok(false);
     };
     let old = record(bus, RUNS, id).await?;
-    Ok(old.is_some_and(|old| old["replaced"]["by"] == run["id"]))
+    Ok(old.is_some_and(|old| {
+        old["replaced"]["by"] == run["id"]
+            && ["id", "build", "asked"]
+                .iter()
+                .all(|key| old["replacement"][*key] == run[*key])
+    }))
 }
 
 /// The original record of the work that `ask` waits for: of its reference, or
@@ -829,8 +841,10 @@ async fn worked(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<
         let Some(first) = origin(bus, RUNS, value, ask, named).await? else {
             return Ok(None);
         };
+        let request = &first["asked"]["request"]["body"];
         if !succeeds(bus, RUNS, &first, run).await?
-            || first["asked"]["request"]["body"]["build"] != build_id
+            || request["build"] != build_id
+            || request.get("repo").is_some_and(|repo| run["repo"] != *repo)
         {
             return Ok(None);
         }
@@ -1216,9 +1230,10 @@ mod tests {
 
     #[test]
     fn a_record_of_another_request_is_not_what_the_row_asked() {
-        let body = json!({"id":"b-1","repo":"demo","head":H1,"purpose":"ready","unit":"demo",
-            "host":"build-a","test":{"release":true}});
-        let mut sent = json!({"id":"ask-a","kind":"build","ref":"b-1"});
+        let body = json!({"id":"b-1","repo":"demo","issue":12,"head":H1,"purpose":"ready",
+            "unit":"demo","host":"build-a","test":{"release":true}});
+        let task = json!({"repo":"demo","issue":12});
+        let mut sent = json!({"id":"ask-a","kind":"build","ref":"b-1","task":task});
         plan(&mut sent, "build", &body);
         assert!(as_asked(&sent, &body));
         assert!(public(&sent).get("unit").is_none() && public(&sent).get("host").is_none());
@@ -1228,6 +1243,9 @@ mod tests {
         draft["request"] = json!({"body":body});
         assert!(as_asked(&older, &body) && as_asked(&draft, &body));
         for (key, value) in [
+            ("repo", json!("other")),
+            ("issue", json!(13)),
+            ("issue", Value::Null),
             ("unit", json!("other")),
             ("purpose", json!("iterate")),
             ("host", json!("build-b")),
@@ -1239,9 +1257,11 @@ mod tests {
             assert!(!as_asked(&sent, &other), "{key}");
             assert!(!as_asked(&draft, &other), "{key}");
         }
-        let ask = json!({"id":"ask-t","kind":"test","expected":"custom","of_build":"b-1"});
-        assert!(as_asked(&ask, &json!({"build":"b-1"})));
-        assert!(!as_asked(&ask, &json!({"build":"b-2"})));
+        let ask = json!({"id":"ask-t","kind":"test","expected":"custom","of_build":"b-1",
+            "task":task});
+        assert!(as_asked(&ask, &json!({"repo":"demo","build":"b-1"})));
+        assert!(!as_asked(&ask, &json!({"repo":"demo","build":"b-2"})));
+        assert!(!as_asked(&ask, &json!({"repo":"other","build":"b-1"})));
     }
 
     #[test]

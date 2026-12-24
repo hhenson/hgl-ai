@@ -631,7 +631,7 @@ async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
         build["status"] = json!("fail");
         build["steps"][0]["status"] = json!("fail");
     };
-    let cases: [(&str, bool, &str, Change); 7] = [
+    let cases: [(&str, bool, &str, Change); 8] = [
         ("build-failed", true, "builder", build_failed),
         ("build-not-run", true, "builder", |build| {
             build["status"] = json!("not-run")
@@ -644,6 +644,9 @@ async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
         }),
         ("build-host", false, "builder", |build| {
             build["asked"]["request"]["body"]["host"] = json!("build-b")
+        }),
+        ("request-issue", false, "builder", |build| {
+            build["asked"]["request"]["body"]["issue"] = json!(13)
         }),
         // Both fields of the builder's record say the same other thing.
         ("both-units", false, "builder", |build| {
@@ -712,10 +715,16 @@ async fn a_reply_waits_while_a_record_behind_it_contradicts_the_request() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_later_run_ends_the_wait_once_the_one_before_it_is_proven() {
+    const FIRST: &str = "20261217-005800-000004";
     const OLD: &str = "20261217-005900-000001";
     const NEW: &str = "20261217-010000-000002";
     type Change = fn(&mut Value);
-    let cases: [(&str, &str, Change, Change); 3] = [
+    /// As `fresh` writes the run that it replaces: with the whole of its successor `by`.
+    fn commit(old: &mut Value, by: &str) {
+        old["replaced"] = json!({"by":by,"override":"override-1"});
+        old["replacement"] = json!({"id":by,"build":old["build"],"asked":old["asked"]});
+    }
+    let cases: [(&str, &str, Change, Change); 6] = [
         (
             "of another ask",
             "retry_of",
@@ -734,8 +743,40 @@ async fn a_later_run_ends_the_wait_once_the_one_before_it_is_proven() {
         (
             "replaced by another",
             "replaces",
-            |old| old["replaced"] = json!({"by":"20261217-010000-000003","override":"override-1"}),
+            |old| {
+                commit(old, NEW);
+                old["replaced"]["by"] = json!("20261217-010000-000003");
+            },
             |old| old["replaced"]["by"] = json!(NEW),
+        ),
+        (
+            "replaced for another build",
+            "replaces",
+            |old| {
+                commit(old, NEW);
+                old["replacement"]["build"] = json!(BUILDS[1]);
+            },
+            |old| old["replacement"]["build"] = json!(BUILDS[0]),
+        ),
+        // The run whose result was reused is of another ask all along.
+        (
+            "replaced for another ask",
+            "replaces",
+            |old| {
+                old["asked"]["event"]["ask"] = json!("ask-other");
+                commit(old, NEW);
+            },
+            |old| old["replacement"]["asked"]["event"]["ask"] = json!("ask-a"),
+        ),
+        // The one before is itself a `fresh` run, of FIRST and not of NEW.
+        (
+            "a retry of a fresh run",
+            "retry_of",
+            |old| {
+                old["status"] = json!("stopped");
+                old["replaces"] = json!(NEW);
+            },
+            |old| old["replaces"] = json!(FIRST),
         ),
     ];
     for (case, key, wrong, right) in cases {
@@ -748,6 +789,7 @@ async fn a_later_run_ends_the_wait_once_the_one_before_it_is_proven() {
         row["head"] = pass["head"].clone();
         waiting(&h, json!([row, held()])).await;
         tester_wrote(&h.p, &desk(), "ask-a", &pass).await;
+        copy(&h, "tester", NEW, FIRST, |first| commit(first, OLD)).await;
         let of = |id: &str| format!("doc.tester.run.{id}");
         amend(&h, "tester", &of(NEW), |run| run[key] = json!(OLD)).await;
         let running = h.start().await;

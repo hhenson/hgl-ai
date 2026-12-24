@@ -771,10 +771,11 @@ other turn a designer's done or blocked names no step and no ask.
 A `note.build` states no unit and no purpose, so the build's record has to be of the
 repository, head, unit, purpose, platform, CPU and host that its request names. That
 request has to be the one that the wait's row keeps: its draft until the builder or the
-tester takes it, and its scope, with the private `unit` and `host`, after that. An
+tester takes it, and its task and scope, with the private `unit` and `host`, after that. An
 automatic test ends a wait only for a build that passed, from the host that the run names.
 One that was asked for again also needs the run that it took over from: a retry, one of the
-same event without a result in force; a `fresh` run, the one whose record names it.
+same event without a result in force; a `fresh` run, the one whose record commits it, with
+its ID, build and event.
 
 ## v2 tests
 
