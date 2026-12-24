@@ -581,6 +581,19 @@ review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
+### A seat's state that comes again
+
+A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
+on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
+is done at once. For a reviewer it routes the task when it says something new: a
+state, a hold, a binding number, a host, an account or a model. The times of its
+turns are nothing new. `doc.coordinator.seat.<seat>` holds the last statement that
+was taken up. It is saved after the route, so one that was cut is taken up when it
+comes again. A repeat then costs two reads and no write. While the task's bind, or
+its seat's document, waits in `doc.coordinator.binds`, each repeat routes it. A
+binding that is written, cleared or released is always taken up, and `cleared`
+removes the record.
+
 ### The designer's read of a contract
 
 A change to `contracts/`, in a repository with units, needs the designer's read

@@ -1236,10 +1236,13 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/altered.rs"]
 pub(crate) mod altered;
-use altered::{Altered, during, expire, keeping};
+use altered::{Altered, counted, during, expire, keeping};
 
 #[path = "routing/recovery.rs"]
 mod recovery;
+
+#[path = "routing/seats.rs"]
+mod seats;
 
 #[path = "routing/originals.rs"]
 mod originals;
