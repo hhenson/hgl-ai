@@ -1801,17 +1801,21 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
     assert_eq!(*was[a], hub.doc_get(a).await.unwrap().unwrap());
     assert_eq!(was[c].revision, rc, "a stored null is a document");
 
+    // What was not written is the same value, and the answer before stays as it was.
+    ra = hub.doc_update(a, json!(1), ra).await.unwrap();
+    let is = held.newest().await.unwrap();
+    assert_eq!((&is[a].value, is[a].revision), (&json!(1), ra));
+    assert!(Arc::ptr_eq(&was[b], &is[b]) && Arc::ptr_eq(&was[c], &is[c]));
+    assert_eq!((was.len(), &was[a].value), (3, &json!(0)));
+
     // Revisions that were not read before a later one, or a deletion, took their place.
-    for n in 1..=10 {
+    for n in 2..=10 {
         ra = hub.doc_update(a, json!(n), ra).await.unwrap();
     }
     hub.doc_delete(c, rc).await.unwrap();
     let is = held.newest().await.unwrap();
     assert_eq!(is.keys().collect::<Vec<_>>(), [a, b]);
     assert_eq!((&is[a].value, is[a].revision), (&json!(10), ra));
-    // What was not written is the same value, and the answer before stays as it was.
-    assert!(Arc::ptr_eq(&was[b], &is[b]));
-    assert_eq!((was.len(), &was[a].value), (3, &json!(0)));
 
     hub.doc_delete(b, rb).await.unwrap();
     let rb = hub.doc_create(b, json!(2)).await.unwrap();
@@ -1849,7 +1853,6 @@ pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
 /// `newest()` has each write that had its answer when it was called, on another connection
 /// too, while one goes on writing; a deletion likewise.
 pub async fn holds_what_was_written_before_it_was_asked(f: &dyn Fixture) {
-    use std::sync::atomic::{AtomicU64, Ordering};
     let hub = f.connect("shelf").await;
     let held = f.connect("rights").await;
     let held = held.doc_hold("doc.shelf.seen.").await.unwrap();
@@ -1863,21 +1866,18 @@ pub async fn holds_what_was_written_before_it_was_asked(f: &dyn Fixture) {
         hub.doc_delete(other, r).await.unwrap();
         assert!(!held.newest().await.unwrap().contains_key(other));
     }
-    let written = AtomicU64::new(100);
-    let write = async {
-        for n in 101..=300 {
+    // Each write that had its answer is asked for while the next ones are made.
+    let (tell, mut told) = tokio::sync::mpsc::channel(1);
+    let write = async move {
+        for n in 101..=300u64 {
             at = hub.doc_update(name, json!(n), at).await.unwrap();
-            written.store(n, Ordering::SeqCst);
+            tell.send(n).await.unwrap();
         }
     };
     let read = async {
-        loop {
-            let before = written.load(Ordering::SeqCst);
+        while let Some(n) = told.recv().await {
             let docs = held.newest().await.unwrap();
-            assert!(docs[name].value.as_u64().unwrap() >= before);
-            if before == 300 {
-                break;
-            }
+            assert!(docs[name].value.as_u64().unwrap() >= n);
         }
     };
     tokio::join!(write, read);

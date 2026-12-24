@@ -2121,11 +2121,7 @@ impl Hub for NatsHub {
 
     async fn doc_hold(&self, prefix: &str) -> Result<Held> {
         let (unit, under) = check_under(prefix)?;
-        Ok(Held::new(held::Bucketed::new(
-            self.conn.clone(),
-            unit,
-            under,
-        )))
+        Ok(Held::new(held::source(self.conn.clone(), unit, under)))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
@@ -2232,13 +2228,34 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(names().await, Err(HubError::Invalid(_))));
         }
-        let last = store.put("by.a", "1".into()).await.unwrap();
+        store.put("by.a", "1".into()).await.unwrap();
         assert_eq!(names().await.unwrap(), ["doc.state.by.a", "doc.state.by.b"]);
 
+        // With no marker: the last one written, or an earlier one, with nothing written
+        // since or with something.
         let stream = server.admin().get_stream("KV_doc_state").await.unwrap();
-        stream.purge().filter("$KV.doc_state.by.a").await.unwrap();
-        assert!(stream.get_raw_message(last).await.is_err());
+        let purge = async |key: &str| {
+            let filter = format!("$KV.doc_state.by.{key}");
+            stream.purge().filter(filter).await.unwrap();
+        };
+        purge("a").await;
         assert_eq!(names().await.unwrap(), ["doc.state.by.b"]);
+        for key in ["c", "d", "e"] {
+            store.put(format!("by.{key}"), "1".into()).await.unwrap();
+        }
+        assert_eq!(names().await.unwrap().len(), 4);
+        purge("b").await;
+        let left = ["doc.state.by.c", "doc.state.by.d", "doc.state.by.e"];
+        assert_eq!(names().await.unwrap(), left);
+        purge("c").await;
+        store.put("by.e", "2".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), left[1..]);
+        store.put("by.d", "{".into()).await.unwrap();
+        store.put("by.e", "3".into()).await.unwrap();
+        assert!(matches!(names().await, Err(HubError::Invalid(_))));
+        purge("d").await;
+        store.put("other", "1".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), left[2..]);
     }
 
     #[test]

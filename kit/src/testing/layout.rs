@@ -927,6 +927,7 @@ pub fn render_conf(listen: &str, port: u16, store_dir: &Path, accounts: &str) ->
 /// identity named has a credential of its own, and an administrator in `HUB` applied it.
 pub struct LaidOut {
     hub: TestHub,
+    client: async_nats::Client,
     admin: jetstream::Context,
     credentials: BTreeMap<String, Credential>,
     _dir: OwnedDir,
@@ -956,15 +957,16 @@ impl LaidOut {
         let conf = render_conf("127.0.0.1", 0, &store, &accounts.expect("the accounts"));
         let hub = HubOptions::conf(conf).dir(dir.path()).start();
         let admin = async_nats::ConnectOptions::new().nkey(admin.seed().to_owned());
-        let admin = admin
+        let client = admin
             .connect(hub.url())
             .await
             .expect("the administrator connects");
-        let admin = jetstream::new(admin);
+        let admin = jetstream::new(client.clone());
         let applied = layout.apply(&admin, |_| {}).await;
         applied.expect("the layout applies");
         Self {
             hub,
+            client,
             admin,
             credentials,
             _dir: dir,
@@ -975,6 +977,12 @@ impl LaidOut {
     /// streams what the hub may, as drop a consumer.
     pub fn admin(&self) -> &jetstream::Context {
         &self.admin
+    }
+
+    /// The administrator's connection, for what [`Self::admin`] has no call for, as a
+    /// stream's snapshot.
+    pub fn admin_client(&self) -> &async_nats::Client {
+        &self.client
     }
 
     pub fn url(&self) -> &str {

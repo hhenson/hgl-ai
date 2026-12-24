@@ -62,15 +62,22 @@ what the wake was published for, where a plain watch can still be behind it.
 
 - A deleted document is not in it. Revisions that a later one replaced before they were read
   hold nothing up.
-- It waits or gives an error, and never what it had before. After an error call it again. A
-  bucket made again, or put back from an older copy, is read anew.
-- With nothing new it costs one question, whose answer carries the last document written under
-  the prefix. Else it reads what was written since the call before; the first reads all.
-- The answer is a map by name that later calls do not change. A document not written since is
-  the same `Arc`: keep the last answer and compare with `Arc::ptr_eq` to parse only what changed.
+- It waits or gives an error, and never what it had before. After an error call it again: also
+  where the hub is written to faster than it is read.
+- With nothing written to the bucket it costs one question about its state. Else it costs four
+  calls and reads what was written under the prefix since the call before.
+- It reads all again where it cannot show that it goes on in the same bucket: one made again or
+  put back from an older copy, a key purged by hand, and where the last document that it was
+  given is deleted, or written more often between two calls than the bucket keeps revisions.
+- Not seen: one revision taken out by hand with an older one of its key kept, where something
+  else was written to the bucket before the next call. No unit may do it. The next write of that
+  document mends it.
+- The answer is a map by name that later calls do not change. The same `Arc` as in the last
+  answer is a document not written since, so `Arc::ptr_eq` shows what need not be parsed again.
+  After all was read again each is a new one.
 - One that the hub holds and that is not JSON is an error at each call, until it is mended.
-- The question is to the bucket and not to a consumer: the hub answers a write before it counts
-  it as pending for its consumers, and a reader of some keys has no right to a consumer's state.
+- Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
+  pending for its consumers, and a reader of some keys has no right to a consumer's state.
 - In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
   with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
 

@@ -1191,8 +1191,8 @@ pub trait Hub: Send + Sync {
     /// Hold a copy of every document under `prefix`, whole tokens and a last dot as in
     /// [`Self::doc_watch_all`]. [`Held::newest`] gives it with everything that the hub held
     /// when it was asked, and reads only what was written since the call before. Nothing is
-    /// read until the first, which reads them all. A bucket that is deleted and made again,
-    /// or put back from an older copy, is read anew.
+    /// read until the first, which reads them all, as does one that cannot show that it goes
+    /// on in the same bucket.
     async fn doc_hold(&self, _prefix: &str) -> Result<Held> {
         Err(HubError::Invalid("holding a prefix is unsupported".into()))
     }

@@ -354,11 +354,11 @@ enum Loss {
     Cut,
 }
 
-/// A line to the hub at `url` that loses the first delivery of the message `id`, and
+/// A line to the hub at `url` that loses the first delivery with the header line `mark`, and
 /// whether it has: the delivery alone, or the connection with it.
-async fn lossy(url: &str, id: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
+async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
-    let mark = format!("Nats-Msg-Id: {id}\r\n").into_bytes();
+    let mark = format!("{mark}\r\n").into_bytes();
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -419,7 +419,7 @@ async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
             let event = Draft::new("evt.fetch.x", json!({})).id(id);
             seqs.push(direct.publish(event).await.unwrap().place.seq);
         }
-        let (url, lost) = lossy(f.hub.url(), "b", loss).await;
+        let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: b", loss).await;
         let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
         let key = f.hub.credential("fetch");
         let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
@@ -441,6 +441,88 @@ async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
             "{loss:?}"
         );
     }
+}
+
+/// A held set whose read lost the last delivery, a deletion's marker, does not end there.
+#[tokio::test]
+async fn a_held_set_misses_no_lost_deletion() {
+    let f = Nats::start().await;
+    let direct = f.connect("shelf").await;
+    let first = direct.doc_create("doc.shelf.lost.a", json!(1)).await;
+    direct
+        .doc_create("doc.shelf.lost.b", json!(1))
+        .await
+        .unwrap();
+    let mark = "KV-Operation: PURGE";
+    let (url, lost) = lossy(f.hub.url(), mark, Loss::Skip).await;
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let key = f.hub.credential("shelf");
+    let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+    let held = hub.doc_hold("doc.shelf.lost.").await.unwrap();
+    assert_eq!(held.newest().await.unwrap().len(), 2);
+    direct
+        .doc_delete("doc.shelf.lost.a", first.unwrap())
+        .await
+        .unwrap();
+    let docs = held.newest().await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(docs.keys().collect::<Vec<_>>(), ["doc.shelf.lost.b"]);
+}
+
+/// A held set that had read past the snapshot from which its bucket was put back has what
+/// was written since, and nothing that the bucket lost. The hub gives such a bucket a new
+/// creation time; one whose files were put back keeps it, and is a scripted case of the kit's.
+#[tokio::test]
+async fn a_held_set_reads_a_restored_bucket_anew() {
+    let f = Nats::start().await;
+    let hub = f.connect("shelf").await;
+    let client = f.hub.admin_client();
+    let ask = async |call: &str, body: serde_json::Value| {
+        let subject = format!("$JS.API.STREAM.{call}.KV_doc_shelf");
+        let answer = client.request(subject, body.to_string().into()).await;
+        let answer: serde_json::Value = serde_json::from_slice(&answer.unwrap().payload).unwrap();
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer
+    };
+    let held = hub.doc_hold("doc.shelf.back.").await.unwrap();
+    hub.doc_create("doc.shelf.back.a", json!(1)).await.unwrap();
+
+    let inbox = client.new_inbox();
+    let mut chunks = client.subscribe(inbox.clone()).await.unwrap();
+    let snapshot = json!({ "deliver_subject": inbox, "no_consumers": true });
+    let snapshot = ask("SNAPSHOT", snapshot).await;
+    let mut saved = Vec::new();
+    loop {
+        let chunk = chunks.next().await.unwrap();
+        if chunk.payload.is_empty() {
+            break;
+        }
+        if let Some(reply) = chunk.reply {
+            client.publish(reply, "".into()).await.unwrap();
+        }
+        saved.push(chunk.payload);
+    }
+
+    let old = hub.doc_create("doc.shelf.back.old", json!(2)).await;
+    assert_eq!(held.newest().await.unwrap().len(), 2);
+    f.hub.admin().delete_stream("KV_doc_shelf").await.unwrap();
+    let parts = json!({ "config": snapshot["config"], "state": snapshot["state"] });
+    let to = ask("RESTORE", parts).await["deliver_subject"].clone();
+    for chunk in saved.into_iter().chain([Default::default()]) {
+        let to = to.as_str().unwrap().to_owned();
+        client.request(to, chunk).await.unwrap();
+    }
+    let state = hub.stream_state("doc.shelf.>").await.unwrap();
+    assert_eq!(state.last, 1, "put back");
+
+    let new = hub.doc_create("doc.shelf.back.new", json!(2)).await;
+    assert_eq!(new.unwrap(), old.unwrap());
+    hub.doc_create("doc.shelf.back.other", json!(3))
+        .await
+        .unwrap();
+    let docs = held.newest().await.unwrap();
+    let want = ["a", "new", "other"].map(|k| format!("doc.shelf.back.{k}"));
+    assert_eq!(docs.keys().cloned().collect::<Vec<_>>(), want);
 }
 
 /// The hub's own text of the time, to the nanosecond, and never what a kept handle of

@@ -7,9 +7,9 @@ use async_trait::async_trait;
 
 use super::{Doc, HubError, Result};
 
-/// The documents of a [`Held`] by name, as one [`Held::newest`] found them. A document that
-/// was not written since the call before is the same [`Arc`], so a reader that keeps the
-/// last answer finds what changed by [`Arc::ptr_eq`].
+/// The documents of a [`Held`] by name, as one [`Held::newest`] found them. Where one is the
+/// same [`Arc`] as in the answer before, it was not written since. One that was not written
+/// is a new one where the set had to be read whole.
 pub type HeldDocs = Arc<BTreeMap<String, Arc<Doc>>>;
 
 /// A copy in memory of the documents under one prefix. It is read through
