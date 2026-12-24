@@ -369,17 +369,18 @@ The evidence head:
   names. The new head names the pages, and they move into a new index step by step.
 - **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
   shows is missing, as is one that the old head missed. So what the hub no longer has can count
-  as a [loss](#a-loss). Past 4096 ranges the oldest are made one, and the facts between them
-  are given up.
+  as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
+  given up: first the oldest from after the time in `seats` was saved, which the bridge's
+  documents cover. The earlier ones go only where they alone are 4096 or more.
 - **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
   The other pages are named by `doc.lander.evidence.before.pages-<digest>`, so that none counts
   later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
   made again.
 - **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
-  speaks for places from before it was saved only if the old head had read them and each fact
-  that the old head counted is found again. Else, as where a page is lost whose places EVT no
-  longer has, or `made` cannot be read, a loss of such places is never got past: nothing lands
-  but by `merge`.
+  speaks for places from before it was saved only if the old head had read them, each fact that
+  the old head counted is found again, and none from before that time is given up. Else, as where
+  a page is lost whose places EVT no longer has, or `made` cannot be read, a loss of such places
+  is never got past: nothing lands but by `merge`.
 - A head that is gone is told from a first start by the other evidence documents, or by the
   events that the hub has as acknowledged by the lander. Without a page it counts as an EVT made
   again.
@@ -931,8 +932,8 @@ both refs before the next holder reconciles the missed push.
 
   A range lost later stops only the changes that it can be about ([above](#a-loss)).
   An evidence head that is unreadable or gone is [made anew](#a-saved-document-that-cannot-be-read).
-  Where the saved time of the bridge's stream is lost with it, or facts are lost and EVT no
-  longer has the places from before that time was saved, nothing lands past the loss but by
+  Where the saved time of the bridge's stream is lost with it, or facts are lost or given up and
+  EVT no longer has the places from before that time was saved, nothing lands past the loss but by
   `merge`.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

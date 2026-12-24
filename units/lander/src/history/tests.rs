@@ -962,3 +962,52 @@ fn an_error_of_the_hub_rebuilds_nothing() {
         "invalid evidence head"
     )));
 }
+
+/// Each place without a fact is a range of its own here: 2 and 4 from before the time was
+/// saved, 6, 8 and 10 from after that.
+#[tokio::test]
+async fn facts_given_up_for_a_small_head_break_no_proof_of_a_later_place() {
+    for (most, missing, facts, holds) in [
+        (5, vec![(2, 2), (4, 4), (6, 6), (8, 8), (10, 10)], 6, true),
+        (4, vec![(2, 2), (4, 4), (6, 8), (10, 10)], 5, true),
+        (3, vec![(2, 2), (4, 4), (6, 10)], 4, true),
+        // Only here the fact at place 3 goes too.
+        (2, vec![(2, 8), (10, 10)], 3, false),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut all = Vec::new();
+        let mut h = None;
+        for seq in 1..=11 {
+            let kind = match seq % 2 {
+                1 => "evt.forge.pr",
+                _ => "evt.forge.other",
+            };
+            all.push(event(&hub, kind, 1).await);
+            if seq == 4 {
+                h = Some(load(&hub).await);
+            }
+        }
+        let mut h = h.unwrap();
+        for m in &all {
+            h.take(m, 1).await.unwrap();
+        }
+        let seats = h.head.seats.unwrap();
+        assert_eq!(seats.after, 4);
+        for m in &all[..10] {
+            hub.remove(&m.place);
+        }
+        spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        let own: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+        let why = anyhow::anyhow!("invalid evidence head");
+        mend::mend(&own, &why, most).await.unwrap();
+        let want = holds.then_some(seats.made);
+        // The next repair, within the usual limit, finds the same.
+        for _ in 0..2 {
+            let h = load(&hub).await;
+            assert_eq!(h.missing(), missing, "{most}");
+            assert_eq!(h.head.facts, facts, "{most}");
+            assert_eq!(h.lost().unwrap().seats, want, "{most}");
+            spoil(&hub, HEAD, |head| head["pages"] = json!(1)).await;
+        }
+    }
+}

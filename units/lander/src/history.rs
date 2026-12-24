@@ -481,7 +481,7 @@ impl History {
             Err(why) if unread::is_unreadable(&why) => why,
             loaded => return loaded,
         };
-        let mended = match Box::pin(mend::mend(&hub, &why)).await {
+        let mended = match Box::pin(mend::mend(&hub, &why, mend::RANGES)).await {
             Ok(how) => Some(how),
             // Another instance was first.
             Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,

@@ -8,9 +8,9 @@ use serde::de::DeserializeOwned;
 
 /// The size of the pages written here, as `figures.page_bytes` has it by default.
 const PAGE_BYTES: usize = 128 << 10;
-/// The most ranges that the new head names. More of them make the oldest one, and the
-/// facts between those are given up.
-const RANGES: usize = 4096;
+/// The most ranges that the new head names. Past that some are made one, and the facts
+/// between those are given up ([fewer]).
+pub(super) const RANGES: usize = 4096;
 /// After [ENDED]: the pages that a rebuilt copy does not rest on.
 const LEFT: &str = "pages-";
 
@@ -182,8 +182,8 @@ fn holes(ranges: &[(u64, u64)], shown: &BTreeMap<u64, Message>) -> Vec<(u64, u64
     left
 }
 
-/// The ranges in order, each place in one of them, and at most `most`.
-fn joined(mut ranges: Vec<(u64, u64)>, most: usize) -> Vec<(u64, u64)> {
+/// The ranges in order, each place in one of them.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut all: Vec<(u64, u64)> = Vec::new();
     for (a, b) in ranges {
@@ -192,12 +192,26 @@ fn joined(mut ranges: Vec<(u64, u64)>, most: usize) -> Vec<(u64, u64)> {
             _ => all.push((a, b)),
         }
     }
+    all
+}
+
+/// At most `most` of these [joined] ranges: the oldest that begin after `from` are made one.
+/// The earlier ones are too only where they alone are as many.
+fn fewer(mut all: Vec<(u64, u64)>, most: usize, from: u64) -> Vec<(u64, u64)> {
     if all.len() > most {
-        let end = all.len() - most;
-        let first = (all[0].0, all[end].1);
-        all.splice(..=end, [first]);
+        let early = all.partition_point(|(a, _)| *a <= from);
+        let start = if early < most { early } else { 0 };
+        let end = start + all.len() - most;
+        let one = (all[start].0, all[end].1);
+        all.splice(start..=end, [one]);
     }
     all
+}
+
+/// Whether the place is in one of these [joined] ranges.
+fn within(all: &[(u64, u64)], seq: u64) -> bool {
+    let next = all.partition_point(|(_, b)| *b < seq);
+    all.get(next).is_some_and(|(a, _)| *a <= seq)
 }
 
 /// Write these facts into new pages. Returns their ids.
@@ -254,7 +268,8 @@ async fn leave(hub: &dyn Hub, pages: &[Page], ended: Option<Before>, now: Time) 
 
 /// Write a new head for the one that [History::load] refused for this reason. Returns
 /// what the health check says of it. A [HubError::Conflict]: another instance was first.
-pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error) -> Result<String> {
+/// `most`: the ranges that it can name.
+pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error, most: usize) -> Result<String> {
     let saved = hub.doc_get(HEAD).await?;
     let kept = match &saved {
         Some(doc) => format!(
@@ -338,19 +353,25 @@ pub(super) async fn mend(hub: &Arc<dyn Hub>, why: &anyhow::Error) -> Result<Stri
         }
     };
     head.through = evt.tail;
-    head.missing = joined(lost, RANGES);
     head.rebuilt = Some(hub.clock().now());
-    found.retain(|seq, _| !head.lacks(*seq));
-    head.facts = found.len() as u64;
+    let lost = joined(lost);
+    found.retain(|seq, _| !within(&lost, *seq));
     // The places that the old head had read are missing only because they held no fact, if
     // each fact that it counted is here.
     let all = found.range(..=old.through).count() as u64;
-    let all = sure && part(&raw, "facts") == Some(all);
+    let all = sure && part(&raw, "facts") == Some(all) && old.seats().is_some();
+    let after = head.seats.map_or(0, |seats| seats.after);
+    let read = all && old.through >= after;
+    // Of the later places the bridge's documents tell, also where a fact is given up.
+    let early = found.range(..=after).count();
+    head.missing = fewer(lost, most, if read { after } else { 0 });
+    found.retain(|seq, _| !within(&head.missing, *seq));
+    head.facts = found.len() as u64;
+    let whole = early == found.range(..=after).count();
     if head.seats().is_none()
-        && old.seats().is_some()
         && let Some(seats) = &mut head.seats
     {
-        seats.read = all && old.through >= seats.after;
+        seats.read = read && whole;
     }
 
     if !sure {
@@ -392,12 +413,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ranges_are_joined_and_the_oldest_made_one_past_the_limit() {
+    fn ranges_are_joined_and_past_the_limit_the_oldest_after_a_place_are_made_one() {
         let ranges = vec![(9, 9), (1, 2), (3, 4), (12, 20), (6, 7), (14, 15)];
-        let all = [(1, 4), (6, 7), (9, 9), (12, 20)];
-        assert_eq!(joined(ranges.clone(), 4), all);
-        assert_eq!(joined(ranges.clone(), 3), [(1, 7), (9, 9), (12, 20)]);
-        assert_eq!(joined(ranges, 1), [(1, 20)]);
-        assert!(joined(Vec::new(), 1).is_empty());
+        let all = joined(ranges);
+        assert_eq!(all, [(1, 4), (6, 7), (9, 9), (12, 20)]);
+        assert!(joined(Vec::new()).is_empty());
+        for (most, from, want) in [
+            (4, 0, vec![(1, 4), (6, 7), (9, 9), (12, 20)]),
+            (3, 0, vec![(1, 7), (9, 9), (12, 20)]),
+            (1, 0, vec![(1, 20)]),
+            (3, 1, vec![(1, 4), (6, 9), (12, 20)]),
+            (3, 6, vec![(1, 4), (6, 7), (9, 20)]),
+            // The earlier ones alone are too many.
+            (2, 6, vec![(1, 9), (12, 20)]),
+        ] {
+            assert_eq!(fewer(all.clone(), most, from), want, "{most} {from}");
+        }
+        let inside: Vec<_> = (0..=21).filter(|seq| within(&all, *seq)).collect();
+        let want: Vec<_> = (1..=4).chain(6..=7).chain(9..=9).chain(12..=20).collect();
+        assert_eq!(inside, want);
     }
 }
