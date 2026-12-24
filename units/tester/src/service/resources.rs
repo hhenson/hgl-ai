@@ -104,16 +104,32 @@ async fn align(h: &dyn Hub, mut changes: Revisions, at: &Doc) -> Result<Begins> 
 }
 
 /// Whether a deletion of the same time as `at` came after it. That one takes `at` away, but
-/// so do [`HISTORY`] later writes. After that many it counts as the older one: the hub gave
-/// `at` as the newest, and its clock does not stand still between a write, a read and a
-/// deletion.
+/// so do [`HISTORY`] later writes of the document, which then are all there. With that many
+/// it counts as the older one: the hub gave `at` as the newest, and its clock does not stand
+/// still between a write, a read and a deletion.
 async fn took_away(h: &dyn Hub, at: &Doc) -> Result<bool> {
     if h.doc_get_at(RULES, at.revision).await?.is_some() {
         return Ok(false);
     }
-    // Asked second: with fewer writes now, there were no more before.
-    let last = h.stream_state(RULES).await?.last;
-    Ok(last < at.revision.0.saturating_add(HISTORY.unsigned_abs()))
+    let mut last = h.stream_state(RULES).await?.last;
+    loop {
+        // The bucket has other documents too, so its sequence alone does not tell.
+        let mut later = 0;
+        for revision in (at.revision.0.saturating_add(1)..=last).rev() {
+            if h.doc_get_at(RULES, Revision(revision)).await?.is_some() {
+                later += 1;
+            }
+            if later == HISTORY {
+                return Ok(false);
+            }
+        }
+        // A write meanwhile may have moved one out before it was counted.
+        let now = h.stream_state(RULES).await?.last;
+        if now == last {
+            return Ok(true);
+        }
+        last = now;
+    }
 }
 
 impl Following {
@@ -676,10 +692,17 @@ mod tests {
     }
 
     /// The deletion, the good set and the bad ones are of one time. The good set was read,
-    /// and then either so many bad ones came that the hub no longer has it, or it was deleted.
+    /// and then either so many bad ones came that the hub no longer has it, or it was deleted
+    /// and fewer came, also with other documents written to the bucket.
     #[tokio::test(start_paused = true)]
     async fn a_good_set_that_left_the_history_counts_and_a_deleted_one_does_not() {
-        for deleted in [false, true] {
+        let cases = [
+            (false, HISTORY, 0),
+            (true, 1, 0),
+            (true, HISTORY - 1, 0),
+            (true, 1, HISTORY),
+        ];
+        for (deleted, writes, others) in cases {
             let site = Site::new();
             site.set(json!({"step_min_jobs":{"test-a":4}})).await;
             let w = site.start();
@@ -694,12 +717,14 @@ mod tests {
             let read = site.memory.gate("get:doc.rules.rules");
             let (watch, bad) = tokio::join!(following.open(h), async {
                 read.reached().await;
-                let mut writes = HISTORY;
                 if deleted {
                     site.rules.doc_delete(RULES, Revision(good)).await.unwrap();
-                    writes = 1;
                 } else {
                     cut.expire(RULES, Revision(good));
+                }
+                for other in 0..others {
+                    let name = format!("doc.rules.other-{other}");
+                    site.rules.doc_create(&name, json!({})).await.unwrap();
                 }
                 let mut bad = 0;
                 for _ in 0..writes {
@@ -722,7 +747,8 @@ mod tests {
                 row = last => row,
             };
             // The host file has 2.
-            assert_eq!(*min_jobs(&row), if deleted { 2 } else { 5 }, "{row}");
+            let jobs = if deleted { 2 } else { 5 };
+            assert_eq!(*min_jobs(&row), jobs, "{writes} {others} {row}");
             w.shutdown().await;
         }
     }
