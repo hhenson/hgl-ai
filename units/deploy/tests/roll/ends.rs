@@ -344,21 +344,25 @@ async fn an_ended_order_that_was_installed_is_taken_back_without_a_pin() {
 }
 
 /// The operator ends the flight while the agent's pass waits, after its start: the pass
-/// has `ended = false`, and ending changes no report revision (hgl-ai#4647).
-#[tokio::test(start_paused = true)]
-async fn a_flight_ended_while_the_pass_waits_is_not_handed_over() {
+/// has `ended = false`, and ending changes no report revision (hgl-ai#4647). `late`: after
+/// the pass's look at the set, and before the incoming slot would start.
+async fn ended_while_the_pass_waits(late: bool) {
     let (f, running) = memory().await;
     f.seed().await;
     let p = f.tick().await;
     let flight = p.flight.as_ref().unwrap().id().to_owned();
     let hub = f.hub("deploy");
     let mut local = Fake::new(false);
-    local.installed = Some(tokio::sync::Barrier::new(2));
-    let stage = local.installed.as_ref().unwrap();
+    let barrier = Some(tokio::sync::Barrier::new(2));
+    match late {
+        false => local.installed = barrier,
+        true => local.handing = barrier,
+    }
+    let stage = local.installed.as_ref().or(local.handing.as_ref()).unwrap();
     let apply = f.apply(&p, &local);
     tokio::pin!(apply);
     tokio::select! {
-        result = &mut apply => panic!("never installed: {result:?}"),
+        result = &mut apply => panic!("never waited: {result:?}"),
         _ = stage.wait() => {}
     }
     let (mut live, rev) = Plan::load(hub).await.unwrap();
@@ -377,6 +381,16 @@ async fn a_flight_ended_while_the_pass_waits_is_not_handed_over() {
         (&json!([]), &json!(flight))
     );
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_ended_while_the_pass_waits_is_not_handed_over() {
+    ended_while_the_pass_waits(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flight_ended_before_the_incoming_slot_starts_is_not_handed_over() {
+    ended_while_the_pass_waits(true).await;
 }
 
 #[tokio::test(start_paused = true)]

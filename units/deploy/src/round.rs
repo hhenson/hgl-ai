@@ -367,6 +367,14 @@ impl Report for Deployer<'_, '_> {
         self.store.saved = false;
         Ok(())
     }
+    async fn before_start(&mut self) -> Result<()> {
+        self.before_wait().await?;
+        // The end of a flight changes no report, so only the set says so.
+        if self.ended_meanwhile().await? {
+            return Err(local::Withdrawn.into());
+        }
+        Ok(())
+    }
     async fn while_waiting(&mut self) -> Result<()> {
         let every = Duration::from_secs(self.store.host.limits.fetch_save_seconds);
         if self.proof.hub.clock().now() - self.store.saved_at < chrono::Duration::from_std(every)? {
@@ -888,6 +896,13 @@ impl Deployer<'_, '_> {
                         if let Err(e) = local.hand_over(self).await {
                             if self.store.lost {
                                 return Err(e);
+                            }
+                            // Ended while it waited, and nothing started: no failure.
+                            if e.is::<local::Withdrawn>() {
+                                self.ended = true;
+                                self.record.withdrawn = true;
+                                self.record.reason = Some(ENDED.into());
+                                return self.restore(false).await;
                             }
                             self.record.reason = Some("incoming service failed".into());
                             return self.restore(false).await;

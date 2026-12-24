@@ -108,7 +108,22 @@ pub trait Report: Send {
     async fn before_wait(&mut self) -> Result<()>;
     /// Between the short steps of a long wait: save it once it is due.
     async fn while_waiting(&mut self) -> Result<()>;
+    /// The last wait before the incoming slot starts: `before_wait`, then a look at whether
+    /// the flight is still under way. Ended, it fails with `Withdrawn`, and nothing starts.
+    async fn before_start(&mut self) -> Result<()> {
+        self.before_wait().await
+    }
 }
+
+/// The flight ended while the hand-over waited: withdraw the install, with no failure.
+#[derive(Debug)]
+pub struct Withdrawn;
+impl std::fmt::Display for Withdrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the flight ended before the incoming slot started")
+    }
+}
+impl std::error::Error for Withdrawn {}
 
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
@@ -338,7 +353,7 @@ impl Helper for Local {
         }
         match self.selection().await? {
             Selection::Active(slot) => {
-                report.before_wait().await?;
+                report.before_start().await?;
                 self.helper(match slot.other() {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
