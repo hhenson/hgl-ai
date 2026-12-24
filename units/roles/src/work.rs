@@ -9,6 +9,7 @@
 //! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
 //! with the turn's seat, model and task as trailers; hooks do not run.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::ErrorKind;
@@ -115,6 +116,13 @@ pub struct WorkRecord {
     /// (hgl-ai#4258). The next writer drops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<Unsent>,
+    /// The task's pull request, as the last note that names one has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// The issue of each question to the owner that was not of this task when it was asked
+    /// (hgl-ai#4504). The handoff lists open questions by their ids alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub elsewhere: BTreeMap<String, String>,
 }
 
 /// The Ready of a turn that could not commit. Only the same `order` again sends it.

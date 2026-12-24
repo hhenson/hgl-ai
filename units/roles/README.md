@@ -240,6 +240,22 @@ works after the answer, where `--outcome` marks what came of it. A thread's
 ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
 in every text.
 
+While a question on the worker's own task is open, no Ready goes out (#4504):
+
+| What | Then |
+| --- | --- |
+| `note send --kind ready` | refused; the reason names the question |
+| a Ready sent earlier in the turn that asks | dropped, and `ask` says so |
+| a Ready that the journal kept for a build | not sent: the turn goes to the model |
+| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message |
+
+The owner's `note.answer` lifts it, and so does `ask withdraw`. The worker then
+sends the Ready again. A question is of the task where `--issue` names the
+task's issue or its pull request, or no issue at all. Any other holds nothing.
+The handoff lists open questions by ID alone, so the journal keeps the issue
+of each question for another one, and the pull request that a note named. A
+question whose issue the journal does not have holds the Ready.
+
 A reviewer and an architect at a sign-off are refused. Their turns never get
 the answer.
 

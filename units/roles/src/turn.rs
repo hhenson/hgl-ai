@@ -1,12 +1,12 @@
 //! The lock, checkout, launch and completion of one task turn.
 use crate::pin::Want;
 use crate::{
-    Env, Git, TaskFile, TreeError, Trees, check_head,
+    Env, Git, TaskFile, TreeError, Trees, ask, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
-    note_send::{self, TurnHandler},
+    note_send::{self, Outbox, TurnHandler},
     prepared::{self, Answer, Bridge},
     prompt, record,
     redact::single_line,
@@ -402,8 +402,11 @@ impl Checkout {
     /// The Ready that an earlier turn asked for and could not send, with its build at `head`:
     /// only where this turn brings that turn's order again and the forge has all of its work.
     async fn unsent(&self, j: &Job, head: &str) -> Option<(Unsent, Value)> {
-        let unsent = work::read_work(&self.dir).ok()?.unsent?;
-        if j.items().len() != 1 || j.order()? != unsent.order {
+        let kept = work::read_work(&self.dir).ok()?;
+        // The turn that kept it can have withdrawn a question, and the word not gone out.
+        let waits = !ask::waiting(j, &Outbox::default(), &kept).is_empty();
+        let unsent = kept.unsent?;
+        if waits || j.items().len() != 1 || j.order()? != unsent.order {
             return None;
         }
         let checked = self.trees.check_ready(&self.file, head).await;
@@ -805,6 +808,10 @@ async fn run_held(
     if !j.pins.is_empty() {
         return pin_turn(j, &ck, (start, checkpoint), (result, draft), control).await;
     }
+    let kept = ck.journal(|rec| {
+        rec.pr = j.pr().or(rec.pr);
+        rec.clone()
+    })?;
     if result.get("owed_end").is_none_or(|e| e["pushed"] == true)
         && let Some(ready) = control.step(ck.unsent(j, &start)).await
         && control.ended().is_none()
@@ -846,8 +853,13 @@ async fn run_held(
         }
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
+        let waiting = ask::waiting(j, &Outbox::default(), &kept);
         match (check_pass(j, pass, &start), &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
+            // The answer starts a turn of the model, which can change the work or ask again.
+            (Ok(()), _) if !waiting.is_empty() => {
+                tracing::warn!("the pass makes no Ready. {}", ask::refusal(&waiting));
+            }
             // The branch that `check_ready` read on the forge.
             (Ok(()), Some(branch)) => {
                 let work = work::read_work(&ck.dir)?;
@@ -889,6 +901,7 @@ async fn run_held(
         job: j,
         trees: &ck.trees,
         scope: None,
+        kept: &kept,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -958,6 +971,9 @@ async fn run_held(
         previous.remove("refusal");
     }
     let mut events = handler.out.into_inner();
+    if let Err(e) = ck.journal(|rec| ask::keep(j, &events, rec)) {
+        tracing::warn!("a question for another issue will hold this task's Ready: {e}");
+    }
     // Another git held up the commit. The round end that pays it later can send nothing, so
     // only a worker that said something else, and asked for no Ready, is not left standing.
     let stands = matches!(unmade, Some(Unmade::Busy))
@@ -1163,6 +1179,7 @@ async fn review_turn(
         job: j,
         trees: &ck.trees,
         scope: Some(&scope),
+        kept: &prior,
         out: Default::default(),
     };
     let mut prompt = if review.signoff {
