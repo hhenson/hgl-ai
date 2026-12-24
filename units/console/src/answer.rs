@@ -1,6 +1,6 @@
 //! The owner's answer to a question: `req.owner.answer` to unit owner, which checks and records
-//! it. The tap on a proposal ([`crate::tap`]) goes the same way. After v2's
-//! `crates/console/src/threads.rs`.
+//! it. The tap on a proposal ([`crate::tap`]) and the change of a way of working
+//! ([`crate::ways`]) go the same way. After v2's `crates/console/src/threads.rs`.
 
 use std::sync::Arc;
 
@@ -89,6 +89,7 @@ pub async fn answer(
     let words = Words {
         it: "your answer",
         again: "If this card stays open, send it again.",
+        ..RECORDED
     };
     match ask(&app, Draft::new(REQUEST, body), &words).await {
         Ok(()) => {
@@ -151,11 +152,32 @@ pub(crate) struct Words {
     pub it: &'static str,
     /// What to do where nobody knows whether it was recorded.
     pub again: &'static str,
+    /// `answers`: what the console may not send.
+    pub them: &'static str,
+    /// What unit owner did with it, once it has said `done`.
+    pub done: &'static str,
+    /// How a refusal begins.
+    pub refused: &'static str,
 }
 
-/// Ask unit owner. `Ok`: it has recorded it.
+/// The words for what unit owner only records.
+pub(crate) const RECORDED: Words = Words {
+    it: "",
+    again: "",
+    them: "answers",
+    done: "recorded",
+    refused: "It was refused",
+};
+
+/// Ask unit owner. `Ok`: it has said `done`.
 pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), Told> {
-    let Words { it, again } = words;
+    let Words {
+        it,
+        again,
+        them,
+        done,
+        refused,
+    } = words;
     let until = app.hub.clock().now() + app.live.now().tuning.answer();
     let (status, why) = match app.hub.request(draft, until).await {
         Ok(Heard::Reply(reply)) => match Reply::of(&reply.body) {
@@ -163,7 +185,7 @@ pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), To
                 StatusCode::BAD_GATEWAY,
                 format!(
                     "The reply of unit owner cannot be read, so it is not known whether {it} \
-                     was recorded. {again}"
+                     was {done}. {again}"
                 ),
             ),
             Some((_, reply)) => match reply.state {
@@ -171,13 +193,13 @@ pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), To
                 Became::Accepted => (
                     StatusCode::ACCEPTED,
                     format!(
-                        "Unit owner has {it}, but has not recorded it yet and can still refuse \
+                        "Unit owner has {it}, but has not {done} it yet and can still refuse \
                          it. {again}"
                     ),
                 ),
                 Became::Refused => {
                     let why = reply.with_reason().reason.unwrap_or_default();
-                    (StatusCode::CONFLICT, format!("It was refused: {why}"))
+                    (StatusCode::CONFLICT, format!("{refused}: {why}"))
                 }
             },
         },
@@ -185,16 +207,16 @@ pub(crate) async fn ask(app: &App, draft: Draft, words: &Words) -> Result<(), To
         Ok(Heard::NoAnswer { .. }) => (
             StatusCode::GATEWAY_TIMEOUT,
             format!(
-                "Unit owner did not reply, so it is not known whether {it} was recorded. {again}"
+                "Unit owner did not reply, so it is not known whether {it} was {done}. {again}"
             ),
         ),
         Err(e @ HubError::Denied { .. }) => (
             StatusCode::BAD_GATEWAY,
-            format!("It was not sent: the console may not send answers yet. {e}"),
+            format!("It was not sent: the console may not send {them} yet. {e}"),
         ),
         Err(e) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("It is not known whether {it} was recorded: {e}"),
+            format!("It is not known whether {it} was {done}: {e}"),
         ),
     };
     Err(Told::of(status, &why))

@@ -91,7 +91,7 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
     page.beside(async {
         reader.until(followed).await;
         let whole = page.reader().until(|u| u["all"] == true).await;
-        // Of the rules the page is given the queue's order alone.
+        // Of the rules the page is given the queue's order, and the ways where there are any.
         let order = json!({ "queue_priority": all["queue_priority"] });
         assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
         assert_eq!(whole["status"]["landed_hours"], 168);
@@ -116,6 +116,20 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         reader.from = 0;
         let whole = reader.until(|_| true).await;
         assert!(whole["docs"].get(TASK).is_none());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_the_ways_of_working() {
+    let page = Page::new();
+    let rules = page.hub.connect("rules");
+    let all = example("rules/doc.rules.v2.examples/ok/ways.json");
+    rules.doc_create(RULES, all.clone()).await.unwrap();
+    let mut reader = page.reader();
+    page.beside(async {
+        let update = reader.until(|u| u["docs"].get(RULES).is_some()).await;
+        assert_eq!(update["docs"][RULES], json!({ "ways": all["ways"] }));
     })
     .await;
 }

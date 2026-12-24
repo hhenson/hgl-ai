@@ -620,6 +620,71 @@ test("the hub's store has the level that its machine states, and stays, as old, 
   assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
 });
 
+test("each way of working has whom it is for, its thread and its earlier versions", () => {
+  const line = (text, more = {}) => ({ text, roles: ["all"], ...more });
+  const [first, second] = [line("Short."), line("Short: the decision first.", { roles: ["deputy", "architect"], thread: "c-39830001", at: "20261223T100000Z" })];
+  const all = {
+    "doc.rules.rules": { ways: { short: second, plain: line("Plain words.") } },
+    "doc.owner.thread.c-39830001": { id: "c-39830001", kind: "conversation", title: "How to write" },
+  };
+  const past = {
+    short: [{ at: "20261221T100000Z", line: first }, { at: "20261223T100100Z", line: second }],
+    old: [{ at: "20261220T100000Z", line: line("No tables.") }, { at: "20261222T100000Z", line: null }],
+  };
+  const { lines, gone, full } = model.ways(all, past);
+  assert.deepEqual(lines.map((l) => [l.id, l.roles, l.thread?.title, l.earlier.map((v) => [v.text, v.from])]), [
+    ["short", ["deputy", "architect"], "How to write", [["Short.", Date.UTC(2026, 11, 21, 10)]]],
+    ["plain", ["every role that writes to you"], undefined, []],
+  ]);
+  assert.deepEqual(gone.map((g) => [g.id, g.out, g.earlier.map((v) => v.text)]), [["old", Date.UTC(2026, 11, 22, 10), ["No tables."]]]);
+  assert.equal(full, false);
+  // The archive can be one change behind the rules.
+  const behind = model.ways({ "doc.rules.rules": { ways: {} } }, { short: past.short });
+  assert.deepEqual(behind.gone.map((g) => [g.out, g.earlier.map((v) => v.text)]), [[null, ["Short: the decision first.", "Short."]]]);
+  const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
+  assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
+  assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });
+});
+
+test("a line is one line, for somebody, and keeps the thread where it began", () => {
+  const shown = { text: "Short.", roles: ["architect", "deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  assert.deepEqual(model.way({ text: " Short,\n and  plain. ", roles: ["deputy"], shown }).line, { text: "Short, and plain.", roles: ["deputy"], thread: "c-39830001" });
+  assert.deepEqual(model.way({ text: "New.", roles: ["deputy", "all"] }).line, { text: "New.", roles: ["all"] });
+  const none = [undefined, { text: " ", roles: ["all"] }, { text: "x", roles: [] }, { text: "x".repeat(201), roles: ["all"] }, { text: "Short.", roles: ["deputy", "architect"], shown }];
+  assert.deepEqual(none.map((d) => model.way(d).why), ["Write the line first.", "Write the line first.", "Choose whom it is for.", "A line has at most 200 characters. This one has 201.", "Nothing is changed yet."]);
+});
+
+test("a tap on Send compares what is written with the line that stands", () => {
+  const old = { text: "Short.", roles: ["deputy"], thread: "c-39830001", at: "20261223T100000Z" };
+  const other = { ...old, text: "Other." };
+  const draft = { text: " Mine. ", roles: ["deputy"], shown: old };
+  const line = { text: "Mine.", roles: ["deputy"], thread: "c-39830001" };
+  assert.deepEqual(model.sending(draft, old), { line });
+  // The reply was lost, and the change was made.
+  assert.deepEqual(model.sending(draft, { ...line, at: "20261224T100000Z" }), { taken: true });
+  const after = (d, stands) => {
+    const { keep, why, ...rest } = model.sending(d, stands);
+    assert.deepEqual(rest, {});
+    return [why, model.sending({ ...d, ...keep }, stands).line];
+  };
+  const [changed, again] = after(draft, other);
+  assert.match(changed, /changed meanwhile/);
+  assert.deepEqual(again, line);
+  // Taken out meanwhile: it is added again with its thread, if there is room.
+  const [out, added] = after(draft, null);
+  assert.match(out, /taken out meanwhile/);
+  assert.deepEqual(added, line);
+  assert.match(model.sending({ ...draft, shown: null }, null, true).why, /All 60 lines are in use/);
+
+  // A new line whose first try was made, with a lost reply, and which was then corrected.
+  const stands = { text: "Mine.", roles: ["deputy"], at: "20261224T100000Z" };
+  const fresh = { id: "w-1", text: "Mine.", roles: ["deputy"], shown: null };
+  assert.deepEqual(model.sending(fresh, stands), { taken: true });
+  const [did, correct] = after({ ...fresh, text: "Mine, corrected." }, stands);
+  assert.match(did, /did add this line/);
+  assert.deepEqual(correct, { text: "Mine, corrected.", roles: ["deputy"] });
+});
+
 const proposed = (id, act, more) => ({ id, act, at: "20261223T100000Z", sentence: `Do ${id}.`, note: "n-1", state: "waiting", ...more });
 const talk = (id, proposals, more) => ({ [`doc.owner.thread.${id}`]: {
   id, kind: "conversation", title: id, state: "open", seat: "deputy", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", proposals, ...more,

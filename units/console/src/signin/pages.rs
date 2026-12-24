@@ -95,7 +95,7 @@ pub fn session(app: &App, h: &HeaderMap) -> Option<Session> {
     app.auth.session(cookies(h), page_key(h))
 }
 
-/// Why [`poster`] takes a request for nobody's.
+/// Why [`poster`] takes a request for nobody's, or a route that acts for the user refuses them.
 #[derive(Debug)]
 pub struct Refused(pub(crate) StatusCode, pub(crate) &'static str);
 

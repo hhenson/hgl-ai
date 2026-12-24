@@ -1,13 +1,13 @@
 // How the page changes, in a real browser. Run by tests/integration.rs with node, and by hand:
 // `node --test tests/smooth.test.mjs`. HGL_AI_TEST_BROWSER names another browser than the first
-// Chrome on PATH.
+// Chrome on PATH. HGL_AI_TEST_PICTURES names a directory for pictures of the page "How you work".
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, proposal, question, update, whole } from "./burst.mjs";
+import { burst, proposal, question, update, ways, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -288,9 +288,9 @@ test("a reader without a sign-in sees the card and no button", options, async (t
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {
-  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts"]) {
+  for (const address of ["#questions", "#active", "#queue", "#landed", "#health", "#accounts", "#ways"]) {
     const page = await shown(t, { draw_ms: 0 });
-    page.say(update(question("q-1", 9), question("q-3", 8)));
+    page.say(update(question("q-1", 9), question("q-3", 8), ways({ short: { text: "Short.", roles: ["all"] } })));
     await page.run(async (to) => {
       location.hash = to;
       await until(() => document.querySelector('nav [href="#"]').getAttribute("aria-current") === (["#active", "#queue"].includes(to) ? "page" : null));
@@ -304,5 +304,156 @@ test("each page takes a burst and keeps its rows", options, async (t) => {
     await page.run(() => until(() => ended));
     const again = await page.run(() => kept.filter(([e, list, row]) => !e.isConnected && [...list.children].some((x) => x.dataset.row === row)).map(([, , row]) => row));
     assert.deepEqual(again, [], address);
+  }
+});
+
+const OWNER = { session: { sign_in: true, user: "Owner" } };
+const SHORT = { text: "Short: the decision first, then the reason.", roles: ["deputy", "architect"], thread: "c-39830001", at: "20261223T100000Z" };
+const PLAIN = { text: "Plain words, no jargon.", roles: ["all"] };
+const TABLES = { text: "No table on a phone.", roles: ["deputy"] };
+const PAST = {
+  short: [{ at: "20261221T100000Z", line: { text: "Short.", roles: ["deputy"] } }, { at: "20261223T100100Z", line: SHORT }],
+  tables: [{ at: "20261220T100000Z", line: TABLES }, { at: "20261222T100000Z", line: null }],
+};
+
+/** The browser logs each answer of this status, which the test gave. It is no error of the page. */
+const refusals = (page, status) => page.errors.splice(0, Infinity, ...page.errors.filter((e) => !e.includes(`status of ${status}`)));
+
+/** The page "How you work" with these lines. */
+async function howYouWork(t, lines, settings = {}) {
+  const page = await shown(t, { draw_ms: 0 }, { ...OWNER, past: PAST, ...settings });
+  page.say(update(ways(lines)));
+  await page.run(async () => {
+    location.hash = "#ways";
+    window.tap = (id) => document.getElementById(id).click();
+    window.said = () => document.querySelector(".failed, .taken")?.textContent;
+    // The earlier versions are read, too.
+    await until(() => document.querySelector('[data-part="gone"]'));
+  });
+  return page;
+}
+
+test("a line is corrected, and one that somebody else changed is shown again first", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  await page.run(() => tap("architect-way-short"));
+  const other = { ...SHORT, text: "Somebody else was here." };
+  page.say(update(ways({ short: other })));
+  await page.run(() => until(() => document.querySelector('[data-row="short"] h3').textContent.startsWith("Somebody")));
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /Nothing was sent: this line was changed meanwhile/);
+  assert.deepEqual(page.posted, []);
+
+  // Unit owner does not take it: the page says so, and keeps what was written.
+  page.answers.push([409, { error: "It was not taken: not here yet" }]);
+  await page.run(() => tap("send-way-short"));
+  await page.run(() => until(() => said()?.includes("not taken")));
+  assert.equal(await page.run(() => document.getElementById("text-way-short").value), "Short, and plain.");
+  await page.run(() => tap("send-way-short"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  const sent = { id: "short", shown: other, line: { text: "Short, and plain.", roles: ["deputy"], thread: "c-39830001" } };
+  assert.deepEqual(page.posted, [sent, sent]);
+  assert.equal(await page.run(() => document.getElementById("text-way-short") === null), true);
+  refusals(page, 409);
+});
+
+test("a line is taken out, put back and added, each with a tap", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  const taken = (n) => page.run(() => until(() => said()?.includes("next turn"))).then(() => assert.equal(page.posted.length, n));
+  await page.run(() => tap("out-way-short"));
+  await taken(1);
+  await page.run(() => tap("back-way-short-0"));
+  await page.run(() => until(() => !document.querySelector("[data-way=back]:disabled")));
+  await page.run(() => tap("back-way-tables-0"));
+  await page.run(() => until(() => document.querySelectorAll(".taken").length === 2));
+  assert.deepEqual(page.posted, [
+    { id: "short", shown: SHORT, line: null },
+    { id: "short", shown: SHORT, line: PAST.short[0].line },
+    { id: "tables", shown: null, line: TABLES },
+  ]);
+  await page.run(() => tap("new-new-way"));
+  await page.type("Ask one thing at a time.");
+  await page.run(() => tap("send-new-way"));
+  assert.match(await page.run(() => document.querySelector(".failed").textContent), /Choose whom it is for/);
+  await page.run(() => tap("all-new-way"));
+  // The reply is lost. The second try has the same id, so it can add no second line.
+  page.answers.push([504, { error: "it is not known" }]);
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => document.querySelector(".failed")?.textContent.includes("not known")));
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => document.querySelectorAll(".taken").length === 3));
+  const [one, two] = page.posted.slice(3);
+  assert.deepEqual(one, { id: one.id, shown: null, line: { text: "Ask one thing at a time.", roles: ["all"] } });
+  assert.deepEqual(two, one);
+  refusals(page, 504);
+});
+
+test("what is written after a try whose reply was lost is not taken for sent", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  await page.run(() => tap("new-new-way"));
+  await page.type("Ask one thing.");
+  await page.run(() => tap("deputy-new-way"));
+  page.answers.push([504, { error: "it is not known" }]);
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => said()?.includes("not known")));
+  const [{ id, line }] = page.posted;
+  const stands = { ...line, at: "20261223T110000Z" };
+  page.say(update(ways({ short: SHORT, [id]: stands })));
+  await page.run((row) => until(() => document.querySelector(`[data-row="${row}"]`)), id);
+  await page.run(() => { document.getElementById("text-new-way").select(); });
+  await page.type("Ask one thing at a time.");
+  await page.run(() => tap("send-new-way"));
+  assert.match(await page.run(() => said()), /did add this line/);
+  assert.equal(page.posted.length, 1);
+  await page.run(() => tap("send-new-way"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  assert.deepEqual(page.posted[1], { id, shown: stands, line: { text: "Ask one thing at a time.", roles: ["deputy"] } });
+  refusals(page, 504);
+});
+
+test("a line that was taken out while it was corrected says so, and keeps its thread", options, async (t) => {
+  const page = await howYouWork(t, { short: SHORT });
+  await page.run(() => tap("edit-way-short"));
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  // All of a long text stays, and the page says that it is too long.
+  await page.type("x".repeat(201));
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /This one has 201/);
+  await page.run(() => { document.getElementById("text-way-short").select(); });
+  await page.type("Short, and plain.");
+  page.say(update(ways({})));
+  await page.run(() => until(() => document.querySelector('[data-part="gone"] #text-way-short')));
+  await page.run(() => tap("send-way-short"));
+  assert.match(await page.run(() => said()), /taken out meanwhile/);
+  await page.run(() => tap("send-way-short"));
+  await page.run(() => until(() => said()?.includes("next turn")));
+  assert.deepEqual(page.posted, [{ id: "short", shown: null, line: { text: "Short, and plain.", roles: ["deputy", "architect"], thread: "c-39830001" } }]);
+});
+
+test("the cap is said before a tap, and a reader who is not signed in has no button", options, async (t) => {
+  const all = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`w${i}`, PLAIN]));
+  const page = await howYouWork(t, all);
+  const [says, off] = await page.run(() => [document.querySelector('[data-part="new"]').textContent, [...document.querySelectorAll("#new-new-way, #back-way-tables-0")].map((b) => b.disabled)]);
+  assert.match(says, /All 60 lines are in use\. Take one out before/);
+  assert.deepEqual(off, [true, true]);
+  const reader = await howYouWork(t, { short: SHORT }, { session: { sign_in: true } });
+  assert.deepEqual(await reader.run(() => [document.querySelectorAll("main button").length, document.querySelector('main a[href="signin"]').textContent]), [0, "Sign in"]);
+});
+
+test("the page fits in light, in dark and on a phone", options, async (t) => {
+  for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
+    const page = await howYouWork(t, { short: SHORT, plain: PLAIN }, { width, height: 1400, media: [{ name: "prefers-color-scheme", value: scheme }] });
+    await page.run(async () => {
+      document.querySelector('[data-row="short"] summary').click();
+      tap("edit-way-short");
+      document.activeElement.blur();
+      await rest();
+    });
+    assert.ok(await page.run(() => document.documentElement.scrollWidth <= innerWidth), name);
+    if (!process.env.HGL_AI_TEST_PICTURES) continue;
+    const { data } = await page.call("Page.captureScreenshot", { format: "png" });
+    writeFileSync(join(process.env.HGL_AI_TEST_PICTURES, `ways-${name}.png`), Buffer.from(data, "base64"));
   }
 });

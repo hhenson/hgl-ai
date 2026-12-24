@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use webauthn_rs::prelude::PublicKeyCredential;
 
 use crate::{
-    answer::{By, REQUEST, Told, Words, ask},
+    answer::{By, RECORDED, REQUEST, Told, Words, ask},
     feed, schema, signin,
     web::App,
 };
@@ -265,6 +265,7 @@ pub async fn tap(
     let words = Words {
         it: "your tap",
         again: "If this card stays as it is, tap again.",
+        ..RECORDED
     };
     match ask(&app, Draft::new(REQUEST, body).v(2), &words).await {
         Ok(()) => {
