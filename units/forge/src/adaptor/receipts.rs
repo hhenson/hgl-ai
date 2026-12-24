@@ -21,7 +21,7 @@ pub(super) const SUBJECT: &str = "evt.roles.receipt";
 const PREFIX: &str = "doc.forge.receipt.";
 /// How far the receipts in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.receipts";
-/// The most characters of a receipt that a comment shows.
+/// The most characters of others that a [`block`] shows.
 const SHOWN: usize = 60_000;
 /// A longer line is broken between words: a code block does not wrap.
 const WIDTH: usize = 100;
@@ -135,14 +135,6 @@ pub(super) fn text(body: &Value) -> String {
             said += &format!("\n\n{title}:\n{}", part.trim_end());
         }
     }
-    // Masked before it is cut or broken: a part of a secret has no shape.
-    let said = redact(&plain(&said));
-    let (said, cut) = match said.char_indices().nth(SHOWN) {
-        Some((end, _)) => (&said[..end], "\n\nThe rest is left out: it is too long."),
-        None => (said.as_str(), ""),
-    };
-    let said = broken(said);
-    let fence = fence(&said);
     let mut head = format!(
         "Review receipt: **{}** for head {}, on main {}",
         word("verdict"),
@@ -152,7 +144,21 @@ pub(super) fn text(body: &Value) -> String {
     if let Some(base) = body["review_base"].as_str() {
         head += &format!(", without what is in {base}");
     }
-    format!("{head}.\n\n{fence}text\n{said}\n{fence}{cut}")
+    format!("{head}.\n\n{}", block(&said))
+}
+
+/// The text of others in a code block that nothing in it ends: masked, and cut if it is
+/// too long, which is said below the block.
+pub(super) fn block(said: &str) -> String {
+    // Masked before it is cut or broken: a part of a secret has no shape.
+    let said = redact(&plain(said));
+    let (said, cut) = match said.char_indices().nth(SHOWN) {
+        Some((end, _)) => (&said[..end], "\n\nThe rest is left out: it is too long."),
+        None => (said.as_str(), ""),
+    };
+    let said = broken(said);
+    let fence = fence(&said);
+    format!("{fence}text\n{said}\n{fence}{cut}")
 }
 
 /// What stands before the code block of a comment by [`text`], and the block's fence.
