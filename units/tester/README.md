@@ -305,7 +305,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   not pass an override on. One sent without a host can reach another tester,
   which refuses it and changes nothing of the run, unless that one is gone
   ([Past a stall](#past-a-stall)).
-- The builder finds an artifact's owner itself, so reads name no host.
+- Each read of an artifact names the host that did the build's work, also for a
+  build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
+  hub keeps no `request-host` document for it.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.

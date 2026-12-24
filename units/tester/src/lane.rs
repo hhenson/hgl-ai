@@ -184,6 +184,15 @@ pub struct Prepared {
     pub meta: driver::Meta,
 }
 
+/// The host that has a build's artifacts: where the work was done, also for a build that
+/// states another's.
+fn artifact_host(build: &Value) -> Result<&str> {
+    match build["reused"]["host"].as_str() {
+        Some(host) => Ok(host),
+        None => field(build, "host"),
+    }
+}
+
 /// Reads the artifacts of one build, one piece after the other.
 struct Pieces<'a> {
     hub: &'a dyn Hub,
@@ -217,11 +226,13 @@ impl<'a> Pieces<'a> {
             body["taken"] = taken.as_str().into();
         }
         let id = field(b, "id")?;
+        // Without it the hub keeps a document of who took each piece (hgl-ai#4855).
+        let host = artifact_host(b)?;
         let mut tries = 0;
         let m = loop {
             let ask = || async {
                 let until = h.clock().now() + self.lane.artifact_wait();
-                let ask = Draft::new("req.builder.artifact", body.clone());
+                let ask = Draft::new("req.builder.artifact", body.clone()).host(host);
                 Ok(h.request(ask, until).await?)
             };
             let answer = match self.once {
@@ -1121,7 +1132,9 @@ mod piece_tests {
         let cfg = json!({"host":"test-a","root":dir.path(),
             "artifact_wait_seconds":60,"artifact_tries":2});
         let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
-        let build = json!({"id":BUILD});
+        // The builder of the work's host alone is given the request.
+        let build = json!({"id":BUILD,"host":"test-b",
+            "reused":{"from":"20261219-100000-abcdef","host":"test-a","how":"pass"}});
         let mut pieces = Pieces::of(&h, &lane, &build);
         let mut asks = builder.requests("builder").await.unwrap();
         let mut ids = Vec::new();
@@ -1140,6 +1153,7 @@ mod piece_tests {
                     for n in 0..=silent {
                         let d = asks.next().await.unwrap().unwrap();
                         let m = d.message.clone().unwrap();
+                        assert_eq!(m.env.host.as_deref(), Some("test-a"));
                         assert_eq!(m.body["taken"].as_str(), ids.last().map(String::as_str));
                         if n == silent {
                             let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);
