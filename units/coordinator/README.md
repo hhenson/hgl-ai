@@ -984,8 +984,11 @@ A landing attempt that an operator set aside (`set-aside`, #4324) counts by what
 became of it. One that landed is no drop: `evt.lander.landed` ends the task. One
 set aside as `missed` counts as a drop of its ask, since the lander then refuses
 the coordinator's asks for that head. So does one that had missed before, unless
-a refusal of that ask is on record: then the refusal counts. A refused set-aside
-and one of an override's own attempt say nothing of an ask.
+its ask had left the queue by itself. That is so if a refusal of it is on record,
+and then the refusal counts, or if it was dropped before. It is also so if the
+ask is from before the head was left and pushed again, and no status has named
+it since: an ask for another head replaced it. A refused set-aside and one of an
+override's own attempt say nothing of an ask.
 
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it

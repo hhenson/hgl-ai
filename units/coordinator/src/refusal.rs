@@ -255,14 +255,17 @@ impl Refusals {
             self.drops
                 .retain(|_, d| d.pr != now.pr || d.head == now.head || d.seq > now.after);
         }
+        let aside = matches!(a.what, What::SetAside(_));
+        // The ask left by that plain drop, at its own place.
+        if aside && self.drops.get(request).is_some_and(|d| !d.aside) {
+            return false;
+        }
         let drop = Dropped {
             pr: a.pr,
             head: head.clone(),
             task: *task,
             seq: a.seq,
-            // A plain drop of the same ask stands.
-            aside: matches!(a.what, What::SetAside(_))
-                && self.drops.get(request).is_none_or(|d| d.aside),
+            aside,
         };
         self.drops.insert(request.clone(), drop).is_none()
     }
@@ -272,14 +275,26 @@ impl Refusals {
         let mut found = BTreeSet::new();
         for (request, d) in &self.drops {
             let own = d.task.is_none_or(|n| n == issue);
-            // The refusal can come before the set-aside or after it.
-            let refused = d.aside && self.ended.values().any(|r| r.request == *request);
             let here = d.pr == now.pr && d.head == now.head && now.holds(d.seq);
-            if own && here && !refused {
+            if own && here && !(d.aside && self.gone_before(now, request)) {
                 found.insert(request.clone());
             }
         }
         found
+    }
+
+    /// Whether the ask of an attempt that was set aside had left the queue by
+    /// itself. The lander sets the last attempt aside all the same.
+    fn gone_before(&self, now: &Visit, request: &str) -> bool {
+        // The refusal can come before the set-aside or after it.
+        if self.ended.values().any(|r| r.request == request) {
+            return true;
+        }
+        // An ask for another head replaces one of an earlier visit, and no
+        // answer says so. A status since then shows that it was still there.
+        let asked = self.asked.get(tries(request).0);
+        let heard = self.heard.get(request);
+        asked.is_some_and(|&at| at <= now.after) && heard.is_none_or(|a| a.seq <= now.after)
     }
 
     /// Whether this ask left the queue by a set-aside of its missed attempt,

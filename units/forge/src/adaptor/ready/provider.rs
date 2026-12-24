@@ -279,6 +279,20 @@ impl Ready<'_> {
         Err(unusable())
     }
 
+    /// The pull request of a create whose answer was lost, if it is closed. Only the
+    /// claim's marker tells whose it is. It is newer than its task.
+    pub(super) async fn lost_closed(&self, intent: &Intent) -> Result<Option<u64>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let pulls = self.pulls_after(&pulls, self.work.issue).await?;
+        // The newest comes first, as for the start.
+        let own = pulls.iter().find_map(|pull| {
+            let number = pull["number"].as_u64()?;
+            let own = intent.matches_identity(number, pull);
+            own.then_some((number, pull))
+        });
+        Ok(own.and_then(|(number, pull)| (pull["state"] == "closed").then_some(number)))
+    }
+
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
     async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
         let pull = self

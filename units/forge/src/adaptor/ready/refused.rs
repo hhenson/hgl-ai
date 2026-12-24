@@ -2,6 +2,7 @@
 //! The refusal is saved first. So the Ready stays refused after a stop, also if
 //! what was wrong is put right meanwhile, and no other event is made for it.
 use super::{Attempt, Hub, Result, Stop, digest, hub_away, read_doc};
+use crate::adaptor::read::{backoff, transient_lookup};
 use hgl_ai_kit::{About, Draft};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,6 +80,21 @@ fn key(id: &str) -> String {
     format!("doc.forge.refused.{id}")
 }
 
+fn event_id(id: &str) -> String {
+    format!("refused-{}", digest(id))
+}
+
+/// Whether the hub has the event, for an unskip: an error would end it for good.
+async fn is_told(hub: &dyn Hub, id: &str) -> Result<bool> {
+    loop {
+        match hub.fetch(&event_id(id)).await {
+            Ok(event) => return Ok(event.is_some()),
+            Err(e) if transient_lookup(&e) => backoff(hub).await,
+            Err(_) => return Err(hub_away()),
+        }
+    }
+}
+
 /// An error if an earlier attempt refused this Ready. An operator who gives it
 /// again asks once more, unless the hub has the event: then the answer is out.
 pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result<()> {
@@ -86,7 +102,8 @@ pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result
         return Ok(());
     };
     let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
-    if attempt == Attempt::Unskip && !saved.sent {
+    // The mark can have been lost after the hub took the event.
+    if attempt == Attempt::Unskip && !saved.sent && !is_told(hub, id).await? {
         return Ok(());
     }
     Err(Stop::Refused(saved.refusal))
@@ -101,7 +118,7 @@ pub(super) async fn publish(
 ) -> Result<Refusal> {
     let untold = |_| Stop::Stuck("the hub did not take the refusal of the Ready".into());
     let key = key(id);
-    let event = format!("refused-{}", digest(id));
+    let event = event_id(id);
     let (mut saved, revision, new) = match hub.doc_get(&key).await.map_err(untold)? {
         Some(doc) => {
             let saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
