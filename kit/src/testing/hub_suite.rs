@@ -1115,9 +1115,15 @@ impl Unit for Worker {
 }
 
 async fn start_worker(f: &dyn Fixture, identity: &str) -> Running {
+    start_reader(f, identity, &[]).await
+}
+
+/// [`start_worker`], where the requests `read_only` only read.
+async fn start_reader(f: &dyn Fixture, identity: &str, read_only: &[&str]) -> Running {
     Service::new("per-host", "v1", f.connect(identity).await)
         .boot(f.clock().now(), Some("Machine-Name"))
         .started(f.clock().now())
+        .read_only(read_only)
         .start(Worker)
         .await
         .unwrap()
@@ -1285,6 +1291,44 @@ async fn the_destination_does_not_answer_the_redelivered_original() {
             .unwrap()
             .starts_with("late")
     );
+    b.stop().await.unwrap();
+}
+
+/// A shared request that only reads has no `request-host` document. A passes it to B and
+/// stops before acknowledging the original; given again, the original is passed again, and
+/// the hub keeps the one pass. B alone answers, once.
+#[cfg(test)]
+#[tokio::test]
+async fn a_read_passed_twice_is_one_pass_and_leaves_no_document() {
+    let f = Memory::default();
+    let read = &["work.item"];
+    let asker = f.connect("asker").await;
+    let a = start_reader(&f, "per-host.host-a", read).await;
+    f.hub.cut("ack:REQ/1", 0);
+    let work = Draft::new("req.per-host.work.item", json!({"owner":"host-b"})).id("read");
+    let ask = asker.request(work, f.clock.now() + chrono::Duration::seconds(30));
+    tokio::pin!(ask);
+    tokio::select! {
+        stopped = a.join() => assert!(matches!(stopped, Err(HubError::Unreachable { .. }))),
+        r = &mut ask => panic!("answer before the destination started: {r:?}"),
+    }
+    let mut a = start_reader(&f, "per-host.host-a", read).await;
+    let original = Place::new("REQ", 1);
+    let status = a.wait(|s| s.settled.contains(&original)).await;
+    assert_eq!(status.passed, [(original, Place::new("REQ", 2))]);
+    let mut b = start_reader(&f, "per-host.host-b", read).await;
+    let done = reply(ask.await);
+    assert_eq!(done.env.sender, "per-host.host-b");
+    assert_eq!(done.body["value"], json!({"owner":"host-b"}));
+    let status = b.wait(|s| !s.settled.is_empty()).await;
+    assert_eq!(status.settled, [Place::new("REQ", 2)]);
+    assert_eq!(f.hub.replies().len(), 1);
+    let stored = f.hub.stored();
+    let requests = stored.iter().filter(|s| s.place.stream == "REQ");
+    assert_eq!(requests.count(), 2);
+    let kept = |w: &crate::hub::memory::Write| w.name.contains(".request-");
+    assert!(!f.hub.writes().iter().any(kept));
+    a.stop().await.unwrap();
     b.stop().await.unwrap();
 }
 
