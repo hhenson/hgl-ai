@@ -121,14 +121,19 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
-A build that is replaced gives no verdict and no note, pass or fail (hgl-ai#2694). That
-goes for the build of the run, the one whose work that build reuses, and the build under
-test (`for`) with the one that it reuses. A run looks at each when it is taken up or
-before it fetches anything, and again before its result is saved and before it is
-sent, also after a restart. It then ends as not run, with a reason that names the build. So
-does one that reuses the result of a run that `fresh` has replaced since. The build whose
-work is reused must be a pass of the same repository, unit, platform and processor. Once
-the end of a run was told, a later replacement is for readers to see in the records.
+Replaced work gives no verdict and no note, pass or fail (hgl-ai#2694). That goes for the
+build of the run, the one whose work that build reuses, the build under test (`for`) with
+the one that it reuses, and for all of these of the run whose result a run reuses. A run
+looks at its own builds before it fetches anything, and at each of them again before its
+result is saved. It then ends as not run, with a reason that names the build. A saved
+outcome never changes, as its end can be told already. So if the work is replaced after
+that, the end is told, a verdict or a note still owed is withheld, also after a restart,
+and the record's `reason` starts with `withheld`.
+
+A result is reused only if its own builds are still in force and the build has the same
+`test_plan`. The build whose work is reused must be a pass of the same repository, unit,
+platform and processor, and of the same version where both name one. The version that an
+artifact's or a release's event names must be the one in the build's record.
 
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
 has its task and a place on this host, or another run's result. `reason` says

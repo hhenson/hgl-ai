@@ -105,6 +105,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "about",
         "fingerprint",
         "test_plan",
+        "version",
         "replacement",
         "replaced",
         "taking",
@@ -162,6 +163,9 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         .await?;
     } else {
         if r["kind"] == "release" && r["sent_verdict"] != true {
+            if in_force::withheld(h, r).await? {
+                return Ok(());
+            }
             let mut verdict = body.clone();
             verdict["word"] = r["status"].clone();
             h.publish(
@@ -173,6 +177,10 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
             mark(h, id, "sent_verdict").await?;
         }
         if let Some(asker) = &asker {
+            // Again, as the verdict can be from before a stop.
+            if in_force::withheld(h, r).await? {
+                return Ok(());
+            }
             // The events alone tell how a retry follows the earlier runs (hgl-ai#2887).
             if !plan::is_replacement(r) {
                 let note = body.as_object_mut().unwrap();

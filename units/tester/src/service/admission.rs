@@ -61,6 +61,7 @@ pub(super) async fn admit(
                 && d.value["replaced"].is_null()
                 && !plan::is_replacement(r)
                 && crate::asker::of(&d.value).is_ok()
+                && in_force::why(h, &d.value, &Value::Null).await?.is_none()
             {
                 let how = if d.value["status"] == "fail" || attached.as_ref() == Some(&d.name) {
                     ReuseKind::Attached

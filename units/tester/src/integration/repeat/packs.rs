@@ -1,6 +1,6 @@
-//! Whole release runs of packs laid out as those of the kit, the contracts and a unit
-//! (hgl-ai#2694). The programs are portable fixtures: they read the packed data and need
-//! neither a checkout nor a compiler.
+//! Whole release runs by the recipes of the kit, the contracts and a unit (hgl-ai#2694).
+//! The programs are portable fixtures under the names of the real ones: they read the
+//! packed data and need neither a checkout nor a compiler.
 use super::*;
 
 const TESTS: &str = "artifacts/pack/tests.toml";
@@ -12,14 +12,16 @@ const EXAMPLE: &str = "artifacts/pack/contracts/demo.json";
 const PROGRAM: &str = r#"#!/bin/sh
 set -eu
 PATH=/nonexistent
+root=.
+if test ! -e tests.toml; then root=..; fi
 for tool in cargo rustc cc git; do
     if command -v "$tool" >/dev/null; then exit 1; fi
 done
 for left in .git Cargo.toml src; do
-    if test -e "$1/$left"; then exit 1; fi
+    if test -e "$root/$left"; then exit 1; fi
 done
 test "$HGL_AI_BUILD_ID" = 20261219-090500-ab12cd
-read -r example <"$1/contracts/demo.json"
+read -r example <"$root/contracts/demo.json"
 if test "$example" = '{"id":"demo"}'; then
     echo 'test the_example_is_valid ... ok'
 else
@@ -31,8 +33,8 @@ fi
 fn recipe(unit: &str) -> String {
     format!(
         "repo='demo'\nunit='{unit}'\n\
-        [[step]]\nname='unit'\ncwd='tests'\nrun='./unit ..'\nparser='cargo'\n\
-        [[step]]\nname='contracts'\nrun='tests/contracts .'\nparser='cargo'\n"
+        [[step]]\nname='unit'\ncwd='tests'\nrun='./unit'\nparser='cargo'\n\
+        [[step]]\nname='contracts'\nrun='tests/contracts'\nparser='cargo'\n"
     )
 }
 
@@ -45,16 +47,22 @@ fn files(unit: &str) -> BTreeMap<String, Vec<u8>> {
     ])
 }
 
-/// Deliver the gate build of `unit`, whose record lists `listed` and whose builder has
+/// Deliver the gate build of `unit` in `repo`, whose record lists `listed` and whose builder has
 /// `files`, and wait for the end of its run.
-async fn run(unit: &str, listed: Vec<String>, files: BTreeMap<String, Vec<u8>>) -> Player {
+async fn run(
+    (repo, unit): (&str, &str),
+    listed: Vec<String>,
+    files: BTreeMap<String, Vec<u8>>,
+) -> Player {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
     let mut p = Player::new(&e.roots()).unwrap();
     p.limit_reads(&manifest);
     let dir = tempfile::tempdir().unwrap();
     let mut built = fixture(&p, "evt.builder.built.v1", "gate-task.json");
+    built["env"]["about"]["repo"] = repo.into();
     let b = &mut built["body"];
+    b["repo"] = repo.into();
     b["unit"] = unit.into();
     b["platform"] = std::env::consts::OS.into();
     b["arch"] = std::env::consts::ARCH.into();
@@ -77,18 +85,61 @@ async fn run(unit: &str, listed: Vec<String>, files: BTreeMap<String, Vec<u8>>) 
     p
 }
 
+/// The recipes that the areas' packs carry.
+const AREAS: [(&str, &str); 3] = [
+    (
+        "kit",
+        include_str!("../../../../builder/plans/hgl-ai/kit/tests.toml"),
+    ),
+    (
+        "contracts",
+        include_str!("../../../../builder/plans/hgl-ai/contracts/tests.toml"),
+    ),
+    ("builder", include_str!("../../../../builder/tests.toml")),
+];
+
+/// The programs that `recipe` names for any platform, the steps that this one requires,
+/// and how many of those say that they print Cargo's lines. It is read as plain TOML, so
+/// that the tester's own reading is held to it.
+fn required(recipe: &str) -> (Vec<String>, Vec<String>, usize) {
+    let recipe: toml::Value = toml::from_str(recipe).unwrap();
+    let (mut programs, mut steps, mut counted) = (Vec::new(), Vec::new(), 0);
+    for step in recipe["step"].as_array().unwrap() {
+        let word = step["run"].as_str().unwrap().split(' ').next().unwrap();
+        let word = word.trim_start_matches("./");
+        programs.push(match step.get("cwd") {
+            Some(cwd) => format!("artifacts/pack/{}/{word}", cwd.as_str().unwrap()),
+            None => format!("artifacts/pack/{word}"),
+        });
+        let here = toml::Value::from(std::env::consts::OS);
+        let platforms = step.get("platforms").and_then(|p| p.as_array());
+        if platforms.is_none_or(|p| p.contains(&here)) {
+            steps.push(step["name"].as_str().unwrap().to_owned());
+            counted += usize::from(step.get("parser").is_some());
+        }
+    }
+    (programs, steps, counted)
+}
+
 #[tokio::test]
-async fn a_pack_of_each_area_gets_its_whole_verdict_without_a_checkout_or_compiler() {
-    for unit in ["kit", "contracts", "builder"] {
-        let files = files(unit);
-        let p = run(unit, files.keys().cloned().collect(), files).await;
+async fn the_recipe_of_each_area_runs_whole_without_a_checkout_or_compiler() {
+    for (unit, recipe) in AREAS {
+        // The fixtures start no hub, so the host needs no server for them.
+        let recipe = recipe.replace("tool:nats-server", "tool:sh");
+        let (programs, required, counted) = required(&recipe);
+        let mut files = BTreeMap::from([
+            (TESTS.to_owned(), recipe.into_bytes()),
+            (EXAMPLE.to_owned(), b"{\"id\":\"demo\"}\n".to_vec()),
+        ]);
+        files.extend(programs.into_iter().map(|path| (path, PROGRAM.into())));
+        let p = run(("hgl-ai", unit), files.keys().cloned().collect(), files).await;
         let verdicts = events(&p, "evt.tester.verdict");
         assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
         let verdict = &verdicts[0].body;
         assert_eq!(verdict["word"], "pass", "{verdict}");
         for (k, v) in [
             ("unit", unit),
-            ("repo", "demo"),
+            ("repo", "hgl-ai"),
             ("purpose", "gate"),
             ("kind", "release"),
             ("build", "20261219-090500-ab12cd"),
@@ -98,20 +149,19 @@ async fn a_pack_of_each_area_gets_its_whole_verdict_without_a_checkout_or_compil
             assert_eq!(verdict[k], v, "{k}");
         }
         assert_eq!(verdict["full"], true);
-        let steps = verdict["steps"].as_array().unwrap();
-        let steps: Vec<_> = steps.iter().map(|s| (&s["name"], &s["status"])).collect();
-        let pass = json!("pass");
-        let (one, two) = (json!("unit"), json!("contracts"));
-        assert_eq!(steps, [(&one, &pass), (&two, &pass)]);
-        assert_eq!(verdict["tests"]["passed"], 2);
+        // Each step of this platform, in the recipe's order, and none of another one.
+        let rows = verdict["steps"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["status"] == "pass"), "{verdict}");
+        let rows: Vec<_> = rows.iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert!(!rows.is_empty());
+        assert_eq!(rows, required);
+        assert_eq!(verdict["tests"]["passed"], counted, "{unit}");
         assert_eq!(verdict["tests"]["failed"], 0);
         // The counts were told while it ran.
         let progress = events(&p, "evt.tester.progress");
         let last = &progress.last().unwrap().body["fields"];
-        assert_eq!(
-            (&last[0]["value"], &last[2]["value"]),
-            (&json!(2), &json!(0))
-        );
+        assert_eq!(last[0]["value"], counted, "{unit}");
+        assert_eq!(last[2]["value"], 0, "{unit}");
         // Nobody asked for a gate, so nobody gets a note.
         assert!(events(&p, "note.test").is_empty());
     }
@@ -155,7 +205,7 @@ async fn an_invalid_or_incomplete_pack_never_passes() {
         if !listed {
             names.retain(|name| name != path);
         }
-        let p = run("kit", names, files).await;
+        let p = run(("demo", "kit"), names, files).await;
         let verdicts = events(&p, "evt.tester.verdict");
         let ended = events(&p, "evt.tester.not_run");
         if want == "fail" {

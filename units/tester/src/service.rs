@@ -942,6 +942,7 @@ impl Worker {
                 && self.lane.here.runs(&b),
             "different build"
         );
+        lane::check_version(r, &b)?;
         crate::asker::check_build(r, &b)?;
         self.lane.in_force(h, &b).await?;
         Ok(b)
@@ -963,6 +964,7 @@ impl Worker {
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
+        plan::same_plan(r, &b)?;
         plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
         ensure!(
@@ -1221,7 +1223,6 @@ impl Worker {
                 publish::mark(h, id, "freed").await?;
             }
         }
-        let r = in_force::recheck(h, r).await?;
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
         announce(h, r).await?;
         if prune {

@@ -191,11 +191,102 @@ async fn a_replaced_build_under_test_gives_its_asker_no_result() {
     }
 }
 
-/// The pass is saved, and the hub goes away before anybody is told.
+/// Builds A and B state the work of one maker, and A alone is replaced.
 #[tokio::test]
-async fn a_saved_pass_of_replaced_work_is_taken_back_before_it_is_sent() {
+async fn a_result_of_a_replaced_build_answers_for_no_other_build_of_the_same_work() {
+    const LATER: &str = "20261219-090502-ab12cd";
+    for late in [false, true] {
+        let e = Examples::new();
+        let manifest = UnitToml::load(&e.manifest()).unwrap();
+        let mut p = Player::new(&e.roots()).unwrap();
+        p.limit_reads(&manifest);
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        let first = reusing(&p, &built).await;
+        let later = another(&p, &first, LATER, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        deliver_build(&mut p, &mut service, &first).await;
+        w.drained().await;
+        assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
+        if late {
+            // B looks at A as it takes over the result, and A is replaced after that.
+            let read = p.hub.gate(&format!("get:doc.builder.build.{REUSING}"));
+            deliver_build(&mut p, &mut service, &later).await;
+            read.reached().await;
+            replace(&p, REUSING).await;
+            read.open();
+        } else {
+            replace(&p, REUSING).await;
+            deliver_build(&mut p, &mut service, &later).await;
+        }
+        w.drained().await;
+        let verdicts = events(&p, "evt.tester.verdict");
+        let ended = events(&p, "evt.tester.not_run");
+        if late {
+            assert_eq!((verdicts.len(), ended.len()), (1, 1));
+            let reason = ended[0].body["reason"].as_str().unwrap();
+            assert!(reason.contains("build replaced"), "{reason}");
+        } else {
+            // B is in force, so it is tested itself.
+            assert_eq!(verdicts.len(), 2, "{ended:?}");
+            assert_eq!(verdicts[1].body["build"], LATER);
+            assert_eq!(verdicts[1].body["status"], "pass");
+            assert!(verdicts[1].body["reused"].is_null());
+        }
+        let reads = if late { 2 } else { 4 };
+        assert_eq!(events(&p, "req.builder.artifact").len(), reads);
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_artifact_of_another_version_than_its_event_or_its_maker_is_not_run() {
+    let other = "d".repeat(40);
+    for (target, why) in [
+        (REUSING, "another version than its event"),
+        ("20261219-090500-ab12cd", "the work of another version"),
+    ] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (built, server) = pack(&p).await;
+        let from = built["body"]["id"].clone();
+        let artifact = another(&p, &built, REUSING, |b| {
+            b["purpose"] = "artifact".into();
+            b["base_sha"] = b["head"].clone();
+            b["version"] = b["head"].clone();
+            b["reused"] = json!({"from":from,"host":"host-a","how":"pass"});
+        })
+        .await;
+        change(&p, target, |b| b["version"] = other.clone().into()).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        deliver_build(&mut p, &mut service, &artifact).await;
+        w.drained().await;
+        check_no_result(&p, why);
+        assert!(events(&p, "req.builder.artifact").is_empty());
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}
+
+/// The pass is saved, and the hub goes away before all is told. What is lost is the end,
+/// the verdict, or the verdict with the note that the end was told.
+#[tokio::test]
+async fn a_saved_pass_of_replaced_work_ends_once_and_gives_no_verdict() {
     let name = format!("doc.tester.run.{GATE_RUN}");
-    for restart in [false, true] {
+    for (lost, restart) in [
+        ("end", false),
+        ("end", true),
+        ("verdict", false),
+        ("verdict", true),
+        ("mark", false),
+        ("mark", true),
+    ] {
         let e = Examples::new();
         let manifest = UnitToml::load(&e.manifest()).unwrap();
         let mut p = Player::new(&e.roots()).unwrap();
@@ -204,14 +295,24 @@ async fn a_saved_pass_of_replaced_work_is_taken_back_before_it_is_sent() {
         let (built, server) = pack(&p).await;
         let h = p.connect("tester");
         let (mut w, mut service) = start(&p, &e, dir.path()).await;
-        // The start is sent. Both sends of the end in the job fail.
-        p.hub.cut("evt.tester.run", 1);
-        p.hub.cut("evt.tester.run", 0);
+        // Both tries of the job fail. The first event of the run is its start.
+        let (kind, sent) = match lost {
+            "end" => ("evt.tester.run", 1),
+            _ => ("evt.tester.verdict", 0),
+        };
+        p.hub.cut(kind, sent);
+        p.hub.cut(kind, 0);
         deliver_build(&mut p, &mut service, &built).await;
         w.drained().await;
-        let saved = h.doc_get(&name).await.unwrap().unwrap().value;
-        assert_eq!(saved["status"], "pass", "{saved}");
-        assert_ne!(saved["published"], true);
+        let mut saved = h.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(saved.value["status"], "pass", "{}", saved.value);
+        assert_eq!(saved.value["sent_end"] == true, lost != "end");
+        if lost == "mark" {
+            saved.value.as_object_mut().unwrap().remove("sent_end");
+            h.doc_update(&name, saved.value, saved.revision)
+                .await
+                .unwrap();
+        }
         replace(&p, built["body"]["id"].as_str().unwrap()).await;
         if restart {
             service.stop().await.unwrap();
@@ -222,12 +323,51 @@ async fn a_saved_pass_of_replaced_work_is_taken_back_before_it_is_sent() {
         }
         let mut run = h.doc_watch(&name).await.unwrap();
         let ended = until(&mut run, |r| r["published"] == true).await;
-        assert_eq!(ended["status"], "not-run", "{ended}");
-        check_no_result(&p, "build replaced");
+        assert_eq!(ended["status"], "pass", "{ended}");
+        let reason = ended["reason"].as_str().unwrap();
+        assert!(reason.starts_with("withheld: build replaced"), "{reason}");
+        assert!(events(&p, "evt.tester.verdict").is_empty(), "{lost}");
+        assert!(events(&p, "evt.tester.not_run").is_empty(), "{lost}");
+        let mut ends = events(&p, "evt.tester.run");
+        ends.retain(|m| m.body["event"] == "ended");
+        assert_eq!(ends.len(), 1, "{lost}");
         service.stop().await.unwrap();
         w.shutdown().await;
         server.abort();
         let errors = p.check_published(&manifest);
         assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// The tester stopped after the verdict of a Ready, with the note to its worker owed.
+#[tokio::test]
+async fn a_note_still_owed_for_replaced_work_is_withheld_after_a_restart() {
+    for replaced in [false, true] {
+        let e = Examples::new();
+        let p = Player::new(&e.roots()).unwrap();
+        let h = p.connect("tester");
+        let mut run = fixture(&p, "doc.tester.run.v2", "ready-worker.json");
+        run["host"] = "test-a".into();
+        for flag in ["sent_start", "sent_end", "sent_verdict"] {
+            run[flag] = true.into();
+        }
+        let mut build = fixture(&p, "doc.builder.build.v2", "gate-pass-replaced.json");
+        build["id"] = run["build"].clone();
+        if !replaced {
+            build.as_object_mut().unwrap().remove("replaced");
+        }
+        let name = format!("doc.builder.build.{}", run["build"].as_str().unwrap());
+        p.connect("builder").doc_create(&name, build).await.unwrap();
+        let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+        h.doc_create(&name, run).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.shutdown().await;
+        assert_eq!(events(&p, "note.test").len(), usize::from(!replaced));
+        assert!(events(&p, "evt.tester.not_run").is_empty());
+        let run = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(run["published"], true, "{run}");
+        assert_eq!(run["status"], "pass", "{run}");
     }
 }

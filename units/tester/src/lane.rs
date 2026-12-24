@@ -209,6 +209,15 @@ pub(crate) fn replaced(b: &Value) -> Option<String> {
     })
 }
 
+/// An artifact or a release build is of one version. An older tester did not save it.
+pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
+    ensure!(
+        r["version"].is_null() || r["version"] == b["version"],
+        "build is of another version than its event says"
+    );
+    Ok(())
+}
+
 /// Reads the artifacts of one build, one piece after the other.
 struct Pieces<'a> {
     hub: &'a dyn Hub,
@@ -557,6 +566,13 @@ impl Lane {
                 .all(|k| maker[k] == b[k]),
             "build reuses the work of another unit or platform"
         );
+        // A gate has no version, and an artifact can state its work.
+        ensure!(
+            maker["version"].is_null()
+                || b["version"].is_null()
+                || maker["version"] == b["version"],
+            "build reuses the work of another version"
+        );
         match replaced(&maker) {
             Some(why) => bail!(why),
             None => Ok(()),
@@ -826,6 +842,7 @@ impl Lane {
         );
         // The steps and the result follow this read, not the one before admission.
         // So what that one was held to holds for this one, before anything is fetched.
+        check_version(r, &b)?;
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
