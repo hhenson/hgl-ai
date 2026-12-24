@@ -5,12 +5,8 @@ use crate::asker::{self, Asker};
 use hgl_ai_kit::hub::Seat;
 
 fn change(r: &Value, asker: Option<&Asker>) -> About {
-    // A saved request is evidence of its task even without the copied about.
-    let about = match &r["about"] {
-        Value::Null => &r["asked"]["request"]["env"]["about"],
-        about => about,
-    };
-    let mut a: About = serde_json::from_value(about.clone()).unwrap_or_default();
+    let about = lane::about(r).clone();
+    let mut a: About = serde_json::from_value(about).unwrap_or_default();
     a.repo = Some(r["repo"].as_str().unwrap_or_default().into());
     // Shared work is on no task: the issue that its build or request names
     // would put the run on that issue (`repo`, `head` and `ask` still match
@@ -127,6 +123,17 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "published",
     ] {
         body.as_object_mut().unwrap().remove(k);
+    }
+    // `asked` goes, and a record can name the seat there alone. A reader matches
+    // a result to its ask by both.
+    if let Some(asker) = &asker {
+        let body = body.as_object_mut().unwrap();
+        body.remove("notify");
+        body.remove("notify_parts");
+        match &asker.seat {
+            Seat::Control { name } => body.insert("notify".into(), json!(name)),
+            parts => body.insert("notify_parts".into(), json!(parts)),
+        };
     }
     let about = change(r, asker.as_ref());
     // A run that did not run ends in evt.tester.not_run alone.

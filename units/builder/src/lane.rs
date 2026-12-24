@@ -2,6 +2,7 @@
 //! publication. A tree is taken through its command, never a second clone.
 mod checks;
 pub(crate) mod compare;
+mod faults;
 mod files;
 mod placement;
 mod reviewed;
@@ -21,6 +22,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 pub use checks::Landed;
+pub(crate) use faults::Met;
 pub use reviewed::Reviewed;
 pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
@@ -135,6 +137,9 @@ pub struct Lane {
 
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().with_context(|| format!("missing {key}"))
+}
+fn not_free(e: crate::exec::HostError) -> anyhow::Error {
+    anyhow::anyhow!("the checkout is not free: {}", e.into_reason())
 }
 fn clean(p: &Path) -> bool {
     !p.is_absolute()
@@ -352,6 +357,7 @@ impl Lane {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .with_waits(cfg.waits.clone())
+                .on_host(&cfg.host)
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
@@ -620,9 +626,7 @@ impl Lane {
                 {
                     others.push(service.to_str().context("invalid root")?.into());
                 }
-                self.exec
-                    .settle_outside(&others)
-                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+                self.exec.settle_outside(&others).map_err(not_free)?;
             }
         }
         self.tree(cmd, &[], Some(request))
@@ -657,9 +661,7 @@ impl Lane {
     }
 
     fn settle(&self, dir: &str) -> Result<()> {
-        self.exec
-            .settle(Some(dir))
-            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+        self.exec.settle(Some(dir)).map_err(not_free)
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
@@ -1082,9 +1084,9 @@ impl Lane {
         }
         let mut known = None;
         if let Some(judge) = judge {
-            env.push((driver::known::CHECKS_ENV.into(), judge.path));
+            env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             add_checks(&mut recipe, purpose, main)?;
-            known = self.known_main(&ws, main, &tree, judge.name)?.map(Arc::new);
+            known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
         if let Some(only) = &mut only {
@@ -1275,6 +1277,7 @@ impl Lane {
                 progress(&running(&summary));
             }
         }
+        self.save_met(job)?;
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;
         Ok(summary)
     }

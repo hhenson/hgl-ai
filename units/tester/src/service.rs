@@ -950,7 +950,7 @@ impl Worker {
         );
         crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
-        if let Some(why) = replaced::why(h.as_ref(), r).await? {
+        if let Some(why) = replaced::why(h.as_ref(), r, &b).await? {
             bail!(why);
         }
         // Before admission, so that no reused verdict answers for a bad plan.

@@ -252,9 +252,7 @@ async fn a_build_that_both_are_given_is_tested_once_by_the_host_that_can() {
     for (other, a_first) in others().iter().flat_map(|o| [(o, true), (o, false)]) {
         let mut f = Fleet::new().await;
         let sites = f.sites(other);
-        let name = f.built["body"]["id"].as_str().unwrap();
-        // Only a run reads the build of an event that no seat asked for.
-        let running = f.p.hub.gate(&format!("get:doc.builder.build.{name}"));
+        let running = hold_run(&f.p, &f.built);
         let place = f.p.give_raw(BUILT, &f.built).unwrap();
         let order = if a_first { [0, 1] } else { [1, 0] };
         let mut services = Vec::new();

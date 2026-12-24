@@ -401,6 +401,7 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
             originals: &[&g.built, &g.verdict],
             after: 0,
             asked: &Default::default(),
+            past: None,
         };
         let hub = g.hub().await.connect("lander");
         match gate.state(&hub, "linux-x86_64").await.unwrap() {
@@ -410,6 +411,7 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
                 assert_eq!(request.body["full"], false);
                 assert!(accepts("req.builder.run.v2", &request.body));
             }
+            State::Unheard(request) => panic!("{:?}", request.id),
             State::Held(id) | State::Building(id) | State::Testing(id) => panic!("{id}"),
         }
         // A record that the hub does not give refutes no pass (hgl-ai#3325).

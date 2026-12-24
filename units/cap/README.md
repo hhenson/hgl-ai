@@ -9,7 +9,7 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--sockets DIR] -- CMD...
+    [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
 ```
 
 `cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
@@ -17,9 +17,9 @@ A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
-With no profile and no directory the run is unsandboxed.
+With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
-`build`, `test`, `fetch` and `source`. Directories alone select `seat`.
+`build`, `test`, `fetch` and `source`. Directories or `--terminal` alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
@@ -89,13 +89,33 @@ are made the same way, unchecked. In such a run:
 - `sendmsg` and `sendmmsg` are refused on every socket, since their address is out of
   the filter's reach. The C library's resolver uses `sendmmsg`: names outside
   `/etc/hosts` may not resolve.
-- 32-bit programs still have no named socket.
+- 32-bit programs still have no named socket, and `bind`, `connect` and `sendto` are
+  refused to them on every socket, network ones included: cap serves native calls only.
+- `SO_PASSCRED` and `SO_PASSPIDFD` can be turned on only for a Unix socket that has a
+  name. For an unnamed one the kernel would pick an abstract name.
 - `getsockname` of a bound socket gives the last part of its path, and the peer of a
   connection sees cap's process number.
 - A cap inside it can start no run that asks.
+- A call that waits, such as a `connect` to a full listener, holds a thread of cap and up
+  to the socket's send buffer, outside the run's memory limit. `socket_calls` (128) in
+  `[cap]` of the host file is how many cap holds at once. One more fails with `EAGAIN`,
+  and the `text` of the result gives the count of such calls and the value in force. The
+  file is read at the start and again whenever the known limit is reached, so a lower
+  value holds in a running run only from then on. A bad value keeps the last good one.
+
+The flag needs Linux 6.9. On an older kernel the command does not start.
 
 The directory should be new and the run's own: a socket that another process put there
 can be reached. A move within the run's writable directories can bring one there too.
+
+`--terminal` lets a sandboxed run on Linux open a pseudo-terminal, as a debugger does for
+the program it starts (hgl-ai#3633). It grants reading and writing `/dev/ptmx` and what is
+below `/dev/pts`, without listing it, and not `/dev/tty`. Landlock cannot limit this to the
+run's own terminal: **the run reaches every terminal of its account**, and can read what is
+typed there and write to it. So nobody should log in as the tester's account while such a
+step runs. Other accounts' terminals stay closed by their file mode. `source` and `fetch`
+refuse the flag. On macOS it adds no terminal rights, since the other profiles have them
+already. Alone it selects the `seat` sandbox there too.
 
 On Linux a seat's explicit `--host-file` is the one host file granted, and the
 child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same

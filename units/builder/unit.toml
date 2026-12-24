@@ -2,9 +2,10 @@ name = "builder"
 job = "Builds one tree and says whether it built."
 platforms = ["linux-x86_64", "macos-arm64"]
 provides = [
-  "req.builder.run.v2", "req.builder.again.v2", "override.builder.v2", "req.builder.log.v1",
+  "req.builder.run.v2", "req.builder.again.v2", "override.builder.v2", "override.builder.v3",
+  "req.builder.log.v1",
   "req.builder.artifact.v1", "evt.builder.progress.v1", "evt.builder.built.v1", "evt.builder.built.v2",
-  "evt.builder.not_run.v1", "doc.builder.build.v2", "note.build.v1",
+  "evt.builder.not_run.v1", "evt.builder.fault.v1", "doc.builder.build.v2", "note.build.v1",
   "file.builder.recipe.v1", "build-log.v1",
 ]
 consumes = [

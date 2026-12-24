@@ -29,7 +29,7 @@ pub(super) fn late_doc(host: &str) -> String {
     format!("doc.builder.late.{host}")
 }
 
-fn owner_doc(host: &str) -> String {
+pub(super) fn owner_doc(host: &str) -> String {
     format!("doc.builder.owner.{host}")
 }
 
@@ -508,6 +508,7 @@ impl Worker {
                 result = joins => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
+                () = worker.tell_faults(h.as_ref()) => unreachable!("faults are told for ever"),
                 () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }
         }))

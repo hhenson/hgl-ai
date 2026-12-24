@@ -25,32 +25,35 @@ fn gate(r: &Value) -> Option<[&Value; 5]> {
 /// The document of the newest build of the gate of `r`, and when the build of `r` was
 /// asked for. Builders can finish in another order than they were asked, so that time
 /// decides. It is by the sender's clock, so each sender has a document of its own.
-async fn asked(h: &dyn Hub, r: &Value) -> Result<Option<(String, String)>> {
-    let Some(gate) = gate(r) else {
-        return Ok(None);
-    };
-    let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
-    let Some(d) = h.doc_get(&name).await? else {
-        return Ok(None);
-    };
-    let env = &d.value["asked"]["request"]["env"];
-    let (Some(by), Some(at)) = (env["sender"].as_str(), env["time"].as_str()) else {
-        return Ok(None);
-    };
+/// `build` is the builder's record of it.
+fn asked<'a>(r: &Value, build: &'a Value) -> Option<(String, &'a str)> {
+    let gate = gate(r)?;
+    let env = &build["asked"]["request"]["env"];
+    let (by, at) = (env["sender"].as_str()?, env["time"].as_str()?);
     let slot = hex::encode(Sha256::digest(json!([by, gate]).to_string()));
-    Ok(Some((format!("doc.tester.gate.{slot}"), at.into())))
+    Some((format!("doc.tester.gate.{slot}"), at))
+}
+
+/// The builder's record of the build of `r`, or null without one.
+async fn record(h: &dyn Hub, r: &Value) -> Result<Value> {
+    let name = format!("{}{}", lane::BUILDS, field(r, "build")?);
+    Ok(h.doc_get(&name).await?.map_or(Value::Null, |d| d.value))
 }
 
 /// The build of `r` has passed. Keep it if it is the newest of its gate.
 pub(super) async fn note(h: &dyn Hub, r: &Value) -> Result<()> {
-    let Some((name, at)) = asked(h, r).await? else {
+    if gate(r).is_none() {
+        return Ok(());
+    }
+    let build = record(h, r).await?;
+    let Some((name, at)) = asked(r, &build) else {
         return Ok(());
     };
     let newest = json!({"build":r["build"],"at":at});
     loop {
         let written = match h.doc_get(&name).await? {
             None => h.doc_create(&name, newest.clone()).await,
-            Some(d) if d.value["at"].as_str() >= Some(at.as_str()) => return Ok(()),
+            Some(d) if d.value["at"].as_str() >= Some(at) => return Ok(()),
             Some(d) => h.doc_update(&name, newest.clone(), d.revision).await,
         };
         match written {
@@ -61,14 +64,14 @@ pub(super) async fn note(h: &dyn Hub, r: &Value) -> Result<()> {
     }
 }
 
-/// Why the run `r` is not to begin, if a newer build of its gate has passed. If both were
-/// asked for at the same time, both are tested.
-pub(super) async fn why(h: &dyn Hub, r: &Value) -> Result<Option<String>> {
-    let Some((name, at)) = asked(h, r).await? else {
+/// Why the run `r` is not to begin, if a newer build of its gate has passed. `build` is the
+/// builder's record of its own. If both were asked for at the same time, both are tested.
+pub(super) async fn why(h: &dyn Hub, r: &Value, build: &Value) -> Result<Option<String>> {
+    let Some((name, at)) = asked(r, build) else {
         return Ok(None);
     };
     let newest = h.doc_get(&name).await?;
-    let newer = newest.filter(|d| d.value["at"].as_str() > Some(at.as_str()));
+    let newer = newest.filter(|d| d.value["at"].as_str() > Some(at));
     let by = newer.as_ref().and_then(|d| d.value["build"].as_str());
     Ok(by.map(|by| format!("replaced: build {by} of the same pull request is newer")))
 }
@@ -107,7 +110,7 @@ impl Worker {
             if old["status"] == "queued"
                 && self.owns(&old)
                 && gate(&old) == Some(slot)
-                && let Some(why) = why(h, &old).await?
+                && let Some(why) = why(h, &old, &record(h, &old).await?).await?
             {
                 self.drop_queued(h, &id, &why).await?;
             }
@@ -189,10 +192,13 @@ mod tests {
         note(h.as_ref(), &new).await.unwrap();
         // The older event again does not take its place.
         note(h.as_ref(), &old).await.unwrap();
-        assert!(why(h.as_ref(), &new).await.unwrap().is_none());
+        let build = record(h.as_ref(), &new).await.unwrap();
+        assert!(why(h.as_ref(), &new, &build).await.unwrap().is_none());
         let mut by_hand = old.clone();
         by_hand["retry_of"] = OLD.into();
-        assert!(why(h.as_ref(), &by_hand).await.unwrap().is_none());
+        let build = record(h.as_ref(), &old).await.unwrap();
+        assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
+        assert!(why(h.as_ref(), &by_hand, &build).await.unwrap().is_none());
 
         let w = worker(dir.path());
         w.start(h.clone()).await.unwrap();
