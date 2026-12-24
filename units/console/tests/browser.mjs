@@ -34,8 +34,9 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 // As src/web.rs has it: the page must do with it.
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives. */
-async function serve(web, session, past) {
+/** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives.
+ *  `find` answers a search: it gives a status and a body, or a promise of them. */
+async function serve(web, session, past, find) {
   const streams = new Set();
   const [posted, answers] = [[], []];
   const server = createServer((request, response) => {
@@ -55,6 +56,16 @@ async function serve(web, session, past) {
     if (path === "/auth/signout") {
       session = { sign_in: true };
       response.end("{}");
+      return;
+    }
+    if (path === "/api/find") {
+      let body = "";
+      request.on("data", (more) => { body += more; });
+      request.on("end", async () => {
+        const [status, said] = await find(JSON.parse(body));
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(said));
+      });
       return;
     }
     // Unit owner has it and has not recorded it, as src/answer.rs tells that.
@@ -174,9 +185,10 @@ export function start(program) {
 }
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
- *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line. */
-export async function open(chrome, web, { session = { sign_in: false }, past = {}, ...settings } = {}) {
-  const site = await serve(web, session, past);
+ *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line;
+ *  `find`: what answers a search. */
+export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, past, find);
   try {
     return await show(chrome, site, settings);
   } catch (e) {

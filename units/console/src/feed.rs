@@ -55,6 +55,9 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
+/// Who gave an answer or said a message: the name of a login.
+pub(crate) const LOGIN: &[&str] = &["user", "handle"];
+
 /// Where the services of each unit say that they run.
 const ALIVE: &[&str] = include!(concat!(env!("OUT_DIR"), "/alive.rs"));
 
@@ -125,7 +128,7 @@ const SOURCES: [Source; 11] = [
     // Its questions, and the answers with what came of them.
     // Not who gave them: reading needs no sign-in, and that is the name of a login.
     Source {
-        without: &["user", "handle"],
+        without: LOGIN,
         ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
     },
     all(
@@ -206,7 +209,7 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
     out
 }
 
-fn leave_out(v: &mut Value, names: &[&str]) {
+pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     match v {
         Value::Object(m) => {
             m.retain(|name, _| !names.contains(&name.as_str()));
@@ -217,7 +220,7 @@ fn leave_out(v: &mut Value, names: &[&str]) {
     }
 }
 
-fn mask(v: &mut Value) {
+pub(crate) fn mask(v: &mut Value) {
     match v {
         Value::Object(m) => m.values_mut().for_each(mask),
         Value::Array(a) => a.iter_mut().for_each(mask),
@@ -274,6 +277,11 @@ impl Default for Feed {
 impl Feed {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A document as the pages have it, with secrets masked.
+    pub(crate) fn doc(&self, name: &str) -> Option<Value> {
+        self.state().docs.get(name)?.value.clone()
     }
 
     pub fn changes(&self) -> watch::Receiver<u64> {
