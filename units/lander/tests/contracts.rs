@@ -1270,10 +1270,23 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
     let held = writes.filter_map(|w| Some(w.value["fences"].as_array()?.len()));
     assert!(held.max().unwrap() <= 2);
+    let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
+    let held = writes.filter_map(|w| Some(w.value["drops"].as_array()?.len()));
+    assert!(held.max().unwrap() <= 2);
     // One more write moves the last of them.
     journal.enqueue(&ask(90, "more", 51, "a"), intake()).await?;
     assert!(journal.release().await?);
     let mut journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    // Each drop still has its own answer.
+    for seq in 1..=drops.len() {
+        let by = format!("drop-{seq}");
+        let (ask, action) = journal.drop_ask(&by, &json!({}), &evt).await?.unwrap();
+        assert_eq!(ask.request, format!("ask-{seq}"));
+        assert_eq!(action, Withdrawal::Removed);
+        let read = Journal::dropped(h.as_ref(), "hgl-ai", &by).await?;
+        assert_eq!(read, Some((ask, Value::Null)));
+    }
+    assert_eq!(journal.drop_ask("drop-0", &json!({}), &evt).await?, None);
     for (n, after) in drops.into_iter().skip(1) {
         assert_eq!(
             journal.dropped_at(50, 50, &head(n), made).await?,
