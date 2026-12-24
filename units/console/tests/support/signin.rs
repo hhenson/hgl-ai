@@ -359,11 +359,6 @@ jwks_url = "{base}/keys/google"
 
     /// Serve the console on loopback; returns its base URL.
     pub async fn serve(&self) -> String {
-        self.serve_on(&MemoryHub::scripted().0).await
-    }
-
-    /// [`Self::serve`], with the console on `hub`.
-    pub async fn serve_on(&self, hub: &MemoryHub) -> String {
         let live = Arc::new(Live::at(self.file.clone()));
         assert!(
             !live.check().detail.contains("; in force"),
@@ -375,7 +370,7 @@ jwks_url = "{base}/keys/google"
         let app = Arc::new(App {
             address,
             feed: Arc::new(Feed::default()),
-            hub: Arc::new(hub.connect("console")) as Arc<dyn Hub>,
+            hub: Arc::new(MemoryHub::scripted().0.connect("console")) as Arc<dyn Hub>,
             auth: Arc::new(Auth::new(live.clone(), Arc::new(UtcClock)).unwrap()),
             live,
         });

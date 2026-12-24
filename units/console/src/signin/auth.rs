@@ -304,6 +304,15 @@ impl Auth {
         self.member(user)?.handle
     }
 
+    /// The user in a record that is read without a sign-in: `console:<uuid>`, by the random
+    /// id that their passkeys are registered under. It gives no email away, stays when the
+    /// settings change the handle, and is never another user's.
+    pub fn id_of(&self, user: &str) -> Option<String> {
+        let store = self.files().ok()?.store().ok()?;
+        let known = store.users.iter().find(|u| u.user == user)?;
+        Some(format!("console:{}", known.uuid))
+    }
+
     /// The user as the page's header shows them: the handle only, never the email;
     /// `signed in` without a handle.
     pub fn handle_only(&self, user: &str) -> String {

@@ -194,11 +194,15 @@ it. The card then shows the record.
   none of them; or the owner's own words. A note can go with the first two. An answer is
   final, so choosing and sending are two steps.
 - **Under the handle, never the email,** since the record is read without a sign-in. A user
-  without a handle cannot answer.
+  without a handle cannot answer. Beside it, `user` is `console:<uuid>`: the random id of the
+  user in `passkeys.json`. It stays when the host file gives the handle to somebody else.
 - **Once:** unit owner takes one answer to an open question. Each try is a request of its
   own, so one that got no reply within `answer_seconds` is safe to send again.
+- **Recorded** is only what unit owner replied `done` to. After `accepted` it has the answer
+  and can still refuse it, and the card says so.
 - **A failure stays on the card** with its reason, and what was written stays in the tab, also
-  over a sign-in.
+  over a sign-in. The button "Sign out" deletes it. An answer that the hub's largest message
+  (1 MiB) does not hold is not sent, and the card says that.
 - **The right to send it** is in the contracts, but a session speaks for the owner. So
   `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
   has found that all of these hold (hgl-ai#3931):

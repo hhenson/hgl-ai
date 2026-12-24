@@ -43,6 +43,17 @@ async function serve(web, session) {
       response.end(JSON.stringify(session));
       return;
     }
+    if (path === "/auth/signout") {
+      session = { sign_in: true };
+      response.end("{}");
+      return;
+    }
+    // Unit owner has it and has not recorded it, as src/answer.rs tells that.
+    if (/^\/api\/threads\/[^/]+\/answer$/.test(path)) {
+      response.writeHead(202, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "It is not recorded yet" }));
+      return;
+    }
     const name = path === "/" ? "index.html" : path.slice(1);
     if (!/^[a-z]+\.(html|css|js)$/.test(name)) return response.writeHead(404).end();
     response.writeHead(200, { "Content-Type": KINDS[name.split(".")[1]], "Content-Security-Policy": POLICY });
