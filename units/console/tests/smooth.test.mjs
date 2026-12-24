@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, question, update, whole } from "./burst.mjs";
+import { burst, proposal, question, update, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -228,6 +228,30 @@ test("what was written stays while an answer is not recorded, and goes with a si
   await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
   await page.run(() => until(() => !document.getElementById("send-q-1")));
   assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
+});
+
+test("a card is tapped once, and says on its own element what came of it", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(question("q-1", 9), proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  await page.run(() => {
+    window.card = document.querySelector('[data-row="c-1/p1"]');
+    const yes = card.querySelector('[data-tap="accept"]');
+    yes.click();
+    yes.click();
+  });
+  await page.run(() => until(() => card.textContent.includes("Your tap is recorded")));
+  assert.deepEqual(page.taps, [{ path: "/api/threads/c-1/proposals/p1/accept", said: { seen: { sentence: "Work on eight tasks at once.", shows: { key: "tasks_in_hand", now: 6, then: 8 } } } }]);
+  page.say(update(proposal("c-1", 5, { state: "done", by: "tap", ended_at: update().now })));
+  await page.run(() => until(() => card.textContent.includes("Done after your tap")));
+  assert.deepEqual(await page.run(() => [card.isConnected, [...card.querySelectorAll("button")].map((b) => b.textContent)]), [true, ["Take it back"]]);
+});
+
+test("a reader without a sign-in sees the card and no button", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 });
+  page.say(update(proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-row="c-1/p1"]')));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("main button").length, document.querySelector(".shows").textContent]), [0, "Keytasks_in_handNow6Then8"]);
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {

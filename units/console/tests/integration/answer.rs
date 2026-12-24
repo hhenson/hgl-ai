@@ -47,4 +47,31 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
     owner.answer(ask, reply).await.unwrap();
     given.ack().await.unwrap();
     assert_eq!(post.await.status(), 200);
+
+    // A tap goes the same way, in the version that has the session.
+    let (_, thread) = super::examples("doc.owner.thread.v1")
+        .find(|(name, _)| name == "with-proposals")
+        .unwrap();
+    let id = thread["id"].as_str().unwrap();
+    owner
+        .doc_create(&format!("doc.owner.thread.{id}"), thread.clone())
+        .await
+        .unwrap();
+    let card = (thread["proposals"].as_array().unwrap().iter())
+        .find(|p| p["state"] == "waiting")
+        .unwrap();
+    let proposal = card["id"].as_str().unwrap();
+    let path = format!("/api/threads/{id}/proposals/{proposal}/accept");
+    let said = json!({ "seen": { "sentence": card["sentence"], "shows": card["shows"] } });
+    let mut post = std::pin::pin!(b.post_json(&path, &said));
+    let given = tokio::select! {
+        r = &mut post => panic!("nothing was asked: {:?}", r.text().await),
+        given = asked.next() => given.unwrap().unwrap(),
+    };
+    let ask = given.message.as_ref().unwrap();
+    assert_eq!((ask.env.v, &ask.body["type"]), (2, &json!("accept")));
+    let reply = json!({ "id": ask.env.id, "state": "done", "value": { "id": id } });
+    owner.answer(ask, reply).await.unwrap();
+    given.ack().await.unwrap();
+    assert_eq!(post.await.status(), 200);
 }

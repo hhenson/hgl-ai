@@ -457,6 +457,142 @@ export function found(rows, words) {
   });
 }
 
+// ---- Proposals ------------------------------------------------------------------------
+
+const DAY = 86_400_000;
+
+const ACTS = {
+  task: "Task", pass: "Question passed on", decision: "Decision", priority: "Priority", rule: "Rule", way: "Way of working",
+  again: "Build or test again", end_run: "End of a run", land: "Landing", deploy: "Deploy",
+};
+
+/** A value of a rule as text: `block` where it has parts. */
+const value = (v) =>
+  v === null || v === undefined ? { says: "not set" } : typeof v === "object" ? { says: JSON.stringify(v, null, 2), block: true } : { says: String(v), code: true };
+
+/** What stands under the sentence of a proposal: what unit owner read itself, and what the
+ *  request names. Each has its name and what it `says`. */
+function facts(p, t, docs, status) {
+  const [shows, body] = [p.shows ?? {}, p.request?.body ?? {}];
+  const out = [];
+  const add = (name, says, more) => { if (says) out.push({ name, says: String(says), ...more }); };
+  const over = p.state === "done";
+  const change = (now, then) => out.push({ name: over ? "Before" : "Now", ...now }, { name: over ? "After" : "Then", ...then });
+  const issue = (name) => {
+    if (body.repo && body.number) add(name, `${body.repo}#${body.number}`, { url: link(status.issue_url, body.repo, body.number) });
+  };
+  if (p.act === "rule" || p.act === "way") {
+    add("Key", shows.key ?? body.key, { code: true });
+    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+  } else if (p.act === "deploy") {
+    add("Unit", shows.unit ?? body.unit);
+    if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+  } else if (p.act === "land") {
+    const { repo, pr, head } = { ...p.request?.about, ...shows };
+    if (repo && pr) add("Pull request", `${repo}#${pr}`, { url: link(status.pr_url, repo, pr) });
+    add("Title", shows.title);
+    add("Commit", head?.slice(0, 10), { code: true });
+  } else if (p.act === "task") {
+    issue("Added to");
+    if (!body.number) add("In", body.repo);
+    add("Title", shows.title);
+    add("Text", shows.text, { long: true });
+  } else if (p.act === "priority") {
+    issue("Task");
+    add("Title", shows.title || sentence(titled(docs, `${body.repo}.${body.number}`)).says);
+    const has = (first) => ({ says: first ? "has priority" : "no priority" });
+    if (typeof shows.now === "boolean") change(has(shows.now), has(body.op === "add_label"));
+  } else if (p.act === "pass") {
+    add("To", p.to);
+    add("Your words", t.messages?.find((m) => m.id === p.message)?.body, { long: true });
+  } else if (p.act === "decision") {
+    add("Recorded", p.line);
+    const [repo, n] = (p.issue ?? "").split("#");
+    add("About", p.issue, { url: link(status.issue_url, repo, n) });
+    if (p.instead_of) add("Replaces", "an earlier decision");
+  } else add("Of", body.id ?? body.turn, { code: true });
+  return out;
+}
+
+/** What became of a proposal, as its record says it, with a link to what was changed. */
+function outcome(p, t, status) {
+  const at = time(p.ended_at);
+  if (p.state === "done") {
+    const did = t.changes?.find((c) => c.id === p.change);
+    const url = did?.pr ? link(status.pr_url, did.repo, did.pr) : did?.issue ? link(status.issue_url, did.repo, did.issue) : null;
+    const taken = p.taken_by ? `, taken by ${p.taken_by}` : "";
+    return { says: `✓ Done${taken}`, at, did: did ? { says: did.what, url } : null };
+  }
+  if (p.state === "refused") return { says: `✕ Refused: ${p.reason ?? "no reason is stated"}`, at, bad: true };
+  if (p.state === "declined") return { says: "Left as it is", at };
+  if (p.state === "replaced") return { says: "Not done: a newer proposal took its place", at };
+  if (p.state === "closed") return { says: "Not done: its conversation was closed", at };
+  return null;
+}
+
+const ofPowers = (key) => key === "powers" || Boolean(key?.startsWith("powers."));
+
+/**
+ * The proposals of every thread: those that wait for the owner's tap, the oldest first; those
+ * on their way; and those that ended within a day, the newest first.
+ */
+export function proposals(docs, status, now) {
+  const rows = under(docs, ASKED).flatMap(([, t]) => (t.proposals ?? []).map((p) => {
+    const key = p.request?.body?.key ?? p.shows?.key;
+    return {
+      row: `${t.id}/${p.id}`,
+      thread: t.id,
+      id: p.id,
+      state: p.state,
+      act: ACTS[p.act] ?? p.act,
+      sentence: p.sentence,
+      // What a tap says that the card had.
+      saw: { sentence: p.sentence, shows: p.shows ?? null },
+      // Without a note it began with a button of the owner's own.
+      deputy: Boolean(p.note),
+      by: p.by ?? "",
+      since: p.at,
+      at: time(p.at),
+      ended: time(p.ended_at),
+      facts: facts(p, t, docs, status),
+      became: outcome(p, t, status),
+      // It changes what the deputy may do.
+      touch: ofPowers(key),
+      rule: p.act === "rule" || p.act === "way" ? key : null,
+      had: p.shows !== undefined && "key" in p.shows && "now" in p.shows,
+    };
+  }));
+  // Only the last change of a key is taken back: before an older one it had another value.
+  const last = new Map();
+  for (const r of rows) {
+    const place = r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : null;
+    if (r.rule && place !== null && place >= (last.get(r.rule)?.place ?? -Infinity)) last.set(r.rule, { place, row: r.row });
+  }
+  for (const r of rows) r.back = r.state === "done" && r.had && last.get(r.rule)?.row === r.row;
+  const old = (a, b) => a.at - b.at || text(a.row, b.row);
+  return {
+    open: rows.filter((r) => r.state === "waiting").sort(old),
+    doing: rows.filter((r) => r.state === "doing").sort(old),
+    over: rows.filter((r) => r.became && now - (r.ended ?? r.at) < DAY).sort((a, b) => (b.ended ?? b.at) - (a.ended ?? a.at) || text(a.row, b.row)),
+  };
+}
+
+const PARTS = {
+  key: "the key", now: "its value now", then: "its value then", repo: "the repository", pr: "the pull request",
+  head: "the commit", unit: "the unit", title: "the title", text: "the text",
+};
+
+/** What a card says otherwise than when it had `saw`, each in a line. */
+export function differs(saw, { saw: has }) {
+  const out = [];
+  const short = (v) => { const { says } = value(v); return says.length > 80 ? `${says.slice(0, 80)}…` : says; };
+  const look = (name, was, is) => { if (JSON.stringify(was) !== JSON.stringify(is)) out.push(`${name} was ${short(was)}, and is ${short(is)}`); };
+  look("the sentence", saw.sentence, has.sentence);
+  const [was, is] = [saw.shows ?? {}, has.shows ?? {}];
+  for (const part of new Set([...Object.keys(was), ...Object.keys(is)])) look(PARTS[part] ?? part, was[part], is[part]);
+  return out;
+}
+
 // ---- For a person ---------------------------------------------------------------------
 
 /** The accounts whose sign-in ran out, as the coordinator states it, with what to do. */
@@ -467,13 +603,13 @@ const signIns = (docs) =>
     .sort((a, b) => text(a.name, b.name));
 
 /**
- * What a person can act on now: the open questions, the sign-ins that ran out, and the tasks
- * of `active` that stopped for a person. One that waits for an answer is told by its question.
+ * What a person can act on now: the open questions, the `cards` that wait for a tap, the
+ * sign-ins that ran out, and the tasks of `active` that stopped for a person. One that waits for an answer is told by its question.
  * Beside them `blocked`, the tasks of which nobody knows here whether they need a person.
  */
-export function forPerson(docs, active, open) {
+export function forPerson(docs, active, open, cards = []) {
   const asked = new Set(open.map((q) => q.about?.key));
-  return { open, signIns: signIns(docs), tasks: active.filter((r) => r.person && !asked.has(r.key)), blocked: active.filter((r) => r.blocked) };
+  return { open, cards, signIns: signIns(docs), tasks: active.filter((r) => r.person && !asked.has(r.key)), blocked: active.filter((r) => r.blocked) };
 }
 
 /** `one` or `many` with their number: `1 task`, `2 tasks`. */
@@ -482,12 +618,12 @@ export const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(",
 
 /** How many wait for a person, for the line at the top. A reported block is not counted as one,
  *  but with it nobody can say that nothing waits. */
-export function calls({ open, signIns: ended, tasks: stopped, blocked }) {
-  const all = [[open.length, "question"], [ended.length, "sign-in"], [stopped.length, "task"]].filter(([n]) => n);
+export function calls({ open, cards, signIns: ended, tasks: stopped, blocked }) {
+  const all = [[open.length, "question"], [cards.length, "proposal"], [ended.length, "sign-in"], [stopped.length, "task"]].filter(([n]) => n);
   if (!all.length && blocked.length) return `Nothing is known to wait for a person, but ${some(blocked.length, "task is", "tasks are")} reported as blocked.`;
   if (!all.length) return "Nothing waits for a person.";
   const one = all.length === 1 && all[0][0] === 1;
-  return `${list(all.map(([n, what]) => some(n, what)))} ${one ? "waits" : "wait"} for ${all.length === 1 && open.length ? "you" : "a person"}.`;
+  return `${list(all.map(([n, what]) => some(n, what)))} ${one ? "waits" : "wait"} for ${ended.length || stopped.length ? "a person" : "you"}.`;
 }
 
 // ---- A task's story -------------------------------------------------------------------

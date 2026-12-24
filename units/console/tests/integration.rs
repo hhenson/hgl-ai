@@ -344,6 +344,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
         ("/smooth.js", "export function change"),
+        ("/tap.js", "export function tapping"),
+        ("/proof.js", "export async function prove"),
     ] {
         let (status, text) = body(&address, path);
         assert!(status == 200 && text.contains(holds), "{path}");
@@ -364,12 +366,14 @@ fn the_pages_own_tests() {
     for (name, text) in [
         ("model.js", include_str!("../web/model.js")),
         ("model.test.mjs", include_str!("model.test.mjs")),
+        ("tap.js", include_str!("../web/tap.js")),
+        ("tap.test.mjs", include_str!("tap.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "model.test.mjs"])
+        .args(["--test", "model.test.mjs", "tap.test.mjs"])
         .current_dir(dir.path())
         .output()
         .expect("node");
@@ -411,8 +415,10 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.js", include_str!("../web/app.js")),
         ("web/key.js", include_str!("../web/key.js")),
         ("web/model.js", include_str!("../web/model.js")),
+        ("web/proof.js", include_str!("../web/proof.js")),
         ("web/session.js", include_str!("../web/session.js")),
         ("web/smooth.js", include_str!("../web/smooth.js")),
+        ("web/tap.js", include_str!("../web/tap.js")),
         ("browser.mjs", include_str!("browser.mjs")),
         ("burst.mjs", include_str!("burst.mjs")),
         ("smooth.test.mjs", include_str!("smooth.test.mjs")),

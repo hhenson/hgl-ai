@@ -34,7 +34,7 @@ export function holding(main, pointer) {
   const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
   const writes = document.activeElement?.matches("textarea") ? document.activeElement : null;
   const at = [under?.closest(ROW) ?? under?.closest(`:has(> ${ROW})`), writes?.closest(ROW)]
-    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled"));
+    .filter((e) => e && main.contains(e) && !e.querySelector(":is([data-send], [data-tap]):disabled"));
   const said = getSelection();
   const range = said.rangeCount && !said.isCollapsed ? said.getRangeAt(0) : null;
   const selects = range?.intersectsNode(main) ? range : null;
