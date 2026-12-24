@@ -92,6 +92,16 @@ pub fn is_unit(sender: &str, unit: &str) -> bool {
 /// Send the request to `unit` and give the value of its reply. An error is [`Refused`] or
 /// the hub's where it is one, and else no answer.
 pub async fn ask(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> Result<Value> {
+    let reply = reply(hub, unit, request, wait).await?;
+    if reply.state == Said::Refused {
+        return Err(Refused(reply.reason.unwrap_or_default()).into());
+    }
+    Ok(reply.value.unwrap_or_default())
+}
+
+/// Send the request to `unit` and give its reply, also one that refuses. An error is the
+/// hub's where it is one, and else no answer.
+pub async fn reply(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> Result<Reply> {
     let until = whole_second_up(hub.clock().now() + wait);
     let answer = hub.request(request, until).await.map_err(|e| match e {
         e @ HubError::Unreachable { .. } => anyhow::Error::from(e),
@@ -106,11 +116,7 @@ pub async fn ask(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> R
         "another unit answered for {unit}"
     );
     let reply = Reply::of(&m.body).with_context(|| format!("the reply of {unit} is no reply"));
-    let (_, reply) = reply?;
-    if reply.state == Said::Refused {
-        return Err(Refused(reply.reason.unwrap_or_default()).into());
-    }
-    Ok(reply.value.unwrap_or_default())
+    Ok(reply?.1)
 }
 
 #[cfg(test)]

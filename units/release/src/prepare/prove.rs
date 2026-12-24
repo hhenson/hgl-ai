@@ -26,7 +26,8 @@ use crate::{
     list::{Cut, Entry, Next},
     proof::{self, Judged},
     redact::line,
-    reviews::{self, Closed, Filing, Review},
+    reviews::{self, Closed, Filing, Follow, Review},
+    revoked::Revoked,
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
     waits::{self, Asked, Cause, Ended, How, Note, Waits},
@@ -58,8 +59,15 @@ struct Missing {
     body: String,
     /// Nothing that an agent does brings it.
     never: bool,
-    /// Of a review: the pull request and the commit that landed.
-    landing: Option<(Option<u64>, String)>,
+    landing: Option<Landed>,
+}
+
+/// Of a review: what landed.
+struct Landed {
+    pr: Option<u64>,
+    commit: String,
+    /// The head that a receipt can name.
+    head: Option<String>,
 }
 
 /// The open issues with a label that can make a blocker.
@@ -160,8 +168,17 @@ impl Preparer {
 
         *step = "reviews";
         let mut next = None;
-        let unreviewed =
-            self.unreviewed(&held.run, &w.waits, &main, figures, (&mut notes, &mut next));
+        let revoked = match self.rules.now() {
+            Ok(rows) => Revoked::Rows(rows),
+            Err(_) => Revoked::Unknown,
+        };
+        let unreviewed = self.unreviewed(
+            &held.run,
+            &w.waits,
+            &main,
+            (figures, &revoked),
+            (&mut notes, &mut next),
+        );
         let (mut missing, reviewed) = unreviewed.await?;
         *step = "proof";
         // The rows that are neither there nor missing yet.
@@ -337,6 +354,16 @@ impl Preparer {
         }
         self.file_issues(&held.run, &mut w, &missing, figures, step)
             .await?;
+        *step = "reviews";
+        self.ask_reviews(
+            repo,
+            &mut w,
+            &missing,
+            (&main, &revoked),
+            figures,
+            &mut next,
+        )
+        .await?;
         *step = "proof";
         asked?;
 
@@ -399,7 +426,7 @@ impl Preparer {
         run: &Run,
         waits: &Waits,
         main: &[Landing],
-        figures: &Figures,
+        (figures, revoked): (&Figures, &Revoked),
         (notes, next): (&mut Vec<Note>, &mut Option<Time>),
     ) -> Result<(Vec<Missing>, bool)> {
         let (hub, repo) = (self.hub.as_ref(), run.repo.as_str());
@@ -410,7 +437,7 @@ impl Preparer {
             let landing = main.iter().find(|l| l.commit == change.commit);
             let landing = landing.ok_or_else(|| wrong("a landing is not on the forge's main"))?;
             let key = format!("review:{}", change.commit);
-            let of = reviews::review(hub, repo, change.pr, landing).await?;
+            let of = reviews::review(hub, repo, change.pr, landing, revoked).await?;
             // It has no second one, also where the first is closed or an earlier run's.
             let (review, issue) = (of.review, of.issue);
             if review == Review::Clean {
@@ -435,8 +462,11 @@ impl Preparer {
                 None => format!("the commit {commit}, which has no pull request,"),
             };
             let mut what = format!("{named} landed without a clean review of its head");
+            let mut named = None;
             let (title, body) = match (&review, change.pr) {
                 (Review::Findings(head, _) | Review::Missing(head), Some(pr)) => {
+                    named = Some(head.clone());
+                    what = format!("{what} {head}");
                     if matches!(review, Review::Findings(..)) {
                         what.push_str(", and its newest receipt has findings");
                     }
@@ -444,10 +474,12 @@ impl Preparer {
                     let body = format!(
                         "Wanted: a reviewer's clean receipt for the head of #{pr} that landed, \
                          {head}, with this issue as its task. No other receipt counts. It \
-                         counts also after this issue is closed.\n\nWhere the review finds \
-                         something, send the receipt with the findings first. Then land the \
-                         change that mends them, reviewed as any other, with this issue as its \
-                         task: the two together stand for the clean receipt.\n\nNo other issue \
+                         counts also after this issue is closed. The unit asks the coordinator \
+                         for that review, so this issue needs no author now.\n\nWhere the \
+                         review finds something, the unit writes it here. Then this issue needs \
+                         an author: land the change that mends it, reviewed as any other, with \
+                         this issue as its task. The two together stand for the clean \
+                         receipt.\n\nNo other issue \
                          is filed for this landing."
                     );
                     (title, body)
@@ -468,7 +500,11 @@ impl Preparer {
             };
             missing.push(Missing {
                 never: !matches!(review, Review::Findings(..) | Review::Missing(_)),
-                landing: Some((change.pr, change.commit.clone())),
+                landing: Some(Landed {
+                    pr: change.pr,
+                    commit: change.commit.clone(),
+                    head: named,
+                }),
                 key,
                 step: "reviews",
                 what,
@@ -482,6 +518,16 @@ impl Preparer {
                 "The lander has not said yet how {unheard} of the landings came in. The unit \
                  waits for that until {}, and then asks for a review of each.",
                 utc_stamp(until)
+            );
+            notes.push(note("reviews", reason));
+        }
+        if !missing.is_empty() && *revoked == Revoked::Unknown {
+            let why = self.rules.now().err();
+            let why = why.map_or_else(|| "they could not be read".into(), |e| format!("{e:#}"));
+            let reason = format!(
+                "It is not known which bridges the owner has revoked: {}. Until it is, no \
+                 receipt for a landing counts, and no review is asked for.",
+                line(&why)
             );
             notes.push(note("reviews", reason));
         }
@@ -645,6 +691,7 @@ impl Preparer {
             key: m.key.clone(),
             step: m.step.into(),
             what: m.what.clone(),
+            stands: None,
             issue: m.issue,
             asked: None,
             // One of a review that is known was closed, for all that is known here.
@@ -743,7 +790,7 @@ impl Preparer {
                 }
             };
             let mut first = run.started_at.clone();
-            if let Some((pr, commit)) = &m.landing {
+            if let Some(Landed { pr, commit, .. }) = &m.landing {
                 let new = Filing {
                     commit: commit.clone(),
                     issue: asked,
@@ -761,11 +808,59 @@ impl Preparer {
             };
             let number = issue::file(self.hub.as_ref(), &issue, figures.ask_wait).await?;
             w.waits.causes[at].issue = Some(number);
-            if let Some((pr, commit)) = &m.landing {
-                reviews::asked(self.hub.as_ref(), &run.repo, *pr, commit, number).await?;
+            if let Some(Landed { pr, commit, head }) = &m.landing {
+                let of = (commit.as_str(), head.as_ref());
+                reviews::asked(self.hub.as_ref(), &run.repo, *pr, of, number).await?;
             }
             w.save(self.hub.as_ref()).await?;
         }
+        Ok(())
+    }
+
+    /// Ask for the review of each landing that has its issue, and write there what one found.
+    /// Nothing here fails the run: what was not answered is asked again. Once the coordinator
+    /// is silent, the others wait for a later look, so the unit waits for it once.
+    async fn ask_reviews(
+        &self,
+        repo: &str,
+        w: &mut waits::Held,
+        missing: &[Missing],
+        (main, revoked): (&[Landing], &Revoked),
+        figures: &Figures,
+        next: &mut Option<Time>,
+    ) -> Result<()> {
+        let mut ask = true;
+        for cause in &mut w.waits.causes {
+            let landed = missing.iter().find(|m| m.key == cause.key);
+            let landed = landed.and_then(|m| m.landing.as_ref());
+            let (Some(issue), Some(Landed { pr, commit, head })) = (cause.issue, landed) else {
+                continue;
+            };
+            let at = main.iter().position(|l| l.commit == *commit);
+            let (Some(pr), Some(_), Some(at)) = (*pr, head, at) else {
+                continue;
+            };
+            let ended = cause.ended.as_ref();
+            let follow = Follow {
+                repo,
+                pr,
+                issue,
+                landing: &main[at],
+                before: main[..at].last().map(|l| l.commit.as_str()),
+                revoked,
+                settled: ended.is_none_or(|ended| ended.how == How::Settled),
+                wait: figures.ask_wait,
+                every: figures.look_every,
+                ask,
+            };
+            let followed = reviews::follow(self.hub.as_ref(), &follow).await?;
+            ask &= !followed.silent;
+            if let Some(at) = followed.next {
+                earlier(next, at);
+            }
+            cause.stands = Some(followed.stands);
+        }
+        w.save(self.hub.as_ref()).await?;
         Ok(())
     }
 
@@ -836,7 +931,8 @@ impl Preparer {
     /// Keep a reviewer's receipt for a released repository.
     pub async fn receipt(&self, msg: &Message) -> Result<()> {
         if self.releases(msg) {
-            reviews::receipt(self.hub.as_ref(), msg).await?;
+            let most = self.figures().max_findings;
+            reviews::receipt(self.hub.as_ref(), msg, most).await?;
             self.wake();
         }
         Ok(())
@@ -849,10 +945,24 @@ impl Preparer {
 
     /// Take what the forge says of an issue: one that a run waits for has ended, or was
     /// opened again, or another may hold the run.
-    pub async fn issue(&self, repo: &str, body: &serde_json::Value) -> Result<()> {
+    pub async fn issue(&self, repo: &str, msg: &Message) -> Result<()> {
+        let body = &msg.body;
         let Some(r) = self.list.release(repo) else {
             return Ok(());
         };
+        let number = body["number"].as_u64();
+        // Of a review it is kept with the landing: no run may be open now.
+        let closed_at = match body["kind"].as_str() {
+            Some("issue-closed") => body["closed_at"].as_str().map(Some),
+            Some("issue-opened") => Some(None),
+            _ => None,
+        };
+        if let (Some(number), Some(closed_at)) = (number, closed_at) {
+            let (hub, seq) = (self.hub.as_ref(), msg.place.seq);
+            if reviews::closing(hub, repo, number, closed_at, seq).await? {
+                self.wake();
+            }
+        }
         let names = body["names"].as_array();
         let labelled = |label: &str| names.is_some_and(|n| n.iter().any(|n| n == label));
         let title = body["title"].as_str();
@@ -867,7 +977,6 @@ impl Preparer {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &run).await?;
-        let number = body["number"].as_u64();
         let mut told = false;
         let its = |c: &&mut Cause| c.issue.is_some() && c.issue == number;
         for cause in w.waits.causes.iter_mut().filter(its) {

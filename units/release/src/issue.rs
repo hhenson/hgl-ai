@@ -1,6 +1,6 @@
 //! Asking the forge adaptor for an issue, or for a comment on one (`req.forge.write`).
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Hub, Time};
 use serde_json::json;
@@ -39,7 +39,16 @@ pub async fn file(hub: &dyn Hub, issue: &Issue<'_>, wait: Duration) -> Result<u6
         .context("the forge adaptor's reply does not name the issue")
 }
 
-/// Comment on an issue, once for the key.
+/// What came of a comment that the forge adaptor answered for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Comment {
+    Posted,
+    /// The forge declined it and nothing was written. The key keeps that answer.
+    Declined,
+}
+
+/// Comment on an issue, once for the key. After an error, also a refusal, the same key is to
+/// be asked again: the adaptor refuses what it cannot confirm in time.
 pub async fn comment(
     hub: &dyn Hub,
     repo: &str,
@@ -47,16 +56,19 @@ pub async fn comment(
     key: &str,
     body: &str,
     wait: Duration,
-) -> Result<()> {
+) -> Result<Comment> {
     let body = json!({
         "op": "post_comment", "key": key, "repo": repo, "number": number, "body": body,
     });
     let request = Draft::new("req.forge.write", body).v(2);
     let value = ask(hub, "forge", request, wait).await?;
-    // Also one that the forge declined: asking again changes nothing.
     ensure!(
         value["op"] == "post_comment" && value["key"] == key,
         "the forge adaptor's reply does not name the comment"
     );
-    Ok(())
+    match value["outcome"].as_str() {
+        Some("posted") => Ok(Comment::Posted),
+        Some("declined") => Ok(Comment::Declined),
+        _ => bail!("the forge adaptor's reply does not say what came of the comment"),
+    }
 }

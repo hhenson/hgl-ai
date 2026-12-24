@@ -135,7 +135,7 @@ impl Unit for Release {
             }
             "evt.roles.receipt" => kept(self.preparer.receipt(msg).await, &env.id),
             "evt.forge.issue" => match repo {
-                Some(repo) => kept(self.preparer.issue(repo, &msg.body).await, &env.id),
+                Some(repo) => kept(self.preparer.issue(repo, msg).await, &env.id),
                 None => refused("it names no repository"),
             },
             // The records say what came of it.

@@ -152,8 +152,10 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                     format!(" Its issue is {}#{n}.", run.repo)
                 }
             };
+            let stands = cause.stands.as_ref().filter(|s| !s.is_empty());
+            let stands = stands.map(|s| format!(" {s}.")).unwrap_or_default();
             let what = format!(
-                "{}.{issue} The command asks the owner without it.",
+                "{}.{issue}{stands} The command asks the owner without it.",
                 cause.what
             );
             out.push(Stall::new(step, what, publish.clone()));
