@@ -1413,7 +1413,7 @@ impl Owner<'_> {
         let running = ask(&["readers", "running"], String::new())?;
         let stopped = open.iter().flat_map(|change| &change.readers);
         let stopped: Vec<_> = stopped.chain(&running).collect();
-        let readers: Vec<String> = crate::doctor::POLICY_JUDGES
+        let readers: Vec<String> = crate::doctor::POLICY_READERS
             .into_iter()
             .filter(|name| stopped.iter().any(|s| s == name))
             .map(str::to_owned)
@@ -2336,7 +2336,7 @@ mod tests {
                 ["start", _, ref names @ ..] => {
                     for name in names
                         .iter()
-                        .filter(|n| ["lander", "coordinator"].contains(n))
+                        .filter(|n| ["lander", "coordinator", "forge"].contains(n))
                     {
                         let own = readers.entry(name.to_string());
                         own.or_insert_with(|| self.in_force());
@@ -2347,14 +2347,14 @@ mod tests {
             Some(serde_json::json!({"ok": true, "messages": said}))
         }
 
-        /// A host after its first landing step, with both readers running, and
+        /// A host after its first landing step, with every reader running, and
         /// the owner's file with other rules. Gives the old digest and the new.
         fn to_replace() -> (Self, String, String) {
             let host = Self::new();
             host.run().unwrap();
             let old = host.in_force();
             host.pin.replace(old.clone());
-            for name in ["lander", "coordinator"] {
+            for name in ["lander", "coordinator", "forge"] {
                 host.readers.borrow_mut().insert(name.into(), old.clone());
             }
             let rules = fs::read_to_string(host.file("landing.toml")).unwrap();
@@ -3321,7 +3321,7 @@ mod tests {
         // The full command never takes this step.
         let why = host.run().unwrap_err();
         assert!(why.contains("install landing FILE --policy"), "{why}");
-        assert_eq!(host.policy_state(), (old.clone(), old.clone(), 2, true));
+        assert_eq!(host.policy_state(), (old.clone(), old.clone(), 3, true));
         let steps = host.replace().unwrap();
         let wanted = [
             "policy-pin",
@@ -3329,10 +3329,10 @@ mod tests {
             "start 60s",
             "readers stop",
             "policy-pin",
-            "start 60s lander coordinator",
+            "start 60s lander coordinator forge",
         ];
         assert_eq!(steps, wanted);
-        assert_eq!(host.policy_state(), (new.clone(), new.clone(), 2, true));
+        assert_eq!(host.policy_state(), (new.clone(), new.clone(), 3, true));
         let policy = host.file("base/etc/hgl-v3/landing.toml");
         assert_eq!(fs::metadata(&policy).unwrap().mode() & 0o777, 0o644);
         // Again, it changes nothing, and the full command goes on.
@@ -3359,10 +3359,10 @@ mod tests {
             host.once.set(once);
             let why = host.replace().unwrap_err();
             assert!(why.contains("rules are in force again"), "{step}: {why}");
-            assert_eq!(host.policy_state(), (old.clone(), old, 2, true), "{step}");
+            assert_eq!(host.policy_state(), (old.clone(), old, 3, true), "{step}");
             host.refuse.replace(None);
             host.replace().unwrap();
-            assert_eq!(host.policy_state(), (new.clone(), new, 2, true), "{step}");
+            assert_eq!(host.policy_state(), (new.clone(), new, 3, true), "{step}");
         }
         // No reader comes back, so none has other rules. The next run knows
         // which ones to start.
@@ -3370,13 +3370,13 @@ mod tests {
         host.refuse.replace(Some("install start 60s lander"));
         let why = host.replace().unwrap_err();
         assert!(why.contains("FAILED TOO"), "{why}");
-        assert!(why.contains("lander, coordinator"), "{why}");
+        assert!(why.contains("lander, coordinator, forge"), "{why}");
         assert_eq!(host.policy_state(), (old.clone(), old, 0, false));
         host.refuse.replace(None);
         let why = host.run().unwrap_err();
         assert!(why.contains("has not ended"), "{why}");
         host.replace().unwrap();
-        assert_eq!(host.policy_state(), (new.clone(), new, 2, true));
+        assert_eq!(host.policy_state(), (new.clone(), new, 3, true));
     }
 
     #[test]
@@ -3386,7 +3386,7 @@ mod tests {
             let (host, old, new) = Host::to_replace();
             let policy = host.file("base/etc/hgl-v3/landing.toml");
             let change = Change {
-                readers: vec!["lander".into(), "coordinator".into()],
+                readers: vec!["lander".into(), "coordinator".into(), "forge".into()],
                 to: new.clone(),
                 rules: fs::read_to_string(&policy).unwrap(),
             };
@@ -3405,9 +3405,9 @@ mod tests {
             host.once.set(true);
             let why = host.replace().unwrap_err();
             assert!(why.contains("in force again"), "{file} {pinned}: {why}");
-            assert_eq!(host.policy_state(), (old.clone(), old, 2, true));
+            assert_eq!(host.policy_state(), (old.clone(), old, 3, true));
             host.replace().unwrap();
-            assert_eq!(host.policy_state(), (new.clone(), new, 2, true));
+            assert_eq!(host.policy_state(), (new.clone(), new, 3, true));
         }
         // Third rules do not cut in between the two.
         let (host, old, new) = Host::to_replace();
@@ -3427,7 +3427,7 @@ mod tests {
     #[test]
     fn a_replacement_that_a_check_refuses_changes_nothing() {
         let (host, old, _) = Host::to_replace();
-        let same = (old.clone(), old.clone(), 2, true);
+        let same = (old.clone(), old.clone(), 3, true);
         for step in [
             "getent",
             "install policy-pin",

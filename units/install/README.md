@@ -1142,17 +1142,19 @@ root has put there. In FILE, the file of the first landing, give `landing.path` 
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
 1. It checks the new rules against their contract, the file in force against the
-   pin, and that the lander and the coordinator, where staged, name that path. Each
-   must run and be enabled, or be stopped. A refusal has changed nothing.
-2. It stops these two. Then it replaces the file at `policy`, and then the pin.
-3. It starts those that ran, the lander first. Each has `health_wait` to
-   report its health.
+   pin, and that each staged reader (lander, coordinator, forge adaptor) names that
+   path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
+2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
+3. It starts the readers that ran, the lander first and the forge adaptor last. Each
+   has `health_wait` to report its health.
 
-The coordinator reads the rules only at its start, so neither runs while they
-change: each has the new ones, or is stopped. The forge adaptor reads its line of them
-again at each use, and runs on. The receiver reads the file at each
-push. It refuses a landing that was judged by the rules before, and the lander
-judges it again. v2's landings need not stop.
+The coordinator reads the rules only at its start, and the forge adaptor reads
+`followed` again at each use. So no reader runs while they change: each has the new
+ones, or is stopped. The adaptor waits for the others, since what it writes on the
+forge by a new line stays there. At its start it reads what is open on the forge,
+as after any stop. The receiver reads the file at each push. It refuses a landing that
+was judged by the rules before, and the lander judges it again. v2's landings need not
+stop.
 
 After a failure the old rules, their pin and the readers come back. If that
 fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and

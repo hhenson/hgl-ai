@@ -65,12 +65,10 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     policy(&text, &root)
 }
 
-/// The services that read the landing policy.
+/// The services that read the landing policy, in the order in which they start. None of them
+/// runs while it changes. The forge adaptor comes last: what it writes by a new line, or
+/// settles without a write, cannot be taken back if the others do not start.
 pub const POLICY_READERS: [&str; 3] = ["lander", "coordinator", "forge"];
-
-/// Those that judge by it, in the order in which they start. None of them runs while it
-/// changes. The forge adaptor reads one line of it, again at each use, so it runs on.
-pub const POLICY_JUDGES: [&str; 2] = ["lander", "coordinator"];
 
 /// The setting of `reader` that names the landing policy.
 pub fn policy_key(reader: &str) -> &'static str {
@@ -150,12 +148,14 @@ fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
     let policy = s.landing.as_ref().context("missing policy")?;
     landing(policy, &host.home)?;
     let staged = |role: &&str| s.program.contains_key(*role);
-    if POLICY_JUDGES.iter().any(staged) {
-        for role in POLICY_JUDGES {
+    // One does not judge without the other. The adaptor can be staged alone.
+    let judges = ["lander", "coordinator"];
+    if judges.iter().any(staged) {
+        for role in judges {
             ensure!(staged(&role), "{role} is not staged");
         }
     }
-    readers_agree(host, s, policy, &POLICY_READERS)
+    readers_agree(host, s, policy)
 }
 
 /// Doctor's row of the landing policy, where a reader of it is staged.
@@ -175,17 +175,18 @@ pub fn policy_row(host: &Host, s: &Settings) -> Option<Check> {
     })
 }
 
-/// Each of `readers` that is staged has the path of `policy`.
-pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy, readers: &[&str]) -> Result<()> {
-    for &role in readers {
+/// Each staged reader has the path of `policy`. The error names the one that has not.
+pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
+    for role in POLICY_READERS {
         if !s.program.contains_key(role) {
             continue;
         }
-        let text = host
-            .managed
-            .read(&host.base.join(format!("services/{role}.toml")))?
-            .context("missing service file")?;
-        reader_policy(&text, role, policy).with_context(|| role.to_owned())?;
+        let file = host.base.join(format!("services/{role}.toml"));
+        let agrees = || -> Result<()> {
+            let text = host.managed.read(&file)?;
+            reader_policy(&text.context("missing service file")?, role, policy)
+        };
+        agrees().with_context(|| role.to_owned())?;
     }
     Ok(())
 }

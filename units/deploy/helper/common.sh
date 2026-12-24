@@ -131,30 +131,31 @@ select_slot() {
     fsync "$state"
 }
 
-# The boot and the hundredths of a second since it, the clock that a process's
-# start in /proc has too.
-note_uptime() {
-    read -r now rest < /proc/uptime
-    printf '%s %s\n' "$(/usr/bin/cat /proc/sys/kernel/random/boot_id)" "${now%.*}${now#*.}" > "$1"
-    fsync "$1"
+digest() {
+    sum=$(/usr/bin/sha256sum "$1")
+    printf '%s\n' "${sum%% *}"
 }
 
-# For a unit that hands over. The version just rolled back was in place from
-# the one noted uptime to the other. A process that started between them runs
-# it, whether the switch or a crash of the old one started it, and has to go.
-# Any other process has the right version, with work under way, and is left
-# alone. So a repeated `abandon` does nothing more.
+# A unit that hands over is told by the program that its process runs. A script runs as
+# its interpreter, whatever its version, so FILE has to be a program itself.
+native() {
+    [ "$(/usr/bin/head -c 4 "$1" | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n')" = 7f454c46 ] ||
+        die "$1 is no ELF program, which a unit with hands_over must be"
+}
+
+# For a unit that hands over. A process that runs the version just rolled back has
+# to go, whether the switch or a crash of the old one started it. One that runs the
+# version put back has work under way, and is left alone. What it runs says which,
+# not when it started: a slot can start at any moment of a replacement. So a
+# repeated `abandon` does nothing more.
 put_back() {
     if [ -z "$hands_over" ]; then "$manager" restore "$1"; return; fi
-    from=0 until=0
+    rejected= good=
     if [ "$action" = rollback ]; then
-        boot=$(/usr/bin/cat /proc/sys/kernel/random/boot_id)
-        read -r since from < "$live/from"
-        [ "$since" = "$boot" ] || from=0
-        read -r since until < "$live/until"
-        [ "$since" = "$boot" ] || until=0
+        rejected=$(digest "$live/new/${binary##*/}")
+        good=$(digest "$live/old/${binary##*/}")
     fi
-    "$manager" keep "$1" "$from" "$until"
+    "$manager" keep "$1" "$rejected" "$good"
 }
 pair() {
     [ -n "$manager" ] || die 'not a service'

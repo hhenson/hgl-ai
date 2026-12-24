@@ -2471,20 +2471,16 @@ impl Executor for Ssh {
         self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
-    fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
-        let roots = [src.to_owned()];
-        let script = self.dialect.git(src, super::FETCH_MAIN);
+    fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
+        let roots = [cwd.to_owned()];
+        let script = self.dialect.git(cwd, args);
         let limit = self.waits.get().fetch_main;
-        let fetched = self.exec_until("git", &roots, &script, limit, cancel);
+        let out = self.exec_until("git", &roots, &script, limit, cancel);
         if cancel.is_cancelled() {
-            // The caller holds the lock of the fetch until this returns.
-            self.settle(Some(src))?;
+            // The caller can hold the lock of the fetch until this returns.
+            self.settle(Some(cwd))?;
         }
-        if fetched?.ok {
-            Ok(())
-        } else {
-            Err(HostError::Failed("cannot fetch origin/main".into()))
-        }
+        out
     }
 
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {

@@ -54,7 +54,7 @@ pub fn hub(
     Ok(())
 }
 
-/// The staged services that judge by the landing policy. Those that run are named, with the
+/// The staged readers of the landing policy. Those that run are named, with the
 /// one that starts first at the front. `stop` leaves none running.
 pub fn readers(
     verb: &str,
@@ -62,7 +62,7 @@ pub fn readers(
     label: impl Fn(&str) -> Result<String>,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<Vec<&'static str>> {
-    let staged = crate::doctor::POLICY_JUDGES
+    let staged = crate::doctor::POLICY_READERS
         .into_iter()
         .filter(|name| staged(name));
     let state = |service: &str| control(&["show", "-p", "ActiveState", "--value", service]);
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn the_readers_of_the_policy_are_seen_to_run_or_to_be_stopped() {
-        // The state of each service, and whether a stop works.
+        // The state of each service, and whether a stop works. The forge adaptor runs.
         let go = |verb: &str, lander: &str, coordinator: &str, enabled: bool, stops: bool| {
             let stopped = RefCell::new(vec![]);
             let found = readers(
@@ -311,6 +311,7 @@ mod tests {
                     let state = match service.as_str() {
                         "hgl-v3-lander.service" => lander,
                         "hgl-v3-coordinator.service" => coordinator,
+                        "hgl-v3-forge.service" => "active",
                         _ => panic!("{args:?}"),
                     };
                     Ok(match args[0] {
@@ -328,9 +329,9 @@ mod tests {
             );
             (found.map_err(|e| e.to_string()), stopped.into_inner().len())
         };
-        let all = Ok(vec!["lander", "coordinator"]);
+        let all = Ok(vec!["lander", "coordinator", "forge"]);
         assert_eq!(go("running", "active", "active", true, true), (all, 0));
-        let one = Ok(vec!["coordinator"]);
+        let one = Ok(vec!["coordinator", "forge"]);
         assert_eq!(go("running", "failed", "active", true, true), (one, 0));
         let why = go("running", "active", "active", false, true).0;
         assert!(why.unwrap_err().contains("not enabled"));
@@ -338,7 +339,7 @@ mod tests {
         let why = go("running", "activating", "active", true, true).0;
         assert!(why.unwrap_err().contains("neither running nor stopped"));
         let none = Ok(vec![]);
-        assert_eq!(go("stop", "active", "activating", true, true), (none, 2));
+        assert_eq!(go("stop", "active", "activating", true, true), (none, 3));
         assert!(go("stop", "active", "active", true, false).0.is_err());
         let none = readers(
             "stop",
