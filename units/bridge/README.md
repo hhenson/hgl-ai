@@ -202,7 +202,7 @@ No host file can set `played`, which answers a test's readings of a login in pla
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
-`late_note_s` (30), `held_notes` (64), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`late_note_s` (30), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
@@ -355,11 +355,14 @@ A worker's inbox, and a control seat's with its topics', gives later notes
 while earlier ones are unacknowledged (kit `note_inbox` and `control_inbox`),
 so a reply or a closure passes the notes that wait (#2538).
 
-- The first `held_notes` waiting notes of each inbox stay whole in memory,
-  replies and closures apart. A later one keeps its envelope, and is read
-  again at its place when a turn takes it (`held.rs`). Where another record is at that
-  place, as in a stream made again, the note is read by its id; one that the hub no
-  longer has is gone.
+- Each waiting note stays whole in memory until it has its end (`held.rs`), so a
+  running bridge gives it to its turn also where the hub, which keeps a note for 14
+  days, has dropped it. A worker that is set aside after a failed step keeps its
+  notes too. Only the number of waiting notes bounds that memory. The hub takes at
+  most 1 MiB a note as sent; decoded, it can take more than that here. A
+  waiting note that the hub has dropped is lost at a restart, and where the seat goes
+  to another host or is taken anew.
+  `held_notes` in `[bridge.tuning]` has no effect any more, and is still taken.
 - A note that is given again replaces the handle of the one that waits, and the old
   handle returns nothing to the hub.
 - Ordinary notes that wait for one topic are judged by one look at it in each pass.
@@ -372,6 +375,8 @@ so a reply or a closure passes the notes that wait (#2538).
 - After a bridge that did not return them, they come again when their
   acknowledgement wait ends (five minutes). Until all have, only replies and
   closures pass, so that the other notes keep their order.
+  A worker that was set aside waits the same way for what its inbox had given and
+  the worker did not keep.
 
 ## Workers and topics
 
@@ -538,6 +543,21 @@ its issue was opened again. It stays in the binding, and each turn under that bi
 gives it to roles, so that tree makes the task's place again. Absent: the first life.
 The same step with another `life` is refused.
 
+No bind writes a topic, so its `life` is the one that the binding of the task's
+implementor names, read at each note but a closure (#4612). It stays in the topic's
+document and goes with each of its turns. A cleared topic is opened again, under a new
+binding marked `again`, by a note from after its closure, once that worker is bound in a
+later life and its task goes on; any other note for it is dropped as before. This is
+judged when the note is looked at, not when it came: one that came after the closure and
+before that bind is dropped if the seat looks at it before the bind, and opens the topic if
+a hold kept it until after. The topic keeps the closure's place and its clearing
+(`before`): a note from before that closure is dropped in the new life too. Where
+the topic is not cleared, a note with a closure of its task queued behind it is of the
+life that this one ends, and is given no later one. A cleared topic had that closure, so
+such a note opens it, and the closure behind ends the new life. A note behind such a closure waits for it, also with a `deliver`. A topic
+of a task with no implementor has no later life. While the implementor's document cannot
+be read, a note for a cleared topic and a sign-off wait.
+
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
@@ -554,7 +574,8 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `proved` (the forge has its start head) and `retained` (its start was found
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
-published, and `cleared_by.drained`.
+published, and `cleared_by.drained`; a topic's `life`
+and `before`.
 
 Not here yet: `full` and `replay`.
 
