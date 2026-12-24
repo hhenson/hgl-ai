@@ -13,8 +13,8 @@ seat-codex health --json
 
 In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
-host name), `max_line` (16 MiB) and `usage_timeout` (2m for the version probe;
-the read of the current limits has 30 s of it at most).
+host name), `max_line` (16 MiB), `usage_timeout` (2m for the version probe;
+the read of the current limits has 30 s of it at most) and `keep_transcripts` (`14d`).
 
 Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
 Only a successful challenge with a new valid file replaces the account's
@@ -38,6 +38,33 @@ trust without which a checkout's `.codex/config.toml` is not read. No role's pro
 name a server yet. The stand-in refuses a run without the three.
 
 Each binding keeps its own dated rollouts, session tag and captures.
+
+## The transcript of an ended task
+
+`forget` copies the binding's rollouts to
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the link
+to the sign-in too (#4125). A person reads the `.jsonl` files there. No run continues them,
+and links and other files that a turn left among them are not kept: a rollout has its
+session's id in its name and first line, and its date in both name and directory. `usage`
+still reads the limits in the kept ones.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
+  bridge calls `usage` for each login that it is configured with, every `usage_every_s`
+  (15m by default) or sooner where a usage guard needs it. For any other login, run
+  `seat-codex usage --account NAME --json`, or its transcripts stay.
+- A new time holds for what is there already; `0d` keeps nothing.
+- With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
+  `health` shows both. Where that file is there and cannot be read, nothing is deleted until
+  the setting is corrected.
+- What is kept is a checked copy, made in `sessions/.ending/` where no turn can write, and
+  moved to `.ended/` when it is whole. So `forget` needs the room for it, and fails and can
+  be repeated without. The next `forget` of a binding clears what one that was cut off left.
+  One `forget` of a login runs at a time, and `usage` does not read `sessions/.ending/`.
+- An earlier version refuses the key and deletes none of these: before a roll back, take the
+  key out of the host file and remove `sessions/.ended/` and
+  `sessions/.ending/`.
+
+## Usage
 
 `usage` asks `codex app-server` for the login's current limits
 (`account/rateLimits/read`), which takes no model turn. So a new account has a reading,

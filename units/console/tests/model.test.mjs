@@ -751,6 +751,13 @@ test("a card says what became of it, and leaves the first screen after a day", (
   assert.equal(waits(all), "1 question and 2 proposals wait for you.");
 });
 
+test("a waiting card that shows something else is another one for a tap", () => {
+  const mark = (now, more) => model.proposals(talk("c-1", [ruled("one", now, 8, more)]), STATUS, NOW).open[0].mark;
+  assert.equal(mark(6), mark(6));
+  assert.notEqual(mark(6), mark(7));
+  assert.notEqual(mark(6), mark(6, { sentence: "Another one." }));
+});
+
 test("only the last change of a rule is taken back", () => {
   const back = (...proposals) => model.proposals(talk("c-1", proposals), STATUS, NOW).over.filter((p) => p.back).map((p) => p.id);
   const [one, two] = [ruled("one", 6, 8, ended("20261223T100000Z")), ruled("two", 8, 6, ended("20261223T110000Z", { by: "table" }))];

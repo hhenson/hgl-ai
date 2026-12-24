@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time};
+use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
+pub(crate) const QUESTION: &str = "evt.roles.question";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +35,23 @@ pub struct Source {
     pub seq: Option<u64>,
 }
 
+/// The thread of a question, and the seat that wrote there, as the owner unit writes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    pub ask: String,
+    pub seat: String,
+}
+
+impl Asked {
+    /// `None` where `msg` lacks one of them: the owner unit refuses such a message.
+    pub fn of(msg: &Message) -> Option<Self> {
+        Some(Self {
+            ask: msg.env.about.as_ref()?.ask.clone()?,
+            seat: msg.env.from_seat()?.written(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Failed {
     pub kind: String,
@@ -48,6 +66,9 @@ pub struct Item {
     pub link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Of a question: kept here, since its event can expire before a channel takes the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -89,6 +110,7 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
+            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),
@@ -120,7 +142,40 @@ pub struct Row {
     when: BTreeMap<String, Vec<String>>,
 }
 
+/// The longest text, or row as JSON, that the record of wakes keeps as it is, in bytes.
+const LONG: usize = 1024;
+
+/// `text`, or its digest where it is long: the same text always gives the same.
+pub(crate) fn short(text: String) -> String {
+    match text.len() <= LONG {
+        true => text,
+        false => format!("sha256:{}", sha256_hex(text.as_bytes())),
+    }
+}
+
 impl Row {
+    /// The row as the record of wakes names it: itself, or its event and a digest where it
+    /// is long, since the rules can give one row nearly a whole document.
+    pub(crate) fn kept(&self) -> Self {
+        let whole = serde_json::to_string(self).expect("a row is JSON");
+        match whole.len() <= LONG {
+            true => self.clone(),
+            false => Self::named(&self.event, "(row)", short(whole)),
+        }
+    }
+
+    /// What stands for several rows of `event` that are counted together.
+    pub(crate) fn others(event: &str) -> Self {
+        Self::named(event, "(rows)", "others".into())
+    }
+
+    fn named(event: &str, field: &str, value: String) -> Self {
+        Self {
+            event: event.to_owned(),
+            when: BTreeMap::from([(field.to_owned(), vec![value])]),
+        }
+    }
+
     /// Whether the row names this event: each field that it names has one of its
     /// values.
     pub fn matches(&self, kind: &str, body: &Value) -> bool {

@@ -1789,16 +1789,23 @@ mod tests {
         }
         drop(hold);
 
-        #[cfg(target_os = "linux")]
-        {
-            let ran = run("echo lost", Path::new("/dev/full"));
-            assert_eq!(ran.exit, Some(0));
-            let why = ran.error.unwrap();
-            assert!(
-                why.starts_with("the log is not whole: /dev/full: "),
-                "{why}"
-            );
-        }
+        // A log that takes no write: its reader leaves before the step says anything. cap
+        // grants no `/dev/full`, so a packed test cannot open that.
+        let (lost, held) = fifo(dir.path(), "lost");
+        drop(held);
+        let (go, release) = fifo(dir.path(), "go");
+        let ran = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                use std::io::Write as _;
+                drop(std::fs::File::open(&lost).unwrap());
+                (&release).write_all(b"go\n").unwrap();
+            });
+            run(&format!("read -r _ < '{go}'; echo lost"), Path::new(&lost))
+        });
+        assert_eq!(ran.exit, Some(0), "{:?}", ran.error);
+        let why = ran.error.unwrap();
+        let whole = format!("the log is not whole: {lost}: ");
+        assert!(why.starts_with(&whole), "{why}");
     }
 
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,

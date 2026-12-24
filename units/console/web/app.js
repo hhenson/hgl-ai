@@ -1,3 +1,4 @@
+import { desk } from "./drafts.js";
 import * as threads from "./find.js";
 import * as model from "./model.js";
 import { change, holding, pace, released } from "./smooth.js";
@@ -201,16 +202,10 @@ function statusView({ active, queue }, day, open, proposed) {
         list([...silent.slice(0, 3).map((s) => `${s.unit} on ${s.host} since ${clock(s.silent)}`), ...(silent.length > 3 ? [`${silent.length - 3} more`] : [])]), ".") : null));
 }
 
-/** What the reader has chosen and written, by question. It outlives a sign-in in this
- *  tab, and ends with a sign-out: the next one to sign in here can be somebody else. */
-const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
-function drafted(id, change) {
-  if (change) drafts[id] = { ...drafts[id], ...change };
-  else delete drafts[id];
-  sessionStorage.setItem("drafts", JSON.stringify(drafts));
-}
-/** What became of the last try, by question: `busy`, or `why` it failed. */
-const tries = new Map();
+/** What the reader has chosen and written, and what became of their last tries. It outlives a
+ *  sign-in of the same user in this tab, and ends with a sign-out or another user. */
+const mine = desk(() => sessionStorage);
+const { drafts, drafted, tries } = mine;
 
 const pick = (q, value, ...says) => {
   const id = `${value} ${q.id}`.replaceAll(" ", "-");
@@ -246,13 +241,15 @@ async function reply(id) {
   const q = model.questions(state.docs, state.status).open.find((x) => x.id === id);
   if (!q || tries.get(id)?.busy) return;
   const { send: said, why } = model.reply(q, drafts[id]);
-  const ended = (what) => { tries.set(id, what); draw(true); };
+  const tried = mine.begin(id);
+  const ended = (what, e) => { tried.ended(what, e); draw(true); };
   if (why) return ended({ why });
   const out = { why: LEFT };
   if (!signedIn()) return ended(out);
   ended({ busy: true });
   try {
     const { error } = await send(`api/threads/${id}/answer`, said);
+    if (!tried.holds()) return;
     // Taken and not recorded yet: it can still be refused, so what was written stays.
     if (error) return ended({ why: error });
     // The button stays off until the question's own record says that it is answered.
@@ -261,7 +258,7 @@ async function reply(id) {
     draw(true);
   } catch (e) {
     if (e.status === 401) ended(out);
-    else if (e.status) ended({ why: e.message });
+    else if (e.status) ended({ why: e.message }, e);
     else ended({ why: `The console did not reply, so it is not known whether your answer was recorded (${e.message}). If this card stays open, send it again.` });
   }
 }
@@ -269,7 +266,7 @@ async function reply(id) {
 /** One question as a card. A signed-in reader answers an open one on it. `alone`: its thread
  *  stands below it. */
 function questionCard(q, alone = false) {
-  const mine = q.open && signedIn();
+  const asks = q.open && signedIn();
   const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
     o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
     o.best && q.reason ? h("span", { class: "more quiet" }, "Why: ", prose(q.reason)) : null];
@@ -282,8 +279,8 @@ function questionCard(q, alone = false) {
     rich(q.context),
     q.example ? [h("p", { class: "quiet" }, "For example"), h("div", { class: "example" }, rich(q.example))] : null,
     q.options.length ? h("ul", { class: "options" }, q.options.map((o) =>
-      h("li", { class: o.best ? "best" : null }, mine ? pick(q, `option ${o.label}`, says(o)) : says(o)))) : null,
-    mine ? h("ul", { class: "options" }, q.options.length ? h("li", null, pick(q, "reject", "None of these")) : null, h("li", null, pick(q, "other", "Something else"))) : null,
+      h("li", { class: o.best ? "best" : null }, asks ? pick(q, `option ${o.label}`, says(o)) : says(o)))) : null,
+    asks ? h("ul", { class: "options" }, q.options.length ? h("li", null, pick(q, "reject", "None of these")) : null, h("li", null, pick(q, "other", "Something else"))) : null,
     q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
     q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
@@ -382,18 +379,20 @@ async function readPast() {
 
 /** Ask for one change of a line. `shown`: the line as it stood on the page; null for none. */
 async function changeWay(id, shown, line, key = draftOf(id)) {
-  const ended = (what) => { tries.set(key, what); draw(true); };
+  const tried = mine.begin(key);
+  const ended = (what, e) => { tried.ended(what, e); draw(true); };
   if (!signedIn()) return ended({ why: LEFT });
   ended({ busy: true });
   try {
     const { error } = await send(`api/ways/${encodeURIComponent(id)}`, { shown, line });
+    if (!tried.holds()) return;
     // Unit owner has it and can still refuse it, so what was written stays.
     if (error) return ended({ why: error });
     drafted(key);
     ended({ taken: true });
   } catch (e) {
     if (e.status === 401) ended({ why: LEFT });
-    else if (e.status) ended({ why: e.message });
+    else if (e.status) ended({ why: e.message }, e);
     else ended({ why: `The console did not reply, so it is not known whether your change was made (${e.message}). If the line stays as it was, try again.` });
   }
 }
@@ -1267,11 +1266,19 @@ document.addEventListener("scroll", () => {
   const older = up && !state.thread?.why && document.querySelector('[data-read="older"]');
   if (older && inWindow(older)) readOn("older");
 }, { passive: true });
-onSession(() => draw(true));
-onSignOut(() => {
-  for (const id of Object.keys(drafts)) drafted(id);
-  tries.clear();
+/** What else the page has of a user who is gone. */
+function forget() {
   taps.clear();
+  state.answered = null;
+}
+onSession(() => {
+  const user = signedIn();
+  if (user && mine.belongs(user.id)) forget();
+  draw(true);
+});
+onSignOut(() => {
+  mine.clear();
+  forget();
 });
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
