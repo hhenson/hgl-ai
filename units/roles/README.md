@@ -189,7 +189,8 @@ when its started run has the whole prompt, unless the adaptor then says that no
 model started. Undoing it puts back the files of the merge alone, and any other
 change in the checkout stays. The role holds Git's `index.lock` from the checks
 until the new index is in place. It moves each file to `undo` beside the
-checkout and looks at it again before it goes, and writes over none. Where
+checkout and looks at it again before it goes. It follows no symbolic link
+there and writes over none. If a file changed meanwhile, the merge stays. Where
 somebody changed a file of the merge, in the checkout or in the index, or put
 another in the way of one, or the branch moved in a merge that no model was
 shown, nothing is undone, and the turn fails with the operator's way. One

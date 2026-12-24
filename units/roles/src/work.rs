@@ -22,8 +22,11 @@ use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod aside;
+
 use crate::pin::Want;
 use crate::{Result, TaskFile, TreeError, Trees};
+use aside::Aside;
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
@@ -208,7 +211,7 @@ pub struct Merging {
 /// See [`Merging::markers`].
 pub type MarkerSizes = BTreeMap<String, BTreeSet<usize>>;
 
-/// What files hold ([`print_of`]), by path.
+/// What files hold, with their kinds, by path.
 pub type Prints = BTreeMap<String, String>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
@@ -2486,12 +2489,7 @@ impl Trees {
         let mut aside = Aside::new(src, dir, m.restoring.clone())?;
         aside.give_back(&touched)?;
         // Before the tree below: a later change differs from one of the two.
-        aside.prints = Prints::new();
-        for p in &touched {
-            if let Some(print) = print_of(&src.join(os_path(p)))? {
-                aside.prints.insert(path_key(p), print);
-            }
-        }
+        aside.look(&touched)?;
         let pins: Vec<_> = pins.into_iter().collect();
         let now = self.work_tree_at(src, git_dir, behind, &pins)?;
         tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
@@ -2568,8 +2566,14 @@ impl Trees {
                 return Err(e);
             }
             // Whoever had one open can have written to it until now.
-            aside.discard(&changed)?;
+            let late = aside.discard(&changed)?;
             aside.give_back(&touched)?;
+            if !late.is_empty() {
+                return Err(TreeError::Invalid(format!(
+                    "somebody changed files of a merge of main while the role undid it, and it is not wholly undone: {}",
+                    named(&late)
+                )));
+            }
             let index = git_dir.join("index");
             std::fs::rename(&new, &index).map_err(|e| TreeError::io(&index, e))
         })();
@@ -2625,7 +2629,7 @@ impl Trees {
         let src = aside.src;
         let added = self.changed_paths(src, &["--diff-filter=A", "HEAD", now])?;
         for p in changed.intersection(&added) {
-            remove_empty(src, &os_path(p));
+            aside.remove_empty(&os_path(p));
         }
         let files = self.changed_paths(src, &["--ignore-submodules=all", "HEAD", now])?;
         let mut back = vec![];
@@ -2633,10 +2637,7 @@ impl Trees {
             let path = os_path(p);
             if !files.contains(p) {
                 // A submodule's directory. What is in it is not the merge's.
-                if std::fs::symlink_metadata(src.join(&path)).is_err() {
-                    std::fs::create_dir_all(src.join(&path))
-                        .map_err(|e| TreeError::io(&path, e))?;
-                }
+                aside.make_dir(&path)?;
                 continue;
             }
             if let Some(way) = obstacle(src, &path)? {
@@ -3313,179 +3314,20 @@ fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     ends.map(move |(at, _)| &path[..at])
 }
 
-/// Remove a submodule's directory at `path` and each directory above it, where it is empty.
-fn remove_empty(src: &Path, path: &Path) {
-    let _ = std::fs::remove_dir(src.join(path));
-    for dir in path.ancestors().skip(1) {
-        if dir.as_os_str().is_empty() || std::fs::remove_dir(src.join(dir)).is_err() {
-            break;
-        }
-    }
-}
-
 /// The refusal to undo a merge that somebody has worked on.
 fn not_undone(edited: &BTreeSet<Vec<u8>>) -> TreeError {
-    let mut names = Named::default();
-    for p in edited {
-        names.push(&String::from_utf8_lossy(p));
-    }
     TreeError::Invalid(format!(
-        "somebody changed files of a merge of main that the role began, and it was not undone: {names}"
+        "somebody changed files of a merge of main that the role began, and it was not undone: {}",
+        named(edited)
     ))
 }
 
-/// The print of a directory.
-const DIRECTORY: &str = "directory";
-
-/// What the file at `path` holds, byte for byte, with its kind; `None` where nothing is.
-fn print_of(path: &Path) -> Result<Option<String>> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-    let failed = |e| TreeError::io(path, e);
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(None);
-        }
-        Err(e) => return Err(failed(e)),
-    };
-    Ok(Some(if meta.is_dir() {
-        DIRECTORY.into()
-    } else if meta.is_symlink() {
-        let to = std::fs::read_link(path).map_err(failed)?;
-        format!("link {:x}", Sha256::digest(to.as_os_str().as_bytes()))
-    } else if meta.is_file() {
-        let runs = meta.permissions().mode() & 0o111 != 0;
-        let Some(hash) = file_hash(path)? else {
-            return Ok(None);
-        };
-        format!("{} {hash}", if runs { "program" } else { "file" })
-    } else {
-        "other".into()
-    }))
-}
-
-/// The files that an undo takes from the checkout `src`, until it is known that each is
-/// still what was checked. They stay on the tree's file system, so that a move is a rename.
-struct Aside<'a> {
-    src: &'a Path,
-    at: PathBuf,
-    prints: Prints,
-}
-
-impl<'a> Aside<'a> {
-    /// That of the tree at `dir`; `begun` is what an undo that did not end had journaled.
-    fn new(src: &'a Path, dir: &Path, begun: Option<Prints>) -> Result<Aside<'a>> {
-        let at = dir.join("undo");
-        if begun.is_none()
-            && let Err(e) = std::fs::remove_dir(&at)
-            && e.kind() != ErrorKind::NotFound
-        {
-            return Err(TreeError::Invalid(format!(
-                "{} keeps files of an earlier undo of a merge, and this one was not undone",
-                at.display()
-            )));
-        }
-        let prints = begun.unwrap_or_default();
-        Ok(Aside { src, at, prints })
+fn named(paths: &BTreeSet<Vec<u8>>) -> Named {
+    let mut names = Named::default();
+    for p in paths {
+        names.push(&String::from_utf8_lossy(p));
     }
-
-    fn held(&self, path: &[u8]) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        self.at.join(format!("{:x}", Sha256::digest(path)))
-    }
-
-    fn print(&self, path: &[u8]) -> Option<&String> {
-        self.prints.get(&path_key(path))
-    }
-
-    /// Move the files `paths` here. Returns those that are not as their prints say.
-    fn take(&self, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>> {
-        std::fs::create_dir_all(&self.at).map_err(|e| TreeError::io(&self.at, e))?;
-        let mut late = BTreeSet::new();
-        for p in paths {
-            let Some(print) = self.print(p).filter(|print| *print != DIRECTORY) else {
-                continue;
-            };
-            let (from, to) = (self.src.join(os_path(p)), self.held(p));
-            match std::fs::rename(&from, &to) {
-                Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    return Err(TreeError::io(&from, e));
-                }
-                _ => {}
-            }
-            if print_of(&to)?.as_ref() != Some(print) {
-                late.insert(p.clone());
-            }
-        }
-        Ok(late)
-    }
-
-    /// Remove those of `paths` that still are as their prints say.
-    fn discard(&self, paths: &BTreeSet<Vec<u8>>) -> Result<()> {
-        for p in paths {
-            let held = self.held(p);
-            let found = print_of(&held)?;
-            if found.is_some() && found.as_ref() == self.print(p) {
-                std::fs::remove_file(&held).map_err(|e| TreeError::io(&held, e))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Put what is here of `paths` back where nothing took its place. Else it goes if it is
-    /// as its print says, and stays here if not.
-    fn give_back(&self, paths: &BTreeSet<Vec<u8>>) -> Result<()> {
-        let mut kept = vec![];
-        for p in paths {
-            let held = self.held(p);
-            let Some(found) = print_of(&held)? else {
-                continue;
-            };
-            let to = self.src.join(os_path(p));
-            match put_new(&held, &to) {
-                Ok(()) => continue,
-                Err(e)
-                    if !matches!(
-                        e.kind(),
-                        ErrorKind::AlreadyExists
-                            | ErrorKind::NotADirectory
-                            | ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    return Err(TreeError::io(&to, e));
-                }
-                Err(_) => {}
-            }
-            let same = found != DIRECTORY && print_of(&to)?.as_ref() == Some(&found);
-            if same || self.print(p) == Some(&found) {
-                std::fs::remove_file(&held).map_err(|e| TreeError::io(&held, e))?;
-            } else {
-                let name = single_line(&String::from_utf8_lossy(p), MAX_LABEL);
-                kept.push(format!("{name} is in {}", held.display()));
-            }
-        }
-        if !kept.is_empty() {
-            return Err(TreeError::Invalid(format!(
-                "somebody changed files while a merge of main was undone, and others took their places: {}",
-                kept.join(", ")
-            )));
-        }
-        let _ = std::fs::remove_dir(&self.at);
-        Ok(())
-    }
-}
-
-/// Move `from` to `to`, over nothing.
-fn put_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    if std::fs::symlink_metadata(from)?.is_dir() {
-        return std::fs::rename(from, to);
-    }
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    names
 }
 
 /// What Git would remove to write `file`, with all that it holds: a directory in its place,
