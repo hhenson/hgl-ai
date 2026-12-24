@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.bridge, v2 (hgl-ai#4387): the ways of `req.bridge.override`, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. v1's seven ways are unchanged. New, which a closed list takes only with the next number: `seat-renew`. The bounds are override.v2's. A note's way names it by `item.id` and `item.at`; a tree's by `item.id`, its key, and `item.host`; `ready` by the task, the pull request and the head; `turns` by the task; `seat-renew` by the seat's key, the revision and the host. `skip` and `unskip` are the kit's, not ways of this unit. v1 stays while a unit.toml names it.",
+  "description": "override.bridge, v2 (hgl-ai#4387): the ways of `req.bridge.override`, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. v1's seven ways are unchanged. New, which a closed list takes only with the next number: `seat-renew`. The bounds are override.v2's. A note's way names it by `item.id` and `item.at`; a tree's by `item.id`, its key, and `item.host`; `ready` by the task, the pull request and the head; `turns` by the task; `seat-renew` by the seat's key (or its parts, where the key is too long), the revision and the host. `skip` and `unskip` are the kit's, not ways of this unit. v1 stays while a unit.toml names it.",
   "$ref": "../common/override.v2.schema.json",
   "type": "object",
   "properties": {
@@ -298,7 +298,7 @@
       "description": "turns: rewrite a record: the bridge publishes again, from the task's workers' documents (doc.bridge.seat.<seat> `turns[]`), each turn end as it was published: the same evt.bridge.turn, under its own id, with its family, can_write, start_head and end_head, and each round-end-done statement under its own; so a lander that lost one can read the chain of turns from `main` to the reviewed head again (page 4, \"A part of that history is not enough\"). It writes no turn end anew and changes none. No v2 source."
     },
     {
-      "description": "seat-renew (rewrite a record), `hgl-ai bridge override seat renew SEAT --at REVISION --host HOST --reason TEXT [--thread ID] [--id ID]`: gets past a `doc.bridge.seat.<seat>` that cannot be read. Each part that reads stays as it is; only what does not read is dropped. A part is a top-level field, or one row of `bindings`, `turns`, `asks`, `topics` or the bridge's private `events`; it reads if the contract and the bridge's own reader take it. The raw document is kept whole: it is the record's `before`, also when the request is asked again after a crash. If the result still cannot be read, only the seat, the used binding numbers and `renewed` are written, so the way always gets past. No binding number is used twice: `voided` gets each one, up to the highest used, that no kept binding has. The binding in force stays so only if `bindings`, `voided`, `ended`, `closing` and `cleared` could all be read; otherwise each kept one is `void`, and the coordinator binds the worker again. A turn that ran and cannot be read gets its end from its published `started` event: failed, by `restart`. A control seat's topics are listed again from its topic documents that are not cleared. The document's `renewed` says what was lost; the reply and the record's `set_aside` name it too, and where a row of `turns` was dropped they say that its host's tree may hold work that was not pushed. Refused where the bridge that is asked can read the document; where there is none, or it is not at `at` (the refusal states its revision now); where `host` is not the host of the bridge that answers; where that bridge runs a turn of the seat now; and for a control seat that another host's bridge may still hold: `serving` names another host or cannot be read, and the document was written less than two minutes ago. A value that is not JSON is outside this way.",
+      "description": "seat-renew (rewrite a record), `hgl-ai bridge override seat renew SEAT --at REVISION --host HOST --reason TEXT [--thread ID] [--id ID]`: gets past a `doc.bridge.seat.<seat>` that cannot be read. Each part that reads stays as it is; only what does not read is dropped. A part is a top-level field, or one row of `bindings`, `turns`, `asks`, `topics` or the bridge's private `events`; it reads if the contract and the bridge's own reader take it. The raw document is kept whole: it is the record's `before`, also when the request is asked again after a crash. If the result still cannot be read, only the seat, the used binding numbers and `renewed` are written, so the way always gets past. No binding number is used twice: `voided` gets each one, up to the highest used, that no kept binding has; where the raw document does not show the highest, it is taken from the seat's `evt.coordinator.decision` and `evt.bridge.turn`. The binding in force stays so only if `bindings`, `voided`, `ended`, `closing` and `cleared` could all be read; otherwise each kept one is `void`, so an older one never comes into force again, and the coordinator binds the worker again; a topic is bound by its own bridge. A turn that ran and cannot be read gets its end from its published `started` event: failed, by `restart`. With no `started` event it never ran and has no end. A control seat's topics are listed again from its topic documents that are not cleared. The document's `renewed` says what was lost; the reply and the record's `set_aside` name it too, and where a row of `turns` was dropped they say that its host's tree may hold work that was not pushed. Refused where the bridge that is asked can read the document; where there is none, or it is not at `at` (the refusal states its revision now); where `host` is not the host of the bridge that answers; where that bridge runs a turn of the seat now; and for a control seat that another host's bridge may still hold: `serving` names another host or cannot be read, and the document was written less than two minutes ago. A value that is not JSON is outside this way.",
       "properties": {
         "way": {
           "const": "seat-renew"
@@ -306,7 +306,6 @@
         "item": {
           "type": "object",
           "required": [
-            "id",
             "at",
             "host"
           ],
@@ -314,7 +313,11 @@
             "id": {
               "type": "string",
               "pattern": "^(worker\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.[1-9][0-9]{0,18}|control\\.([A-Za-z0-9-]|_[0-9a-f]{2})+|topic\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.[1-9][0-9]{0,18})$",
-              "description": "SEAT: the seat as `doc.bridge.seat.<seat>` keys it (seat-parts.v1, each part in key-token.v1): `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`. Never a written name."
+              "description": "SEAT: the seat as `doc.bridge.seat.<seat>` keys it (seat-parts.v1, each part in key-token.v1): `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`. Never a written name. For a key of at most 256 characters, the bound of override.v2."
+            },
+            "seat": {
+              "$ref": "./seat-parts.v1.schema.json",
+              "description": "The seat by its parts, in place of `id`: for a key of more than 256 characters, which a repository's name can give, since each `_` and `.` in it takes three. The command takes the key as SEAT in either case."
             },
             "at": {
               "type": "integer",
@@ -326,7 +329,33 @@
               "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
               "description": "`--host HOST`: the host whose bridge does it: the seat's own, or another where that bridge is away."
             }
-          }
+          },
+          "oneOf": [
+            {
+              "description": "By its key.",
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "seat": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            },
+            {
+              "description": "By its parts.",
+              "required": [
+                "seat"
+              ],
+              "properties": {
+                "id": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            }
+          ]
         },
         "value": {
           "enum": [],

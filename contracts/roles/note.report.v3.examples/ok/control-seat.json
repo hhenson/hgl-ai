@@ -15,6 +15,7 @@
   "body": {
     "of": "debug",
     "ask": "evt-0034-7c1e",
+    "run": "20261218-170500-9c2e41",
     "text": "No debugger starts: the role `debug` has no entry in the mix. Go on without it.\n"
   }
 }
