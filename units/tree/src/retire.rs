@@ -150,6 +150,8 @@ impl Trees {
                 format!("work not on forge in {}", unpublished.join(", ")),
             ));
         }
+        // The mark names each patch too: the index can be moved away without them.
+        let patch_files: Vec<_> = patches.values().cloned().collect();
         let saved = self.salvage_path(patches)?;
         let life = if p.task.is_some() {
             p.life()?
@@ -170,7 +172,8 @@ impl Trees {
         };
         publish(
             &journal,
-            &json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}),
+            &json!({"result":receipt,"old":old,"saved":patch_files,"life":life.life,
+                "opened":life.opened}),
         )?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)

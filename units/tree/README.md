@@ -30,7 +30,10 @@ After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git
 configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
 error `tree` and names the submodule. The next `make` or `copy` finishes it.
-A first clone that was stopped is made anew.
+A first clone that was stopped is made anew. A repository whose directory is gone
+follows a changed address too, before a fetch and before `remove` asks its forge.
+Where the next commit has ordinary files in the place of a clean submodule, its
+directory goes first. If a worker's tree is refused the move, it is put back.
 
 A submodule follows the pin while it stands, without an edit, at a commit that
 its forge gave or still has on a branch or tag. An object that only the tree
@@ -88,9 +91,11 @@ each opening, and the next mark takes them over.
 
 `reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
 the life that it ended with and records the time, the reason and what the mark
-said. It refuses with `not-on-forge` while the mark names unsaved work: a
-salvage file that is still in `salvage/`, or a branch tip that the forge lacks.
-Push that work, move the salvage file away and run it again.
+said. It refuses with `not-on-forge` while the mark names unsaved work, of the
+last removal or of one before it: a salvage file that is still in `salvage/`, each
+patch of an index included, or a branch tip that the forge lacks. Push that work,
+move the salvage files away and run it again. An earlier tip that the clone no
+longer has is passed over.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.

@@ -1014,3 +1014,200 @@ fn no_removal_loses_an_edit_below_a_path_that_git_quotes() {
     assert!(patch.contains("+ours"), "{patch}");
     assert!(!tree.exists());
 }
+
+/// A second forge of `core`, with what the first one has now.
+fn mirror(w: &World) -> PathBuf {
+    let from = w.f.root.join("core.git");
+    let to = w.f.root.join("moved.git");
+    let clone = ["clone", "--quiet", "--bare"];
+    let paths = [from.to_str().unwrap(), to.to_str().unwrap()];
+    w.f.git
+        .run(&w.f.root, clone.into_iter().chain(paths))
+        .unwrap();
+    to
+}
+/// Name `url` for `core` in the `.gitmodules` of `repo`, and nothing else.
+fn readdress(w: &World, repo: &Path, url: &Path) {
+    let key = format!("submodule.{CORE}.url");
+    let args = ["config", "--file", ".gitmodules", &key];
+    w.f.git
+        .run(repo, args.into_iter().chain([url.to_str().unwrap()]))
+        .unwrap();
+    w.f.git.run(repo, ["add", ".gitmodules"]).unwrap();
+}
+fn origin(w: &World, tree: &Path) -> String {
+    let at = tree.join("src").join(CORE);
+    let url = w.f.git.run(&at, ["config", "remote.origin.url"]).unwrap();
+    url.trim().to_owned()
+}
+/// Only the ordinary files of [`files_instead`] stand in the place of the submodule.
+fn only_ordinary(w: &World, tree: &Path) {
+    let src = tree.join("src");
+    let mut names: Vec<_> = fs::read_dir(src.join(CORE))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["README", "own"]);
+    for name in names {
+        let text = fs::read_to_string(src.join(CORE).join(name)).unwrap();
+        assert_eq!(text, "ordinary");
+    }
+    let status = ["status", "--porcelain", "--ignored"];
+    assert_eq!(w.f.git.run(&src, status).unwrap(), "");
+}
+
+/// #4717: Git's own `sync` passes over the repository of a submodule without a directory.
+#[test]
+fn a_submodule_that_comes_back_follows_its_changed_address() {
+    for new_pin in [true, false] {
+        let w = world();
+        let f = &w.f;
+        let key = format!("{KEY}=debug");
+        let tree = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+        let mut pin = w.at(&tree, CORE);
+        f.free(&key, turn("debug"));
+        f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+        f.git.run(&f.seed, ["rm", "--quiet", CORE]).unwrap();
+        let bare = record(f, &f.seed);
+        push(f, &f.seed, "topic");
+        f.ok(&["copy"], copy("debug", &bare));
+        assert!(!tree.join("src").join(CORE).exists());
+        f.free(&key, turn("debug"));
+
+        let moved = mirror(&w);
+        if new_pin {
+            let to = ["remote", "set-url", "origin", moved.to_str().unwrap()];
+            f.git.run(&w.core, to).unwrap();
+            pin = w.next_core_again();
+        }
+        f.git
+            .run(&f.seed, ["checkout", &f.head, "--", ".gitmodules"])
+            .unwrap();
+        readdress(&w, &f.seed, &moved);
+        let entry = format!("160000,{pin},{CORE}");
+        f.git
+            .run(&f.seed, ["update-index", "--add", "--cacheinfo", &entry])
+            .unwrap();
+        let head = record(f, &f.seed);
+        push(f, &f.seed, "topic");
+        // The first forge is gone: nothing may ask it.
+        w.hide("core");
+        f.ok(&["copy"], copy("debug", &head));
+        assert_eq!(w.at(&tree, CORE), pin);
+        assert_eq!(origin(&w, &tree), moved.to_str().unwrap());
+        w.proved(&tree);
+    }
+}
+
+/// Ruling on #4685: the forge that `.gitmodules` names now decides at a removal.
+#[test]
+fn a_removal_asks_the_new_forge_of_a_submodule_without_a_directory() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let core = src.join(CORE);
+    let moved = mirror(&w);
+    let start = rev(f, &core, "HEAD");
+    f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
+    commit(&f.git, &core, "mine", "mine", "mine");
+    f.git.run(&core, ["push", "origin", "mine"]).unwrap();
+    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    readdress(&w, &src, &moved);
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::remove_dir_all(&core).unwrap();
+    f.free(KEY, turn("impl"));
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("commit in submodule spec/core"), "{why}");
+    let first = f.root.join("core.git");
+    f.git
+        .run(&first, ["push", moved.to_str().unwrap(), "mine"])
+        .unwrap();
+    f.ok(&["remove", KEY], Value::Null);
+    assert!(!tree.exists());
+}
+
+/// #4717: a review tree becomes the worker's at a branch with files in the submodule's place.
+#[test]
+fn a_conversion_leaves_nothing_of_a_replaced_submodule() {
+    let w = world();
+    let f = &w.f;
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    fs::write(f.seed.join(".gitignore"), "/build/\n").unwrap();
+    fs::write(f.seed.join("CMakeLists.txt"), "").unwrap();
+    f.git
+        .run(&f.seed, ["add", ".gitignore", "CMakeLists.txt"])
+        .unwrap();
+    let head = record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    let tree = dir(&f.ok(&["make"], review(&head)));
+    f.free(KEY, turn("review"));
+    let pin = w.at(&tree, CORE);
+    files_instead(&w);
+    fs::create_dir_all(f.seed.join("build")).unwrap();
+    fs::write(f.seed.join("build/out"), "tracked").unwrap();
+    f.git.run(&f.seed, ["add", "--force", "build/out"]).unwrap();
+    let next = record(f, &f.seed);
+    push(f, &f.seed, "topic");
+
+    // Git overwrites no ignored file. The refused move leaves the tree as it was.
+    let own = tree.join("src/build/out");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::write(&own, "mine").unwrap();
+    let before = f.head(&tree);
+    w.error(&["make"], again(), "tree");
+    assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
+    assert_eq!(f.head(&tree), before);
+    assert_eq!(w.at(&tree, CORE), pin);
+    w.proved(&tree);
+
+    fs::remove_dir_all(own.parent().unwrap()).unwrap();
+    let made = f.ok(&["make"], again());
+    assert_eq!(made["file"]["review"], false);
+    assert_eq!(dir(&made), tree);
+    assert_eq!(f.head(&tree), next);
+    only_ordinary(&w, &tree);
+}
+
+/// #4717: so does the restore of a worker's detached checkout, also from a commit that
+/// has no such submodule while its directory still stands there.
+#[test]
+fn a_restore_leaves_nothing_of_a_replaced_submodule() {
+    for leftover in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let head = files_instead(&w);
+        let mut at = f.head.clone();
+        if leftover {
+            f.git
+                .run(&f.seed, ["checkout", "-B", "bare", &f.head])
+                .unwrap();
+            f.git
+                .run(&f.seed, ["rm", "--quiet", "--cached", CORE])
+                .unwrap();
+            at = record(f, &f.seed);
+            push(f, &f.seed, "bare");
+            f.git.run(&src, ["fetch", "origin", "bare"]).unwrap();
+        }
+        f.git.run(&src, ["checkout", "--detach", &at]).unwrap();
+        assert!(src.join(CORE).join(".git").is_file());
+        if !leftover {
+            // The branch cannot move: the checkout goes back, with its submodule.
+            let lock = f.root.join("work/clones/demo/refs/heads/topic.lock");
+            fs::write(&lock, "held").unwrap();
+            w.error(&["make"], again(), "not-clean");
+            assert_eq!(f.head(&tree), at);
+            w.proved(&tree);
+            fs::remove_file(lock).unwrap();
+        }
+        f.ok(&["make"], again());
+        assert_eq!(f.head(&tree), head);
+        let on = f.git.run(&src, ["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(on.unwrap().trim(), "topic");
+        only_ordinary(&w, &tree);
+    }
+}

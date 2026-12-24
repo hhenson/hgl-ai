@@ -229,11 +229,14 @@ impl Trees {
     }
 
     /// The checkout moves to `next`. Git would write that commit's files among those of a
-    /// submodule whose path they take. Its repository stays.
+    /// submodule whose path they take, also of one that the present commit does not have.
+    /// Its repository stays.
     pub(crate) fn vacate_submodules(&self, src: &Path, next: &str, how: Fill) -> Result<()> {
         if !self.has_modules(src)? {
             return Ok(());
         }
+        self.drop_unfinished(src)?;
+        self.drop_leftovers(src, how)?;
         for link in self.gitlinks(src)? {
             let args = ["ls-tree", "-z", next, "--", &link.path];
             let there = self.git.run_bytes_env(src, args, &[])?;
@@ -249,6 +252,21 @@ impl Trees {
             }
         }
         Ok(())
+    }
+
+    /// The move that [`Trees::vacate_submodules`] made way for was refused: fill the
+    /// submodules of the commit that stays. What fails here is left to the next fill.
+    pub(crate) fn put_back_submodules(&self, src: &Path) {
+        let filled = self.has_modules(src).and_then(|has| {
+            if has {
+                self.fill_submodules(src, Fill::Worker)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = filled {
+            tracing::warn!(src = %src.display(), "putting the submodules back: {e}");
+        }
     }
 
     /// The directory of a submodule was deleted, its repository not: name a commit that only
@@ -565,18 +583,23 @@ impl Trees {
         within: &str,
         work: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
+        let stopped = filling(&self.home(src)?)?;
         for link in self.gitlinks(src)? {
+            if stopped.as_ref().is_some_and(|f| f.path == link.path) {
+                continue;
+            }
             let label = format!("{within}{}", link.path);
+            // Its forge is the one that .gitmodules names, whatever was set since.
             match self.found(src, &link.path)? {
-                Found::Empty => {}
-                Found::Foreign => {
-                    let stopped = filling(&self.home(src)?)?;
-                    if stopped.is_none_or(|f| f.path != link.path) {
-                        work.insert(format!("files in the place of submodule {label}"));
+                Found::Empty => {
+                    if self.has_modules(src)? {
+                        self.sync_address(src, &link)?;
                     }
                 }
+                Found::Foreign => {
+                    work.insert(format!("files in the place of submodule {label}"));
+                }
                 Found::Own => {
-                    // Its forge is the one that .gitmodules names, whatever was set since.
                     self.sync_address(src, &link)?;
                     self.foreign_files(&src.join(&link.path), &format!("{label}/"), work)?;
                 }
@@ -740,12 +763,38 @@ impl Trees {
             .transpose()
     }
 
-    /// Follow the address in `.gitmodules`. Git does nothing for one not yet known.
+    /// Follow the address in `.gitmodules`. Git does nothing for one not yet known, and
+    /// passes over the repository of one whose directory is gone.
     fn sync_address(&self, src: &Path, link: &Link) -> Result<()> {
-        if self.module_name(src, &link.path)?.is_some() {
-            let path = literal(&link.path);
+        let Some(name) = self.module_name(src, &link.path)? else {
+            return Ok(());
+        };
+        let path = literal(&link.path);
+        let own = self.found(src, &link.path)? == Found::Own;
+        let module = if own {
+            src.join(&link.path)
+        } else {
+            self.modules(src)?.join(&name)
+        };
+        let kept = own || module.join("HEAD").is_file();
+        if kept && !own {
+            // After a `deinit` Git knows it no more. Without an address this fails, and the
+            // old one stays.
             self.git
-                .run(src, ["submodule", "--quiet", "sync", "--", &path])?;
+                .output(src, ["submodule", "--quiet", "init", "--", &path])?;
+        }
+        self.git
+            .run(src, ["submodule", "--quiet", "sync", "--", &path])?;
+        if kept {
+            let key = format!("submodule.{name}.url");
+            let url = self.git.output(src, ["config", "-z", "--get", &key])?;
+            let url = url.stdout.trim_end_matches('\0');
+            if !url.is_empty() {
+                self.git.run(
+                    &module,
+                    ["config", "--replace-all", "remote.origin.url", url],
+                )?;
+            }
         }
         Ok(())
     }

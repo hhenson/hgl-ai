@@ -1806,3 +1806,81 @@ fn a_place_is_not_opened_by_hand_while_the_forge_lacks_its_branch() {
     f.ok(&REOPEN, Value::Null);
     f.ok(&["make"], make());
 }
+
+/// #4531: a later life opened the place and ended clean. The salvage before it still counts,
+/// and so does each patch that its index lists.
+#[test]
+fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
+    for named in [true, false] {
+        let f = Fixture::new();
+        let worker = dir(&f.ok(&["make"], make()));
+        let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+        for tree in [&worker, &debug] {
+            fs::write(tree.join("src/draft"), "save this edit").unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        f.free(&format!("{KEY}=debug"), turn("debug"));
+        let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+        let index = PathBuf::from(saved["salvage"].as_str().unwrap());
+        let patches: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let patches: Vec<_> = patches
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|p| PathBuf::from(p.as_str().unwrap()))
+            .collect();
+        assert_eq!(patches.len(), 2);
+        f.ok(&["make"], of(70));
+        f.free(KEY, turn("impl"));
+        assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+        if !named {
+            // The mark of a removal before this change names only the index.
+            let path = f.root.join("work/.tasks/.removed-demo#12");
+            let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let after = mark["opened"][0]["after"].as_object_mut().unwrap();
+            after.remove("saved").unwrap();
+            fs::write(path, mark.to_string()).unwrap();
+        }
+
+        let refused = |files: &[&PathBuf]| {
+            let (code, refused) = f.call(&REOPEN, Value::Null);
+            assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+            let why = refused["error"].as_str().unwrap();
+            for file in files {
+                let name = file.file_name().unwrap().to_str().unwrap();
+                assert!(why.contains(&format!("salvage/{name}")), "{why}");
+            }
+        };
+        refused(&[&index, &patches[0], &patches[1]]);
+        fs::remove_file(&index).unwrap();
+        if named {
+            refused(&[&patches[0], &patches[1]]);
+            fs::remove_file(&patches[0]).unwrap();
+            refused(&[&patches[1]]);
+        }
+        for patch in &patches {
+            let _ = fs::remove_file(patch);
+        }
+        f.ok(&REOPEN, Value::Null);
+        f.ok(&["make"], of(70));
+    }
+}
+
+/// #4531: the branch tip of an earlier removal counts too, until an opening by hand has
+/// checked it.
+#[test]
+fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    f.ok(&["remove", KEY], Value::Null);
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    assert!(refused["error"].as_str().unwrap().contains(&f.head));
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}

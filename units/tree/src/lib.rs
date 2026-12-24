@@ -426,10 +426,14 @@ impl Trees {
         if src.join(".git").is_file() {
             // Conversion or retry after checkout. Keep the worktree and its
             // output. The same branch selection and salvage apply as on add.
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", track, "-B", &own, from],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", track, "-B", &own, from];
+            let moved = self
+                .vacate_submodules(&src, from, submodule::Fill::Worker)
+                .and_then(|()| self.git.run(&src, args));
+            if let Err(e) = moved {
+                self.put_back_submodules(&src);
+                return Err(e);
+            }
         } else {
             let args: [&std::ffi::OsStr; 7] = [
                 "worktree".as_ref(),
@@ -1697,17 +1701,20 @@ impl Trees {
                 omitted_files,
             });
         }
-        self.vacate_submodules(src, pushed, submodule::Fill::Worker)?;
-        self.git.run(
-            src,
-            [
-                "merge",
-                "--ff-only",
-                "--no-overwrite-ignore",
-                "--quiet",
-                pushed,
-            ],
-        )?;
+        let args = [
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            pushed,
+        ];
+        let moved = self
+            .vacate_submodules(src, pushed, submodule::Fill::Worker)
+            .and_then(|()| self.git.run(src, args));
+        if let Err(e) = moved {
+            self.put_back_submodules(src);
+            return Err(e);
+        }
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 

@@ -69,7 +69,8 @@ impl Place {
     fn open(&self, life: Option<u64>, mut why: Value) -> Result<Life> {
         let mut now = self.life()?;
         let mark = read(&self.mark())?.unwrap_or_default();
-        why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"]});
+        why["after"] = json!({"life":now.life,"result":mark["result"],"old":mark["old"],
+            "saved":mark["saved"]});
         now.life = life.unwrap_or(now.life);
         now.opened.push(why);
         self.keep_life(&now)?;
@@ -140,32 +141,59 @@ impl Trees {
         Ok(json!({"key":key,"opened_at":at,"reason":reason,"branch":life.branch,"life":life.life}))
     }
 
-    /// Refuse while the mark names work that a new tree would start without: a salvage
-    /// that is still where the removal put it, or a branch tip that the forge lacks now.
-    /// Requires the clone lock.
+    /// Refuse while the mark names work that a new tree would start without, of this removal
+    /// or of an earlier one: a salvage that is still where the removal put it, or a branch
+    /// tip that the forge lacks now. Requires the clone lock.
     fn check_saved(&self, p: &Place) -> Result<()> {
         let mark = read(&p.mark())?.unwrap_or_default();
+        let opened = mark["opened"].as_array().map_or(&[][..], Vec::as_slice);
         let unsaved = |what: String| Err(TreeError::Refused("not-on-forge", what));
-        if let Some(saved) = mark["result"]["salvage"].as_str() {
-            match Path::new(saved).symlink_metadata() {
-                Ok(_) => {
-                    // From the work root: a home path is masked in an error.
-                    let name = Path::new(saved);
-                    let name = name.strip_prefix(self.layout.root()).unwrap_or(name);
-                    let name = name.display();
-                    return unsaved(format!(
-                        "unsaved work in {name}: push it to the task's branch, then move the file away"
-                    ));
+        let mut left = Vec::new();
+        for record in std::iter::once(&mark).chain(opened.iter().map(|o| &o["after"])) {
+            for path in saved_files(record) {
+                match path.symlink_metadata() {
+                    Ok(_) => {
+                        // From the work root: a home path is masked in an error.
+                        let name = path.strip_prefix(self.layout.root()).unwrap_or(&path);
+                        let name = name.display().to_string();
+                        if !left.contains(&name) {
+                            left.push(name);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(TreeError::io(&path, e)),
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(TreeError::io(Path::new(saved), e)),
             }
         }
-        if let Some(old) = mark["old"].as_str() {
+        if !left.is_empty() {
+            return unsaved(format!(
+                "unsaved work in {}: push it to the task's branch, then move each file away",
+                left.join(", ")
+            ));
+        }
+        // An opening by hand has checked the tip before it. A later rebase is no loss.
+        let earlier = opened
+            .iter()
+            .filter(|o| o["reason"].is_null())
+            .filter_map(|o| o["after"]["old"].as_str());
+        let last = mark["old"].as_str();
+        let tips_then: Vec<_> = last.into_iter().chain(earlier).collect();
+        if tips_then.is_empty() {
+            return Ok(());
+        }
+        let clone = self.ensure_clone(&p.repo)?;
+        let (_, tips) = self.pushed_heads(&clone, &p.repo, "")?;
+        for old in tips_then {
             check_head(old)?;
-            let clone = self.ensure_clone(&p.repo)?;
-            let (_, tips) = self.pushed_heads(&clone, &p.repo, "")?;
-            if !tips.iter().any(|tip| tip == old) && !self.is_pushed(&clone, old, &tips)? {
+            if tips.iter().any(|tip| tip == old) {
+                continue;
+            }
+            // Git drops a commit that no ref names in time: then nobody can push it.
+            if last != Some(old) && !self.has_commit(&clone, old)? {
+                tracing::warn!(key = %p.key, %old, "an earlier tip of the task's branch is gone");
+                continue;
+            }
+            if !self.is_pushed(&clone, old, &tips)? {
                 return unsaved(format!(
                     "the task's branch ended at {old}, which no branch on the forge holds: push it first"
                 ));
@@ -173,4 +201,28 @@ impl Trees {
         }
         Ok(())
     }
+}
+
+/// The salvage that the record of a removal names: its file, and each patch where that file
+/// is an index. An older record does not name the patches, so the index is read.
+fn saved_files(record: &Value) -> Vec<PathBuf> {
+    let Some(file) = record["result"]["salvage"].as_str().map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let patches = if let Some(saved) = record["saved"].as_array() {
+        saved
+            .iter()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect()
+    } else if file.extension().is_some_and(|e| e == "json") {
+        read_regular(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<BTreeMap<String, PathBuf>>(&text).ok())
+            .map(|index| index.into_values().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    std::iter::once(file).chain(patches).collect()
 }
