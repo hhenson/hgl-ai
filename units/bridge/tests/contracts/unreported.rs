@@ -50,6 +50,40 @@ async fn a_worker_goes_on_when_no_report_came_in_time() {
     w.check();
 }
 
+/// The coordinator refuses the ask: the wait ends at once, with its text.
+#[tokio::test(start_paused = true)]
+async fn a_worker_goes_on_when_the_coordinator_refuses_its_ask() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    ask_for_a_debugger(&w, DOC).await;
+    w.beats(1).await;
+    assert!(w.roles.runs().is_empty());
+    let text = "No debugger starts: the role `debug` has no entry in the mix.";
+    let body = json!({"of":"debug","ask":DEBUG,"run":RUN,"text":text});
+    let about = kit::About {
+        ask: Some(DEBUG.into()),
+        ..demo()
+    };
+    let note = Draft::new("note.report", body).v(3);
+    let note = note.id("refusal").about(about);
+    let hub = w.h.p.connect("coordinator");
+    let place = hub.send_note_to(&worker("impl"), note).await.unwrap().place;
+    w.h.ack(&place).await;
+    let doc = w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["asks"], json!([]));
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), [json!("refusal")]);
+    let given = &runs[0]["notes"][0];
+    assert_eq!(given["matched"]["id"], DEBUG);
+    assert_eq!(given["note"]["body"]["text"], text);
+    // The bridge adds no word of its own.
+    assert_eq!(words(&w.h.p.hub).len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// The limit of the host file holds from the next beat, and a bad one does not.
 #[tokio::test(start_paused = true)]
 async fn the_limit_changes_without_a_restart() {

@@ -253,9 +253,10 @@ async fn give_again(f: &Fleet, m: &Message) {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        installer: None,
         file: f.opts.file.clone(),
     };
-    let deploy = Deploy::new(opts, key.keypair()).unwrap();
+    let deploy = deploy(opts, &key);
     let ctx = Ctx {
         unit: "deploy".into(),
         hub: f.clients["deploy"].clone(),
