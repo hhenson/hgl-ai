@@ -1,4 +1,4 @@
-- Settle what the note names, by your text rules and with the commands below, if there are any. Leave to the operator or the owner what is theirs to decide.
+- Settle what the note names, by your text rules and with the commands below, if there are any. Leave to the operator what is theirs to decide, and ask the owner what only the owner can.
 - The ID of this escalation, that a command names for ESCALATION, is `about.step` in the first line of the note.
-- `hgl-ai note send` and `hgl-ai ask` are refused in this turn. A `blocked` would replace the reason that the fleet's status shows for this task.
+- `hgl-ai note send` is refused in this turn. A `blocked` would replace the reason that the fleet's status shows for this task.
 - End with a short finding in plain text: what you did, or what you could not do and who can. It is the summary of this turn, and nothing else of your answer is passed on.

@@ -395,9 +395,16 @@ pub(super) struct Requests {
     attempts: BTreeMap<Request, Attempts>,
     test_notes: BTreeMap<String, TestRun>,
     admissions: BTreeMap<String, TestAdmission>,
-    // The workers that had a turn that an `assign` began, and whether the
-    // bridge has called the worker `idle` with nothing of it since.
-    assigned: BTreeMap<String, bool>,
+    // The workers that had a turn that an `assign` began.
+    assigned: BTreeMap<String, Assigned>,
+}
+
+/// What the bridge last said of a worker after its last start of a turn.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Assigned {
+    turn: String,
+    // The worker awaits no build and no test run.
+    idle: bool,
 }
 
 impl Requests {
@@ -431,28 +438,48 @@ impl Requests {
         }
     }
 
-    /// A turn of `worker` started. The bridge admits an `assign` to a worker
-    /// only when each of its asks has an answer or can have none, and then
-    /// ends them all (hgl-ai#4213).
-    pub fn turn(&mut self, worker: &str, assign: bool) {
+    /// The turn `id` of `worker` started. The bridge admits an `assign` to a
+    /// worker only when each of its asks has an answer or can have none, and
+    /// then ends them all (hgl-ai#4213).
+    pub fn turn(&mut self, worker: &str, id: &str, assign: bool) {
         if assign {
             self.end(worker);
-            self.assigned.insert(worker.into(), false);
-        } else if let Some(idle) = self.assigned.get_mut(worker) {
-            *idle = false;
+        } else if !self.assigned.contains_key(worker) {
+            return;
+        }
+        let turn = id.into();
+        self.assigned
+            .insert(worker.into(), Assigned { turn, idle: false });
+    }
+
+    /// The end of the turn `id` says that `worker` has nothing open.
+    pub fn ended_idle(&mut self, worker: &str, id: &str) {
+        if self.assigned.get(worker).is_some_and(|a| a.turn == id) {
+            self.idle(worker);
         }
     }
 
-    /// The bridge stated the state of `worker`. It judges by the records of
-    /// the work, which are final before their events, so an ask that an
-    /// `assign` ended can have its first report later. No event names that
-    /// ask, but an `idle` worker awaits no build and no test run at all.
+    /// The bridge stated the state of `worker`. Only these three tell of its
+    /// asks: `limited`, `held` and the others are said in their place.
     pub fn stated(&mut self, worker: &str, state: &str) {
-        if let Some(idle) = self.assigned.get_mut(worker) {
-            *idle = state == "idle";
-            if *idle {
-                self.end(worker);
+        match state {
+            "idle" => self.idle(worker),
+            "busy" | "waiting" => {
+                if let Some(assigned) = self.assigned.get_mut(worker) {
+                    assigned.idle = false;
+                }
             }
+            _ => {}
+        }
+    }
+
+    // The bridge judges by the records of the work, which are final before
+    // their events, so an ask that an `assign` ended can have its first report
+    // later. No event names that ask, but an idle worker awaits none at all.
+    fn idle(&mut self, worker: &str) {
+        if let Some(assigned) = self.assigned.get_mut(worker) {
+            assigned.idle = true;
+            self.end(worker);
         }
     }
 
@@ -563,7 +590,7 @@ impl Requests {
 
     pub fn result(&mut self, request: Request, e: &Event) -> bool {
         let b = e.b;
-        if self.assigned.get(&request.seat) == Some(&true) {
+        if self.assigned.get(&request.seat).is_some_and(|a| a.idle) {
             self.attempts.entry(request.clone()).or_default().over = true;
         }
         if self.attempts.get(&request).is_some_and(|a| a.over) {

@@ -7908,34 +7908,46 @@ async fn a_report_after_the_turn_that_ended_its_ask_starts_no_wait() {
         let first = report_seven(on, "20261219-083000-ab0001", "ended-ask");
         let again = report_seven(on, "20261219-083001-ab0002", "ended-ask");
         for reports in [[&first, &again], [&again, &first]] {
-            // How many of the reports come before the bridge says `idle`.
-            for early in 0..=2 {
-                let (_, c) = context();
-                let p = Projector::default();
-                let [start, end] = assign_turn_seven();
-                let mut events = vec![
-                    bridge_seven("waiting"),
-                    assign_seven("impl", "assign-more", 122),
-                    start,
-                    end,
-                ];
-                events.extend(reports[..early].iter().map(|v| (*v).clone()));
-                events.push(bridge_seven("idle"));
-                events.extend(reports[early..].iter().map(|v| (*v).clone()));
-                let mut seq = 0;
-                for event in events {
-                    seq += 1;
-                    apply(&p, &c, event, seq).await;
+            let [start, end] = assign_turn_seven();
+            let mut end_idle = end.clone();
+            end_idle["body"]["idle"] = json!({});
+            // The seat says `idle`, or the end of the turn does. Then the seat
+            // can state another cause, before that end or after it.
+            for says_idle in [
+                vec![end, bridge_seven("idle")],
+                vec![end_idle.clone()],
+                vec![end_idle.clone(), bridge_seven("stopped")],
+                vec![bridge_seven("stopped"), end_idle],
+            ] {
+                // How many of the reports come before the last of these.
+                for early in 0..=2 {
+                    let (_, c) = context();
+                    let p = Projector::default();
+                    let mut events = vec![
+                        bridge_seven("waiting"),
+                        assign_seven("impl", "assign-more", 122),
+                        start.clone(),
+                    ];
+                    let (last, before) = says_idle.split_last().unwrap();
+                    events.extend_from_slice(before);
+                    events.extend(reports[..early].iter().map(|v| (*v).clone()));
+                    events.push(last.clone());
+                    events.extend(reports[early..].iter().map(|v| (*v).clone()));
+                    let mut seq = 0;
+                    for event in events {
+                        seq += 1;
+                        apply(&p, &c, event, seq).await;
+                    }
+                    let task = get(&c, key).await;
+                    assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
+                    assert!(task.get("waits").is_none(), "{}", task["waits"]);
+                    // The next assign inherits nothing, also after a restart.
+                    let next = assign_seven("impl", "assign-again", 123);
+                    apply(&Projector::default(), &c, next, seq + 1).await;
+                    let task = get(&c, key).await;
+                    assert_eq!(task["state"]["for"], "turn");
+                    assert_eq!(task["waits"]["detail"], "assign");
                 }
-                let task = get(&c, key).await;
-                assert_eq!(task["state"]["name"], "QUEUED", "{}", task["state"]);
-                assert!(task.get("waits").is_none(), "{}", task["waits"]);
-                // The next assign inherits nothing, also after a restart.
-                let next = assign_seven("impl", "assign-again", 123);
-                apply(&Projector::default(), &c, next, seq + 1).await;
-                let task = get(&c, key).await;
-                assert_eq!(task["state"]["for"], "turn");
-                assert_eq!(task["waits"]["detail"], "assign");
             }
         }
     }

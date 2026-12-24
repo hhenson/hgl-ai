@@ -502,7 +502,7 @@ impl Fleet {
                 s["state"] = json!("busy");
                 if parts["kind"] == "worker" {
                     let assign = e.admitted.iter().any(|n| n["kind"] == "assign");
-                    self.requests.turn(&key, assign);
+                    self.requests.turn(&key, text(&b["id"]), assign);
                 }
             } else if s["turn"].is_object()
                 && s["turn"]["started_at"].is_string()
@@ -512,6 +512,11 @@ impl Fleet {
                 self.active_turns.remove(&key);
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
+            }
+            // Not each end: only one that says so. The seat's own state can
+            // come before it, or be another than `idle` for another cause.
+            if b["phase"] == "ended" && b["idle"].is_object() {
+                self.requests.ended_idle(&key, text(&b["id"]));
             }
             self.requests.admit(&key, e);
         } else {
