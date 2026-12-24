@@ -7,6 +7,7 @@ use crate::{
     step::{assign, over, refusal, request, set_aside, take},
 };
 use hgl_ai_kit::{State, hub::memory::Stored};
+use sha2::{Digest, Sha256};
 
 const U: u64 = 73;
 const CLOSED_AT: &str = "2026-12-20T09:00:00Z";
@@ -44,7 +45,9 @@ fn wrote(p: &Player) -> Message {
 
 fn landing(p: &Player) -> Message {
     let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 0);
-    m.env.id = "landed-40".into();
+    let (pr, merge) = (40, m.body["merge"]["merge_commit"].as_str().unwrap());
+    let digest = format!("{:x}", Sha256::digest(format!("demo\0{pr}\0{merge}")));
+    m.env.id = format!("merged-{}", &digest[..24]);
     let a = m.env.about.as_mut().unwrap();
     a.repo = Some("demo".into());
     (a.issue, a.pr) = (Some(12), Some(40));
@@ -106,10 +109,14 @@ async fn unanswered<T>(p: &Player, work: impl Future<Output = T>) -> (T, Message
 
 /// The forge's word on U.
 fn issue(p: &Player, kind: &str) -> Message {
+    issue_of(p, U, kind)
+}
+
+fn issue_of(p: &Player, number: u64, kind: &str) -> Message {
     let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
     m.env.id = format!("{kind}-{}", p.hub.stored().len());
     m.env.about.as_mut().unwrap().repo = Some("demo".into());
-    m.body = json!({"kind":kind,"number":U});
+    m.body = json!({"kind":kind,"number":number});
     if kind == "issue-closed" {
         m.body["closed_at"] = json!(CLOSED_AT);
     }
@@ -163,6 +170,16 @@ fn binds(p: &Player) -> Vec<Message> {
 fn answers(p: &Player, note: &Message, verdict: &str) -> Message {
     let mut m = receipt(note, 0, NEON, verdict);
     m.env.id = format!("receipt-{}", note.place.seq);
+    inject(p, &mut m);
+    m
+}
+
+/// The same reviewer's receipt for this note, but for another head.
+fn answers_other(p: &Player, note: &Message) -> Message {
+    let mut m = receipt(note, 0, NEON, "clean");
+    m.env.id = "receipt-wrong".into();
+    m.env.about.as_mut().unwrap().head = Some(MAIN.into());
+    m.body["head"] = json!(MAIN);
     inject(p, &mut m);
     m
 }
@@ -678,7 +695,7 @@ async fn the_forge_has_to_show_the_issue_open_after_the_closing_that_is_named() 
             e["body"]["closing"] = json!({"closed_at":at});
         })
     };
-    let later = after("rel-2", "2026-12-20T09:00:01Z");
+    let later = after("rel-2", "2026-12-20T09:00:00.000000001Z");
     let why = of_refused(reply(&ctx, &later).await, true);
     assert!(why.contains("are not read yet"), "{why}");
     assert!(asks(&p).is_empty());
@@ -693,12 +710,7 @@ async fn a_receipt_for_another_head_does_not_answer_the_review() {
     let answering = p.answer_requests(&unit).await;
     let first = accepted(&ctx, "rel-1").await;
     bridge_wrote(&p, &binds(&p)[0]).await;
-    let mut wrong = receipt(&asks(&p)[0], 0, NEON, "clean");
-    wrong.env.id = "receipt-wrong".into();
-    wrong.env.about.as_mut().unwrap().head = Some(MAIN.into());
-    wrong.body["head"] = json!(MAIN);
-    inject(&p, &mut wrong);
-    play(&ctx, &wrong).await;
+    play(&ctx, &answers_other(&p, &asks(&p)[0])).await;
     assert_eq!(accepted(&ctx, "rel-2").await, first);
     play(&ctx, &answers(&p, &asks(&p)[0], "clean")).await;
     assert_ne!(accepted(&ctx, "rel-3").await, first);
@@ -760,5 +772,140 @@ async fn a_late_receipt_settles_the_bind_that_was_to_replace_its_reviewer() {
     assert_eq!(asks(&p).len(), 1);
     assert_ne!(accepted(&ctx, "rel-2").await, first);
     assert_eq!((binds(&p).len(), asks(&p).len()), (3, 2));
+    assert!(answering.findings().is_empty());
+}
+
+/// The bridge wrote the bind of the pick that is given up, so its decision goes
+/// on record. Its note does not go out, wherever that is cut.
+#[tokio::test]
+async fn a_pick_that_was_bound_and_given_up_gets_no_note_after_a_cut() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("doc.coordinator.pool", 2),
+        ("doc.coordinator.pool", 3),
+        ("evt.coordinator.decision", 0),
+        ("evt.coordinator.decision", 1),
+    ] {
+        let at = format!("{point} {after}");
+        let (p, unit, ctx) = setup_landed().await;
+        let m = wanted("rel-1", |_| ());
+        let (first, request) = unanswered(&p, reply(&ctx, &m)).await;
+        of_refused(first, true);
+        withdraw(&p, NEON).await;
+        bridge_wrote(&p, &request).await;
+
+        let answering = p.answer_requests(&unit).await;
+        p.hub.cut(point, after);
+        let id = accepted(&ctx, "rel-2").await;
+        let (steps, notes) = (decisions(&p, "review"), asks(&p));
+        assert_eq!((steps.len(), notes.len()), (2, 1), "{at}");
+        assert_eq!(steps[0].body["binding"]["model"], NEON, "{at}");
+        assert_ne!(steps[1].body["binding"]["model"], NEON, "{at}");
+        assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{at}");
+        assert_eq!(steps[1].env.id, id, "{at}");
+        let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
+        assert_eq!(step, Some(&id), "{at}");
+        assert!(answering.findings().is_empty(), "{at}");
+    }
+}
+
+/// EVT lost the landing, and the task of the change was opened again since.
+#[tokio::test]
+async fn a_lost_landing_of_an_earlier_life_is_known_by_its_id() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let landed = all(&p, "evt.lander.landed").remove(0);
+    let opened = issue_of(&p, 12, "issue-opened");
+    revise(&p, "state", "doc.state.timeline.demo.12", |d| {
+        let row = rows(&[&opened])[0].clone();
+        d["rows"].as_array_mut().unwrap().push(row);
+        d["folded"] = json!({"place":opened.place.seq,"id":opened.env.id});
+    })
+    .await;
+    let lost = expire(&ctx, [landed.place.seq]);
+    // It can be of another change, whose landing state has yet to read.
+    let why = not_yet(&lost, "rel-1").await;
+    assert!(why.contains("yet to read its landing"), "{why}");
+    let doc = json!({"repo":"demo","number":40,"head":HEAD,"closed":true,
+        "landed":{"merge":landed.body["merge"]["merge_commit"]},
+        "folded":{"place":landed.place.seq,"id":landed.env.id}});
+    let state = p.connect("state");
+    state.doc_create("doc.state.pr.demo.40", doc).await.unwrap();
+    let why = of_refused(reply(&lost, &wanted("rel-2", |_| ())).await, false);
+    assert!(why.contains("no longer holds its landing"), "{why}");
+    assert!(asks(&p).is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+/// The life that landed has no labels, so the strictest review does.
+#[tokio::test]
+async fn labels_of_an_earlier_life_do_not_choose_the_reviewer() {
+    let mut labelled = event("forge/evt.forge.issue.v1.examples/ok/labelled", 0);
+    labelled.env.id = "labelled-12".into();
+    labelled.env.about.as_mut().unwrap().repo = Some("demo".into());
+    labelled.body["number"] = json!(12);
+    labelled.body["labels"] = json!([11, 14]);
+    labelled.body["names"] = json!(["complexity:simple", "risk:low"]);
+    let mut opened = labelled.clone();
+    opened.env.id = "opened-12".into();
+    opened.body = json!({"kind":"issue-opened","number":12});
+    let (p, unit, ctx) = setup_with(14, vec![labelled, opened]).await;
+    let answering = p.answer_requests(&unit).await;
+    accepted(&ctx, "rel-1").await;
+    // The policy has this path for the class `complex` alone.
+    let step = decisions(&p, "review").remove(0);
+    assert!(reason(&step).contains("path neon "), "{}", reason(&step));
+    assert!(answering.findings().is_empty());
+}
+
+/// The closing is read after the opening that followed it, so it ended nothing.
+#[tokio::test]
+async fn a_closing_that_ended_no_life_is_not_yet() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let closed = issue(&p, "issue-closed");
+    play(&ctx, &issue(&p, "issue-opened")).await;
+    play(&ctx, &closed).await;
+    let after = |id: &str| {
+        wanted(id, |e| {
+            e["body"]["findings"] = json!([999_999]);
+            e["body"]["closing"] = json!({"closed_at":CLOSED_AT});
+        })
+    };
+    let why = of_refused(reply(&ctx, &after("rel-1")).await, true);
+    assert!(why.contains("no new life of it began"), "{why}");
+    assert!(binds(&p).is_empty());
+    play(&ctx, &issue(&p, "issue-closed")).await;
+    play(&ctx, &issue(&p, "issue-opened")).await;
+    of_accepted(&reply(&ctx, &after("rel-2")).await);
+    assert_eq!(binds(&p)[0].body["again"], true);
+    assert!(answering.findings().is_empty());
+}
+
+/// The operator's repeat is saved and cut before its note. A receipt for another
+/// head does not answer the review, so the repeat still goes out.
+#[tokio::test]
+async fn a_receipt_for_another_head_does_not_stop_a_repeat() {
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let first = accepted(&ctx, "rel-1").await;
+    bridge_wrote(&p, &binds(&p)[0]).await;
+    let ask = asks(&p).remove(0);
+    over(&p, &ask).await;
+    queued(&p, 500, U).await;
+    let mut step = request("ov-1", U, json!({"step":"review"}));
+    step.body["item"] = json!({"repo":"demo","issue":U,"pr":40,"head":HEAD});
+    let cut = Dispatch {
+        notes: Arc::new(crate::step::CutNote(false)),
+        ..service()
+    };
+    let why = refusal(super::super::ask_again::take(&cut, &ctx, &step).await);
+    assert!(why.contains("no outcome"), "{why}");
+    assert_eq!(asks(&p).len(), 1);
+    play(&ctx, &answers_other(&p, &ask)).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_ne!(accepted(&ctx, "rel-2").await, first);
+    assert_eq!(asks(&p).len(), 2);
     assert!(answering.findings().is_empty());
 }

@@ -1287,7 +1287,9 @@ was closed by hand. The rules pick the reviewer, for the class of the task that
 the change was of. No family that wrote the change is picked, also where a stage
 would take one. The rules also exclude, where they say so, a family that signed the
 head off. The writers, the sign-offs and the class come from one read of that
-task's timeline, up to the landing. A lost turn or sign-off leaves them unknown.
+task's timeline, up to the landing. The class is by the labels of the life that
+landed; without them the strictest review does. A lost turn or sign-off leaves the
+writers unknown.
 
 The landed pull request is never one of U's own, so U ends as any issue does when
 it is closed. In a later life the bind has `again` and `life`.
@@ -1299,12 +1301,12 @@ notes, ends it, and U can then have an author.
 
 A request goes out only under the rules that it was picked by. If they change
 while its bind is open, it is picked again. A bind that is needed no longer is
-settled first: written or void.
+settled first: written or void. Its note then never goes out.
 
 | Answer | When |
 | --- | --- |
 | accepted, with the decision's ID | the review is out, now or since before |
-| not yet (`again` true) | U is closed, its last life is not settled or its worker not cleared; a question holds it; it has an author; no reviewer is free; the bridge refused the bind or gave no answer; the forge has not shown U open since the closing that is named; the task of the change is not proved, or state is behind; the repository is followed |
+| not yet (`again` true) | U is closed, its last life is not settled or its worker not cleared; a question holds it; it has an author; no reviewer is free; the bridge refused the bind or gave no answer; the forge has not shown U open since the closing that is named, or that closing began no new life (close it and open it again); the task of the change is not proved, or state is behind; the repository is followed |
 | refused (`again` false) | the writers of the change cannot be known: EVT lost an event from before its landing, the turns have a gap, or it merged as the change of no task; it landed at another head; or it is U's own |
 | refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::build::Platform;
 
 /// The examples of `cmd.checks.change.v1` (hgl-ai#2686), each with its one target.
 #[test]
@@ -101,6 +102,21 @@ fn a_step_names_no_file_that_its_plan_does_not_hold() {
     }
 }
 
+/// The tester gives a step Unix sockets on Linux only, and only where it asks for them.
+#[test]
+fn the_kits_suites_with_a_service_manager_have_sockets_on_linux() {
+    let plan = include_str!("../../../plans/hgl-ai/kit/tests.toml");
+    let plan: toml::Value = toml::from_str(plan).unwrap();
+    let mut with = Vec::new();
+    for step in plan["step"].as_array().unwrap() {
+        if step.get("sockets").and_then(|s| s.as_bool()) == Some(true) {
+            assert_eq!(step["platforms"], toml::Value::from(vec!["linux"]));
+            with.push(step["name"].as_str().unwrap());
+        }
+    }
+    assert_eq!(with, ["unit", "sample-unit", "proc"]);
+}
+
 /// The two plans as they are here, by the rules that a build holds them to.
 #[test]
 fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
@@ -133,8 +149,10 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
             assert!(file.left_out.is_empty() && file.release.is_none());
             for step in &file.steps {
                 assert!(step.on.is_none() && step.paths.is_none() && step.arch.is_none());
-                assert!(step.platforms.is_none(), "{}", step.name);
-                let cwd = if step.name == "unit" { "tests" } else { "." };
+                let cwd = match step.name.trim_end_matches("-macos") {
+                    "unit" => "tests",
+                    _ => ".",
+                };
                 assert_eq!(step.cwd, cwd, "{}", step.name);
             }
         }
@@ -144,6 +162,10 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         };
         // Each step of the build is Cargo's own, and no script of the kit's.
         assert!(recipe.steps.iter().all(|s| run(s).starts_with("cargo ")));
-        assert_eq!(tests.steps.iter().map(run).collect::<Vec<_>>(), programs);
+        assert!(recipe.steps.iter().all(|s| s.platforms.is_none()));
+        for platform in [Platform::Linux, Platform::Macos] {
+            let here = tests.steps.iter().filter(|s| s.applies(platform));
+            assert_eq!(here.map(run).collect::<Vec<_>>(), programs, "{platform:?}");
+        }
     }
 }

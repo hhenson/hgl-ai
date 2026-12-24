@@ -46,14 +46,14 @@ pub(crate) struct History {
 pub(crate) struct IssueState {
     pub opened: u64,
     closed: u64,
-    // The forge's own time of that closure, in microseconds.
+    // The forge's own time of that closure, in nanoseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     closed_at: Option<i64>,
 }
 
-fn micros(at: &str) -> Option<i64> {
+fn nanos(at: &str) -> Option<i64> {
     let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
-    Some(at.timestamp_micros())
+    at.timestamp_nanos_opt()
 }
 
 impl IssueState {
@@ -75,14 +75,18 @@ impl IssueState {
         let newer = at > self.closed;
         if newer {
             self.closed = at;
-            self.closed_at = closed_at.as_str().and_then(micros);
+            self.closed_at = closed_at.as_str().and_then(nanos);
         }
         newer
     }
     /// Whether it was opened again after this closure, or after a later one.
     pub fn opened_after(&self, closed_at: &str) -> bool {
-        let asked = micros(closed_at);
+        let asked = nanos(closed_at);
         !self.closed() && asked.is_some() && self.closed_at >= asked
+    }
+    /// Whether a closure came after this place.
+    pub fn closed_since(&self, at: u64) -> bool {
+        self.closed > at
     }
 }
 

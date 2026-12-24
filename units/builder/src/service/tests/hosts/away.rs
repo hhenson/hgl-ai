@@ -260,6 +260,36 @@ async fn a_landed_artifact_with_no_live_builder_is_not_run_until_asked_again() {
     stop(&linux.worker).await;
 }
 
+/// hgl-ai#3219: its successor is about to start, so the platform does not lack a builder.
+#[tokio::test(start_paused = true)]
+async fn work_for_a_builder_in_handover_ends_as_away() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux.control("handover").await;
+    let h = mac.h.as_ref();
+    let why = "builder host-a is away: it hands over to its successor";
+    let mut service = mac.serve().await;
+    let bridge = memory.connect("bridge.host-b");
+    let answer = answered(&bridge, &mut service, ready(FIRST)).await;
+    assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+    let row = get(h, FIRST).await.unwrap().value;
+    assert_eq!(
+        (&row["status"], &row["reason"], &row["away"]),
+        (&json!("not-run"), &json!(why), &json!(LINUX))
+    );
+    assert!(row["not_run_cause"].is_null(), "{row}");
+    service.stop().await.unwrap();
+
+    let (event, id, _) = landing();
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    ended_away(&memory, h, &id, why).await;
+    // The successor takes it.
+    linux.control("active").await;
+    let host = mac.worker.route(h, &again(&id)).await.unwrap();
+    assert_eq!(host.as_deref(), Some(LINUX));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_landed_artifact_that_ended_as_away_is_published_by_whoever_is_left() {
     // A crash after the claim was settled, and one after the build was written. The

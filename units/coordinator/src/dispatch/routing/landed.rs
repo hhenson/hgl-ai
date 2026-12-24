@@ -83,6 +83,10 @@ pub(in crate::dispatch) struct Landed {
     /// A later decision whose note never went out, until the next names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unsent: Option<String>,
+    /// The unsent request that is given up. Saved before its bind is settled,
+    /// since that can put its decision on record: its note never goes out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired: Option<String>,
     /// The NOTE places of those that went out, each with its reviewer.
     notes: Vec<(u64, Seat)>,
 }
@@ -227,10 +231,32 @@ enum Landing {
     Lost,
 }
 
-async fn landing(hub: &dyn Hub, line: &Line, (pr, head): (u64, &str)) -> Result<Landing> {
+/// The ID of the pull request's landing, once state has read its merge. The
+/// contract of `evt.lander.landed` says how the ID is made.
+async fn landing_id(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Option<String>> {
+    let token = hgl_ai_kit::key_token(repo).map_err(anyhow::Error::msg)?;
+    let doc = hub.doc_get(&format!("doc.state.pr.{token}.{pr}")).await?;
+    let merge = doc
+        .as_ref()
+        .and_then(|d| d.value["landed"]["merge"].as_str());
+    Ok(merge.map(|merge| {
+        let digest = format!("{:x}", Sha256::digest(format!("{repo}\0{pr}\0{merge}")));
+        format!("merged-{}", &digest[..24])
+    }))
+}
+
+async fn landing(
+    hub: &dyn Hub,
+    line: &Line,
+    (repo, pr, head): (&str, u64, &str),
+) -> Result<Landing> {
     let mut lost = 0;
+    let id = landing_id(hub, repo, pr).await?;
     for row in line.of("evt.lander.landed") {
         let Some(found) = kept(hub, std::slice::from_ref(&row)).await? else {
+            if id.as_ref() == Some(&row.0) {
+                return Ok(Landing::Lost);
+            }
             lost = row.1;
             continue;
         };
@@ -246,7 +272,11 @@ async fn landing(hub: &dyn Hub, line: &Line, (pr, head): (u64, &str)) -> Result<
             }
         }
     }
-    // One from before the task was opened again was of another change.
+    if id.is_some() {
+        return Ok(Landing::Unread);
+    }
+    // Its ID is not known. One from the last life is taken for it. One from
+    // before can be of another change.
     let began = opened_before(hub, line, u64::MAX).await?.unwrap_or(0);
     Ok(if lost > began {
         Landing::Lost
@@ -255,8 +285,8 @@ async fn landing(hub: &dyn Hub, line: &Line, (pr, head): (u64, &str)) -> Result<
     })
 }
 
-/// The class of the task at its landing. Without all of its labels the
-/// strictest review does.
+/// The class by the labels of the life that landed. Without all of them the
+/// strictest review does: those of an earlier life were for another change.
 async fn class(hub: &dyn Hub, rows: &[(String, u64)]) -> Result<Requirement> {
     let mut labels = crate::review::History::default();
     for m in kept(hub, rows).await?.unwrap_or_default() {
@@ -298,7 +328,7 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
             "state has yet to write the timeline of {repo}#{issue}"
         ));
     };
-    let at = match landing(hub, &line, (pr, head)).await? {
+    let at = match landing(hub, &line, (repo, pr, head)).await? {
         Landing::At(at) => at,
         Landing::Other(at) => return refused(&format!("it landed at {at}")),
         Landing::Unread => return wait("state has yet to read its landing"),
@@ -344,11 +374,14 @@ async fn wrote(hub: &dyn Hub, ask: &Ask, rules: &Rules) -> Result<Result<By, Sai
     };
     let signers = signoffs.iter().filter(signs);
     let signers = signers.filter_map(|m| m.body["family"].as_str().map(str::to_owned));
+    let began = opened_before(hub, &line, at).await?.unwrap_or(0);
+    let mut issue = before("evt.forge.issue");
+    issue.retain(|(_, seq)| *seq >= began);
     Ok(Ok(By {
         writers,
         contributors,
         signers: signers.collect(),
-        class: class(hub, &before("evt.forge.issue")).await?,
+        class: class(hub, &issue).await?,
     }))
 }
 
@@ -545,6 +578,14 @@ impl Dispatch {
                 "the closing of {repo}#{issue} and its opening again are not read yet"
             ));
         }
+        // One closing that was read after a later opening ends no life. The
+        // reviewer of this one would then be bound with no `again`.
+        if issue_state.closed_since(j.row.closing.started) {
+            return wait(format!(
+                "{repo}#{issue} was closed and opened again, and no new life of it began: close \
+                 it and open it again"
+            ));
+        }
         let asks = crate::question::aside(&j.row.asks_owner(hub).await?);
         j.row.held = asks.is_some();
         // A cut one is finished, and an answered one is over.
@@ -594,6 +635,7 @@ impl Dispatch {
             class: by.class,
             asked: None,
             unsent: None,
+            retired: None,
             notes: Vec::new(),
         }));
         let plan = Box::pin(self.plan_landed(hub, j)).await?;
@@ -834,6 +876,11 @@ impl Dispatch {
     /// If not, its bind is settled and the row has no request.
     async fn still_due(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<bool> {
         let order = j.row.routing.review.clone().context("no review order")?;
+        let landed = j.row.routing.landed.as_ref();
+        if landed.is_some_and(|l| l.retired.as_ref() == Some(&order.id)) {
+            self.retire_unsent(hub, j, rev).await?;
+            return Ok(false);
+        }
         let now = hub.doc_get(RULES).await?.context("missing rules")?.revision;
         if order.revision == now || hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
@@ -862,11 +909,20 @@ impl Dispatch {
         let Some(order) = j.row.routing.review.clone().filter(|o| !o.sent) else {
             return Ok(());
         };
+        if let Some(landed) = &mut j.row.routing.landed
+            && landed.retired.as_ref() != Some(&order.id)
+        {
+            landed.retired = Some(order.id.clone());
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
         self.supplant(hub, j, &order).await?;
         let out = hub.fetch(&order.id).await?.is_some();
         let routing = &mut j.row.routing;
-        if let Some(landed) = routing.landed.as_mut().filter(|_| out) {
-            landed.unsent = Some(order.id);
+        if let Some(landed) = &mut routing.landed {
+            landed.retired = None;
+            if out {
+                landed.unsent = Some(order.id);
+            }
         }
         routing.review = None;
         routing.waiting = None;
