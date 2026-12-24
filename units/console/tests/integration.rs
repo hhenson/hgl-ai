@@ -343,6 +343,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/", "app.js"),
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
+        ("/find.js", "export function parse"),
         ("/smooth.js", "export function change"),
         ("/tap.js", "export function tapping"),
         ("/proof.js", "export async function prove"),
@@ -364,6 +365,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("find.js", include_str!("../web/find.js")),
+        ("find.test.mjs", include_str!("find.test.mjs")),
         ("model.js", include_str!("../web/model.js")),
         ("model.test.mjs", include_str!("model.test.mjs")),
         ("tap.js", include_str!("../web/tap.js")),
@@ -373,7 +376,7 @@ fn the_pages_own_tests() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "model.test.mjs", "tap.test.mjs"])
+        .args(["--test", "find.test.mjs", "model.test.mjs", "tap.test.mjs"])
         .current_dir(dir.path())
         .output()
         .expect("node");
@@ -401,7 +404,7 @@ fn a_browser_that_stops_is_reported() {
     assert!(run.status.success(), "{text}");
 }
 
-/// How the page changes, in a real browser with the page's files as they are embedded. A
+/// How the page changes, and the list of threads, in a real browser with the page's files as they are embedded. A
 /// host without one, or whose sandbox does not let it start, runs the rest and says so: a
 /// need of the step in `tests.toml` would leave the whole verdict open there.
 #[test]
@@ -413,6 +416,7 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/find.js", include_str!("../web/find.js")),
         ("web/key.js", include_str!("../web/key.js")),
         ("web/model.js", include_str!("../web/model.js")),
         ("web/proof.js", include_str!("../web/proof.js")),
@@ -422,12 +426,14 @@ fn a_change_moves_the_page_smoothly() {
         ("browser.mjs", include_str!("browser.mjs")),
         ("burst.mjs", include_str!("burst.mjs")),
         ("smooth.test.mjs", include_str!("smooth.test.mjs")),
+        ("threads.mjs", include_str!("threads.mjs")),
+        ("threads.test.mjs", include_str!("threads.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
     ] {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "smooth.test.mjs"])
+        .args(["--test", "smooth.test.mjs", "threads.test.mjs"])
         .current_dir(dir.path())
         .output()
         .expect("node");
