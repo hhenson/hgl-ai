@@ -237,6 +237,12 @@ impl Host {
         Ok(())
     }
 
+    /// No order for deploy itself is open. A `broken` one is.
+    fn own_is_idle(&self) -> bool {
+        let own = self.units.get(OWN);
+        own.is_none_or(|r| r.state == State::Idle)
+    }
+
     /// A unit that the settings no longer hold loses its version, as another can be
     /// installed before it comes back. Its journal and what failed stay. So does all of
     /// it while the service still has to read how its last order ended.
@@ -279,9 +285,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     host.take_units(&units.collect(), &options.host, &plan)
         .await?;
     // An older agent leaves the marker, and a crash of this one must not go by it.
-    let own = host.units.get(OWN).map(|r| r.state);
-    if own.is_none_or(|state| state.stage().is_none()) {
-        Marker::beside(&cfg.lock).remove();
+    let marker = Marker::beside(&cfg.lock);
+    if host.own_is_idle() {
+        marker.tidy();
     }
     // The save below stores the limits.
     let _ = host.limits.refresh(options.file.as_deref());
@@ -313,6 +319,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
+        if store.host.own_is_idle() && marker.there() {
+            marker.tidy();
+        }
         // Each turn without an order for this host saves the report.
         let held = |unit: &str| cfg.units.contains_key(unit);
         store.host.forget_left(held, &options.host, &p);
@@ -409,10 +418,6 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
-        // Before the save: a crash between the two must not undo a roll that is over.
-        if let (State::Idle | State::Broken, Some(marker)) = (state, &self.marker) {
-            marker.remove();
-        }
         self.save().await
     }
 
@@ -658,8 +663,22 @@ impl Deployer<'_, '_> {
         self.reconcile(true).await
     }
 
+    /// Before an order for deploy itself ends. If the marker cannot go, the order stays
+    /// open for the next round. An error here would end the agent, and with the marker
+    /// there that alone puts the version before back.
+    fn unmarked(&self) -> bool {
+        let removed = self.marker.as_ref().map_or(Ok(()), Marker::remove);
+        if let Err(e) = &removed {
+            tracing::warn!(error = %e, "the order stays open: cannot remove the marker");
+        }
+        removed.is_ok()
+    }
+
     // Nothing is installed. An interrupted order can be given again.
     async fn cancel(&mut self, why: &str, interrupted: bool) -> Result<()> {
+        if !self.unmarked() {
+            return self.save().await;
+        }
         self.record.reason = Some(why.chars().take(200).collect());
         self.record.journal.finish("not installed");
         self.record.completed = Some(self.flight.id().into());
@@ -668,6 +687,7 @@ impl Deployer<'_, '_> {
         self.enter(State::Idle).await
     }
 
+    // The marker stays: what is installed can be a version that does not start.
     async fn halt(&mut self, why: &str) -> Result<()> {
         self.record.reason = Some(why.into());
         self.record.journal.finish("broken");
@@ -685,6 +705,10 @@ impl Deployer<'_, '_> {
             return Ok(());
         }
         let found = self.repaired().await?;
+        // Before the answer is noted, as that is asked for once.
+        if found.is_ok() && !self.unmarked() {
+            return self.save().await;
+        }
         let refused = found.as_ref().err().cloned();
         self.record.repair = Some(end::Repair { request, refused });
         let Ok((installed, previous)) = found else {
@@ -1082,6 +1106,9 @@ impl Deployer<'_, '_> {
     // Commit an outbox entry before either publication. Reuse the same id
     // after a crash, including a lost reply from the rules unit.
     async fn finish(&mut self, restored: bool) -> Result<()> {
+        if !self.unmarked() {
+            return self.save().await;
+        }
         let op = self.flight.op();
         if restored {
             let why = self.mark_failed();

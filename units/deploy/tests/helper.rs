@@ -34,14 +34,48 @@ fn a_pair_that_is_not_in_use_takes_a_program_without_a_roll() {
     rehearse("rehearse-idle.sh");
 }
 
+/// Deploy's own program, with the helper cut off after each of its commits: the old agent
+/// runs again, and nothing is left halfway.
+#[test]
+fn an_install_of_deploy_itself_that_is_killed_anywhere_leaves_an_agent() {
+    cut_off("install", "kill");
+}
+#[test]
+fn an_install_of_deploy_itself_with_a_reboot_anywhere_leaves_an_agent() {
+    cut_off("install", "reboot");
+}
+#[test]
+fn a_way_back_that_is_killed_anywhere_leaves_an_agent() {
+    cut_off("back", "kill");
+}
+#[test]
+fn a_way_back_with_a_reboot_anywhere_leaves_an_agent() {
+    cut_off("back", "reboot");
+}
+
+fn cut_off(verb: &str, how: &str) {
+    for commit in 1..=4 {
+        rehearse_with("rehearse-own.sh", &format!("{verb} {commit} {how}"));
+    }
+}
+
 fn rehearse(script: &str) {
+    rehearse_with(script, "");
+}
+
+fn rehearse_with(script: &str, cut: &str) {
     let root = tempfile::tempdir().unwrap();
     let script = std::env::current_dir().unwrap().join("helper").join(script);
     let status = Command::new("podman")
         .current_dir(root.path())
+        .env("CUT", cut)
         .args(["unshare", "sh"])
         .arg(&script)
         .status()
         .expect("Linux deploy rehearsal needs rootless Podman");
-    assert!(status.success(), "{} failed: {status}", script.display());
+    assert!(
+        status.success(),
+        "{} {cut} failed: {status}",
+        script.display()
+    );
 }

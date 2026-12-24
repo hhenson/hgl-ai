@@ -48,7 +48,7 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
 pub fn readers(
     verb: &str,
     staged: impl Fn(&str) -> bool,
-    label: impl Fn(&str) -> String,
+    label: impl Fn(&str) -> Result<String>,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<Vec<&'static str>> {
     let staged = crate::doctor::POLICY_READERS
@@ -57,7 +57,7 @@ pub fn readers(
     let state = |service: &str| control(&["show", "-p", "ActiveState", "--value", service]);
     let mut running = vec![];
     for name in staged {
-        let service = label(name);
+        let service = label(name)?;
         if verb == "stop" {
             control(&["stop", &service]).with_context(|| format!("cannot stop {name}"))?;
         }
@@ -207,7 +207,7 @@ mod tests {
             let found = readers(
                 verb,
                 |_| true,
-                crate::pair::single,
+                |name| Ok(crate::pair::single(name)),
                 |args| {
                     let service = args.last().unwrap().to_string();
                     let state = match service.as_str() {
@@ -245,7 +245,7 @@ mod tests {
         let none = readers(
             "stop",
             |_| false,
-            crate::pair::single,
+            |name| Ok(crate::pair::single(name)),
             |_| panic!("nothing is staged"),
         );
         assert_eq!(none.unwrap(), Vec::<&str>::new());

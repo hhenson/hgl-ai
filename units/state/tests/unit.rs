@@ -8179,3 +8179,227 @@ async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
     }
     assert_eq!(relay.exchanges().len(), asked);
 }
+
+/// An event as the hub took it at `at`, a compact stamp.
+fn taken_at(v: Value, seq: u64, at: &str) -> Message {
+    let mut m = msg(v, seq);
+    let at = hgl_ai_kit::clock::parse_stamp(at).unwrap();
+    m.place = m.place.with_accepted_at(at);
+    m
+}
+
+#[tokio::test]
+async fn a_day_has_a_line_of_each_kind() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut release = example("evt.release.published.v1", "published");
+    release["env"]["about"] = json!({"repo":"demo"});
+    // Issue 12 has a headline, 17 only its title, and 1007 neither.
+    let mut headline = example("evt.lander.landed.v1", "review-two-stages");
+    let mut title = headline.clone();
+    headline["env"]["about"]["issue"] = json!(12);
+    title["env"]["about"]["issue"] = json!(17);
+    title["env"]["about"]["pr"] = json!(35);
+    let mut secret = example("evt.rules.changed.v1", "repo-cap");
+    secret["body"]["reason"] = json!("two\nlines, token=abcdefghijklmnop");
+    let ready = example("evt.roles.ready.v1", "with-headline");
+    let events = [
+        ready.clone(),
+        example("evt.forge.issue.v1", "opened-with-text"),
+        release,
+        headline,
+        title,
+        example("evt.lander.landed.v1", "by-rules"),
+        example("evt.deploy.rolled.v1", "rolled"),
+        example("evt.deploy.rolled_back.v1", "complete-over-marked"),
+        example("evt.rules.changed.v1", "repo-cap"),
+        secret,
+    ];
+    for (seq, v) in (1..).zip(events) {
+        let m = taken_at(v, seq, &format!("20261218T0100{seq:02}Z"));
+        assert_eq!(p.handle(&c, &m).await, Handled::Done, "place {seq}");
+    }
+    let doc = get(&c, "day.2026-12-18").await;
+    assert_eq!(doc["day"], "2026-12-18");
+    assert_eq!(doc["folded"], json!({"id":"event-10","place":10}));
+    assert!(doc.get("cut").is_none());
+    assert_eq!(
+        doc["lines"],
+        json!([
+            {"at":"20261218T010003Z","kind":"release","text":"demo 2026.12.12",
+             "repo":"demo","version":"2026.12.12"},
+            {"at":"20261218T010004Z","kind":"landing","text":ready["body"]["headline"],
+             "repo":"demo","issue":12,"pr":34},
+            {"at":"20261218T010005Z","kind":"landing","text":"Preserve newlines",
+             "repo":"demo","issue":17,"pr":35},
+            {"at":"20261218T010006Z","kind":"landing","text":"hgl-ai PR #365",
+             "repo":"hgl-ai","issue":1007,"pr":365},
+            {"at":"20261218T010007Z","kind":"deploy","text":"bridge a1b2c3d rolled on host-a",
+             "unit":"bridge","version":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+             "hosts":["host-a"]},
+            {"at":"20261218T010008Z","kind":"deploy",
+             "text":"builder 3c4d5e6 rolled back to another build of it on host-a: \
+                health: hub check failed",
+             "unit":"builder","version":"3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+             "hosts":["host-a"]},
+            {"at":"20261218T010009Z","kind":"rule",
+             "text":"fleet.open_prs.hgl-ai: hgl-ai may have 6 open pull requests",
+             "key":"fleet.open_prs.hgl-ai","revision":45,"thread":"q-48e3329e"},
+            {"at":"20261218T010010Z","kind":"rule",
+             "text":"fleet.open_prs.hgl-ai: two lines, [redacted]",
+             "key":"fleet.open_prs.hgl-ai","revision":45,"thread":"q-48e3329e"},
+        ])
+    );
+    let shown = command::run(c.hub.as_ref(), &args(&["get", "day.2026-12-18"]))
+        .await
+        .unwrap();
+    assert_eq!(shown.value["value"], doc);
+}
+
+#[tokio::test]
+async fn a_unit_rolled_on_three_hosts_is_one_line_and_so_is_an_event_given_twice() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut seq = 0;
+    for host in ["host-a", "host-b", "host-c"] {
+        let mut v = example("evt.deploy.rolled.v1", "rolled");
+        v["body"]["host"] = json!(host);
+        seq += 1;
+        for handler in [&p, &p, &Projector::default()] {
+            apply(handler, &c, v.clone(), seq).await;
+        }
+    }
+    let day = get(&c, "day.2026-12-18").await;
+    let lines = day["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["hosts"], json!(["host-a", "host-b", "host-c"]));
+    assert_eq!(lines[0]["text"], "bridge a1b2c3d rolled on 3 hosts");
+
+    let mut back = example("evt.deploy.rolled_back.v1", "rolled-back");
+    back["body"]["host"] = json!("host-c");
+    apply(&p, &c, back, 4).await;
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(day["lines"][0]["hosts"], json!(["host-a", "host-b"]));
+    assert_eq!(
+        day["lines"][0]["text"],
+        "bridge a1b2c3d rolled on 2 hosts; rolled back on host-c: health: hub check failed"
+    );
+
+    // A landing given twice, also after a restart.
+    let landed = example("evt.lander.landed.v1", "by-owner");
+    for handler in [&p, &p, &Projector::default()] {
+        apply(handler, &c, landed.clone(), 5).await;
+    }
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(day["lines"][1]["text"], "hgl-ai PR #2411");
+    assert!(day["lines"][1].get("issue").is_none());
+}
+
+#[tokio::test]
+async fn a_host_stands_on_the_line_of_the_one_version_that_it_has() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let back = example("evt.deploy.rolled_back.v1", "rolled-back");
+    let newer = example("evt.deploy.rolled.v1", "rolled");
+    let mut older = newer.clone();
+    older["body"]["version"] = back["body"]["prior"].clone();
+    let mut elsewhere = older.clone();
+    elsewhere["body"]["host"] = json!("host-b");
+    // Another unit on the same host is left alone.
+    let other = example("evt.deploy.rolled.v1", "rolled-by-override");
+    let seen = [
+        (older, json!([["host-a"]])),
+        (elsewhere, json!([["host-a", "host-b"]])),
+        (other, json!([["host-a", "host-b"], ["host-a"]])),
+        (newer.clone(), json!([["host-b"], ["host-a"], ["host-a"]])),
+        (back, json!([["host-b", "host-a"], ["host-a"], []])),
+        (newer, json!([["host-b"], ["host-a"], ["host-a"]])),
+    ];
+    let mut texts = Vec::new();
+    for (seq, (v, hosts)) in (1..).zip(seen) {
+        apply(&p, &c, v, seq).await;
+        let day = get(&c, "day.2026-12-18").await;
+        let lines = day["lines"].as_array().unwrap();
+        let shown: Vec<_> = lines.iter().map(|l| l["hosts"].clone()).collect();
+        assert_eq!(json!(shown), hosts, "place {seq}");
+        texts = lines.iter().map(|l| l["text"].clone()).collect();
+    }
+    // The text keeps where each was rolled that day.
+    assert_eq!(texts[0], "bridge 9f8e7d6 rolled on 2 hosts");
+    assert_eq!(
+        texts[2],
+        "bridge a1b2c3d rolled on host-a; was rolled back on host-a: health: hub check failed"
+    );
+}
+
+#[tokio::test]
+async fn midnight_in_utc_by_the_time_of_the_hub_parts_two_days() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let v = example("evt.deploy.rolled.v1", "rolled");
+    for (seq, at) in [(1, "20261217T235959Z"), (2, "20261218T000000Z")] {
+        assert_eq!(
+            p.handle(&c, &taken_at(v.clone(), seq, at)).await,
+            Handled::Done
+        );
+    }
+    for (day, seq, at) in [
+        ("2026-12-17", 1, "20261217T235959Z"),
+        ("2026-12-18", 2, "20261218T000000Z"),
+    ] {
+        let doc = get(&c, &format!("day.{day}")).await;
+        assert_eq!(doc["folded"]["place"], seq);
+        assert_eq!(doc["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["lines"][0]["at"], at);
+    }
+}
+
+// A restart folds the index again. A day whose events can be gone stays.
+#[tokio::test]
+async fn a_restart_repairs_a_recent_day_and_leaves_an_older_one() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let rolled = example("evt.deploy.rolled.v1", "rolled");
+    let p = Projector::default();
+    apply(&p, &c, rolled.clone(), 1).await;
+    let good = get(&c, "day.2026-12-18").await;
+    let mut damaged = good.clone();
+    damaged["lines"] = json!([]);
+    let damage = async || {
+        let key = "doc.state.day.2026-12-18";
+        let at = c.hub.doc_get(key).await.unwrap().unwrap().revision;
+        c.hub.doc_update(key, damaged.clone(), at).await.unwrap();
+    };
+    damage().await;
+    clock.advance(chrono::Duration::days(14));
+    apply(&Projector::default(), &c, rolled.clone(), 1).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, good);
+    damage().await;
+    clock.advance(chrono::Duration::seconds(1));
+    apply(&Projector::default(), &c, rolled, 1).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, damaged);
+}
+
+#[tokio::test]
+async fn a_day_whose_only_event_is_skipped_is_withdrawn_until_it_is_given_again() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.deploy.rolled.v1", "rolled"), 1).await;
+    let good = get(&c, "day.2026-12-18").await;
+    let mut v = example("override-record.v1", "skip-done");
+    v["body"]["item"]["id"] = json!("event-1");
+    v["body"]["aside"] = json!("event-1");
+    apply(&p, &c, v.clone(), 2).await;
+    let day = get(&c, "day.2026-12-18").await;
+    assert_eq!(day["lines"], json!([]));
+    assert_eq!(day["withdrawn"], true);
+    v["body"]["way"] = json!("unskip");
+    v["body"]["request"] = json!("give-again");
+    apply(&p, &c, v, 3).await;
+    assert_eq!(get(&c, "day.2026-12-18").await, good);
+}

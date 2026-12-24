@@ -5,7 +5,8 @@ commands = ["status", "state"]
 provides = [
   "doc.state.task.v1", "doc.state.timeline.v1", "doc.state.thread.v2",
   "doc.state.pr.v1", "doc.state.host.v1", "doc.state.seat.v2",
-  "doc.state.unit.v1", "doc.state.usual.v1", "override.state.v1",
+  "doc.state.unit.v1", "doc.state.usual.v1", "doc.state.day.v1",
+  "override.state.v1",
 ]
 consumes = [
   "up.v1", "override-record.v1", "doc.rules.v2",

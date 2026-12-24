@@ -95,6 +95,7 @@ async fn wire_bound_precedes_pending_and_legacy_oversize_is_recoverable() {
     let m = messages[0].decode().unwrap();
     assert_eq!(m.body["comment"], 9);
     assert!(m.body.get("body").is_none());
+    assert_eq!(m.body["wire_cut"]["original_bytes"], 180_000);
     assert!(
         bus.writes()
             .iter()

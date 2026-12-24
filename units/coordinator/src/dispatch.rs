@@ -167,6 +167,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // The workers that stand still, and the turns that the controller gave.
+    #[serde(default)]
+    one_more: Box<routing::OneMore>,
     // Readies that the forge refused, until each is handed back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unserved: Vec<routing::HandBack>,
@@ -211,6 +214,9 @@ struct Unassigned {
     /// No bind: a reviewer was to be asked again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     review: bool,
+    /// No bind: the controller's one more turn did not go out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    turn: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,6 +263,7 @@ impl Row {
             parked: None,
             last_note: None,
             stepped: None,
+            one_more: Default::default(),
             unserved: Vec::new(),
             refused_ready: None,
             unassigned: None,
@@ -892,6 +899,7 @@ impl Dispatch {
             offered,
             told: false,
             review: false,
+            turn: false,
         }
     }
 
@@ -900,7 +908,9 @@ impl Dispatch {
         let Some(owed) = j.row.unassigned.as_mut().filter(|u| !u.told) else {
             return Ok(rev);
         };
-        if owed.review {
+        if owed.turn {
+            crate::wake::not_given(hub, &j.row.task, owed.at, &owed.why).await?;
+        } else if owed.review {
             crate::wake::unasked(hub, &j.row.task, owed.at, &owed.why).await?;
         } else {
             crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
@@ -2281,6 +2291,10 @@ impl Unit for Dispatch {
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();
         self.take_step(ctx.hub.as_ref(), req, ov).await
+    }
+    async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
+        self.tuning.refresh();
+        Box::pin(self.take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();

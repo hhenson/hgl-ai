@@ -72,6 +72,22 @@ backlog or a replay gives the same figures. Read it with
 `hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
 `rebuild`: a restart of the service folds it again.
 
+`doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
+changed rule of a day in UTC, by the time at which the hub took the event
+(hgl-ai#3950). A landing has its task's headline as of then, else its issue's
+title, else the pull request's number. A version of a unit has one line a day:
+`hosts` are those that have it by the last event of that day: a host leaves the
+line when it takes another version, and comes back when that one is rolled back.
+The text says where it was rolled, and gives each roll-back with its reason. A change of several rules has a line for each key. At 2,000 lines or
+512 KiB the oldest landings are left out first, then the oldest other lines.
+Read it with `hgl-ai state get day.2026-12-22`.
+A day that began more than 14 days ago is left as it is: a rebuild refuses it
+and says why, and a restart does not write it again. Only a missing document, or
+a later event of that day, is still written. `override.state.v1` does not take a
+day's key for `rebuild` yet, so for now the command refuses every day. That is a
+follow-up in a contracts change of its own. Until then a restart of the service
+folds the newer days again.
+
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
