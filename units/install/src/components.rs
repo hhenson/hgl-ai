@@ -188,7 +188,8 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
     };
     if !system.is_empty() {
         let services = system.iter().map(|app| service(app));
-        all.extend(show(host, Cmd::new("/usr/bin/systemctl"), services));
+        let system = Cmd::new("/usr/bin/systemctl");
+        all.extend(show(&host.system(), system, services));
     }
     all
 }
@@ -207,7 +208,11 @@ fn read_user(host: &Host, apps: &[&str]) -> Units {
         .iter()
         .map(|app| (crate::pair::label(&host.home, app), service(app)))
         .collect();
-    let mut units = show(host, cmd, labels.iter().map(|(label, _)| label.clone()));
+    let mut units = show(
+        &host.system(),
+        cmd,
+        labels.iter().map(|(label, _)| label.clone()),
+    );
     // Each is known by its component, whatever service it runs in.
     for (label, name) in labels.into_iter().filter(|(label, name)| label != name) {
         if let Some(unit) = units.remove(&label) {
@@ -218,14 +223,33 @@ fn read_user(host: &Host, apps: &[&str]) -> Units {
     units
 }
 
-fn show(host: &Host, cmd: Cmd, services: impl Iterator<Item = String>) -> Units {
+/// Those of `apps`, which have a login of their own, that run or that a boot starts. The
+/// user manager of the hub's login knows nothing of them.
+pub fn busy_apart(sys: &dyn System, apps: &[&str]) -> Result<Vec<String>> {
+    if apps.is_empty() {
+        return Ok(vec![]);
+    }
+    let services = apps.iter().map(|app| service(app));
+    let found = show(sys, Cmd::new("/usr/bin/systemctl"), services);
+    let mut busy = vec![];
+    for app in apps {
+        let service = service(app);
+        let unit = found.get(&service);
+        let unit = unit.with_context(|| format!("the host's manager does not state {service}"))?;
+        if unit.file != File::Disabled || !(unit.stopped || unit.failed) {
+            busy.push(format!("{app} (the host's own {service})"));
+        }
+    }
+    Ok(busy)
+}
+
+fn show(sys: &dyn System, cmd: Cmd, services: impl Iterator<Item = String>) -> Units {
     let cmd = cmd
         .args(["--no-pager", "--no-ask-password"])
         .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
         .args(services)
         .bounded_output(1 << 16);
-    host.system()
-        .run(&cmd)
+    sys.run(&cmd)
         .ok()
         .filter(|o| o.ok() && !o.stdout_invalid)
         .map(|o| units(&o.stdout))
@@ -519,6 +543,43 @@ mod tests {
         // A unit file that was never written has no file state.
         let absent = "Id=a.service\nActiveState=inactive\nUnitFileState=";
         assert_eq!(units(absent)["a.service"], OFF);
+    }
+
+    #[test]
+    fn one_with_a_login_of_its_own_is_busy_by_the_hosts_manager() {
+        use crate::sys::Output;
+        struct Host(String);
+        impl System for Host {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                let line = cmd.line();
+                assert!(!line.contains("--user"), "{line}");
+                assert!(line.ends_with("hgl-v3-console.service"), "{line}");
+                Ok(Output::success(self.0.clone()))
+            }
+        }
+        let ask = |active: &str, file: &str| {
+            let said =
+                format!("Id=hgl-v3-console.service\nActiveState={active}\nUnitFileState={file}\n");
+            busy_apart(&Host(said), &["console"]).unwrap()
+        };
+        let named = ["console (the host's own hgl-v3-console.service)"];
+        for (active, file) in [
+            ("active", "enabled"),
+            ("inactive", "enabled"),
+            ("activating", "disabled"),
+        ] {
+            assert_eq!(ask(active, file), named, "{active} {file}");
+        }
+        for (active, file) in [
+            ("inactive", "disabled"),
+            ("failed", "disabled"),
+            ("inactive", ""),
+        ] {
+            assert!(ask(active, file).is_empty(), "{active} {file}");
+        }
+        // No answer is not "stopped", and nobody is asked for nothing.
+        assert!(busy_apart(&Host(String::new()), &["console"]).is_err());
+        assert!(busy_apart(&Host(String::new()), &[]).unwrap().is_empty());
     }
 
     #[test]

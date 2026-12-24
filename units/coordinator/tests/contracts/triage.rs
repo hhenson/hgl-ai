@@ -4,6 +4,7 @@ use super::*;
 use hgl_ai_kit::{Level, clock::utc_stamp};
 
 const DOC: &str = "doc.coordinator.triage.demo";
+const COUNTING: &str = "doc.coordinator.counting";
 const INBOX: &str = "note.control.triage";
 
 fn given(path: &str, id: &str) -> Message {
@@ -83,6 +84,16 @@ impl Rig {
         let mut m = self.issue("demo", number, "issue-opened");
         self.play(&mut m).await;
         m
+    }
+
+    /// Say that the rules are now as they stand.
+    async fn rules_changed(&self) {
+        let doc = self.ctx.hub.doc_get("doc.rules.rules").await.unwrap();
+        let revision = doc.unwrap().revision.0;
+        let id = format!("rules-rev-{revision}");
+        let mut m = given("rules/evt.rules.changed.v1.examples/ok/set", &id);
+        m.body["revision"] = json!(revision);
+        self.play(&mut m).await;
     }
 
     async fn close(&self, number: u64) {
@@ -283,6 +294,39 @@ async fn an_issue_from_before_the_last_pass_that_is_heard_of_late_is_not_new() {
 }
 
 #[tokio::test]
+async fn other_rules_do_not_move_when_the_count_began() {
+    // It began with the first issue, or with the rules alone.
+    for counted in [true, false] {
+        let mut r = Rig::new().await;
+        if counted {
+            r.open(1).await;
+        } else {
+            r.rules_changed().await;
+        }
+        let first = if counted { 2 } else { 1 };
+        r.p.clock.advance(chrono::Duration::minutes(1));
+        let late = (first..=3).map(|n| r.issue("demo", n, "issue-opened"));
+        let late: Vec<_> = late.collect();
+        // The forge gives them only after rules that have nothing to do with it.
+        r.p.clock.advance(chrono::Duration::minutes(1));
+        r.rules(|rules| rules["tasks_in_hand"] = json!(2)).await;
+        if !counted {
+            r.rules_changed().await;
+        }
+        let began = r.ctx.hub.doc_get(COUNTING).await.unwrap().unwrap();
+        for mut m in late {
+            r.play(&mut m).await;
+        }
+        let notes = r.notes();
+        assert_eq!(notes.len(), 1, "{counted}");
+        assert_eq!(notes[0].body, json!({"cause":"new-issues","opened":3}));
+        let now = r.ctx.hub.doc_get(COUNTING).await.unwrap().unwrap();
+        assert_eq!(now, began);
+        r.published();
+    }
+}
+
+#[tokio::test]
 async fn what_comes_during_a_pass_counts_for_the_next() {
     for (outcome, how) in [("clean", "done"), ("failed", "failed")] {
         let mut r = Rig::new().await;
@@ -339,7 +383,13 @@ async fn a_dropped_note_ends_the_pass_and_a_moved_one_does_not() {
 
 #[tokio::test]
 async fn a_restart_at_each_write_sends_the_note_once() {
-    for (point, by_count) in [(DOC, false), (INBOX, false), (DOC, true), (INBOX, true)] {
+    for (point, by_count) in [
+        (DOC, false),
+        (INBOX, false),
+        (COUNTING, true),
+        (DOC, true),
+        (INBOX, true),
+    ] {
         let mut r = Rig::with(json!({"repos":["demo"],"new_issues":1})).await;
         let mut m = if by_count {
             r.issue("demo", 1, "issue-opened")

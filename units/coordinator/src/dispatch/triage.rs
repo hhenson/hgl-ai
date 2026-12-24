@@ -17,6 +17,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const DOCS: &str = "doc.coordinator.triage.";
+/// When the coordinator began to count for each repository. It is the unit's own
+/// record, so no contract names it (units/README.md, rule 8).
+const COUNTING: &str = "doc.coordinator.counting";
 const ROLE: &str = "triage";
 /// How each note's ID begins, so that no other note's end reads a document.
 const NOTE: &str = "triage-";
@@ -70,6 +73,38 @@ async fn rules_now(hub: &dyn Hub) -> Result<(Rules, Option<String>)> {
         }
         None => (Rules::default(), None),
     })
+}
+
+/// Since when each repository is counted. One that has no time yet gets that of
+/// the rules that name it. No later rules move it.
+async fn counting(
+    hub: &dyn Hub,
+    repos: &BTreeSet<String>,
+    written: &str,
+) -> Result<BTreeMap<String, String>> {
+    let doc = hub.doc_get(COUNTING).await?;
+    let revision = doc.as_ref().map(|d| d.revision);
+    let mut since: BTreeMap<String, String> = match doc {
+        Some(doc) => serde_json::from_value(doc.value)?,
+        None => BTreeMap::new(),
+    };
+    let known = since.len();
+    for repo in repos {
+        let new = || written.to_owned();
+        since.entry(repo.clone()).or_insert_with(new);
+    }
+    if since.len() > known {
+        write(hub, COUNTING, json!(since), revision).await?;
+    }
+    Ok(since)
+}
+
+async fn write(hub: &dyn Hub, key: &str, value: Value, revision: Option<Revision>) -> Result<()> {
+    match revision {
+        Some(r) => hub.doc_update(key, value, r).await?,
+        None => hub.doc_create(key, value).await?,
+    };
+    Ok(())
 }
 
 /// The seat that the passes go to, or why there is none.
@@ -146,11 +181,7 @@ impl Passes {
 
     async fn save(&self, hub: &dyn Hub, revision: Option<Revision>) -> Result<()> {
         let (key, value) = (Self::key(&self.repo)?, serde_json::to_value(self)?);
-        match revision {
-            Some(r) => hub.doc_update(&key, value, r).await?,
-            None => hub.doc_create(&key, value).await?,
-        };
-        Ok(())
+        write(hub, &key, value, revision).await
     }
 
     fn running(&self) -> bool {
@@ -187,6 +218,7 @@ impl Dispatch {
     pub(super) async fn triage(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match (m.env.kind.as_str(), b["kind"].as_str()) {
+            ("evt.rules.changed", _) => self.named(hub, m).await,
             ("evt.scheduler.tick", _) => {
                 self.send_owed(hub, m).await?;
                 self.tick(hub, m).await
@@ -210,6 +242,20 @@ impl Dispatch {
                 self.over(hub, m, &notes, how).await
             }
         }
+    }
+
+    /// Begin to count for each repository that these rules are the first to name.
+    /// The event can be read late, so they are read as they were then. If they are
+    /// no longer kept, the repository's next issue begins it.
+    async fn named(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+        let revision = Revision(m.body["revision"].as_u64().unwrap_or(0));
+        let Some(doc) = hub.doc_get_at(RULES, revision).await? else {
+            return Ok(());
+        };
+        if let Ok(triage) = serde_json::from_value::<Triage>(doc.value["triage"].clone()) {
+            counting(hub, &triage.repos, &utc_stamp(doc.created)).await?;
+        }
+        Ok(())
     }
 
     /// Send each note that an earlier delivery of this event saved, unless it
@@ -267,10 +313,16 @@ impl Dispatch {
         } else if rules.triage.repos.contains(&task.repo) {
             // The forge states an old issue the same way, when it is opened again
             // or first read. The last pass reads each one that was open when it
-            // began. Before the first pass the bound is when the rules were
-            // written: they can only have named the repository by then.
-            let bound = passes.pass.as_ref().map(|p| &p.at).or(written.as_ref());
-            if !made_before(m, bound)
+            // began. Before the first pass the bound is when the count began.
+            let bound = match (&passes.pass, &written) {
+                (Some(pass), _) => Some(pass.at.clone()),
+                (None, Some(written)) => {
+                    let mut since = counting(hub, &rules.triage.repos, written).await?;
+                    since.remove(&task.repo)
+                }
+                (None, None) => None,
+            };
+            if !made_before(m, bound.as_ref())
                 && Box::pin(Row::newest(hub, &task))
                     .await?
                     .review

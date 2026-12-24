@@ -179,3 +179,41 @@ async fn a_lost_row_of_the_skipped_merges_is_asked_for_again_and_the_other_stays
     running.stop().await?;
     Ok(())
 }
+
+/// Nothing is written over it, so a way past it can name its revision (hgl-ai#4371).
+#[tokio::test]
+async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    let own = fleet.hub("lander");
+    let mut value = json!(hgl_ai_lander::queue::Queue::new("demo")?);
+    value["attempt"] = Value::Null;
+    let good = value.clone();
+    value["fences"] = json!([{"pr":"36"}]);
+    let revision = own.doc_create(KEY, value).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let want = format!(
+        "demo: {KEY} at revision {} cannot be read: part `fences`: ",
+        revision.0
+    );
+    let act = async {
+        for _ in 0..2 {
+            shown(&fleet, &idle, &want).await?;
+            assert_eq!(own.doc_get(KEY).await?.unwrap().revision, revision);
+            fleet.clock.advance(seconds(RETRY));
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    spoil(&fleet, KEY, &good).await?;
+    let taken = |hub: &MemoryHub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == KEY);
+        last.is_some_and(|w| w.value["_lease"].is_object())
+    };
+    retried(&fleet, &lander, &hub, &idle, taken).await;
+    running.stop().await?;
+    Ok(())
+}

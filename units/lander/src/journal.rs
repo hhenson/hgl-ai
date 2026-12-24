@@ -5,7 +5,7 @@ use crate::{
     count::{Counted, Fate},
     landing::{Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
-    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -14,8 +14,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, HubError, Lease, LeaseError, Message, Revision, Time, fenced_write, hub,
-    lock_acquire, lock_get,
+    Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time, fenced_write,
+    hub, lock_acquire, lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -439,7 +439,15 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
     Ok(())
 }
 
+/// A field of a saved document, if it has it.
+fn part<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
+    let read = value.get(name).map(T::deserialize).transpose();
+    in_part(name, read.map_err(Into::into))
+}
+
 impl Journal {
+    /// Take the lease. A document that cannot be read is left as it is, at its revision
+    /// (hgl-ai#4371): the error names both, and the part at fault.
     pub async fn acquire(
         hub: Arc<dyn Hub>,
         repo: &str,
@@ -447,11 +455,14 @@ impl Journal {
         ttl: chrono::Duration,
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Self::readable(hub.as_ref(), &name, repo).await?;
         let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
         let kept = match Self::restore(repo, lease.value()) {
             Ok(kept) => kept,
+            // Written since it was read.
             Err(err) => {
                 lease.release().await?;
+                Self::readable(hub.as_ref(), &name, repo).await?;
                 return Err(err);
             }
         };
@@ -470,6 +481,25 @@ impl Journal {
             return Err(err);
         }
         Ok(journal)
+    }
+
+    /// Whether the saved document can be read, without its lease.
+    async fn readable(hub: &dyn Hub, name: &str, repo: &str) -> Result<()> {
+        let Some(mut doc) = hub.doc_get(name).await? else {
+            return Ok(());
+        };
+        // The kit keeps the lease in this field, and gives the others without it.
+        let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
+        let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
+        let read = in_part("_lease", lease.map_err(Into::into))
+            .and_then(|_| Self::restore(repo, &doc.value));
+        match read {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let at = doc.revision.0;
+                anyhow::bail!("{name} at revision {at} cannot be read: {e:#}")
+            }
+        }
     }
 
     /// When the lease that another holder has now ends.
@@ -532,6 +562,31 @@ impl Journal {
             });
         }
         let queue = Queue::restore(repo, value)?;
+        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
+        if let Some(r) = &refusal {
+            in_part("refusal", queue.refusable(&r.ask))?;
+        }
+        let drops = match part(value, "drops")? {
+            Some(drops) => drops,
+            // Saved when only the last one was kept.
+            None => part::<Option<Dropped>>(value, "dropped")?
+                .flatten()
+                .into_iter()
+                .collect(),
+        };
+        Ok(Kept {
+            queue,
+            attempt,
+            drops,
+            ends: part(value, "ends")?.unwrap_or_default(),
+            fences: part(value, "fences")?.unwrap_or_default(),
+            refusal,
+            counted: part(value, "counted")?.unwrap_or_default(),
+        })
+    }
+
+    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -541,37 +596,8 @@ impl Journal {
         if let Some(record) = &attempt {
             record.validate(repo)?;
         }
-        Self::check_front(&queue, attempt.as_ref())?;
-        let part = |name: &str| value.get(name).cloned().unwrap_or_default();
-        let refusal: Option<Refusal> = serde_json::from_value(part("refusal"))?;
-        if let Some(r) = &refusal {
-            queue.refusable(&r.ask).context("invalid saved refusal")?;
-        }
-        let drops = match value.get("drops") {
-            Some(drops) => serde_json::from_value(drops.clone())?,
-            // Saved when only the last one was kept.
-            None => serde_json::from_value::<Option<Dropped>>(part("dropped"))?
-                .into_iter()
-                .collect(),
-        };
-        Ok(Kept {
-            queue,
-            attempt,
-            drops,
-            ends: match value.get("ends") {
-                Some(ends) => serde_json::from_value(ends.clone())?,
-                None => BTreeMap::new(),
-            },
-            fences: match value.get("fences") {
-                Some(fences) => serde_json::from_value(fences.clone())?,
-                None => Vec::new(),
-            },
-            refusal,
-            counted: match value.get("counted") {
-                Some(counted) => serde_json::from_value(counted.clone())?,
-                None => Counted::default(),
-            },
-        })
+        Self::check_front(queue, attempt.as_ref())?;
+        Ok(attempt)
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {

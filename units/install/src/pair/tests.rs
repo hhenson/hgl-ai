@@ -183,6 +183,7 @@ fn a_stage_changes_the_figures_that_it_names_and_no_wait_is_nothing() {
     assert!(own("wait_seconds=0").unwrap().validate().is_err());
     assert!(own("agent_start_seconds=0").unwrap().validate().is_err());
     assert!(own("agent_back_seconds=0").unwrap().validate().is_err());
+    assert!(own("unready_seconds=0").unwrap().validate().is_err());
     assert!(own("wait=1").is_err());
 }
 

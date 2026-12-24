@@ -323,8 +323,8 @@ repository there nothing starts and nothing is counted. A pass starts
   issue is new if the coordinator has heard of no earlier opening or closure of it,
   since the forge states an issue that is opened again as `issue-opened` too. One
   that was made before the last pass started is not new either: that pass reads all
-  that are open. Before the first pass, the time when `doc.rules` was last written
-  stands in for it.
+  that are open. Before the first pass, the time when the count began stands in for
+  it: when the rules that first named the repository were written.
 
 One pass of a repository runs at a time. It ends when a turn that names its note
 ends or fails (`evt.bridge.turn`), or when the note is dropped (`evt.bridge.note`). A
@@ -337,6 +337,12 @@ cause starts another.
 written before the note goes out. The note's ID is made from the ID of the event that
 started the pass and the repository, so a redelivery sends the same note once, also
 if the rules have changed since.
+
+`doc.coordinator.counting` keeps when the count of each repository began. It is set
+once, at the `evt.rules.changed` of the rules that name the repository, and no later
+rules or restart move it. If the coordinator did not read that event, or the hub no
+longer keeps those rules, the repository's next opened issue sets it, to the time of
+the rules in force.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what

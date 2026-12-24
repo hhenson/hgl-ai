@@ -523,7 +523,7 @@ impl Lander {
                 }
                 Ok(_) => return no(&e),
                 Err(unread) => {
-                    let why = redact(&unread.to_string());
+                    let why = redact(&format!("{unread:#}"));
                     tracing::warn!(repo, id = %msg.env.id, %why, "the saved queue is unread");
                     // Every other request waits behind this one.
                     if !passes(&unread) {
