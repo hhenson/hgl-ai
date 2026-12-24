@@ -1,5 +1,6 @@
 //! Read-only placement. The kit pins the first decision. At the
-//! destination only eligibility matters, even if the load has changed.
+//! destination only eligibility matters, even if the load has changed, and
+//! for an artifact whether it still has the packages that it was chosen for.
 use super::*;
 use crate::{
     lane::{Peer, reserved_check},
@@ -7,6 +8,8 @@ use crate::{
 };
 
 const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
+const LOST_PACKAGES: &str =
+    "this builder has lost packages that another one has: ask for a new build";
 
 enum Target<'a> {
     Request(Option<&'a str>),
@@ -338,16 +341,24 @@ impl Worker {
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
+            let none = BTreeSet::new();
             // A release is packed where its inputs are. Do not start one that
             // must fail while the only builder with all of them is away.
             if b["unit"] == "release" && !gone.is_empty() {
                 let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
-                if self.prefer_packages(b, &mut all, &saved, &packages)? && !all.iter().any(live) {
+                if self.prefer_packages(b, &mut all, &saved, &packages, &none)?
+                    && !all.iter().any(live)
+                {
                     return Ok(Placement::away(&all, &why));
                 }
             }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
-                missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
+                let coming = match b["unit"] == "release" {
+                    // It needs the files themselves.
+                    true => none,
+                    false => self.coming_packages(h, b, &packages, &saved).await?,
+                };
+                missing = !self.prefer_packages(b, &mut rows, &saved, &packages, &coming)?;
             }
             // Keep a still-eligible owner with the best package affinity.
             // Load changes alone must not bounce an election between peers.
@@ -409,12 +420,16 @@ impl Worker {
         })
     }
 
+    /// Keep the rows with the most of the packages. `coming`: the pending builds of other
+    /// commits that make one of them. Their builder counts as having it, so that one host
+    /// has all the packages of consecutive commits for the release.
     fn prefer_packages(
         &self,
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
         saved: &[Value],
         packages: &Value,
+        coming: &BTreeSet<String>,
     ) -> Result<bool> {
         let head = field(b, "head")?;
         // Keep artifacts together, but never guess a release's inputs
@@ -462,6 +477,12 @@ impl Worker {
                     && v["without"].is_null()
                 {
                     current.insert(unit);
+                } else if v["host"] == row.label
+                    && v["platform"] == os
+                    && v["arch"] == arch
+                    && v["id"].as_str().is_some_and(|id| coming.contains(id))
+                {
+                    available.insert(unit);
                 }
             }
             if release {
@@ -555,6 +576,7 @@ impl Worker {
             )
             .await?;
         if matches!(local, Placement::Run(_)) {
+            ensure!(!self.passed_for_lost(h, m).await?, LOST_PACKAGES);
             return Ok(());
         }
         // Do not turn a stale or misaddressed delivery into a durable
@@ -585,6 +607,38 @@ impl Worker {
             _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())
+    }
+
+    /// Whether the kit passed the artifact request `m` here although this builder has lost
+    /// packages, so that another one now has more of those it goes with. The kit passes a
+    /// request once, so the asker has to ask again, and the records are right by then. A
+    /// request whose asker named this builder stays.
+    async fn passed_for_lost(&self, h: &dyn Hub, m: &Message) -> Result<bool> {
+        let (b, here) = (&m.body, &self.lane.cfg.host);
+        if b["purpose"] != "artifact" {
+            return Ok(false);
+        }
+        // Without a loss here the passer knew better: it sees its own files. To refuse
+        // then could send the request round for good.
+        let lost = |r: &Value| {
+            r["host"] == *here
+                && r["repo"] == b["repo"]
+                && r["purpose"] == "artifact"
+                && r["status"] == "pass"
+                && r["removed"] != true
+                && r["package_present"] == false
+        };
+        if !records(h).await?.iter().any(lost) {
+            return Ok(false);
+        }
+        // The kit's record of where a shared request went (`kit/README.md`).
+        let route = format!("doc.builder.request-host.{}.{}", m.env.kind, m.env.id);
+        let route = h.doc_get(&route).await?;
+        if !route.is_some_and(|d| d.value["passed"] == true) {
+            return Ok(false);
+        }
+        let placed = self.recheck_claim(h, b, Some(here)).await?.host();
+        Ok(placed.as_deref() != Some(here.as_str()))
     }
 
     /// [`unsupported`]. The reason names each builder that would do but is retired, with

@@ -1022,17 +1022,14 @@ mod git_cases {
         }
     }
 
-    #[tokio::test]
-    async fn peer_first_landing_moves_before_submission_when_the_owner_lost_an_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
+    /// Two builders with the package `demo`, whose files the first has lost since. The
+    /// second is busy. Gives them and the commit that adds the package `next`.
+    async fn lost_input(memory: &MemoryHub, repo: &Path) -> (Site, Site, String) {
         let (version, head) = new_package(repo);
-        let (memory, _) = fleet();
-        let a = Site::new(&memory, LINUX).await;
-        let b = Site::new(&memory, MAC).await;
+        let mut a = Site::new(memory, LINUX).await;
+        let mut b = Site::new(memory, MAC).await;
         let owner = with_source(&a, repo).await;
         let peer = with_source(&b, repo).await;
-        let h = a.h.as_ref();
         for (worker, site, id) in [(&owner, &a, FIRST), (&peer, &b, SECOND)] {
             let mut input = record(id, "pass");
             input["purpose"] = "artifact".into();
@@ -1046,6 +1043,17 @@ mod git_cases {
         let mut busy = record(THIRD, "running");
         busy["host"] = MAC.into();
         b.h.doc_create(&key(THIRD), busy).await.unwrap();
+        a.worker = owner;
+        b.worker = peer;
+        (a, b, head)
+    }
+
+    #[tokio::test]
+    async fn peer_first_landing_moves_before_submission_when_the_owner_lost_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, _) = fleet();
+        let (a, b, head) = lost_input(&memory, dir.path()).await;
+        let (owner, peer, h) = (&a.worker, &b.worker, a.h.as_ref());
         let mut event = landed(&head);
         event.body["units"] = json!([{"unit":"next","platforms":["linux-x86_64"]}]);
         let id = next_id(&event, "next-linux-x86_64");
@@ -1076,5 +1084,153 @@ mod git_cases {
         );
         peer.quiesce();
         peer.drained().await;
+    }
+
+    #[tokio::test]
+    async fn a_passed_artifact_request_leaves_a_builder_that_lost_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, _) = fleet();
+        let (a, b, head) = lost_input(&memory, dir.path()).await;
+        // Accepted builds stay queued.
+        a.control("draining").await;
+        b.control("draining").await;
+        let h = a.h.as_ref();
+        let op = memory.connect("operator");
+        let until = op.clock().now() + chrono::Duration::seconds(30);
+        let body = |id: &str| {
+            json!({"id":id,"repo":"demo","unit":"next","head":head,"purpose":"artifact",
+                "platform":"linux","arch":"x86_64"})
+        };
+        let draft = |ask: &str, body: Value| Draft::new("req.builder.run", body).v(2).id(ask);
+        let id = "20261218-163500-4c2a22";
+
+        // The peer trusts the record of the lost files, and passes the request on.
+        let mut peer = b.serve().await;
+        let ask = op.request(draft("passed", body(id)), until);
+        let receive = async {
+            peer.wait(|s| !s.passed.is_empty()).await;
+            a.serve().await
+        };
+        let (answer, owner) = tokio::join!(ask, receive);
+        let answer = reply(answer);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "refused");
+        let reason = answer.body["reason"].as_str().unwrap();
+        assert!(reason.contains("lost packages"), "{reason}");
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
+        assert!(h.doc_get(&key(id)).await.unwrap().is_none());
+
+        // Asked again, it goes by what each builder has now.
+        let answer = reply(op.request(draft("anew", body(id)), until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(get(h, id).await.unwrap().value["host"], MAC);
+
+        // One that names the builder stays there, in its body or by its address.
+        let pinned = "20261218-163500-4c2a24";
+        let route = "doc.builder.request-host.req.builder.run.pinned";
+        let passed = json!({"host":LINUX,"passed":true});
+        h.doc_create(route, passed).await.unwrap();
+        let mut ask = gate();
+        ask.env.id = "pinned".into();
+        ask.env.sender = "operator".into();
+        ask.env.host = Some(LINUX.into());
+        ask.body = body(pinned);
+        assert!(a.worker.request(a.h.clone(), &ask).await.is_err());
+        ask.body["host"] = LINUX.into();
+        a.worker.request(a.h.clone(), &ask).await.unwrap();
+        assert_eq!(get(h, pinned).await.unwrap().value["host"], LINUX);
+        let addressed = "20261218-163500-4c2a23";
+        let ask = draft("addressed", body(addressed)).host(LINUX);
+        let answer = reply(op.request(ask, until).await);
+        assert_eq!(answer.body["state"], "accepted", "{}", answer.body);
+        assert_eq!(get(h, addressed).await.unwrap().value["host"], LINUX);
+
+        // A retry follows its saved work.
+        let saved = json!({"event":{"body":body(FIRST)}});
+        a.worker.validate_local(h, &saved, None).await.unwrap();
+        owner.stop().await.unwrap();
+        peer.stop().await.unwrap();
+        for worker in [&a.worker, &b.worker] {
+            worker.quiesce();
+            worker.drained().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_landings_meet_at_the_running_producer_for_the_release() {
+        // Whether the running build has recorded its version yet.
+        for recorded in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            let (_, one) = new_package(repo);
+            let change = |unit: &str| {
+                fs::write(repo.join("units").join(unit).join("changed"), unit).unwrap();
+                git(repo, &["add", "."]);
+                git(repo, &["commit", "-m", unit]);
+                git(repo, &["rev-parse", "HEAD"])
+            };
+            let two = change("demo");
+            let three = change("next");
+            let (memory, _) = fleet();
+            let a = Site::new(&memory, LINUX).await;
+            let b = Site::new(&memory, MAC).await;
+            let owner = with_source(&a, repo).await;
+            let peer = with_source(&b, repo).await;
+            let h = a.h.as_ref();
+            // Accepted builds stay queued, and only the first host can take the first one.
+            a.control("draining").await;
+            b.control("retired").await;
+            let mut first = landed(&one);
+            first.body["units"] = json!([{"unit":"next","platforms":["linux-x86_64"]}]);
+            let next = next_id(&first, "next-linux-x86_64");
+            owner.handle(a.h.clone(), &first).await.unwrap();
+            let mut running = get(h, &next).await.unwrap().value;
+            assert_eq!(running["host"], LINUX);
+            running["status"] = "running".into();
+            if recorded {
+                running["version"] = one.clone().into();
+            }
+            owner::replace(h, &key(&next), running).await.unwrap();
+            b.control("draining").await;
+
+            // A pending build of another version draws nothing: the load decides.
+            let body = json!({"id":THIRD,"unit":"demo","purpose":"artifact","repo":"demo",
+                "head":three,"platform":"linux","arch":"x86_64"});
+            let other = peer.select(b.h.as_ref(), &body, None, None).await;
+            assert_eq!(other.unwrap().as_deref(), Some(MAC));
+
+            let mut second = landed(&two);
+            second.env.id = "second-landing".into();
+            second.env.about.as_mut().unwrap().issue = Some(1008);
+            second.body["units"] = json!([
+                {"unit":"demo","platforms":["linux-x86_64"]},
+                {"unit":"release","platforms":["linux-x86_64"]}
+            ]);
+            let demo = next_id(&second, "demo-linux-x86_64");
+            let release = next_id(&second, "release-linux-x86_64");
+            peer.handle(b.h.clone(), &second).await.unwrap();
+            let claim = h.doc_get(&claim_doc(&demo)).await.unwrap().unwrap().value;
+            assert_eq!(claim["host"], LINUX, "recorded={recorded}");
+            owner.handle(a.h.clone(), &second).await.unwrap();
+            assert_eq!(get(h, &demo).await.unwrap().value["host"], LINUX);
+            assert!(h.doc_get(&key(&release)).await.unwrap().is_none());
+
+            for (id, version) in [(&next, &one), (&demo, &two)] {
+                fs::create_dir_all(owner.lane.cfg.root.join("artifacts").join(id)).unwrap();
+                let mut row = get(h, id).await.unwrap().value;
+                row["status"] = "pass".into();
+                row["version"] = version.clone().into();
+                row["package_present"] = true.into();
+                owner::replace(h, &key(id), row).await.unwrap();
+            }
+            owner.resume_artifacts(a.h.clone(), false).await.unwrap();
+            let pack = get(h, &release).await.unwrap().value;
+            assert_eq!(pack["host"], LINUX);
+            assert_eq!(pack["status"], "queued");
+            for worker in [&owner, &peer] {
+                worker.quiesce();
+                worker.drained().await;
+            }
+        }
     }
 }
