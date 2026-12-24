@@ -986,8 +986,8 @@ impl Lander {
     }
 
     /// Ask the receiver for the visit of each head that Forge has told of
-    /// since the last look. One that it does not answer about is trouble only
-    /// if one of `asks` names it.
+    /// since the last look. One that it refuses to answer about, until the pull
+    /// request changes, is trouble only if one of `asks` names it.
     async fn see(
         &self,
         seen: &mut Option<Visits>,
@@ -1018,7 +1018,8 @@ impl Lander {
                 let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
                 remotes.identity().await?;
-                let Some(NoAnswer(said)) = e.downcast_ref() else {
+                let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
+                let Some(NoAnswer(said)) = refusal else {
                     unseen = Err(e.context(format!("the visit of #{pr} is not known")));
                     continue;
                 };

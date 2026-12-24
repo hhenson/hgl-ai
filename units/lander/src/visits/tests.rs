@@ -283,3 +283,29 @@ async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
     assert_eq!(visits.began(12), Some(2));
     Ok(())
 }
+
+/// The receiver answers only about a pull request onto `main`.
+#[test]
+fn an_edit_that_can_have_moved_the_base_tells_of_it_anew() {
+    let event = |seq: u64, body: Value| {
+        let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
+            "time":"20261222T090000Z","sender":"forge",
+            "about":{"repo":"demo","pr":34}},"body":body});
+        let m = Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap();
+        Pull::of(&m).unwrap().1
+    };
+    let told = |first: &str, edit: Value| {
+        let mut pull = event(1, json!({"kind":first}));
+        pull.add(&event(2, edit));
+        pull.told()
+    };
+    let edit = |moved: Value| json!({"kind":"pull-request-edited","base_changed":moved});
+    let unsaid = json!({"kind":"pull-request-edited"});
+    for first in ["pull-request-opened", "pull-request-read"] {
+        assert_eq!(told(first, edit(json!(true))), Some(Some(2)));
+        assert_eq!(told(first, unsaid.clone()), Some(Some(2)));
+        assert_eq!(told(first, edit(json!(false))), Some(Some(1)));
+    }
+    assert_eq!(told("pull-request-closed", unsaid.clone()), Some(None));
+    assert_eq!(told("pull-request-labelled", unsaid), None);
+}

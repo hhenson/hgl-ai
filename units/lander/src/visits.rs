@@ -28,7 +28,8 @@ struct Seen {
 }
 
 /// The receiver did not answer about a pull request: it is not open onto `main`, or its
-/// source branch is gone. It is asked again once Forge tells of the head again.
+/// source branch is gone. It is asked again once Forge tells of the head again, or of an
+/// edit that can have moved the base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Refused {
     /// The newest place that told of the head when it was asked.
@@ -260,6 +261,10 @@ pub struct Pull {
     /// The first read, for one that was open before the hub was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<u64>,
+    /// The newest edit that can have moved its base: the receiver answers only about one
+    /// that is open onto `main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<u64>,
     /// The newest place that named its task, and the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<(u64, u64)>,
@@ -279,13 +284,20 @@ impl Pull {
             Some("pull-request-read") => (None, Some(seq)),
             _ => (None, None),
         };
-        let task = a.issue.map(|task| (seq, task));
-        Some((name, Self { head, read, task }))
+        let edited = m.body["kind"] == "pull-request-edited" && m.body["base_changed"] != false;
+        let pull = Self {
+            head,
+            read,
+            base: edited.then_some(seq),
+            task: a.issue.map(|task| (seq, task)),
+        };
+        Some((name, pull))
     }
 
     pub fn add(&mut self, other: &Self) {
         self.head = self.head.max(other.head);
         self.read = self.read.into_iter().chain(other.read).min();
+        self.base = self.base.max(other.base);
         self.task = self.task.max(other.task);
     }
 
@@ -294,12 +306,14 @@ impl Pull {
         self.task.map(|(_, task)| task)
     }
 
-    /// The newest place that told of its head, `Some(None)` if it is over.
+    /// The newest place that told of its head or its base, `Some(None)` if it is over. An
+    /// edit alone does not say that it is open.
     pub fn told(&self) -> Option<Option<u64>> {
-        match self.head {
-            Some((at, open)) => Some(open.then_some(at)),
-            None => self.read.map(Some),
-        }
+        let at = match self.head {
+            Some((at, open)) => open.then_some(at),
+            None => Some(self.read?),
+        };
+        Some(at.map(|at| at.max(self.base.unwrap_or(0))))
     }
 }
 

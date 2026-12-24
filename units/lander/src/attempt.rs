@@ -129,6 +129,23 @@ impl std::fmt::Display for NoAnswer {
 
 impl std::error::Error for NoAnswer {}
 
+impl NoAnswer {
+    /// Whether it is a refusal that stays until the pull request changes on the forge.
+    /// The contract has no field for that, so this goes by the receiver's own words
+    /// (units/forge/src/receiver/facts.rs). Whatever else was said, such as a lost
+    /// connection, a branch that moves or words that are new, is asked about again.
+    pub(crate) fn lasts(&self, pr: u64) -> bool {
+        let said = |words: &str| self.0.contains(words);
+        // The cause is on a line of its own.
+        said(&format!("pull request {pr} is not open onto "))
+            || said(&format!("pull request {pr} has no source branch"))
+            || said("the forge has no repository ")
+            || said("the source branch ") && said(" is gone") && said("Needed a single revision")
+            || said("the source branch has no history") && said("No such file or directory")
+            || said("the source branch's history is empty or expired")
+    }
+}
+
 impl Answer {
     /// The one answer in the output of a refused push. `pr`: what was asked.
     pub fn read(output: &str, pr: Option<u64>) -> Result<Self> {

@@ -630,8 +630,11 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 - **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
   that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
   keeps that with the place that told of the head, and the log has what the push said. The
-  lander asks again once Forge tells of the head again, or at each look while an ask names
-  the PR. Only then does the health check `landing` name it.
+  lander asks again once Forge tells of the head again or of an edit that can have moved the
+  base, or at each look while an ask names the PR. Only then does the health check `landing`
+  name it. These refusals are known by the receiver's words. Any other failure, such as a
+  lost connection or a branch that still moves, is asked about again after `retry_seconds`,
+  and `landing` names it until then.
 - **Issues.** The question names each issue of the risk document in the PR's own
   repository. If the refreshed document names one more,
   there is no attempt and the next look asks again.

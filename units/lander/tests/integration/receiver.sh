@@ -6,7 +6,7 @@
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
 # without a landing; `attempts` keeps what each landing stated, and `questions` the pull
-# request of each question about one.
+# request of each question about one; `moves` leaves the next of those without an answer.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -45,8 +45,18 @@ if [ -n "$probe" ]; then
   source=
   if [ -n "$pr" ]; then
     echo "$pr" >>"$here/questions"
+    # As the receiver says it: only a refusal of a push has a line of its own.
+    if [ -e "$here/moves" ]; then
+      rm "$here/moves"
+      echo "Error: the source branch still moves: ask again" >&2
+      exit 1
+    fi
     head=$(source_of "$pr")
-    [ "$head" != none ] || refuse "the source branch is gone"
+    if [ "$head" = none ]; then
+      printf 'Error: the source branch refs/heads/pr-%s is gone\n\nCaused by:\n' "$pr" >&2
+      echo "    git failed: fatal: Needed a single revision" >&2
+      exit 1
+    fi
     source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
   fi
   printf 'hgl-receiver {"receiver":"%s"%s}\n' "$id" "$source" >&2
