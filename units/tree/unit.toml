@@ -1,6 +1,6 @@
 name = "tree"
 job = "Keeps the task's place and its Git trees on this host."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
-provides = ["cmd.tree.make.v1", "cmd.tree.copy.v1", "cmd.tree.list.v1", "cmd.tree.remove.v2", "cmd.tree.set-branch.v1", "cmd.tree.free.v1"]
+provides = ["cmd.tree.make.v1", "cmd.tree.copy.v1", "cmd.tree.list.v1", "cmd.tree.remove.v2", "cmd.tree.set-branch.v1", "cmd.tree.free.v1", "cmd.tree.reopen.v1"]
 consumes = []
 commands = ["tree"]

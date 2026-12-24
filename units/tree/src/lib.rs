@@ -6,6 +6,7 @@ mod lock;
 mod model;
 mod place;
 mod redact;
+mod reopen;
 mod retire;
 mod task_tree;
 mod work_locks;
