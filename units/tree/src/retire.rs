@@ -98,7 +98,7 @@ impl Trees {
                 (_, true, None) => false,
                 (_, true, Some(oid)) => !self.is_pushed(&src, oid, tips)?,
                 (Some(file), false, _) => !self.published(&tree.dir, file, &head, tips)?,
-                (None, false, _) => !self.partial_pushed(&src, &head, tips)?,
+                (None, false, _) => !self.partial_pushed(&src, &tree.repo, &head, tips)?,
             };
             if !salvage {
                 let mut what = Vec::new();

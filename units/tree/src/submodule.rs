@@ -513,7 +513,14 @@ impl Trees {
             return Ok(true);
         }
         let asked = self.beyond(dir, own, &tips)?;
-        Ok(!asked.is_empty() && !self.served(src, dir, &asked)?)
+        if asked.is_empty() {
+            return Ok(false);
+        }
+        let address = self
+            .git
+            .run(dir, ["config", "-z", "--get", "remote.origin.url"])?;
+        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        Ok(!self.served(task, address.trim_end_matches('\0'), &asked)?)
     }
 
     /// The commits that a reflog of `dir` names, among others that a ref names.
@@ -551,14 +558,11 @@ impl Trees {
         Ok(left)
     }
 
-    /// Whether the forge of `dir` hands over every one of `commits` by its id: it can have
-    /// one that no branch has now. The question comes from a new, empty repository: in
-    /// `dir` Git can find the commit itself and report success.
-    fn served(&self, src: &Path, dir: &Path, commits: &[String]) -> Result<bool> {
-        let address = self
-            .git
-            .run(dir, ["config", "-z", "--get", "remote.origin.url"])?;
-        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+    /// Whether the forge at `address` hands over every one of `commits` by its id: it can
+    /// have one that no branch has now. The question comes from a new, empty repository in
+    /// the scratch of the tree `task`: where the commit is, Git can find it itself and
+    /// report success.
+    pub(crate) fn served(&self, task: &Path, address: &str, commits: &[String]) -> Result<bool> {
         let tmp = clean::scratch_dir(task)?;
         let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
         let at = empty.path();
@@ -573,7 +577,7 @@ impl Trees {
             "--no-tags",
             "--no-write-fetch-head",
             "--",
-            address.trim_end_matches('\0'),
+            address,
         ];
         let ids = commits.iter().map(String::as_str);
         Ok(git.output_env(at, fetch.into_iter().chain(ids), &env)?.ok)

@@ -26,6 +26,12 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+The `base` of a build's merge can be a commit that no branch holds, such as a staged
+merge that the lander keeps under a ref of its own (#4867). It counts if the forge hands
+it over by its id to an empty repository. One that only the clone has is refused as
+`not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
+that stopped before its record was written also passes at a commit that the forge serves.
+
 After each checkout `make` and `copy` put every submodule, nested ones too, at
 its commit (#4597). The address is the one in `.gitmodules`. A login's Git
 configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
@@ -64,7 +70,7 @@ first, or clean the tree, and ask again.
 
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
-when both recorded parents are pushed. An unchanged clean head needs no
+when its recorded head is pushed and its base is pushed or served by its id. An unchanged clean head needs no
 forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
