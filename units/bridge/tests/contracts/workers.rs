@@ -1839,6 +1839,12 @@ async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
     assert_eq!(run["notes"][0]["note"]["env"]["id"], "built");
     assert_eq!(run["notes"][0]["matched"]["id"], "ask-a");
     assert_eq!(run["handoff"]["record"]["role"]["asked"], json!(["ask-a"]));
+    assert_eq!(run["handoff"]["revision"], revision.0);
+    // The seat's document as the reply's turn started: it names the same record.
+    let writes = w.h.p.hub.writes();
+    let mut of = writes.iter().filter(|w| w.name == DOC);
+    let start = of.find(|w| w.value["turn"]["claim"]["note"] == "built");
+    assert_eq!(start.unwrap().value["handoff"]["revision"], revision.0);
     assert_eq!(run["handoff"]["record"]["role"]["head"], H1);
     assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
     running.stop().await.unwrap();

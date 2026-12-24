@@ -979,7 +979,7 @@ mod tests {
     }
 
     const NAME: &str = "worker.impl.demo.12";
-    const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
+    const TOPIC: &str = "topic.desk.demo.12";
 
     fn build_of(n: usize) -> String {
         format!("20261217-000000-00000{n}")
@@ -989,8 +989,9 @@ mod tests {
         format!("doc.builder.build.{}", build_of(n))
     }
 
-    /// A worker that waits for builds, the reply to each, and a bridge to move each.
+    /// A seat that waits for builds, the reply to each, and a bridge to move each.
     struct Moves {
+        name: &'static str,
         hub: kit::hub::memory::MemoryHub,
         bridge: kit::hub::memory::MemoryClient,
         builder: kit::hub::memory::MemoryClient,
@@ -1000,15 +1001,21 @@ mod tests {
 
     impl Moves {
         async fn new(count: usize) -> Self {
+            Self::of(NAME, count, 0).await
+        }
+
+        /// The seat `name` waits for `count` builds, and its control seat for `older` more.
+        async fn of(name: &'static str, count: usize, older: usize) -> Self {
             let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
             let contracts = Arc::new(Mutex::new(p.contracts));
             let connect = |unit: &str| p.hub.connect(unit);
             let (bridge, builder) = (connect("bridge.first"), connect("builder.build-a"));
-            let key = seat::document(NAME);
-            let to = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
-            let seat: Seat = serde_json::from_value(to.clone()).unwrap();
+            let own = json!(seat::parts(name).unwrap());
+            let desk = json!({"kind":"control","name":"desk"});
             let (mut asks, mut ids, mut replies) = (Vec::new(), Vec::new(), Vec::new());
-            for n in 0..count {
+            for n in 0..count + older {
+                let to = if n < count { &own } else { &desk };
+                let seat: Seat = serde_json::from_value(to.clone()).unwrap();
                 let (ask, id) = (format!("ask-{n}"), build_of(n));
                 let head = "1111111111111111111111111111111111111111";
                 let summary = json!({"v":1,"id":id,"repo":"demo","head":head,"host":"build-a",
@@ -1033,9 +1040,19 @@ mod tests {
                 ] {
                     record[field] = value;
                 }
+                if n >= count {
+                    // A control seat is addressed by its name.
+                    let named = |row: &mut Value, parts: &str, key: &str| {
+                        row.as_object_mut().unwrap().remove(parts);
+                        row[key] = desk["name"].clone();
+                    };
+                    named(&mut record, "notify_parts", "notify");
+                    named(&mut record["asked"]["request"]["env"], "seat_parts", "seat");
+                }
                 builder.doc_create(&record_of(n), record).await.unwrap();
                 asks.push(json!({"kind":"build","id":ask,"ref":id,"purpose":"iterate",
-                "expected":"build","turn":"20261217T000000Z-gone"}));
+                "expected":"build","turn":"20261217T000000Z-gone",
+                "task":{"repo":"demo","issue":12}}));
                 ids.push(json!(ask));
                 let about = json!({"repo":"demo","issue":12,"ask":ask});
                 let reply = Draft::new("note.build", summary)
@@ -1048,15 +1065,26 @@ mod tests {
                 "../../../contracts/bridge/doc.bridge.handoff.v1.examples/ok/record.json"
             ))
             .unwrap();
+            let olds = asks.split_off(count);
+            ids.truncate(count);
             handed["role"]["asked"] = json!(ids);
             let turn = handed["role"]["turn"].clone();
-            let first = bridge.doc_create(HANDOFF, handed).await.unwrap();
-            let away = json!({"seat":to,"repo":"demo","issue":12,"asks":asks,"bindings":[],
+            let handoff = work::handoff_doc(name);
+            let first = bridge.doc_create(&handoff, handed).await.unwrap();
+            let away = json!({"seat":own,"repo":"demo","issue":12,"asks":asks,"bindings":[],
             "turns":[],"handoff":{"revision":first.0,"turn":turn}});
-            bridge.doc_create(&key, away).await.unwrap();
+            bridge
+                .doc_create(&seat::document(name), away)
+                .await
+                .unwrap();
+            if older > 0 {
+                let value = json!({"seat":desk,"asks":olds,"topics":[own]});
+                let key = seat::document("desk");
+                bridge.doc_create(&key, value).await.unwrap();
+            }
             let senders = replies::Senders::built().unwrap();
             // Each bridge is a process of its own: it shares no lock with another.
-            let ways = (0..count)
+            let ways = (0..count + older)
                 .map(|n| {
                     Arc::new(Ways {
                         bus: Bus {
@@ -1073,6 +1101,7 @@ mod tests {
                 })
                 .collect();
             Self {
+                name,
                 hub: p.hub.clone(),
                 bridge,
                 builder,
@@ -1082,7 +1111,7 @@ mod tests {
         }
 
         async fn seat(&self) -> Doc {
-            let key = seat::document(NAME);
+            let key = seat::document(self.name);
             self.bridge.doc_get(&key).await.unwrap().unwrap()
         }
 
@@ -1093,8 +1122,8 @@ mod tests {
         /// The bridge `n` moves the reply `n`, on its own.
         fn starts(&self, n: usize) -> tokio::task::JoinHandle<bool> {
             let (ways, msg) = (self.ways[n].clone(), self.replies[n].clone());
-            let mark = format!("doc.bridge.move-way.r{n}");
-            tokio::spawn(async move { ways.release_at(&mark, NAME, &msg).await.unwrap() })
+            let (mark, name) = (format!("doc.bridge.move-way.r{n}"), self.name);
+            tokio::spawn(async move { ways.release_at(&mark, name, &msg).await.unwrap() })
         }
 
         /// [`Self::starts`], held as it has proven its reply and read the seat.
@@ -1128,7 +1157,7 @@ mod tests {
             next["bindings"] = json!([{"number":1,"host":"host-0","account":"login",
                 "model":"model-a","level":"task-only","proven":true,"step":"seeded"}]);
             more(&mut next);
-            let key = seat::document(NAME);
+            let key = seat::document(self.name);
             self.bridge
                 .doc_update(&key, next, doc.revision)
                 .await
@@ -1139,9 +1168,34 @@ mod tests {
         async fn since(&self) -> usize {
             let doc = self.seat().await;
             let named = doc.value["handoff"]["revision"].as_u64().unwrap();
-            let writes = self.hub.writes();
-            let of = writes.iter().filter(|w| w.name == HANDOFF);
-            of.filter(|w| w.revision.0 > named).count()
+            self.after(named)
+        }
+
+        fn after(&self, revision: u64) -> usize {
+            let (writes, handoff) = (self.hub.writes(), work::handoff_doc(self.name));
+            let of = writes.iter().filter(|w| w.name == handoff);
+            of.filter(|w| w.revision.0 > revision).count()
+        }
+
+        async fn handoff(&self) -> Doc {
+            let key = work::handoff_doc(self.name);
+            self.bridge.doc_get(&key).await.unwrap().unwrap()
+        }
+
+        /// The document of the seat, as a bridge opens it.
+        fn document(&self) -> Document {
+            Arc::new(tokio::sync::Mutex::new(Record {
+                name: seat::document(self.name),
+                revision: None,
+                value: Value::Null,
+                writing: None,
+            }))
+        }
+
+        /// What starts a turn: the rules in force.
+        async fn rules(&self) -> u64 {
+            let rules = self.hub.connect("rules");
+            rules.doc_create(RULES, json!({})).await.unwrap().0
         }
 
         /// Every reply was moved: no wait is left, and the handoff is as it was.
@@ -1222,13 +1276,18 @@ mod tests {
         out
     }
 
-    fn document() -> Document {
-        Arc::new(tokio::sync::Mutex::new(Record {
-            name: seat::document(NAME),
-            revision: None,
-            value: Value::Null,
-            writing: None,
-        }))
+    fn config(name: &str, role: &str) -> SeatConfig {
+        SeatConfig {
+            name: name.into(),
+            role: role.into(),
+            binding: json!({"number":1,"host":"host-0"}),
+            text: String::new(),
+        }
+    }
+
+    /// The asks that the turn is told of.
+    fn told(job: &Job) -> Value {
+        job.request["handoff"]["record"]["role"]["asked"].clone()
     }
 
     /// The turn that ended names the one handoff that it wrote after `first`.
@@ -1237,14 +1296,11 @@ mod tests {
         assert!(doc.get("turn").is_none());
         assert_eq!(doc["handoff"]["turn"], TURN);
         assert_eq!(m.since().await, 0);
-        let live = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+        let live = m.handoff().await;
         assert_eq!(live.revision.0, doc["handoff"]["revision"]);
         assert_eq!(live.value["role"]["turn"], TURN);
         assert_eq!(live.value["model"]["next"], "Ready build.");
-        let writes = m.hub.writes();
-        let of = writes.iter().filter(|w| w.name == HANDOFF);
-        let first = first["revision"].as_u64().unwrap();
-        assert_eq!(of.filter(|w| w.revision.0 > first).count(), 1);
+        assert_eq!(m.after(first["revision"].as_u64().unwrap()), 1);
     }
 
     /// A turn has written its handoff and not named it yet, and five replies are moved.
@@ -1254,10 +1310,9 @@ mod tests {
         let m = Moves::new(5).await;
         let first = m.seat().await.value["handoff"].clone();
         let out = runs(&m).await;
-        let wrote = m.hub.gate(&format!("wrote:{HANDOFF}"));
-        let bus = m.ways[0].bus.clone();
-        let ending =
-            tokio::spawn(async move { work::finish(&bus, &document(), TURN, &out, true).await });
+        let wrote = m.hub.gate(&format!("wrote:{}", work::handoff_doc(NAME)));
+        let (bus, doc) = (m.ways[0].bus.clone(), m.document());
+        let ending = tokio::spawn(async move { work::finish(&bus, &doc, TURN, &out, true).await });
         wrote.reached().await;
         for n in 0..5 {
             assert!(m.moves(n).await);
@@ -1275,7 +1330,7 @@ mod tests {
         let m = Moves::new(1).await;
         let first = m.seat().await.value["handoff"].clone();
         let out = runs(&m).await;
-        let (bus, doc) = (&m.ways[0].bus, document());
+        let (bus, doc) = (&m.ways[0].bus, m.document());
         for _ in 0..5 {
             m.hub.cut(&seat::document(NAME), 0);
             assert!(work::finish(bus, &doc, TURN, &out, true).await.is_err());
@@ -1291,15 +1346,9 @@ mod tests {
     async fn a_turn_is_told_of_no_wait_that_a_move_ended() {
         let m = Moves::new(5).await;
         m.bind(|_| {}).await;
-        let rules = m.hub.connect("rules");
-        let rules = rules.doc_create(RULES, json!({})).await.unwrap();
+        let rules = m.rules().await;
         assert!(m.moves(0).await);
-        let cfg = SeatConfig {
-            name: NAME.into(),
-            role: "implementor".into(),
-            binding: json!({"number":1,"host":"host-0"}),
-            text: String::new(),
-        };
+        let cfg = config(NAME, "implementor");
         let value = m.seat().await.value;
         let order = work::Order {
             cfg: &cfg,
@@ -1308,22 +1357,74 @@ mod tests {
             note: Some((&m.replies[2], 1)),
             owing: None,
             again: false,
-            rules: rules.0,
+            rules,
         };
         let bus = &m.ways[0].bus;
         let mut job = order.job(bus).await.unwrap().unwrap();
-        let told = |job: &Job| job.request["handoff"]["record"]["role"]["asked"].clone();
         assert_eq!(told(&job), json!(["ask-1", "ask-2", "ask-3", "ask-4"]));
         // This one lands between the two.
         assert!(m.moves(1).await);
         let msg = Some(&m.replies[2]);
-        let begun = work::begin(bus, &document(), &mut job, msg, rules.0, None).await;
+        let begun = work::begin(bus, &m.document(), &mut job, msg, rules, None).await;
         assert!(matches!(begun.unwrap(), work::Begun::Started));
         assert_eq!(told(&job), json!(["ask-2", "ask-3", "ask-4"]));
         assert_eq!(m.since().await, 0);
-        let stored = m.bridge.doc_get(HANDOFF).await.unwrap().unwrap().value;
+        let stored = m.handoff().await.value;
         let all = json!(["ask-0", "ask-1", "ask-2", "ask-3", "ask-4"]);
         assert_eq!(stored["role"]["asked"], all);
+    }
+
+    /// Replies to two older asks of the control seat take turns to start its topic's turn,
+    /// and each start loses its save to a move of a reply of the topic's own. No start
+    /// writes a handoff: neither those, nor the one that goes through.
+    #[tokio::test(start_paused = true)]
+    async fn starts_that_lose_to_moves_write_no_handoff() {
+        let m = Moves::of(TOPIC, 5, 2).await;
+        // The bridge of the topic is none of those that move.
+        m.bind(|seat| seat["bindings"][0]["host"] = json!("host-5"))
+            .await;
+        let handoff = m.seat().await.value["handoff"].clone();
+        let rules = m.rules().await;
+        let (desk, mut cfg) = (config("desk", "designer"), config(TOPIC, "designer"));
+        cfg.binding["host"] = json!("host-5");
+        let key = seat::document("desk");
+        let own = m.bridge.doc_get(&key).await.unwrap().unwrap().value;
+        let parent = Some((key.as_str(), &own));
+        let (bus, doc) = (&m.ways[5].bus, m.document());
+        let start = async |reply: usize| {
+            let (value, msg) = (m.seat().await.value, &m.replies[reply]);
+            let order = work::Order {
+                cfg: &cfg,
+                value: &value,
+                control: Some((&desk, own["topics"].clone())),
+                note: Some((msg, 1)),
+                owing: None,
+                again: false,
+                rules,
+            };
+            let mut job = order.job(bus).await.unwrap().unwrap();
+            let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent).await;
+            (begun.unwrap(), told(&job))
+        };
+        for (n, reply) in [5, 6, 5, 6, 5].into_iter().enumerate() {
+            let save = m.hub.gate(&format!("put:{}", seat::document(TOPIC)));
+            let mut starting = std::pin::pin!(start(reply));
+            tokio::select! {
+                () = save.reached() => {}
+                _ = &mut starting => panic!("start {n} saves nothing"),
+            }
+            assert!(m.moves(n).await);
+            save.open();
+            let (begun, asked) = starting.await;
+            assert!(matches!(begun, work::Begun::Not));
+            let left = (n..5).chain([reply]).map(|n| format!("ask-{n}"));
+            assert_eq!(asked, left.collect::<Value>());
+        }
+        assert_eq!(m.since().await, 0);
+        let (begun, asked) = start(6).await;
+        assert!(matches!(begun, work::Begun::Started));
+        assert_eq!(asked, json!(["ask-6"]));
+        m.over(&handoff).await;
     }
 
     #[test]

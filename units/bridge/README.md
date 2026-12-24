@@ -623,9 +623,9 @@ parent's lock. Such an older wait and the topic's own for the same task each let
 the other's reply pass. Each turn is told of the asks
 that the seat's document has as it starts.
 
-Only the bridge that runs a seat's turn writes its handoff: at the preparation, at the
-end, and at a start whose record lacks the ask that is answered. A move, a bind and a cut
-write none, so the stored `role.asked` can list a wait that is over. The hub keeps five
+Only the bridge that runs a seat's turn writes its handoff: at the preparation and at the
+end. A start, a move, a bind and a cut write none, so the stored `role.asked` can list a
+wait that is over, or lack the ask that a turn's note answers. The hub keeps five
 revisions, so one text is written once: a try again takes the record that is there.
 
 A retry or a `fresh` answers for the ask only where it is the one finished
