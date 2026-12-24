@@ -378,6 +378,49 @@ fn a_worker_finds_and_proposes_issues_through_its_bridge() {
 }
 
 #[test]
+fn a_worker_reads_a_log_through_its_bridge() {
+    let logs = |held: Held| {
+        let bridge = held.bridge.local_addr().unwrap().to_string();
+        assert!(!held.env.contains(TOKEN) && !held.env.contains(&bridge));
+        let own = format!("HGL_AI_NOTE_ENDPOINT={}\n", held.address);
+        assert!(held.env.contains(&own), "{}", held.env);
+        let log = r#"{"ok":{"id":"req-1","state":"done","value":{"data":"b2sK"}}}"#;
+        // The service refuses a run of another task, and its reason comes back whole.
+        let foreign = r#"{"ok":{"id":"req-2","state":"refused","reason":"no run of your task"}}"#;
+        for kind in ["req.builder.log", "req.tester.log"] {
+            for reply in [log, foreign] {
+                let sent = held.ask(send(kind));
+                let taken = held.taken();
+                assert_eq!(taken.1["send"], send(kind)["send"]);
+                taken.answer(reply);
+                let got = answer(sent);
+                assert_eq!(got, format!("{reply}\n"));
+                assert!(!got.contains(TOKEN) && !got.contains(&bridge));
+            }
+        }
+    };
+    let f = Fixture::implementor();
+    let r = f.while_held(&assign(), logs);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    for command in ["hgl-ai build log BUILD", "hgl-ai test log RUN"] {
+        assert!(prompt.contains(command), "{command}: {prompt}");
+    }
+}
+
+#[test]
+fn a_worker_s_run_without_a_bridge_has_no_relay() {
+    let f = Fixture::implementor();
+    fs::write(f.root.join("before"), "env >run-env").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let env = fs::read_to_string(f.root.join("run-env")).unwrap();
+    assert!(env.contains("HGL_AI_NOTE_ENDPOINT=") && !env.contains("HGL_AI_RELAY"));
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(!prompt.contains("hgl-ai test log") && !prompt.contains("hgl-ai build log"));
+}
+
+#[test]
 fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
     let f = Fixture::implementor();
     let r = f.while_held(&assign(), |held| {
@@ -386,7 +429,7 @@ fn a_worker_is_told_why_no_issue_came_and_sends_nothing_else() {
         for (asked, what) in [
             (read_doc(), "may not read"),
             (list, "may not list"),
-            (send("req.builder.log"), "may not send req.builder.log"),
+            (send("req.tester.run"), "may not send req.tester.run"),
             (send("req.rules.set"), "may not send req.rules.set"),
             (send("evt.roles.done"), "may not send evt.roles.done"),
         ] {

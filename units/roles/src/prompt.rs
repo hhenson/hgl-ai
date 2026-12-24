@@ -130,8 +130,10 @@ pub fn build(c: Context<'_>) -> String {
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
 fn skills(s: &mut String, ready: &Ask, relay: bool) {
-    let issues = if relay {
+    let hub = if relay {
         concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
             include_str!("../skills/issues.md")
         )
@@ -140,7 +142,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool) {
     };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{issues}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{hub}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
@@ -917,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_is_told_of_the_issue_commands_where_its_run_has_a_relay() {
+    fn a_worker_is_told_of_the_log_and_issue_commands_where_its_run_has_a_relay() {
         let told = |relay: bool| {
             build(Context {
                 job: &Job::parse(&example("assign")).unwrap(),
@@ -931,13 +933,23 @@ mod tests {
             })
         };
         let (with, without) = (told(true), told(false));
-        for command in ["hgl-ai issues find WORDS", "hgl-ai issue new --title"] {
+        for command in [
+            "hgl-ai build log BUILD",
+            "hgl-ai test log RUN",
+            "hgl-ai issues find WORDS",
+            "hgl-ai issue new --title",
+        ] {
             assert!(with.contains(command) && !without.contains(command));
         }
         // They come before the text that says that there are no others.
         let at = |part: &str| with.find(part).unwrap();
+        assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
+        // The help needs no hub, so it works without a relay too.
+        for command in ["hgl-ai build --help", "hgl-ai test --help"] {
+            assert!(with.contains(command) && without.contains(command));
+        }
     }
 
     #[test]

@@ -89,6 +89,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
         tuning: Live::at(path.clone()),
+        kept: Default::default(),
     };
     let running = dispatch.start(service).await?;
     // Parked rows wake when their task timeline catches up (wake.rs).

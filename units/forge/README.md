@@ -523,7 +523,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   not there, the comment has no id, and a later correction does not find the comment.
 - Every text of somebody is in a code block that nothing in it can end. So a `@name`
   notifies nobody, and `closes #n` closes and refers to nothing. Known secrets and home
-  paths are masked first (`src/redact.rs`, as in the other units), then a long text is cut at
+  paths are masked first (the kit's `redact`), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
   repeat finds the comment by its marker and the author. The issues are fixed right
@@ -616,7 +616,7 @@ While one waits for the forge, those behind it wait too, and no others: each new
 stands alone, and so do the renamings in one repository. The health check `write` names
 one that waits.
 
-**Text.** Titles, bodies and reasons are masked by the shared rule (`src/redact.rs`) before they
+**Text.** Titles, bodies and reasons are masked by the shared rule (the kit's `redact`) before they
 are sent. A key that looks like a secret stands in the marker as its digest.
 
 A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
@@ -656,7 +656,7 @@ same write. The command waits `limit_s` of its own host.
 The text of each review's receipt (`evt.roles.receipt`) stands in one comment on its pull
 request (#3767): the verdict, the head and main, the reviewer with its model, the evidence,
 the limitations, the rules of the findings and the disputes. Credentials and home paths are
-masked (`src/redact.rs`, as in the other units). What the reviewer wrote is in a code block,
+masked (the kit's `redact`). What the reviewer wrote is in a code block,
 so it mentions nobody and refers to no issue, and the risk evidence below does not look for
 closing issues there. After 60000 characters it is cut, and the comment says so.
 

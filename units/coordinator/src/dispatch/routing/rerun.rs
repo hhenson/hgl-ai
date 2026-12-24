@@ -130,7 +130,7 @@ enum Wait {
     Hidden,
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep a worker's work that was not run. The caller saves the row.
     pub(in crate::dispatch) async fn not_run(
         &self,
@@ -237,10 +237,13 @@ impl Dispatch {
             return again::set(&RUN, hub, &task, trigger, None).await;
         }
         for i in 0..j.row.reruns.len() {
-            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i)).await?
+            if let Some(later) = Box::pin(self.rerun(hub, j, rev, i, trigger)).await?
                 && next.is_none_or(|n| later.at() < n.at())
             {
                 next = Some(later);
+            }
+            if j.row.held {
+                return again::set(&RUN, hub, &task, trigger, None).await;
             }
         }
         again::set(&RUN, hub, &task, trigger, next).await
@@ -253,6 +256,7 @@ impl Dispatch {
         j: &mut Journal,
         rev: &mut Revision,
         i: usize,
+        trigger: u64,
     ) -> Result<Option<Later>> {
         let r = &j.row.reruns[i];
         let Next::Due(at) = r.next else {
@@ -291,6 +295,9 @@ impl Dispatch {
         if let Some(at) = again::quiet(&RUN, hub).await? {
             return Ok(Some(Later::Held(at)));
         }
+        if self.held_now(hub, j, rev, trigger).await? {
+            return Ok(None);
+        }
         // Saved first: the builder or the tester can take it after our wait.
         if !j.row.reruns[i].sent {
             j.row.reruns[i].sent = true;
@@ -303,9 +310,12 @@ impl Dispatch {
         let id = request.id.clone();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(request, sent + valid) => Some(answer?),
+            answer = hub.request(request, sent + valid) => Some(answer),
             () = clock.until(sent + wait) => None,
         };
+        // As after `Reading::ask`: anything can have changed during the wait.
+        self.reading.end();
+        let answer = answer.transpose()?;
         let Some(Answer::Reply(answer)) = answer else {
             return Ok(Some(Later::Unanswered(due())));
         };
