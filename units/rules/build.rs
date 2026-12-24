@@ -3,7 +3,11 @@
 //! The test programs also run without one, from a build's pack. They embed
 //! every contract and example, as the kit's player reads the whole directory.
 use serde_json::Value;
-use std::{collections::BTreeMap, env, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::Path,
+};
 
 fn include_schema(path: &Path, schemas: &mut BTreeMap<String, Value>) {
     let id = path
@@ -66,6 +70,62 @@ fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
     }
 }
 
+/// The names of the fields that a schema gives its value, in each arm and through each
+/// `$ref`. `schemas` has every schema by its file's name.
+fn fields(schemas: &BTreeMap<&str, Value>, root: &Value, v: &Value, out: &mut BTreeSet<String>) {
+    out.extend(
+        v["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|p| p.0.clone()),
+    );
+    if let Some(r) = v["$ref"].as_str() {
+        let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
+        let root = match file.rsplit('/').next().unwrap() {
+            "" => root,
+            name => &schemas[name],
+        };
+        fields(schemas, root, root.pointer(pointer).unwrap(), out);
+    }
+    for arms in ["oneOf", "anyOf", "allOf"] {
+        for arm in v[arms].as_array().into_iter().flatten() {
+            fields(schemas, root, arm, out);
+        }
+    }
+}
+
+/// Each event's kind with the fields of its body, those of all its versions together.
+fn events(files: &BTreeMap<String, String>) -> BTreeMap<String, BTreeSet<String>> {
+    let schemas: BTreeMap<&str, Value> = files
+        .iter()
+        .filter(|(path, _)| path.ends_with(".schema.json"))
+        .map(|(path, text)| {
+            let name = path.rsplit('/').next().unwrap();
+            (name, serde_json::from_str(text).unwrap())
+        })
+        .collect();
+    let mut events: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |kind: String, schema: &Value| {
+        fields(&schemas, schema, schema, events.entry(kind).or_default());
+    };
+    for (name, schema) in schemas.iter().filter(|(name, _)| name.starts_with("evt.")) {
+        let id = name.strip_suffix(".schema.json").unwrap();
+        add(id.rsplit_once(".v").unwrap().0.into(), schema);
+    }
+    // The kit publishes these two for each unit, and their contracts are common.
+    let units = files
+        .keys()
+        .filter_map(|path| path.strip_suffix("/hub.toml"));
+    for unit in units.filter(|unit| *unit != "common") {
+        for (event, body) in [("override", "override-record"), ("up", "up")] {
+            let schema = &schemas[format!("{body}.v1.schema.json").as_str()];
+            add(format!("evt.{unit}.{event}"), schema);
+        }
+    }
+    events
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=unit.toml");
     let root = Path::new("../../contracts");
@@ -77,6 +137,11 @@ fn main() {
     fs::write(
         out.join("contracts.json"),
         serde_json::to_vec(&files).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        out.join("events.json"),
+        serde_json::to_vec(&events(&files)).unwrap(),
     )
     .unwrap();
     let mut schemas = BTreeMap::new();

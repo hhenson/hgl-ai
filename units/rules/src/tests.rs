@@ -6,6 +6,7 @@ mod lifecycle;
 mod relay;
 mod review;
 mod tap;
+mod ways;
 
 use super::*;
 use futures::FutureExt;
