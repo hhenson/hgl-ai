@@ -175,8 +175,10 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
 merges exactly it before launch, without a commit. It begins that merge only
 for a note of the coordinator that names this task and the checkout's head,
-as it is once a debt is paid. It looks at the head again after the merge, and
-undoes one onto another head. Otherwise the prompt says why the branch goes on
+as it is once a debt is paid. It holds Git's `HEAD.lock` from that check to the
+end of the merge, so no other Git moves the branch in between. Where the branch
+moved since a merge that a dead role left, nothing is undone while the checkout
+holds changes, and the turn fails with the operator's way. Otherwise the prompt says why the branch goes on
 without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a

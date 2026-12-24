@@ -748,7 +748,11 @@ async fn run_held(
     );
     // Nobody has settled a merge that a dead role left as Git made it, unless its run ended
     // well. One that it was committing is its round end's.
-    ck.trees.drop_merge(&ck.dir)?;
+    ck.trees.drop_merge(&ck.dir).map_err(|e| match e {
+        // The branch moved in that merge, and the files can be somebody's.
+        TreeError::Invalid(why) => anyhow::anyhow!(way::with(&why, &way::renew(&j.key()))),
+        e => e.into(),
+    })?;
     // Refuse a wrong base before anything is committed or merged.
     if let Some(base) = j.conflict() {
         control.step(ck.trees.on_main(base)).await?;

@@ -921,67 +921,133 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
-/// hgl-ai#4879: Git shows the file as binary, and its text merge leaves markers in it.
+/// hgl-ai#4879: Git shows the first file as binary, and its text merge leaves markers in it.
+/// The second has them in the checkout's encoding, and the third quotes the merged commit.
 #[cfg(feature = "integration")]
 #[test]
-fn conflict_markers_in_a_file_without_a_text_diff_are_refused() {
-    let e = env();
-    e.write(".gitattributes", "c.txt -diff merge=text\n");
-    e.write("c.txt", "ours\n");
-    e.turn_end().unwrap();
-    let before = e.head();
-    commit(&e.git, &e.seed, "c.txt", "theirs\n", "main moved");
-    let base = e.land(&[]);
-    e.shown(&base);
-    let pushed = e.pushes();
-    // Unmerged in the index, then marked as resolved.
-    for add in [false, true] {
-        if add {
-            e.git.run(&e.src(), ["add", "c.txt"]).unwrap();
+fn conflict_markers_that_a_plain_text_diff_does_not_show_are_refused() {
+    let utf16 = |text: &str| text.chars().flat_map(|c| [c, '\0']).collect::<String>();
+    for (attributes, encoded, quotes) in [
+        ("c.txt -diff merge=text", false, false),
+        ("c.txt working-tree-encoding=UTF-16LE", true, false),
+        ("c.txt -diff merge=text", false, true),
+    ] {
+        let e = env();
+        let write = |text: &str| match encoded {
+            true => e.write("c.txt", &utf16(text)),
+            false => e.write("c.txt", text),
+        };
+        commit(&e.git, &e.seed, "c.txt", "theirs\n", "main moved");
+        let base = e.land(&[]);
+        e.write(".gitattributes", &format!("{attributes}\n"));
+        write(&if quotes {
+            format!("> {base}\nours\n")
+        } else {
+            "ours\n".into()
+        });
+        e.turn_end().unwrap();
+        let before = e.head();
+        e.shown(&base);
+        let sizes = &e.record().merging.unwrap().markers["c.txt"];
+        assert_eq!(sizes, &BTreeSet::from([7]), "{attributes}");
+        let pushed = e.pushes();
+        // Unmerged in the index, then marked as resolved.
+        for add in [false, true] {
+            if add {
+                e.git.run(&e.src(), ["add", "c.txt"]).unwrap();
+            }
+            match e.turn_end().unwrap_err() {
+                Refused::Conflict(n) => assert_eq!(n.items[0], "c.txt:1", "{n:?}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!((e.head(), e.pushes()), (before.clone(), pushed));
+            // Another size for later merges changes nothing of the markers that are there.
+            let wider = format!("{attributes} conflict-marker-size=10\n");
+            e.write(".gitattributes", &wider);
         }
-        match e.turn_end().unwrap_err() {
-            Refused::Conflict(n) => assert_eq!(n.items[0], "c.txt:1", "{n:?}"),
-            other => panic!("{other:?}"),
-        }
-        assert_eq!((e.head(), e.pushes()), (before.clone(), pushed));
-        // Another size for later merges changes nothing of the markers that are there.
-        let wider = "c.txt -diff merge=text conflict-marker-size=10\n";
-        e.write(".gitattributes", wider);
+        write("both\n");
+        assert!(e.turn_end().unwrap().pushed);
+        assert_eq!(e.rev(&e.src(), "HEAD^2"), base);
     }
-    e.write("c.txt", "both\n");
-    assert!(e.turn_end().unwrap().pushed);
-    assert_eq!(e.rev(&e.src(), "HEAD^2"), base);
 }
 
-/// hgl-ai#4879: another Git does not take the work lock, and can move the branch before the
-/// merge or in it.
+#[test]
+fn the_size_of_a_conflict_is_that_of_its_whole_set_of_markers() {
+    let base = "a".repeat(40);
+    let conflict = |n: usize, path: &str| {
+        let of = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD{path}\nours\n{}\ntheirs\n{} {base}{path}\n",
+            of("<"),
+            of("="),
+            of(">")
+        )
+    };
+    let quote = format!("> {base}\n< HEAD\n> {base}\n");
+    for (text, sizes) in [
+        (String::new(), vec![]),
+        (quote.clone(), vec![]),
+        (format!("{quote}{}", conflict(7, "")), vec![7]),
+        (conflict(7, "").replace('\n', "\r\n"), vec![7]),
+        (
+            format!("{}{}", conflict(8, ":a.txt"), conflict(10, "")),
+            vec![8, 10],
+        ),
+    ] {
+        let found: Vec<_> = conflict_sizes(&text, &base).into_iter().collect();
+        assert_eq!(found, sizes, "{text}");
+    }
+}
+
+/// hgl-ai#4879: another Git does not take the work lock. It cannot move the branch in the
+/// merge, and its files outlive a merge that it did move.
 #[cfg(feature = "integration")]
 #[test]
 fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     let e = env();
     e.write("both.txt", "ours\n");
+    e.write("tracked.txt", "one\n");
     e.turn_end().unwrap();
     commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
     let base = e.land(&[]);
     let head = e.head();
-    let stale = |now: &str| (now != head).then(|| format!("now at {now}"));
-    // The checkout's status is read after its head.
-    e.at(
-        "status",
-        &e.user_git("commit --quiet --allow-empty -m moved"),
+    let none = |_: &str| Some("late".to_owned());
+    let merged = e.trees.merge_conflict(&e.dir, &base, &none).unwrap();
+    assert_eq!(merged, Merged::Stale("late".into()));
+    assert_eq!((e.record().merging, e.status()), (None, String::new()));
+
+    // After the last check, right before the merge.
+    let src = e.src();
+    let edit = format!(
+        "{}echo two >>'{src}/tracked.txt'\necho new >'{src}/new.txt'\n",
+        e.user_git("commit --quiet --allow-empty -m moved"),
+        src = src.display()
     );
-    for _ in 0..2 {
-        let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
-        let now = e.head();
-        assert_ne!(now, head);
-        assert_eq!(merged, Merged::Stale(format!("now at {now}")));
-        assert_eq!((e.record().merging, e.status()), (None, String::new()));
-        assert!(!e.git_dir().join("MERGE_HEAD").exists());
-    }
-    let at = e.head();
-    let stale = |now: &str| (now != at).then(|| "moved".to_owned());
+    e.at("merge", &edit);
+    let stale = |now: &str| (now != head).then(|| "late".to_owned());
     let merged = e.trees.merge_conflict(&e.dir, &base, &stale).unwrap();
-    assert_eq!(merged, Merged::Yes);
+    assert_eq!((merged, e.head()), (Merged::Yes, head.clone()));
+    let kept = || {
+        let text = |name: &str| std::fs::read_to_string(src.join(name)).unwrap();
+        assert_eq!(text("tracked.txt"), "one\ntwo\n");
+        assert_eq!(text("new.txt"), "new\n");
+    };
+    kept();
+
+    // The role died there, and the branch moved before the next one.
+    let git = |args: &[&str]| e.git.run(&src, args).unwrap();
+    let moved = git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"]);
+    git(&["update-ref", "HEAD", moved.trim()]);
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.contains("the branch moved from"), "{why}");
+    kept();
+    assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+
+    // Nothing of it is left once somebody cleared it away.
+    git(&["reset", "--quiet", "--hard"]);
+    git(&["clean", "--quiet", "-fd"]);
+    e.trees.drop_merge(&e.dir).unwrap();
+    assert_eq!((e.record().merging, e.head()), (None, moved.trim().into()));
 }
 
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.

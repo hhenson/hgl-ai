@@ -9,7 +9,7 @@
 //! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
 //! with the turn's seat, model and task as trailers; hooks do not run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::ErrorKind;
@@ -187,14 +187,17 @@ pub struct Merging {
     /// left it is nobody's resolution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
-    /// The size of the markers that Git wrote in each conflicted file, by its path in
+    /// The branch's head when the merge began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The sizes of the markers that Git wrote in each conflicted file, by its path in
     /// [`path_key`]'s form. The attribute can change while the merge waits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub markers: MarkerSizes,
 }
 
 /// See [`Merging::markers`].
-pub type MarkerSizes = BTreeMap<String, usize>;
+pub type MarkerSizes = BTreeMap<String, BTreeSet<usize>>;
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1900,17 +1903,18 @@ impl Trees {
                 excluded.insert(path);
             }
         }
-        // In a merge, conflict markers of the size that Git wrote in the file, else of the
-        // path's own (`conflict-marker-size`), also in a file that Git shows as binary
-        // (`-diff`): a text merge writes them there too.
+        // In a merge, conflict markers of the path's own size (`conflict-marker-size`) and of
+        // those that Git wrote in the file, also in one that Git shows as binary (`-diff`): a
+        // text merge writes them there too.
         let mut markers = Named::default();
         let paths: Vec<_> = changed.into_iter().filter(|_| merging).collect();
         for chunk in paths.chunks(200) {
             let names: Vec<_> = chunk.iter().map(Vec::as_slice).collect();
             let sizes = self.marker_sizes(src, &names, env)?;
             for (path, line, text) in self.own_lines(src, base, theirs, Some(chunk), env)? {
-                let size = written.get(&path_key(&path)).or(sizes.get(&path));
-                if is_marker(&text, size.copied().unwrap_or(7)) {
+                let own = sizes.get(&path).copied().unwrap_or(7);
+                let wrote = written.get(&path_key(&path)).into_iter().flatten();
+                if wrote.chain([&own]).any(|size| is_marker(&text, *size)) {
                     markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
                     excluded.insert(path);
                 }
@@ -2121,15 +2125,17 @@ impl Trees {
                 Merged::No(format!("a {op} is in progress"))
             });
         }
+        // Somebody else's Git does not take the work lock. It cannot move the branch without
+        // this one, which `git merge --no-commit` does not need.
+        let Some(lock) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            return Ok(Merged::No("HEAD is locked by a running git".into()));
+        };
+        let head = self.rev(src, "HEAD")?;
         if let Some(why) = stale(&head) {
             return Ok(Merged::Stale(why));
         }
         // Undoing the merge must not take anybody's work.
-        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
-        let pinned = self.still_pinned(src, &rec.behind)?;
-        status.extend(self.but_unedited(src, &pinned)?);
-        let dirty = self.git.run_bytes_env(src, status, &[])?;
-        if !dirty.is_empty() {
+        if !self.uncommitted(src, &rec.behind)?.is_empty() {
             return Ok(Merged::No(
                 "the checkout holds changes without a commit".into(),
             ));
@@ -2148,6 +2154,7 @@ impl Trees {
             tree: None,
             shown: false,
             accepted: false,
+            head: Some(head),
             markers: MarkerSizes::new(),
         });
         write_work(dir, rec)?;
@@ -2166,13 +2173,7 @@ impl Trees {
                 base,
             ]),
         )?;
-        // A Git of somebody else does not take the work lock: only a merge onto the head that
-        // was checked above stays.
-        let now = self.rev(src, "HEAD")?;
-        let not = if now != head {
-            let moved = || format!("the branch moved from {head} to {now} during the merge");
-            Merged::Stale(stale(&now).unwrap_or_else(moved))
-        } else if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
+        let not = if merge_heads(&git_dir)?.as_deref() != Some(&[base.to_string()]) {
             let why = out.stderr.lines().find(|l| !l.trim().is_empty());
             Merged::No(single_line(why.unwrap_or("git merge failed").trim(), 300))
         } else {
@@ -2188,39 +2189,39 @@ impl Trees {
                 rec.behind = self.still_behind(src, &rec.behind)?;
                 rec.behind.extend(self.left_behind(src)?);
                 let tree = self.work_tree(src, &git_dir, &rec.behind)?;
+                let markers = self.written_markers(src, &tree, base)?;
                 let merging = rec.merging.as_mut().expect("set above");
-                merging.tree = Some(tree);
-                merging.markers = self.written_markers(src, base)?;
+                (merging.tree, merging.markers) = (Some(tree), markers);
                 write_work(dir, rec)?;
                 return Ok(Merged::Yes);
             }
         };
+        drop(lock);
         self.undo_merge(dir, rec)?;
         Ok(not)
     }
 
-    /// The size of the markers in each conflicted file, as the merge of `base` just wrote
-    /// them: the last one of a conflict ends with that name.
-    fn written_markers(&self, src: &Path, base: &str) -> Result<MarkerSizes> {
+    /// The sizes of the markers in each conflicted file, as the merge of `base` left it in
+    /// `tree`: Git's own form of the file, whatever encoding the checkout has it in.
+    fn written_markers(&self, src: &Path, tree: &str, base: &str) -> Result<MarkerSizes> {
         let out = self.git.run_bytes_env(
             src,
             args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
             &[],
         )?;
         let mut sizes = MarkerSizes::new();
-        for path in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
+        for path in crate::nul_paths(&out) {
             let file = src.join(os_path(path));
             if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
                 continue;
             }
-            let text = std::fs::read(&file).map_err(|e| TreeError::io(&file, e))?;
-            let size = text.split(|b| *b == b'\n').find_map(|line| {
-                let size = line.iter().take_while(|b| **b == b'>').count();
-                let name = line[size..].strip_prefix(b" ")?;
-                (size > 0 && name.starts_with(base.as_bytes())).then_some(size)
-            });
-            if let Some(size) = size {
-                sizes.insert(path_key(path), size);
+            let mut blob = std::ffi::OsString::from(format!("{tree}:"));
+            blob.push(os_path(path));
+            let show: [std::ffi::OsString; 3] = ["cat-file".into(), "blob".into(), blob];
+            let text = self.git.run_bytes_env(src, show, &[])?;
+            let found = conflict_sizes(&String::from_utf8_lossy(&text), base);
+            if !found.is_empty() {
+                sizes.insert(path_key(path), found);
             }
         }
         Ok(sizes)
@@ -2360,13 +2361,60 @@ impl Trees {
         Ok(())
     }
 
+    /// Undo the role's merge. The checkout was clean before it, so all of this is the merge's,
+    /// or that of a model that was shown it. A merge that nobody was shown is left as it is
+    /// where the branch moved since it began: the files can be somebody else's by now.
     fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
-        // The checkout was clean before the merge, so all of this is the merge's.
         let src = &self.checkout;
-        self.git.run(src, args(&["reset", "--quiet", "--hard"]))?;
+        let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        // No commit moves the branch from here, so `git reset`, which writes HEAD, cannot run.
+        let Some(_head) = MarkedLock::take(&git_dir, "HEAD.lock")? else {
+            let why = "HEAD is locked by a running git; the merge of main was not undone";
+            return Err(TreeError::Busy(why.into()));
+        };
+        let now = self.rev(src, "HEAD")?;
+        let Some(m) = &mut rec.merging else {
+            return Ok(());
+        };
+        if !m.shown
+            && let Some(began) = m.head.as_ref().filter(|head| **head != now)
+        {
+            let why = format!(
+                "the branch moved from {began} to {now} in a merge of main that the role began, and nothing in the checkout was changed or undone"
+            );
+            if operation(&git_dir).is_some() || !self.uncommitted(src, &rec.behind)?.is_empty() {
+                return Err(TreeError::Invalid(why));
+            }
+            // Whoever moved it left nothing of the merge.
+            rec.merging = None;
+            return write_work(dir, rec);
+        }
+        // A role that dies in here has the next one go on with it.
+        (m.shown, m.head) = (false, Some(now));
+        write_work(dir, rec)?;
+        self.git
+            .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
         self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
+        for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+            match std::fs::remove_file(git_dir.join(f)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(TreeError::io(&git_dir.join(f), e));
+                }
+                _ => {}
+            }
+        }
         rec.merging = None;
         write_work(dir, rec)
+    }
+
+    /// What the checkout has that is in no commit, as `git status` lists it.
+    fn uncommitted(&self, src: &Path, behind: &Behind) -> Result<Vec<u8>> {
+        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+        let pinned = self.still_pinned(src, behind)?;
+        status.extend(self.but_unedited(src, &pinned)?);
+        self.git.run_bytes_env(src, status, &[])
     }
 
     /// The tree of every file in the checkout, by a private index. What took the place of a
@@ -2955,6 +3003,31 @@ fn is_marker(text: &str, size: usize) -> bool {
         let b = text.as_bytes();
         b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
     })
+}
+
+/// The marker sizes of the conflicts in `text` that a merge of `base` wrote: each has all of
+/// `<<< HEAD`, `===` and `>>> base` in one size and in this order.
+fn conflict_sizes(text: &str, base: &str) -> BTreeSet<usize> {
+    let run = |line: &str, c: char| line.chars().take_while(|x| *x == c).count();
+    let named = |line: &str, size: usize, name: &str| {
+        let label = line[size..].strip_prefix(' ');
+        let after = label.and_then(|label| label.strip_prefix(name));
+        // Git adds the path where the two sides have the file under different names.
+        size > 0 && after.is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    };
+    let (mut open, mut half) = (BTreeSet::new(), BTreeSet::new());
+    let mut sizes = BTreeSet::new();
+    for line in text.lines() {
+        let (ours, mid, theirs) = (run(line, '<'), run(line, '='), run(line, '>'));
+        if named(line, ours, "HEAD") {
+            open.insert(ours);
+        } else if mid == line.len() && open.contains(&mid) {
+            half.insert(mid);
+        } else if named(line, theirs, base) && half.contains(&theirs) {
+            sizes.insert(theirs);
+        }
+    }
+    sizes
 }
 
 /// The pathspecs of everything but `paths`, for the end of a command; nothing where there
