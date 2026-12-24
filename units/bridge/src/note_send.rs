@@ -1440,16 +1440,20 @@ mod relay_tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// The body of an example of this type, as the role gives it: the bridge alone names the
+    /// note, so an event that has one is not a role's own words.
+    fn as_a_role_says<'a>(examples: &'a [kit::testing::player::Example], kind: &str) -> &'a Value {
+        let mut bodies = examples.iter().map(|e| &e.value["body"]);
+        let own = bodies.find(|body| body["type"] == kind && body.get("note").is_none());
+        own.unwrap()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn all_question_variants_need_the_thread_id() {
         let (p, handler) = relay("designer");
         let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
         for kind in ["ask", "message", "withdraw"] {
-            let body = &examples
-                .iter()
-                .find(|e| e.value["body"]["type"] == kind)
-                .unwrap()
-                .value["body"];
+            let body = as_a_role_says(&examples, kind);
             let mut message = json!({"kind":"evt.roles.question","body":body});
             assert!(handler.send(&message).await.is_err());
             message["about"] = json!({"ask":"not-a-thread"});
@@ -1473,11 +1477,7 @@ mod relay_tests {
         let (mut p, handler) = relay("controller");
         let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
         for kind in ["ask", "message", "withdraw"] {
-            let body = &examples
-                .iter()
-                .find(|e| e.value["body"]["type"] == kind)
-                .unwrap()
-                .value["body"];
+            let body = as_a_role_says(&examples, kind);
             let message = |thread: &str| json!({"kind":"evt.roles.question","body":body,"about":{"ask":thread}});
             for bad in ["c-1234abc", "c-1234abcg", "c-1234abcd5", "d-1234abcd"] {
                 let refused = handler.send(&message(bad)).await.unwrap_err();
