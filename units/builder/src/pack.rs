@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
 };
 mod area;
@@ -74,6 +74,51 @@ fn host_well(got: &Collected) -> Result<()> {
     got.fault().map_or(Ok(()), |fault| Err(fault.into()))
 }
 
+/// The program that deploy starts as a service, by its Cargo name, and the commit that its
+/// `up` must name. The unit is a service where the landed commit gives it a hub identity.
+/// A command has no `up`, and need not have the commit in it.
+fn stamped_service(job: &Prepared) -> Result<Option<(String, &str)>> {
+    let (Some(stamp), Some(files), Some(unit)) = (&job.stamp, &job.files, &job.recipe.unit) else {
+        return Ok(None);
+    };
+    let path = format!("contracts/{unit}/hub.toml");
+    let Some(text) = files.get(&path) else {
+        return Ok(None);
+    };
+    let hub: toml::Table = toml::from_str(text).with_context(|| format!("cannot read {path}"))?;
+    Ok(hub
+        .contains_key("identity")
+        .then(|| (format!("hgl-ai-{unit}"), stamp.as_str())))
+}
+
+/// Whether `from` has `text` in it. A program can have hundreds of megabytes.
+fn holds(mut from: impl Read, text: &[u8]) -> io::Result<bool> {
+    let mut seen = Vec::new();
+    loop {
+        // The end of the last part can be the start of the text.
+        seen.drain(..seen.len().saturating_sub(text.len() - 1));
+        if from.by_ref().take(1 << 20).read_to_end(&mut seen)? == 0 {
+            return Ok(false);
+        }
+        if seen.windows(text.len()).any(|part| part == text) {
+            return Ok(true);
+        }
+    }
+}
+
+/// Refuse the program `name` of a service without the commit. No recipe's `env` sets the
+/// stamp, but a script can (hgl-ai#3522).
+fn check_stamp(service: Option<&(String, &str)>, name: &str, file: &Path) -> Result<()> {
+    if let Some((_, stamp)) = service.filter(|(program, _)| program == name) {
+        ensure!(
+            holds(fs::File::open(file)?, stamp.as_bytes())?,
+            "{name} was not compiled with {}={stamp}: does a script of the recipe change it?",
+            crate::driver::STAMP_ENV
+        );
+    }
+    Ok(())
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
@@ -81,6 +126,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
     let tmp = tempfile::tempdir_in(&root)?;
     let mut names = BTreeSet::new();
     let mut programs = BTreeMap::new();
+    let service = stamped_service(job)?;
     for row in &s.steps {
         if row.status != StepStatus::Pass {
             continue;
@@ -103,7 +149,10 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             );
             let dest = tmp.path().join(relative);
             fs::create_dir_all(dest.parent().unwrap())?;
-            fs::copy(job.opts.log_dir.join(path), dest)?;
+            fs::copy(job.opts.log_dir.join(path), &dest)?;
+            // Deploy can start a declared file too.
+            let name = relative.rsplit('/').next().unwrap();
+            check_stamp(service.as_ref(), name, &dest)?;
         }
         // Cargo's compiler-artifact messages give exact names, including
         // the hashed test programs. Never search an old target directory.
@@ -190,6 +239,9 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 "could not collect {name}{}",
                 why(&got)
             );
+            if dir == "bin" {
+                check_stamp(service.as_ref(), &name, &got.files[0])?;
+            }
             fs::rename(&got.files[0], dest)?;
             names.insert(format!("artifacts/{rel}"));
         }
@@ -352,4 +404,24 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         s.total_steps = Some(s.steps.len() as u32);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_found_also_where_two_parts_of_the_file_meet() {
+        let text = [b'a'; 40];
+        for before in [0, 7, (1 << 20) - 40, (1 << 20) - 20, 1 << 20] {
+            let mut file = vec![0; before];
+            file.extend(&text[1..]);
+            assert!(!holds(&file[..], &text).unwrap(), "{before}");
+            file.push(b'a');
+            assert!(holds(&file[..], &text).unwrap(), "{before}");
+            file.extend([0; 50]);
+            assert!(holds(&file[..], &text).unwrap(), "{before}");
+        }
+        assert!(!holds(&b""[..], &text).unwrap());
+    }
 }
