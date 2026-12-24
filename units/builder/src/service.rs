@@ -24,6 +24,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
 mod inventory;
@@ -122,6 +123,47 @@ fn next_id(m: &Message, part: &str) -> String {
         m.env.time.format("%Y%m%d-%H%M%S"),
         hash & 0xffffff
     )
+}
+
+/// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
+/// builds. Sent again outside the hub's deduplication, it has a later time. `made`: the
+/// build that a builder from before this record made for it, whose ID has the time.
+async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<Message> {
+    let name = format!("doc.builder.first-asked.{}", m.env.id);
+    loop {
+        if let Some(first) = h.doc_get(&name).await? {
+            let mut m = m.clone();
+            m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
+                .context("bad time of the first request")?;
+            return Ok(m);
+        }
+        let time = match made {
+            Some(made) => {
+                crate::build::check_build_id(made)?;
+                format!("{}T{}Z", &made[..8], &made[9..15])
+            }
+            None => utc_stamp(m.env.time),
+        };
+        match h.doc_create(&name, json!({"time":time})).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+/// The replacement of the work of `old` that the `fresh` `m` itself has made.
+async fn replacement_by(h: &dyn Hub, m: &Message, old: &Value) -> Result<Option<String>> {
+    let leader = get(h, work(old)).await?.value;
+    let replaced = &leader["replaced"];
+    let own = replaced["override"] == m.env.id.as_str();
+    let by = replaced["by"].as_str().filter(|_| own);
+    Ok(by.map(str::to_owned))
+}
+fn check_unjudged(id: &str, r: &Value) -> Result<()> {
+    ensure!(
+        !judged(r),
+        "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -537,6 +579,14 @@ impl Worker {
     }
     async fn ready_gate(&self, h: &dyn Hub, r: &Value) -> Result<Option<(Summary, Value)>> {
         let b = asked_body(&r["asked"]);
+        // A request without a key needs no program: reading the installed one can fail.
+        if self
+            .lane
+            .ready_input(b, field(r, "base")?, &Value::Null)
+            .is_none()
+        {
+            return Ok(None);
+        }
         let rows = records(h).await?;
         let landed = self.landed_checks(&rows);
         let (lane, repo) = (self.lane.clone(), field(r, "repo")?.to_owned());
@@ -651,7 +701,7 @@ impl Worker {
         self.save(h.as_ref(), &mut d).await?;
         let r = &mut d.value;
         // One choice of the checks program for the whole build.
-        let landed = self.landed_checks_for(h.as_ref(), r).await?;
+        let mut landed = self.landed_checks_for(h.as_ref(), r).await?;
         let mut job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
         let mut tree_key = job.tree_key.clone();
         if r["unit"] == "release" {
@@ -742,6 +792,9 @@ impl Worker {
             };
             let _permit = acquire(&self.slots, cancel).await?;
             if released {
+                // The files of a program can have gone in the meantime. Then another one
+                // judges, and the inputs are no longer the same.
+                landed.retain(|program| self.lane.has_checks(program));
                 job = self.prepare(h.as_ref(), r, &landed, cancel).await?;
                 ensure!(
                     job.identity.key() == name,
@@ -1033,15 +1086,15 @@ impl Worker {
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
-        let d = if d.value["host"] == self.lane.cfg.host {
+        let d = if unplaced(&d.value) {
+            // Maybe the end of an earlier delivery, by any builder that stopped after it.
+            self.publish_ended(h, id).await?
+        } else if d.value["host"] == self.lane.cfg.host {
             self.stop(h, id).await?
         } else {
-            self.end_of_gone(h, d).await?
+            self.end_of_gone(h, id).await?
         };
-        ensure!(
-            !judged(&d.value),
-            "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
-        );
+        check_unjudged(id, &d.value)?;
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
@@ -1898,6 +1951,8 @@ impl Worker {
                     && let Some(ended) = self.end_claim(&h, id).await?
                     && !pending(&ended.value)
                 {
+                    // Its builder may have built it meanwhile.
+                    check_unjudged(id, &ended.value)?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                     return Ok(change);
@@ -1909,6 +1964,11 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
+                    let made = match way {
+                        "fresh" => replacement_by(h.as_ref(), m, &d.value).await?,
+                        _ => None,
+                    };
+                    let m = &as_first_asked(h.as_ref(), m, made.as_deref()).await?;
                     change.after = self.again(h.clone(), m, &d.value, way).await?.value;
                     if way == "fresh"
                         && let Some(after) = &mut change.after

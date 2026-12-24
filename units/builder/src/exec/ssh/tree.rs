@@ -160,6 +160,35 @@ impl ShellExecutor {
         self.mkdirs(build)?;
         self.mkdirs(tmp)
     }
+    /// Make the Cargo home `home` without the entries `left`, which earlier steps can have
+    /// written. A link in place of the home or of a directory in it is removed, not followed.
+    /// Where an entry cannot be removed, the whole home goes.
+    pub(crate) fn renew_cargo_home(&self, home: &str, left: &[&str]) -> Result<(), HostError> {
+        let gone = |path: &str| format!("(\n{}\n) || exit 1\n", self.dialect.remove(path));
+        let real = |path: &str| {
+            let p = self.dialect.quote(path);
+            let gone = gone(path);
+            format!("if [ -L {p} ] || {{ [ -e {p} ] && [ ! -d {p} ]; }}; then\n{gone}fi\n")
+        };
+        let mut script = real(home);
+        for left in left {
+            if let Some((below, _)) = left.rsplit_once('/') {
+                script.push_str(&real(&format!("{home}/{below}")));
+            }
+            script.push_str(&gone(&format!("{home}/{left}")));
+        }
+        let whole = self.dialect.remove(home);
+        let make = self.dialect.mkdirs(home);
+        let script = format!("(\n{script}) || (\n{whole}\n) || exit 1\n{make}");
+        let out = self.exec_recorded("remove", &[home.to_owned()], &script, FILE_TREE_TIMEOUT)?;
+        match out.ok {
+            true => Ok(()),
+            false => Err(HostError::Failed(format!(
+                "clearing the Cargo home {home}: {}",
+                failure(&out)
+            ))),
+        }
+    }
     /// Of a file on the remote.
     pub(crate) fn sha256(&self, path: &str) -> Result<String, HostError> {
         let out = self.exec(&format!("sha256sum < {}", self.dialect.quote(path)), SHORT)?;
@@ -286,6 +315,27 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         slot: true,
     };
     ssh.prepare_tree(&ws.build, &ws.tmp).unwrap();
+    // What a step left in the Cargo home goes, and no link of it is followed.
+    let (home, kept) = (dir.join("build/cargo-home"), remote.join("kept"));
+    let renew = || {
+        let left = ["config.toml", "bin", "registry/src"];
+        ssh.renew_cargo_home(home.to_str().unwrap(), &left).unwrap();
+        assert!(kept.join("src/own").exists());
+        assert!(home.symlink_metadata().unwrap().is_dir());
+    };
+    fs::create_dir_all(kept.join("src")).unwrap();
+    fs::write(kept.join("src/own"), "").unwrap();
+    std::os::unix::fs::symlink(&kept, &home).unwrap();
+    renew();
+    std::os::unix::fs::symlink(&kept, home.join("registry")).unwrap();
+    fs::create_dir(home.join("bin")).unwrap();
+    fs::write(home.join("config.toml"), "").unwrap();
+    renew();
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+    fs::create_dir_all(home.join("registry/cache")).unwrap();
+    std::os::unix::fs::symlink(kept.join("src"), home.join("registry/src")).unwrap();
+    renew();
+    assert_eq!(fs::read_dir(home.join("registry")).unwrap().count(), 1);
     let log = proxy.join("step.log");
     let step = StepSpec {
         name: "checks-units".into(),

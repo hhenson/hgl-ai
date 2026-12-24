@@ -22,6 +22,9 @@ const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
 const LOG: &str = "provision-hgraph-sdk.log";
 const DEPS_LOG: &str = "provision-hgraph-deps.log";
 const COMPILER: &str = "hgl-compiler";
+/// The most bytes of Git's own words in a reason. A published one keeps its first 300
+/// characters, and the cause is at the end.
+const SAID: usize = 180;
 const TAG_FILE_BYTES: u64 = 64 + 2; // Numeric release plus optional CRLF.
 
 // The installer makes the dependencies only where their prefix is absent, and cap grants
@@ -65,6 +68,65 @@ fn git_text<E>(args: &[&str], out: Result<Out, E>) -> Result<String, String> {
             Err(format!("git {action} failed preparing the SDK inputs"))
         }
     }
+}
+
+/// Why the fetch of `what` from `url` gave no inputs, with the end of what Git `said`.
+/// `None`: it did.
+fn fetch_failure(what: &str, url: &str, run: &StepRun, said: &str) -> Option<String> {
+    let code = run.exit.map(|code| format!(" (exit {code})"));
+    let code = code.unwrap_or_default();
+    let how = if run.stopped {
+        format!("was stopped{code}")
+    } else if let Some(limit) = run.limit {
+        format!("reached its {limit} limit{code}")
+    } else if let Some(e) = &run.error {
+        match run.launched {
+            None => format!("could not start{code}: {e}"),
+            Some(_) => format!("was lost{code}: {e}"),
+        }
+    } else {
+        match run.exit {
+            Some(0) => return None,
+            Some(code) => format!("failed with exit {code}"),
+            None => "ended without an exit code".into(),
+        }
+    };
+    // Git can name the address. A login in it need not have the shape of a credential.
+    let login = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@'))
+        .map(|(login, _)| format!("{login}@"));
+    let mut said = said.replace(url, "the clone URL");
+    if let Some(login) = login {
+        said = said.replace(&login, "[redacted]@");
+    }
+    let said = crate::redact::redact(&said);
+    // Its last lines, as many as fit.
+    let mut last: Vec<&str> = Vec::new();
+    let mut size = 0;
+    for line in said.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
+        size += line.len() + 2;
+        if size > SAID && !last.is_empty() {
+            break;
+        }
+        last.push(line);
+    }
+    last.reverse();
+    // The cause is at the end, also of one long line. No secret is left to cut in two.
+    let mut said = crate::redact::escape(&last.join("; "));
+    if said.len() > SAID {
+        let mut from = said.len() - (SAID - "…".len());
+        while !said.is_char_boundary(from) {
+            from += 1;
+        }
+        said = format!("…{}", &said[from..]);
+    }
+    let said = if said.is_empty() {
+        said
+    } else {
+        format!(": {said}")
+    };
+    Some(format!("git fetch of {what} {how}{said}"))
 }
 
 fn readonly(path: &Path) -> io::Result<()> {
@@ -321,22 +383,28 @@ impl Provision<'_> {
         args.extend(["--", url, if compiler { &spec } else { &tagged }]);
         let fetch = self.local.git_command(&bare, &args);
         let remaining = wait.remaining()?;
-        let launch = self
-            .local
-            .launcher
-            .start("git", &[&bare], &[])
-            .map_err(|e| e.to_string())?;
-        let result = launch.fetch_git(&fetch, remaining, self.cancel);
-        wait.check()?;
-        if result.stopped
-            || result.exit != Some(0)
-            || result.limit.is_some()
-            || result.error.is_some()
-        {
-            return Err(format!(
-                "git fetch failed preparing the SDK inputs from {repo} {reference}"
-            ));
+        let (result, said) = match self.local.launcher.start("git", &[&bare], &[]) {
+            Ok(launch) => launch.fetch_git(&fetch, remaining, self.cancel),
+            Err(e) => {
+                let error = Some(e.to_string());
+                let run = StepRun {
+                    error,
+                    ..Default::default()
+                };
+                (run, String::new())
+            }
+        };
+        if self.cancel.is_cancelled() {
+            return Err("stopped".into());
         }
+        if result.error.as_deref() == Some(HOST_OOM) {
+            return Err(HOST_OOM.into());
+        }
+        let what = format!("the SDK inputs from {repo} {reference}");
+        if let Some(why) = fetch_failure(&what, url, &result, &said) {
+            return Err(why);
+        }
+        wait.check()?;
         let rev = if compiler {
             let pin = &self.pin.rev;
             run(&["merge-base", "--is-ancestor", pin, "refs/heads/input"])
@@ -535,4 +603,82 @@ fn installer_result(tag: &str, commit: String, result: StepRun) -> Result<String
         return Err(format!("provisioning {tag} failed (log {LOG})"));
     }
     Ok(commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_fetch_says_how_it_ended_and_what_git_said() {
+        let url = "https://reader:hunter2hunter2@forge.example/hgraph.git";
+        let why = |run: StepRun, said: &str| {
+            fetch_failure("the inputs", url, &run, said).map(|why| {
+                let rest = why.strip_prefix("git fetch of the inputs ").unwrap();
+                rest.to_owned()
+            })
+        };
+        let exit = |code| StepRun {
+            exit: Some(code),
+            ..Default::default()
+        };
+        let error = || Some("no cap".to_owned());
+        for (run, how) in [
+            (
+                StepRun {
+                    stopped: true,
+                    ..Default::default()
+                },
+                "was stopped",
+            ),
+            (
+                StepRun {
+                    stopped: true,
+                    ..exit(143)
+                },
+                "was stopped (exit 143)",
+            ),
+            (
+                StepRun {
+                    limit: Some("time"),
+                    ..exit(143)
+                },
+                "reached its time limit (exit 143)",
+            ),
+            (
+                StepRun {
+                    error: error(),
+                    ..Default::default()
+                },
+                "could not start: no cap",
+            ),
+            (StepRun::default(), "ended without an exit code"),
+            (exit(128), "failed with exit 128"),
+        ] {
+            assert_eq!(why(run, "").as_deref(), Some(how));
+        }
+        assert_eq!(why(exit(0), "warning: x\n"), None);
+
+        let said = format!(
+            "remote: a\nfatal: unable to access '{url}'\nfatal: \
+             'https://reader:hunter2hunter2@other.example/'\n\n"
+        );
+        let told = why(exit(128), &said).unwrap();
+        assert!(told.starts_with("failed with exit 128: remote: a; fatal: unable"));
+        assert!(!told.contains("hunter2"), "{told}");
+        let token = "https://a1b2c3d4e5f6@forge.example/hgraph.git";
+        let said = "fatal: could not read from https://a1b2c3d4e5f6@forge.example/";
+        let told = fetch_failure("the inputs", token, &exit(128), said).unwrap();
+        assert!(!told.contains("a1b2c3"), "{told}");
+
+        // The last lines count, and only so many of them.
+        let long = "progress\n".repeat(1000) + "fatal: the reason\n";
+        let told = why(exit(1), &long).unwrap();
+        assert!(told.ends_with("; fatal: the reason"), "{told}");
+        assert!(told.len() < SAID + 50);
+        let long = format!("fatal: {} é: the cause", "é".repeat(2000));
+        let told = why(exit(1), &long).unwrap();
+        assert!(told.ends_with(": the cause"), "{told}");
+        assert!(told.starts_with("failed with exit 1: …") && told.len() < SAID + 50);
+    }
 }

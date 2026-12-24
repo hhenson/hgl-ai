@@ -40,14 +40,27 @@ impl Worker {
     /// After a write that failed, read what the hub has. A successor's record is not ours.
     pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
         if row.unsure {
-            let now = h.doc_get(&row.doc.name).await?;
-            let now = now.context("lost build record")?;
-            self.check_owner(&now.value)?;
-            ensure!(pending(&now.value), "the build has ended");
+            *row.doc = self.stated(h, &row.doc.name).await?;
+            row.unsure = false;
+        }
+        Ok(())
+    }
+    /// [`Self::settle`] for a build whose work is done: its result is kept for as long as
+    /// the hub is away.
+    pub(super) async fn settle_done(&self, h: &dyn Hub, id: &str, row: &mut Row<'_>) -> Result<()> {
+        if row.unsure {
+            let now = self.insist(h, id, || self.stated(h, &row.doc.name)).await?;
             *row.doc = now;
             row.unsure = false;
         }
         Ok(())
+    }
+    /// The record `name` of a pending build of this worker, as the hub has it.
+    async fn stated(&self, h: &dyn Hub, name: &str) -> Result<Doc> {
+        let now = h.doc_get(name).await?.context("lost build record")?;
+        self.check_owner(&now.value)?;
+        ensure!(pending(&now.value), "the build has ended");
+        Ok(now)
     }
     /// State `change` in the record. Nothing acts on it, so a failed write ends no build:
     /// `false`, and the next one says it.
@@ -93,7 +106,7 @@ impl Worker {
         let about = change(r);
         lane.remember_log(&id, &job.opts.log_dir)?;
         let (worker, mut doc) = (self.clone(), d.clone());
-        let run = move || {
+        let run = move || -> Result<(Summary, Doc)> {
             let mut row = Row::of(&mut doc);
             let expect = |r: &mut Value| {
                 if let Some(ms) = usual {
@@ -161,9 +174,9 @@ impl Worker {
                     }
                 }
             };
-            let result = lane.execute_job(&job, &cancel, &mut progress);
-            let settled = runtime.block_on(worker.settle(h.as_ref(), &mut row));
-            result.and_then(|s| settled.map(|()| (s, doc)))
+            let summary = lane.execute_job(&job, &cancel, &mut progress)?;
+            runtime.block_on(worker.settle_done(h.as_ref(), &id, &mut row))?;
+            Ok((summary, doc))
         };
         let (summary, doc) = tokio::task::spawn_blocking(run).await??;
         *d = doc;

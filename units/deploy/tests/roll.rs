@@ -30,6 +30,8 @@ mod cancelled;
 mod ends;
 #[path = "roll/evidence.rs"]
 mod evidence;
+#[path = "roll/files.rs"]
+mod files;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
@@ -99,6 +101,8 @@ struct Fleet {
     opts: Options,
     schemas: Schemas,
     dir: tempfile::TempDir,
+    // Beside the archive, which is `dir`.
+    _taken: tempfile::TempDir,
 }
 
 enum LateVerdict {
@@ -109,11 +113,10 @@ enum LateVerdict {
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let taken = tempfile::tempdir().unwrap();
         let file = dir.path().join("host.toml");
         std::fs::write(&file, "[deploy]\nhost = 'demo'\n").unwrap();
-        let root = PathBuf::from("../../contracts");
         let opts = Options {
-            contracts: root.clone(),
             repo: "hgl-ai".into(),
             host: "demo".into(),
             keys: HostKeys {
@@ -121,6 +124,7 @@ impl Fleet {
                 restart: vec![],
             },
             manifests: dir.path().to_owned(),
+            taken: Some(taken.path().to_owned()),
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
@@ -135,17 +139,18 @@ impl Fleet {
                 .map(|h| (h.identity().split('.').next().unwrap().to_owned(), h))
                 .collect(),
             opts,
-            schemas: Schemas::open(root).unwrap(),
+            schemas: Schemas::built().unwrap(),
             dir,
+            _taken: taken,
         }
     }
     fn opts(&self) -> Options {
         Options {
-            contracts: self.opts.contracts.clone(),
             repo: self.opts.repo.clone(),
             host: self.opts.host.clone(),
             keys: self.opts.keys.clone(),
             manifests: self.opts.manifests.clone(),
+            taken: self.opts.taken.clone(),
             hub: String::new(),
             credential: PathBuf::new(),
             agent: None,
@@ -158,10 +163,7 @@ impl Fleet {
     }
     fn check(&self, id: &str, value: &Value) {
         if self.schemas.check(id, value).is_err() {
-            let mut contracts = hgl_ai_kit::testing::player::Contracts::open(std::slice::from_ref(
-                &self.opts.contracts,
-            ))
-            .unwrap();
+            let mut contracts = hgl_ai_kit::testing::player::Contracts::built().unwrap();
             panic!("{id} {:?}", contracts.check_value(id, value));
         }
     }
@@ -552,10 +554,14 @@ struct Fake {
     replaced: bool,
     // For each removal of the marker, if the disk then fails to take it. Later ones work.
     unsynced: Mutex<Vec<bool>>,
+    // The agent is killed right after a removal of the marker.
+    killed: bool,
     // The install gives up halfway.
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The health command of MAIN: it was asked, and it answers.
+    answer: Option<[tokio::sync::Notify; 2]>,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -582,8 +588,10 @@ impl Fake {
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
+            killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
+            answer: None,
         }
     }
     fn log(&self, what: &'static str) {
@@ -667,10 +675,13 @@ impl Helper for Fake {
         !self.replaced
     }
     fn unmark(&self, marker: &std::path::Path) -> Result<()> {
-        match std::fs::remove_file(marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        // What an agent does: this helper only adds what goes wrong.
+        let real: hgl_ai_deploy::local::Local = serde_json::from_value(json!({
+            "helper": "none", "stage": "none", "binary": "none",
+            "artifact": "none", "service": true,
+        }))?;
+        real.unmark(marker)?;
+        assert!(!self.killed, "killed once the marker is gone");
         let mut plan = self.unsynced.lock().unwrap();
         anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
         Ok(())
@@ -721,6 +732,10 @@ impl Helper for Fake {
         let Inspection::Complete { installed, .. } = self.inspect().await? else {
             unreachable!()
         };
+        if let Some([asked, answers]) = self.answer.as_ref().filter(|_| installed.version == MAIN) {
+            asked.notify_one();
+            answers.notified().await;
+        }
         let name = if self.fail && installed.version == MAIN {
             "a-failed-check"
         } else {
@@ -1064,7 +1079,7 @@ async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&F
     let dir = f.dir.path();
     std::fs::write(dir.join("conn"), hub.credential("deploy").render()).unwrap();
     std::fs::write(dir.join("sign"), key.render()).unwrap();
-    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"contracts":f.opts.contracts,"manifests":dir,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url()}});
+    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url()}});
     let path = dir.join("host.toml");
     std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
     if let Some(set) = set {
@@ -4265,8 +4280,8 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
     let opts = Options {
         repo: "hgl-ai".into(),
         host: "demo".into(),
-        contracts: PathBuf::from("../../contracts"),
         manifests: PathBuf::new(),
+        taken: None,
         keys: Default::default(),
         hub: String::new(),
         credential: PathBuf::new(),

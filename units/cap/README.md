@@ -12,10 +12,15 @@ hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
 ```
 
-`cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
+`cmd.cap.run.v2` uses stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
+
+On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
+with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
+That status is what v2 adds to v1. Cap no longer provides v1, whose readers do not know
+it: deploy rolls this version once no installed or kept reader consumes v1.
 
 With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
@@ -48,6 +53,18 @@ private scratch only, reads nothing else of a home, and has no network, loopback
 included: on Linux the filter below refuses `socket` and `socketpair` for every
 family, so `--sockets` is refused, and on macOS Seatbelt denies `network*`. The
 memory and time limits are those of any run.
+
+A `source` run changes a file's mode and times only below those same directories
+(hgl-ai#3573). Landlock does not restrict such changes, so on Linux the filter hands
+`chmod`, `fchmod`, `fchmodat`, `fchmodat2` and `utimensat` to cap, outside the sandbox.
+Cap pins the file, checks that it is below one of the directories and makes the change
+itself. A path whose last part is a link is refused unless the call changes the link
+itself. So is a path through a process's entries in `/proc` other than the caller's own
+`self/fd` and `self/cwd`, as for `--sockets`. Everything else that changes metadata is refused, inside the directories too:
+owners, extended attributes, the older `utime` calls, all such 32-bit calls, and every
+`ioctl` but a few that ask about terminals and pipes. Before Linux 6.9 only the first
+thread of a process can change a mode or times. The other profiles on Linux do not
+restrict metadata.
 
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.
@@ -95,7 +112,7 @@ are made the same way, unchecked. In such a run:
   name. For an unnamed one the kernel would pick an abstract name.
 - `getsockname` of a bound socket gives the last part of its path, and the peer of a
   connection sees cap's process number.
-- A cap inside it can start no run that asks.
+- A cap inside it can start no run that asks, and no `source` run.
 - A call that waits, such as a `connect` to a full listener, holds a thread of cap and up
   to the socket's send buffer, outside the run's memory limit. `socket_calls` (128) in
   `[cap]` of the host file is how many cap holds at once. One more fails with `EAGAIN`,

@@ -155,6 +155,9 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - A peak counts with the jobs of its run: with that estimate, each job that a step gets
   beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
   more jobs than fit in what is free.
+- A step whose peak is above the pool reserves the whole pool. On Linux with
+  `step_pool_gib` 0 that much is never free, so such a step starts with what is free
+  once no other step runs in either builder of a handover (#4491).
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
@@ -259,7 +262,11 @@ of the dependency fetch.
   own checks program. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
-  its crates, and later ones reuse them. No two branches share it. A step cannot
+  its crates, and later ones reuse them. No two branches share it. Before the first
+  step of each build the builder removes `config.toml`, `config`, `bin` and
+  `registry/src` from it, so that nothing of these that a step left changes a later
+  build (#3563). It follows no link there: one in place of the home or of a directory
+  is removed. If an entry cannot be removed, the whole home goes. A step cannot
   read the account's Cargo home, except its `bin`, so the account's Cargo
   settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
@@ -268,8 +275,9 @@ of the dependency fetch.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
-  instead: the directory above its `bin`, if it holds `lib/rustlib`, and never the home
-  or a directory above it.
+  instead: its `bin`, and `lib` and `libexec` beside it, if there is a `lib/rustlib`. It
+  reads nothing else in the directory above them, which can be `$HOME/.local` or
+  `$HOME/.cargo`, and nothing where that is the home or a directory above it.
 - On macOS a step has the real compiler of Xcode or the Command Line Tools, whichever
   `xcode-select -p` names, right before `/usr/bin` on its PATH, and `SDKROOT`. Apple's
   `/usr/bin/cc` needs the account's own temporary directory, which no step has. So does a
@@ -319,7 +327,8 @@ builder. Set `platform` (`linux` or `macos`), `arch` (`x86_64` or
 `aarch64`), `slots` (default one) and `sdks` (an array of SDK keys,
 default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
-builders take no new work.
+builders take no new work. Work that only a builder in handover could run ends as
+work whose builder is away does (below): its successor is about to start (#3219).
 
 While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
@@ -429,6 +438,14 @@ installed `checks` knows the rules of its last update only.
 - With several builders on one platform, only the one that built the artifact has it. The
   others use an older one of theirs, or the installed one.
 
+**Past a landed program that cannot judge** (it fails on every tree, so its repair and its
+revert fail too): name its version in `checks_skip` of `[builder]`, a list of commits with
+12 to 40 digits each, and restart the builder. The program before it judges then, or the
+installed one. A refusal of `checks change` names the program and its version, and `build
+list` has the artifacts of `checks`. Do so on each host that has the artifact. Remove the
+entry after the repair has landed: it only names that version. The builder never goes past
+a program by itself, since it cannot tell a fault of the program from one of the change.
+
 A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot write it.
 
 **A fault of main:** when `checks-contracts`, `checks-units` or `checks-literals` finds
@@ -439,14 +456,19 @@ program, and its `exit` stays 3. The log of the comparison is `<step>@main`, whi
 `req.builder.log` serves by that name. The builder
 passes such a step and does not end the build as not run: main has the fault with or without
 the change, and the repair of a wrong rule must pass too. A build of main itself has no file
-of a change, so its findings never fail an artifact. Any other finding fails the step as
-before, and so does a program that could not judge.
+of a change, so its findings never fail an artifact or a release: a release packs what has
+landed, and a new rule that an older file breaks must not hold it up. The alert below tells
+it. Any other finding fails the step as before, and so does a program that could not judge.
+If the first run judged nothing or its comparison did not finish, the findings of the retry
+are compared in the same way. The retry and each comparison share the time of one attempt.
 
 **One alert:** the builder sends `evt.builder.fault` for such a fault, once.
 
 - A fault is known by its repository, its step and the finding's rule, file and message, and
   not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
   holds what was told, so that holds for every build, builder and start.
+- The message is redacted and cut at 16 KiB before its key is made. So two findings with the
+  same rule and file whose messages differ only after that count as one.
 - An event names only the findings that were not told before. A fault that no build met for
   `waits.fault_known` is forgotten.
 - `main` in the event is the commit that the change starts from, and the text names it. It
@@ -461,8 +483,10 @@ before, and so does a program that could not judge.
   again keeps its id. So neither the hub nor a restart loses a fault that a build with a
   result met, while the disk of the builder stays. A build that was cut short tells
   nothing, and the next one that meets the fault does.
-- An event shows at most 256 KiB of findings, and `total` counts all of them. Where a
-  document has no room for more keys, the findings left out are told again.
+- An event shows at most 256 KiB of findings, and `total` counts all of them.
+- A document holds the keys of 20,889 findings, those met last. One left out is new to the
+  next build that meets it. So where one step finds more than that in main, each later build
+  that meets them sends one more alert, until main or the rule is mended.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.
@@ -632,6 +656,11 @@ release build is of no task. A reused result is read under the ID of the task's
 own build. A `log` for a step that is not there names the steps that have one.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
+The repeat goes where the first one went: as the kit's record of it says once a builder
+has taken it, and before that as the id says that the command makes. With an id of your
+own say it yourself: `--host HOST` or `--any-host`, as the text of the lost answer does.
+A repeated `fresh` or `without` names the same new build: the time of the first request
+is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 
@@ -644,11 +673,16 @@ recipe activation and `override recipe` on a per-host installation.
 - Any other builder ends a build of one that will not come back: one that is retired
   (`override retire HOST`) or, with one hub identity for each builder, one that is
   no longer in the host file. Its sign of life must be too old. For a removed one name
-  the builder that is to act: `override end ID --host HOST`. `again` then places the
-  build anew, as it does one that such a builder had ended as not run.
+  the builder that is to act: `override end ID --host HOST`, as `way_out` does once the
+  build's own gives no sign of life. While that is not sure, `way_out` is the plain `end`
+  and `way_out_if_builder_gone` the form with `--host`. So it is too for a queued build
+  of a drained or retired builder, whose `way_out` is `override resume HOST`. `again`
+  then places the build anew, as it does one that such a builder had ended as not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
-  and `override end` ends it. `again` places it anew.
+  and `override end` ends it. `again` places it anew. One whose builder was lost before
+  it created the build is ended by another builder, as a build is.
+- An `end` that is written is not refused because the hub goes away: it waits for the hub.
 - A build of a former start that cannot be settled does not stop the start. A checkout
   that cannot be freed is tried again every `waits.kept_retry`.
 - `override settle RECORD --host HOST` sets aside the missing proof that a command of a
