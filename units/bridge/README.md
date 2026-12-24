@@ -507,9 +507,10 @@ later life and its task goes on; any other note for it is dropped as before. Thi
 judged when the note is looked at, not when it came: one that came after the closure and
 before that bind is dropped if the seat looks at it before the bind, and opens the topic if
 a hold kept it until after. The topic keeps the closure's place and its clearing
-(`before`): a note from before that closure is dropped in the new life too. A note with
-a closure of its task queued behind it is of the life that this one ends, and is given
-no later one; a note behind such a closure waits for it, also with a `deliver`. A topic
+(`before`): a note from before that closure is dropped in the new life too. Where
+the topic is not cleared, a note with a closure of its task queued behind it is of the
+life that this one ends, and is given no later one. A cleared topic had that closure, so
+such a note opens it, and the closure behind ends the new life. A note behind such a closure waits for it, also with a `deliver`. A topic
 of a task with no implementor has no later life. While the implementor's document cannot
 be read, a note for a cleared topic and a sign-off wait.
 

@@ -274,6 +274,48 @@ async fn a_note_ahead_of_a_held_closure_takes_no_later_life() {
     old_note_held_into_the_next_life(false).await;
 }
 
+/// The topic was cleared before the hold, so the closure behind the note is of the new
+/// life, which the note opens. The implementor's own closure has not come yet.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_ahead_of_the_next_lifes_closure_opens_a_cleared_topic() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let send = async |kind: &str, id: &str| {
+        let note = Draft::new(kind, json!({"text":id})).id(id).about(demo());
+        coordinator.send_note("desk", note).await.unwrap().place
+    };
+    w.h.ack(&w.h.send_task("open").await).await;
+    w.h.ack(&send("note.closed", "desk-closed").await).await;
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let ran = w.roles.runs().len();
+    let mut held = worker_rules();
+    held["dispatch_hold"] = json!({"holds":[hold()]});
+    w.h.change(held).await;
+    w.h.state("held", None).await;
+    let next = w.h.send_task("next").await;
+    let closed = send("note.closed", "desk-closed-again").await;
+    w.h.state("held", Some(2)).await;
+    assert_eq!(w.roles.runs().len(), ran);
+    w.h.change(worker_rules()).await;
+    w.h.ack(&next).await;
+    w.h.ack(&closed).await;
+    let runs = w.roles.runs().split_off(ran);
+    assert_eq!(notes_of(&runs), ["next"]);
+    assert_eq!(runs[0]["life"], LIFE);
+    assert_eq!(runs[0]["binding"]["number"], 2);
+    // That closure ended the new life, and not the one before once more.
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["cleared"], true);
+    assert_eq!(doc["life"], LIFE);
+    assert_eq!(doc["ended"]["seq"], closed.seq);
+    running.stop().await.unwrap();
+    w.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_note_that_a_delivered_closure_passed_is_dropped_in_the_next_life() {

@@ -666,8 +666,10 @@ impl SeatRt {
                 self.known.because(&msg.env.id, why);
                 return Ok(Taken::Waits);
             }
-            // The note is of the life that the closure behind it ends.
-            if !closures.is_empty() {
+            // The topic may still await the closure of the life before, and the note is
+            // of the life that the closure behind it ends. A cleared topic had that
+            // closure: the one behind is of the life that the note opens.
+            if !cleared && !closures.is_empty() {
                 life = None;
             }
         }

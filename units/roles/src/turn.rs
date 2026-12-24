@@ -601,14 +601,14 @@ async fn execute(
     if j.closes() {
         return crate::distil::turn(env, j, out, control).await;
     }
-    if j.escalated() {
-        return crate::escalate::turn(env, j, out, control).await;
-    }
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
     }
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
+    }
+    if j.apart() {
+        return crate::escalate::turn(env, j, out, control).await;
     }
     let key = j.key();
     let _claim = claim_lock(env, &key)?;
@@ -1351,7 +1351,7 @@ async fn review_turn(
         result["why"] = json!("allowance spent");
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
-    } else if messages.is_empty() {
+    } else if messages.iter().all(ask::is_words) {
         let why = match review.kind {
             Kind::Review => "missing review receipt",
             Kind::Signoff => "missing sign-off",
@@ -1360,7 +1360,8 @@ async fn review_turn(
         fail(j, &mut result, &way::with(why, &way::unanswered(j)), None);
     }
     if result["outcome"] != "clean" {
-        messages.clear();
+        // What a control seat said to the owner is no answer to the request, and stands.
+        messages.retain(ask::is_words);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;
