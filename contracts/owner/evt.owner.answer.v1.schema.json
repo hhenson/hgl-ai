@@ -17,6 +17,6 @@
   },
   "oneOf": [
     { "description": "With `session` beside `relayed` true this fails both ways: a relayed answer has no session.", "required": ["session", "relayed"], "properties": { "relayed": { "const": true } } },
-    { "type": "object" }
+    { "description": "Every other answer." }
   ]
 }
