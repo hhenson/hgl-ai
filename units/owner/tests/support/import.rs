@@ -191,6 +191,32 @@ async fn an_old_thread_comes_in_once() {
     assert!(why[2].contains("another thread"), "{why:?}");
 }
 
+/// The lander refuses every landing while there is a thread whose id says another kind.
+#[tokio::test]
+async fn an_id_of_another_kind_is_refused_and_not_claimed() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let talk = |id: &str| {
+        json!({ "id": id, "kind": "conversation", "title": "Rules", "state": "closed",
+            "seat": "w7", "created_at": "20261201T080000Z",
+            "updated_at": "20261201T080000Z", "seq": 1 })
+    };
+    let (q, c) = ("q-00000002", "c-00000003");
+    let bad = text(&[talk(q), answered(c)]);
+    for dry in [true, false] {
+        let (v, ok) = fleet.brings(&bad, dry).await;
+        assert!(!ok && counts(&v, "threads") == [0, 0, 2], "{v}");
+        for row in v["rows"].as_array().unwrap() {
+            let why = row["reason"].as_str().unwrap();
+            assert!(why.contains("not the id of its kind"), "{why}");
+        }
+        assert_eq!(fleet.written(), 0);
+    }
+    // Both ids are free for the threads that they fit.
+    let (v, ok) = fleet.brings(&text(&[answered(q), talk(c)]), false).await;
+    assert!(ok && counts(&v, "threads") == [2, 0, 0], "{v}");
+}
+
 #[tokio::test]
 async fn an_open_question_stays_v2s() {
     let fleet = Fleet::new().await;
