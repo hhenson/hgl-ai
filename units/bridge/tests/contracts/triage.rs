@@ -123,11 +123,15 @@ async fn a_triage_turn_that_a_restart_cuts_ends_once_on_the_hub() {
     h.check();
 }
 
-/// Both wait for the seat's hold, as any other note of it does.
+/// Both wait for the seat's hold, as any other note of it does. The session that the
+/// first one's run left is kept nowhere, so the second one's turn has a new one.
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn triage_notes_of_two_repositories_run_one_after_the_other() {
+    const SESSION: &str = "model-a-[left-by-a-pass]";
     let mut h = H::new(json!([])).await;
+    let run = json!({"session":SESSION,"result_ok":true});
+    h.roles = turn_result(&mut h, "run", run);
     h.change(triage_rules(json!([hold()]))).await;
     let running = h.start().await;
     let first = pass(&h, "one", "demo").await;
@@ -146,6 +150,23 @@ async fn triage_notes_of_two_repositories_run_one_after_the_other() {
         .map(|run| run["request"]["notes"][0]["note"]["env"]["about"]["repo"].clone())
         .collect();
     assert_eq!(repos, ["demo", "other"]);
+    for run in &runs {
+        assert!(run["request"]["binding"].get("session").is_none());
+        assert!(!run["request"].to_string().contains(SESSION));
+    }
+    let ended = h.record().await["turns"].clone();
+    assert_eq!(ended.as_array().unwrap().len(), 2);
+    // The bridge read the run that names the session.
+    assert!(
+        ended
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["model_ran"] == true)
+    );
+    for write in h.p.hub.writes() {
+        assert!(!write.value.to_string().contains(SESSION), "{}", write.name);
+    }
     opened_no_topic(&h);
     running.stop().await.unwrap();
     h.check();
