@@ -88,7 +88,8 @@ pub struct Figures {
     pub override_wait_seconds: u32,
     /// How long one judgement of such an override can take. Each try has its own.
     pub override_judge_seconds: u32,
-    /// How long its answer is kept in memory for the kit to ask again.
+    /// How long its answer is kept in memory for the kit to ask again. The time that the
+    /// front waits for other overrides does not count.
     pub override_late_seconds: u32,
     /// The size at which an evidence page is full.
     pub page_bytes: usize,

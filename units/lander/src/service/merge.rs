@@ -13,7 +13,8 @@ const TRIES: usize = 3;
 pub(super) type Answer = oneshot::Receiver<Result<Option<Changed>>>;
 
 /// Each `merge` that was not over when the front stopped waiting for it, with the time
-/// of that.
+/// of that. The time that the front waited for others since does not count: the kit could
+/// not ask again then.
 #[derive(Default)]
 pub(super) struct Late(BTreeMap<String, (Time, Answer)>);
 
@@ -30,6 +31,13 @@ impl Late {
                 Some(answered)
             }
             Err(TryRecvError::Empty) => Some(answered),
+        }
+    }
+
+    /// The front waited this long for one override.
+    fn held(&mut self, span: chrono::Duration) {
+        for (at, _) in self.0.values_mut() {
+            *at += span;
         }
     }
 
@@ -114,19 +122,23 @@ impl Lander {
             }
         };
         let figures = self.settings.current().figures;
-        let until = self.now() + seconds(figures.override_wait_seconds);
+        let from = self.now();
+        let until = from + seconds(figures.override_wait_seconds);
         let clock = self.hub.clock();
-        tokio::select! {
+        let ended = tokio::select! {
             biased;
             // Unanswered: the loops ended in the middle of it.
-            answer = &mut answered => return answer.unwrap_or(Ok(None)),
-            () = clock.until(until) => {}
-        }
+            answer = &mut answered => Some(answer.unwrap_or(Ok(None))),
+            () = clock.until(until) => None,
+        };
         let now = self.now();
-        let since = now - seconds(figures.override_late_seconds);
         let mut late = self.late.lock().expect("overrides");
-        late.keep(id, answered, now, since);
-        Ok(None)
+        late.held(now - from);
+        ended.unwrap_or_else(|| {
+            let since = now - seconds(figures.override_late_seconds);
+            late.keep(id, answered, now, since);
+            Ok(None)
+        })
     }
 
     /// The settings do not allow this request now, for this reason. What it did before
@@ -429,5 +441,16 @@ mod tests {
             late.keep(id, oneshot::channel().1, at(now), at(now - 60));
         }
         assert_eq!(late.0.keys().collect::<Vec<_>>(), ["b", "c"]);
+    }
+
+    #[test]
+    fn the_time_that_the_front_waits_for_others_does_not_count() {
+        let mut late = Late::default();
+        late.keep("a", oneshot::channel().1, at(0), at(-60));
+        for (id, now) in [("b", 120), ("c", 240)] {
+            late.held(seconds(120));
+            late.keep(id, oneshot::channel().1, at(now), at(now - 60));
+        }
+        assert_eq!(late.0.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 }

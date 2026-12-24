@@ -387,6 +387,58 @@ async fn an_override_that_ended_late_with_not_yet_is_tried_at_the_next_round() -
     Ok(())
 }
 
+/// The front waits for another override for longer than an answer is kept.
+#[tokio::test]
+async fn a_late_refusal_is_given_after_the_wait_for_another_override() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.figures(
+        "lease_seconds=600\noverride_wait_seconds=61\noverride_late_seconds=60\n\
+         override_judge_seconds=300",
+    )?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
+    let point = async |to: &str| {
+        ws.run_checked(&["update-ref", SOURCE, to], None, None)
+            .await
+    };
+    let other = [("a", "1\n"), ("b", "other\n"), ("tests.toml", TESTS)];
+    let other = unit_commit(ws, &[&s.main], "demo", &other).await?;
+    let first = hub.gate(&format!("get:{KEY}"));
+    let second = hub.gate(&format!("get:{}", adaptor::key(34)));
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        tokio::pin!(ask);
+        tokio::select! {
+            biased;
+            reply = &mut ask => panic!("ended before its journal was read: {reply:?}"),
+            () = first.reached() => {}
+        }
+        fleet.clock.advance(seconds(61));
+        running.wait(|s| !s.deferred.is_empty()).await;
+        point(&other).await?;
+        let next = fleet.ask("operator", over_of("merge-2", 34, &other));
+        tokio::pin!(next);
+        first.open();
+        // Overrides are served one at a time: the first is refused by then.
+        tokio::select! {
+            biased;
+            reply = &mut next => panic!("ended before it was judged: {reply:?}"),
+            () = second.reached() => {}
+        }
+        // Tried again, the first would land.
+        point(&s.head).await?;
+        fleet.clock.advance(seconds(61));
+        running.wait(|s| s.deferred.len() > 1).await;
+        second.open();
+        let why = refusal(ask.await?);
+        assert!(why.contains("the pull request head moved to"), "{why}");
+        Ok(())
+    };
+    serving(&lander, act).await?;
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
     let rows = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n\

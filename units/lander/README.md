@@ -150,8 +150,9 @@ while a line is unmet and `merge` could land that head. `drop` stands for
 - **Refused** is final: send a new one. That is after three tries, as `main` can move
   between the judgement and the push, and at once for a head that moved or conflicts.
   One that comes after the wait below is in memory only until the kit asks again. If the
-  lander restarts before that, the same override gets three new tries. It still lands the
-  head once at most.
+  lander restarts before that, or the kit does not ask within
+  `figures.override_late_seconds` and the answer goes, the same override gets three new
+  tries. It still lands the head once at most.
 - **No answer yet.** The lander takes other requests and events when an override takes
   longer than `figures.override_wait_seconds`. Then, and while its own push is not settled,
   or the hub or the lease is lost, the kit asks again every 30 s, also after the command has
@@ -564,7 +565,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
 | `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its three tries has its own |
-| `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. An older one goes when another is kept |
+| `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. The time that the lander waits for other overrides does not count. An older one goes when another is kept |
 | `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
 | `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
