@@ -11,11 +11,23 @@ run = "tests/hgl_ai_seat_claude"
 parser = "cargo"
 time = "10m"
 
-# The kit's process cases (kit/tests/proc.rs, #2605), on this unit's build.
+# The kit's process cases (kit/tests/proc.rs, #2605), on this unit's build. On Linux
+# one makes a service manager's socket below TMPDIR, so the step needs `sockets`, which
+# the tester refuses on macOS (hgl-ai#4412): one step for each.
 [[step]]
 name = "proc"
 run = "tests/proc"
 parser = "cargo"
+platforms = ["linux"]
+sockets = true
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "proc-macos"
+run = "tests/proc"
+parser = "cargo"
+platforms = ["macos"]
 needs = ["step:unit"]
 time = "10m"
 
@@ -25,5 +37,6 @@ time = "10m"
 name = "integration"
 run = "tests/seat"
 parser = "cargo"
-needs = ["step:proc"]
+# Not `proc`: a needed step of the other platform leaves this one not run.
+needs = ["step:unit"]
 time = "20m"
