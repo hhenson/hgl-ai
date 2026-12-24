@@ -482,6 +482,64 @@ async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at
     w.check();
 }
 
+/// The hub has dropped a note that waits at a held worker, and then a read of the
+/// note's document fails: at a beat, and as its turn is admitted. The worker keeps
+/// the note through both, and each note has its turn, in order (#3539).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_set_aside_keeps_the_notes_that_the_hub_dropped() {
+    const NOTE: &str = "doc.bridge.note.kept";
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+    let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+    w.bind("impl", 1).await;
+    // A hold that names no seats is of the whole host.
+    let mut all = hold();
+    all.as_object_mut().unwrap().remove("seats");
+    let mut held = worker_rules();
+    held["dispatch_hold"] = json!({"holds":[all]});
+    w.h.change(held).await;
+    // How often the worker has said that it is held with both notes.
+    let said = |hub: &MemoryHub| {
+        let seat = json!(worker("impl"));
+        let seats = messages(hub, "evt.bridge.seat");
+        let both = seats
+            .iter()
+            .filter(|m| m.body["seat"] == seat && m.body["held"]["queued"] == 2);
+        both.count()
+    };
+    let kept = w.assign("kept").await;
+    let later = w.assign("later").await;
+    w.h.p.hub.until(|hub| said(hub) > 0).await;
+    w.h.p.hub.remove(&kept);
+
+    let before = said(&w.h.p.hub);
+    hub.lose(NOTE, 0);
+    w.beats(1).await;
+    hub.made().await;
+    w.beats(1).await;
+    // It says so again once its inbox is open again.
+    w.h.p.hub.until(|hub| said(hub) > before).await;
+    hub.made.send_replace(false);
+    hub.lose(NOTE, 0);
+    w.h.change(worker_rules()).await;
+    hub.made().await;
+    w.beats(2).await;
+    for place in [&kept, &later] {
+        w.acked_by(place, 1).await;
+        // The host's late inbox ends its own copy, and nobody returned one.
+        let events = w.h.p.hub.events(place);
+        let returned = events.iter().any(|e| matches!(e, Ev::Nak(_)));
+        assert!(!returned, "{events:?}");
+    }
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["kept", "later"]);
+    assert_eq!(runs[0]["notes"][0]["note"]["body"], json!({"text":"work"}));
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A hub fault after a chore is that seat's alone. The loop of them all goes
 /// on, and the chore comes again after a beat (#3342). Here the cleared
 /// topic's removal from its seat's list fails.

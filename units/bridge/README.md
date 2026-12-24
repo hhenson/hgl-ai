@@ -319,8 +319,11 @@ so a reply or a closure passes the notes that wait (#2538).
 
 - Each waiting note stays whole in memory until it has its end (`held.rs`), so a
   running bridge gives it to its turn also where the hub, which keeps a note for 14
-  days, has dropped it. Only the number of waiting notes bounds that memory, at
-  1 MiB each at most. A restart loses a waiting note that the hub has dropped.
+  days, has dropped it. A worker that is set aside after a failed step keeps its
+  notes too. Only the number of waiting notes bounds that memory. The hub takes at
+  most 1 MiB a note as sent; decoded, it can take more than that here. A
+  waiting note that the hub has dropped is lost at a restart, and where the seat goes
+  to another host or is taken anew.
   `held_notes` in `[bridge.tuning]` has no effect any more, and is still taken.
 - A note that is given again replaces the handle of the one that waits, and the old
   handle returns nothing to the hub.
