@@ -295,3 +295,76 @@ async fn live_task_cost_over_a_restart() {
     assert_eq!(last["workers"][1]["cost"], each);
     assert_eq!(last["control"][0]["cost"], each);
 }
+
+/// hgl-ai#3991: the deputy's message and wake, with the service killed between a turn's
+/// run and its end.
+#[tokio::test]
+async fn live_seat_days_over_a_restart() {
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["usage", "bridge.host-a"]).await;
+    let dir = OwnedDir::new("usage-seat").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("usage").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[usage]\nseat_days = 7\n[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+            live.url()
+        ),
+    )
+    .unwrap();
+    let serve = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
+        Daemon(c.spawn().unwrap())
+    };
+    let clock = || Arc::new(UtcClock);
+    let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
+    let usage = live.connect("usage", clock()).await.unwrap();
+    let mut writes = usage.doc_watch("doc.usage.seat.deputy").await.unwrap();
+
+    let id = |n: u32| format!("20261224T120000Z-host-a-deputy-1-{n}");
+    let run = |n| {
+        let path = "roles/evt.roles.run.v2.examples/ok/v3-with-turn.json";
+        let mut body = example(path)["body"].clone();
+        body["turn"] = json!(id(n));
+        body
+    };
+    let end = |n, kind: &str| {
+        let path = "bridge/evt.bridge.turn.v2.examples/ok/ended-deputy.json";
+        let mut body = example(path)["body"].clone();
+        body["id"] = json!(id(n));
+        body["notes"][0]["kind"] = json!(kind);
+        body
+    };
+    let send = async |kind: &str, id: &str, body: Value| {
+        let draft = Draft::new(kind, body).v(2).id(id);
+        bridge.publish(draft).await.unwrap();
+    };
+    let mut until = async |place: &str| loop {
+        let doc = writes.next().await.unwrap().unwrap();
+        if doc.value["folded"]["id"] == place {
+            break doc.value;
+        }
+    };
+
+    let daemon = serve();
+    send("evt.bridge.turn", "end-1", end(1, "said")).await;
+    send("evt.roles.run", "run-1", run(1)).await;
+    send("evt.roles.run", "run-2", run(2)).await;
+    until("run-2").await;
+    drop(daemon);
+    send("evt.bridge.turn", "end-2", end(2, "wake")).await;
+    let _restarted = serve();
+
+    let last = until("end-2").await;
+    assert_eq!(last["turns"], 2);
+    let each = json!({"input_tokens": 120_000, "output_tokens": 6_400});
+    let rows = last["days"].as_array().unwrap();
+    // Two turns that end on either side of midnight have the wake's day first.
+    let mut causes: Vec<_> = rows.iter().map(|r| r["for"].as_str().unwrap()).collect();
+    causes.sort_unstable();
+    assert_eq!(causes, ["said", "wake"]);
+    assert!(rows.iter().all(|r| r["cost"] == each && r["turns"] == 1));
+}

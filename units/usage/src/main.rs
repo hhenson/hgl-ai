@@ -1,11 +1,18 @@
 use anyhow::Result;
 use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_usage::way;
-use std::sync::Arc;
+use hgl_ai_usage::{seat, way};
+use std::{num::NonZeroUsize, sync::Arc};
 
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: settings::HubSettings,
+    /// How many days `doc.usage.seat` shows.
+    #[serde(default = "seat_days")]
+    seat_days: NonZeroUsize,
+}
+
+fn seat_days() -> NonZeroUsize {
+    seat::DAYS
 }
 
 struct Usage;
@@ -36,10 +43,16 @@ impl command::Command for Usage {
         let path = ctx.host_file()?;
         // The hub takes an override from the operator alone, so it goes with the caller's
         // own `[hub]`. All else is the unit's, with `[usage.hub]`.
-        let cfg: settings::HubSettings = if order.is_some() {
-            settings::load_from(&path, "hub")?
+        let Settings {
+            hub: cfg,
+            seat_days,
+        } = if order.is_some() {
+            Settings {
+                hub: settings::load_from(&path, "hub")?,
+                seat_days: seat_days(),
+            }
         } else {
-            settings::load_from::<Settings>(&path, "usage")?.hub
+            settings::load_from(&path, "usage")?
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -51,7 +64,10 @@ impl command::Command for Usage {
                     return order.send(&hub).await;
                 }
                 if serve {
-                    hgl_ai_usage::start(Arc::new(hub)).await?.join().await?;
+                    hgl_ai_usage::start_with(Arc::new(hub), seat_days)
+                        .await?
+                        .join()
+                        .await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 }
                 hgl_ai_usage::command::run(&hub, &ctx.args).await
