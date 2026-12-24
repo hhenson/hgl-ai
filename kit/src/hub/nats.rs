@@ -62,8 +62,8 @@ use crate::hub::{
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
     Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
     check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    covers, event_step, first_after, former, gap_before, is_host, is_sender, is_token, matches,
-    reply_kind, returns, stream_and_subject, unit_of,
+    covers, event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
+    returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
 
@@ -1487,7 +1487,7 @@ impl Drop for NatsAck {
 }
 
 /// The delivery that a serial durable had out as this process opened it.
-struct Held {
+struct LeftOut {
     conn: Arc<Conn>,
     clock: Arc<dyn Clock>,
     stream: String,
@@ -1498,7 +1498,7 @@ struct Held {
     opened: Time,
 }
 
-impl Held {
+impl LeftOut {
     fn by_a_former(reader: &Reader, clock: Arc<dyn Clock>) -> Option<Self> {
         let info = reader.consumer.cached_info();
         (info.num_ack_pending > 0).then(|| Self {
@@ -1513,7 +1513,7 @@ impl Held {
 }
 
 #[async_trait]
-impl former::Hold for Held {
+impl super::predecessor::Hold for LeftOut {
     /// The hub does not say when a delivery was last extended. So past the wait that began
     /// as it was given, it is the wait from the open, and past that one from now.
     async fn until(&self) -> Result<Option<Time>> {
@@ -1909,8 +1909,8 @@ impl Hub for NatsHub {
             }
             let config = self.durable(durable, filter_subjects);
             let reader = self.reader(stream, config).await?;
-            if let Some(held) = Held::by_a_former(&reader, self.clock.clone()) {
-                former::found(held);
+            if let Some(held) = LeftOut::by_a_former(&reader, self.clock.clone()) {
+                super::predecessor::found(held);
             }
             all.push(self.deliveries(reader));
         }

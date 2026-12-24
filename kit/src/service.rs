@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
-use crate::hub::former::Former;
+use crate::hub::predecessor::Former;
 use crate::hub::returns::Returns;
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
