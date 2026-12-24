@@ -9,14 +9,11 @@ use crate::utc_now_stamp;
 
 use super::Driven;
 use super::admission::{BuildAdmission, Client, Permit};
+use super::figures::Rules;
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
-use crate::render::waiting;
-
-/// How far a waiting step's pool figures move before its build record shows them again.
-const WAIT_REPORT_BYTES: u64 = 4 << 30;
-const WAIT_CORE_DELTA: u32 = 16;
 use crate::recipe::{Need, Step};
+use crate::render::waiting;
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
 
@@ -202,17 +199,15 @@ impl<'a> Schedule<'a> {
         false
     }
 
-    /// Whether the step whose wait is shown was refused again in this look, and can
-    /// still start beside step `index`: other group, and a free place in `width`.
+    /// Whether the step that this look refused can still start beside step `index`: other
+    /// group, and a free place in `width`.
     fn still_waits(&self, index: usize, running: usize, width: usize) -> bool {
-        let shown = self.summary.admission.as_ref().map(|w| &w.step);
-        shown.is_some()
-            && shown == self.waiting.as_ref().map(|w| &w.step)
-            && running + 1 < width
-            && self
-                .slots
-                .iter()
-                .any(|s| Some(&s.step.name) == shown && s.group() != self.slots[index].group())
+        let group = self.slots[index].group();
+        running + 1 < width
+            && self.waiting.as_ref().is_some_and(|w| {
+                let mut slots = self.slots.iter();
+                slots.any(|s| s.step.name == w.step && s.group() != group)
+            })
     }
 
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
@@ -336,9 +331,11 @@ impl<'a> Schedule<'a> {
             };
             match client.admit_ready(i, &ctx.opts.measured_as, step, starting, &ready, width) {
                 Ok(Some(permit)) => {
+                    // The start's snapshot shows an earlier step that waits on (hgl-ai#3247).
                     if !self.still_waits(i, running, width) {
-                        self.summary.admission = None;
+                        self.waiting = None;
                     }
+                    self.wait_changed(&policy.host.rules());
                     return Ok(self.dispatch(i, Some(permit)));
                 }
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
@@ -383,35 +380,15 @@ impl<'a> Schedule<'a> {
         progress(&self.summary);
     }
 
-    /// Show a step pool wait when what holds it changes, or its bytes move by
-    /// [`WAIT_REPORT_BYTES`], so a long wait does not rewrite the record each look.
-    fn wait_changed(&mut self) -> bool {
-        // A figure that appears or goes away is a change too.
-        let moved = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_REPORT_BYTES,
-            (a, b) => a.is_some() != b.is_some(),
-        };
-        let changed = match (&self.waiting, &self.summary.admission) {
-            (None, None) => false,
-            (Some(new), Some(old)) => {
-                new.step != old.step
-                    || new.reason != old.reason
-                    || new.request_bytes != old.request_bytes
-                    || new.pool_bytes != old.pool_bytes
-                    || new.ahead_bytes != old.ahead_bytes
-                    || new.unread_steps != old.unread_steps
-                    || match (new.idle_cores, old.idle_cores) {
-                        (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_CORE_DELTA,
-                        (a, b) => a.is_some() != b.is_some(),
-                    }
-                    || moved(new.charged_bytes, old.charged_bytes)
-                    || moved(new.resident_bytes, old.resident_bytes)
-                    || moved(new.available_bytes, old.available_bytes)
-            }
-            _ => true,
-        };
+    /// Take the wait of the last look into the summary, if it differs enough from the one
+    /// shown there ([`Rules::wait_moved`]).
+    fn wait_changed(&mut self, rules: &Rules) -> bool {
+        let changed = rules.wait_moved(self.waiting.as_ref(), self.summary.admission.as_ref());
         if changed {
             self.summary.admission = self.waiting.clone();
+            if let Some(wait) = &self.waiting {
+                tracing::info!(build = %self.summary.id, "{}", waiting(wait));
+            }
         }
         changed
     }
@@ -552,10 +529,9 @@ pub(super) fn run(
                     Err(Idle::Done) => break,
                     // Show what holds the next step before waiting (hgl-ai#2904).
                     Err(Idle::Wait) => {
-                        if state.wait_changed() && !state.unreachable {
-                            if let Some(wait) = &state.summary.admission {
-                                tracing::info!(build = %state.summary.id, "{}", waiting(wait));
-                            }
+                        if admission.is_some_and(|(p, _)| state.wait_changed(&p.host.rules()))
+                            && !state.unreachable
+                        {
                             state.publish(progress);
                         }
                         // Another builder process's release wakes nobody here: a shared
@@ -699,21 +675,42 @@ mod tests {
         }))
         .unwrap();
         let mut state = Schedule::new(Vec::new(), summary, Instant::now());
-        for (gib, changed) in [(40, true), (40, false), (36, true)] {
+        let mut rules = Rules::of(64 << 30);
+        let look = |state: &mut Schedule<'_>, rules: &Rules, pool: u64, charged, cores| {
             state.waiting = Some(AdmissionWait {
                 step: "large".into(),
                 reason: crate::build::AdmissionBlock::MemoryPool,
                 request_bytes: 32 << 30,
                 ahead_bytes: None,
-                pool_bytes: gib << 30,
-                charged_bytes: Some(16 << 30),
+                pool_bytes: pool << 30,
+                charged_bytes: Some(charged),
                 resident_bytes: None,
                 unread_steps: 0,
                 available_bytes: None,
-                idle_cores: None,
+                idle_cores: Some(cores),
             });
-            assert_eq!(state.wait_changed(), changed, "{gib}");
+            state.wait_changed(rules)
+        };
+        const G: u64 = 1 << 30;
+        for (gib, changed) in [(40, true), (40, false), (36, true)] {
+            assert_eq!(look(&mut state, &rules, gib, 16 * G, 20), changed, "{gib}");
         }
-        assert_eq!(state.summary.admission.unwrap().pool_bytes, 36 << 30);
+        assert_eq!(
+            state.summary.admission.as_ref().unwrap().pool_bytes,
+            36 << 30
+        );
+        // hgl-ai#3240: how far the other figures move first is a setting, and the next
+        // look has it.
+        assert!(!look(&mut state, &rules, 36, 19 * G, 5));
+        rules.report_bytes = 3 * G;
+        assert!(look(&mut state, &rules, 36, 19 * G, 20));
+        rules.report_cores = 15;
+        assert!(look(&mut state, &rules, 36, 19 * G, 5));
+        // With 0 each move counts, and a look at which nothing moved writes nothing.
+        (rules.report_bytes, rules.report_cores) = (0, 0);
+        assert!(!look(&mut state, &rules, 36, 19 * G, 5));
+        assert!(look(&mut state, &rules, 36, 19 * G + 1, 5));
+        assert!(look(&mut state, &rules, 36, 19 * G + 1, 6));
+        assert!(!look(&mut state, &rules, 36, 19 * G + 1, 6));
     }
 }

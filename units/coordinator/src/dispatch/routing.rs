@@ -23,6 +23,7 @@ mod commit;
 mod contract_read;
 mod dispute;
 mod failed;
+mod landed;
 mod one_more;
 mod quota;
 mod report;
@@ -32,6 +33,7 @@ mod unbuilt;
 mod unserved;
 pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
+pub(super) use landed::{Landed, Said};
 pub(super) use one_more::{GONE, OneMore};
 pub(super) use quota::Spent;
 pub(super) use report::Report;
@@ -92,6 +94,10 @@ pub(super) struct Routing {
     // The operator's step past an open question to the owner (#4503).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) pass: Option<Box<Pass>>,
+    // The review of a change that has landed, which the release unit asks for
+    // (#4638). While it stands, `review` is a request of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) landed: Option<Box<Landed>>,
 }
 
 /// The first review or landing of a change that a question to the owner holds,
@@ -210,6 +216,9 @@ struct Intent {
     // no comparison counts them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    // The `main` before the landing, for the review of a landed change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -287,6 +296,7 @@ impl Intent {
             stamp: None,
             answered: None,
             words: None,
+            base: None,
         }
     }
     /// As it was planned, before the author's words were read for it.
@@ -430,6 +440,9 @@ impl Order {
         }
         if let Some(stamp) = &i.stamp {
             body["review"] = stamp.clone()
+        }
+        if let Some(base) = &i.base {
+            body["base"] = json!(base);
         }
         let note = match i.action.as_str() {
             "review" => Draft::new("note.review", body).v(2),
@@ -829,6 +842,10 @@ impl Dispatch {
         crate::wake::set(hub, task, On::Timeline, wait).await?;
         crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
         allowance::set(hub, task, j.row.waits_for_usage()).await?;
+        // Nothing else goes out for the task while a landed change is read.
+        if Box::pin(self.landed_step(hub, &mut j, &mut rev, trigger)).await? {
+            return Ok(None);
+        }
         // A parked row makes no new order until the wake.
         if wait.is_some() || j.row.review.step.is_none() {
             return Ok(None);

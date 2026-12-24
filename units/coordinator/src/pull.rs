@@ -35,6 +35,15 @@ enum Change {
     Edit,
 }
 
+/// Whose a PR is, as far as the forge's events that were folded show.
+pub(crate) enum Owner {
+    Task(Task),
+    /// A later event can still prove it.
+    Unproved,
+    /// It has merged, and was proved to be of no task.
+    Nobody,
+}
+
 impl Observation {
     pub fn read(m: &Message) -> Result<Self> {
         let a = m.env.about.as_ref().context("missing PR identity")?;
@@ -177,6 +186,24 @@ impl Observation {
     ) -> Result<Option<Task>> {
         let keep = |s: &mut Stage| l.issue.is_none() && s.landings.insert(at, l.clone()).is_none();
         Self::owner(hub, (repo, pr), keep).await
+    }
+
+    /// The task proved to own this PR.
+    pub async fn task_of(hub: &dyn Hub, (repo, pr): (&str, u64)) -> Result<Owner> {
+        let key = stage_key(repo, pr)?;
+        let staged = crate::evidence::recover::<Stage>(hub, &key).await?;
+        let Some((staged, _)) = staged else {
+            return Ok(Owner::Unproved);
+        };
+        Ok(match staged.issue {
+            Some(issue) => Owner::Task(Task {
+                repo: repo.into(),
+                issue,
+            }),
+            // A merge is final, and proves nothing after it.
+            None if staged.pull.merged.is_some() => Owner::Nobody,
+            None => Owner::Unproved,
+        })
     }
 
     async fn owner(
