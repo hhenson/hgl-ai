@@ -732,23 +732,26 @@ async fn a_hold_and_the_label_that_keeps_an_issue_out_are_named() {
     let why = decision.body["reason"].as_str().unwrap();
     assert!(why.contains("the note waits until it ends"), "{why}");
 
-    let (p, unit, ctx, m) = full().await;
-    let answering = p.answer_requests(&unit).await;
-    let mut out = m.clone();
-    out.place.seq = 8;
-    out.env.id = "labelled-66-again".into();
-    out.body["number"] = json!(66);
-    let names = out.body["names"].as_array_mut().unwrap();
-    names.push(json!("needs-owner"));
-    revise(&p, "state", "doc.state.task.hgl-ai.66", |r| {
-        r.as_object_mut().unwrap().remove("queue");
-        r["folded"] = json!({"place":8,"id":"labelled-66-again"});
-    })
-    .await;
-    assert_eq!(dispatch().handle(&ctx, &out).await, Handled::Done);
-    let aside = set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
-    assert_eq!(aside[0], "it is not in the queue: its label needs-owner");
-    assert!(answering.findings().is_empty());
+    for name in ["needs-owner", "bundled"] {
+        let (p, unit, ctx, m) = full().await;
+        let answering = p.answer_requests(&unit).await;
+        let mut out = m.clone();
+        out.place.seq = 8;
+        out.env.id = "labelled-66-again".into();
+        out.body["number"] = json!(66);
+        let names = out.body["names"].as_array_mut().unwrap();
+        names.push(json!(name));
+        revise(&p, "state", "doc.state.task.hgl-ai.66", |r| {
+            r.as_object_mut().unwrap().remove("queue");
+            r["folded"] = json!({"place":8,"id":"labelled-66-again"});
+        })
+        .await;
+        assert_eq!(dispatch().handle(&ctx, &out).await, Handled::Done);
+        let aside = set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
+        let why = format!("it is not in the queue: its label {name}");
+        assert_eq!(aside[0], why);
+        assert!(answering.findings().is_empty());
+    }
 }
 
 struct Asks(Arc<dyn Hub>, tokio::runtime::Handle);

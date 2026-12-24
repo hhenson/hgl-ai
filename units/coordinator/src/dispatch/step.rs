@@ -165,7 +165,7 @@ fn asked_by(request: &str, ask: &Ask, max_bytes: usize) -> AskedBy {
 /// Why state leaves an issue with these labels out of the queue.
 fn unqueued(labels: &[String]) -> String {
     let has = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
-    let out = ["claimed", "blocked", "needs-owner", "pr-ready"];
+    let out = ["claimed", "blocked", "needs-owner", "pr-ready", "bundled"];
     match out.into_iter().find(|name| has(name)) {
         Some(name) => format!("it is not in the queue: its label {name}"),
         None if !has("ready") => "it is not in the queue: no label ready".into(),
