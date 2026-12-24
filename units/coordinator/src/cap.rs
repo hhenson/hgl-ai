@@ -335,6 +335,14 @@ impl Snapshot {
             .collect()
     }
 
+    /// Whether a pick for this task keeps room for its other reviews, though
+    /// the task may hold no place: it can wait for the owner, or a control seat
+    /// works it and no worker is bound yet. A pin update has none kept.
+    pub(crate) fn worked(&self, task: &Task) -> bool {
+        let control = self.tasks.get(task).is_some_and(|w| w.control.is_some());
+        control || self.staffed().contains(task)
+    }
+
     /// Those of these tasks that can go on to land. A pick keeps no room for
     /// the reviews of the others, which still hold the places they have.
     pub(crate) fn readable(&self, mut tasks: BTreeSet<Task>) -> BTreeSet<Task> {

@@ -713,8 +713,7 @@ impl Pool<'_> {
             let full = self.check_admission(&w.task, &active).err();
             aside.extend(full.map(String::from));
         }
-        // Also one that waits for the owner: this step is work on it.
-        if current.is_none() || s.staffed().contains(&w.task) {
+        if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
         let active = s.readable(active);
@@ -887,8 +886,7 @@ impl Pool<'_> {
                 return Err(why);
             }
         }
-        // Also one that waits for the owner: this pick is work on it.
-        if start || s.staffed().contains(&w.task) {
+        if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
         let active = s.readable(active);

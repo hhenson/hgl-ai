@@ -26,4 +26,5 @@ pub mod service;
 pub mod settings;
 pub mod standing;
 pub mod tier;
+mod unread;
 pub mod visits;

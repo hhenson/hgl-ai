@@ -701,6 +701,29 @@ fn only_a_task_with_a_place_has_a_review_place_kept() {
 }
 
 #[test]
+fn the_first_review_of_a_control_seats_task_leaves_the_final_its_only_account() {
+    let mut f = fixtures();
+    f.rules.seat.push(Control {
+        name: "ctl".into(),
+        model: Some("balanced".into()),
+        ..Default::default()
+    });
+    let work = f.snapshot.tasks.entry(task(1)).or_default();
+    work.control = Some("ctl".into());
+    work.class = Some(CLASS);
+    assert!(f.snapshot.in_hand().is_empty());
+    // With room for both, the first review takes the first account.
+    assert_eq!(f.select(1, "review").unwrap().host, "b");
+    // The final can go to `b` alone.
+    f.limit("b", 1);
+    f.limit("c", 1);
+    let first = f.select(1, "review").unwrap();
+    assert_eq!(first.host, "c");
+    f.snapshot.pending.insert(task(1).worker("review"), first);
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
+}
+
+#[test]
 fn helper_counts_only_during_its_own_open_asks() {
     for role in ["test", "debug"] {
         let mut f = fixtures();

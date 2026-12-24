@@ -66,8 +66,8 @@ task then counts again, so more tasks than N can be in hand for a time, and no
 new one starts until the count is below N.
 
 A pick keeps room for the reviews of the tasks that hold a place, and of the
-task that it is for. One without a worker, or that waits for the owner, has none
-kept. A refusal for a limit says which limit, how many are in use and of what:
+task that it is for, but for a pin update. Another task without a worker, or that
+waits for the owner, has none kept. A refusal for a limit says which limit, how many are in use and of what:
 workers of an account or of one model on it, tasks in hand, or open pull requests.
 
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no

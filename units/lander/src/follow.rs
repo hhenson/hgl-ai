@@ -12,6 +12,7 @@ use crate::{
     redact::redact,
     required, schema,
     standing::{LINE, way_past},
+    unread::{self, Mended},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Revision, Time, hub};
@@ -79,6 +80,16 @@ struct Cursor {
 }
 
 impl Cursor {
+    /// At the start of the EVT made then.
+    fn start(made: Time) -> Self {
+        Self {
+            made,
+            through: 0,
+            mains: Vec::new(),
+            named: Vec::new(),
+        }
+    }
+
     /// In an EVT made again the places start anew.
     fn in_evt(&mut self, made: Time) {
         if self.made != made {
@@ -121,17 +132,74 @@ fn skips_key(repo: &str) -> Result<String> {
     Ok(format!("doc.lander.skipped.{}", queue::token(repo)?))
 }
 
-async fn read_skips(hub: &dyn Hub, repo: &str) -> Result<(Skips, Option<Revision>)> {
-    let Some(doc) = hub.doc_get(&skips_key(repo)?).await? else {
+/// Of a list that cannot be read, the rows that can stay. The merge of another one waits
+/// again, with its command, once the lander stands at it.
+async fn read_skips(
+    hub: &dyn Hub,
+    repo: &str,
+    mended: &Mended,
+) -> Result<(Skips, Option<Revision>)> {
+    let key = skips_key(repo)?;
+    let Some(doc) = hub.doc_get(&key).await? else {
         return Ok((Skips::default(), None));
     };
-    let skips = serde_json::from_value(doc.value).context("invalid list of skipped merges")?;
-    Ok((skips, Some(doc.revision)))
+    if let Ok(skips) = serde_json::from_value(doc.value.clone()) {
+        return Ok((skips, Some(doc.revision)));
+    }
+    let kept = unread::keep(hub, &doc).await?;
+    let rows = doc.value["events"].as_array().into_iter().flatten();
+    let events = rows.filter_map(|row| serde_json::from_value(row.clone()).ok());
+    let skips = Skips {
+        events: events.collect(),
+    };
+    let revision = hub.doc_update(&key, json!(skips), doc.revision).await?;
+    let how = format!(
+        "invalid list of skipped merges: {} rows stay. The old value is in {kept}",
+        skips.events.len()
+    );
+    mended.add(&key, &how);
+    Ok((skips, Some(revision)))
+}
+
+/// The saved place. One of a served repository that cannot be read starts again with EVT:
+/// what is stated is found under its ID.
+async fn read_cursor(
+    hub: &dyn Hub,
+    repo: &str,
+    by: By,
+    made: Time,
+    mended: &Mended,
+) -> Result<Option<(Cursor, Revision)>> {
+    let key = by.key(repo)?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(doc.value.clone()) {
+        Ok(cursor) => return Ok(Some((cursor, doc.revision))),
+        Err(e) if by == By::Followed => {
+            return Err(anyhow::Error::new(e).context("invalid place of the merges"));
+        }
+        Err(_) => {}
+    }
+    let kept = unread::keep(hub, &doc).await?;
+    let cursor = Cursor::start(made);
+    let revision = hub.doc_update(&key, json!(cursor), doc.revision).await?;
+    let how = format!(
+        "invalid place of the merges: they are read again from the start of EVT. The old value \
+         is in {kept}"
+    );
+    mended.add(&key, &how);
+    Ok(Some((cursor, revision)))
 }
 
 /// What the override `request` set aside, if it did.
-pub(crate) async fn skipped_by(hub: &dyn Hub, repo: &str, request: &str) -> Result<Option<Skip>> {
-    let (skips, _) = read_skips(hub, repo).await?;
+pub(crate) async fn skipped_by(
+    hub: &dyn Hub,
+    repo: &str,
+    request: &str,
+    mended: &Mended,
+) -> Result<Option<Skip>> {
+    let (skips, _) = read_skips(hub, repo, mended).await?;
     Ok(skips.by(request).cloned())
 }
 
@@ -188,18 +256,18 @@ pub(crate) async fn skip(
     repo: &str,
     by: By,
     named: Named<'_>,
+    mended: &Mended,
 ) -> Result<Skip> {
     let Named { pr, event, request } = named;
-    let (mut skips, revision) = read_skips(hub, repo).await?;
+    let (mut skips, revision) = read_skips(hub, repo, mended).await?;
     if let Some(done) = skips.by(request) {
         return Ok(done.clone());
     }
     ensure!(!skips.has(event), "{event} is set aside already");
     let evt = hub.stream_state("evt.>").await?;
-    let doc = hub.doc_get(&by.key(repo)?).await?;
-    let doc = doc.context("the lander has not looked at the merges of this repository yet")?;
-    let mut cursor: Cursor =
-        serde_json::from_value(doc.value).context("invalid place of the merges")?;
+    let saved = read_cursor(hub, repo, by, evt.created, mended).await?;
+    let (mut cursor, _) =
+        saved.context("the lander has not looked at the merges of this repository yet")?;
     cursor.in_evt(evt.created);
     let tail = Place::new(hub::EVENTS, evt.last);
     let m = next_merge(hub, repo, &skips, cursor.through, &tail).await?;
@@ -298,31 +366,27 @@ pub(crate) async fn look(
     file: &Value,
     repo: &str,
     by: By,
+    mended: &Mended,
 ) -> Result<bool> {
     let evt = hub.stream_state("evt.>").await?;
     let key = by.key(repo)?;
-    let (mut cursor, mut revision) = match hub.doc_get(&key).await? {
-        Some(doc) => {
-            let cursor =
-                serde_json::from_value(doc.value).context("invalid place of the merges")?;
-            (cursor, doc.revision)
-        }
+    let saved = read_cursor(hub, repo, by, evt.created, mended).await?;
+    let (mut cursor, mut revision) = match saved {
+        Some(saved) => saved,
         None => {
             // Where this lander served the repository, the merges so far are its
             // own or the owner's. Those are read from the start of EVT.
             let served = by == By::Followed && hub.doc_get(&dispatch_key(repo)?).await?.is_some();
             let cursor = Cursor {
-                made: evt.created,
                 through: if served { evt.last } else { 0 },
-                mains: Vec::new(),
-                named: Vec::new(),
+                ..Cursor::start(evt.created)
             };
             let revision = hub.doc_create(&key, json!(cursor)).await?;
             (cursor, revision)
         }
     };
     cursor.in_evt(evt.created);
-    let (skips, _) = read_skips(hub, repo).await?;
+    let (skips, _) = read_skips(hub, repo, mended).await?;
     let pulls = [PULLS.to_owned()];
     let tail = Place::new(hub::EVENTS, evt.last);
     let mut at = Place::new(hub::EVENTS, cursor.through);

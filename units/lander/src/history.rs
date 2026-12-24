@@ -11,10 +11,11 @@ use crate::{
     evidence::Target,
     loss::{self, Lost, Turns},
     risk::{Issues, short},
+    unread,
     visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
+use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 mod index;
+mod mend;
 use index::{Changes, Index, Lately, Old, Ref, WIDE};
 
 const HEAD: &str = "doc.lander.evidence";
@@ -176,6 +178,10 @@ pub(crate) struct Seats {
     /// The EVT tail, read after that time. It says nothing of a loss that
     /// begins earlier: the bridge's stream can have been another one then.
     after: u64,
+    /// A head made anew misses places up to `after` that the old one had read, and lost no
+    /// fact. So nothing that such a place held can be about a change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read: bool,
 }
 
 /// The copy that this one follows, of an EVT that is gone.
@@ -212,6 +218,9 @@ struct Head {
     /// All that this one's EVT held is lost to this copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<Before>,
+    /// When it was made anew for one that could not be read (`mend.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuilt: Option<Time>,
 }
 
 impl Head {
@@ -226,6 +235,7 @@ impl Head {
             indexed: 0,
             seats: None,
             before: None,
+            rebuilt: None,
         }
     }
 
@@ -233,16 +243,16 @@ impl Head {
         serde_json::from_value(value).context("invalid evidence head")
     }
 
-    /// One that follows another has what was saved before the loss.
+    /// One that follows another, or was made anew, has what was saved before the loss.
     fn lacks_seats(&self) -> bool {
-        self.seats.is_none() && self.before.is_none()
+        self.seats.is_none() && self.before.is_none() && self.rebuilt.is_none()
     }
 
     /// When the bridge's stream was made, if that was saved before every loss.
     fn seats(&self) -> Option<Time> {
         let seats = self.seats?;
         let later = self.missing.iter().all(|(a, _)| *a > seats.after);
-        later.then_some(seats.made)
+        (later || seats.read).then_some(seats.made)
     }
 
     /// The first head of a copy of the EVT made at `made`, which follows this
@@ -252,7 +262,11 @@ impl Head {
         let read = self.seats.is_some_and(|s| self.through >= s.after);
         let seats = self.seats().filter(|_| read);
         Self {
-            seats: seats.map(|made| Seats { made, after: 0 }),
+            seats: seats.map(|made| Seats {
+                made,
+                after: 0,
+                read: false,
+            }),
             before: Some(Before {
                 made: self.made,
                 through: self.through,
@@ -321,6 +335,7 @@ pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
         Ok::<_, HubError>((evt.created == made).then_some(Seats {
             made: seats.created,
             after: evt.last,
+            read: false,
         }))
     };
     read.await.unwrap_or_else(|e| {
@@ -346,6 +361,26 @@ async fn keep(hub: &dyn Hub, made: Time, head: Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether this lander has read EVT before, where its evidence has no head.
+async fn begun(hub: &dyn Hub) -> Result<bool> {
+    if !hub.doc_keys(&format!("{HEAD}.")).await?.is_empty() {
+        return Ok(true);
+    }
+    let (all, tail) = (["evt.>".to_owned()], hub.events_tail().await?);
+    let mut at = Place::new(hub::EVENTS, 0);
+    loop {
+        let step = hub.event_next(&all, &at, &tail).await?;
+        let Some(place) = step.place() else {
+            return Ok(false);
+        };
+        if !matches!(step, EventStep::Gap { .. }) {
+            // The kit reads the events under the name of the unit.
+            return Ok(hub.settled("lander", "lander", place).await?);
+        }
+        at = place.clone();
+    }
+}
+
 pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
@@ -358,6 +393,8 @@ pub struct History {
     page: Vec<Value>,
     /// Earlier pages read lately.
     read: Lately<Arc<BTreeMap<u64, Message>>>,
+    /// Why and how the head was made anew for this one.
+    mended: Option<String>,
 }
 
 fn row(m: &Message) -> Value {
@@ -393,17 +430,23 @@ fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
 impl History {
     /// [Self::load] at the start of the lander. It begins the copy, also where
     /// EVT was made again: the old one is kept beside it, and none of its
-    /// facts and places is in the new one.
+    /// facts and places is in the new one. A copy that cannot be read is made anew.
     pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
         let written = match hub.doc_get(HEAD).await? {
             None => {
+                if begun(hub.as_ref()).await? {
+                    // The head is lost, and what was acknowledged does not come again.
+                    return Self::reload(hub).await;
+                }
                 let made = evt_made(hub.as_ref()).await?;
                 let mut head = Head::new(made);
                 head.seats = seats(hub.as_ref(), made).await;
                 hub.doc_create(HEAD, json!(head)).await
             }
             Some(saved) => {
-                let old = Head::read(saved.value.clone())?;
+                let Ok(old) = Head::read(saved.value.clone()) else {
+                    return Self::reload(hub).await;
+                };
                 let next = match evt_made(hub.as_ref()).await {
                     Ok(made) if made != old.made => {
                         keep(hub.as_ref(), old.made, saved.value).await?;
@@ -427,9 +470,31 @@ impl History {
         };
         match written {
             // Another instance was first.
-            Ok(_) | Err(HubError::Conflict { .. }) => Self::load(hub).await,
+            Ok(_) | Err(HubError::Conflict { .. }) => Self::reload(hub).await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// [Self::load], where a head or a page of it that cannot be read is made anew first.
+    pub async fn reload(hub: Arc<dyn Hub>) -> Result<Self> {
+        let why = match Self::load(hub.clone()).await {
+            Err(why) if unread::is_unreadable(&why) => why,
+            loaded => return loaded,
+        };
+        let mended = match Box::pin(mend::mend(&hub, &why, mend::RANGES)).await {
+            Ok(how) => Some(how),
+            // Another instance was first.
+            Err(e) if matches!(e.downcast_ref(), Some(HubError::Conflict { .. })) => None,
+            Err(e) => return Err(e.context(format!("{why:#}, and it is not rebuilt"))),
+        };
+        let mut history = Self::load(hub).await?;
+        history.mended = mended;
+        Ok(history)
+    }
+
+    /// The document that was made anew for this one, and what the health check says of it.
+    pub(crate) fn mended(&self) -> Option<(&'static str, &str)> {
+        self.mended.as_deref().map(|how| (HEAD, how))
     }
 
     /// A page is written before the head that counts it. A row the head does
@@ -472,6 +537,7 @@ impl History {
             page_revision,
             page,
             read: Lately::new(KEPT),
+            mended: None,
         })
     }
 
