@@ -60,7 +60,7 @@ async fn show(hub: &dyn Hub, all: bool) -> Result<Done> {
     for key in &unreadable {
         text.push_str(&format!(
             "{key}: its record cannot be read: {}\n",
-            way::rewrite_command(key)
+            way::past_unreadable(key)
         ));
     }
     let mut items = Vec::with_capacity(records.len());
@@ -102,7 +102,9 @@ async fn set_label(hub: &dyn Hub, account: &str, raw_label: &str) -> Result<Done
 
 async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
     check_account(account)?;
-    let gone = store::forget_account(hub, account).await?;
+    let mut gone = store::forget_account(hub, account).await?;
+    let dropped = store::drop_unreadable(hub, account).await?;
+    gone.extend(dropped.keys().cloned());
     if gone.is_empty() {
         let text = format!("no usage record of {account}\n");
         let value = json!({ "account": account, "forgotten": [] });
@@ -113,8 +115,10 @@ async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
         );
     }
     let text = format!("{account} forgotten: {}\n", gone.join(", "));
-    Ok(Done::new(
-        json!({ "account": account, "forgotten": gone }),
-        text,
-    ))
+    let mut value = json!({ "account": account, "forgotten": gone });
+    if !dropped.is_empty() {
+        // Nothing else keeps what an unreadable record held.
+        value["dropped"] = json!(dropped);
+    }
+    Ok(Done::new(value, text))
 }

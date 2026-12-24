@@ -394,7 +394,7 @@ async fn record(
         let mut usage: TaskUsage = match &doc {
             Some(doc) => serde_json::from_value(doc.value.clone()).with_context(|| {
                 format!(
-                    "{name} cannot be read; `hgl-ai usage override skip MESSAGE` sets one \
+                    "{name} cannot be read; `hgl-ai usage override skip MESSAGE --reason REASON` sets one \
                          event of the task aside"
                 )
             })?,

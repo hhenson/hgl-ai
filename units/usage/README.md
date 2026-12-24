@@ -44,14 +44,15 @@ five minutes the outcome is not known: ask again with the `--id` it prints.
 | State | Way |
 | --- | --- |
 | A figure, a reset time, an exhaustion or a reached limit that is wrong. `usage show` names each one that keeps work off. | `rewrite` |
-| A record that cannot be read: each reading of the account is stuck, and `rewrite` was refused. | `rewrite`. It starts from the account's newest reading on the hub, so other holds, the forecast and earlier exhaustion are gone. With no reading there it is refused: ask again, as a new request, once the bridge has sent one. |
+| A record that cannot be read: each reading of the account is stuck. | `rewrite`, where the fault is in the windows that it names, or in the label, plan, forecast, reached limit or unparsed lines. Every other hold and spent window stays. Else it is refused, since what holds the account is not known: `hgl-ai usage forget ACCOUNT` deletes the record with its holds (`--json` prints it), and the reading that was stuck starts it anew. |
 | An unfinished `rewrite` of such a record at the start. | None needed: the start finishes or refuses it. |
 | A login whose clock ran ahead reported a shared account, and another login's readings do not count. | `hgl-ai usage forget ACCOUNT`, as `usage show` says |
 | A label or forgotten marker that cannot be read. | None needed: it counts as none, with a warning. `usage label` or `usage forget` sets it again. |
-| A message that usage cannot get past, also each event of a task whose private record cannot be read. | `skip`, then `unskip` |
+| A message that usage cannot get past. | `skip`, then `unskip` once its cause is mended |
+| The private record of a task's tokens that cannot be read (`doc.usage.task.*`). | **None yet.** `skip` sets one event aside, so that other work goes on. The next event of the task is stuck again, `unskip` is refused, and the task's figures do not go on. It needs a way that names a task in `override.usage`, such as `recount TASK` (hgl-ai#4778). |
 | Earlier figures of a task that do not fit their event, at the first start. | None needed: logged and passed over. |
-| The last reading is too old for the coordinator, or a turn ended on a spent allowance since. `rewrite` does not change when the account was read, and the bridge goes by its own readings. | The bridge's next reading. For one task `hgl-ai coordinator override step TASK assign --account ACCOUNT`, and for one note `hgl-ai bridge override deliver NOTE --at REVISION`. |
-| No record of an account. | The bridge's next reading. For one task, `hgl-ai coordinator override step TASK assign --account ACCOUNT`. |
+| The last reading is too old for the coordinator, or a turn ended on a spent allowance since. `rewrite` does not change when the account was read, and the bridge goes by its own readings. | The bridge's next reading. For one task `hgl-ai coordinator override step TASK assign --account ACCOUNT --reason REASON`, and for one note `hgl-ai bridge override deliver NOTE --at REVISION --reason REASON`. |
+| No record of an account. | The bridge's next reading. For one task, `hgl-ai coordinator override step TASK assign --account ACCOUNT --reason REASON`. |
 
 ## Source in v2
 
@@ -146,7 +147,7 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts
   `doc.place` and matching `operator.{windows,limit_reached}` entries when
   `evt.usage.override` arrives on `EVT`.
-- `hgl-ai_kit::Hub` has no delete operation, so `usage label` stores `None` in
+- Only a record that cannot be read is deleted, by `usage forget`. `usage label` stores `None` in
   `doc.usage.label.<account>` and clears `label` on matching account records,
   and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
   hiding the record from `usage show`/`usage forget` until a newer event lifts

@@ -250,8 +250,9 @@ fn merge_buckets(
                 .iter()
                 .find(|pb| pb.scope == b.scope && pb.window == b.window)
         {
-            out.push(held.clone());
-            kept_held.insert((held.scope.clone(), held.window.clone()));
+            if kept_held.insert((held.scope.clone(), held.window.clone())) {
+                out.push(held.clone());
+            }
             continue;
         }
         out.push(b.clone());
@@ -327,15 +328,12 @@ pub fn apply_rewrite(
 
     for b in rewrite_buckets {
         let reset = b.resets_at.as_ref().expect("checked above");
-        if let Some(existing) = next
-            .buckets
-            .iter_mut()
-            .find(|eb| eb.scope == b.scope && eb.window == b.window)
-        {
-            *existing = b.clone();
-        } else {
-            next.buckets.push(b.clone());
-        }
+        // A reading can name one window more than once: the operator's figure replaces each.
+        let same = |eb: &UsageBucket| eb.scope == b.scope && eb.window == b.window;
+        let first = next.buckets.iter().position(same);
+        next.buckets.retain(|eb| !same(eb));
+        let at = first.unwrap_or(next.buckets.len());
+        next.buckets.insert(at, b.clone());
         next.exhaustion
             .retain(|e| !(e.scope == b.scope && e.window == b.window));
         hold.windows

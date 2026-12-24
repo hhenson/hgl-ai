@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Doc, EventStep, Hub, HubError, Place, Revision, clock::utc_stamp, hub::EVENTS};
+use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::fold::{AccountReading, FoldOutcome, fold_reading};
 use crate::record::{
-    Runtime, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
-    label_doc_name, usage_doc_name,
+    Runtime, UsageBucket, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
+    label_doc_name, usage_doc_name, usage_key,
 };
 use crate::way;
 
@@ -19,8 +18,6 @@ const ACCOUNT_PREFIX: &str = "doc.usage.account.";
 const LABEL_PREFIX: &str = "doc.usage.label.";
 const FORGOTTEN_PREFIX: &str = "doc.usage.forgotten.";
 pub(crate) const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
-/// How many of the last events are read first for an account's newest reading.
-const NEWEST_SPAN: u64 = 1024;
 
 /// Private tombstone marking forgotten keys for an account because `Hub` has no delete.
 /// A key stays forgotten while its `doc.usage.account.<key>` `place` is `<=` the stored
@@ -284,12 +281,9 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
-        let Ok(record) = serde_json::from_value::<UsageRecord>(doc.value) else {
+        let Ok(record) = parse_record(&name, doc.value) else {
             continue;
         };
-        if record.account != account {
-            continue;
-        }
         let unfinished = pending.get(&name).cloned().unwrap_or_default();
         if is_record_forgotten(&record, &existing) && unfinished.is_subset(&existing.requests) {
             continue;
@@ -320,6 +314,34 @@ pub async fn forget_account(hub: &dyn Hub, account: &str) -> Result<Vec<String>>
     Ok(gone)
 }
 
+/// Delete each record of `account` that cannot be read, with all that it held. Its next
+/// reading, also one that is stuck on it now, starts it anew. Returns what each held, by
+/// `<runtime>.<account>`.
+pub(crate) async fn drop_unreadable(
+    hub: &dyn Hub,
+    account: &str,
+) -> Result<BTreeMap<String, Value>> {
+    check_account(account)?;
+    let mut dropped = BTreeMap::new();
+    for runtime in runtimes_of(hub, account).await? {
+        let name = usage_doc_name(runtime, account);
+        while let Some(doc) = hub.doc_get(&name).await? {
+            if parse_record(&name, doc.value.clone()).is_ok() {
+                break;
+            }
+            match hub.doc_delete(&name, doc.revision).await {
+                Ok(()) => {
+                    dropped.insert(usage_key(runtime, account), doc.value);
+                    break;
+                }
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(dropped)
+}
+
 /// Load one `doc.usage.account.*` document if present and valid.
 pub async fn load_record(hub: &dyn Hub, name: &str) -> Result<Option<(UsageRecord, Revision)>> {
     let Some(doc) = hub.doc_get(name).await? else {
@@ -343,99 +365,58 @@ pub(crate) fn parse_record(name: &str, value: Value) -> Result<UsageRecord> {
     };
     read().with_context(|| {
         let key = name.strip_prefix(ACCOUNT_PREFIX).unwrap_or(name);
-        format!(
-            "{name} cannot be read; {} writes it anew",
-            way::rewrite_command(key)
-        )
+        format!("{name} cannot be read: {}", way::past_unreadable(key))
     })
 }
 
-/// The newest reading of an account that the hub still has, with its place. The events are
-/// read from the end, in spans that grow.
-async fn newest_reading(
-    hub: &dyn Hub,
-    runtime: Runtime,
-    account: &str,
-) -> Result<Option<(AccountReading, u64)>> {
-    let kinds = ["evt.bridge.account".to_owned()];
-    let mut through = hub.events_tail().await?;
-    let mut span = NEWEST_SPAN;
-    while through.seq > 0 {
-        let start = Place::new(EVENTS, through.seq.saturating_sub(span));
-        let mut at = start.clone();
-        let mut newest = None;
-        loop {
-            let step = hub.event_next(&kinds, &at, &through).await?;
-            let Some(place) = step.place() else {
-                break;
-            };
-            at = place.clone();
-            if let EventStep::Event(msg) = step
-                && let Ok(Some(reading)) = AccountReading::of(&msg)
-                && reading.runtime == runtime
-                && reading.account == account
-            {
-                newest = Some((reading, msg.place.seq));
-            }
+/// Fields that hold no work off an account by themselves: a rewrite goes on without one that
+/// cannot be read. It sets a reached limit aside in any case.
+const DROPPABLE: [&str; 5] = ["label", "plan", "unparsed", "forecast", "limit_reached"];
+
+/// The record of the document `name` without what cannot be read of it, where that is in the
+/// windows `named`, which the operator gives anew, or in a field of [`DROPPABLE`]. Every other
+/// hold and spent window is as it was. `Err`: more than that cannot be read.
+fn mend(name: &str, mut value: Value, named: &[UsageBucket]) -> Result<UsageRecord> {
+    let kept = |entry: &Value| {
+        !named
+            .iter()
+            .any(|b| entry["scope"] == b.scope.as_str() && entry["window"] == b.window.as_str())
+    };
+    for list in ["/buckets", "/exhaustion", "/operator/windows"] {
+        if let Some(Value::Array(entries)) = value.pointer_mut(list) {
+            entries.retain(kept);
         }
-        if newest.is_some() {
-            return Ok(newest);
-        }
-        through = start;
-        span = span.saturating_mul(2);
     }
-    Ok(None)
+    let mut dropped = Vec::new();
+    if let Some(fields) = value.as_object_mut() {
+        for field in DROPPABLE {
+            dropped.extend(fields.remove(field).map(|held| (field, held)));
+        }
+    }
+    let mut record = parse_record(name, value.clone())?;
+    for (field, held) in dropped {
+        let mut with = value.clone();
+        with[field] = held;
+        if let Ok(read) = parse_record(name, with.clone()) {
+            (value, record) = (with, read);
+        }
+    }
+    Ok(record)
 }
 
-/// The record of the document `name` from the account's newest reading alone: its holds,
-/// forecast and earlier exhaustion are not in it. `None`: the hub has no reading of it.
-async fn rebuild(hub: &dyn Hub, name: &str) -> Result<Option<UsageRecord>> {
-    let Some((runtime, account)) = name
-        .strip_prefix(ACCOUNT_PREFIX)
-        .and_then(|key| key.split_once('.'))
-        .and_then(|(runtime, account)| Some((runtime.parse::<Runtime>().ok()?, account)))
-    else {
-        return Ok(None);
-    };
-    let Some((reading, place)) = newest_reading(hub, runtime, account).await? else {
-        return Ok(None);
-    };
-    let label = read_label(hub, account).await?;
-    let FoldOutcome::Write(mut record) = fold_reading(None, &reading, place, label)? else {
-        return Ok(None);
-    };
-    // Its login may have reported another account since.
-    let forgotten = read_forgotten(hub).await?;
-    let siblings = login_siblings(hub, &record, &forgotten).await?;
-    record.replaced_by = reported_after(&record, &siblings).map(|r| r.account.clone());
-    Ok(Some(*record))
-}
-
-/// What a `rewrite` of the document `name`, which holds `value`, starts from. A document
-/// that cannot be read is started anew from the account's newest reading. The inner `Err`
-/// refuses the rewrite.
+/// What a `rewrite` of the windows `named` starts from, where the document `name` holds
+/// `value`. The inner `Err` refuses the rewrite: what else holds the account is not known.
 pub(crate) async fn rewrite_start(
     hub: &dyn Hub,
     name: &str,
     value: &Value,
+    named: &[UsageBucket],
 ) -> Result<Result<UsageRecord, String>> {
-    let record = match parse_record(name, value.clone()) {
-        Ok(record) => record,
-        Err(why) => {
-            tracing::warn!("a rewrite starts from the newest reading: {why:#}");
-            match rebuild(hub, name).await? {
-                Some(record) => record,
-                None => {
-                    return Ok(Err(format!(
-                        "{name} cannot be read, and the hub has no reading of the account to \
-                         start from: rewrite it again, as a new request, once its bridge has \
-                         sent one"
-                    )));
-                }
-            }
-        }
-    };
-    rewrite_base(hub, &record).await.map(Ok)
+    let read = parse_record(name, value.clone()).or_else(|_| mend(name, value.clone(), named));
+    match read {
+        Ok(record) => rewrite_base(hub, &record).await.map(Ok),
+        Err(why) => Ok(Err(format!("{why:#}"))),
+    }
 }
 
 /// Read one `doc.usage.account.*` document, propagating hub errors and skipping only

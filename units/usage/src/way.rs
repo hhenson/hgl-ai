@@ -26,7 +26,7 @@ const TEXT: &str = "usage: hgl-ai usage override rewrite [RUNTIME.]ACCOUNT \
 --bucket SCOPE WINDOW USED_PCT RESETS_AT [--bucket ...] --reason REASON [--thread ID] [--id ID]
        hgl-ai usage override <skip|unskip> MESSAGE --reason REASON [--thread ID] [--id ID]";
 
-/// The command past figures of `key` that are wrong or cannot be read.
+/// The command past figures of `key` that are wrong.
 pub(crate) fn rewrite_command(key: &str) -> String {
     format!(
         "`hgl-ai usage override rewrite {key} --bucket SCOPE WINDOW USED_PCT RESETS_AT \
@@ -34,9 +34,20 @@ pub(crate) fn rewrite_command(key: &str) -> String {
     )
 }
 
+/// The commands past the record of `key` where it cannot be read.
+pub(crate) fn past_unreadable(key: &str) -> String {
+    let account = key.rsplit('.').next().unwrap_or(key);
+    format!(
+        "{} mends the windows that it names and keeps the rest. Where the rest cannot be read, \
+         `hgl-ai usage forget {account}` drops the record with its holds, and the next reading \
+         starts it anew",
+        rewrite_command(key)
+    )
+}
+
 /// What to do where usage has no record of an account, so that nothing can be rewritten.
 pub(crate) const NO_RECORD: &str = "the next reading of its bridge makes one; until then \
-`hgl-ai coordinator override step TASK assign --account ACCOUNT` assigns one task";
+`hgl-ai coordinator override step TASK assign --account ACCOUNT --reason REASON` assigns one task";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{TEXT}")).into()

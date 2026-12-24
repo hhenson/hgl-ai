@@ -89,7 +89,8 @@ pub fn stale(r: &UsageRecord, now: Time) -> Option<Stale> {
 }
 
 /// Each window that keeps work off `r` at `now`, with its end. An `exhaustion` does so
-/// also where the window's own figure is lower.
+/// also where the window's own figure is lower, and ends at its reset. A full figure does so
+/// until a reading replaces it.
 fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
     let open = |resets_at: &str| parse_stamp(resets_at).is_none_or(|end| now < end);
     let noted = r.exhaustion.iter().filter(|e| open(&e.resets_at));
@@ -98,7 +99,10 @@ fn spent(r: &UsageRecord, now: Time) -> Vec<String> {
         .collect();
     for b in r.buckets.iter().filter(|b| b.used_pct >= 100.0) {
         let line = match &b.resets_at {
-            Some(end) if !open(end) => continue,
+            Some(end) if !open(end) => format!(
+                "{} {}: its reset {end} has passed, with no reading since",
+                b.scope, b.window
+            ),
             Some(end) => format!("{} {} until {end}", b.scope, b.window),
             None => format!("{} {}", b.scope, b.window),
         };

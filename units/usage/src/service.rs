@@ -378,7 +378,7 @@ impl UsageService {
                 }
             };
             let before_val = doc.value.clone();
-            let after = store::rewrite_start(hub, &target, &before_val)
+            let after = store::rewrite_start(hub, &target, &before_val, &buckets)
                 .await?
                 .and_then(|base| {
                     apply_rewrite(&base, &req.env.id, &buckets).map_err(|e| e.to_string())
@@ -585,7 +585,8 @@ impl UsageService {
 
                     // Another writer changed the target before our update ran: recompute
                     // against the current record and update the pending journal entry.
-                    let start = match store::rewrite_start(hub, &target, &doc.value).await {
+                    let start = match store::rewrite_start(hub, &target, &doc.value, &buckets).await
+                    {
                         Ok(start) => start,
                         Err(e)
                             if retry_hub
