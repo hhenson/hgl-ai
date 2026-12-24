@@ -361,7 +361,10 @@ back unchanged. The bridge checks the role again.
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
-| a worker | no | `req.forge.find`, `req.forge.write` |
+| a worker | no | `req.builder.log`, `req.tester.log`, `req.forge.find`, `req.forge.write` |
+
+The builder and the tester give a worker the logs of its own task alone (#4334).
+Its seat and task are on the request from the bridge.
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
@@ -409,8 +412,9 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this and `hgl-ai issues find` where the run has
-a relay. A reviewer names follow-ups in the receipt, and its prompt has neither.
+The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
+`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
+receipt, and its prompt has none of them.
 
 ## Instructions
 
