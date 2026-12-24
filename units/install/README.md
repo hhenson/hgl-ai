@@ -528,14 +528,14 @@ sha256 = "..."
 
 [github]
 app_id = 123456                     # of the release App
-key_file = "~/github-app.pem"       # the default, in the unit's login
+key_file = "github-app.pem"         # the default, in the home of the unit's login
 
 [forge]
 api_base = "https://forge.example/api/v1"
 owner = "OWNER"                     # the owner's user, whose repositories the list names
 user = "v3-release"                 # the default
 main = "main"                       # the default
-token_file = "~/forge.token"        # the default; this command makes it
+token_file = "forge.token"          # the default, there too; this command makes it
 service = "forgejo.service"         # the default
 # database: only where the forge's settings do not say it
 

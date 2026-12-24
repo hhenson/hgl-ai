@@ -24,10 +24,10 @@ fn main_branch() -> String {
     "main".into()
 }
 fn app_key() -> String {
-    "~/github-app.pem".into()
+    "github-app.pem".into()
 }
 fn forge_token() -> String {
-    "~/forge.token".into()
+    "forge.token".into()
 }
 
 #[derive(Deserialize)]
@@ -123,8 +123,16 @@ impl Plan {
     }
 
     fn files(&self, home: &str, url: String, list: PathBuf) -> Result<Files> {
-        let key_file = under(home, &self.github.key_file, "github.key_file")?;
-        let token_file = under(home, &self.forge.token_file, "forge.token_file")?;
+        // A name alone is of the login's home.
+        let file = |name: &str, what: &str| {
+            let path = match name.starts_with("~/") {
+                true => name.into(),
+                false => Path::new(home).join(name),
+            };
+            under(home, text(&path)?, what)
+        };
+        let key_file = file(&self.github.key_file, "github.key_file")?;
+        let token_file = file(&self.forge.token_file, "forge.token_file")?;
         let own = [
             crate::console::key_file(NAME),
             crate::console::HOST_FILE.into(),
@@ -709,7 +717,7 @@ mod tests {
                 |h| {
                     h.plan(|p| {
                         let forge = p["forge"].as_table_mut().unwrap();
-                        forge.insert("token_file".into(), "~/github-app.pem".into());
+                        forge.insert("token_file".into(), "github-app.pem".into());
                     })
                 },
                 "two files of their own",
