@@ -334,7 +334,17 @@ impl Notes for Lost {
 
 /// Play the event over a hub or inbox that goes away at one write.
 pub(super) async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
-    let mut d = service();
+    stopped_by(service(), p, ctx, m, point, after).await;
+}
+
+async fn stopped_by(
+    mut d: Dispatch,
+    p: &Player,
+    ctx: &Ctx,
+    m: &Message,
+    point: &str,
+    after: usize,
+) {
     // The hub in memory has no cut for a note.
     let lost = match point {
         "inbox" => Some(("note.sendback", false)),
@@ -738,3 +748,6 @@ mod order;
 
 #[path = "disputes.rs"]
 mod disputes;
+
+#[path = "unmergeable.rs"]
+mod unmergeable;
