@@ -1057,6 +1057,13 @@ impl Ways {
                  `hgl-ai bridge override` asks the bridge of the tree's host"
             ));
         }
+        // cmd.tree.set-branch.v1 takes a task's tree, or one of v2.
+        if ov.way == TREE_SET_BRANCH && key.contains('=') && key.split('=').count() != 3 {
+            return refused(format!(
+                "{key} has no branch to set: a main tree stands at `main`, and a test, debug \
+                 or gate tree at a commit. Name the task's tree, HOST=REPO=ISSUE"
+            ));
+        }
         if let Some(turn) = self.runs_in(key).await? {
             return refused(format!(
                 "turn {turn} runs in {key}: ask again after its end, or end it: {}",

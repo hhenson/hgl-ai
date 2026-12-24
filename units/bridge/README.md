@@ -344,7 +344,9 @@ without its group is one of these.
   is made from the request's, so it goes out once.
 - `tree remove` and `tree set-branch` run `hgl-ai tree` for at most `tree_limit_s`. A key of
   v2 (`<host>.<seat>.<repo>-<issue>[-review]`) runs `remove SEAT REPO ISSUE [--review]`, which
-  always saves the work; the record's `after` names the place (`salvage`).
+  always saves the work; the record's `after` names the place (`salvage`). `set-branch`
+  takes a task's tree alone: a main tree stands at `main`, a test, debug or gate tree at a
+  commit.
 - `turns` leaves out what is no end of the document's own seat and task: `left_out` in the record.
 
 ## Notes that wait
