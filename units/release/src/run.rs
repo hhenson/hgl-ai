@@ -217,9 +217,14 @@ pub fn version_of(value: &Value) -> Option<&str> {
     })
 }
 
-/// The id of a run, by its document as it is, where a request can name it.
+/// What a request names a run by that has no id to be named by, before the revision.
+const UNREAD: &str = "unread-";
+
+/// The id of a run, by its document as it is, where a request can name it. One that looks like
+/// a revision is not taken: such a name is always the revision's, so it is no other run's.
 pub fn id_of(value: &Value) -> Option<&str> {
-    value["id"].as_str().filter(|id| is_id(id))
+    let id = value["id"].as_str();
+    id.filter(|id| is_id(id) && !id.starts_with(UNREAD))
 }
 
 /// What a request names the run by, so that it acts on no other: its id. Where that cannot be
@@ -227,7 +232,7 @@ pub fn id_of(value: &Value) -> Option<&str> {
 pub fn handle(doc: &Doc) -> String {
     match id_of(&doc.value) {
         Some(id) => id.to_owned(),
-        None => format!("unread-{}", doc.revision),
+        None => format!("{UNREAD}{}", doc.revision),
     }
 }
 

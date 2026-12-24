@@ -8,7 +8,7 @@
 //! later stop. No other unit reads it. It stays, as the kit's own claim of the request does.
 
 use anyhow::Result;
-use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision, key_token};
+use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -85,17 +85,21 @@ impl Acted {
     /// Whether the run that it was for ended in another way than it asked for.
     fn missed(&self, act: Act<'_>, doc: &Doc) -> Option<String> {
         let repo = &self.repo;
+        let mut numbers = doc.value["abandoned"].as_array().into_iter().flatten();
+        let same = self.run == doc.value["id"];
         match (act, &doc.run) {
-            (Act::Abandon(version), Ok(run))
-                if !run.abandoned.iter().any(|a| a.version == version) =>
-            {
+            (Act::Again, _) if !same => Some(format!("the run of {repo} that it was for is over")),
+            // Its stop was never lifted.
+            (Act::Again, Ok(run)) if run.state.over() && self.stop == doc.value["stop"] => {
+                Some(over(repo, run))
+            }
+            (Act::Abandon(version), _) if !numbers.any(|n| n["version"] == version) => {
                 Some(format!(
                     "the run of {repo} that it was for is over, and {version} is not abandoned"
                 ))
             }
             (Act::Withdraw, Ok(run))
-                if self.run == run.id.as_str()
-                    && !matches!(run.state, State::Withdrawn | State::Abandoned) =>
+                if same && !matches!(run.state, State::Withdrawn | State::Abandoned) =>
             {
                 Some(over(repo, run))
             }
@@ -205,9 +209,9 @@ impl Preparer {
     pub async fn act(&self, asked: &Asked<'_>) -> Result<Started> {
         let _busy = self.busy.lock().await;
         let (hub, repo) = (self.hub.as_ref(), asked.repo);
-        let id = key_token(asked.id).map_err(anyhow::Error::msg)?;
         let mut record = Record {
-            key: format!("doc.release.acted.{id}"),
+            // An id is a part of a key as it is, as in the kit's own claim.
+            key: format!("doc.release.acted.{}", asked.id),
             revision: None,
         };
         let mut before = None;

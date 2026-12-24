@@ -636,40 +636,26 @@ fn landing_of<'a>(line: &'a [Landing], row: &str) -> Option<&'a Landing> {
 }
 
 impl Row {
-    /// What can be read of a row that as a whole cannot, but for its issue. A part is taken
-    /// whole or not at all: of receipts with one missing, an older one could count.
+    /// What can be read of a row that as a whole cannot, but for its issue. No receipt is kept,
+    /// nor the request that waits for one: while the row could not be read none was added, so a
+    /// later one with findings can be missing, and an older clean one would pass the landing.
     fn rest(raw: &Value) -> Self {
-        fn part<T: serde::de::DeserializeOwned>(raw: &Value, key: &str) -> Option<T> {
-            serde_json::from_value(raw[key].clone()).ok()
+        fn part<T: serde::de::DeserializeOwned>(raw: &Value) -> Option<T> {
+            serde_json::from_value(raw.clone()).ok()
         }
-        fn list<T: Default + serde::de::DeserializeOwned>(raw: &Value, key: &str) -> Option<T> {
-            match raw[key].is_null() {
-                true => Some(T::default()),
-                false => part(raw, key),
-            }
-        }
-        let mut row = Self {
-            landed: part(raw, "landed"),
-            filing: part(raw, "filing"),
-            closing: part(raw, "closing"),
+        Self {
+            landed: part(&raw["landed"]),
+            filing: part(&raw["filing"]),
+            closing: part(&raw["closing"]),
             ..Self::default()
-        };
-        let verdicts = list(raw, "verdicts");
-        let lost = verdicts.is_none();
-        row.verdicts = verdicts.unwrap_or_default();
-        // The request waits for a receipt or for an end that would be lost: then it is made anew.
-        if let (false, Some(decisions), Some(request)) =
-            (lost, list(raw, "decisions"), list(raw, "request"))
-        {
-            (row.decisions, row.request) = (decisions, request);
         }
-        row
     }
 }
 
-/// The issue that asks for the review of a landing whose row cannot be read, by what is left of
-/// `raw`, and by the document that sends the issue's events to the row. That one is then as the
-/// row is: it names the issue, or it is taken away.
+/// The issue that asks for the review of a landing whose row cannot be read, by the document
+/// that sends the issue's events to the row. What is left in the row, `raw`, only says which of
+/// several, and its commit and head: a receipt for any other task must not pass the landing.
+/// `None`: it is not known for sure, and another is filed. Those documents then are as the row.
 async fn issue_of(
     hub: &dyn Hub,
     repo: &str,
@@ -677,51 +663,35 @@ async fn issue_of(
     raw: &Value,
     (row, of): (&Row, Option<&Landing>),
 ) -> Result<Option<Asked>> {
-    let (mut own, mut others) = (BTreeMap::new(), BTreeSet::new());
-    let of_repo = asked_prefix(repo)?;
-    for name in hub.doc_keys(&of_repo).await? {
-        let Ok(issue) = name[of_repo.len()..].parse::<u64>() else {
-            continue;
-        };
-        let Some(doc) = hub.doc_get(&name).await? else {
-            continue;
-        };
-        match doc.value["row"].as_str() {
-            Some(row) if row != key => {
-                others.insert(issue);
-            }
-            Some(_) => {
-                own.insert(issue, (name, doc.revision));
-            }
-            None => {}
+    let mut own = Vec::new();
+    let prefix = asked_prefix(repo)?;
+    for name in hub.doc_keys(&prefix).await? {
+        if let Ok(issue) = name[prefix.len()..].parse::<u64>()
+            && let Some(doc) = hub.doc_get(&name).await?
+            && doc.value["row"] == key
+        {
+            own.push((issue, name, doc.revision));
         }
     }
-    // One that belongs to another landing is no word of this one.
-    let said = raw["issue"].as_u64().filter(|n| !others.contains(n));
-    let issue = said.or_else(|| own.keys().next_back().copied());
-    let commit = |value: &Value| value.as_str().filter(|c| is_head(c)).map(str::to_owned);
-    let landed = row.landed.as_ref();
-    let at = commit(&raw["commit"])
-        .or_else(|| landed.map(|landed| landed.commit.clone()))
-        .or_else(|| row.filing.as_ref().map(|filing| filing.commit.clone()))
-        .or_else(|| of.map(|landing| landing.commit.clone()));
-    let asked = issue.zip(at).map(|(issue, at)| Asked {
-        head: commit(&raw["head"])
-            .or_else(|| Some(landed.filter(|l| l.commit == at)?.head.clone()))
-            .or_else(|| of.filter(|landing| landing.commit == at)?.second.clone()),
-        commit: at,
-        issue,
+    let said = serde_json::from_value::<Asked>(raw.clone()).ok();
+    let said = said.filter(|said| own.iter().any(|(issue, ..)| *issue == said.issue));
+    let asked = said.or_else(|| {
+        let [(issue, ..)] = own[..] else { return None };
+        let landed = row.landed.as_ref();
+        let filing = row.filing.as_ref().map(|filing| &filing.commit);
+        let commit = landed.map(|landed| &landed.commit).or(filing);
+        let commit = commit.or(of.map(|landing| &landing.commit))?;
+        let second = of.filter(|landing| landing.commit == *commit);
+        let second = second.and_then(|landing| landing.second.as_ref());
+        Some(Asked {
+            commit: commit.clone(),
+            issue,
+            head: landed.map(|landed| &landed.head).or(second).cloned(),
+        })
     });
     let kept = asked.as_ref().map(|asked| asked.issue);
-    if let Some(issue) = kept.filter(|issue| !own.contains_key(issue)) {
-        let (name, to) = (asked_key(repo, issue)?, json!({ "row": key }));
-        match hub.doc_get(&name).await? {
-            None => hub.doc_create(&name, to).await?,
-            Some(doc) => hub.doc_update(&name, to, doc.revision).await?,
-        };
-    }
-    for (_, (name, revision)) in own.into_iter().filter(|(issue, _)| Some(*issue) != kept) {
-        hub.doc_delete(&name, revision).await?;
+    for (_, name, revision) in own.iter().filter(|(issue, ..)| Some(*issue) != kept) {
+        hub.doc_delete(name, *revision).await?;
     }
     Ok(asked)
 }
