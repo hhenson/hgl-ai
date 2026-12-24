@@ -325,7 +325,7 @@ async fn a_merge_that_waits_shows_beside_a_push_that_is_not_settled() -> Result<
 /// hgl-ai#4366: a merge that waits does not hide why an ask does.
 #[tokio::test]
 async fn the_trouble_of_an_ask_shows_beside_a_merge_that_waits() -> Result<()> {
-    let (fleet, hub, idle) = Fleet::watched(Work::Once("hub unreachable at x: y")).await?;
+    let (fleet, _hub, idle) = Fleet::watched(Work::Once("hub unreachable at x: y")).await?;
     fleet.publish(&fleet.facts().await?).await?;
     astray(&fleet).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
