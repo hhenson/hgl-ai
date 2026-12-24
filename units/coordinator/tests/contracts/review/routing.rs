@@ -1239,6 +1239,9 @@ mod landing;
 #[path = "routing/unserved.rs"]
 mod unserved;
 
+#[path = "routing/question.rs"]
+mod question;
+
 #[path = "routing/report.rs"]
 mod report;
 

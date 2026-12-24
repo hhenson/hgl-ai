@@ -62,6 +62,7 @@ mod execution {
     use super::*;
     use crate::integration::git;
     mod planned;
+    mod rules;
     mod sdk;
     mod target;
 

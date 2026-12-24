@@ -13,6 +13,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_release::{
     List, command, figures::Live, prepare::Preparer, run::Run, service, sources::Absent,
+    sync::Syncer,
 };
 use serde_json::Value;
 
@@ -52,8 +53,10 @@ async fn the_service() {
         let none = || Arc::new(Absent("the player has no forge"));
         let list = Arc::new(List::own().unwrap());
         let figures = Arc::new(Live::new(None));
+        let synced = Arc::new(Live::new(None));
+        let syncer = Syncer::new(hub.clone(), list.clone(), synced, none(), none());
         let preparer = Preparer::new(hub.clone(), list, figures, none(), none());
-        service::start(hub, preparer)
+        service::start(hub, preparer, syncer)
     })
     .await
     .assert_clean();

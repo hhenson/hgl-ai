@@ -19,8 +19,8 @@ The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
-the message of what a wait ended names the value. All but `merge_main`
-are durations.
+the message of what a wait ended names the value. All are durations but
+`merge_main` and the numbers of `bundle_*`, which triage's prompt shows.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -34,6 +34,10 @@ are durations.
 | `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
 | `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
+| `bundle_passes` | `1` | 1 to 24 | how often a day triage goes through a repository's open issues for bundles, first in the morning |
+| `bundle_new_issues` | `10` | 1 to 1000 | how many new open issues in a repository start a pass in between |
+| `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
+| `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -240,6 +244,22 @@ works after the answer, where `--outcome` marks what came of it. A thread's
 ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
 in every text.
 
+While a question on the worker's own task is open, no Ready goes out (#4504):
+
+| What | Then |
+| --- | --- |
+| `note send --kind ready` | refused; the reason names the question |
+| a Ready sent earlier in the turn that asks | dropped, and `ask` says so |
+| a Ready that the journal kept for a build | not sent: the turn goes to the model |
+| the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message |
+
+The owner's `note.answer` lifts it, and so does `ask withdraw`. The worker then
+sends the Ready again. A question is of the task where `--issue` names the
+task's issue or its pull request, or no issue at all. Any other holds nothing.
+The handoff lists open questions by ID alone, so the journal keeps the issue
+of each question for another one, and the pull request that a note named. A
+question whose issue the journal does not have holds the Ready.
+
 A reviewer and an architect at a sign-off are refused. Their turns never get
 the answer.
 
@@ -287,6 +307,12 @@ The prompts of a review and a sign-off have none of this.
 After a send-back that can hold a reviewer's findings, the prompt also says
 how to dispute one (#3108): a Ready whose body names the finding and says why,
 once for each head.
+
+Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
+`docs/roles.md` at `766572612`. `relay::commands` gives it to the role triage
+with the figures in force. Nothing uses it yet: roles refuses a triage turn,
+as it does a controller's, no unit starts one on a schedule or by a count of
+new issues, and a turn cannot write to the forge.
 
 ## Replies
 

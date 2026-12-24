@@ -11,6 +11,7 @@ use std::{
 use chrono::Duration;
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, UtcClock,
+    hub::memory::MemoryHub,
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
@@ -20,8 +21,10 @@ use hgl_ai_release::{
     List,
     figures::Live,
     forge::{Fleet, Settings},
-    git::{Copy, Remote},
-    sources::{Forge, Pin},
+    git::{Copies, Remote, Shelf},
+    github::{Client, http::Http},
+    sources::{Forge, Pin, Wrong},
+    sync::Syncer,
 };
 use serde_json::{Value, json};
 
@@ -146,16 +149,35 @@ async fn live_service_and_commands() {
     let refused = prepare();
     assert!(refused.contains("[release.public]"), "{refused}");
 
+    // Nor does it sync what the host file does not name.
+    let sync = |repo: &str| run(&["release", "sync", repo, "--wait", "2m"], &called);
+    let asked = sync("hgl_spec");
+    let refused = String::from_utf8(asked.stderr).unwrap();
+    assert!(refused.contains("does not sync hgl_spec"), "{refused}");
+    let text = fs::read_to_string(&served).unwrap();
+    let serves = "[release.sync]\nserves = [\"hgl_spec\"]\n";
+    fs::write(&served, format!("{text}{serves}")).unwrap();
+    let asked = sync("hgl_spec");
+    assert!(asked.status.success(), "{asked:?}");
+
     let path = "release/doc.release.run.v1.examples/ok/stopped.json";
     let stopped: Value = serde_json::from_str(&CONTRACTS[path]).unwrap();
     let unit = live.connect("release", Arc::new(UtcClock)).await.unwrap();
     unit.doc_create("doc.release.run.hgraph", stopped)
         .await
         .unwrap();
-    let status = run(&["release", "status"], &called);
+    let status = run(&["release", "status", "--wait", "2m"], &called);
     assert!(status.status.success(), "{status:?}");
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(text.contains("    hgl-ai release again hgraph\n"), "{text}");
+    // How the sync stands is the service's word. There is no forge here to sync from.
+    let spec = text.split("hgl_spec: only synced\n").nth(1).unwrap();
+    assert!(spec.starts_with("  sync: "), "{text}");
+    assert!(!spec.contains("How the sync stands is not known"), "{text}");
+    assert!(
+        text.contains("\nhgl_core: only synced\n  sync: not synced: "),
+        "{text}"
+    );
 }
 
 /// The unit's copy of a repository, by real Git from a server that wants the token.
@@ -181,6 +203,7 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
     let token = dir.path().join("token");
     fs::write(&token, format!("{TOKEN}\n")).unwrap();
     let copies = dir.path().join("copies");
+    let shelf = Shelf::new(copies.clone());
     let list = Arc::new(List::own().unwrap());
     let fleet = |token: &PathBuf| {
         let settings = Settings {
@@ -190,7 +213,7 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
             token_file: token.to_str().unwrap().into(),
         };
         let figures = Arc::new(Live::new(None));
-        Fleet::new(settings, copies.clone(), figures, list.clone()).unwrap()
+        Fleet::new(settings, shelf.clone(), figures, list.clone()).unwrap()
     };
     let forge = fleet(&token);
     let seen = forge.look("hgraph").await.unwrap();
@@ -267,8 +290,8 @@ async fn v2_a_push_moves_a_ref_only_from_where_it_was_seen() {
         authorization: None,
         main: "main".into(),
     };
-    let wait = std::time::Duration::from_secs(60);
-    let copy = Copy::at(dir.path().join("copy.git"), wait);
+    let shelf = Shelf::new(dir.path().join("copies"));
+    let copy = shelf.copy("lib", Duration::minutes(1));
     copy.fetch(&remote).await.unwrap();
     let name = "refs/heads/b";
     let push = |to: &str, from: &str| {
@@ -294,6 +317,182 @@ async fn v2_a_push_moves_a_ref_only_from_where_it_was_seen() {
     copy.push(&remote, tag, &next, None).await.unwrap();
     assert!(copy.push(&remote, tag, &seen, None).await.is_err());
     assert_eq!(git(&["rev-parse", tag]), next);
+}
+
+/// A forge, a GitHub and the unit's sync of `repo` between them, by real Git over HTTP.
+struct Sides {
+    dir: OwnedDir,
+    web: Web,
+    forge: web::Repo,
+    hub: pages::Pages,
+    _key: key::File,
+    syncer: Syncer,
+    fleet: Arc<Fleet>,
+}
+
+impl Sides {
+    /// Both have one commit, which is `main` on each.
+    fn new(repo: &str) -> Self {
+        let dir = OwnedDir::new("release-sync").unwrap();
+        let web = Web::start(dir.path());
+        let forge = web.repository("some", repo);
+        forge.commit(&[("FILE", "0\n")], "First");
+        web.publish(&forge);
+        let hub = pages::Pages::start(dir.path(), repo);
+        let served = dir.path().join(format!("served/some/{repo}.git"));
+        hub.git(&["fetch", "--quiet", served.to_str().unwrap(), "+main:main"]);
+
+        let key = key::File::new(0o600);
+        let host = dir.path().join("host.toml");
+        let text = format!(
+            "[release.sync]\nserves = [{repo:?}]\ncommitter = \"A Name <a@example.invalid>\"\n\
+             [release.github]\napp_id = 7\nkey_file = {:?}\n\
+             [release.public]\nowner = \"some\"\napi_base = \"{}\"\nweb_base = \"{}\"\n",
+            key.path(),
+            hub.api(),
+            hub.web(),
+        );
+        fs::write(&host, text).unwrap();
+        let token = dir.path().join("token");
+        fs::write(&token, TOKEN).unwrap();
+        let settings = Settings {
+            api_base: format!("{}/api/v1", web.address()),
+            owner: "some".into(),
+            main: "main".into(),
+            token_file: token.to_str().unwrap().into(),
+        };
+        let list = Arc::new(List::own().unwrap());
+        let shelf = Shelf::new(dir.path().join("copies"));
+        let figures = Arc::new(Live::new(None));
+        let fleet = Fleet::new(settings, shelf.clone(), figures, list.clone()).unwrap();
+        let fleet = Arc::new(fleet);
+        let public = Arc::new(Live::new(Some(host.clone())));
+        let git = Arc::new(Copies::new(shelf, public.clone(), list.clone()));
+        let http = Arc::new(Http::new().unwrap());
+        let client = Client::new(public, list.clone(), http, git, Arc::new(UtcClock));
+        let bus = Arc::new(MemoryHub::new(Arc::new(UtcClock)).connect("release"));
+        let live = Arc::new(Live::new(Some(host)));
+        let syncer = Syncer::new(bus, list, live, fleet.clone(), Arc::new(client));
+        Self {
+            dir,
+            web,
+            forge,
+            hub,
+            _key: key,
+            syncer,
+            fleet,
+        }
+    }
+
+    fn land(&self, text: &str) -> String {
+        let commit = self.forge.commit(&[("FILE", text)], "Next");
+        self.web.publish(&self.forge);
+        commit
+    }
+
+    /// One try, and what `health` says of it.
+    async fn sync(&self) -> String {
+        self.syncer.ask_all();
+        self.syncer.pass().await;
+        self.syncer.checks().swap_remove(1).detail
+    }
+
+    fn main(&self) -> String {
+        self.hub.git(&["rev-parse", "main"])
+    }
+}
+
+#[tokio::test]
+async fn real_git_brings_github_up_by_one_commit_and_pushes_nothing_over() {
+    let sides = Sides::new("hgraph");
+    let hub = &sides.hub;
+    let same_tree = |commit: &str| {
+        hub.git(&["rev-parse", "main^{tree}"])
+            == hub.git(&["rev-parse", &format!("{commit}^{{tree}}")])
+    };
+    let first = sides.main();
+    let main = sides.land("1\n");
+    let said = sides.sync().await;
+    assert!(said.starts_with("in sync with"), "{said}");
+    let parents = |of: &str| hub.git(&["log", "-1", "--format=%P", of]);
+    assert_eq!(parents("main"), format!("{first} {main}"));
+    assert!(same_tree(&main));
+    let who = hub.git(&["log", "-1", "--format=%an <%ae> %cn: %s", "main"]);
+    assert_eq!(
+        who,
+        "A Name <a@example.invalid> A Name: Sync from the forge"
+    );
+
+    // GitHub's tags are not the forge's, and its refs stay when the forge is read again.
+    hub.git(&["tag", "9.9.9", "main"]);
+    let second = sides.main();
+    let main = sides.land("2\n");
+    // A fetch of GitHub's that was cut off left a lock: the copy is made anew, and then
+    // lacks the forge's side until the next try.
+    let copy = sides.dir.path().join("copies/hgraph.git");
+    fs::write(copy.join("refs/github/main.lock"), "").unwrap();
+    let said = sides.sync().await;
+    assert!(said.starts_with("not synced"), "{said}");
+    assert_eq!(sides.main(), second);
+    // Who read the forge before that is not told that the commit has no such file, which
+    // would stop a run for good: it is an error to try again, after the next look.
+    let file = [(&*main, "FILE")];
+    let gone = sides.fleet.texts("hgraph", &file).await.unwrap_err();
+    assert!(!gone.is::<Wrong>(), "{gone}");
+    assert!(gone.to_string().contains("lacks a commit"), "{gone}");
+    sides.fleet.look("hgraph").await.unwrap();
+    let text = sides.fleet.texts("hgraph", &file).await.unwrap();
+    assert_eq!(text, [Some("2\n".into())]);
+    let said = sides.sync().await;
+    assert!(said.starts_with("in sync with"), "{said}");
+    assert_eq!(parents("main"), format!("{second} {main}"));
+    assert!(same_tree(&main));
+    assert!(sides.fleet.look("hgraph").await.unwrap().tags.is_empty());
+    let held = web::git(
+        &copy,
+        &["for-each-ref", "--format=%(refname)", "refs/github"],
+    );
+    assert_eq!(held, "refs/github/main");
+
+    // Somebody pushed to GitHub.
+    let tree = hub.git(&["rev-parse", "main^{tree}"]);
+    let own = ["commit-tree", &tree, "-p", "main", "-m", "By hand"];
+    let own = hub.git(&own);
+    hub.git(&["update-ref", "refs/heads/main", &own]);
+    sides.land("3\n");
+    let said = sides.sync().await;
+    assert!(said.contains(&own), "{said}");
+    assert_eq!(sides.main(), own);
+}
+
+#[tokio::test]
+async fn real_git_moves_the_taps_main_on_the_forge_forward_only() {
+    let sides = Sides::new("homebrew-hgraph");
+    let hub = &sides.hub;
+    let next = |text: &str| {
+        let tree = hub.git(&["rev-parse", "main^{tree}"]);
+        let made = hub.git(&["commit-tree", &tree, "-p", "main", "-m", text]);
+        hub.git(&["update-ref", "refs/heads/main", &made]);
+        made
+    };
+    let forge = async || sides.fleet.look("homebrew-hgraph").await.unwrap().main;
+    next("One");
+    let two = next("Two");
+    let said = sides.sync().await;
+    assert!(said.starts_with(&format!("in sync with {two}")), "{said}");
+    assert_eq!((forge().await, sides.main()), (two.clone(), two));
+
+    // The forge's went its own way: neither side moves.
+    let own = sides.land("own\n");
+    let three = next("Three");
+    let said = sides.sync().await;
+    assert!(said.contains("The forge's main holds"), "{said}");
+    assert_eq!((forge().await, sides.main()), (own, three));
+    // Of any other repository the unit moves no `main` on the forge.
+    let at = sides.main();
+    let refused = sides.fleet.push_main("hgraph", &at, &at);
+    let refused = refused.await.unwrap_err().to_string();
+    assert!(refused.contains("does not follow GitHub"), "{refused}");
 }
 
 /// The whole proof by the real program, over HTTP and real Git, on a GitHub on the loopback

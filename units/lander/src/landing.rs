@@ -297,11 +297,7 @@ impl Remotes {
         self.require(primary).await?;
         let current = self.bound(mark).await?;
         let new_mark = self.advance_from(primary, &current).await?;
-        let landed = self.on_primary(staged).await?;
-        if landed {
-            self.advance_mirror(&staged.merge).await?;
-        }
-        Ok((new_mark, landed))
+        Ok((new_mark, self.on_primary(staged).await?))
     }
 
     pub(crate) async fn matches_merge(
@@ -337,6 +333,25 @@ impl Remotes {
         }
         self.verify_merge(staged).await?;
         Ok(true)
+    }
+
+    /// Bring `main` of the second host up to a merge that landed on `primary`. Nothing
+    /// waits for it: that landing is stated by then. Where the forge has another identity
+    /// or another `main` since, there is nothing to bring, and the next landing does it.
+    pub async fn mirror_main(&self, merge: &str, primary: &str) -> Result<()> {
+        ensure!(full_head(merge), "invalid merge commit");
+        if self.identity().await? != primary {
+            return Ok(());
+        }
+        let main = self
+            .ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")?;
+        if !self.ws.is_ancestor(merge, &main).await? {
+            return Ok(());
+        }
+        self.advance_mirror(merge).await
     }
 
     async fn advance_mirror(&self, merge: &str) -> Result<()> {

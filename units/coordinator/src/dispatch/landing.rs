@@ -209,6 +209,11 @@ impl Land {
                     }
                 }
             }
+            // An ask that a refusal ended was not in the queue any more.
+            What::SetAside(_) if own && self.open() => {
+                self.state = Standing::Dropped;
+                self.entry = a.request.clone();
+            }
             What::Dropped(_)
                 if own && !matches!(self.state, Standing::Landed(_) | Standing::Closed(_)) =>
             {
@@ -530,10 +535,24 @@ impl routing::Routing {
     /// Whether this request of the operator is the step's, or is to become the
     /// next one's.
     pub(super) fn lands_by(&self, request: &str) -> bool {
+        let pass = self.pass.as_ref();
+        if pass.is_some_and(|p| p.land && p.asked.request == request) {
+            return true;
+        }
         self.land.as_ref().is_some_and(|l| {
             let by = [&l.asked, &l.wanted];
             by.into_iter().flatten().any(|a| a.request == request)
         })
+    }
+
+    /// Whether a landing of this visit that the operator asked for has yet to
+    /// reach the lander.
+    pub(super) fn lands_by_step(&self, now: Option<&Visit>) -> bool {
+        let step = self.step(now);
+        let asking = |l: &Land| matches!(l.state, Standing::Asking);
+        let pass = self.pass.as_ref().zip(now);
+        pass.is_some_and(|(p, now)| p.land && p.covers(now) && step.is_none_or(asking))
+            || step.is_some_and(|l| l.wanted.is_some() || (l.asked.is_some() && asking(l)))
     }
 
     /// Let the operator's word renew the step of this visit, or say what
@@ -543,8 +562,27 @@ impl routing::Routing {
         now: &Visit,
         dropped: bool,
         asked: AskedBy,
+        held: bool,
     ) -> Result<(), &'static str> {
         let land = self.land.as_mut().filter(|l| l.covers(now));
+        // A question to the owner keeps the first ask back, and each new try of
+        // one that has no answer.
+        let back = land
+            .as_ref()
+            .is_none_or(|l| matches!(l.state, Standing::Asking));
+        if held && back {
+            if dropped {
+                return Err("the operator dropped this head: it waits for a new one");
+            }
+            self.pass = Some(Box::new(routing::Pass {
+                asked,
+                land: true,
+                pr: now.pr,
+                head: now.head.clone(),
+                why: None,
+            }));
+            return Ok(());
+        }
         let Some(land) = land else {
             return Err(
                 "no landing was asked for at this head yet: it goes out by itself once \
@@ -570,7 +608,12 @@ impl routing::Routing {
     }
 
     /// Take back a request that made no step. True if it was open still.
-    pub(super) fn unwanted(&mut self, request: &str) -> bool {
+    pub(super) fn unwanted(&mut self, request: &str, now: Option<&Visit>) -> bool {
+        let begun = self.step(now).is_some();
+        let pass = |p: &mut Box<routing::Pass>| p.land && p.asked.request == request;
+        if !begun && self.pass.take_if(pass).is_some() {
+            return true;
+        }
         let land = self.land.as_mut();
         land.is_some_and(|l| l.wanted.take_if(|a| a.request == request).is_some())
     }
@@ -625,13 +668,20 @@ impl Dispatch {
         };
         // The answer to the entry can have come before the step knew it.
         let mut changed = false;
-        if let (Standing::Queued, Some(entry)) = (&land.state, &land.entry)
+        let drops = row.refusals.drops(now, issue);
+        if let Some(entry) = &land.entry
+            && match land.state {
+                Standing::Queued => true,
+                // Set aside, and then its refusal came: that is what ended it.
+                // A plain drop holds, whatever comes after it.
+                Standing::Dropped => drops.is_empty() && row.refusals.only_set_aside(entry),
+                _ => false,
+            }
             && let Some(r) = row.refusals.ended(now, entry)
         {
             land.end(r);
             changed = true;
         }
-        let drops = row.refusals.drops(now, issue);
         match listed {
             Some(e) if e.live(&row.refusals, now, &drops) => {
                 if land.other(&e.request) {
@@ -705,7 +755,11 @@ impl Dispatch {
                 },
                 _ => Unrun::default(),
             },
-            asked: same.and_then(|l| l.wanted.clone()),
+            asked: same.and_then(|l| l.wanted.clone()).or_else(|| {
+                let pass = row.routing.pass.as_ref();
+                let pass = pass.filter(|p| p.land && p.covers(&now));
+                pass.map(|p| p.asked.clone())
+            }),
             wanted: None,
             state: Standing::Asking,
         }))
@@ -736,6 +790,8 @@ impl Dispatch {
         {
             let mut found = self.begin(hub, &j.row, (trigger, rev), ask, None).await?;
             found.end(last);
+            // The operator's word renews it at once.
+            found.wanted = found.asked.take();
             fresh = true;
             same = Some(found);
         }
@@ -753,6 +809,10 @@ impl Dispatch {
         let drops = j.row.refusals.drops(&now, task.issue);
         if land.dropped_by(&drops, entry.as_ref()) {
             land.state = Standing::Dropped;
+            // A refusal of that entry can still follow its set-aside.
+            if land.entry.as_ref().is_none_or(|e| !drops.contains(e)) {
+                land.entry = drops.first().cloned();
+            }
             put(hub, j, &land, rev).await?;
             self.show_drop(hub, &j.row).await?;
             return Ok(Asked::Settled);

@@ -5,13 +5,14 @@ use hgl_ai_lander::{
     overrides,
     queue::{PendingLandAsk, read_pending},
     service::{Hosts, Lander},
-    settings::Live,
+    settings::{Figures, Live, seconds},
 };
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
 struct Settings {
     hub: settings::HubSettings,
+    figures: Option<toml::Value>,
 }
 
 struct Land;
@@ -55,6 +56,10 @@ impl command::Command for Land {
             _ => bail!("expected land pending, override or serve"),
         };
         let cfg: Settings = settings::load_from(&ctx.host_file()?, self.unit())?;
+        let (figures, bad) = Figures::of_command(cfg.figures);
+        if let Some(why) = bad.filter(|_| !serve) {
+            tracing::warn!(%why, "invalid figures, the defaults are in force for this command");
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -72,9 +77,10 @@ impl command::Command for Land {
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 }
                 if let Some(draft) = request {
-                    return overrides::send(&hub, draft).await;
+                    let wait = seconds(figures.override_request_seconds);
+                    return overrides::send(&hub, draft, wait).await;
                 }
-                let asks = read_pending(&hub, repo).await?;
+                let asks = read_pending(&hub, repo, figures.overdue_seconds).await?;
                 let text = if asks.is_empty() {
                     "No open Land asks.".into()
                 } else {

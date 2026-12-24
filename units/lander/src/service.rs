@@ -2,13 +2,14 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    attempt::NoAnswer,
     builds::{Change, is_service},
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
     follow,
     git::{GitWorkspace, full_head},
-    history::{History, Remade, View, is_fact},
+    history::{History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{Asked, Gate, GateUnit, Journal, Saved, Stuck, Works, left},
     landing::{MAIN, Remotes, Staged, pull_ref},
@@ -106,6 +107,10 @@ struct Lane {
     stuck: Option<String>,
     /// Who brought the owner's word for an ask, and its thread.
     words: BTreeMap<String, String>,
+    /// The landed merge that the second host is still to have on `main`, with the forge's
+    /// identity, and the last one that it has.
+    owed: Option<(String, String)>,
+    mirrored: Option<String>,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -122,6 +127,8 @@ impl Lane {
             unproven: BTreeMap::new(),
             stuck: None,
             words: BTreeMap::new(),
+            owed: None,
+            mirrored: None,
             served: false,
         }
     }
@@ -195,7 +202,8 @@ pub struct Lander {
     mended: Mended,
     /// The leases held, each with its length in seconds.
     leases: std::sync::Mutex<BTreeMap<String, u32>>,
-    /// The newest EVT place that this run knows of.
+    /// The newest EVT place that this run knows of: of an own event, or of the
+    /// tail that each attempt reads.
     tail: AtomicU64,
     /// The overrides that were allowed and wait for the journal.
     waiting: std::sync::Mutex<BTreeSet<String>>,
@@ -474,7 +482,7 @@ impl Lander {
             leases.insert(repo.into(), figures.lease_seconds);
         }
         let journal = slot.journal.as_mut().expect("journal");
-        journal.count_first(figures.attempts_counted);
+        journal.count_first(figures.attempts_counted, figures.attempts_reason_chars);
         Ok(journal)
     }
 
@@ -944,7 +952,7 @@ impl Lander {
         }
         let mut trouble = None;
         lane.stuck = None;
-        let (asks, refusing) = {
+        let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
                 // A changed lease length needs another lease.
@@ -1004,7 +1012,8 @@ impl Lander {
                     // It can take long. A head pushed meanwhile is noted all the
                     // same, or its evidence would not count afterwards.
                     if waits
-                        && let Err(unseen) = self.see(&mut lane.visits, &lane.repo, remotes).await
+                        && let Err(unseen) =
+                            self.see(&mut lane.visits, &lane.repo, remotes, &asks).await
                     {
                         let why = redact(&format!("{unseen:#}"));
                         tracing::warn!(repo = lane.repo, %why, "visits not known");
@@ -1045,8 +1054,23 @@ impl Lander {
                     }
                 }
             }
-            (asks, refusing)
+            let stated = slot.journal.as_ref().and_then(Journal::stated);
+            (asks, refusing, stated)
         };
+        // The landing is stated by now, and a drop can be taken meanwhile.
+        if let Some(done) = stated.filter(|(merge, _)| lane.mirrored.as_ref() != Some(merge)) {
+            lane.owed = Some(done);
+        }
+        let mut behind = None;
+        if let Some((merge, primary)) = lane.owed.clone() {
+            let brought = remotes.mirror_main(&merge, &primary).await;
+            match brought {
+                Ok(()) => (lane.owed, lane.mirrored) = (None, Some(merge)),
+                Err(e) => {
+                    behind = Some(format!("the second host lacks the last landing: {e:#}"));
+                }
+            }
+        }
         let open = asks.iter().map(|(ask, _)| ask).chain(&refusing);
         let open: BTreeSet<_> = open.map(|a| a.request.clone()).collect();
         let open = |request: &String| open.contains(request);
@@ -1054,7 +1078,7 @@ impl Lander {
         lane.unproven.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
         // As soon as a head is known: evidence counts only from here on.
-        let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
+        let unseen = self.see(&mut lane.visits, &lane.repo, remotes, &asks).await;
         // Before any landing of this round, so that the events keep the order of `main`.
         let (more, unrecorded) = match self.by_hand(&lane.repo, remotes, &file).await {
             Ok(more) => (more, None),
@@ -1075,6 +1099,7 @@ impl Lander {
             }
         }
         let trouble = trouble.or(unseen.err().map(|e| format!("{e:#}")));
+        let trouble = trouble.or(behind);
         // It can stay for long, so it stands beside the trouble of an ask and hides none.
         let trouble = match (trouble, unrecorded) {
             (Some(why), Some(merge)) => Some(beside(&why, &merge)),
@@ -1125,8 +1150,15 @@ impl Lander {
     }
 
     /// Ask the receiver for the visit of each head that Forge has told of
-    /// since the last look.
-    async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
+    /// since the last look. One that it refuses to answer about, until the pull
+    /// request changes, is trouble only if one of `asks` names it.
+    async fn see(
+        &self,
+        seen: &mut Option<Visits>,
+        repo: &str,
+        remotes: &Remotes,
+        asks: &[(LandAsk, (usize, usize))],
+    ) -> Result<()> {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, through) = {
             let mut history = self.history.lock().await;
@@ -1138,16 +1170,34 @@ impl Lander {
             return Err(e);
         }
         let evt = known.evt().await?;
-        let mut unseen = Ok(());
+        let (mut unseen, mut unanswered) = (Ok(()), Ok(()));
         let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
         for (pr, told) in open {
-            if self.visits(seen, repo).await?.knows(pr, told, &evt) {
+            let known = self.visits(seen, repo).await?;
+            if known.knows(pr, told, &evt) {
                 continue;
             }
-            if let Err(e) = self.asked(seen, repo, remotes, (pr, &[]), told).await {
+            if !known.refused(pr, told, &evt) {
+                let asked = self.asked(seen, repo, remotes, (pr, &[]), told).await;
+                let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
                 remotes.identity().await?;
-                unseen = Err(e.context(format!("the visit of #{pr} is not known")));
+                let refusal = e.downcast_ref::<NoAnswer>().filter(|no| no.lasts(pr));
+                let Some(NoAnswer(said)) = refusal else {
+                    unseen = Err(e.context(format!("the visit of #{pr} is not known")));
+                    continue;
+                };
+                let said = cut(said, LINE);
+                tracing::warn!(repo, pr, %said, "the receiver does not answer about it");
+                if let Err(e) = self.visits(seen, repo).await?.refuse(pr, told, &evt).await {
+                    *seen = None;
+                    return Err(e);
+                }
+            }
+            if asks.iter().any(|(ask, _)| ask.pr == pr) {
+                unanswered = Err(anyhow::anyhow!(
+                    "the visit of #{pr} is not known: the forge's receiver does not answer about it"
+                ));
             }
         }
         unseen?;
@@ -1155,7 +1205,7 @@ impl Lander {
             *seen = None;
             return Err(e);
         }
-        Ok(())
+        unanswered
     }
 
     async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {
@@ -1764,6 +1814,42 @@ impl Lander {
             },
             held: &held,
         };
+        // The forge can take long to answer, so a drop finds the slot free meanwhile. The
+        // lease is kept, and all that can have changed is looked at again below.
+        let proving = {
+            let mut slot = r.slot.lock().await;
+            if !slot.fenced {
+                return Ok(Next::Again);
+            }
+            let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
+            if !journal.queue().asks().contains(ask) {
+                return Ok(Next::Again);
+            }
+            match journal.proving(remotes, &gate, &staged).await {
+                Err(e) if lease_lost(&e) => {
+                    self.let_go(&ask.repo, &mut slot).await;
+                    return Err(e);
+                }
+                proving => proving,
+            }
+        };
+        let proof = match proving {
+            Ok(proving) => proving.wait(&gate).await,
+            Err(e) => {
+                // The next round looks first whether the last attempt lets one start.
+                lane.mark = None;
+                Err(e)
+            }
+        };
+        let proof = match proof {
+            Ok(proof) => proof,
+            Err(e) => {
+                if !self.still(r, s, ask).await? {
+                    return Ok(Next::Again);
+                }
+                return self.missed(lane, ask, &mut judged, place, e, false).await;
+            }
+        };
         let mut slot = r.slot.lock().await;
         if !slot.fenced {
             return Ok(Next::Again);
@@ -1794,7 +1880,7 @@ impl Lander {
         let read = || last.get();
         *r.heard.lock().expect("heard") = Some(Vec::new());
         let sent = journal
-            .dispatch(remotes, staged, mark, &gate, tail, read)
+            .dispatch(remotes, staged, mark, &gate, &proof, tail, read)
             .await;
         *r.heard.lock().expect("heard") = None;
         let proven = reads.get() > 1;
@@ -1817,41 +1903,54 @@ impl Lander {
             .iter()
             .any(|a| a.request == ask.request)
         {
-            // The next attempt needs a proof of its own.
             let e = sent.err();
             let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
-            lane.stuck = e.downcast_ref::<Stuck>().map(Stuck::to_string);
-            let why = match e.downcast_ref::<Unmet>() {
-                Some(unmet) if !proven && unmet.is_on(1) => {
-                    lane.unproven.insert(ask.request.clone(), unmet.to_string());
-                    unmet.to_string()
-                }
-                unmet => {
-                    lane.unproven.remove(&ask.request);
-                    match unmet {
-                        // The next look shows it on its own line.
-                        Some(_) => UNPROVEN.into(),
-                        // Its command has to stay whole.
-                        None => match &lane.stuck {
-                            Some(stuck) => stuck.clone(),
-                            None => format!("the last attempt did not land: {e:#}"),
-                        },
-                    }
-                }
-            };
-            // What the forge showed for this attempt alone, such as a hold.
-            if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
-                judged.standing.replace(7, unmet.clone().into());
-            }
-            judged.standing.gone |= lane.stuck.is_some();
-            let body = judged.unproven(ask, place, &why)?;
-            if lane.told.get(&ask.request) != Some(&body) {
-                self.tell(ask, &body).await?;
-                lane.told.insert(ask.request.clone(), body);
-            }
-            return Err(e);
+            return self.missed(lane, ask, &mut judged, place, e, proven).await;
         }
         Ok(Next::Again)
+    }
+
+    /// Say why the attempt did not land. The ask waits, and the next attempt needs a proof
+    /// of its own. `proven`: this one had its proof, and its first check held.
+    async fn missed(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        judged: &mut Judged,
+        place: (usize, usize),
+        e: anyhow::Error,
+        proven: bool,
+    ) -> Result<Next> {
+        lane.stuck = e.downcast_ref::<Stuck>().map(Stuck::to_string);
+        let why = match e.downcast_ref::<Unmet>() {
+            Some(unmet) if !proven && unmet.is_on(1) => {
+                lane.unproven.insert(ask.request.clone(), unmet.to_string());
+                unmet.to_string()
+            }
+            unmet => {
+                lane.unproven.remove(&ask.request);
+                match unmet {
+                    // The next look shows it on its own line.
+                    Some(_) => UNPROVEN.into(),
+                    // Its command has to stay whole.
+                    None => match &lane.stuck {
+                        Some(stuck) => stuck.clone(),
+                        None => format!("the last attempt did not land: {e:#}"),
+                    },
+                }
+            }
+        };
+        // What the forge showed for this attempt alone, such as a hold.
+        if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
+            judged.standing.replace(7, unmet.clone().into());
+        }
+        judged.standing.gone |= lane.stuck.is_some();
+        let body = judged.unproven(ask, place, &why)?;
+        if lane.told.get(&ask.request) != Some(&body) {
+            self.tell(ask, &body).await?;
+            lane.told.insert(ask.request.clone(), body);
+        }
+        Err(e)
     }
 }
 
@@ -1903,8 +2002,8 @@ fn over(ask: &LandAsk, view: &View, task: Option<u64>) -> Option<anyhow::Error> 
         .then_some(e)
 }
 
-/// Whether every place so far was read: the next place is empty, and nothing
-/// newer is known to this run.
+/// Whether every place so far was read: the next one is empty, and `tail`, the
+/// newest that this run knows of, is not past it.
 async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64) -> Check {
     let (made, read, lost) = history;
     if let Err(e) = crate::history::same_evt(hub, made).await {
@@ -2106,7 +2205,7 @@ impl Unit for Front {
                 if msg.env.sender == "lander" && msg.env.time >= lander.started {
                     lander.tail.fetch_max(msg.place.seq, Ordering::Relaxed);
                 }
-                if is_fact(msg) {
+                if is_news(msg) {
                     let about = msg.env.about.as_ref();
                     lander.poke(about.and_then(|a| a.repo.as_deref()));
                 }

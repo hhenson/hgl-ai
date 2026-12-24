@@ -49,6 +49,21 @@ separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
 Git cleanup and leaves a mark for the task.
 
+The mark refuses `make` and `copy` for that task from then on. It keeps the
+life of the task that ended: `life` in the request, the place in EVT at which
+the issue was opened again (hgl-ai#4418). A greater `life` makes the place
+again, on the branch that it had unless the request names one. The same life, an
+earlier one or none is refused as `removed`. While a later life has the place, a
+turn of an earlier one is refused too. A build or test run without a `life`
+takes the place as it stands. `life.json` beside the trees keeps the life and
+each opening, and the next mark takes them over.
+
+`reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
+the life that it ended with and records the time, the reason and what the mark
+said. It refuses with `not-on-forge` while the mark names unsaved work: a
+salvage file that is still in `salvage/`, or a branch tip that the forge lacks.
+Push that work, move the salvage file away and run it again.
+
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
 

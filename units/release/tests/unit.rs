@@ -1,17 +1,19 @@
 //! The list, the plan and the status on the kit's hub in memory. Nothing here starts a
 //! program or reads a clock.
 
+use chrono::Duration;
 use hgl_ai_kit::{
     Hub,
     command::{Ctx, Done, Usage, WithValue},
     hub::memory::MemoryHub,
     key_token,
+    way::Check,
 };
 use hgl_ai_release::{
     List,
     command::{self, Cmd},
     list::{Cut, From, How, Next, Prepare, Rehearsal},
-    plan,
+    plan, status,
 };
 use serde_json::{Value, json};
 
@@ -361,7 +363,18 @@ fn the_words_of_the_command() {
     };
     assert_eq!(parse("").unwrap(), Cmd::Serve);
     assert_eq!(parse("release serve").unwrap(), Cmd::Serve);
-    assert_eq!(parse("status").unwrap(), Cmd::Status);
+    let wait = Duration::seconds;
+    let status = |seconds| Cmd::Status {
+        wait: wait(seconds),
+    };
+    assert_eq!(parse("status").unwrap(), status(10));
+    assert_eq!(parse("release status --wait 2m").unwrap(), status(120));
+    let sync = |seconds| Cmd::Sync {
+        repo: "a.b".into(),
+        wait: wait(seconds),
+    };
+    assert_eq!(parse("release sync a.b").unwrap(), sync(900));
+    assert_eq!(parse("sync --wait 5s a.b").unwrap(), sync(5));
     assert_eq!(parse("release plan a.b").unwrap(), Cmd::Plan("a.b".into()));
     for bad in [
         "release",
@@ -370,6 +383,11 @@ fn the_words_of_the_command() {
         "plan a b",
         "release prepare",
         "status hgraph",
+        "status --wait",
+        "sync",
+        "sync a/b",
+        "sync a b",
+        "sync a --now",
     ] {
         assert!(parse(bad).unwrap_err().is::<Usage>(), "{bad}");
     }
@@ -392,7 +410,8 @@ async fn status(runs: &[Value]) -> anyhow::Result<Done> {
         let name = format!("doc.release.run.{key}");
         unit.doc_create(&name, run.clone()).await.unwrap();
     }
-    let done = command::status(&bus.connect("operator"), &List::own().unwrap()).await;
+    let synced = Ok(Vec::new());
+    let done = status::status(&bus.connect("operator"), &List::own().unwrap(), &synced).await;
     assert_eq!(bus.writes().len(), runs.len());
     assert!(bus.stored().is_empty());
     done
@@ -431,13 +450,61 @@ fn stop(step: &str, command: &str) -> (String, Option<String>) {
 #[tokio::test]
 async fn with_no_run_each_repository_of_the_list_is_named() {
     let done = status(&[]).await.unwrap();
-    assert_eq!(done.text.lines().count(), 5);
+    // Each has its line, and one for its sync.
+    let list = List::own().unwrap();
+    let all = list.releases.len() + list.sync.len();
+    assert_eq!(done.text.lines().count(), 2 * all);
+    assert_eq!(done.value["releases"].as_array().unwrap().len(), all);
+    assert!(
+        done.text.contains("\nhgl_spec: only synced\n"),
+        "{}",
+        done.text
+    );
     assert!(
         done.text.starts_with("hgraph: no run yet\n"),
         "{}",
         done.text
     );
     assert_eq!(row(&done.value, "hgl-ai")["run"], Value::Null);
+}
+
+/// The service's own words on each sync, a stop among the stops, and no guess where the
+/// service did not say.
+#[tokio::test]
+async fn the_sync_of_each_repository_is_shown() {
+    let (bus, _) = MemoryHub::scripted();
+    let operator = bus.connect("operator");
+    let list = List::own().unwrap();
+    let show = async |synced| status::status(&operator, &list, &synced).await.unwrap();
+    let command = "hgl-ai release sync hgraph";
+    let done = show(Ok(vec![
+        Check::ok("list", "5 released"),
+        Check::ok("sync-hgl_spec", "in sync with 0123"),
+        Check::warn("sync-hgraph", "GitHub's main holds more", command),
+    ]))
+    .await;
+    let text = &done.text;
+    assert!(
+        text.contains("hgl_spec: only synced\n  sync: in sync with 0123\n"),
+        "{text}"
+    );
+    let stopped = format!("  stop at sync: GitHub's main holds more\n    {command}\n");
+    assert!(text.contains(&stopped), "{text}");
+    assert!(
+        text.contains("  sync: not synced: `serves` of [release.sync]"),
+        "{text}"
+    );
+    let stop = json!({ "step": "sync", "reason": "GitHub's main holds more", "command": command });
+    assert_eq!(row(&done.value, "hgraph")["stops"], json!([stop]));
+    assert_eq!(row(&done.value, "hgl_spec")["sync"]["level"], "ok");
+
+    let done = show(Err("the service did not answer in 10s".into())).await;
+    assert!(
+        done.text
+            .ends_with("How the sync stands is not known: the service did not answer in 10s\n")
+    );
+    assert_eq!(row(&done.value, "hgraph")["sync"], Value::Null);
+    assert!(done.value["sync_unknown"].is_string());
 }
 
 #[tokio::test]
@@ -615,7 +682,7 @@ async fn a_run_that_cannot_be_read_fails_the_command_and_hides_nothing() {
     unit.doc_create("doc.release.run.a_zz", run("asked"))
         .await
         .unwrap();
-    let error = command::status(&unit, &List::own().unwrap())
+    let error = status::status(&unit, &List::own().unwrap(), &Ok(Vec::new()))
         .await
         .unwrap_err();
     let shown = error.downcast_ref::<WithValue>().unwrap();

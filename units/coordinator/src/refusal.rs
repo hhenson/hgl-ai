@@ -177,6 +177,9 @@ struct Dropped {
     // As in `What::Dropped`.
     task: Option<u64>,
     seq: u64,
+    // As `What::SetAside`: no drop if a refusal ended this ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    aside: bool,
 }
 
 impl Refusals {
@@ -243,7 +246,8 @@ impl Refusals {
     /// Keep an operator's drop, whether or not its entry was seen here.
     /// True if it is new.
     pub fn dropped(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
-        let (What::Dropped(task), Some(request), Some(head)) = (&a.what, &a.request, &a.head)
+        let (What::Dropped(task) | What::SetAside(task), Some(request), Some(head)) =
+            (&a.what, &a.request, &a.head)
         else {
             return false;
         };
@@ -251,11 +255,17 @@ impl Refusals {
             self.drops
                 .retain(|_, d| d.pr != now.pr || d.head == now.head || d.seq > now.after);
         }
+        let aside = matches!(a.what, What::SetAside(_));
+        // The ask left by that plain drop, at its own place.
+        if aside && self.drops.get(request).is_some_and(|d| !d.aside) {
+            return false;
+        }
         let drop = Dropped {
             pr: a.pr,
             head: head.clone(),
             task: *task,
             seq: a.seq,
+            aside,
         };
         self.drops.insert(request.clone(), drop).is_none()
     }
@@ -265,11 +275,32 @@ impl Refusals {
         let mut found = BTreeSet::new();
         for (request, d) in &self.drops {
             let own = d.task.is_none_or(|n| n == issue);
-            if own && d.pr == now.pr && d.head == now.head && now.holds(d.seq) {
+            let here = d.pr == now.pr && d.head == now.head && now.holds(d.seq);
+            if own && here && !(d.aside && self.gone_before(now, request)) {
                 found.insert(request.clone());
             }
         }
         found
+    }
+
+    /// Whether the ask of an attempt that was set aside had left the queue by
+    /// itself. The lander sets the last attempt aside all the same.
+    fn gone_before(&self, now: &Visit, request: &str) -> bool {
+        // The refusal can come before the set-aside or after it.
+        if self.ended.values().any(|r| r.request == request) {
+            return true;
+        }
+        // An ask for another head replaces one of an earlier visit, and no
+        // answer says so. A status since then shows that it was still there.
+        let asked = self.asked.get(tries(request).0);
+        let heard = self.heard.get(request);
+        asked.is_some_and(|&at| at <= now.after) && heard.is_none_or(|a| a.seq <= now.after)
+    }
+
+    /// Whether this ask left the queue by a set-aside of its missed attempt,
+    /// and by no plain drop.
+    pub fn only_set_aside(&self, request: &str) -> bool {
+        self.drops.get(request).is_some_and(|d| d.aside)
     }
 
     /// The answer at this visit that ended this request's own entry.

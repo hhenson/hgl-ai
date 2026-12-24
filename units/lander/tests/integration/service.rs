@@ -1071,6 +1071,54 @@ async fn a_landed_change_leaves_no_staged_ref_on_the_second_host() -> Result<()>
     Ok(())
 }
 
+/// #3406: the merge is on `main`, so nothing is to wait for the second host.
+#[tokio::test]
+async fn a_landing_is_stated_while_the_second_host_is_down() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    // It goes down as the push moves `main`.
+    let up = fleet.rig._mirror.path().to_owned();
+    let down = up.with_extension("down");
+    let hook = fleet.rig.primary.path().join("hooks/post-receive");
+    let (from, to) = (up.display(), down.display());
+    let script = format!("#!/bin/sh\nif grep -q {MAIN}; then mv '{from}' '{to}'; fi\n");
+    std::fs::write(&hook, script)?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        hub.until(landed).await;
+        let _ = futures::FutureExt::now_or_never(idle.notified());
+        idle.notified().await;
+        assert!(down.exists() && !up.exists());
+        let shown = health(&fleet).await?;
+        assert!(
+            shown.contains("the second host lacks the last landing"),
+            "{shown}"
+        );
+        std::fs::rename(&down, &up)?;
+        // The next look brings it up before it judges an ask.
+        let other = fleet.landing_of("land-35", 35, &"b".repeat(40));
+        fleet.ask("coordinator", other).await?;
+        let judged = |m: &Message| m.env.about.as_ref().is_some_and(|a| a.pr == Some(35));
+        hub.until(|hub| stated(hub, STATUS).iter().any(judged))
+            .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    let main = fleet.on(MAIN).await?;
+    assert_eq!(fleet.rig._mirror.resolve_commit(MAIN).await?, main);
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_read_of_the_credential_keeps_the_workspace() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
@@ -2327,6 +2375,38 @@ async fn a_drop_while_an_ask_is_judged_sends_no_build_and_no_status() -> Result<
         ended = lander.work() => panic!("{ended:?}"),
     }
     assert!(stated(&hub, STATUS).is_empty() && stated(&hub, GATE).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// #3359: the forge is asked to read the risk again, and does not answer.
+#[tokio::test]
+async fn a_drop_is_answered_while_the_proof_of_the_risk_is_waited_for() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.adaptor.on_reply(|reply| *reply = None);
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        hub.until(|hub| !stated(hub, "req.forge.refresh-risk").is_empty())
+            .await;
+        // No time passes, so the wait is not over.
+        dropped(&fleet, "land-34", "drop-1").await?;
+        assert!(!saved(&hub));
+        fleet.adaptor.on_reply(|_| {});
+        fleet.clock.advance(seconds(60));
+        // The loop goes on with the next ask.
+        fleet.ask("owner", fleet.landing().id("land-34-2")).await?;
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    assert_eq!(stated(&hub, LANDED).len(), 1);
     running.stop().await?;
     Ok(())
 }

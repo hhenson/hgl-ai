@@ -106,6 +106,12 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
         .await?;
     let correct = a.restart().await?;
     assert!(next.recover(&correct).await?.is_some());
+    // The second host is brought up apart from that, and never from another primary.
+    let merge = &a.staged.merge;
+    b.remote.mirror_main(merge, &a.receiver).await?;
+    let shown = b.remote.ws.remote_ref(&b.remote.mirror, MAIN).await?;
+    assert_eq!(shown, None);
+    correct.mirror_main(merge, &a.receiver).await?;
     assert_eq!(
         correct.ws.remote_ref(&correct.mirror, MAIN).await?,
         Some(a.staged.merge.clone())
@@ -280,6 +286,7 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
     let before = h.doc_get(KEY).await?.unwrap();
     let record = journal.record().unwrap().clone();
     let on_a = copy_refs(&a.remote).await?;
+    let asked = peers.adaptor.asked();
     for remote in [&stale, &redirected] {
         let staged = remote
             .stage(34, &a.staged.main, &a.staged.head, Time::UNIX_EPOCH)
@@ -295,6 +302,8 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
             );
             assert_eq!(h.doc_get(KEY).await?.unwrap(), before);
             assert_eq!(journal.record(), Some(&record));
+            // Nor is the forge asked to read the risk for a copy.
+            assert_eq!(peers.adaptor.asked(), asked);
             assert_eq!(copy_refs(&stale).await?, shown);
             assert_eq!(copy_refs(&a.remote).await?, on_a);
         }

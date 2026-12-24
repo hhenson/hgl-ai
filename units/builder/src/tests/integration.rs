@@ -938,9 +938,7 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     // Each runs in the clone, and needs no grant of its checkout.
     assert!(fetches.lines().all(|line| Path::new(line) == common));
     // The cap stub can now protect the shared objects without racing fetch.
-    let job = lane
-        .prepare(&record, Value::Null, &Default::default())
-        .unwrap();
+    let job = lane.prepare(&record, &[], &Default::default()).unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -994,7 +992,7 @@ async fn linked_gate_verifies_merge_with_read_only_objects() {
         "base":base,"head":head,"unit":"demo","purpose":"gate"}}}});
     let job = fixture
         .lane
-        .prepare(&record, Value::Null, &Default::default())
+        .prepare(&record, &[], &Default::default())
         .unwrap();
     assert_eq!(job.tree, git(&origin, &["rev-parse", "HEAD^{tree}"]));
     assert_proofs(&gate, &["merge-tree", "write-tree"]);
@@ -1049,11 +1047,11 @@ async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
     let (one, two) = ("20261218-163500-4c2a30", "20261218-163500-4c2a31");
     let first = fixture
         .lane
-        .prepare(&record(one), Value::Null, &Default::default())
+        .prepare(&record(one), &[], &Default::default())
         .unwrap();
     let second = fixture
         .lane
-        .prepare(&record(two), Value::Null, &Default::default())
+        .prepare(&record(two), &[], &Default::default())
         .unwrap();
     assert!(first.ws.base_sha.is_none());
     assert_eq!(
@@ -1271,7 +1269,7 @@ denied 'cat "$common/../../../secret"'
         "repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
     let job = fixture
         .lane
-        .prepare(&record, Value::Null, &Default::default())
+        .prepare(&record, &[], &Default::default())
         .unwrap();
     assert_eq!(
         git(&task, &["rev-parse", "origin/main"]),
@@ -1297,6 +1295,96 @@ denied 'cat "$common/../../../secret"'
     let built = Path::new(&job.ws.build).join("out");
     assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// hgl-ai#4453: under the real cap a step runs the program of `units/checks` that main has,
+/// and not the installed one, and cannot write it. What the real rules find in main is
+/// compared there, in a checkout that borrows the clone's objects.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_judges_by_the_program_of_main_and_excuses_the_faults_of_main() {
+    let fixture = LinkedFixture::with_recipe(
+        r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='confined'
+env={HGL_AI_CHECKS='false'}
+run="""
+set -eu
+"$HGL_AI_CHECKS" health > /dev/null
+if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
+"""
+"#,
+    )
+    .await;
+    let LinkedFixture { root, common, .. } = &fixture;
+    let origin = root.join("origin");
+    let home = ["", "home", "someone", "key"].join("/");
+    for (path, text) in [
+        ("units/checks/src/rules.txt", "rules\n".to_owned()),
+        ("units/next/notes.md", format!("see {home}\n")),
+    ] {
+        fs::create_dir_all(origin.join(path).parent().unwrap()).unwrap();
+        fs::write(origin.join(path), text).unwrap();
+    }
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "a fault of main"]);
+    let version = git(&origin, &["rev-parse", "HEAD"]);
+    let branch = git(&origin, &["branch", "--show-current"]);
+    git(&origin, &["switch", "-c", "topic"]);
+    let change = |path: &str, text: &str| {
+        fs::write(origin.join(path), text).unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "change"]);
+        git(&origin, &["rev-parse", "HEAD"])
+    };
+    let clean = change("units/demo/notes.md", "clean\n");
+    let own = change("units/demo/notes.md", &format!("see {home}\n"));
+    git(&origin, &["switch", &branch]);
+    git(common, &["fetch", "origin", "topic"]);
+
+    let build = "20261218-163500-4c2a60";
+    let packed = root.join("service/artifacts").join(build).join("pack/bin");
+    fs::create_dir_all(&packed).unwrap();
+    fs::copy(
+        real_program("checks", "hgl-ai-checks"),
+        packed.join("hgl-ai-checks"),
+    )
+    .unwrap();
+    let row = json!({"repo":"hgl-ai","unit":"checks","version":version});
+    let landed = [fixture.lane.landed_checks(&row, build).unwrap()];
+    fixture.use_real_cap();
+    for (n, head, passes) in [(1, clean, true), (2, own, false)] {
+        let task = fixture.linked(&format!("task-{n}"), &format!(".tasks/hgl-ai#1{n}"), &head);
+        fixture.play("make", &format!("host-a=hgl-ai=1{n}"), &task);
+        let record = json!({"id":format!("20261218-163500-4c2a7{n}"),"repo":"hgl-ai",
+            "issue":10 + n,"head":head,"unit":"demo","purpose":"iterate","asked":{"request":{
+            "body":{"issue":10 + n,"repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate",
+            "keep_going":true}}}});
+        let lane = &fixture.lane;
+        let job = lane.prepare(&record, &landed, &Default::default()).unwrap();
+        let cancel = crate::exec::Cancel::default();
+        let summary = lane.execute_job(&job, &cancel, &mut |_| {}).unwrap();
+        let step = |name: &str| summary.steps.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(
+            step("confined").status,
+            crate::build::StepStatus::Pass,
+            "{summary:?}"
+        );
+        let literals = step("checks-literals");
+        assert_eq!(literals.exit, Some(3), "{literals:?}");
+        assert_eq!(
+            literals.status == crate::build::StepStatus::Pass,
+            passes,
+            "{literals:?}"
+        );
+        let why = literals.reason.clone().unwrap_or_default();
+        assert_eq!(
+            why.contains("units/next/notes.md") && why.contains(build),
+            passes,
+            "{why}"
+        );
+    }
 }
 
 /// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
@@ -1332,9 +1420,7 @@ async fn real_cap_gives_a_step_no_compiler_wrapper() {
         "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{
         "issue":12,"repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
     let lane = &fixture.lane;
-    let job = lane
-        .prepare(&record, Value::Null, &Default::default())
-        .unwrap();
+    let job = lane.prepare(&record, &[], &Default::default()).unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -1403,7 +1489,7 @@ parser='cargo'
         record["asked"] = json!({"request":{"env":{"about":{"issue":issue}},"body":body}});
         let job = fixture
             .lane
-            .prepare(&record, Value::Null, &Default::default())
+            .prepare(&record, &[], &Default::default())
             .unwrap();
         let summary = fixture
             .lane

@@ -78,6 +78,7 @@ impl ShellExecutor {
         grants.push_str(TREE_CLONE);
         let mut dirs: Vec<_> = self.sdk.values().map(|dir| q(dir)).collect();
         dirs.push(q(&ws.git_dependency_dir()));
+        dirs.push(q(&format!("{}/{}", ws.tmp, crate::exec::JUDGE_DIR)));
         if let Some(checks) = &self.checks {
             let checks = q(checks);
             dirs.push(format!("\"$(dirname -- {checks})\""));
@@ -159,6 +160,14 @@ impl ShellExecutor {
         self.mkdirs(build)?;
         self.mkdirs(tmp)
     }
+    /// Of a file on the remote.
+    pub(crate) fn sha256(&self, path: &str) -> Result<String, HostError> {
+        let out = self.exec(&format!("sha256sum < {}", self.dialect.quote(path)), SHORT)?;
+        match out.stdout.split_whitespace().next() {
+            Some(sum) if out.ok && sum.len() == 64 => Ok(sum.to_owned()),
+            _ => Err(HostError::Failed(format!("cannot read {path}"))),
+        }
+    }
     pub(crate) fn upload_tree(&self, src: &Path, dest: &str) -> Result<(), HostError> {
         self.mkdirs(dest)?;
         let io = |e: std::io::Error| HostError::Failed(e.to_string());
@@ -225,6 +234,11 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     let missing = ssh.check_commands(&tree, "/missing/checks").unwrap_err();
     assert!(missing.to_string().ends_with("failed for checks"));
     ssh.check_commands(&tree, &checks).unwrap();
+    let sum = sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new_with_prefix(
+        fs::read(&checks).unwrap(),
+    ));
+    assert_eq!(ssh.sha256(&checks).unwrap(), hex::encode(sum));
+    assert!(ssh.sha256("/missing/checks").is_err());
 
     let id = "20261218-163500-4c2a25";
     let key = "host-a=demo=31=gate";

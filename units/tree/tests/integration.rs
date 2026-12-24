@@ -1638,3 +1638,168 @@ fn unrecorded_merge_is_reproducible_but_a_private_commit_is_kept() {
         .unwrap();
     assert!(heads.contains(&mine));
 }
+
+/// `make`, of the life that began at `life`.
+fn of(life: u64) -> Value {
+    let mut ask = make();
+    ask["life"] = life.into();
+    ask
+}
+
+/// hgl-ai#4418: the issue is closed and opened again. A late request of the life that
+/// ended stays refused, before the place is made again and after it.
+#[test]
+fn a_later_life_makes_the_place_again_on_its_branch() {
+    let f = Fixture::new();
+    let first = f.topic();
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    f.err(&["make"], make(), "removed");
+
+    let made = f.ok(&["make"], of(70));
+    assert_eq!(dir(&made), first);
+    assert_eq!(made["reused"], false);
+    // The request names no branch, and its title would give another.
+    assert_eq!(made["file"]["branch"], "topic");
+    assert_eq!(f.head(&first), f.head);
+    f.err(&["make"], make(), "removed");
+    f.err(&["make"], of(69), "removed");
+    assert_eq!(f.ok(&["make"], of(70))["reused"], true);
+    f.free(KEY, turn("impl"));
+    // A build names no life, and takes the place as it stands.
+    f.ok(&["copy"], f.gate());
+    f.free(&format!("{KEY}=gate"), build());
+
+    // This life ends too, and only a later one gets past its mark.
+    f.ok(&["remove", KEY], Value::Null);
+    for late in [make(), of(69), of(70)] {
+        f.err(&["make"], late, "removed");
+    }
+    f.err(&["copy"], f.gate(), "removed");
+    let mut test = copy("test", &f.head);
+    test["life"] = 71.into();
+    f.ok(&["copy"], test);
+    let life = fs::read(first.with_file_name("life.json")).unwrap();
+    let life: Value = serde_json::from_slice(&life).unwrap();
+    assert_eq!(life["life"], 71);
+    assert_eq!(life["branch"], "topic");
+    assert_eq!(life["opened"].as_array().unwrap().len(), 2);
+}
+
+/// The place was made in a later life from the start, as on a host that is new to the
+/// task: its mark still tells that life from the next.
+#[test]
+fn a_place_keeps_the_life_that_it_was_made_in() {
+    let f = Fixture::new();
+    f.ok(&["make"], of(70));
+    f.err(&["make"], make(), "removed");
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    f.err(&["make"], of(70), "removed");
+    f.ok(&["make"], of(71));
+    // Another user has it: a later life does not take it over.
+    let mut next = of(72);
+    next["user"] = turn("debug");
+    f.err(&["make"], next, "in-use");
+    assert_eq!(f.ok(&["make"], of(71))["reused"], true);
+}
+
+#[test]
+fn a_later_life_finishes_a_removal_that_was_cut_short() {
+    let f = Fixture::new();
+    f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
+    let blocked = reference.with_extension("lock");
+    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    // The second round has the mark of the first beside it.
+    for (life, late) in [(70, make()), (71, of(70))] {
+        fs::write(&blocked, "held").unwrap();
+        f.err(&["remove", KEY], Value::Null, "tree");
+        assert!(retired.is_dir());
+        f.err(&["make"], of(life), "tree");
+        fs::remove_file(&blocked).unwrap();
+        f.err(&["make"], late, "removed");
+        assert_eq!(f.ok(&["make"], of(life))["reused"], false);
+        assert!(!retired.exists());
+        f.free(KEY, turn("impl"));
+    }
+}
+
+const REOPEN: [&str; 4] = ["reopen", KEY, "--reason", "the issue was opened again"];
+
+#[test]
+fn a_removed_place_is_opened_again_by_hand_and_the_record_stays() {
+    let f = Fixture::new();
+    f.err(&REOPEN, Value::Null, "not-removed");
+    let path = f.topic();
+    f.err(&REOPEN, Value::Null, "not-removed");
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    f.err(
+        &["reopen", KEY, "--reason", " "],
+        Value::Null,
+        "bad-request",
+    );
+    let test = format!("{KEY}=test");
+    f.err(
+        &["reopen", &test, "--reason", "x"],
+        Value::Null,
+        "bad-request",
+    );
+    f.err(&["make"], make(), "removed");
+
+    let opened = f.ok(&REOPEN, Value::Null);
+    assert_eq!(opened["branch"], "topic");
+    assert_eq!(opened["life"], 0);
+    f.err(&REOPEN, Value::Null, "not-removed");
+    let made = f.ok(&["make"], make());
+    assert_eq!(made["file"]["branch"], "topic");
+    assert_eq!(f.head(&path), f.head);
+    f.free(KEY, turn("impl"));
+
+    f.ok(&["remove", KEY], Value::Null);
+    f.err(&["make"], make(), "removed");
+    let mark = fs::read(f.root.join("work/.tasks/.removed-demo#12")).unwrap();
+    let mark: Value = serde_json::from_slice(&mark).unwrap();
+    let record = &mark["opened"][0];
+    assert_eq!(record["reason"], REOPEN[3]);
+    assert_eq!(record["at"], opened["opened_at"]);
+    assert_eq!(record["after"]["result"]["branch"], "topic");
+}
+
+#[test]
+fn a_place_is_not_opened_by_hand_while_its_mark_names_a_salvage() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = Path::new(saved["salvage"].as_str().unwrap());
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    let why = refused["error"].as_str().unwrap();
+    let name = patch.file_name().unwrap().to_str().unwrap();
+    assert!(why.contains(&format!("salvage/{name}")), "{why}");
+    f.err(&["make"], make(), "removed");
+    fs::rename(patch, f.root.join("dealt-with.patch")).unwrap();
+    f.ok(&REOPEN, Value::Null);
+    f.ok(&["make"], make());
+}
+
+/// The proof that `free` kept lets a place go after its branch did. A new tree would
+/// start without that commit.
+#[test]
+fn a_place_is_not_opened_by_hand_while_the_forge_lacks_its_branch() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    f.ok(&["remove", KEY], Value::Null);
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    assert!(refused["error"].as_str().unwrap().contains(&f.head));
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    f.ok(&REOPEN, Value::Null);
+    f.ok(&["make"], make());
+}

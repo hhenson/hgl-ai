@@ -176,19 +176,19 @@ impl Lane {
         Ok((out.status.code(), result))
     }
 
-    /// `checks change` of this lane on the trees of `request`: its exit and its result. The
+    /// `checks change`, by the program `checks`, on the trees of `request`: its exit and its result. The
     /// request is a file on the execution site, since a large change has no room in a
     /// remote command line.
     pub(super) fn checks_change(
         &self,
         ws: &Workspace,
+        checks: &str,
         request: &Value,
     ) -> Result<(Option<i32>, Value)> {
         const FILE: &str = "change.json";
         let staged = tempfile::tempdir_in(&self.cfg.root)?;
         let file = staged.path().join(FILE);
         fs::write(&file, serde_json::to_vec(request)?)?;
-        let checks = self.checks()?;
         let (code, stdout) = if let Some(ssh) = &self.ssh {
             let dir = format!("{}/change-{}", ws.tmp, crate::build::new_build_id());
             let args = ["--request", &format!("{dir}/{FILE}")];
