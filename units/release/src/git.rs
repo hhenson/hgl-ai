@@ -1,23 +1,34 @@
-//! The unit's own bare copy of one repository of the forge. The commands and their
+//! The unit's own bare copy of one repository. The commands and their
 //! environment are v3's lander's (`units/lander/src/git.rs`, from v2's
 //! `crates/forge/src/forge/git.rs`): no ambient configuration, no hooks, and a credential
 //! only in the environment of the one command that needs it. Here the copy stays between
-//! two runs, and nothing is ever pushed.
+//! two runs. A push goes to GitHub alone ([`Git`]), and moves nothing but what it names,
+//! from where it was seen.
 
 use std::{
     path::{Path, PathBuf},
     process::{Output, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use async_trait::async_trait;
 use hgl_ai_kit::hub::is_head;
 use tokio::io::AsyncWriteExt as _;
 
-use crate::sources::{Landing, Pin, Seen, wrong};
+use crate::{
+    figures::Live,
+    github::figures::Public,
+    list::List,
+    redact::line,
+    sources::{Landing, Pin, Seen, wrong},
+};
 
 const MAIN: &str = "refs/forge/main";
 const TAGS: &str = "refs/forge/tags/";
+/// Where [`Copy::change`] keeps its commit.
+const CHANGE: &str = "refs/release/change";
 
 /// Where a repository is fetched from, with the value of its `Authorization` header.
 pub struct Remote {
@@ -25,6 +36,81 @@ pub struct Remote {
     pub authorization: Option<String>,
     /// Its main branch.
     pub main: String,
+}
+
+/// What [`crate::github`] asks of Git. The unit's tests run on a scripted one.
+#[async_trait]
+pub trait Git: Send + Sync {
+    /// Bring the copy of a repository up to the remote.
+    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<Seen>;
+
+    /// Make a commit in the copy: `onto` with these files, each `(path, text)`.
+    async fn change(
+        &self,
+        repo: &str,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String>;
+
+    /// Put `commit` of the copy under `name`, a whole `refs/...`, where the remote has it at
+    /// `from`, which `commit` follows. `None`: where the remote does not have it.
+    async fn push(
+        &self,
+        repo: &str,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()>;
+}
+
+/// The copies of one directory.
+pub struct Copies {
+    dir: PathBuf,
+    figures: Arc<Live<Public>>,
+    list: Arc<List>,
+}
+
+impl Copies {
+    pub fn new(dir: PathBuf, figures: Arc<Live<Public>>, list: Arc<List>) -> Self {
+        Self { dir, figures, list }
+    }
+
+    fn copy(&self, repo: &str) -> Copy {
+        let wait = self.figures.now(&self.list).git_wait;
+        // The client has checked the name: it is one part of a path.
+        let dir = self.dir.join(format!("{repo}.git"));
+        Copy::at(dir, wait.to_std().unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl Git for Copies {
+    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<Seen> {
+        self.copy(repo).fetch(remote).await
+    }
+
+    async fn change(
+        &self,
+        repo: &str,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String> {
+        self.copy(repo).change(onto, files, subject).await
+    }
+
+    async fn push(
+        &self,
+        repo: &str,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()> {
+        self.copy(repo).push(remote, name, commit, from).await
+    }
 }
 
 pub struct Copy {
@@ -179,6 +265,78 @@ impl Copy {
         Ok(pins)
     }
 
+    /// A commit on top of `onto` that has these files. It is written without a work tree.
+    pub async fn change(
+        &self,
+        onto: &str,
+        files: &[(&str, &str)],
+        subject: &str,
+    ) -> Result<String> {
+        ensure!(is_head(onto), "not a commit");
+        let plain = |path: &str| !path.is_empty() && !path.contains(['\n', '"']);
+        ensure!(
+            files.iter().all(|(path, _)| plain(path)),
+            "not the path of a file"
+        );
+        let data = |text: &str| format!("data {}\n{text}\n", text.len());
+        let mut import = format!(
+            "commit {CHANGE}\ncommitter hgl-ai release <release@example.invalid> now\n{}from {onto}\n",
+            data(subject)
+        );
+        for (path, text) in files {
+            import += &format!("M 100644 inline {path}\n{}", data(text));
+        }
+        let args = [
+            "fast-import",
+            "--quiet",
+            "--force",
+            "--done",
+            "--date-format=now",
+        ];
+        let import = format!("{import}done\n");
+        self.checked(&args, None, Some(import.as_bytes())).await?;
+        let made = ["rev-parse", "--verify", CHANGE];
+        let made = self.checked(&made, None, None).await?.trim().to_owned();
+        ensure!(is_head(&made), "git gave no commit");
+        Ok(made)
+    }
+
+    /// v2's `push` and `update_branch_if` (`crates/forge/src/forge/github/git.rs`): the
+    /// server refuses unless the ref is where `from` says. That option alone would also let
+    /// a branch be moved back, so it has to be behind `commit` first.
+    pub async fn push(
+        &self,
+        remote: &Remote,
+        name: &str,
+        commit: &str,
+        from: Option<&str>,
+    ) -> Result<()> {
+        ensure!(is_head(commit) && from.is_none_or(is_head), "not a commit");
+        if let Some(from) = from {
+            let behind = ["merge-base", "--is-ancestor", from, commit];
+            let behind = self.raw(&behind, None, None).await?;
+            ensure!(
+                behind.status.success(),
+                "the new commit does not follow the one that is there"
+            );
+        }
+        let lease = format!("--force-with-lease={name}:{}", from.unwrap_or_default());
+        let what = format!("{commit}:{name}");
+        let push = ["push", "--porcelain", &lease, "--", &remote.url, &what];
+        let out = self.raw(&push, Some(remote), None).await?;
+        if out.status.success() {
+            return Ok(());
+        }
+        // Of its output only the line of the ref: another one has the address.
+        let said = String::from_utf8_lossy(&out.stdout);
+        let why = said.lines().find_map(|line| {
+            let line = line.strip_prefix("!\t")?;
+            line.split_once('\t').map(|(_, why)| why)
+        });
+        let why = line(why.unwrap_or("no reason was given"));
+        Err(anyhow!("git push failed: {why}"))
+    }
+
     async fn checked(
         &self,
         args: &[&str],
@@ -244,6 +402,15 @@ fn command(dir: &Path, remote: Option<&Remote>) -> Result<tokio::process::Comman
         "GIT_ATTR_SOURCE",
         "GIT_ASKPASS",
         "SSH_ASKPASS",
+        // A trace can go to a file, and hold the credential.
+        "GIT_TRACE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_REDACT",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+        "GIT_CURL_VERBOSE",
     ] {
         cmd.env_remove(name);
     }

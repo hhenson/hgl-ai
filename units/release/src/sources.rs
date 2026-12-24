@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use hgl_ai_kit::Time;
+use hgl_ai_kit::{Time, way::Check};
 
 /// Something that trying again does not mend, such as a file at the cut that names
 /// nothing. Any other error of a read is tried again.
@@ -72,7 +72,7 @@ pub struct Tagged {
     pub at: Time,
 }
 
-/// GitHub, read only. hgl-ai#4349 brings the client.
+/// GitHub as a preparation reads it. [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Github: Send + Sync {
     /// The names of all tags.
@@ -83,6 +83,11 @@ pub trait Github: Send + Sync {
 
     /// Whether GitHub's `main` holds the commit.
     async fn on_main(&self, repo: &str, commit: &str) -> Result<bool>;
+
+    /// For `health`: whether it can be asked, without asking it.
+    fn check(&self) -> Option<Check> {
+        None
+    }
 }
 
 /// In place of a source that this service does not have. Every read fails with the reason,

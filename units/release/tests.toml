@@ -23,10 +23,17 @@ needs = ["step:unit"]
 time = "10m"
 
 [[step]]
+name = "github"
+run = "tests/github"
+parser = "cargo"
+needs = ["step:prepare"]
+time = "10m"
+
+[[step]]
 name = "contracts"
 run = "tests/contracts"
 parser = "cargo"
-needs = ["step:prepare"]
+needs = ["step:github"]
 time = "10m"
 
 [[step]]
