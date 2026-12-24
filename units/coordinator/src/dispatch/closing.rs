@@ -181,23 +181,21 @@ impl End {
 
 /// Whether the document shows this worker or topic of the task in force. One
 /// whose key or task is not its seat's shows nothing.
-fn in_force(key: &str, doc: &Value, task: &Task) -> Result<Option<Seat>> {
-    if !matches!(doc["seat"]["kind"].as_str(), Some("worker" | "topic")) || doc["cleared"] == true {
-        return Ok(None);
-    }
-    let bound = doc["bindings"]
-        .as_array()
-        .is_some_and(|b| b.iter().any(|entry| entry["void"] != true));
-    if doc["seat"]["kind"] == "worker" && !bound {
-        return Ok(None);
+fn in_force(key: &str, doc: &Value, task: &Task) -> Option<Seat> {
+    let seat = Seat::from_key(key.strip_prefix(SEATS)?).ok()?;
+    if !owns(&seat, task) || !names(doc, task) || doc["cleared"] == true {
+        return None;
     }
     // Parts that cannot be read leave the key, and stop no other task's end.
-    let by_key = || Seat::from_key(key.strip_prefix(SEATS)?).ok();
-    let Some(seat) = Seat::deserialize(&doc["seat"]).ok().or_else(by_key) else {
-        return Ok(None);
+    if Seat::deserialize(&doc["seat"]).is_ok_and(|parts| parts != seat) {
+        return None;
+    }
+    let bound = match &doc["bindings"] {
+        Value::Array(all) => all.iter().any(|entry| entry["void"] != true),
+        // In doubt, its worker is told.
+        other => !other.is_null(),
     };
-    let own = owns(&seat, task) && names(doc, task) && key == doc_key(&seat)?;
-    Ok(own.then_some(seat))
+    (bound || matches!(seat, Seat::Topic { .. })).then_some(seat)
 }
 
 /// The worker's own document. One that names another task or other parts
@@ -427,7 +425,7 @@ impl Journal {
             read: row.routing.untold_read().cloned().map(Box::new),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
-            if let Some(seat) = in_force(&key, &doc, &task)? {
+            if let Some(seat) = in_force(&key, &doc, &task) {
                 end.add(seat);
             }
         }
@@ -463,6 +461,7 @@ impl Journal {
         row.awaits = None;
         row.short = None;
         row.spent = None;
+        row.unjudged.clear();
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),
@@ -629,7 +628,7 @@ impl Dispatch {
         let Some(doc) = hub.doc_get(&key).await? else {
             return Ok(());
         };
-        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)?
+        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)
             && let Some(end) = &mut j.row.closing.end
         {
             end.add(seat);

@@ -188,6 +188,10 @@ struct Row {
     // is out again or another turn starts (#4135, #3645).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spent: Option<Box<routing::Spent>>,
+    // Events that are judged by their worker's document, in order, while it
+    // cannot be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unjudged: Vec<String>,
     // Failed turns in a row, by the worker's role.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     failures: BTreeMap<String, routing::Failures>,
@@ -270,6 +274,7 @@ impl Row {
             reports: Vec::new(),
             reruns: Vec::new(),
             spent: None,
+            unjudged: Vec::new(),
             failures: BTreeMap::new(),
             refused_commit: None,
             followed: false,
@@ -484,6 +489,28 @@ async fn seats(hub: &dyn Hub) -> Result<Snapshot> {
     Ok(s)
 }
 
+/// Why this worker's document cannot be read, if so.
+async fn unread_worker(hub: &dyn Hub, w: &Worker) -> Result<Option<Unreadable>> {
+    let key = closing::doc_key(&w.seat())?;
+    let mut s = Snapshot::default();
+    if let Some(doc) = hub.doc_get(&key).await? {
+        s.take(&key, &doc.value);
+    }
+    Ok(s.unread.into_values().next().map(Unreadable))
+}
+
+/// The same for the worker that this event is of.
+async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
+    let seat = match &m.env.seat_parts {
+        Some(parts) if m.env.kind == "evt.roles.blocked" => serde_json::to_value(&parts.seat)?,
+        _ => m.body["seat"].clone(),
+    };
+    match serde_json::from_value::<Worker>(seat) {
+        Ok(w) => unread_worker(hub, &w).await,
+        Err(_) => Ok(None),
+    }
+}
+
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
     let docs = keyed(hub, prefix).await?;
     Ok(docs.into_iter().map(|(_, value)| value).collect())
@@ -553,6 +580,10 @@ async fn reconcile(
             return Ok(Evidence::Voided);
         }
         running = doc["turn"]["id"].as_str().map(str::to_owned);
+    }
+    // The part that cannot be read could show it.
+    if let Some(unread) = unread_worker(hub, step.worker).await? {
+        return Err(unread.into());
     }
     let reason = reason.to_ascii_lowercase();
     if running.is_some() || (reason.contains("turn") && reason.contains("run")) {
@@ -822,6 +853,70 @@ impl Dispatch {
         }
     }
 
+    /// The seat documents that cannot be read, for the health check.
+    async fn seat_documents(&self, hub: &dyn Hub) -> Check {
+        const NAME: &str = "seat-documents";
+        let faults = match seats(hub).await {
+            Ok(s) => s.faults,
+            Err(e) => vec![format!("they cannot be looked at: {e}")],
+        };
+        if faults.is_empty() {
+            return Check::ok(NAME, "all can be read");
+        }
+        let bytes = self.tuning.get().escalation_bytes;
+        Check::warn(
+            NAME,
+            crate::redact::single_line(&faults.join("; "), bytes),
+            "put the named seat document right",
+        )
+    }
+
+    /// Judge an event by its worker's document. While that cannot be read, keep
+    /// the event and those after it. The caller saves the row.
+    async fn judge_or_keep(&self, hub: &dyn Hub, row: &mut Row, m: &Message) -> Result<()> {
+        if row.unjudged.contains(&m.env.id) {
+            return Ok(());
+        }
+        if row.unjudged.is_empty() && unread_by(hub, m).await?.is_none() {
+            return Box::pin(self.judge(hub, row, m)).await;
+        }
+        row.unjudged.push(m.env.id.clone());
+        Ok(())
+    }
+
+    async fn judge(&self, hub: &dyn Hub, row: &mut Row, m: &Message) -> Result<()> {
+        if m.env.kind == "evt.bridge.seat" {
+            let w = Worker::deserialize(&m.body["seat"])?;
+            let mut observed = Snapshot::default();
+            if let Some(d) = hub.doc_get(&closing::doc_key(&w.seat())?).await? {
+                observed.seat(d.value)?;
+            }
+            row.proofs.seat(m, &w, observed.workers.get(&w));
+            return Ok(());
+        }
+        self.halted(hub, row, m).await?;
+        if m.env.kind == "evt.bridge.turn" {
+            Box::pin(self.ran_out(hub, row, m)).await?;
+        }
+        Ok(())
+    }
+
+    /// Judge the events that were kept, in order, once the document can be read.
+    async fn judge_kept(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<()> {
+        while let Some(id) = j.row.unjudged.first().cloned() {
+            // EVT can have dropped it by now.
+            if let Some(m) = hub.fetch(&id).await? {
+                if let Some(unread) = unread_by(hub, &m).await? {
+                    return Err(unread.into());
+                }
+                Box::pin(self.judge(hub, &mut j.row, &m)).await?;
+            }
+            j.row.unjudged.remove(0);
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        Ok(())
+    }
+
     /// List a task for its next try, whose seat document cannot be read.
     async fn read_later(
         &self,
@@ -868,9 +963,19 @@ impl Dispatch {
     async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let reads = self.tuning.get().history_reads;
         let (mut j, mut rev) = Journal::load(hub, task, None, reads).await?;
-        // One that was opened again is still ended only if something held that up.
-        if let Some(mut at) = rev.filter(|_| j.row.work.ended && j.row.reopens()) {
-            if let Err(e) = Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await {
+        if let Some(mut at) = rev.filter(|_| j.row.work.ended) {
+            // One that was opened again is still ended only if something held
+            // that up. Any other can still owe what its end left open.
+            let done = if j.row.reopens() {
+                Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await
+            } else {
+                match Box::pin(self.close_out(hub, &mut j, &mut at)).await {
+                    Ok(Some(silent)) => Err(silent.into()),
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            };
+            if let Err(e) = done {
                 return self.bind_later(hub, task, trigger, e).await;
             }
             (j, rev) = Journal::load(hub, task, None, reads).await?;
@@ -890,9 +995,18 @@ impl Dispatch {
         if !again::held(&BIND, hub).await?.contains(task) {
             // One that the route could not come to is tried again. Its host is
             // not known to be silent any more.
-            let open = Box::pin(Row::newest(hub, task)).await?.binds();
-            let later = open.then(|| again::Later::Record(self.step_due(hub)));
-            again::set(&BIND, hub, task, trigger, later).await?;
+            let row = Box::pin(Row::newest(hub, task)).await?;
+            let unread = seats(hub).await?.unread.remove(task);
+            if let Some(why) = unread.filter(|_| !row.work.ended) {
+                // The entry stays as long as the fault does.
+                self.read_later(hub, task, trigger, &Unreadable(why))
+                    .await?;
+            } else {
+                let later = row
+                    .binds()
+                    .then(|| again::Later::Record(self.step_due(hub)));
+                again::set(&BIND, hub, task, trigger, later).await?;
+            }
         }
         // A host that answers again can take what was refused for it.
         self.route_reviews(hub, trigger, None, Some(task), None)
@@ -1166,11 +1280,13 @@ impl Dispatch {
         let rules = rules(hub).await?;
         Self::restore(hub, &worker.task, s).await?;
         let usage = Self::usage(hub).await?;
+        let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
             snapshot: s,
             usage: &usage,
+            signed_out: &signed_out,
             now,
         };
         let choice = pool.recommend(worker, class, Request::Bind, None);
@@ -1180,7 +1296,7 @@ impl Dispatch {
                 .check_admission(&worker.task, &pool.snapshot.in_hand())
                 .is_ok();
         s.spent = if short {
-            rules.spent(&usage, now)
+            rules.spent(&usage, &signed_out, now)
         } else {
             BTreeSet::new()
         };
@@ -1724,11 +1840,18 @@ impl Dispatch {
             }
             return Ok(Handled::Done);
         }
-        if let Fact::Reading(account) = &fact {
-            allowance::heard(hub, account).await?;
-            return Ok(Handled::Done);
-        }
-        if matches!(fact, Fact::Allowance) {
+        // A review that waits for the login alone is not listed, so the sign-in
+        // itself offers the room. What usage still holds back is listed then.
+        let back = match &fact {
+            Fact::Reading(reading) => {
+                if !allowance::heard(hub, reading, m.place.seq).await? {
+                    return Ok(Handled::Done);
+                }
+                true
+            }
+            fact => matches!(fact, Fact::Allowance),
+        };
+        if back {
             // A review of work in hand goes before a new task.
             self.route_reviews(hub, m.place.seq, None, None, None)
                 .await?;
@@ -1995,13 +2118,8 @@ impl Dispatch {
         let mut changed = false;
         let mut woken = false;
         let attempt = match fact {
-            Fact::Seat(w) => {
-                let mut observed = Snapshot::default();
-                let key = closing::doc_key(&w.seat())?;
-                if let Some(d) = hub.doc_get(&key).await? {
-                    observed.take(&key, &d.value);
-                }
-                row.proofs.seat(m, &w, observed.workers.get(&w));
+            Fact::Seat(_) => {
+                self.judge_or_keep(hub, row, m).await?;
                 false
             }
             Fact::Refusal(refusal) => {
@@ -2092,8 +2210,7 @@ impl Dispatch {
                 if let Some(history) = snapshot.tasks.remove(&task) {
                     row.work.writers.extend(history.writers);
                 }
-                self.halted(hub, row, m).await?;
-                Box::pin(self.ran_out(hub, row, m)).await?;
+                self.judge_or_keep(hub, row, m).await?;
                 let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
                 if completed && let Some(step) = &mut row.pending {
                     step.completed = step.completed.max(Some(trigger));
@@ -2151,7 +2268,7 @@ impl Dispatch {
                 false
             }
             Fact::Blocked(_) => {
-                self.halted(hub, row, m).await?;
+                self.judge_or_keep(hub, row, m).await?;
                 false
             }
             Fact::NotRun(work) => {
@@ -2309,6 +2426,7 @@ impl Unit for Dispatch {
             Err(_) => "unknown: no readable rules".into(),
         };
         let hub = ctx.hub.as_ref();
+        let documents = self.seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
         let check = match rules {
             Ok(r)
@@ -2340,6 +2458,7 @@ impl Unit for Dispatch {
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
             crate::again::check(&BIND, ctx.hub.as_ref()).await,
+            documents,
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
         ]

@@ -544,10 +544,12 @@ impl Dispatch {
             s.tasks.insert(task.clone(), j.row.work.clone());
             Self::restore(hub, task, &mut s).await?;
             let usage = Self::usage(hub).await?;
+            let signed_out = allowance::signed_out(hub).await?;
             let pool = Pool {
                 rules: &rules,
                 snapshot: &s,
                 usage: &usage,
+                signed_out: &signed_out,
                 now: hub.clock().now(),
             };
             let named = Named {

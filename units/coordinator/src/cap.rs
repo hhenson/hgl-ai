@@ -95,6 +95,8 @@ pub struct Snapshot {
     /// The tasks with a seat document that cannot be read, and why. Each goes
     /// no further until it can. No other task waits for it.
     pub(crate) unread: BTreeMap<Task, String>,
+    /// Every seat document that cannot be read, also one of no task.
+    pub(crate) faults: Vec<String>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
@@ -115,26 +117,47 @@ impl Snapshot {
     /// Take in the document with this key. One that cannot be read holds its
     /// own task alone, and its worker still counts as far as it shows a place.
     pub fn take(&mut self, key: &str, doc: &serde_json::Value) {
-        if let Err(why) = self.read(doc) {
-            self.hold(key, doc, &why);
-        }
-    }
-
-    fn hold(&mut self, key: &str, doc: &serde_json::Value, why: &anyhow::Error) {
         use hgl_ai_kit::Seat;
         let named = key.strip_prefix("doc.bridge.seat.");
         let named = named.and_then(|key| Seat::from_key(key).ok());
-        let named = named.or_else(|| Seat::deserialize(&doc["seat"]).ok());
-        let (task, role) = match named {
+        let parts = Seat::deserialize(&doc["seat"]).ok();
+        // The key says whose place it is. Other parts would hide that worker.
+        let read = match (&named, &parts) {
+            (Some(_), _) if parts != named => Err(anyhow::anyhow!(
+                "its seat is not the one that its key names"
+            )),
+            (None, None) => Err(anyhow::anyhow!("it names no seat")),
+            _ => self.read(doc),
+        };
+        if let Err(why) = read {
+            self.hold(key, doc, named.or(parts), &why);
+        }
+    }
+
+    fn hold(
+        &mut self,
+        key: &str,
+        doc: &serde_json::Value,
+        seat: Option<hgl_ai_kit::Seat>,
+        why: &anyhow::Error,
+    ) {
+        use hgl_ai_kit::Seat;
+        let why = format!("{key} cannot be read: {why}");
+        self.faults.push(why.clone());
+        // Its turns can name writers of any task. One bad turn hides no other.
+        for turn in doc["turns"].as_array().into_iter().flatten() {
+            let _ = self.record_turn(&turn["body"]);
+        }
+        let (task, role) = match seat {
             Some(Seat::Worker { role, repo, issue }) => (Task { repo, issue }, Some(role)),
             Some(Seat::Topic { repo, issue, .. }) => (Task { repo, issue }, None),
-            // It is of no task, and the rules count the control seats.
+            // It is of no task, and the rules count the control seats. The
+            // health check names it.
             Some(Seat::Control { .. }) | None => return,
         };
         if let Some(role) = role {
             self.workers.insert(task.worker(&role), shown(doc));
         }
-        let why = format!("{key} cannot be read: {why}");
         self.unread.entry(task).or_insert(why);
     }
 

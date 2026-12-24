@@ -87,7 +87,11 @@ still counts in `tasks_in_hand` and, as far as the document or its binding's
 turns name them, on its host, account and model. Other picks keep no room for the
 reviews of that task. The coordinator never writes the document. Once a step of
 the task needs it, the task is listed in `doc.coordinator.binds` and tried again
-as above, and `open-binds` names the document and the fault.
+as above until it can be read, and `open-binds` names the document and the fault.
+A document whose seat is not the one that its key names is such a fault too.
+An event that is judged by the worker's document, as the end of a turn that ran
+out, is kept in the task's row and judged then, in order. The health check
+`seat-documents` names every such document at once, also one of no task.
 
 The `park` of a refusal states what the task waits for in `for` (#3886):
 
@@ -129,6 +133,16 @@ until the next reset. While N is full nothing is listed, since the end that make
 a place offers it to every task. `evt.bridge.account` names the document of an
 account before usage has written it. The list keeps that name, so the watcher
 sees the first reading of an account too.
+
+A login that is signed out gets no worker, whatever its last figures say
+(#3917): the bridge would start no turn there. `evt.bridge.account` says so, by
+the bridge's host and the login, and `doc.coordinator.allowances` keeps it over
+a restart. The refusal is `signed-out`, and a task that is parked for it waits
+`for` the `owner`. An operator's step cannot set it aside. A worker that is
+bound stays bound. The first reading that is signed in routes the waiting
+reviews and offers the room, as an allowance that is back does.
+Usage reads the same event and can be behind. A review or a task that is refused
+by the old figures is listed as above, and the `allowance-reset` sends it.
 
 A turn can end on a spent allowance (`evt.bridge.turn` with outcome `quota`)
 before a reading shows it, and the bridge ends its note with it (#4135). From
@@ -224,13 +238,13 @@ failures (hgl-ai#3833).
 `doc.coordinator.accounts` says for each account of the rules, and each model
 that the mix offers on it, whether it gets work now, and if not why and until
 when (#3904). Its contract has the fields, the words and their order.
-`Pool::standing` (`src/standing.rs`) gives all that stands against a model on
-an account: the hold, the limits and the usage. The picker refuses where it
-gives anything, and the document states what ends last of it.
+`Pool::standing` (`src/standing.rs`) gives all that stands against a model on an
+account: a sign-out, the hold, the limits and the usage. The picker refuses
+where it gives anything, and the document states what ends last of it.
 
 A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
-bindings, the pool, the list of spent turns (`ran_out`) or that of open binds
+bindings, the pool, the list of sign-outs and spent turns or that of open binds
 (`doc.coordinator.binds`) change. It also looks
 when time alone does: a reset, the start or end of a reservation, a hold's end,
 or a reading that passes a guard's `max_age_s`. A look that fails is logged and
@@ -246,7 +260,8 @@ up a decision.
   `until`: the picker gives it no new task. The detail names the host, as the
   health check `open-binds` does. A task that is listed for that host can still
   ask it again.
-- `signed-out` is not written yet (#3917).
+- `signed-out` is a login whose newest `evt.bridge.account` says so (#3917). It
+  has no `until`: a person must sign in.
 
 ## Live figures
 

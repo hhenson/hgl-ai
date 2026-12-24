@@ -76,37 +76,41 @@ async fn the_landers_own_landing_is_not_recorded_again() -> Result<()> {
     Ok(())
 }
 
-/// A merge of pull request 34 by the lander's address, on `main`.
-async fn by_a_lander(fleet: &Fleet) -> Result<String> {
+/// A merge of this head of pull request 34 by the lander's address, on `main`.
+async fn by_a_lander(fleet: &Fleet, head: &str) -> Result<String> {
     let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
     let who = CommitIdentity {
         name: "hgl-ai lander".into(),
         email: "lander@hgl-ai.invalid".into(),
     };
+    let tree = ws.tree_of(head).await?;
     let merge = ws
-        .commit_tree(&s.tree, &[&s.main, &s.head], "own", &who, Time::UNIX_EPOCH)
+        .commit_tree(&tree, &[&s.main, head], "own", &who, Time::UNIX_EPOCH)
         .await?;
     ws.run_checked(&["update-ref", MAIN, &merge], None, None)
         .await?;
-    told(fleet, "pr-34", 34, &s.head, &merge).await?;
+    told(fleet, "pr-34", 34, head, &merge).await?;
     Ok(merge)
 }
 
 /// EVT no longer holds the event of the lander's own landing. The mark that states
-/// its attempt tells it from a merge of v2's lander, which has the same address.
+/// its attempt tells it from a merge of v2's lander, which has the same address. A head
+/// that came with it is recorded all the same, of an override as by hand (hgl-ai#4384).
 #[tokio::test]
 async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result<()> {
-    for marked in [true, false] {
+    for marked in [Some(By::Rules), Some(By::Override), None] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         let (ws, r) = (&fleet.rig.primary, &fleet.rig);
-        if marked {
+        let inner = with_text(ws, &r.staged.main, "docs/inner", "1\n").await?;
+        let outer = with_text(ws, &inner, "docs/outer", "2\n").await?;
+        if let Some(by) = marked {
             let land = Land {
                 pr: 34,
                 base: r.staged.main.clone(),
-                head: r.staged.head.clone(),
+                head: outer.clone(),
                 visit: visit_of(&r.visit, 34),
-                by: By::Rules,
-                evidence: Some(Evidence {
+                by,
+                evidence: (by == By::Rules).then(|| Evidence {
                     issues: vec![],
                     facts: "f".repeat(64),
                     hub: vec![Bound {
@@ -128,10 +132,10 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
             ws.run_checked(&["update-ref", MARK, &mark], None, None)
                 .await?;
         }
-        let own = by_a_lander(&fleet).await?;
-        if marked {
+        let own = by_a_lander(&fleet, &outer).await?;
+        if marked.is_some() {
             // Its head came with the landing of 34, which only the mark tells of.
-            told(&fleet, "pr-36", 36, &"e".repeat(40), &own).await?;
+            told(&fleet, "pr-36", 36, &inner, &own).await?;
         }
         let head = with_text(ws, &own, "docs/b", "3\n").await?;
         let by_hand = merged(&fleet, &own, &head).await?;
@@ -139,8 +143,19 @@ async fn a_landers_merge_without_its_event_is_told_apart_by_the_mark() -> Result
         let (lander, running) = fleet.start(fleet.site()).await?;
         until(&lander, &hub, |hub| passed(hub, &by_hand)).await;
         assert!(passed(&hub, &own));
-        let expected: &[u64] = if marked { &[36, 35] } else { &[34, 35] };
+        let expected: &[u64] = match marked {
+            Some(_) => &[36, 35],
+            None => &[34, 35],
+        };
         assert_eq!(recorded(&hub), expected);
+        if let Some(by) = marked {
+            let body = stated(&hub, LANDED).remove(0).body;
+            let mark = match by {
+                By::Rules => "rules",
+                By::Override => "owner",
+            };
+            assert_eq!((&body["mark"], &body["units"]), (&json!(mark), &json!([])));
+        }
         running.stop().await?;
     }
     Ok(())
@@ -214,7 +229,8 @@ async fn a_write_that_fails_records_the_merge_by_hand_once() -> Result<()> {
 }
 
 /// The head of pull request 36 came onto `main` inside the lander's landing of 34: it
-/// landed as that one did, and names no unit again (hgl-ai#4366).
+/// landed as that one did, and names no unit again (hgl-ai#4366). Others that Forge names
+/// the same merge for did not come with it: a person marked them (hgl-ai#4384).
 #[tokio::test]
 async fn a_head_that_came_with_another_landing_is_recorded_as_that_one() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -226,23 +242,66 @@ async fn a_head_that_came_with_another_landing_is_recorded_as_that_one() -> Resu
     drop(lander);
     fleet.clock.advance(seconds(600));
     let own = fleet.on(MAIN).await?;
-    let head = "e".repeat(40);
-    told(&fleet, "pr-36", 36, &head, &own).await?;
+    let (head, base) = (&fleet.rig.staged.head, &fleet.rig.staged.main);
+    let unknown = "e".repeat(40);
+    // The second was on `main` before the landing.
+    let others = [
+        (36, head, "rules"),
+        (40, base, "owner"),
+        (41, &unknown, "owner"),
+    ];
+    for (pr, head, _) in others {
+        told(&fleet, &format!("pr-{pr}"), pr, head, &own).await?;
+    }
     let (lander, running) = fleet.start(fleet.site()).await?;
-    until(&lander, &hub, |hub| passed(hub, &own)).await;
-    assert_eq!(recorded(&hub), [34, 36]);
-    let event = stated(&hub, LANDED).pop().unwrap();
-    assert_eq!(event.env.about.unwrap().head, Some(head));
-    let base = &fleet.rig.staged.main;
-    assert_eq!(
-        event.body,
-        json!({
-            "merge": {"merge_commit": own, "resulting_main": own, "previous_main": base},
-            "units": [],
-            "mark": "rules"
-        })
-    );
+    until(&lander, &hub, |hub| recorded(hub).len() > 3).await;
+    assert_eq!(recorded(&hub), [34, 36, 40, 41]);
+    let events = stated(&hub, LANDED);
+    for (event, (pr, head, mark)) in events[1..].iter().zip(others) {
+        assert_eq!(event.env.about.as_ref().unwrap().head.as_ref(), Some(head));
+        assert_eq!(
+            event.body,
+            json!({
+                "merge": {"merge_commit": own, "resulting_main": own, "previous_main": base},
+                "units": [],
+                "mark": mark
+            }),
+            "{pr}"
+        );
+    }
     running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#4384: two pull requests of a stack came with one merge by hand. Forge can tell
+/// of either first, and only that record names the units.
+#[tokio::test]
+async fn a_stack_merged_by_hand_names_its_units_once() -> Result<()> {
+    for inner_first in [true, false] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
+        let inner = with_text(ws, &base, "units/demo/unit.toml", MANIFEST).await?;
+        let outer = with_text(ws, &inner, "units/demo/c", "3\n").await?;
+        let merge = merged(&fleet, &base, &outer).await?;
+        let mut stack = [(35, &inner), (36, &outer)];
+        if !inner_first {
+            stack.reverse();
+        }
+        for (pr, head) in stack {
+            told(&fleet, &format!("pr-{pr}"), pr, head, &merge).await?;
+        }
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        until(&lander, &hub, |hub| recorded(hub).len() > 1).await;
+        assert_eq!(recorded(&hub), stack.map(|(pr, _)| pr));
+        let landed = stated(&hub, LANDED);
+        assert_eq!(landed[0].body["units"][0]["unit"], "demo");
+        assert_eq!(landed[1].body["units"], json!([]));
+        for event in landed {
+            assert_eq!(event.body["mark"], "owner");
+            assert_eq!(event.body["merge"]["merge_commit"], merge);
+        }
+        running.stop().await?;
+    }
     Ok(())
 }
 

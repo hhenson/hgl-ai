@@ -687,6 +687,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
         // The NOTE write can have succeeded just before a lost reply or
@@ -836,13 +837,15 @@ impl Dispatch {
             snapshot.tasks.insert(task.clone(), work);
             Self::restore(hub, task, &mut snapshot).await?;
             let usage = Self::usage(hub).await?;
+            let signed_out = allowance::signed_out(hub).await?;
             if j.row.routing.quota.is_some() {
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
             }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
                 usage: &usage,
+                signed_out: &signed_out,
                 now: hub.clock().now(),
             };
             let check = |main, carry| {
@@ -888,7 +891,7 @@ impl Dispatch {
             if let Some(d) = dispute {
                 // No other account can answer it.
                 let own = d.offer(task, &snapshot);
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
                 spent.retain(|o| own.as_ref() == Some(o));
             }
             if let Ok(facts) = &checked {
@@ -1041,7 +1044,7 @@ impl Dispatch {
             // first cause. A dispute waits for its own.
             let mut asked = [&review, &sendback].into_iter().flatten();
             if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
-                spent = rules.spent(&usage, hub.clock().now());
+                spent = rules.spent(&usage, &signed_out, hub.clock().now());
             }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {

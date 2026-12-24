@@ -549,6 +549,7 @@ async fn a_seat_document_that_cannot_be_read_stops_no_other_task() {
         json!({"voided":[1]}),
         json!({"turns":"none"}),
         json!({"bindings":"none"}),
+        json!({"seat":"none"}),
     ] {
         let (mut p, unit, ctx, _) = full().await;
         let mut binding = bind_requests(&p)[0].body.clone();
@@ -595,10 +596,20 @@ async fn a_task_with_a_bad_seat_document_starts_once_it_can_be_read() {
     assert_eq!(level, hgl_ai_kit::Level::Warn);
     let why = format!("hgl-ai#77: {key} cannot be read");
     assert!(detail.contains(&why), "{detail}");
+    let since = detail.split(": ").next().unwrap().to_owned();
+
+    // A try that finds it as bad keeps the entry, with the time of the first.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.starts_with(&since), "{detail}, not {since}");
+    assert_eq!(assigned(&p), [FIRST, 66]);
 
     revise(&p, "bridge.host-a", &key, |doc| doc["voided"] = json!([])).await;
     p.clock.advance(chrono::Duration::seconds(300));
-    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
     for _ in 0..2 {
         assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
         assert_eq!(assigned(&p), [FIRST, 66, 77]);
@@ -606,4 +617,25 @@ async fn a_task_with_a_bad_seat_document_starts_once_it_can_be_read() {
     assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A control seat's document is of no task, so nothing waits that names it.
+#[tokio::test]
+async fn the_health_check_names_a_bad_document_of_no_task() {
+    use hgl_ai_kit::Level;
+    let (p, _, ctx, _) = setup().await;
+    let check = async || {
+        let checks = dispatch().checks(&ctx).await;
+        let check = checks.into_iter().find(|c| c.name == "seat-documents");
+        let check = check.unwrap();
+        (check.level, check.detail)
+    };
+    assert_eq!(check().await.0, Level::Ok);
+    let key = "doc.bridge.seat.control.architect";
+    let bridge = p.connect("bridge.host-a");
+    let doc = json!({"seat":{"kind":"control","name":"architect"},"turns":"none"});
+    bridge.doc_create(key, doc).await.unwrap();
+    let (level, detail) = check().await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains(key), "{detail}");
 }

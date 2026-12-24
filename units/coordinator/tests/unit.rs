@@ -2,6 +2,7 @@
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[path = "unit/accounts.rs"]
 mod accounts;
@@ -39,6 +40,7 @@ struct Fixture {
     rules: Rules,
     usage: Vec<UsageRecord>,
     snapshot: Snapshot,
+    signed_out: BTreeSet<Login>,
 }
 
 fn fixtures() -> Fixture {
@@ -71,6 +73,7 @@ fn fixtures() -> Fixture {
         .unwrap(),
         usage,
         snapshot: Snapshot::default(),
+        signed_out: BTreeSet::new(),
     }
 }
 
@@ -80,6 +83,7 @@ impl Fixture {
             rules: &self.rules,
             snapshot: &self.snapshot,
             usage: &self.usage,
+            signed_out: &self.signed_out,
             now: parse_stamp(NOW).unwrap(),
         }
     }
@@ -105,6 +109,27 @@ impl Fixture {
             "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
         }},"reservations":[]})).unwrap();
     }
+}
+
+/// Its last figures are fresh, and no guard names it.
+#[test]
+fn a_login_that_is_signed_out_gets_no_worker_whatever_its_figures_say() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    let out = |host: &str| {
+        BTreeSet::from([Login {
+            host: host.into(),
+            login: "a".into(),
+        }])
+    };
+    // The other host has a login of the same name.
+    f.signed_out = out("b");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("a"));
+    f.signed_out = out("a");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("b"));
+    f.rules.mix[0].models.truncate(1);
+    let why = f.select(1, "impl").unwrap_err();
+    assert!(why.contains("a: signed-out"), "{why}");
 }
 
 #[test]
@@ -622,6 +647,7 @@ fn load_and_holders_follow_the_effective_handoff() {
 fn a_seat_document_that_cannot_be_read_still_takes_its_place() {
     let bound = json!({"number":1,"host":"a","account":"a","model":"balanced"});
     let turn = json!({"body":{"binding":1,"host":"a","account":"a","model":"balanced"}});
+    let other = task(9).worker("impl").parts();
     let mut with_text = bound.clone();
     with_text["number"] = json!("1");
     for (bad, places) in [
@@ -641,14 +667,20 @@ fn a_seat_document_that_cannot_be_read_still_takes_its_place() {
             0,
         ),
         (json!({"bindings":[],"voided":"none"}), 0),
+        // The key alone still names the worker.
+        (json!({"bindings":[bound],"seat":"none"}), 1),
+        (json!({"bindings":[bound],"seat":{"kind":"work"}}), 1),
+        (json!({"bindings":[bound],"seat":other}), 1),
     ] {
         let mut f = fixtures();
         f.rules.mix.truncate(1);
         f.limit("a", 1);
         let w = task(1).worker("impl");
         let mut doc = bad.clone();
-        doc["seat"] = w.parts();
-        assert!(f.snapshot.clone().seat(doc.clone()).is_err(), "{bad}");
+        if bad.get("seat").is_none() {
+            doc["seat"] = w.parts();
+            assert!(f.snapshot.clone().seat(doc.clone()).is_err(), "{bad}");
+        }
         let key = format!("doc.bridge.seat.{}", w.seat().key().unwrap());
         f.snapshot.take(&key, &doc);
         assert_eq!(f.snapshot.in_hand().len(), places, "{bad}");

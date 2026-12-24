@@ -469,7 +469,7 @@ impl Dispatch {
             return Ok(());
         };
         let mut seats = Snapshot::default();
-        seats.take(&closing::doc_key(&worker.seat())?, &doc);
+        seats.seat(doc.clone())?;
         seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let bound = seats.workers.get(&worker).filter(|h| !h.cleared);
         let Some(binding) = bound.and_then(|h| Some(h.current.as_ref()?.number)) else {
