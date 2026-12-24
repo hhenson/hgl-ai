@@ -177,6 +177,9 @@ struct Dropped {
     // As in `What::Dropped`.
     task: Option<u64>,
     seq: u64,
+    // As `What::SetAside`: no drop if a refusal ended this ask.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    aside: bool,
 }
 
 impl Refusals {
@@ -243,7 +246,8 @@ impl Refusals {
     /// Keep an operator's drop, whether or not its entry was seen here.
     /// True if it is new.
     pub fn dropped(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
-        let (What::Dropped(task), Some(request), Some(head)) = (&a.what, &a.request, &a.head)
+        let (What::Dropped(task) | What::SetAside(task), Some(request), Some(head)) =
+            (&a.what, &a.request, &a.head)
         else {
             return false;
         };
@@ -256,6 +260,9 @@ impl Refusals {
             head: head.clone(),
             task: *task,
             seq: a.seq,
+            // A plain drop of the same ask stands.
+            aside: matches!(a.what, What::SetAside(_))
+                && self.drops.get(request).is_none_or(|d| d.aside),
         };
         self.drops.insert(request.clone(), drop).is_none()
     }
@@ -265,7 +272,10 @@ impl Refusals {
         let mut found = BTreeSet::new();
         for (request, d) in &self.drops {
             let own = d.task.is_none_or(|n| n == issue);
-            if own && d.pr == now.pr && d.head == now.head && now.holds(d.seq) {
+            // The refusal can come before the set-aside or after it.
+            let refused = d.aside && self.ended.values().any(|r| r.request == *request);
+            let here = d.pr == now.pr && d.head == now.head && now.holds(d.seq);
+            if own && here && !refused {
                 found.insert(request.clone());
             }
         }

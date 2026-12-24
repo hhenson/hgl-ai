@@ -980,6 +980,13 @@ includes a step which the drop had already ended (#3384). If the entry is of
 the step's own request, that went out before the drop was known.
 Only an operator can take it out, so one `escalate` asks for that.
 
+A landing attempt that an operator set aside (`set-aside`, #4324) counts by what
+became of it. One that landed is no drop: `evt.lander.landed` ends the task. One
+set aside as `missed` counts as a drop of its ask, since the lander then refuses
+the coordinator's asks for that head. So does one that had missed before, unless
+a refusal of that ask is on record: then the refusal counts. A refused set-aside
+and one of an override's own attempt say nothing of an ask.
+
 Ask the lander before reviewing again when only `main` moved, or when a
 merge may carry the earlier head's receipt and the policy stage allows it
 (#2409). Contradictory answers at the earlier head carry nothing. If the
@@ -1005,7 +1012,7 @@ neither mends it.
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
 | the request itself refused | one `escalate` at once, then as for any other refusal or when `main` moves |
-| operator drop | one `land-dropped` decision, then nothing more at this head |
+| operator drop, or its attempt set aside and not landed | one `land-dropped` decision, then nothing more at this head |
 
 Read typed fields only. The refusal line is shown, never judged.
 The end of the task marks the step landed or closed.
@@ -1138,7 +1145,7 @@ override merge REPO#PR HEAD`.
 | The reviewer gave no receipt | `step review` |
 | No reviewer can be picked, the reviewer's host is gone, the evidence conflicts, or the designer's read fails | a new head or other rules where that helps, or `merge` |
 | The landing's ask ended, or its gate was not run | `step land` |
-| The operator dropped this head's ask | a new head, or `merge` |
+| The operator dropped this head's ask, or set its attempt aside and it had not landed | a new head, an ask by the owner or the operator, or `merge` |
 | No row of the landing settings gives a gate, or the settings follow the repository | the owner's settings; for a gate also `merge` |
 | The issue is closed and its pull request open | close the pull request |
 | The forge's word on an issue or a pull request was lost, or a landing waits for it | `hgl-ai forge override read REPO N` |
