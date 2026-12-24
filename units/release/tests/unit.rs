@@ -101,13 +101,33 @@ fn the_list_is_the_table_of_the_design() {
             ("hgl-ai", Next::File, Cut::VersionLanding, vec![], 0),
         ]
     );
-    // The tap alone changes on GitHub first, and every formula is in it.
-    let from_github = list.sync.iter().filter(|s| s.from == From::Github);
-    let from_github: Vec<_> = from_github.map(|s| s.repo.as_str()).collect();
-    assert_eq!(from_github, ["homebrew-hgraph"]);
-    assert!(!list.to_github("homebrew-hgraph"));
-    assert!(list.to_github("hgl_spec") && list.to_github("hgraph"));
-    assert!(!list.to_github("not-listed"));
+    // Every repository that the daily job syncs (the operator, 24 December, on
+    // hgl-ai#4348), and the tap alone from GitHub.
+    let mut to_github: Vec<_> = list.releases.iter().map(|r| r.repo.as_str()).collect();
+    let (forge, github): (Vec<_>, Vec<_>) = list.sync.iter().partition(|s| s.from == From::Forge);
+    to_github.extend(forge.iter().map(|s| s.repo.as_str()));
+    to_github.sort_unstable();
+    assert_eq!(
+        to_github,
+        [
+            "hgl-ai",
+            "hgl-compiler",
+            "hgl-project",
+            "hgl-runtime",
+            "hgl_core",
+            "hgl_jetbrains_plugin",
+            "hgl_spec",
+            "hgl_std",
+            "hgraph",
+            "hgraph_spec",
+            "hgraph_spec_audit",
+            "hgraph_std",
+        ]
+    );
+    assert!(to_github.iter().all(|repo| list.to_github(repo)));
+    let github: Vec<_> = github.iter().map(|s| s.repo.as_str()).collect();
+    assert_eq!(github, ["homebrew-hgraph"]);
+    assert!(!list.to_github("homebrew-hgraph") && !list.to_github("not-listed"));
 }
 
 #[test]

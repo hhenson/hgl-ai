@@ -6,7 +6,9 @@
 # builder packs a unit's artifact into this one for each row that names it (hgl-ai#4358).
 
 # --- Only synced ----------------------------------------------------------------------
-# The submodule pins of the released repositories: each must be on GitHub's main.
+# Every other repository that the forge holds as a copy of one on GitHub. Each repository
+# below that is released is synced too, by its `[[release]]`. A sync goes only to a
+# repository that is on GitHub already: none is created, and none changes its visibility.
 [[sync]]
 repo = "hgl_spec"
 
@@ -18,6 +20,15 @@ repo = "hgraph_spec"
 
 [[sync]]
 repo = "hgraph_spec_audit"
+
+[[sync]]
+repo = "hgraph_std"
+
+[[sync]]
+repo = "hgl-runtime"
+
+[[sync]]
+repo = "hgl-project"
 
 # The tap changes on GitHub first.
 [[sync]]
