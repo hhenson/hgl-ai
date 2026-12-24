@@ -360,21 +360,14 @@ async fn no_request_leaves_before_the_forge_has_its_saved_base_again() -> Result
     let name = format!("refs/landing/ahead/{base}");
     let args = ["update-ref", "-d", &name];
     primary.run_checked(&args, None, None).await?;
-    let refusing = primary.path().join("hooks/no-ahead");
-    std::fs::write(&refusing, "")?;
-    // The first push was before the loss. After the second refusal the look of the first
-    // one is over, and has sent all that it was to send.
-    let pushes = || {
-        let all = moved(&run).into_iter().flatten();
-        all.filter(|[_, new, _]| *new == base).count()
-    };
-    run.until(|hub| landings(hub).len() == 1 && pushes() >= 3)
-        .await?;
-    assert_eq!(asked_for(&run.hub), [34, 35, 36]);
-    assert_eq!(kept(&run).await?, [""; 0]);
-    std::fs::remove_file(refusing)?;
+    std::fs::write(primary.path().join("hooks/no-ahead"), "once\ntwice\n")?;
+    // In one run: a restart has neither the commit nor the ref, and plans a new base.
     run.until(|hub| gates(hub).len() == 4).await?;
+    assert_eq!(landings(&run.hub), [34]);
     assert_eq!(gates(&run.hub)[3], (36, base.clone()));
+    // The one from before the loss, two that were refused, and the one before the request.
+    let all = moved(&run).into_iter().flatten();
+    assert_eq!(all.filter(|[_, new, _]| *new == base).count(), 4);
     assert_eq!(primary.resolve_commit(&name).await?, base);
     assert!(stated(&run.hub, REFUSED).is_empty());
     run.running.stop().await?;

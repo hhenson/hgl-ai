@@ -7,8 +7,8 @@
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
 # without a landing; `attempts` keeps what each landing stated, and `questions` the pull
 # request of each question about one; `moves` leaves the next of those without an answer;
-# `ahead` keeps each move of the staged bases and their fence, and none of the bases is taken
-# while `no-ahead` is there;
+# `ahead` keeps each move of the staged bases and their fence, and each line of `no-ahead`
+# refuses one push of a base;
 # `on-identity` is run at each question that is about none, before its answer.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
@@ -42,7 +42,8 @@ while read -r old new name; do
   esac
 done
 [ -z "$moved" ] || echo "$moved" >>"$here/ahead"
-if [ -n "$base" ] && [ -e "$here/no-ahead" ]; then
+if [ -n "$base" ] && [ -s "$here/no-ahead" ]; then
+  sed -i 1d "$here/no-ahead"
   echo "no staged base is taken" >&2
   exit 1
 fi
