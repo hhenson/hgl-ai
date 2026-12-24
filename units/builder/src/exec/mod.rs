@@ -434,6 +434,24 @@ impl From<HostError> for Prep {
 pub struct Spent {
     pub files: usize,
     pub bytes: u64,
+    /// Each file has the whole limit of bytes for itself.
+    pub each: bool,
+}
+
+impl Spent {
+    /// For files that no step declared: the bytes of one count for no other.
+    pub fn each() -> Self {
+        Self {
+            each: true,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        if !self.each {
+            self.bytes += bytes;
+        }
+    }
 }
 
 /// Keep the source versions across attempts, while saving each attempt's
