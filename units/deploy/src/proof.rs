@@ -1956,6 +1956,17 @@ impl Proof<'_> {
         })
     }
 
+    /// The version of each unit in this package.
+    pub(crate) async fn packed_versions(&self, id: &str) -> Result<Map<String, String>> {
+        let key = format!("doc.builder.build.{id}");
+        let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+        let package = doc.await?.value;
+        one_tree([&package])?;
+        let rows = package["packed"].as_array().into_iter().flatten();
+        let of = |row: &Value| (string(&row["unit"]).into(), string(&row["version"]).into());
+        Ok(rows.map(of).collect())
+    }
+
     /// The packages that an override selects together, also those of the
     /// platforms that this order is not for.
     pub(crate) async fn check_together(&self, builds: &Map<String, String>) -> Result<()> {

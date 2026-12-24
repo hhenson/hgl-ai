@@ -387,6 +387,11 @@ impl Deploy {
             }
         }
         proof.prune(p, &hosts).await?;
+        let newest = prune::newest_order(&hosts);
+        let restored = newest > p.orders;
+        if restored {
+            p.drop_old_overrides(newest, &stamp(h));
+        }
         if let Some(f) = &p.flight {
             let op = f.op();
             let end = ways::end(f.id());
@@ -401,7 +406,10 @@ impl Deploy {
             };
             // The set is older than the report, as after it was restored.
             let past = r.past(f.id());
-            let spent = (past && r.completed.as_deref() != Some(f.id())).then(|| {
+            // Also where it is the last one of this host: a later one of another host shows
+            // that its request went on from here.
+            let later = restored || r.completed.as_deref() != Some(f.id());
+            let spent = (past && later).then(|| {
                 format!(
                     "{} had finished order {} before the set was restored",
                     op.host,
@@ -1035,8 +1043,7 @@ impl Proof<'_> {
     }
 
     /// The stalled units whose wanted version can be installed on each host that runs them.
-    /// Each with its builds that were made without a step and that an override takes now: the
-    /// set does not see that such a build was replaced.
+    /// Each with what an override takes now: the set does not see that a build was replaced.
     async fn fitting(&self, plan: &mut Plan) -> Map<String, Fit> {
         let mut fits = Map::new();
         let stalled: Vec<_> = plan.stalled.keys().cloned().collect();
@@ -1060,12 +1067,20 @@ impl Proof<'_> {
                     && (&a.unit, &a.version) == (unit, version)
                     && platforms.contains(&a.platform)
             });
-            let passed: Set<_> = passed.map(|(id, _)| id.clone()).collect();
+            let mut passed: Set<_> = passed.map(|(id, _)| id.clone()).collect();
+            for platform in platforms {
+                let last = plan.latest_attempt(unit, version, platform, None);
+                passed.extend(last.filter(|(_, a)| a.passed).map(|(id, _)| id.clone()));
+            }
             if unit == "release" {
                 self.find_origins(plan, &passed).await;
             }
             let plan = &*plan;
-            let mut marked = Set::new();
+            let mut fit = Fit {
+                marked: Set::new(),
+                refused: Map::new(),
+                together: true,
+            };
             for id in &passed {
                 let a = &plan.builds[id];
                 let op = Operation {
@@ -1075,76 +1090,74 @@ impl Proof<'_> {
                     host: String::new(),
                     prior: String::new(),
                 };
-                let work = self.build(plan, &op, &a.platform, &a.without).await;
-                if work.is_ok() {
-                    marked.insert(id.clone());
+                match self.build(plan, &op, &a.platform, &a.without).await {
+                    Ok(_) if a.without.is_empty() => {}
+                    Ok(_) => {
+                        fit.marked.insert(id.clone());
+                    }
+                    Err(e) => {
+                        let replaced = e.downcast_ref::<Replaced>().filter(|r| r.retry());
+                        fit.refused
+                            .insert(id.clone(), replaced.map(|r| r.id.clone()));
+                    }
                 }
             }
-            let fit = match unit == "release" {
-                true => self.together(plan, version, platforms, marked).await,
-                false => Fit {
-                    marked,
-                    together: true,
-                },
-            };
+            if unit == "release" {
+                self.together(plan, version, platforms, &mut fit).await;
+            }
             fits.insert(unit.clone(), fit);
         }
         fits
     }
 
-    /// The packages that an override selects must come from one tree. Of the `marked` ones
+    /// The packages that an override selects must come from one tree. Of the marked ones
     /// leave those that go together, the newest first.
-    async fn together(
-        &self,
-        plan: &Plan,
-        version: &str,
-        platforms: &Set<String>,
-        marked: Set<String>,
-    ) -> Fit {
-        let mut selections = vec![Map::new()];
+    async fn together(&self, plan: &Plan, version: &str, platforms: &Set<String>, fit: &mut Fit) {
+        // Each tree that the packages so far can come from, with the first ones from it.
+        let mut trees = vec![(Map::<String, String>::new(), Set::<String>::new())];
         for platform in platforms {
             let last = plan.latest_attempt("release", version, platform, None);
             let mut ids: Vec<_> = match last.filter(|(_, a)| a.passed) {
                 Some((id, a)) => vec![(a.seq, id)],
-                None => marked
-                    .iter()
-                    .map(|id| (&plan.builds[id], id))
-                    .filter(|(a, _)| a.platform == *platform)
-                    .map(|(a, id)| (a.seq, id))
-                    .collect(),
+                None => {
+                    let marked = fit.marked.iter().map(|id| (&plan.builds[id], id));
+                    let marked = marked.filter(|(a, _)| a.platform == *platform);
+                    marked.map(|(a, id)| (a.seq, id)).collect()
+                }
             };
             if ids.is_empty() {
                 // The way of this platform is the builder's.
-                return Fit {
-                    marked,
-                    together: false,
-                };
+                fit.together = false;
+                return;
             }
             ids.sort_unstable();
-            let mut longer = Vec::new();
-            for selection in &selections {
-                // A few are enough, and keep the number of selections small.
-                for (_, id) in ids.iter().rev().take(4) {
-                    let mut selection = selection.clone();
-                    selection.insert(platform.clone(), (*id).clone());
-                    longer.push(selection);
+            let mut packages = Vec::new();
+            for (_, id) in ids.into_iter().rev() {
+                if let Ok(package) = self.packed_versions(id).await {
+                    packages.push((id.clone(), package));
                 }
             }
-            selections = longer;
-        }
-        for selection in selections {
-            if self.check_together(&selection).await.is_ok() {
-                let chosen = selection.into_values().filter(|id| marked.contains(id));
-                return Fit {
-                    marked: chosen.collect(),
-                    together: true,
-                };
+            let mut longer: Vec<(Map<String, String>, Set<String>)> = Vec::new();
+            for (tree, chosen) in &trees {
+                for (id, package) in &packages {
+                    let mut held = package.iter();
+                    if held.any(|(unit, v)| tree.get(unit).is_some_and(|other| other != v)) {
+                        continue;
+                    }
+                    let mut tree = tree.clone();
+                    tree.extend(package.clone());
+                    if longer.iter().all(|(known, _)| *known != tree) {
+                        let mut chosen = chosen.clone();
+                        chosen.insert(id.clone());
+                        longer.push((tree, chosen));
+                    }
+                }
             }
+            trees = longer;
         }
-        Fit {
-            marked: Set::new(),
-            together: false,
-        }
+        fit.together = !trees.is_empty();
+        let chosen = trees.into_iter().next().unwrap_or_default().1;
+        fit.marked.retain(|id| chosen.contains(id));
     }
 
     /// The contracts that the target consumes and no other unit is known to

@@ -45,6 +45,9 @@ pub(crate) fn restarts(rules: &Value, hosts: &Map<String, Value>) -> Map<String,
 pub(crate) struct Fit {
     /// Its builds that were made without a step.
     pub marked: Set<String>,
+    /// Its passed builds that an override refuses now, each with the replaced build to make
+    /// again, where that is why.
+    pub refused: Map<String, Option<String>>,
     /// The builds of all platforms can be selected together.
     pub together: bool,
 }
@@ -109,6 +112,12 @@ impl Plan {
                 && self.waiting.get(run).is_some_and(|cause| cause != run)
             {
                 return Some(format!("hgl-ai deploy recover {run} --reason TEXT"));
+            }
+            if let Some(replaced) = fit.refused.get(id) {
+                // Deploy asks for it, too. Once builder has accepted, a new one is on its way.
+                let again = replaced.as_ref();
+                let again = again.filter(|id| !self.retried.contains_key(*id))?;
+                return Some(format!("hgl-ai build again {again}"));
             }
             // Only by its name, where a later one is no longer kept.
             named |= self.build_gap(a);

@@ -188,8 +188,13 @@ no longer has. The report has that order (`order`), and the service puts it in `
 agent takes it back, or waits for the repair of a broken unit, and the host then gets orders
 again. The other hosts do meanwhile. A flight in that set which its host has finished before
 is dropped, and its request ends for the other hosts, too. An agent that sees the set
-before the service does so changes nothing until its own order is there. A report from an older agent does not have the order.
+before the service does so changes nothing until its own order is there. A report from
+an older agent does not have the order.
 That host gets none, and `stalled` names the host and unit.
+
+An order in a host's report that is newer than each order of the set also shows that the set
+was restored. Its overrides can have been carried out since, and rolled back, so they end
+with that reason in `closed`. Ask again for one that was not.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the

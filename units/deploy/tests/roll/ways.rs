@@ -298,6 +298,67 @@ async fn a_finished_override_in_a_restored_set_does_not_reach_the_other_host() {
     running.stop().await.unwrap();
 }
 
+/// The same, and only the other host had a later order. The set is from before the override's
+/// first order, or from the time of that order, which is still the last one of its host.
+#[tokio::test(start_paused = true)]
+async fn a_restored_set_does_not_give_an_override_over_a_later_roll_back() {
+    for under_way in [false, true] {
+        let (mut f, running) = memory().await;
+        f.seed_builder().await;
+        let host = f.report().await;
+        f.hub("deploy").doc_create(OTHER, host).await.unwrap();
+        f.pin(&["builder"]).await;
+        f.tick().await;
+        override_builder(&f, MAIN).await.unwrap();
+        let (waiting, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        let request = waiting.asks.keys().next().unwrap().clone();
+        let first = f.tick().await;
+        f.apply(&first, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        let second = p.flight.as_ref().unwrap();
+        assert_eq!(second.op().host, "other");
+        assert_eq!(second.request.as_ref(), Some(&request));
+        let mut outcome = json!({"state":"running","signer":"install/signer",
+            "operation":second.op(),"repeated":false});
+        f.opts.host = "other".into();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        assert!(f.tick().await.asks.is_empty());
+
+        // An order rolls the other host back.
+        let h = f.hub("deploy");
+        let mut d = h.doc_get(OTHER).await.unwrap().unwrap();
+        let r = &mut d.value["units"]["builder"];
+        assert_eq!(r["build"], BUILD);
+        let later = format!("{:012}-{:064x}", 9, 9);
+        for (key, old, new) in [("version", MAIN, OLD), ("build", BUILD, BASE)] {
+            assert_eq!(outcome["operation"][key], old);
+            outcome["operation"][key] = json!(new);
+        }
+        outcome["operation"]["prior"] = json!(MAIN);
+        r["journal"]["results"][&later] = outcome;
+        r["installed"] = json!(OLD);
+        r["build"] = json!(BASE);
+        r["completed"] = json!(later);
+        h.doc_update(OTHER, d.value, d.revision).await.unwrap();
+
+        let restored = if under_way { first } else { waiting };
+        let (_, rev) = Plan::load(h).await.unwrap();
+        restored.save(h, rev).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.asks.is_empty());
+        assert_eq!(p.closed[0].id, request);
+        let why = &p.closed[0].reason;
+        assert!(why.contains("set was restored"), "{why}");
+        assert!(f.tick().await.flight.is_none());
+
+        // The operator can still ask for it again.
+        override_builder(&f, MAIN).await.unwrap();
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+        running.stop().await.unwrap();
+    }
+}
+
 /// The restored set names an older order of the unit that is in the middle of a later one,
 /// as its flight or as an ended one.
 #[tokio::test(start_paused = true)]
@@ -534,4 +595,29 @@ async fn a_restart_that_the_bridge_answered_is_waited_for_without_its_hold() {
         }
         running.stop().await.unwrap();
     }
+}
+
+/// An override refuses a build whose record was replaced, also where the set knows it only as
+/// passed.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_asks_for_a_replaced_build_and_not_for_its_roll() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    replace(f.hub("builder"), &format!("doc.builder.build.{BUILD}")).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [BUILD]);
+    assert_eq!(p.ways["builder"], format!("hgl-ai build again {BUILD}"));
+    // Builder has accepted, so there is nothing to ask for.
+    let (p, _) = tokio::join!(
+        f.tick(),
+        f.answer(
+            "builder",
+            "req.builder.again",
+            json!({"id":"20261218-191001-abcdef"})
+        )
+    );
+    assert!(p.stalled.contains_key("builder"));
+    assert!(!p.ways.contains_key("builder"), "{:?}", p.ways);
+    running.stop().await.unwrap();
 }

@@ -168,6 +168,15 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
     })
 }
 
+/// The newest order that any host has taken.
+pub(crate) fn newest_order(hosts: &Map<String, Host>) -> u64 {
+    let units = |h: &Host| {
+        let newest = h.units.values().chain(h.left.values());
+        newest.map(|r| r.journal.newest()).max()
+    };
+    hosts.values().filter_map(units).max().unwrap_or_default()
+}
+
 fn place(unit: &str, version: &str, platform: &str) -> String {
     format!("{unit}@{version}/{platform}")
 }
@@ -663,6 +672,25 @@ impl Plan {
             .collect();
         for (id, reason) in ended {
             self.close(&id, &reason, at);
+        }
+    }
+
+    /// A host has taken an order that this set never gave: the set was restored. Its overrides
+    /// can all have been carried out since, and an override goes over a pin. The one of the
+    /// flight ends with that.
+    pub(crate) fn drop_old_overrides(&mut self, newest: u64, at: &str) {
+        let flight = self.flight.as_ref().and_then(|f| f.request.clone());
+        let old = self.asks.iter().filter(|(_, r)| r.force.is_some());
+        let old = old.filter(|(id, _)| Some(*id) != flight.as_ref());
+        let old: Vec<_> = old.map(|(id, _)| id.clone()).collect();
+        for id in old {
+            let why = "the set was restored, and this override can have been carried out since. \
+                       Ask again if it was not";
+            self.close(&id, why, at);
+        }
+        // Once, or a new override would end so, too.
+        if self.flight.is_none() {
+            self.orders = newest;
         }
     }
 

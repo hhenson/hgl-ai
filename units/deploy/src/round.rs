@@ -826,17 +826,7 @@ impl Deployer<'_, '_> {
         let (main, _) = self.change();
         let main_in = installed == main;
         let fell_back = self.fell_back();
-        if self.record.build != installed.build {
-            let without = match main_in {
-                true => self.flight.without.clone(),
-                false => std::mem::take(&mut self.record.prior_without),
-            };
-            self.record.prior_without = std::mem::replace(&mut self.record.without, without);
-        }
-        self.record.installed = Some(installed.version);
-        self.record.build = installed.build;
-        self.record.prior = previous.as_ref().map(|image| image.version.clone());
-        self.record.prior_build = previous.map(|image| image.build);
+        self.note_images(installed, previous);
         // Why the build failed, and not what broke the roll-back.
         if main_in {
             self.record.reason = None;
@@ -849,6 +839,21 @@ impl Deployer<'_, '_> {
         self.record.reason.get_or_insert_with(|| ENDED.into());
         self.record.interrupted = None;
         self.cancelled_unmarked().await
+    }
+
+    /// What the helper found installed, one of the two builds of the order.
+    fn note_images(&mut self, installed: Image, previous: Option<Image>) {
+        if self.record.build != installed.build {
+            let without = match installed == self.change().0 {
+                true => self.flight.without.clone(),
+                false => std::mem::take(&mut self.record.prior_without),
+            };
+            self.record.prior_without = std::mem::replace(&mut self.record.without, without);
+        }
+        self.record.installed = Some(installed.version);
+        self.record.build = installed.build;
+        self.record.prior = previous.as_ref().map(|image| image.version.clone());
+        self.record.prior_build = previous.map(|image| image.build);
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
@@ -1049,10 +1054,18 @@ impl Deployer<'_, '_> {
                 self.mark_failed();
                 return self.restore(true).await;
             }
-            Inspection::Complete { installed, .. }
-                if matches!(self.record.state, State::Checking | State::Installing)
-                    && installed == base =>
+            Inspection::Complete {
+                installed,
+                previous,
+            } if matches!(self.record.state, State::Checking | State::Installing)
+                && installed == base =>
             {
+                // A look that failed before had left it unknown.
+                if self.record.build == base.build {
+                    self.record.installed = Some(base.version);
+                } else {
+                    self.note_images(installed, previous);
+                }
                 return self
                     .cancel(
                         if just_invoked {

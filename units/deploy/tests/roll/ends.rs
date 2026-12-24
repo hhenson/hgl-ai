@@ -412,6 +412,48 @@ async fn taken_back(late: bool) {
     running.stop().await.unwrap();
 }
 
+/// The helper was silent for the whole time of a look, and its install did not commit. The
+/// version before is known again, so the host gets its next order.
+#[tokio::test(start_paused = true)]
+async fn a_host_gets_orders_again_after_a_helper_without_a_status_left_the_old_version() {
+    let (mut f, mut running) = memory().await;
+    let (p, flight) = two_hosts(&f).await;
+    let mut local = Fake::new(false);
+    local.busy = true;
+    f.apply(&p, &local).await.unwrap();
+    demo_goes(&f).await;
+    asked(&f, &mut running, "e1", &flight).await;
+    let p = f.tick().await;
+    assert_eq!(p.ended["demo"].id(), flight);
+    local.busy = false;
+    *local.unavailable.lock().unwrap() = (40, false);
+    f.apply(&p, &local).await.unwrap();
+    let r = unit(&f).await;
+    assert_eq!(r["state"], "broken");
+    assert!(r["installed"].is_null());
+
+    put(&local, false);
+    f.apply(&p, &local).await.unwrap();
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert_eq!(
+        (&r["installed"], &r["completed"]),
+        (&json!(OLD), &json!(flight))
+    );
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+
+    let p = f.tick().await;
+    assert!(p.ended.is_empty());
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    f.opts.host = "other".into();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    let next = p.flight.as_ref();
+    let next = next.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+    assert_eq!((&*next.host, &*next.prior), ("demo", OLD));
+    running.stop().await.unwrap();
+}
+
 /// The operator ends the flight while the agent's pass waits, after its start: the pass
 /// has `ended = false`, and ending changes no report revision (hgl-ai#4647). `late`: after
 /// the pass's look at the set, and before the incoming slot would start.
