@@ -26,6 +26,8 @@ use inputs::CONTRACTS;
 mod import;
 #[path = "support/release.rs"]
 mod release;
+#[path = "support/rules.rs"]
+mod rules;
 #[path = "support/search.rs"]
 mod search;
 #[path = "support/since.rs"]

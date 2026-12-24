@@ -56,6 +56,8 @@ pub struct Tuning {
     /// Seconds for which the unit waits for the reply to an act's request, and until it asks
     /// again.
     pub act_wait_seconds: u32,
+    /// Seconds for which a touch of the passkey counts, for a change of `powers`.
+    pub touch_seconds: u32,
 }
 
 impl Default for Tuning {
@@ -78,6 +80,7 @@ impl Default for Tuning {
             since_lines: 20,
             days_again_seconds: 30,
             act_wait_seconds: 60,
+            touch_seconds: 60,
         }
     }
 }
@@ -88,7 +91,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 17] = [
+const KEYS: [Key; 18] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
@@ -177,6 +180,11 @@ const KEYS: [Key; 17] = [
         range: 5..=3600,
         slot: |t| &mut t.act_wait_seconds,
     },
+    Key {
+        name: "touch_seconds",
+        range: 5..=600,
+        slot: |t| &mut t.touch_seconds,
+    },
 ];
 
 impl Tuning {
@@ -235,6 +243,7 @@ impl Tuning {
             text: kib(self.text_kib),
             record: kib(self.record_kib),
             quote: kib(self.quote_kib),
+            touch: self.touch_seconds.into(),
         }
     }
 

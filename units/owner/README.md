@@ -13,8 +13,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
   `doc.state.pr.v1`, `doc.state.thread.v2` and `doc.deploy.host.v1` (the cards),
   `evt.lander.landed.v1`, `evt.lander.refused.v1`, `evt.deploy.rolled.v1` and
   `evt.deploy.rolled_back.v1` (what came of them).
-- Sends `req.forge.write.v2`, `req.builder.again.v2`, `req.tester.again.v1`, `req.bridge.run.v1`,
-  `req.lander.land.v1` and `req.deploy.roll.v1`.
+- Sends `req.forge.write.v2`, `req.rules.set.v1`, `req.builder.again.v2`, `req.tester.again.v1`,
+  `req.bridge.run.v1`, `req.lander.land.v1` and `req.deploy.roll.v1`.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -84,7 +84,8 @@ with what is missing first, and a `context` of the question's own comes after th
   replaced twice.
 - **`links`, `unknown`, `asks_back`, `thread_only`,** on a seat's message, as the seat gave them,
   and `model` from the envelope.
-- **`changes`:** each `evt.rules.changed` that names the thread, `by: command`.
+- **`changes`:** each `evt.rules.changed` that names the thread, `by: command`; and what the gate did.
+  The event of a rule that the gate set gives no second one: it has the gate's `request`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
 note. What the event says is fixed in the pending document before the record is written. An
@@ -98,10 +99,10 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **From whom:** the bridge of the deputy's host alone, for that role and seat.
 - **The column** is the unit's own finding: `asked` where the proposal's `note` is one that this unit
   sent with the owner's words, else `alone`. No row: never. Past `deputy.limits` of a day, in UTC,
-  an act waits for a tap. A tap is not counted.
-- **The acts here:** `task` (a new issue or a comment), `priority`, `pass` and `decision`, and those
-  of other units (below). `rule` and `way` are recorded as refused. A write of another act than the
-  proposal's is refused, since each act has its own row.
+  an act waits for a tap. A tap is not counted, nor a rule that became a card.
+- **The acts here:** `task` (a new issue or a comment), `priority`, `pass`, `decision`, `rule` and
+  `way`, and those of other units (below). A write of another act than the proposal's is refused,
+  since each act has its own row.
 - **`pass` and `decision`** rest on a message of the owner in that thread; with any other they are
   refused in both columns. The note has that message whole, and the deputy's sentence apart.
   Nothing is passed on from the question of a release, in which no seat speaks.
@@ -112,6 +113,26 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 - **A stop:** the act is written down as it goes out before the record says `doing`, under an id made
   from the thread's and the proposal's. It goes out again as it was written down, and nothing is
   compared. One that has its end goes out no more.
+- **`rule` and `way`** change one key of the rules (`req.rules.set`); a hold is a rule, and `way` is for
+  the keys of `ways` alone. `by`, `thread`, `tapped` and the revision are the unit's, not the model's.
+  - The card has `key`, `now` and `then`, read here. At the tap that key is read again. With the same
+    value the change goes out at the revision just read. With another, or where the tap's `shown` is not
+    what the card has, nothing goes out: the proposal waits again with the new `now`, and that tap is
+    spent.
+  - An accept of the page without `shown` is refused. The operator's relayed one needs it (`--shown`)
+    once the card was shown again.
+  - An entry that says who made it (`by` of a hold, a schedule, a freeze, a pin) says the deputy, on
+    the card and in the rules. Such a section is set one entry at a time.
+  - A new hold has the next id. Where another took it, the proposal is refused with the id that is next.
+  - Each try is in `doc.owner.doing` before it goes, with its revision and `tapped`. Where unit rules
+    answers `stale`, the row and the key are looked at again: the next try, under an id of its own, or
+    the card, also where the table wants a tap by then.
+  - Where unit rules answers that the key needs a tap, an act of the table becomes a card. Which keys
+    these are, it alone knows.
+  - A change of `powers` needs `touched_at` of the page, at most `touch_seconds` old. The operator's
+    relayed word stands for it.
+  - Taking a change back is a proposal of the key's earlier value. `revert` is refused.
+  - Where the key had the value already, the proposal is `done` and the thread gets no change.
 - **The requests** are sent by a task of its own, side by side, so neither the owner's next words nor
   another act waits for one. A refusal that says only that the outcome is not known (`undecided`) is
   no end: the act stays `doing`, and the same write goes out again after `act_wait_seconds`, under
@@ -160,7 +181,8 @@ does it as the act's row in `powers` of the rules says. Design: page 9, "What it
 It is taken as an `accept` is: from the page with a passkey session, or relayed. The act's row must
 let it, in the column `asked`. One that cannot be done is refused before anything is written. Where
 it names no thread it gets a conversation of its own, and no seat gets a note of it. An issue or a
-comment that it files links that thread. A button for a rule is refused for now.
+comment that it files links that thread. A button for a rule or a
+way is refused for now: it does not say which value its page showed.
 
 ## Search
 
@@ -322,7 +344,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
-| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, and its tap; its last state once the record has dropped it |
+| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
@@ -342,7 +364,8 @@ hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-f
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
 hgl-ai thread close ID
-hgl-ai thread accept|decline ID PROPOSAL
+hgl-ai thread accept ID PROPOSAL [--shown JSON]
+hgl-ai thread decline ID PROPOSAL
 hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION
@@ -396,6 +419,7 @@ shows the values in force.
 | `since_lines` | 20 | 1 to 500 | The lines of `thread since`, where it names no `--limit`; it says how many more there are |
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
+| `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 
