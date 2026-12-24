@@ -73,14 +73,16 @@ async fn left_open(fleet: &Fleet, hub: &MemoryHub, pushed: bool) -> Result<()> {
     fleet.ask("coordinator", fleet.landing()).await?;
     let stop = async {
         hub.until(saved).await;
-        while pushed {
-            // The first lease refresh after the push.
-            let refresh = hub.gate(&format!("put:{KEY}"));
-            refresh.reached().await;
-            if fleet.on(MAIN).await? != fleet.rig.staged.main {
-                break;
+        if pushed {
+            loop {
+                // The first lease refresh after the push.
+                let refresh = hub.gate(&format!("put:{KEY}"));
+                refresh.reached().await;
+                if fleet.on(MAIN).await? != fleet.rig.staged.main {
+                    break;
+                }
+                refresh.open();
             }
-            refresh.open();
         }
         Ok::<_, anyhow::Error>(())
     };
