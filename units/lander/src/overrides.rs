@@ -148,12 +148,15 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
     Ok(Draft::new("req.lander.override", body).id(id.unwrap_or_else(hub::new_id)))
 }
 
+/// It has room for a refusal that names the command past it.
+const REASON: usize = 512;
+
 /// A peer's reason is untrusted. Show it only as short plain words that
 /// redaction leaves unchanged. Never try to mask part of an escaped value.
 fn refusal_reason(reason: Option<&str>) -> String {
     let plain = |s: &str| {
         !s.trim().is_empty()
-            && s.len() <= 200
+            && s.len() <= REASON
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c))
     };
@@ -342,7 +345,7 @@ mod tests {
             "see /home/someone/key",
             "line\nbreak",
             " ",
-            "a".repeat(201).as_str(),
+            "a".repeat(REASON + 1).as_str(),
         ] {
             assert_eq!(refusal_reason(Some(reason)), "reason withheld", "{reason}");
         }

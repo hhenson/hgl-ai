@@ -2,14 +2,14 @@
 use super::*;
 
 /// As `renew N` does: the refs stay, and the receiver has a new identity.
-fn renew(fleet: &Fleet) -> Result<String> {
+pub(super) fn renew(fleet: &Fleet) -> Result<String> {
     let id = hgl_ai_kit::hub::new_id();
     std::fs::write(fleet.rig.primary.path().join("hooks/id"), &id)?;
     Ok(id)
 }
 
 /// The journal's last saved attempt.
-fn attempt_of(hub: &MemoryHub) -> Value {
+pub(super) fn attempt_of(hub: &MemoryHub) -> Value {
     let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
     last.value["attempt"].clone()
 }
@@ -98,7 +98,12 @@ async fn left_open(fleet: &Fleet, hub: &MemoryHub, pushed: bool) -> Result<()> {
 }
 
 /// Set aside the attempt as the journal has it, but for these words.
-async fn aside(fleet: &Fleet, id: &str, attempt: &Value, words: &[(&str, &str)]) -> Result<Reply> {
+pub(super) async fn aside(
+    fleet: &Fleet,
+    id: &str,
+    attempt: &Value,
+    words: &[(&str, &str)],
+) -> Result<Reply> {
     let ask = &attempt["ask"];
     let now = std::fs::read_to_string(fleet.rig.primary.path().join("hooks/id"))?;
     let mut item = json!({"repo":"demo","pr":34,"head":ask["head"],
@@ -113,7 +118,7 @@ async fn aside(fleet: &Fleet, id: &str, attempt: &Value, words: &[(&str, &str)])
 }
 
 /// The refusal's reason.
-fn refusal(reply: Reply) -> String {
+pub(super) fn refusal(reply: Reply) -> String {
     assert_eq!(reply.state, Said::Refused, "{reply:?}");
     reply.reason.unwrap()
 }
@@ -158,7 +163,7 @@ async fn ask_35(fleet: &Fleet, head: &str) -> Result<()> {
 }
 
 /// The record of this override.
-fn record(hub: &MemoryHub, id: &str) -> Value {
+pub(super) fn record(hub: &MemoryHub, id: &str) -> Value {
     let records = stated(hub, "evt.lander.override");
     let of = |m: &&Message| m.body["request"] == id;
     records.iter().find(of).unwrap().body.clone()
@@ -349,6 +354,69 @@ async fn a_repeated_override_records_all_that_was_set_aside() -> Result<()> {
         "merge":open["staged"]["merge"],"state":"Dispatched","main":"main does not hold",
         "outcome":"missed"});
     assert_eq!(said["after"], expected);
+    running.stop().await?;
+    Ok(())
+}
+
+/// #4321: a refusal that cannot be stated hid why every ask waits.
+#[tokio::test]
+async fn a_refusal_that_cannot_be_stated_hides_no_other_stall() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let id = hgl_ai_lander::standing::refused_id("land-34");
+    let (head, facts) = second_change(&fleet).await?;
+    // The event that blocks 34 has the id of its refusal.
+    let mut blocked = fleet.facts().await?;
+    *blocked.last_mut().unwrap() = threads(&blocked, &id, 2);
+    fleet.publish(&blocked).await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    ask_35(&fleet, &head).await?;
+    until(&lander, &hub, saved).await;
+    running.stop().await?;
+    drop(lander);
+    let s = &fleet.rig.staged;
+    let command = format!(
+        "land override drop demo#34 {} --at 1 --ask-id land-34",
+        s.head
+    );
+    let said = stated(&hub, STATUS);
+    assert!(said.iter().any(|m| row(m, 1).1.contains(&command)));
+    assert!(stated(&hub, REFUSED).is_empty());
+    let open = attempt_of(&hub);
+    assert_eq!(open["ask"]["pr"], 35);
+    let nonce = open["nonce"].as_str().unwrap();
+
+    renew(&fleet)?;
+    fleet.clock.advance(seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        let aside_35 = format!("--attempt {nonce}");
+        hub.until(|hub| all_say(hub, &[34, 35], &aside_35)).await;
+        let mut item = json!({"repo":"demo","pr":35,"head":head,"was":open["primary"],
+            "at":open["ask"]["revision"],"id":"land-35","attempt":nonce,"outcome":"missed"});
+        let now = std::fs::read_to_string(fleet.rig.primary.path().join("hooks/id"))?;
+        item["receiver"] = json!(now);
+        let body = json!({"way":"drop","item":item,"reason":"renewed"});
+        let request = Draft::new("req.lander.override", body).id("aside");
+        let reply = fleet.ask("operator", request).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        // The command that line 1 of 34 had.
+        dropped(&fleet, "land-34", "drop-34").await?;
+        assert_eq!(record(&hub, "drop-34")["outcome"], "done");
+        let mut again = fleet.landing_of("land-35-b", 35, &head);
+        again.about.as_mut().unwrap().issue = Some(13);
+        let reply = fleet.ask("owner", again).await?;
+        assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, REFUSED).is_empty());
     running.stop().await?;
     Ok(())
 }

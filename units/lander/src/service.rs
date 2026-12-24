@@ -37,8 +37,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, Notify, watch};
 
-const CLOSED: &str = "override merge stays closed until the forge verifies the pull request \
-                      head as it accepts a landing (hgl-ai#2962)";
+mod merge;
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -109,10 +108,30 @@ struct Lane {
     served: bool,
 }
 
+impl Lane {
+    fn new(repo: String) -> Self {
+        Self {
+            repo,
+            remotes: None,
+            mark: None,
+            asked: BTreeMap::new(),
+            told: BTreeMap::new(),
+            visits: None,
+            unproven: BTreeMap::new(),
+            stuck: None,
+            words: BTreeMap::new(),
+            served: false,
+        }
+    }
+}
+
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
-/// Line 1 while no attempt can start. The health check has the reason.
-const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start";
+/// Line 1 while no attempt can start. The reason can be another at each look, so the
+/// health check alone has it.
+const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start. The health \
+                        check landing has the forge's reason. If a push there has no recorded \
+                        end, the way past it is the receiver's renew (units/forge/README.md)";
 
 #[derive(Default)]
 struct Judged {
@@ -188,6 +207,38 @@ fn landing_file(s: &Settings) -> Result<Value> {
         "invalid landing settings"
     );
     Ok(file)
+}
+
+/// Whether the sender may override in this repository. The settings and its name.
+fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value, &'a str)> {
+    let file = landing_file(s)?;
+    ensure!(
+        file["landing"]["overriders"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|who| *who == req.env.sender)),
+        "the landing settings do not name this sender as one that may override"
+    );
+    ensure!(
+        schema::accepts("override.lander.v1", &req.body),
+        "invalid override request"
+    );
+    let repo = ov.item.repo.as_deref().context("missing repository")?;
+    ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+    Ok((file, repo))
+}
+
+/// Why this ask, which is over, stays all the same, with the operator's way past it.
+fn unstated(ask: &LandAsk, why: &anyhow::Error) -> anyhow::Error {
+    let why: String = format!("{why:#}").chars().take(100).collect();
+    anyhow::anyhow!(
+        "this ask is refused, and that cannot be stated: {why}. Drop it: hgl-ai land override \
+         drop {}#{} {} --at {} --ask-id {} --reason TEXT",
+        ask.repo,
+        ask.pr,
+        ask.head,
+        ask.revision,
+        ask.request
+    )
 }
 
 fn lease_lost(e: &anyhow::Error) -> bool {
@@ -485,22 +536,10 @@ impl Lander {
         Ok(visits::came_back(facts.iter(), change, after))
     }
 
-    async fn override_(&self, req: &Message, ov: &Override) -> Result<Changed> {
+    /// The way `drop`.
+    async fn drop_(&self, req: &Message, ov: &Override) -> Result<Changed> {
         let s = self.settings.current();
-        let file = landing_file(&s)?;
-        ensure!(
-            file["landing"]["overriders"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|who| *who == req.env.sender)),
-            "the landing settings do not name this sender as one that may override"
-        );
-        ensure!(
-            schema::accepts("override.lander.v1", &req.body),
-            "invalid override request"
-        );
-        ensure!(ov.way == "drop", CLOSED);
-        let repo = ov.item.repo.as_deref().context("missing repository")?;
-        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        let (_, repo) = permitted(&s, req, ov)?;
         let aside = match Aside::of(&ov.item)? {
             Some(named) => {
                 let remotes = self.site.remotes(repo, &s, None).await?;
@@ -647,18 +686,7 @@ impl Lander {
 
     async fn keep(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
-        let mut lane = Lane {
-            repo: name,
-            remotes: None,
-            mark: None,
-            asked: BTreeMap::new(),
-            told: BTreeMap::new(),
-            visits: None,
-            unproven: BTreeMap::new(),
-            stuck: None,
-            words: BTreeMap::new(),
-            served: false,
-        };
+        let mut lane = Lane::new(name);
         loop {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
@@ -726,7 +754,7 @@ impl Lander {
         }
         let mut trouble = None;
         lane.stuck = None;
-        let asks = {
+        let (asks, refusing) = {
             let mut slot = r.slot.lock().await;
             // A changed lease length needs another lease.
             if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
@@ -747,9 +775,17 @@ impl Lander {
             match settled {
                 Ok(()) => {}
                 // Its event cannot be stated. It is over all the same, and
-                // holds up no other ask.
-                Err(e) if refusing.is_some() && !lease_lost(&e) => {
+                // holds up no other ask. A push that is not settled does.
+                Err(e) if refusing.is_some() && !journal.outstanding() && !lease_lost(&e) => {
                     asks.retain(|a| Some(a) != refusing.as_ref());
+                    let said = refusing.as_ref().map(|ask| unstated(ask, &e));
+                    let e = said.unwrap_or(e);
+                    let over = refusing.as_slice();
+                    let told = self.tell_all(&mut lane.told, &lane.words, over, &e);
+                    if let Err(untold) = told.await {
+                        let why = redact(&untold.to_string());
+                        tracing::warn!(repo = lane.repo, %why, "status not sent");
+                    }
                     trouble = Some(format!("{e:#}"));
                 }
                 Err(mut e) => {
@@ -794,9 +830,11 @@ impl Lander {
                     }
                 }
             }
-            asks
+            (asks, refusing)
         };
-        let open = |request: &String| asks.iter().any(|a| a.request == *request);
+        let open = asks.iter().chain(&refusing);
+        let open: BTreeSet<_> = open.map(|a| a.request.clone()).collect();
+        let open = |request: &String| open.contains(request);
         lane.told.retain(|request, _| open(request));
         lane.unproven.retain(|request, _| open(request));
         lane.asked.retain(|_, (request, _)| open(request));
@@ -902,16 +940,13 @@ impl Lander {
         Ok((source.head, asked))
     }
 
-    async fn consider(
+    /// Ask the receiver, read the evidence and judge. It decides nothing.
+    async fn look(
         &self,
         lane: &mut Lane,
-        r: &Repo,
         s: &Settings,
         ask: &LandAsk,
-        place: (usize, usize),
-        gating: &mut bool,
-    ) -> Result<Next> {
-        self.same_evt().await?;
+    ) -> Result<(Result<Asked, String>, View, Judged)> {
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -933,7 +968,6 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
-        let asked = asked.as_ref().map_err(String::as_str);
         let lost = self.history.lock().await.lost();
         let turns = match lost {
             Some(lost) => {
@@ -942,12 +976,28 @@ impl Lander {
             }
             None => None,
         };
-        let (mut view, task) = {
+        let (view, task) = {
             let mut history = self.history.lock().await;
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
-        let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
+        let said = asked.as_ref().map_err(String::as_str);
+        let judged = self.judge(lane, s, ask, said, &view, task).await?;
+        Ok((asked, view, judged))
+    }
+
+    async fn consider(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        place: (usize, usize),
+        gating: &mut bool,
+    ) -> Result<Next> {
+        self.same_evt().await?;
+        let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
@@ -1748,10 +1798,17 @@ impl Unit for Front {
         }
     }
 
-    async fn way(&self, _: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
-        match self.0.override_(req, ov).await {
-            Ok(changed) => WayOutcome::Done(changed),
-            Err(e) => WayOutcome::Refused(redact(&e.to_string())),
+    async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        let refused = |why: String| Some(WayOutcome::Refused(redact(&why)));
+        if ov.way == "merge" {
+            return match self.0.merge(req, ov).await {
+                Ok(changed) => changed.map(WayOutcome::Done),
+                Err(e) => refused(format!("{e:#}")),
+            };
+        }
+        match self.0.drop_(req, ov).await {
+            Ok(changed) => Some(WayOutcome::Done(changed)),
+            Err(e) => refused(e.to_string()),
         }
     }
 }

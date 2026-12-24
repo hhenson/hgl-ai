@@ -17,6 +17,18 @@ impl Record {
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
+        if let Some(over) = &self.over {
+            return self.stated(json!({
+                "units":over.units,
+                "mark":"override",
+                "override":{
+                    "request":self.ask.request,
+                    "by":over.by,
+                    "reason":over.reason,
+                    "unmet":over.unmet
+                }
+            }));
+        }
         let review = self.landed_review()?;
         let platforms = &self.unit.platforms;
         ensure!(
@@ -34,19 +46,21 @@ impl Record {
             .into_iter()
             .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
-        let s = &self.staged;
-        let mut body = json!({
-            "merge": {
-                "merge_commit":s.merge,
-                "resulting_main":s.merge,
-                "previous_main":s.main
-            },
-            "units":deployed,
-            "mark":"rules"
-        });
+        let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
             body["review"] = review;
         }
+        self.stated(body)
+    }
+
+    /// The event with this body, and the merge.
+    fn stated(&self, mut body: Value) -> Result<Draft> {
+        let s = &self.staged;
+        body["merge"] = json!({
+            "merge_commit":s.merge,
+            "resulting_main":s.merge,
+            "previous_main":s.main
+        });
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -149,6 +163,7 @@ mod tests {
             },
             proofs: Vec::new(),
             read: None,
+            over: None,
             review: Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
@@ -215,6 +230,22 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
+        // An override has its own mark and record, and no review.
+        let mut forced = record.clone();
+        let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});
+        forced.proofs = Vec::new();
+        forced.over = Some(crate::journal::Over {
+            by: "operator".into(),
+            reason: "the builder is down".into(),
+            unmet: vec![line.clone()],
+            units: vec![],
+        });
+        forced.validate("demo")?;
+        let body = forced.landed()?.body;
+        assert_eq!(body["mark"], "override");
+        assert_eq!(body["override"]["request"], "land");
+        assert_eq!(body["override"]["unmet"], json!([line]));
+        assert!(body.get("review").is_none());
         record.review = judged.clone().waived(0);
         assert!(record.validate("demo").is_err());
         for revision in [None, Some(0)] {

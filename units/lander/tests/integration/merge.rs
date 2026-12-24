@@ -1,0 +1,213 @@
+//! The operator's `merge`: one head lands whatever it lacks (#4306).
+use super::renew::{aside, attempt_of, record, refusal, renew};
+use super::*;
+
+fn over(fleet: &Fleet, id: &str) -> Draft {
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head});
+    let body = json!({"way":"merge","item":item,"reason":"no builder,\nand no reviewer"});
+    Draft::new("req.lander.override", body).id(id)
+}
+
+/// The head as a whole unit, with its `unit.toml`.
+async fn whole_unit(fleet: &mut Fleet) -> Result<()> {
+    let (ws, main) = (fleet.rig.primary.clone(), fleet.rig.staged.main.clone());
+    let manifest = "name = \"demo\"\nplatforms = [\"linux-x86_64\"]\n";
+    let files = [
+        ("a", "1\n"),
+        ("b", "2\n"),
+        ("tests.toml", TESTS),
+        ("unit.toml", manifest),
+    ];
+    let head = unit_commit(&ws, &[&main], "demo", &files).await?;
+    for name in [SOURCE, "refs/pull/34/head"] {
+        ws.run_checked(&["update-ref", name, &head], None, None)
+            .await?;
+    }
+    let remote = &fleet.rig.remote;
+    fleet.rig.staged = remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+    Ok(())
+}
+
+/// The gate gives no answer and there is no review.
+#[tokio::test]
+async fn an_ask_that_waits_for_good_lands_by_the_command_of_its_status() -> Result<()> {
+    let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    whole_unit(&mut fleet).await?;
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let head = fleet.rig.staged.head.clone();
+    let command = format!("hgl-ai land override merge demo#34 {head} --reason TEXT");
+    let act = async {
+        hub.until(|hub| {
+            let last = stated(hub, STATUS).pop();
+            last.is_some_and(|m| row(&m, 4).0 == "holds")
+        })
+        .await;
+        let last = stated(&hub, STATUS).pop().unwrap();
+        assert_eq!(row(&last, 2).0, "missing");
+        assert!(row(&last, 8).1.contains(&command), "{}", last.body);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        let reply = fleet.ask("operator", over(&fleet, "merge-1")).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        // Its ask has what it asked for.
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    let (body, about) = (&events[0].body, events[0].env.about.as_ref().unwrap());
+    assert_eq!((about.pr, about.issue), (Some(34), Some(12)));
+    assert_eq!(about.head.as_ref(), Some(&head));
+    assert_eq!(body["mark"], "override");
+    assert_eq!(body["merge"]["previous_main"], fleet.rig.staged.main);
+    assert_eq!(fleet.on(MAIN).await?, body["merge"]["merge_commit"]);
+    let units = json!([{"unit":"demo","platforms":["linux-x86_64"]}]);
+    assert_eq!(body["units"], units);
+    let said = &body["override"];
+    assert_eq!(said["request"], "merge-1");
+    assert_eq!(said["by"], "operator");
+    assert_eq!(said["reason"], "no builder, and no reviewer");
+    let unmet: Vec<_> = said["unmet"].as_array().unwrap().iter().collect();
+    for name in ["receipt", "gate"] {
+        let line = unmet.iter().find(|l| l["name"] == name);
+        assert_eq!(line.unwrap()["status"], "missing", "{said}");
+    }
+    assert!(unmet.iter().all(|l| l["name"] != "findings"), "{said}");
+    let status = stated(&hub, STATUS);
+    let own = status.iter().find(|m| m.body["request"] == "merge-1");
+    assert!(own.unwrap().body.get("queue").is_none());
+    let kept = record(&hub, "merge-1");
+    assert_eq!(kept["outcome"], "done");
+    let set_aside = kept["set_aside"].as_array().unwrap();
+    assert!(set_aside.contains(&json!("gate: missing")), "{kept}");
+    let tried = attempts(&fleet.rig.primary);
+    let land = &tried.last().unwrap()["land"];
+    assert_eq!(land["by"], "override");
+    assert!(land.get("evidence").is_none());
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// What an override does not set aside.
+#[tokio::test]
+async fn a_moved_head_a_conflict_or_a_landed_head_is_refused() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
+    let ask = async |id: &str| fleet.ask("operator", over(&fleet, id)).await;
+    let point =
+        async |name: &str, to: &str| ws.run_checked(&["update-ref", name, to], None, None).await;
+    let other = [("a", "1\n"), ("b", "other\n"), ("tests.toml", TESTS)];
+    let other = unit_commit(ws, &[&s.main], "demo", &other).await?;
+
+    point(SOURCE, &other).await?;
+    let why = refusal(ask("moved").await?);
+    assert!(why.contains("the pull request head moved to"), "{why}");
+    point(SOURCE, &s.head).await?;
+
+    point(MAIN, &other).await?;
+    let why = refusal(ask("conflict").await?);
+    assert!(why.contains("conflicts with main"), "{why}");
+    assert_eq!(fleet.on(MAIN).await?, other);
+
+    point(MAIN, &s.head).await?;
+    let why = refusal(ask("landed").await?);
+    assert!(why.contains("already on main"), "{why}");
+    assert!(stated(&hub, LANDED).is_empty());
+    assert!(attempts(ws).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// The answer. The time of each retry of the kit comes at once.
+async fn answered(fleet: &Fleet, running: &mut Running, request: Draft) -> Result<Reply> {
+    let ask = fleet.ask("operator", request);
+    tokio::pin!(ask);
+    loop {
+        let seen = running.status().deferred.len();
+        tokio::select! {
+            biased;
+            reply = &mut ask => return reply,
+            _ = running.wait(move |s| s.deferred.len() > seen) => {
+                fleet.clock.advance(seconds(RETRY));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_override_cut_short_at_any_write_lands_once() -> Result<()> {
+    for point in [KEY, QUEUE, LANDED] {
+        for after in 0.. {
+            let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+            let (_lander, mut running) = fleet.start(fleet.site()).await?;
+            hub.cut(point, after);
+            let reply = answered(&fleet, &mut running, over(&fleet, "merge-1")).await?;
+            assert_eq!(reply.state, Said::Done, "{point} {after} {reply:?}");
+            let events = stated(&hub, LANDED);
+            assert_eq!(events.len(), 1, "{point} {after}");
+            let merge = &events[0].body["merge"]["merge_commit"];
+            assert_eq!(fleet.on(MAIN).await?, *merge);
+            assert_eq!(attempt_of(&hub)["state"], "Finished");
+            let whole = running.status().deferred.is_empty();
+            running.stop().await?;
+            if whole {
+                assert!(after > 0, "{point}");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The forge got another identity between the save of the attempt and its push.
+#[tokio::test]
+async fn an_override_that_cannot_be_settled_is_set_aside() -> Result<()> {
+    for after in 0.. {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        hub.cut(KEY, after);
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        tokio::pin!(ask);
+        let early = tokio::select! {
+            biased;
+            reply = &mut ask => Some(reply?),
+            _ = running.wait(|s| !s.deferred.is_empty()) => None,
+        };
+        assert!(early.is_none(), "no write left the attempt open: {early:?}");
+        let written = hub.writes().iter().any(|w| w.name == KEY);
+        let open = match written {
+            true => attempt_of(&hub),
+            false => Value::Null,
+        };
+        if open["state"] != "Dispatched" || fleet.on(MAIN).await? != fleet.rig.staged.main {
+            running.stop().await?;
+            continue;
+        }
+        let renewed = renew(&fleet)?;
+        let reply = aside(&fleet, "aside", &open, &[("outcome", "missed")]).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        assert_eq!(attempt_of(&hub), Value::Null);
+        fleet.clock.advance(seconds(RETRY));
+        let why = refusal(ask.await?);
+        assert!(why.contains("set the attempt of this override aside"));
+        assert!(stated(&hub, LANDED).is_empty());
+        // The next one names the new identity.
+        let reply = fleet.ask("operator", over(&fleet, "merge-2")).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        assert_eq!(attempt_of(&hub)["primary"], renewed);
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        running.stop().await?;
+        return Ok(());
+    }
+    unreachable!()
+}

@@ -274,6 +274,14 @@ impl Standing {
         ended.and_then(|r| r.lacked).into_iter().collect()
     }
 
+    /// The lines of the status that do not hold, for the record of an override.
+    pub(crate) fn unmet(&self) -> Vec<Value> {
+        let rows = (1..=7).map(|n| (n, self.row(n)));
+        rows.filter(|(_, r)| r.status != Status::Holds)
+            .map(|(n, r)| json!({"item":n,"name":NAMES[n - 1],"status":r.status,"record":r.record}))
+            .collect()
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -286,6 +294,14 @@ impl Standing {
         if let Some(word) = &self.word {
             asked += &line(&format!(", at the owner's word from {word}"));
         }
+        // The way out (#4306). It gets past everything but a conflict.
+        if !self.holds() && self.row(6).status != Status::Fails {
+            let (repo, pr, head) = (&ask.repo, ask.pr, &ask.head);
+            asked += &format!(
+                ". Past what is unmet: hgl-ai land override merge {repo}#{pr} {head} --reason TEXT"
+            );
+        }
+        let asked = line(&asked);
         let rows: Vec<_> = (1..=9)
             .map(|n| match n {
                 8 => Row {

@@ -1,0 +1,241 @@
+//! The way `merge` (#4306): the operator lands one named head whatever evidence it
+//! lacks. The receiver checks it as any landing, but for the evidence.
+use super::*;
+use crate::journal::Over;
+use hgl_ai_kit::clock::utc_stamp;
+
+/// How often one override is judged and pushed. `main` can move between the two, as
+/// can the staged ref, and nothing else is worth another try: the operator reads why.
+const TRIES: usize = 3;
+
+/// The head to land, as the forge has it now.
+struct Plan {
+    ask: LandAsk,
+    staged: Staged,
+    receiver: String,
+    visit: String,
+    over: Over,
+}
+
+/// What the operator named.
+struct Named<'a> {
+    repo: &'a str,
+    pr: u64,
+    head: &'a str,
+    request: &'a Message,
+    reason: String,
+}
+
+impl Lander {
+    /// `None`: its push is not settled yet, or the lander has a fault of its own. The
+    /// kit then asks again, and the front is free meanwhile. An error is the refusal.
+    pub(super) async fn merge(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+        let s = self.settings.current();
+        let (file, repo) = permitted(&s, req, ov)?;
+        ensure!(
+            file["github"]["gate"].get(repo).is_some(),
+            "no landing settings for this repository"
+        );
+        let named = Named {
+            repo,
+            pr: ov.item.pr.context("missing pull request")?,
+            head: ov.item.head.as_deref().context("missing head")?,
+            request: req,
+            // One line, as evt.lander.landed.v1 has it.
+            reason: ov.reason.split_whitespace().collect::<Vec<_>>().join(" "),
+        };
+        ensure!(!named.reason.is_empty(), "the override gives no reason");
+        // Its event would be of the EVT that is gone. The next start takes it up.
+        if self.same_evt().await.is_err_and(|e| e.is::<Remade>()) {
+            return Ok(None);
+        }
+        // In a workspace of its own: the repository's loop can be at work.
+        let remotes = self.site.remotes(repo, &s, None).await?;
+        let mut remotes = remotes.context("no Git remotes")?;
+        let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
+        remotes.ws.set_timeout(limit);
+        let mut lane = Lane::new(repo.to_owned());
+        lane.remotes = Some(remotes);
+        // It can have landed before the lander stopped.
+        if let Some(settled) = self.settled(&s, &lane, &named).await? {
+            return Ok(settled);
+        }
+        let mut why = String::new();
+        for _ in 0..TRIES {
+            let tried = match self.plan(&mut lane, &s, &file, &named).await {
+                Ok(plan) => self.push(&s, &lane, plan).await,
+                Err(e) => Err(e),
+            };
+            match tried {
+                Ok(()) => {}
+                Err(e) if lease_lost(&e) => {
+                    self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
+                    return Ok(None);
+                }
+                // The head moved, or it conflicts.
+                Err(e) if e.is::<Unmet>() => return Err(e),
+                Err(e) => why = format!("{e:#}"),
+            }
+            if let Some(settled) = self.settled(&s, &lane, &named).await? {
+                return Ok(settled);
+            }
+        }
+        anyhow::bail!("it did not land: {why}")
+    }
+
+    /// Settle the last push against git, and see whether this override has its answer.
+    /// The outer `None`: it has none, and no push is open.
+    async fn settled(
+        &self,
+        s: &Settings,
+        lane: &Lane,
+        named: &Named<'_>,
+    ) -> Result<Option<Option<Changed>>> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let (repo, id) = (named.repo, named.request.env.id.as_str());
+        let r = self.repo(repo);
+        let mut slot = r.slot.lock().await;
+        // The mark can move.
+        slot.fenced = false;
+        let journal = match self.journal(&mut slot, repo, &s.figures).await {
+            Ok(journal) => journal,
+            Err(e) if lease_lost(&e) => return Ok(Some(None)),
+            Err(e) => return Err(e),
+        };
+        let show = |j: &Journal| self.show_count(repo, j);
+        let done = settle(journal, remotes, show).await;
+        self.show_count(repo, journal);
+        if let Err(mut e) = done {
+            let own = journal.overriding() == Some(id);
+            let lost = lease_lost(&e);
+            if journal.outstanding()
+                && !lost
+                && let Ok(now) = remotes.identity().await
+            {
+                e = journal.stuck(&e, &now).into();
+            }
+            self.let_go(repo, &mut slot).await;
+            if own || lost {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                return Ok(Some(None));
+            }
+            return Err(e.context("an earlier landing is not settled"));
+        }
+        if let Some(merged) = journal.merged(id) {
+            let line = |l: &Value| {
+                let text = |k: &str| l[k].as_str().unwrap_or_default().to_owned();
+                format!("{}: {}", text("name"), text("status"))
+            };
+            let changed = Changed {
+                set_aside: merged.unmet.iter().map(line).collect(),
+                after: Some(json!({
+                    "merge_commit":merged.merge,
+                    "previous_main":merged.previous_main
+                })),
+                ..Default::default()
+            };
+            r.news.send_modify(|n| *n += 1);
+            return Ok(Some(Some(changed)));
+        }
+        ensure!(
+            !journal.gave_up(id),
+            "an operator set the attempt of this override aside"
+        );
+        Ok(None)
+    }
+
+    /// The merge of the named head onto `main` as it is now, and all that it lacks.
+    async fn plan(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        file: &Value,
+        named: &Named<'_>,
+    ) -> Result<Plan> {
+        let (repo, pr, head) = (named.repo, named.pr, named.head);
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let answer = remotes.ask(Some((pr, &[]))).await?;
+        let source = answer.source.context("the receiver named no source")?;
+        if source.head != head {
+            let why = format!("the pull request head moved to {}", source.head);
+            return Err(blocked(why));
+        }
+        let main = remotes.ws.remote_ref(&remotes.forge, MAIN).await?;
+        let main = main.context("main is absent")?;
+        let staged = remotes.stage(pr, &main, head, self.now()).await?;
+        let units = follow::touched(&remotes.ws, file, repo, &main, &staged.merge).await?;
+        // Evidence that cannot be read holds up no override.
+        let task = self.history.lock().await.task_of(repo, pr).await;
+        let task = task.unwrap_or_else(|e| {
+            tracing::warn!(repo, pr, why = %redact(&format!("{e:#}")), "task not known");
+            None
+        });
+        let id = &named.request.env.id;
+        let ask = LandAsk {
+            repo: repo.into(),
+            pr,
+            issue: task.filter(|task| *task != pr),
+            head: head.into(),
+            asked_at: Time::from_timestamp(self.now().timestamp(), 0).context("no time")?,
+            request: id.clone(),
+            revision: 1,
+            under_way: true,
+        };
+        let standing = match self.look(lane, s, &ask).await {
+            Ok((_, _, judged)) => judged.standing,
+            Err(e) => {
+                let mut none = Standing::default();
+                none.take::<()>(1, Err(on(1, format!("not judged: {e:#}"))));
+                none
+            }
+        };
+        let by = &named.request.env.sender;
+        let mut body = standing.status(&ask, Some(main.as_str()), &units, (1, 1));
+        // It has no place in the queue.
+        body.as_object_mut().context("no status")?.remove("queue");
+        body["lines"][7]["record"] = json!(format!(
+            "override {id} by {by} at {}: what is unmet is set aside",
+            utc_stamp(ask.asked_at)
+        ));
+        ensure!(
+            schema::accepts("evt.lander.status.v1", &body),
+            "invalid land status"
+        );
+        if let Err(e) = self.tell(&ask, &body).await {
+            let why = redact(&e.to_string());
+            tracing::warn!(repo, pr, %why, "status of an override not sent");
+        }
+        Ok(Plan {
+            over: Over {
+                by: by.clone(),
+                reason: named.reason.clone(),
+                unmet: standing.unmet(),
+                units,
+            },
+            ask,
+            staged,
+            receiver: answer.receiver,
+            visit: source.visit,
+        })
+    }
+
+    /// Ahead of each ask that waits, and after a landing that is under way.
+    async fn push(&self, s: &Settings, lane: &Lane, plan: Plan) -> Result<()> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let repo = plan.ask.repo.clone();
+        let r = self.repo(&repo);
+        let mut slot = r.slot.lock().await;
+        slot.fenced = false;
+        let journal = self.journal(&mut slot, &repo, &s.figures).await?;
+        ensure!(!journal.outstanding(), "an earlier landing is not settled");
+        let mark = remotes.advance_mark().await?;
+        let answered = (plan.receiver.as_str(), plan.visit.as_str());
+        let sent = journal
+            .dispatch_over(remotes, plan.ask, plan.staged, mark, answered, plan.over)
+            .await;
+        if sent.as_ref().is_err_and(lease_lost) {
+            self.let_go(&repo, &mut slot).await;
+        }
+        sent
+    }
+}
