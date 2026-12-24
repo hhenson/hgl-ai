@@ -117,6 +117,49 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
     }
 }
 
+/// hgl-ai#4642: a stop while the start waits for the cap of a former tester. The next
+/// tester could not start beside that wait, so `tester.lock` is held to its end.
+#[tokio::test]
+async fn a_stop_keeps_the_lock_until_the_takeover_has_ended() {
+    use crate::exec::record::{Container, Record, Records};
+    use crate::lock::FileLock;
+
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::new(dir.path().join("records"));
+    let nonce = crate::exec::launch::new_nonce().unwrap();
+    let left = records.create(Record {
+        nonce: nonce.clone(),
+        what: "step".into(),
+        owner: std::process::id(),
+        container: Container::CapSetup,
+        roots: vec![],
+        boot: None,
+    });
+    drop(left.unwrap());
+    // As the cap does until it exits.
+    let cap = records.dir().join(format!("{nonce}.cap"));
+    let cap = FileLock::try_lock(&cap).unwrap().unwrap();
+
+    let cfg = json!({"host":"test-a","root":dir.path()});
+    let cfg = serde_json::from_value(cfg).unwrap();
+    let (signal, signals) = futures::channel::mpsc::unbounded();
+    let served = crate::cli::serve(p.connect("tester"), cfg, signals);
+    tokio::pin!(served);
+    // The first poll begins the takeover, and the second one takes the stop.
+    assert!(futures::poll!(&mut served).is_pending());
+    signal.unbounded_send(()).unwrap();
+    assert!(futures::poll!(&mut served).is_pending());
+    let lock = dir.path().join("tester.lock");
+    assert!(FileLock::try_lock(&lock).unwrap().is_none());
+    drop(cap);
+    let done = served.await.unwrap();
+    assert_eq!(done.value, json!({"stopped":true}));
+    assert!(FileLock::try_lock(&lock).unwrap().is_some());
+    assert!(records.dead().unwrap().is_empty());
+}
+
 /// What the kit is given while another tester has the lock, and after it.
 #[tokio::test]
 async fn a_standby_is_given_health_alone_until_it_is_opened() {

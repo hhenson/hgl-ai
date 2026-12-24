@@ -46,11 +46,14 @@ impl Worker {
         able.retain(|_, p| p.runs(v));
         let mut able: Vec<String> = able.into_keys().collect();
         if able.len() > 1 {
-            let rows = records(h).await?;
-            able.sort_by_cached_key(|host| {
-                let of = |r: &&Value| pending(r) && r["host"] == **host;
-                rows.iter().filter(of).count()
-            });
+            // The load only ranks those that can: without it the first one is as good.
+            match records(h).await {
+                Ok(rows) => able.sort_by_cached_key(|host| {
+                    let of = |r: &&Value| pending(r) && r["host"] == **host;
+                    rows.iter().filter(of).count()
+                }),
+                Err(e) => tracing::warn!(%e, "cannot compare the load of the testers"),
+            }
         }
         Ok(able.into_iter().next())
     }
