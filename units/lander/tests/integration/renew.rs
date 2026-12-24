@@ -485,29 +485,58 @@ async fn a_set_aside_moves_no_mark_once_the_repository_is_followed() -> Result<(
     Ok(())
 }
 
-/// Hold the second call at `point`, set `followed` meanwhile, and give the reason of the
-/// refusal.
+/// Hold the second call at `point`, or with `later` the next read of the journal after it,
+/// and set `followed` meanwhile. The override `id` is refused, unless it was saved by then.
+/// `true`: it was.
 async fn followed_at(
     fleet: &Fleet,
     hub: &MemoryHub,
-    point: &str,
+    (point, later): (&str, bool),
+    id: &str,
     ask: impl Future<Output = Result<Reply>>,
-) -> Result<String> {
+) -> Result<bool> {
+    let saved = || {
+        let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
+        let drops = last.value["drops"].as_array().cloned();
+        drops.is_some_and(|all| all.iter().any(|d| d["by"] == id))
+    };
     let calls = [(); 2].map(|()| hub.gate(point));
     calls[0].open();
-    let (reply, changed) = tokio::join!(ask, async {
+    let (reply, by_then) = tokio::join!(ask, async {
         calls[1].reached().await;
+        let mut held = calls[1].clone();
+        if later {
+            held = hub.gate(&format!("get:{KEY}"));
+            calls[1].open();
+            held.reached().await;
+        }
+        let by_then = saved();
         let changed = super::follow::settings(fleet, "followed=true");
-        calls[1].open();
-        changed
+        held.open();
+        changed.map(|()| by_then)
     });
-    changed?;
-    Ok(refusal(reply?))
+    let (reply, by_then) = (reply?, by_then?);
+    if by_then {
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+    } else {
+        let why = refusal(reply);
+        assert!(why.contains("another lander"), "{why}");
+    }
+    assert_eq!(saved(), by_then, "{point} {later}");
+    Ok(by_then)
 }
 
-/// The settings change during the last read or write before the save.
+/// The settings change at the last call of the hub before the save, or at the next read
+/// after that. No read comes between the look at the settings and the save.
 #[tokio::test]
 async fn a_set_aside_or_a_drop_is_not_saved_once_the_repository_is_followed() -> Result<()> {
+    for later in [false, true] {
+        followed_before_the_save(later).await?;
+    }
+    Ok(())
+}
+
+async fn followed_before_the_save(later: bool) -> Result<()> {
     // An attempt that is over takes no outcome, and moves no mark.
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     fleet.publish(&fleet.facts().await?).await?;
@@ -521,9 +550,10 @@ async fn a_set_aside_or_a_drop_is_not_saved_once_the_repository_is_followed() ->
     let (_lander, running) = fleet.start(fleet.site()).await?;
     // The lease is taken, and then refreshed after `main` was read.
     let ask = aside(&fleet, "aside", &over, &[]);
-    let why = followed_at(&fleet, &hub, &format!("put:{KEY}"), ask).await?;
-    assert!(why.contains("another lander"), "{why}");
-    assert_eq!(attempt_of(&hub), over);
+    let point = format!("put:{KEY}");
+    let saved = followed_at(&fleet, &hub, (point.as_str(), later), "aside", ask).await?;
+    assert_eq!(saved, later);
+    assert_eq!(attempt_of(&hub), if saved { Value::Null } else { over });
     running.stop().await?;
 
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
@@ -537,10 +567,11 @@ async fn a_set_aside_or_a_drop_is_not_saved_once_the_repository_is_followed() ->
     let request = Draft::new("req.lander.override", body).id("drop-34");
     // An earlier drop by this request is looked for twice.
     let ask = fleet.ask("operator", request);
-    let why = followed_at(&fleet, &hub, "get:doc.lander.dropped.demo.drop-34", ask).await?;
-    assert!(why.contains("another lander"), "{why}");
+    let point = "get:doc.lander.dropped.demo.drop-34";
+    let saved = followed_at(&fleet, &hub, (point, later), "drop-34", ask).await?;
+    assert_eq!(saved, later);
     assert_eq!(asks.as_array().unwrap().len(), 1);
-    assert_eq!(fleet.asks().await?, asks);
+    assert_eq!(fleet.asks().await?, if saved { json!([]) } else { asks });
     running.stop().await?;
     Ok(())
 }

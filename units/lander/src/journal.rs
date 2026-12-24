@@ -404,6 +404,7 @@ impl Proving {
 pub struct Journal {
     hub: Arc<dyn Hub>,
     lease: Lease,
+    ttl: chrono::Duration,
     repo: String,
     kept: Kept,
     published: bool,
@@ -469,6 +470,7 @@ impl Journal {
         let mut journal = Self {
             hub,
             lease,
+            ttl,
             repo: repo.into(),
             kept,
             published: false,
@@ -838,13 +840,43 @@ impl Journal {
         Ok(())
     }
 
-    async fn save(&mut self, kept: Kept) -> Result<()> {
-        self.save_if(kept, &|| Ok(())).await
+    async fn save(&mut self, mut kept: Kept) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let token = self.lease.revision();
+        fenced_write(&mut self.lease, token, value).await?;
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
     }
 
-    /// [Self::save], where `allowed` is asked last before the journal is written. What is
-    /// moved out of it before that holds already.
+    /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
+    /// fenced write reads the hub before it writes, and the settings can change during that.
+    /// So this one write saves and gives up the lease, at the revision of the lease: it
+    /// fails after a write by anyone else. Then the lease is taken again.
     async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let name = self.lease.name().to_owned();
+        let holder = self.lease.record().holder.clone();
+        let lost = || LeaseError::LeaseLost { name: name.clone() };
+        if self.hub.clock().now() >= self.lease.record().until {
+            return Err(lost().into());
+        }
+        let token = self.lease.revision();
+        allowed()?;
+        self.hub.doc_update(&name, value.clone(), token).await?;
+        // After an error here it is saved, and the next request finds its answer.
+        self.lease = lock_acquire(self.hub.clone(), &name, &holder, self.ttl).await?;
+        if self.lease.value() != &value {
+            // Another holder came between.
+            return Err(lost().into());
+        }
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
+    }
+
+    /// What a save of `kept` writes. What is moved out of it before that holds already.
+    async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
         let spent = kept.queue.compact(&self.kept.queue, MOVED);
         self.archive(&spent).await?;
@@ -891,12 +923,7 @@ impl Journal {
         if !kept.counted.is_empty() {
             value["counted"] = json!(kept.counted);
         }
-        let token = self.lease.revision();
-        allowed()?;
-        fenced_write(&mut self.lease, token, value).await?;
-        self.kept = kept;
-        self.published = false;
-        self.publish_queue().await
+        Ok(value)
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
@@ -1329,8 +1356,9 @@ impl Journal {
     /// else: the receiver, the head, the base, the visit and the mark are checked as
     /// in [Self::dispatch], and it is settled in the same way. `ask` names the
     /// override's request, and `answered` the receiver and the visit. `allowed` is asked
-    /// last before the push. An attempt that stops before its push is over at once: with
-    /// nothing on its way there is nothing to fence, so no mark moves for it.
+    /// last before the push. An attempt that stops before its push is saved as missed:
+    /// with nothing on its way there is nothing to fence, so no mark moves for it. Where
+    /// that cannot be saved, it is settled as one that may have been pushed.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_over(
         &mut self,

@@ -159,7 +159,9 @@ of another way, line 8 names none. `drop` stands for
 - **The settings** are read again for each try, before the mark moves and last before the
   push. An override that they no longer allow is refused, unless its push was taken before
   that. So is one for a repository that is no longer in them. A saved answer is still given.
-  An attempt that stops before its push is over at once, and the mark does not move again.
+  An attempt that stops before its push is saved as missed, and the mark does not move again
+  for it. If the lease or the hub is lost before that is saved, the attempt is settled like
+  one that may have been pushed, which moves the mark.
 - **The record.** An `evt.lander.status` has the lines as they stand. It is of the
   override's request and has no place in the queue. Another one follows if a later try finds
   other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
