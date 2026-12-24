@@ -335,7 +335,8 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   `merge_commit`: the coordinator and deploy take the last landing stated for the present one.
 - `units` and `previous_main` are as [above](#a-followed-repository), at that `main`. A unit
   whose last step is a landing of this lander is left out, as that landing names it (#4683).
-  It is known by its mark on the forge, also where Forge has not told of it yet.
+  It is known by its event once Forge has told of it, and before that by its mark on the
+  forge. If that mark is lost, a merge that Forge tells of first can name the unit again.
 - **An issue opened again between the merge and its late record.** The record ends the task,
   and the forge adaptor can close the issue again. The opening is older than the end, so it
   starts no new lifetime. If work is to go on, open the issue again after the record; if it

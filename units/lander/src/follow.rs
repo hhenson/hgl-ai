@@ -720,16 +720,15 @@ async fn own_landing(
     Ok(!lands.is_empty())
 }
 
-/// The versions that the recorded landing `id` named, where `cursor` lacks them: its
-/// place was not saved, or the cursor began anew.
+/// The versions that the recorded landing `id` named, where `cursor` lacks them: it is this
+/// lander's own, its place was not saved, or the cursor began anew. The event tells of an
+/// own landing also where the mark on the forge is lost, which [own_landing] needs.
 async fn named_by(hub: &dyn Hub, remotes: &Remotes, cursor: &Cursor, id: &str) -> Result<Versions> {
     let mut versions = Versions::new();
     let landed = hub.fetch(id).await?.context("lost landing")?;
-    let marks = [By::Followed.mark(), By::Owner.mark()];
     let units = landed.body["units"].as_array().into_iter().flatten();
     let units: Vec<_> = units.filter_map(|row| row["unit"].as_str()).collect();
-    // This lander's own landing is found at its step: see [own_landing].
-    if units.is_empty() || !marks.iter().any(|mark| landed.body["mark"] == *mark) {
+    if units.is_empty() {
         return Ok(versions);
     }
     let main = landed.body["merge"]["resulting_main"].as_str();

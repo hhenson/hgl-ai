@@ -219,7 +219,8 @@ async fn a_unit_whose_lock_alone_was_refreshed_since_is_named() -> Result<()> {
 
 /// hgl-ai#4683: this lander's landing puts a unit back as an older merge had it. Forge tells
 /// late of that older one, so the next fast-forward by hand is compared with it, and its
-/// steps are over the lander's own. Forge tells of the own one before that, or last.
+/// steps are over the lander's own. Forge tells of the own one before that, or last. Where
+/// the mark on the forge is lost, the event alone shows it.
 #[tokio::test]
 async fn a_unit_that_the_landers_own_landing_named_is_not_named_again() -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -228,11 +229,13 @@ async fn a_unit_that_the_landers_own_landing_named_is_not_named_again() -> Resul
     let forced = include_str!(
         "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-override.json"
     );
-    for (by, example, own_last) in [
-        (By::Rules, rules, false),
-        (By::Rules, rules, true),
-        (By::Override, forced, false),
-        (By::Override, forced, true),
+    for (by, example, marked, own_last) in [
+        (By::Rules, rules, true, false),
+        (By::Rules, rules, true, true),
+        (By::Rules, rules, false, false),
+        (By::Override, forced, true, false),
+        (By::Override, forced, true, true),
+        (By::Override, forced, false, false),
     ] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         let (ws, base) = (&fleet.rig.primary, fleet.rig.staged.main.clone());
@@ -242,7 +245,9 @@ async fn a_unit_that_the_landers_own_landing_named_is_not_named_again() -> Resul
         let head = with_text(ws, &old, "units/demo/c", "2\n").await?;
         let changed = merged(&fleet, &old, &head).await?;
         let back = with_text(ws, &changed, "units/demo/c", "1\n").await?;
-        attempted(&fleet, &changed, &back, by).await?;
+        if marked {
+            attempted(&fleet, &changed, &back, by).await?;
+        }
         let own = by_a_lander(&fleet, &changed, &back).await?;
         let next = with_text(ws, &own, "docs/c", "3\n").await?;
         moved(&fleet, &next).await?;
@@ -277,12 +282,8 @@ async fn a_unit_that_the_landers_own_landing_named_is_not_named_again() -> Resul
         assert_eq!(recorded(&hub), [34, 41, 40, 42]);
         // The first is the lander's own.
         for event in &stated(&hub, LANDED)[1..] {
-            let about = &event.env.about;
-            assert_eq!(
-                event.body["units"],
-                json!([]),
-                "{by:?} {own_last} {about:?}"
-            );
+            let case = (by, marked, own_last, &event.env.about);
+            assert_eq!(event.body["units"], json!([]), "{case:?}");
         }
         running.stop().await?;
     }
