@@ -441,10 +441,12 @@ before, and so does a program that could not judge.
   the checkout knows, and what that no longer has is not told. `main` is that commit.
   The run on it has the time of a step for itself. Without its answer the step passes all
   the same, and a later build tells the fault.
-- A build only writes the document, once, with the event to send. The builder sends it
-  beside its builds, at its start too, and again after `waits.result_retry` while the hub
-  does not take it. So an alert holds up no build, no result and no start. An event sent
-  again keeps its id.
+- A build saves what it met with its result, in one write (`faults` of its record, at most
+  256 KiB of findings; `total` counts the rest), and does nothing more on the hub for it.
+  Beside its builds, and at its start, the builder takes that over into the document and
+  sends the event, again after `waits.result_retry` while the hub is away. So an alert
+  holds up no build, no result and no start, and no fault of the hub loses it. An event
+  sent again keeps its id.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.

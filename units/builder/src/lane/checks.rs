@@ -7,7 +7,7 @@ use crate::{
     unit::HOME,
 };
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
@@ -16,7 +16,7 @@ const UNIT: &str = "checks";
 const PROGRAM: &str = "hgl-ai-checks";
 
 /// A passed artifact of `units/checks` whose files are here.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Landed {
     /// The commit of main that last changed the unit.
     pub version: String,

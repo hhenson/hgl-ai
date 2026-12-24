@@ -1,7 +1,7 @@
 //! hgl-ai#4453: the rules of main judge a tree, and a fault of main is no fault of a change.
 use super::target::{HOME, Home};
 use super::*;
-use crate::driver::known::{Fault, Main};
+use crate::driver::known::Main;
 use std::os::unix::fs::PermissionsExt as _;
 
 const LIST: &str = "units/next/list.toml";
@@ -73,7 +73,8 @@ impl Home {
 
     /// The events that tell a fault of main, each as its contract has it.
     async fn told(&self) -> Vec<Message> {
-        fault::send_faults(self.site.h.as_ref()).await.unwrap();
+        let site = &self.site;
+        site.worker.send_faults(site.h.as_ref()).await.unwrap();
         self.sent()
     }
 
@@ -227,6 +228,18 @@ async fn a_result_is_reused_only_under_the_program_that_gave_it() {
     assert_eq!(gate["status"], "fail", "{gate}");
 }
 
+/// What the literals step of a build met, for its record.
+fn met(home: &Home, findings: &[Value]) -> fault::Met {
+    fault::Met {
+        step: "checks-literals".into(),
+        main: home.main(),
+        judge: "x".into(),
+        program: None,
+        findings: findings.to_vec(),
+        total: findings.len(),
+    }
+}
+
 /// One event for a fault, whichever builds and builders meet it.
 #[tokio::test]
 async fn a_fault_of_main_is_told_once() {
@@ -274,17 +287,12 @@ async fn a_fault_of_main_is_told_once() {
 
     // Another builder meets both. Its send tells nothing new.
     let peer = Site::new(&home.memory, MAC).await;
-    let row = json!({"id":id(3),"repo":HOME});
-    let fault = Fault {
-        step: "checks-literals".into(),
-        findings: vec![finding(LIST), finding(other)],
+    let fault = met(&home, &[finding(LIST), finding(other)]);
+    let build = id(3);
+    let tell = || {
+        peer.worker
+            .keep_fault(peer.h.as_ref(), HOME, &build, &fault)
     };
-    let main = Main {
-        now: home.main(),
-        judge: "x".into(),
-        ..Default::default()
-    };
-    let tell = || peer.worker.keep_fault(peer.h.as_ref(), &row, &main, &fault);
     tell().await.unwrap();
     assert_eq!(home.told().await.len(), 2);
     // One that no build met for `waits.fault_known` is new again.
@@ -359,17 +367,12 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     ended().await;
     assert!(home.sent().is_empty());
     // A fault that a build meets meanwhile waits with it.
-    let fault = Fault {
-        step: "checks-literals".into(),
-        findings: vec![json!({"rule":"literal","file":"b","line":3,"message":"a name"})],
-    };
-    let main = Main {
-        now: home.main(),
-        judge: "x".into(),
-        ..Default::default()
-    };
-    let row = json!({"id":id(2),"repo":HOME});
-    let keep = worker.keep_fault(h.as_ref(), &row, &main, &fault);
+    let fault = met(
+        &home,
+        &[json!({"rule":"literal","file":"b","line":3,"message":"a name"})],
+    );
+    let build = id(2);
+    let keep = worker.keep_fault(h.as_ref(), HOME, &build, &fault);
     keep.await.unwrap();
     assert!(home.sent().is_empty());
     let sent = home.memory.until(|_| home.sent().len() == 2);
@@ -381,4 +384,44 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     // Nothing is left to send.
     assert_eq!(home.told().await.len(), 2);
     started.abort();
+}
+
+/// The second review of #4676: a write that the hub does not take, a restart, and no other
+/// build that meets the fault. The result has it.
+#[tokio::test]
+async fn an_alert_is_saved_with_the_result() {
+    let home = Home::with_old_rules().await;
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    home.land(&[(LIST, "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    let saved = async || get(h.as_ref(), &id(0)).await.unwrap().value;
+    home.memory
+        .cut(&format!("doc.builder.fault.{HOME}.checks-literals"), 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    let (built, _) = home.rows("ready", &id(0), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
+    assert_eq!(built["published"], true);
+    started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
+    assert!(home.sent().is_empty());
+    assert_eq!(saved().await["faults"][0]["total"], 1);
+    // It is the builder's own: nobody reads it in the result.
+    let stored = home.memory.stored();
+    let mut results = stored.iter().filter(|s| s.subject == "evt.builder.built");
+    let result = results.next().unwrap().decode().unwrap();
+    assert_eq!(result.body["id"], id(0));
+    assert!(result.body["faults"].is_null());
+
+    // A new process knows only what the hub has.
+    worker.met.lock().unwrap().clear();
+    let started = worker.start(h.clone()).await.unwrap();
+    let sent = home.memory.until(|_| !home.sent().is_empty());
+    full_hub::with_time(&home.clock, sent).await;
+    started.abort();
+    assert_eq!(
+        home.sent()[0].env.id,
+        format!("fault-{}-checks-literals", id(0))
+    );
+    assert!(saved().await["faults"].is_null());
+    assert_eq!(home.told().await.len(), 1);
 }
