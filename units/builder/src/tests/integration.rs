@@ -1673,6 +1673,128 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
     assert!(header.stdout.is_empty());
 }
 
+/// hgl-ai#4539: a Mac build home has a plain Rust in `toolchain` and no rustup. Its Cargo
+/// runs in the dependency fetch, which reads that directory and nothing beside it.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_lets_a_fetch_run_the_plain_rust_of_the_home() {
+    use crate::{
+        cap::Method,
+        exec::local::{FetchChild, Local},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let toolchain = home.join("toolchain");
+    for dir in ["toolchain/bin", "toolchain/lib/rustlib", "src"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(home.join("src/real-cap"), real_cap()).unwrap();
+    fs::write(toolchain.join("lib/library"), "library").unwrap();
+    fs::write(home.join("private"), "private").unwrap();
+    let cargo = toolchain.join("bin/cargo");
+    let script = format!(
+        "#!/bin/sh\nset -eu\ncat '{0}/lib/library'\n\
+         if cat '{1}/private'; then exit 11; fi\n\
+         if echo no > '{0}/lib/new'; then exit 12; fi\necho; echo done\n",
+        toolchain.display(),
+        home.display()
+    );
+    fs::write(&cargo, script).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let local = Local::new(
+        root.join("service"),
+        Default::default(),
+        crate::git::Git::isolated(&home.join("none")),
+    )
+    .recorded_with(Method::Rlimit)
+    .unwrap();
+    let layout = local.fetch_layout().unwrap();
+    let run = layout.root.join("runs/one");
+    fs::create_dir(&run).unwrap();
+    let src = home.join("src");
+    let log = root.join("fetch.log");
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(&src);
+    let ran = |cargo| {
+        let fetch = FetchChild {
+            home: &home,
+            src: &src,
+            layout: &layout,
+            run: &run,
+            rustup_home: None,
+            cargo,
+        };
+        let ran = local.fetch_child(&fetch, &cmd, &log, &Default::default());
+        (ran, fs::read_to_string(&log).unwrap_or_default())
+    };
+    let (with, text) = ran(Some(&*cargo));
+    assert_eq!(with.exit, Some(0), "{with:?}\n{text}");
+    assert!(
+        text.contains("library") && text.ends_with("done\n"),
+        "{text}"
+    );
+    assert!(!toolchain.join("lib/new").exists());
+    // The control: it is this grant that lets it run.
+    let (without, text) = ran(None);
+    assert_ne!(without.exit, Some(0), "{without:?}\n{text}");
+}
+
+/// The version check starts the real `rustc` of a plain Rust, which loads its libraries
+/// from the directory above its `bin` (hgl-ai#4539).
+#[cfg(target_os = "linux")]
+#[test]
+fn real_cap_runs_a_plain_rustc_for_its_version() {
+    use crate::{
+        cap::Method,
+        exec::{
+            launch::Launcher,
+            toolchain::{Ensure, ensure},
+        },
+    };
+    let says = |args: &[&str]| {
+        let out = Command::new("rustc").args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let bin = Path::new(says(&["--print", "sysroot"]).trim()).join("bin");
+    let version = says(&["-vV"]);
+    let release = version.lines().find_map(|l| l.strip_prefix("release: "));
+    let release = release.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["home", "src", "fetch"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("fetch/real-cap"), real_cap()).unwrap();
+    let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+    let check = |channel: &str| {
+        let pin = format!("[toolchain]\nchannel = \"{channel}\"\n");
+        fs::write(root.join("src/rust-toolchain.toml"), pin).unwrap();
+        let e = Ensure {
+            src: &root.join("src"),
+            cargo: Some(&bin.join("cargo")),
+            home: &root.join("home"),
+            rustup_home: None,
+            path: bin.as_os_str(),
+            root: &root.join("fetch"),
+            lock: &root.join("fetch/lock"),
+            log_dir: &root,
+            launcher: &launcher,
+        };
+        ensure(&e, &Default::default())
+    };
+    let log = || fs::read_to_string(root.join("rustc-version.log")).unwrap_or_default();
+    assert_eq!(check(release), Ok(()), "{}", log());
+    let err = check("1.1").unwrap_err();
+    assert!(
+        err.contains("names Rust 1.1,") && err.contains(&format!("is {release}.")),
+        "{err}"
+    );
+}
+
 /// The fetch of main runs in the shared clone. An account's settings for the checkout or
 /// its branch (a credential, a rewritten URL) still reach it.
 #[cfg(target_os = "linux")]

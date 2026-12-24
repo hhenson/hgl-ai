@@ -17,6 +17,9 @@ use std::{collections::BTreeSet, io::BufRead};
 const KIND: &str = "evt.roles.question";
 /// Characters of a title at most (`evt.roles.question.v1`).
 const TITLE_MAX: usize = 200;
+/// Bytes for what the bridge puts around the message: its ids, time, sender and seat. The
+/// longest of each come to less than half of it.
+const ENVELOPE: usize = 4 << 10;
 
 /// The body of one `evt.roles.question`, and its thread where the words name one.
 #[derive(Debug, Deserialize, Serialize)]
@@ -279,6 +282,17 @@ fn masked(body: &mut Value) {
     }
 }
 
+/// The bridge refuses an event that is over the limit with its envelope.
+fn check_size(message: &Value) -> Result<()> {
+    const MOST: usize = MAX_REQUEST_BYTES - ENVELOPE;
+    let bytes = message.to_string().len();
+    ensure!(
+        bytes <= MOST,
+        "{bytes} bytes with its masks, over the limit of {MOST}: shorten it"
+    );
+    Ok(())
+}
+
 /// The thread's words of this turn, by their type.
 fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
     out.messages
@@ -346,8 +360,9 @@ pub fn refusal(ids: &[String]) -> String {
     let named = ids.join(", ");
     format!(
         "Ready refused: this task waits for the owner's answer to {named}. End the turn: the \
-         answer starts a later one, which can send the Ready. If a question no longer needs an \
-         answer, withdraw it with `hgl-ai ask withdraw ID --reason TEXT`"
+         answer starts a later one, which can send the Ready. A question that was closed without \
+         an answer starts none. If it was closed, or no longer needs an answer, withdraw it with \
+         `hgl-ai ask withdraw ID --reason TEXT` and send the Ready again"
     )
 }
 
@@ -364,10 +379,9 @@ impl TurnHandler<'_> {
              in your verdict"
         );
         let Words { thread, mut body } = words;
-        ensure!(
-            body.to_string().len() <= MAX_REQUEST_BYTES,
-            "over the {MAX_REQUEST_BYTES} byte limit"
-        );
+        // First of all: a mask can be longer than what it hides, and the checks are of what
+        // goes out (hgl-ai#3574).
+        masked(&mut body);
         let mut out = self.out.borrow_mut();
         let kind = body["type"].as_str().unwrap_or_default().to_owned();
         let id = match (kind.as_str(), thread) {
@@ -396,11 +410,11 @@ impl TurnHandler<'_> {
             }
             _ => bail!("no words for the owner"),
         };
-        masked(&mut body);
         let mut about = j.task();
         about["ask"] = json!(id);
-        out.messages
-            .push(json!({"kind":KIND,"body":body,"about":about}));
+        let message = json!({"kind":KIND,"body":body,"about":about});
+        check_size(&message)?;
+        out.messages.push(message);
         let mut sent = json!({"id":id});
         if out.ready.is_some() && !waiting(j, &out, self.kept).is_empty() {
             out.ready = None;
@@ -465,6 +479,23 @@ mod tests {
         );
     }
 
+    /// The mask is longer than the short value that it hides (hgl-ai#3574).
+    #[test]
+    fn a_question_is_checked_as_it_goes_out() {
+        let mut body = asked(&[]).unwrap();
+        body["title"] = json!(format!("{} token=a", "t".repeat(191)));
+        assert!(check_ask(&body).is_ok());
+        masked(&mut body);
+        let why = check_ask(&body).unwrap_err().to_string();
+        assert!(why.contains("at most 200 characters"), "{why}");
+
+        let message = |bytes: usize| json!({"kind":KIND,"body":{"text":"x".repeat(bytes)}});
+        let around = message(0).to_string().len();
+        let most = MAX_REQUEST_BYTES - ENVELOPE - around;
+        assert!(check_size(&message(most)).is_ok());
+        assert!(check_size(&message(most + 1)).is_err());
+    }
+
     #[test]
     fn a_question_is_of_the_task_its_pull_request_or_another_issue() {
         // Task demo#12 with pull request 40.
@@ -484,6 +515,14 @@ mod tests {
             assert_eq!(own(&job, Some(40), issue), holds, "{issue}");
         }
         assert!(!own(&job, None, "demo#40"));
+    }
+
+    #[test]
+    fn a_refused_ready_names_the_way_past_a_question_that_was_closed() {
+        let why = refusal(&["q-0123abcd".into()]);
+        for part in ["q-0123abcd", "closed without an answer", "ask withdraw ID"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
     }
 
     #[test]

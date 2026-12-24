@@ -182,6 +182,8 @@ impl Failed {
 }
 
 const RUSTUP_HOME: &str = "RUSTUP_HOME";
+/// Cargo keeps a registry sign-in there.
+const CARGO_HOME: &str = "CARGO_HOME";
 /// What each step has of its own, or has not so that it follows `HOME`.
 const OWN: [&str; 6] = [
     "HOME",
@@ -213,7 +215,7 @@ pub struct Figures {
     pub standby_return_seconds: u32,
     /// The variables that a step takes over from the tester's own environment.
     pub step_env: Vec<String>,
-    /// The `RUSTUP_HOME` of a step where the tester's environment has none.
+    /// The `RUSTUP_HOME` of a step where the tester's environment has none with toolchains.
     pub rustup_home: Option<String>,
     /// What a result shows of its failed tests.
     #[serde(flatten)]
@@ -266,6 +268,9 @@ impl Figures {
             if OWN.contains(&name.as_str()) {
                 return Err(format!("step_env has {name}, which is never passed on"));
             }
+            if name == CARGO_HOME || crate::redact::is_credential(name) {
+                return Err(format!("step_env has {name}, which can hold a sign-in"));
+            }
         }
         if let Some(dir) = &self.rustup_home
             && !Path::new(dir).is_absolute()
@@ -306,7 +311,7 @@ impl Figures {
         Check::warn(
             NAME,
             why,
-            "set rustup_home in [tester] of the host file, or RUSTUP_HOME of the service",
+            "set rustup_home in [tester] of the host file to one with toolchains",
         )
     }
     /// What a step takes over from the tester's environment, which `own` reads, and the
@@ -323,19 +328,21 @@ impl Figures {
                 taken.extend(set.map(|v| (name.clone(), v)));
                 continue;
             }
-            let Some(mut dir) = set.or_else(|| self.rustup_home.clone()) else {
-                continue;
-            };
             // cap takes no link. A directory without toolchains is no rustup home, and
             // could be one that a test must not read.
-            if let Ok(real) = Path::new(&dir).canonicalize()
-                && real.join("toolchains").is_dir()
-                && let Some(text) = real.to_str()
-            {
-                dir = text.to_owned();
+            let with_toolchains = |dir: &String| {
+                let real = Path::new(dir).canonicalize().ok()?;
+                let text = real.to_str()?.to_owned();
+                real.join("toolchains").is_dir().then_some((text, real))
+            };
+            // The tester's own comes first, and one that has toolchains before either.
+            let homes: Vec<_> = set.into_iter().chain(self.rustup_home.clone()).collect();
+            if let Some((dir, real)) = homes.iter().find_map(with_toolchains) {
+                taken.push((name.clone(), dir));
                 readable = Some(real);
+            } else if let Some(dir) = homes.into_iter().next() {
+                taken.push((name.clone(), dir));
             }
-            taken.push((name.clone(), dir));
         }
         (taken, readable)
     }
@@ -509,10 +516,21 @@ fn a_step_takes_over_only_the_variables_that_the_settings_name() {
     let (taken, readable) = read("").taken_over(own(Some(&link)));
     assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
     assert_eq!(readable.as_ref(), Some(&real));
-    // The tester's own comes before the one of the settings.
+    // The tester's own comes before the one of the settings, if it has toolchains.
+    let other = root.join("other");
+    std::fs::create_dir_all(other.join("toolchains")).unwrap();
+    let (taken, readable) = read(&named).taken_over(own(Some(&other)));
+    assert_eq!(taken, [pair("RUSTUP_HOME", other.to_str().unwrap())]);
+    assert_eq!(readable.as_ref(), Some(&other));
     let (taken, readable) = read(&named).taken_over(own(Some(&root)));
-    assert_eq!(taken, [pair("RUSTUP_HOME", root.to_str().unwrap())]);
-    assert_eq!(readable, None, "it has no toolchains");
+    assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
+    assert_eq!(readable.as_ref(), Some(&real));
+    let neither = format!("rustup_home={:?}", root.join("absent"));
+    for text in ["", neither.as_str()] {
+        let (taken, readable) = read(text).taken_over(own(Some(&root)));
+        assert_eq!(taken, [pair("RUSTUP_HOME", root.to_str().unwrap())]);
+        assert_eq!(readable, None, "it has no toolchains");
+    }
     for unset in [None, Some(Path::new(""))] {
         let (taken, readable) = read(&named).taken_over(own(unset));
         assert_eq!(taken, [pair("RUSTUP_HOME", real_text)]);
@@ -527,6 +545,7 @@ fn a_step_takes_over_only_the_variables_that_the_settings_name() {
     for (text, rustup, ok, says) in [
         ("", Some(real.as_path()), true, "has toolchains"),
         (named.as_str(), None, true, "has toolchains"),
+        (named.as_str(), Some(root.as_path()), true, "has toolchains"),
         ("", Some(root.as_path()), false, "no toolchains directory"),
         ("", None, false, "finds no toolchain"),
         ("step_env=[]", None, true, "does not name RUSTUP_HOME"),
@@ -534,6 +553,9 @@ fn a_step_takes_over_only_the_variables_that_the_settings_name() {
         let line = shown(text, rustup);
         assert_eq!(line.starts_with("ok"), ok, "{line}");
         assert!(line.contains(says), "{line}");
+    }
+    for good in ["TOKENIZERS_PARALLELISM", "SECRETS_DIR", "RANDOM_SEED"] {
+        read(&format!("step_env=['{good}']")).check().unwrap();
     }
     let list = read(&format!("step_env=['OTHER','ABSENT']\n{named}"));
     list.check().unwrap();
@@ -546,6 +568,11 @@ fn a_step_takes_over_only_the_variables_that_the_settings_name() {
     for bad in [
         "step_env=['HOME']",
         "step_env=['XDG_CONFIG_HOME']",
+        "step_env=['CARGO_HOME']",
+        "step_env=['CARGO_REGISTRY_TOKEN']",
+        "step_env=['OTHER','NPM_CONFIG_PASSWORD']",
+        "step_env=['cloud_api_key']",
+        "step_env=['AWS_SECRET_ACCESS_KEY']",
         "step_env=['A=B']",
         "step_env=['']",
         "rustup_home='.rustup'",

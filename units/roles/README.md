@@ -1,8 +1,8 @@
 # roles
 
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
-architect's turn for one sign-off. The bridge
-supplies the binding, deliveries and task context. It publishes the returned
+architect's turn for one sign-off, or a designer's for one read of a contract
+change. The bridge supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
@@ -20,7 +20,8 @@ the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
-`merge_main` and the numbers of `bundle_*`, which triage's prompt shows.
+`merge_main`, the numbers of `bundle_*`, which triage's prompt shows, and
+`comment_bytes`, which a prompt shows where it cuts.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -38,6 +39,7 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_new_issues` | `10` | 1 to 1000 | how many new open issues in a repository start a pass in between |
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
+| `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -58,8 +60,11 @@ way, such as a build, does not change how the turn ended.
 A commit that hygiene refuses is no crash (#4242): the turn ends `blocked`,
 and one `evt.roles.blocked` has each rule by name, with its file and line,
 in `commit_refused`. It never has the text found. A round end that runs again
-alone and is refused the same way sends no second one. The prompt gives the
-rules in one line beforehand.
+alone and is refused the same way sends no second one. With `--prepared-v1`
+a round end alone, or a note's turn that stops at the owed one, can send
+nothing. If it meets a refusal that the turn before did not state, it ends
+`failed`, and the failure names the rule, the file and the line (#4260). The
+prompt gives the rules in one line beforehand.
 A commit that another Git process in the checkout holds up is tried again for
 `checkout_git`, with no new run of the model. If that process is still there,
 the round end is owed, and the bridge runs it again alone once. That run can
@@ -94,9 +99,9 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | Turn | `writes` | `start_head` | `session` |
 | --- | --- | --- | --- |
 | implementor | true | the locked HEAD after any recovery | `new` or `resume` |
-| review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| review, sign-off, contract read | false | the head reviewed | `new` in a first round, else as saved |
 | pin updater | true | the locked HEAD after any recovery | `none` |
-| Ready pass | false | the head checked | `none` |
+| Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
@@ -203,12 +208,22 @@ changes a unit of the hub host gets a Linux build without a flag. A
 platform that the unit does not list, or a unit that is not there, is
 refused.
 
+A directory named `unit.toml` is no unit, in the checkout and in a commit.
 The unit `repository` is a repository without a `units/*/unit.toml`, or, in
 one that has units, what is outside `units/`, `kit/` and `contracts/`
 (#3535). It has no `unit.toml`. The request names a platform only where
 `--platform` does, and no `arch`: the builder places it by the recipe.
 Without units the worker names nothing, and any name but `repository` is
 refused. With units a Ready without `--unit` is refused.
+
+`--unit kit` and `--unit contracts` are for a change of that directory, in a
+repository with units (#2690). Neither has a `unit.toml`: the platforms are
+those of the builder's plans, `linux-x86_64` and `macos-arm64`, chosen as for
+a unit. Without the directory, or with a link in its place, the ask is refused.
+The builder works the target out from the change and refuses another one, so
+roles does not run `checks`. The prompt offers `kit` also where the kit's
+dependencies change with the locks of units. For a change of two areas it
+offers none. A first unit is asked for by its name, as any unit is.
 
 It looks twice: in the checkout when the model asks, so that a wrong choice
 can be corrected, and at the pushed commit, which decides.
@@ -242,7 +257,8 @@ open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
 works after the answer, where `--outcome` marks what came of it. A thread's
 ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
-in every text.
+in every text before the checks, since a mask can be longer than what it
+hides. The size is checked with 4 KiB of room for the bridge's envelope.
 
 While a question on the worker's own task is open, no Ready goes out (#4504):
 
@@ -254,13 +270,16 @@ While a question on the worker's own task is open, no Ready goes out (#4504):
 | the release pass of a Ready build | makes no Ready; the turn ends `clean` with no message |
 
 The owner's `note.answer` lifts it, and so does `ask withdraw`. The worker then
-sends the Ready again. A question is of the task where `--issue` names the
+sends the Ready again. A question that is closed without an answer
+(`hgl-ai thread close`) gives no word yet: it holds the Ready and starts no
+turn until a note comes and the worker withdraws it. The refusal says so. A
+question is of the task where `--issue` names the
 task's issue or its pull request, or no issue at all. Any other holds nothing.
 The handoff lists open questions by ID alone, so the journal keeps the issue
 of each question for another one, and the pull request that a note named. A
 question whose issue the journal does not have holds the Ready.
 
-A reviewer and an architect at a sign-off are refused. Their turns never get
+A reviewer, an architect at a sign-off and a designer at a read are refused. Their turns never get
 the answer.
 
 ## Reaching the hub from a control seat's turn
@@ -279,7 +298,8 @@ back unchanged. The bridge checks the role again.
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`. The prompt names the commands of the row. Only an
-architect's sign-off is such a turn so far (#3642).
+architect's sign-off (#3642) and a designer's contract read are such turns so
+far.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -308,8 +328,17 @@ After a send-back that can hold a reviewer's findings, the prompt also says
 how to dispute one (#3108): a Ready whose body names the finding and says why,
 once for each head.
 
+A new session gets the task's text, then its comments, each as JSON with its
+author and time, the oldest first, and marked as text from others. A saved
+session of the author gets the comments made or edited since the last turn of
+its model, or all of them where the handoff has no model part, and the prompt
+says so (#3796). That is `model.turn` and not `role.turn`: a Ready pass is a
+turn that shows no model a comment. Over `comment_bytes` the newest that fit
+are kept (#4107). The prompt then says how many are left out, names the
+newest ten of those, and says that no command of the turn reads them.
+
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
-`docs/roles.md` at `766572612`. `relay::commands` gives it to the role triage
+`docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
 with the figures in force. Nothing uses it yet: roles refuses a triage turn,
 as it does a controller's, no unit starts one on a schedule or by a count of
 new issues, and a turn cannot write to the forge.
@@ -337,6 +366,15 @@ the remote branch that was checked, and a pull request only where the
 tester's note has one. It ends with the author's text from the ask at that
 head, which the journal keeps, since a later turn makes the Ready. A failure ends its wait and goes to the model.
 
+A turn with an `override` makes the Ready of the head that it names without
+a pass (#4378): the operator's way past a release test or a check that is
+itself at fault. It is an implementor's turn of its own, with no note and no
+owed round end, and runs no model. The tree has to be clean at that head, the
+task's branch on the forge at it, and so the pull request, where a note of an
+earlier turn named one. Otherwise, or while a question to the owner holds the
+task, the turn fails with the reason. The Ready has the request in `override`,
+and its text says that no pass is stated. No bridge starts this turn yet.
+
 ## Review
 
 A reviewer takes the task by issue at the head of one `note.review.v2`.
@@ -354,7 +392,8 @@ A round at the head that was already reviewed is a dispute (#3082): the
 reviewer answers each disputed finding and does not review the rest again.
 With a saved session a later round also gets each comment on the task that
 was made or edited since the note of that reviewer's round before, or all of
-them where `history` has no such note. The prompt says that the author's text
+them where `history` has no such note. `comment_bytes` holds here too. The
+prompt says that the author's text
 is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
 starts fresh with the task thread, including a retry with that binding.
@@ -394,6 +433,33 @@ architect sends `note send --kind blocked` with its objections, and no
 sign-off leaves. The role states the place of the `note.signoff` in
 `request` (#3786), whatever the JSON says. No answer fails the turn. As for a receipt, the answer
 leaves only after a successful run and a final checkout check.
+
+## Contract read
+
+A designer's turn takes one `note.assign.v1` from the coordinator, its request
+for the read of a contract change, in the designer's topic of the task
+(#2692). Its `about` has the step, the pull request and the head, and the
+note's ID is `note-` and the step. Any other note to a designer is refused:
+no other turn of that role runs yet.
+
+The checkout, the diff, the sandbox and the session are a sign-off's. A change
+that touches no file of `contracts/`, or whose `main` is not on the forge, is
+`prep-failed` before the run. The prompt has `skills/read.md`.
+
+The turn sends one answer:
+
+| `note send` | Then |
+| --- | --- |
+| `--kind done` with the JSON of the prompt, clean and with evidence | one `evt.roles.done.v2` with text alone |
+| `--kind blocked` with the discrepancies | one `evt.roles.blocked.v1` |
+| a plain text with `done`, another head, or a step of the model's own | refused in the turn |
+| none | the turn fails |
+
+The role puts the task, the pull request, the head, the step and, as `ask`,
+the note's ID in `about` of both. The coordinator and the lander match the
+answer by them. It leaves only after a successful run and a final checkout
+check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
+passes `about` on as it is and does not check the step yet (#2691).
 
 ## End of a task
 
@@ -491,6 +557,12 @@ For #2676 the platform names come from `Target::from_str` and
 `auto` is left out: that is what no flag means here. The instructions
 replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
 choose a platform after the turn, and has no test or debug skill.
+
+For #2690 the platform rule of #2676 is used as it is. The target of a change
+comes from the builder, so `changed_from` and the owner tests of
+`crates/ci/src/select.rs` were not moved. For #2692 the checkout, the prompt
+frame, the answer's form and its checks are the sign-off's (#3383), so nothing
+more was moved from `crates/roles`. v2 has no such turn.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

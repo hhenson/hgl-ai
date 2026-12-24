@@ -34,6 +34,13 @@ static NAME: LazyLock<Regex> = LazyLock::new(|| {
     .expect("name pattern")
 });
 
+/// Whether a value under this name, as of an environment variable, is masked as a credential.
+pub(crate) fn is_credential(name: &str) -> bool {
+    let field = format!("{name}=");
+    let whole = |m: regex::Match<'_>| m.start() == 0 && m.end() == field.len();
+    NAME.find(&field).is_some_and(whole)
+}
+
 /// The scheme after a name, which is not yet the value.
 static SCHEME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:Bearer|Basic|Digest|Negotiate|token)[ \t]+)+").expect("scheme pattern")

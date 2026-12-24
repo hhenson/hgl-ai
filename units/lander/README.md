@@ -16,7 +16,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    A refusal with `"value": {"again": true}` is a fault of the lander: a lost
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
-   ID, as the hub keeps the answer to the old one (#3407).
+   ID, as the hub keeps the answer to the old one (#3407). There is no answer while
+   it is not known whether the ask was saved, as long as waiting can help. Where the
+   queue cannot be read for want of a right or as it is damaged, this refusal names
+   the fault, and the ask can be in the queue all the same.
    Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
    `operator` is at the owner's word: line 8 of the status names the sender and the
    thread. It goes through the same gate. An ask that `console` or `slack` made
@@ -77,7 +80,8 @@ request, the older joins it, or is refused where it names another head or task.
 moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
 it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
-head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`. Each write moves at most 32 of
+head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
+aside to `doc.lander.dropped.<repo>.<override id>`. Each write moves at most 32 of
 each, so the document of an earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
@@ -87,17 +91,18 @@ dropped. The head names up to 16 pages. The next one moves them into the index, 
 each subject, and what Forge told of each pull request. A start reads the head's pages, and
 a judgement the parts of the index and the pages with a fact of its change. A place that
 was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An
-`unskip` of a message from an EVT that is gone is refused, and it stays aside. The copy
-also keeps the time when the hub made `EVT`, saved before the first event is
-taken. It is compared at each start, before each event is taken, before each
+`unskip` of a message from an EVT that is gone is refused, and it stays aside. Nor can
+`unskip` deliver one whose envelope the kit cannot read: the kit acknowledges that without
+the lander. The copy also keeps the time when the hub made `EVT`, saved before the first
+event is taken. It is compared at each start, before each event is taken, before each
 judgement and at each reading of the tail. A page or fact lost after it was saved is read
 again from EVT, or is missing, while the head names its page
 ([below](#a-saved-document-that-cannot-be-read)). Later it is an error when it is read, as
 is a lost or changed part of the index: the changes that it concerns do not land.
-The health check `evidence` is ok only when the next place is empty and an own
-event of this run is within what was read; otherwise it says what is unproven.
-What was read is compared with the newest place that this run knows of: of an own
-event, or of the EVT tail, which each check of an attempt reads.
+The health check `evidence` is ok only when the next place is empty and the newest
+place that this run knows of was read; otherwise it says what is unproven. That place is
+of an own event, or of the EVT tail, which each check of an attempt reads.
+An end and a landing are decided only after EVT was read to its tail.
 
 A fact that names no change is news for every ask only where its kind can change a
 judgement so: an issue, a comment, a review, a build, a verdict or work that was not run.
@@ -353,7 +358,7 @@ No old fact is judged and no old place is compared with a new one. A saved push 
 from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
 out too much: remove or renew the row. So does a drop that a lander from before #3257
 saved, which does not say of which EVT its place is: the coordinator's asks for that head
-stay refused until the new EVT is past that place. An ask from the operator admits
+stay refused until the new EVT is past that place. An ask from the owner or the operator admits
 the head. Do not reset the copy by hand.
 
 ### A saved document that cannot be read
@@ -446,6 +451,11 @@ No ask, label or result adds to it or takes from it.
   the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
   no build is asked for and the ask waits. A change that adds or removes a unit or one of
   these files beside the kit ends the ask, with the unit's name.
+- **The release unit**, changed itself or as a unit of the kit's gate, has an ordinary gate
+  while no `[[release.platform]]` row of `units/release/release.toml` in the staged merge
+  names units. With one, line 1 is `missing` with `no packed inputs for the release unit`
+  (#4358). If the file is missing or unreadable, line 1 `fails` and says so. No build is
+  asked for then, and the ask waits.
 - **`checks change`** gets the changed paths of the merge, a rename by both names, as the
   builder sends them. Its areas have to be those that the lander sees. A refusal ends the
   ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
@@ -488,11 +498,14 @@ shows the order, the review does not count. The copy of the events has `review` 
 only from this version on. Where the settings waive the review, the read is needed all the
 same. An attempt binds these event kinds too then.
 
-**Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
-until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
-either, and its own check does without: until both change, a done by the words of that note
-is held here. With a row, an ask would end or wait for good.
+**Do not add the rows `kit` and `contracts` yet.** The lander is ready for both. With a
+row, an ask would end or wait for good until the rest is done:
+
+- `kit`: the builder and the tester pack it (#2689, #2694). Until then the builder answers
+  it as not run.
+- `contracts`: the builder packs it (#2689), a role can complete the designer's read (#2692,
+  with the bridge's part #2691), and the coordinator's note asks for the `about.ask` that
+  the read needs here (#4544).
 
 ### A review that the settings waive
 
@@ -580,7 +593,8 @@ document shows its removal by the owner of the pull request's repository.
   read.
 
 `override drop` or `set-aside` needs a sender that `landing.overriders` names. Its answer waits
-until the journal shows what was saved. The drop is kept for its pull request, task
+until the journal shows what was saved. Until then the kit asks again every 30 s, and
+the lander takes other messages. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
 owner or the operator admits the head again, and only for that ask. A push
@@ -903,9 +917,9 @@ both refs before the next holder reconciles the missed push.
 - A push that failed before a restart is counted as not known whether pushed, though its
   reason may have been shown. A lander from before #4511 does not read a journal with such
   an attempt in its count.
-- The hub keeps the documents of each spent ask, pull request and dropped head, every
-  evidence page and the index. Their number grows, but no document does. An interrupted
-  write can leave parts of the index that nothing names.
+- The hub keeps the documents of each spent ask, drop, pull request and dropped head,
+  every evidence page and the index. Their number grows, but no document does. An
+  interrupted write can leave parts of the index that nothing names.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until
   #2960 and the forge publisher (#2392) supply the current decision on this
@@ -922,8 +936,8 @@ both refs before the next holder reconciles the missed push.
   `verdicts`, is not reported: `linux-arm64` has no builder.
 - For a first unit the lander does not read the reviewed plan. The builder holds the
   change to it.
-- A change to `units/release/` has no gate, and with that unit in the tree the kit has
-  none either: its packed inputs are not planned yet. The ask waits with `no packed inputs for the release unit`.
+- Once `units/release/release.toml` has a `[[release.platform]]` row with units, neither
+  `units/release/` nor the kit has a gate: packed inputs are not planned yet (#4358).
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
   lander lands it like any other. #2410 asks for v2's prerequisites.

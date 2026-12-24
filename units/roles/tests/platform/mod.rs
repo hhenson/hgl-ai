@@ -252,7 +252,7 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
     for (files, offered) in [
         (&["integration/tests/a.rs"][..], true),
         (&["integration/tests/a.rs", "kit/src/a.rs"], false),
-        (&["contracts/README.md"], false),
+        (&["integration/tests/a.rs", "contracts/README.md"], false),
         (&["integration/tests/a.rs", "units/coordinator/a.rs"], false),
     ] {
         let f = agent(
@@ -272,6 +272,104 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
         let body = &find(&r, "req.builder.run").unwrap()["body"];
         assert_eq!(body["unit"], "repository");
         assert!(body.get("platform").is_none(), "{body}");
+    }
+}
+
+/// hgl-ai#2690: the kit with the locks that its dependencies refresh, and the contracts.
+#[test]
+fn a_change_of_the_kit_or_the_contracts_asks_for_that_target() {
+    let here = match local() {
+        ("macos", "aarch64") => ("macos", "aarch64"),
+        _ => ("linux", "x86_64"),
+    };
+    let refresh = [
+        "kit/Cargo.lock",
+        "units/coordinator/Cargo.lock",
+        "units/cap/Cargo.lock",
+    ];
+    for (area, files, flag, offered, expected) in [
+        ("contracts", &["contracts/a.json"][..], "", true, here),
+        ("kit", &["kit/src/a.rs"], "", true, here),
+        ("kit", &refresh, "", true, here),
+        (
+            "kit",
+            &refresh,
+            "--platform macos",
+            true,
+            ("macos", "aarch64"),
+        ),
+        // The builder refuses these. Roles offers no target of its own choice.
+        ("kit", &["kit/src/a.rs", refresh[1]], "", false, here),
+        (
+            "contracts",
+            &["contracts/a.json", "units/cap/a.rs"],
+            "",
+            false,
+            here,
+        ),
+    ] {
+        let ready = "hgl-ai note send --kind ready --headline Sooner. --body done";
+        let other = if area == "kit" { "contracts" } else { "kit" };
+        let f = agent(&format!(
+            "if {ready} --unit {area} --platform windows >os 2>&1; then exit 1; fi\n\
+             if {ready} --unit {other} >other 2>&1; then exit 1; fi\n\
+             {ready} --unit {area} {flag} --json >ack"
+        ));
+        for unit in ["cap", "coordinator"] {
+            f.commit(&format!("units/{unit}/unit.toml"), "main");
+        }
+        for file in files {
+            f.commit(file, "q12-fix");
+        }
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        let said = |file: &str| fs::read_to_string(f.root.join(file)).unwrap();
+        assert!(
+            said("os").contains("only: linux-x86_64, macos-arm64"),
+            "{}",
+            said("os")
+        );
+        // Another repository can have no such directory.
+        assert!(
+            said("other").contains(&format!("there is no {other}/")),
+            "{}",
+            said("other")
+        );
+        let offer = format!(
+            "Your branch changes `{area}/`. Ask with `hgl-ai note send --kind ready --headline \"TEXT\" --unit {area} --platform {} --body-file -`",
+            here.0
+        );
+        assert_eq!(said("prompt").contains(&offer), offered, "{files:?}");
+        let builds = r["messages"].as_array().unwrap().iter();
+        let builds: Vec<_> = builds.filter(|m| m["kind"] == "req.builder.run").collect();
+        assert_eq!(builds.len(), 1);
+        let body = &builds[0]["body"];
+        let target = json!({"unit":area,"platform":expected.0,"arch":expected.1});
+        for key in ["unit", "platform", "arch"] {
+            assert_eq!(body[key], target[key], "{files:?} {flag}");
+        }
+        assert_eq!(
+            (&body["head"], &body["purpose"], &body["test"]),
+            (&json!(f.head()), &json!("ready"), &json!({"release":true}))
+        );
+        assert_eq!(read(f.root.join("ack"))["build"], target);
+        assert!(find(&r, "evt.roles.ready").is_none());
+
+        // Only the matched pass of that build makes the one Ready.
+        let mut pass = f.ready_pass(&r["handoff"], &body["id"]);
+        for key in ["platform", "arch"] {
+            pass["notes"][0]["matched"][key] = body[key].clone();
+            pass["notes"][0]["note"]["body"][key] = body[key].clone();
+        }
+        let mut other_cpu = pass.clone();
+        other_cpu["notes"][0]["note"]["body"]["arch"] = json!("arm");
+        assert!(!f.command(&other_cpu).output().unwrap().status.success());
+        let r = f.turn(&pass);
+        let sent = r["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), 1, "{r}");
+        assert_eq!(sent[0]["kind"], "evt.roles.ready");
+        assert!(sent[0]["about"]["head"] == json!(f.head()));
     }
 }
 

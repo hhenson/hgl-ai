@@ -336,6 +336,21 @@ fn a_new_sign_in_goes_to_every_binding() {
     std::fs::write(&file, request.to_string()).unwrap();
     let args = ["login", "--request", file.to_str().unwrap(), "--json"];
     let out = h.call(&args, b"good-code\n");
+    // A login directory of its own needs Linux: elsewhere the sign-in is refused and
+    // nothing is bound or written (hgl-ai#4557; tests/seat.rs tells the two apart too).
+    if !cfg!(target_os = "linux") {
+        assert_eq!(
+            (out.code, &out.result()["code"]),
+            (1, &json!("not-available")),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(copy(&login), cleared());
+        assert_eq!(account(&login), before);
+        assert!(login.join("renewal.offer").exists());
+        return;
+    }
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     for dir in [&login, &one, &two] {
         assert_eq!(copy(dir)["claudeAiOauth"]["accessToken"], "stand-in-access");

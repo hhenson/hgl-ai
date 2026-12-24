@@ -372,10 +372,18 @@ impl Dispatch {
                 now.pr, now.head
             ));
         }
+        let waits = crate::question::aside(&j.row.asks_owner(hub).await?);
         if !j.row.routing.lands_by(request) {
-            let asked = asked_by(request, ask, tuning.step_reason_bytes);
+            let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
+            if let Some(waits) = &waits {
+                asked.reason += &format!("; set aside: {waits}");
+            }
             let dropped = !j.row.refusals.drops(&now, task.issue).is_empty();
-            if let Err(why) = j.row.routing.want_landing(&now, dropped, asked) {
+            if let Err(why) = j
+                .row
+                .routing
+                .want_landing(&now, dropped, asked, waits.is_some())
+            {
                 return refused(why.into());
             }
             // Saved before anything goes out. A cut one is taken up by the
@@ -385,7 +393,8 @@ impl Dispatch {
         let tail = hub.events_tail().await?.seq;
         Box::pin(self.route(hub, task, tail)).await?;
         let (mut j, rev) = load().await?;
-        if j.row.routing.unwanted(request) {
+        let now = j.row.review.visit();
+        if j.row.routing.unwanted(request, now.as_ref()) {
             j.save(hub, rev).await?;
             return refused(
                 "its review or its sign-off no longer holds at this head, or an answer to its \
@@ -393,7 +402,7 @@ impl Dispatch {
                     .into(),
             );
         }
-        Ok(Ok(Vec::new()))
+        Ok(Ok(waits.into_iter().collect()))
     }
 
     /// When an open step, or a bind with no answer, is tried again from now on.
@@ -540,6 +549,14 @@ impl Dispatch {
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
+            let waits = crate::question::aside(&j.row.asks_owner(hub).await?);
+            if Self::first_review(&j.row, request, waits.is_some()) {
+                if let Some(waits) = &waits {
+                    asked.reason += &format!("; set aside: {waits}");
+                }
+                let asked = (asked, waits.into_iter().collect());
+                return Box::pin(self.review_past(hub, j, rev, change, asked)).await;
+            }
             let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
             let order = match order {
                 Ok(order) => order,
@@ -585,6 +602,7 @@ impl Dispatch {
                 asked.supersedes = bound_by(&doc).map(str::to_owned);
             }
         }
+        set_aside.extend(crate::question::aside(&j.row.asks_owner(hub).await?));
         let class = j.row.work.class;
         if ask.account.is_none()
             && let Some(b) = history.and_then(|h| h.current.as_ref())
@@ -600,6 +618,10 @@ impl Dispatch {
             if !bound {
                 if !state["queue"].is_object() {
                     set_aside.push(unqueued(j.row.review.labels()));
+                }
+                // State keeps a member in the queue.
+                if crate::tier::has_label(j.row.review.labels(), "bundled") {
+                    set_aside.push("its label bundled: its bundle is assigned instead".into());
                 }
                 if !rules.starts(&task.repo, j.row.review.labels()) {
                     set_aside.push("start_labels has none of its labels alone".into());

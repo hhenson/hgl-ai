@@ -4,6 +4,6 @@
 - Before an issue goes in, check on main that it still happens. Close what no longer does, and link duplicates.
 - For each member the bundle gives its number, the failing example in one line and the wanted result. It says that its pull request closes every member it corrects (`Closes #a. Closes #b.`), and that a member that proves harder is left out, loses the label `bundled` and stays open: it does not hold the rest.
 - A member gets the label `bundled` and is not assigned alone. The bundle takes the highest priority and the highest risk of its members.
-- Keep a P1, and a wrong result that a user meets today, out of a bundle of small faults. Several of them with the same cause do make one bundle, at P1 or P2. Never bundle a design question, anything that waits for the owner, or work of a stage that is running.
+- Keep a P1, and a wrong result that a user meets today, out of a bundle of small faults. Several of them with the same cause do make one bundle, at P1 or P2. Never bundle a design question or work of a stage that is running. What waits for the owner is neither bundled nor given out alone: it waits.
 - A new small finding of a review goes into the open bundle of its area while that has no author yet, not into an issue of its own.
-- Order the bundles: first the one whose cause removes the most members, and all of them before single P2 and P3 issues. A small issue goes out alone only where it is kept out of bundles.
+- Order the bundles: first the one whose cause removes the most members, and all of them before single P2 and P3 issues. A small issue goes out alone only if it is a P1, a wrong result that a user meets today, a design question or work of a running stage. A work place for the compiler takes one bundle.

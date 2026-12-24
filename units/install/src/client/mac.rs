@@ -986,7 +986,14 @@ echo confined
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
         let layout = crate::hub::workers(true)?;
         let code = "#!/bin/sh\nexit 0\n";
-        for unit in ["bridge.one", "roles", "seat-claude", "deploy", "rules"] {
+        for unit in [
+            "bridge.one",
+            "roles",
+            "seat-claude",
+            "deploy",
+            "rules",
+            "release",
+        ] {
             let table = build.table(unit, code, "")? + "[tree]\nclone_url='https://e/{repo}'\n";
             build.refused(&layout, &table, "not belong in the home of the build role")?;
         }
@@ -1016,6 +1023,10 @@ echo confined
             let table = seat.table(role, code, "includes=['hgl-ai#3193']\n")?;
             seat.refused(&layout, &table, "belongs in the home of the build role")?;
         }
+        // Not the command alone either: only the hub's login has the operator's key.
+        let table = seat.table("release", code, "")?;
+        seat.refused(&layout, &table, "need host-specific issuance")?;
+        assert!(!seat.home.path.join("host.toml").exists());
         let shared = seat.tools()? + &seat.shared()?;
         seat.refused(&layout, &shared, "is for the home of the build role")?;
 

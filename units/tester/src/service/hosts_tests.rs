@@ -316,6 +316,13 @@ fn overriding(two: &Two, way: &str, id: &str) -> (Message, Override) {
     (message(&ov), way)
 }
 
+/// `test-z` runs now, and says so each minute.
+async fn sign_of_life(h: &Bus) {
+    let sign = json!({"unit":"tester","host":"test-z","version":"1","id":"1","every_s":60,
+        "started_at":"20261218T000000Z","at":"20261218T000000Z"});
+    h.doc_create("doc.tester.alive.test-z", sign).await.unwrap();
+}
+
 /// hgl-ai#4311. `test-z` is in no settings: it is gone once its sign of life is too old.
 #[tokio::test(start_paused = true)]
 async fn a_tester_ends_a_run_of_one_that_is_gone_but_of_none_that_lives() {
@@ -328,9 +335,7 @@ async fn a_tester_ends_a_run_of_one_that_is_gone_but_of_none_that_lives() {
         r.as_object_mut().unwrap().remove("published");
     })
     .await;
-    let sign = json!({"unit":"tester","host":"test-z","version":"1","id":"1","every_s":60,
-        "started_at":"20261218T000000Z","at":"20261218T000000Z"});
-    h.doc_create("doc.tester.alive.test-z", sign).await.unwrap();
+    sign_of_life(&h).await;
     let (m, way) = overriding(&two, "end", OLD);
     two.p.clock.advance(chrono::Duration::seconds(180));
     let WayOutcome::Refused(why) = tester.way(&ctx(&h), &m, &way).await else {
@@ -481,4 +486,119 @@ async fn a_run_that_was_promised_and_never_queued_is_ended_and_the_next_goes_on(
     assert!(waits.await.unwrap().is_none());
     let leader = h.doc_get(claim).await.unwrap().unwrap().value;
     assert_eq!(leader["id"], mine);
+}
+
+/// hgl-ai#4458: the tester of the run comes back after the first look for it, and its write
+/// wins. The next attempt finds it.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_that_lost_to_a_tester_that_is_back_changes_nothing() {
+    for way in ["end", "fresh"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        two.row(OLD, "test-z", &linux(), |r| {
+            if way == "end" {
+                r["status"] = "running".into();
+                r.as_object_mut().unwrap().remove("published");
+            }
+        })
+        .await;
+        let cut = crate::cut::Cut::new(h.clone());
+        cut.compete(&key(OLD), 0, |r| r["sent_start"] = "back".into());
+        let theirs = two.p.hub.gate(&format!("wrote:{}", key(OLD)));
+        let (m, ov) = overriding(&two, way, OLD);
+        let ctx = ctx(&(cut.clone() as Bus));
+        let (done, ()) = tokio::join!(tester.way(&ctx, &m, &ov), async {
+            theirs.reached().await;
+            sign_of_life(&h).await;
+            theirs.open();
+        });
+        assert!(cut.competed());
+        let WayOutcome::Refused(why) = done else {
+            panic!("{way}: {done:?}")
+        };
+        assert!(why.contains("signs of life"), "{why}");
+        let run = get(h.as_ref(), OLD).await.unwrap().value;
+        assert_eq!(run["sent_start"], "back");
+        assert!(run["replaced"].is_null() && run["ended_by"].is_null());
+        assert_eq!(run["status"] == "running", way == "end");
+        // Its reservation is given back.
+        assert!(tester.jobs.intake.lock().await.is_empty());
+    }
+}
+
+/// hgl-ai#4458: the change is made, and the tester that made it stops before the kit has a
+/// record of that. The other one is back when the same request comes again.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_was_made_is_not_refused_once_the_tester_is_back() {
+    for way in ["end", "fresh"] {
+        let mut two = Two::new();
+        let (h, tester) = two.tester("test-a", linux(), &[]);
+        two.row(OLD, "test-z", &linux(), |r| {
+            if way == "end" {
+                r["status"] = "queued".into();
+                r.as_object_mut().unwrap().remove("published");
+            }
+        })
+        .await;
+        let (m, ov) = overriding(&two, way, OLD);
+        let WayOutcome::Done(first) = tester.way(&ctx(&h), &m, &ov).await else {
+            panic!("{way} was refused")
+        };
+        sign_of_life(&h).await;
+        let (_, anew) = two.tester("test-a", linux(), &[]);
+        let (own, back) = two.tester("test-z", linux(), &[]);
+        for (h, tester) in [(&h, &anew), (&own, &back)] {
+            let again = tester.way(&ctx(h), &m, &ov).await;
+            let WayOutcome::Done(again) = again else {
+                panic!("{way}: {again:?}")
+            };
+            assert_eq!((&again.before, &again.after), (&first.before, &first.after));
+        }
+        assert_eq!(
+            records(h.as_ref()).await.unwrap().len(),
+            if way == "end" { 1 } else { 2 }
+        );
+        // Another request finds the tester back.
+        let mut other = m.clone();
+        other.env.id = "another".into();
+        let refused = anew.way(&ctx(&h), &other, &ov).await;
+        assert!(matches!(refused, WayOutcome::Refused(_)), "{refused:?}");
+    }
+}
+
+/// hgl-ai#4458: the closure is of the former life of the task.
+#[tokio::test(start_paused = true)]
+async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    let former = "20261218-172233-9c04ee";
+    let of_task = |r: &mut Value| {
+        r["purpose"] = "gate".into();
+        r["about"]["issue"] = 12.into();
+    };
+    two.row(OLD, "test-a", &linux(), |r| {
+        of_task(r);
+        r["status"] = "queued".into();
+    })
+    .await;
+    // The output went, and the write that says so was lost.
+    two.row(former, "test-a", &linux(), |r| {
+        of_task(r);
+        r["closed"] = true.into();
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let mut log = two.example("req.tester.log.v1", "step.json");
+    let mut answers = async |id: &str| {
+        log["body"]["id"] = id.into();
+        let reply = tester.request(&ctx(&h), &message(&log)).await;
+        reply.value.is_some_and(|v| v["gone"] == "with-task")
+    };
+    assert!(!answers(OLD).await);
+    closing::close(h.as_ref(), &t, 5).await.unwrap();
+    assert!(answers(OLD).await && answers(former).await);
+    closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+    assert!(!answers(OLD).await);
+    assert!(answers(former).await);
 }

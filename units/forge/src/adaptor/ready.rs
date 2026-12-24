@@ -271,6 +271,20 @@ fn failed(status: StatusCode, what: &str, branch: &str) -> Stop {
     }
 }
 
+/// The forge can still show the push late, so the Ready waits.
+fn holed(hole: &sync::Hole, branch: &str) -> Stop {
+    let sync::Hole {
+        before,
+        missing,
+        after,
+    } = hole;
+    retry(format_args!(
+        "the repository's activity feed has no push of branch {branch} to commit {missing}, though \
+         the branch was at it: the recorded push before it is to {before}, and the next one goes \
+         from {missing} to {after}. The head cannot be confirmed until the forge shows that push"
+    ))
+}
+
 /// `why` says what is wrong and what to do. Text from the forge or a note is
 /// [`shown`] in it.
 fn refuse(cause: Cause, why: impl Into<String>) -> Stop {
@@ -1146,12 +1160,13 @@ async fn publish(
         anchor,
     } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
-        .map_err(|e| {
-            failed(
-                e,
+        .map_err(|e| match e {
+            sync::Unplaced::Hole(hole) => holed(&hole, &work.branch),
+            sync::Unplaced::Status(status) => failed(
+                status,
                 "the branch's history in the timeline and the activity feed",
                 &work.branch,
-            )
+            ),
         })?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {

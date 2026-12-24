@@ -154,8 +154,8 @@ pub(in crate::dispatch) struct RefusedReady {
 enum Handed {
     /// Nothing is left to do. True if the implementor has the note.
     Over(bool),
-    /// The live service has no note for the controller yet, or the settings
-    /// only follow the repository.
+    /// The live service has no note for the controller yet, the settings only
+    /// follow the repository, or a question to the owner is open.
     Waits,
 }
 
@@ -236,7 +236,8 @@ impl Dispatch {
         while let Some(back) = j.row.unserved.get(at).cloned() {
             let newest = j.row.review.newest_ready();
             let current = !j.row.work.ended && newest.is_none_or(|(at, _)| at <= back.ready);
-            match self.hand(hub, &j.row.task, &back, current).await? {
+            let held = self.landing.followed(&j.row.task.repo) || j.row.held;
+            match self.hand(hub, &j.row.task, &back, current, held).await? {
                 Handed::Waits => {
                     at += 1;
                     continue;
@@ -263,15 +264,15 @@ impl Dispatch {
         task: &Task,
         back: &HandBack,
         current: bool,
+        held: bool,
     ) -> Result<Handed> {
-        let followed = self.landing.followed(&task.repo);
         if let Some(to) = back.worker() {
             let note = Draft::new("note.sendback", json!({"text":back.text}));
             let note = back.addressed(task, note);
             let seq = match published(hub, &note, Some(to)).await? {
                 Some(seq) => seq,
                 None if !current => return Ok(Handed::Over(false)),
-                None if followed => return Ok(Handed::Waits),
+                None if held => return Ok(Handed::Waits),
                 None => self.notes.send(hub, to, note).await?,
             };
             let note = hub
@@ -289,7 +290,7 @@ impl Dispatch {
             if !current {
                 return Ok(Handed::Over(false));
             }
-            if followed {
+            if held {
                 return Ok(Handed::Waits);
             }
             hub.publish(decision).await?;
@@ -302,7 +303,7 @@ impl Dispatch {
         };
         let note = back.addressed(task, note);
         if published(hub, &note, Some(to)).await?.is_none() {
-            if followed {
+            if held {
                 return Ok(Handed::Waits);
             }
             self.notes.send(hub, to, note).await?;

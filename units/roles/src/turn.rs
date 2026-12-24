@@ -6,10 +6,11 @@ use crate::{
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
-    note_send::{self, Outbox, TurnHandler},
+    note_send::{self, Cause, Outbox, TurnHandler},
     prepared::{self, Answer, Bridge},
     prompt, record,
     redact::single_line,
+    review::Kind,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
@@ -764,13 +765,14 @@ async fn run_held(
             let why = end["refusal"].as_str();
             let told = match &unmade {
                 // The turn that owes it has said the same refusal already.
-                Some(Unmade::Refused(hits)) if owed.refusal.as_deref() != why => {
-                    Some(hits.event(&j.turn_id))
-                }
+                Some(Unmade::Refused(hits)) if owed.refusal.as_deref() != why => Some(hits),
                 _ => None,
             };
-            if let Some(told) = told {
-                result["messages"] = json!([told]);
+            // Nothing is prepared here, so a bound turn may send no message: its failure has
+            // the rule, the file and the line (hgl-ai#4260).
+            let bound = control.bridge.is_some();
+            if let Some(hits) = told.filter(|_| !bound) {
+                result["messages"] = json!([hits.event(&j.turn_id)]);
             }
             if let Some((why, ending)) = ended {
                 fail(j, &mut result, &why, Some(ending));
@@ -785,6 +787,8 @@ async fn run_held(
                         "the work is in the checkout and not committed"
                     };
                     fail(j, &mut result, &format!("{left}: {reason}"), None);
+                } else if told.is_some() && bound {
+                    fail(j, &mut result, &reason, None);
                 } else {
                     unpaid_end(j, &mut result, &reason, unmade.as_ref());
                 }
@@ -820,8 +824,16 @@ async fn run_held(
     }
     // This is a read-only turn. A stale pass must never publish edits it
     // discovered, or push a head to make its own precondition true.
-    if let Some(pass) = j.pass() {
-        let pushed = control.step(ck.trees.check_ready(&ck.file, &start)).await;
+    let over = j.ready.as_ref();
+    let over = over.map(|o| Cause::Override(&o.request, kept.pr));
+    if let Some(cause) = j.pass().map(Cause::Pass).or(over) {
+        let pushed = match &j.ready {
+            Some(o) => {
+                let check = ck.trees.check_override(&ck.file, &o.head, kept.pr);
+                control.step(check).await
+            }
+            None => control.step(ck.trees.check_ready(&ck.file, &start)).await,
+        };
         let failed = match (control.ended(), pushed) {
             (Some((why, ending)), _) => Some((why, Some(ending))),
             (None, Err(why)) => Some((why, None)),
@@ -854,7 +866,14 @@ async fn run_held(
         let end = json!({"head":start,"branch":"task","pushed":true,"commits":[]});
         draft.round_end(&end, true);
         let waiting = ask::waiting(j, &Outbox::default(), &kept);
-        match (check_pass(j, pass, &start), &ck.file.branch) {
+        let fits = match cause {
+            Cause::Pass(pass) => check_pass(j, pass, &start),
+            // Its head is checked, and an open question holds it as it does a pass. The
+            // operator asked, so the turn says that no Ready went out.
+            Cause::Override(..) if waiting.is_empty() => Ok(()),
+            Cause::Override(..) => Err(anyhow::anyhow!(ask::refusal(&waiting))),
+        };
+        match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The answer starts a turn of the model, which can change the work or ask again.
             (Ok(()), _) if !waiting.is_empty() => {
@@ -869,7 +888,7 @@ async fn run_held(
                 };
                 let (said, headline) = (here(work.ready), here(work.headline));
                 let (said, headline) = (said.as_deref(), headline.as_deref());
-                let ready = note_send::stamp_ready(j, pass, branch, &start, said, headline);
+                let ready = note_send::stamp_ready(j, &cause, branch, &start, said, headline);
                 result["messages"] = json!([ready]);
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
@@ -919,6 +938,7 @@ async fn run_held(
                 held: held.as_deref(),
                 merge: merge.as_ref(),
                 ready: &ready,
+                limits: &Limits::read(env),
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
@@ -1182,11 +1202,12 @@ async fn review_turn(
         kept: &prior,
         out: Default::default(),
     };
-    let mut prompt = if review.signoff {
-        let limits = control.bridge.is_some().then(|| Limits::read(env));
-        prompt::signoff(j, review, &scope, limits.as_ref())
-    } else {
-        prompt::review(j, review, &scope)
+    let limits = Limits::read(env);
+    let relay = control.bridge.is_some();
+    let mut prompt = match review.kind {
+        Kind::Review => prompt::review(j, review, &scope, &limits),
+        Kind::Signoff => prompt::signoff(j, review, &scope, &limits, relay),
+        Kind::Read => prompt::read(j, review, &scope, &limits, relay),
     };
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
@@ -1207,10 +1228,10 @@ async fn review_turn(
     } else if let Err(e) = scope.check(&ck.trees, review) {
         fail(j, &mut result, &e.to_string(), None);
     } else if messages.is_empty() {
-        let why = if review.signoff {
-            "missing sign-off"
-        } else {
-            "missing review receipt"
+        let why = match review.kind {
+            Kind::Review => "missing review receipt",
+            Kind::Signoff => "missing sign-off",
+            Kind::Read => "missing answer to the contract read",
         };
         fail(j, &mut result, why, None);
     }

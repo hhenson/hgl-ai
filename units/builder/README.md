@@ -261,6 +261,9 @@ of the dependency fetch.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
+- On macOS the dependency fetch reads the rustup home. Where the Cargo on `PATH` is no
+  rustup proxy, it reads that Cargo's distribution instead: the directory above its
+  `bin`, if it holds `lib/rustlib`, and never the home or a directory above it.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
@@ -279,6 +282,18 @@ repository. Only a command that uses the network gets all of it. Any other gets 
 that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.
+
+## The Rust of a checkout
+
+On macOS, before the dependency fetch, the builder reads the channel of the checkout's
+`rust-toolchain.toml` (or `rust-toolchain`). With rustup it installs that channel.
+Without rustup, as in a Mac build home (`packaging/v3-macos`), it compares the channel
+with the `rustc` on its `PATH`. `1.100` allows each release `1.100.N`; `stable`, `beta`
+and `nightly` allow their own kind. A dated channel needs rustup, as `rustc` does not
+name its date. If they differ, or `rustc` does not run, the build ends as not run and
+its reason names both versions.
+Repair: put the named distribution in place of the old one and set
+`[builder].toolchain` to its fingerprint. A checkout without the file is not checked.
 
 ## Placement
 

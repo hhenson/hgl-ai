@@ -314,7 +314,7 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
-| release | The same, see "The release". Stage refuses it, and deploy does not roll it. | |
+| release | The same, see "The release". Stage takes its command alone, without the service, and deploy does not roll it. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -349,7 +349,8 @@ v3=$HOME/.local/share/hgl-v3
 HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
 ```
 
-It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
+It serves `rules`, `hold`, `status`, `usage`, `build`, `test` and, once its command is
+staged (see "The release"), `release`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
@@ -593,6 +594,22 @@ key is this App's: the unit's own proof is #4349.
   `release login`.
 - **Again** for a new program, list or setting, with the whole file, and after a failure. A new
   version of the unit is always this step of the owner's: a roll by deploy could reach the key.
+- **The operator's command** `hgl-ai release` is the step after, each time: `install stage` as
+  the v3 service login, with the same reviewed program.
+
+  ```toml
+  [program.release]
+  path = "/reviewed/hgl-ai-release"
+  sha256 = "..."
+  manifest = "/reviewed/release/unit.toml"
+  replace = true                    # for a newer program; no service has to stop
+  ```
+
+  It puts the command alone into that login: no service, no launcher, no settings (`settings`
+  is refused) and no key of the unit. The command asks the hub with the operator's key, by
+  `operator.toml`, see "The operator's commands". The stage also works before the first
+  `install release FILE`. No other home takes it. Doctor's row `release command` warns if the
+  service starts another build, and names this stage. The older command still reads meanwhile.
 - **To take it away:** `systemctl disable --now hgl-v3-release`, then delete the user
   `v3-release` on the forge, and the App's key. The tag rules may stay.
 

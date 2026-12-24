@@ -65,6 +65,43 @@ bridge starts the turn of the answer at once, without asking the coordinator. Th
 task then counts again, so more tasks than N can be in hand for a time, and no
 new one starts until the count is below N.
 
+### A question to the owner
+
+A task with an open question to the owner gets nothing new until the question is
+answered, withdrawn or closed (the owner, 2026-12-24, hgl-ai#4503). A question is
+the task's if
+
+- its `issue` names the task's issue or its pull request, matched as the lander
+  does: the repository by its last part, in any case; or
+- its ID stands in the text of the task's issue, as state holds it
+  (`doc.state.thread.*`). A text that is too large for state names none.
+
+A task that has not started gets no worker and takes no place. An applied `park`
+names each question, `for` the `owner`. A bind that is out already is finished.
+For a task that has begun, nothing new goes out: no review, sign-off, contract
+read, send-back, repeated request, build or test asked again, word of a Ready that
+the builder refused, turn at the controller's word, or landing ask. One `park` that is `not-acted` names the
+questions, and state goes on to show where the task stands. A turn that runs
+finishes, and the bridge starts the turn that takes the answer. The controller is
+still told of a worker that stands still. What came meanwhile is kept, and counts
+after the answer.
+
+`doc.coordinator.held` lists the tasks that are held. The watcher follows it, the
+questions and the texts that name one, and publishes an `owner-question-over`
+decision when a question of a task is over. The coordinator then looks again. If
+none is left, work in hand goes on, and a task that has yet to start is offered
+room with the others, in the usual order.
+
+`step REPO#N assign`, `review` or `land` takes that one step all the same, and the
+hold stays for the rest. That is so for a first review or landing too, which the
+hold kept back: `review` binds the reviewer that the rules pick, and is refused
+if no review is due. `land` still needs the review and the sign-off. What the step
+set aside names the question. The lander still refuses a change with an open question
+that names it. A question that nothing will answer is closed with
+`hgl-ai thread close`.
+
+### Room
+
 A pick keeps room for the reviews of the tasks that hold a place, and of the
 task that it is for, but for a pin update. Another task without a worker, or that
 waits for the owner, has none kept. A refusal for a limit says which limit, how
@@ -74,8 +111,18 @@ in hand, or open pull requests.
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
-the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
-until N is full (#3407). Other rules can change what a task waits for, so then
+the rules and an allowance that is back offer the room to those that wait,
+until N is full (#3407). The order (#4552):
+
+1. a bind that this event began and did not finish;
+2. an issue with the label `priority`;
+3. the repository, by `queue_priority`;
+4. an issue with the label `bundle`;
+5. the place of the issue's newest label event, the oldest first.
+
+A label that changes while the task waits moves it.
+
+Other rules can change what a task waits for, so then
 each is tried, also with a full N. So it is at an `allowance-reset`, but with a full N
 no task is listed for one: a task that was refused for its allowance can keep that
 word until an end or other rules. Only one that
@@ -494,14 +541,16 @@ counts no more. A change of the policy keeps the request.
 The read holds by two events of one bridge that is not revoked:
 
 - `evt.roles.done` of that topic, role `designer`, whose `about` has the task,
-  `pr`, `head` and `step` of the request. If it names a `note`, it is this one.
+  `pr`, `head` and `step` of the request, and the ID of its note as `ask`. The
+  note's text asks for these, and the lander requires the same. If it names a
+  `note`, it is this one.
 - the clean end of the turn whose `notes` has the request's note, at a later
   EVT place than the done.
 
 | The designer | Next |
 | --- | --- |
 | has not finished | wait |
-| sends `evt.roles.blocked` with the same `about` | `escalate` with its text, unless a later done of the same turn lifts it |
+| sends `evt.roles.blocked` with the same `about`, `ask` or not | `escalate` with its text, unless a later done of the same turn lifts it |
 | ends the turn without that done, or the turn fails | `escalate` |
 | is not configured, or not alone in its role | `escalate` |
 | wrote part of the change, by the bridge's turns that can write | `escalate` |
@@ -527,13 +576,21 @@ designer's topic turn and send that `about`.
 The lander gives a change one gate, by the rows `units` of the landing settings.
 The coordinator reads the same rows for the whole comparison and asks for no
 landing if it finds no gate: no path, a path that no row covers, two targets, a
-reserved name under `units/`, the unit `release`, or a target without a row that
-has platforms. One
+reserved name under `units/`, or a target without a row that has platforms. The
+unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. The lander still refuses both, whatever rows there are (#2695). Add
-the row for `kit` or for `contracts` only when the lander has that gate: with an
-earlier row an ask goes out that the lander refuses.
+of its name. Nothing else here forbids them. Add the row for `kit` or for
+`contracts` only when the builder can pack it (#2689), and for `contracts` also
+when roles can send the designer's read (#2692): with an earlier row an ask ends
+or waits for good (`units/lander/README.md`).
+
+Add the row for `release` only once the lander can gate that unit (#4358). Until
+then a change to `units/release/` with a row waits for good: the lander refuses
+nothing, line 1 of its `evt.lander.status` is `missing` with `no packed inputs
+for the release unit`, and no `escalate` follows here. Without the row the
+`area-unserved` above tells the controller.
+
 The settings are read at the start, so restart the coordinator after a change.
 
 ## Send-backs
@@ -1141,6 +1198,7 @@ override merge REPO#PR HEAD`.
 | --- | --- |
 | No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
 | No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| An open question to the owner holds the task | the answer, `hgl-ai thread close` for one that nothing will answer, or `step` for that one step |
 | The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
 | The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
 | The worker's host is gone, with a turn, an owed push or an open bind there | `step assign --account ACCOUNT --over` |
@@ -1188,8 +1246,9 @@ ask, the operator dropped this head, or the review no longer holds. Its
 decision is marked `override` and names the request.
 
 Against a step that binds, these do not stand: N, the repository cap, account
-limits and usage, a hold, `start_labels`, a missing place in the queue and the
-review plan (room for every review, by a reviewer who stays independent). The
+limits and usage, a hold, an open question to the owner, `start_labels`, a
+missing place in the queue, the label `bundled` and the review plan (room for
+every review, by a reviewer who stays independent). The
 command prints what was set aside, from the kit's record of the request, and
 the decision's reason names it too. Where N is full, the repository cap is not
 looked at. The candidate with the fewest against it is taken, then the order

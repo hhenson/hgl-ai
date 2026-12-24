@@ -6,7 +6,7 @@ use super::*;
 /// A repository with units, whose contracts have a gate.
 fn landing() -> Value {
     let row = json!({"verdicts":["linux-x86_64"]});
-    let gate = json!({"review_receipt":true,"tier3_paths":[],"units":{"contracts":row,"tree":row}});
+    let gate = json!({"review_receipt":true,"tier3_paths":[],"units":{"contracts":row,"tree":row,"release":row}});
     json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}})
 }
 fn reads() -> Dispatch {
@@ -52,7 +52,21 @@ fn requests(p: &Player) -> Vec<Message> {
     all(p, "note.assign")
 }
 
-/// The designer's done for this request, or its objection.
+/// The `about` that the text of the note asks for, and nothing beside it.
+fn about_asked(note: &Message) -> Value {
+    let text = note.body["text"].as_str().unwrap();
+    let mut about = json!({});
+    for line in text.lines().filter_map(|l| l.strip_prefix("- ")) {
+        let (key, value) = line.split_once(": ").unwrap();
+        about[key] = match key {
+            "issue" | "pr" => json!(value.parse::<u64>().unwrap()),
+            _ => json!(value),
+        };
+    }
+    about
+}
+
+/// The designer's done for this request, or its objection, by the note's text.
 fn word(note: &Message, seq: u64, objects: bool) -> Message {
     let mut m = event("roles/evt.roles.done.v2.examples/ok/triaged", seq);
     if objects {
@@ -60,7 +74,7 @@ fn word(note: &Message, seq: u64, objects: bool) -> Message {
         m.env.v = 1;
         m.body["text"] = json!("the field has two meanings");
     }
-    m.env.about = note.env.about.clone();
+    m.env.about = Some(serde_json::from_value(about_asked(note)).unwrap());
     m.env.seat = None;
     m.env.seat_parts = Some(note.env.recipient().unwrap().into());
     m.env.role = Some("designer".into());
@@ -121,6 +135,14 @@ async fn one_request_goes_out_and_the_last_review_follows_the_read() {
         for part in [HEAD, "pr: 40", "issue: 12", &decision.env.id, &note.env.id] {
             assert!(text.contains(part), "{text}");
         }
+        assert!(text.contains("step and ask above"), "{text}");
+        // All that the lander compares of a done's `about` (units/lander/README.md,
+        // "The designer's read"). That this unit takes it too is seen below.
+        assert_eq!(
+            about_asked(note),
+            json!({"repo":"demo","issue":12,"pr":40,"head":HEAD,
+                "step":decision.env.id,"ask":decision.body["note"]["id"]})
+        );
         // The first of two stages does not wait.
         assert_eq!(asks(&p).len(), 1);
 
@@ -184,6 +206,8 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         ("pr", Some("no done that names")),
         ("head", Some("no done that names")),
         ("note", Some("no done that names")),
+        ("no-ask", Some("no done that names")),
+        ("other-ask", Some("no done that names")),
         ("control-seat", Some("no done that names")),
         ("role", Some("no done that names")),
         ("host", Some("not of the turn")),
@@ -191,6 +215,7 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         ("failed", Some("turn ended failed")),
         ("revoked", Some("revoked")),
         ("objection", Some("two meanings")),
+        ("objection-no-ask", Some("two meanings")),
         ("other-turn", None),
         ("other-seat", None),
         ("no-end", None),
@@ -199,7 +224,7 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
         let answering = p.answer_requests(&unit).await;
         give(&ctx, &m).await;
         let note = requests(&p).remove(0);
-        let mut done = word(&note, 41, case == "objection");
+        let mut done = word(&note, 41, case.starts_with("objection"));
         let mut end = ended(&note, 42);
         let about = done.env.about.as_mut().unwrap();
         match case {
@@ -208,6 +233,8 @@ async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
             "pr" => about.pr = Some(41),
             "head" => about.head = Some(NEXT.into()),
             "note" => about.note = Some("note-other".into()),
+            "no-ask" | "objection-no-ask" => about.ask = None,
+            "other-ask" => about.ask = Some("note-other".into()),
             "control-seat" => {
                 done.env.seat_parts = None;
                 done.env.seat = Some("designer".into());
@@ -499,6 +526,7 @@ async fn without_an_independent_designer_the_reason_is_shown() {
 async fn an_ordinary_unit_has_no_read_and_an_unserved_area_no_landing() {
     for (files, read, lands) in [
         (json!(["units/tree/a.rs"]), false, true),
+        (json!(["units/release/a.rs"]), false, true),
         (json!(["units/other/a.rs"]), false, false),
         (json!(["kit/src/a.rs"]), false, false),
         (json!([]), false, false),

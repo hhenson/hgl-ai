@@ -5,6 +5,7 @@ use crate::{
     Profile,
     access::{self, Step},
     client::{Policy, Repin, digest},
+    files::DirectoryLock,
     limits::Limits,
     receiver,
     sys::{Cmd, System},
@@ -368,6 +369,16 @@ impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// The lock of the directory `path`, or `busy` where another holds it. It is given back when
+/// it is dropped, also while a child that starts meanwhile has a copy of its descriptor.
+fn locked(path: &Path, busy: &str) -> Result<DirectoryLock> {
+    let dir = fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    DirectoryLock::acquire(dir).map_err(|e| match e.downcast_ref() {
+        Some(fs::TryLockError::WouldBlock) => anyhow::anyhow!("{busy}"),
+        _ => anyhow::anyhow!("cannot lock {}: {e}", path.display()),
+    })
 }
 
 fn wait(text: &str) -> Result<Duration> {
@@ -1310,11 +1321,12 @@ impl Owner<'_> {
     }
 
     /// The lock of this command, a directory of this run and this installer in it.
-    fn begin(&self, made: &mut Made) -> Result<(fs::File, Work, PathBuf)> {
+    fn begin(&self, made: &mut Made) -> Result<(DirectoryLock, Work, PathBuf)> {
         made.dirs(self, Path::new(LIBEXEC))?;
-        let lock = fs::File::open(self.at(Path::new(LIBEXEC)))?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("another run of this command is not done yet"))?;
+        let lock = locked(
+            &self.at(Path::new(LIBEXEC)),
+            "another run of this command is not done yet",
+        )?;
         let work = self.work(Path::new(LIBEXEC), 0o755)?;
         let this = self.program(&work, "hgl-ai-install", &fs::read(&self.installer)?)?;
         Ok((lock, work, this))
@@ -2203,6 +2215,22 @@ mod tests {
             self.ran.borrow_mut().push((words.unwrap_or(line), input));
             Ok(out)
         }
+    }
+
+    /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of
+    /// this process until it runs its program.
+    #[test]
+    fn a_lock_ends_with_its_run_and_not_with_a_copy_of_it() {
+        let dir = OwnedDir::new("lock").unwrap();
+        let lock = || locked(dir.path(), "busy");
+        let first = lock().unwrap();
+        let copy = first.try_clone().unwrap();
+        assert_eq!(lock().err().unwrap().to_string(), "busy");
+        drop(first);
+        lock().unwrap();
+        drop(copy);
+        let none = locked(&dir.path().join("none"), "busy").err().unwrap();
+        assert!(none.to_string().starts_with("cannot open "), "{none}");
     }
 
     impl Host {

@@ -358,9 +358,8 @@ the owner any that should be the owner's.
     issue, a document, bindings, a session and a bundle of its own, state of the two
     levels, and a handover. A topic takes no place of N. Where its task is a worker's,
     that task has its one place, and a question or a sign-off lands no change. A task
-    that a control seat works itself, a change to a layer, is an active issue as any
-    other: it takes one place of N from the decision that gives it to the seat until it
-    lands or closes. In both cases the seat counts against the limit of its account,
+    that a control seat works itself, a change to a layer, takes one place of N only
+    while a worker is bound for it, as its reviewer is (hgl-ai#4401). In both cases the seat counts against the limit of its account,
     once. A topic is handed over when its next note comes, and not when the seat's row
     changes. Which control roles distil when a topic closes is a row of the rules
     document: the architect and the designer first (hgl-ai#2451, question 7). For the

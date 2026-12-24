@@ -43,7 +43,7 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(300);
 /// The largest commit message taken, in bytes.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 /// How many files or lines a refusal names; the rest are counted.
-const MAX_NAMED: usize = 10;
+pub(crate) const MAX_NAMED: usize = 10;
 /// The longest label of one named file or line, in bytes.
 const MAX_LABEL: usize = 200;
 /// Git settings for every write: no repository hook or file monitor runs in the bridge.
