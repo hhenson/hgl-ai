@@ -72,7 +72,12 @@ impl Home {
     }
 
     /// The events that tell a fault of main, each as its contract has it.
-    fn told(&self) -> Vec<Message> {
+    async fn told(&self) -> Vec<Message> {
+        fault::send_faults(self.site.h.as_ref()).await.unwrap();
+        self.sent()
+    }
+
+    fn sent(&self) -> Vec<Message> {
         let mut contracts = Contracts::built().unwrap();
         let stored = self.memory.stored();
         let told = stored.iter().filter(|s| s.subject == "evt.builder.fault");
@@ -188,9 +193,12 @@ async fn a_fault_of_main_is_said_and_only_one_of_the_change_fails_it() {
     };
     let found = |line: u32| json!({"rule":"literal","file":LIST,"line":line,"message":"a name"});
     let at = |name: &str, line| format!("at {name}\n{}\n", json!({"findings":[found(line)]}));
-    let log = at("tree", 1) + &at("c", 1) + &at("n", 7);
-    // What is told is of the present main, where the line can be another.
-    assert_eq!(main.excuse(&log).unwrap().1, [found(7)]);
+    let log = at("tree", 1) + &at("c", 1);
+    let (_, excused) = main.excuse(&log).unwrap();
+    assert_eq!(excused, [found(1)]);
+    // What is told is of the newest main, where the line can be another.
+    assert_eq!(main.still(&excused, &at("n", 7)), [found(7)]);
+    assert_eq!(main.still(&excused, &log), Vec::<Value>::new());
     assert_eq!(main.excuse(&(at("tree", 1) + &at("n", 1))), None);
     main.changed.insert(LIST.into());
     assert_eq!(main.excuse(&log), None);
@@ -232,8 +240,8 @@ async fn a_fault_of_main_is_told_once() {
         assert_eq!(built["reused"], Value::Null);
     }
     let finding = |file: &str| json!({"rule":"literal","file":file,"message":"a name"});
-    let [told] = &home.told()[..] else {
-        panic!("{:?}", home.told());
+    let [told] = &home.told().await[..] else {
+        panic!("{:?}", home.told().await);
     };
     let text = format!(
         "checks-literals finds 1 fault in main, in {LIST}, by the installed checks. \
@@ -259,7 +267,7 @@ async fn a_fault_of_main_is_told_once() {
     home.built_checks(&id(9), "-").await;
     let head = home.change(&[(file, Some("c"))]);
     home.rows("ready", &id(2), &head).await;
-    let told = home.told();
+    let told = home.told().await;
     assert_eq!(told.len(), 2);
     assert_eq!(told[1].body["findings"], json!([finding(other)]));
     assert_eq!(told[1].body["program"]["build"], id(9));
@@ -276,16 +284,16 @@ async fn a_fault_of_main_is_told_once() {
         judge: "x".into(),
         ..Default::default()
     };
-    let tell = || peer.worker.tell(peer.h.as_ref(), &row, &main, &fault);
+    let tell = || peer.worker.keep_fault(peer.h.as_ref(), &row, &main, &fault);
     tell().await.unwrap();
-    assert_eq!(home.told().len(), 2);
+    assert_eq!(home.told().await.len(), 2);
     // One that no build met for `waits.fault_known` is new again.
     peer.worker.lane.cfg.waits.set(crate::waits::Waits {
         fault_known: std::time::Duration::ZERO,
         ..Default::default()
     });
     tell().await.unwrap();
-    assert_eq!(home.told()[2].body["total"], 2);
+    assert_eq!(home.told().await[2].body["total"], 2);
 }
 
 /// A change can start from an older main than the present one.
@@ -301,42 +309,76 @@ async fn a_fault_that_main_has_repaired_is_not_told() {
     let (built, step) = home.rows("ready", &id(0), &early).await;
     assert_eq!(built["status"], "pass", "{built}");
     assert!(step["reason"].as_str().unwrap().contains(LIST), "{step}");
-    assert!(home.told().is_empty());
+    assert!(home.told().await.is_empty());
     home.rows("ready", &id(1), &late).await;
-    let [told] = &home.told()[..] else {
-        panic!("{:?}", home.told());
+    let [told] = &home.told().await[..] else {
+        panic!("{:?}", home.told().await);
     };
     assert_eq!(told.body["main"], now);
     assert_eq!(told.body["findings"][0]["file"], other);
     assert_eq!(told.body["total"], 1);
 }
 
-/// The hub has the fault before its event, so a stop between the two loses none.
+/// The review of #4676: the hub takes no event while it takes documents. That holds up no
+/// build, no result and no start, and each event comes in the end.
 #[tokio::test]
-async fn a_start_sends_the_event_that_a_former_one_left() {
+async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     let home = Home::with_old_rules().await;
-    let (h, worker) = (home.site.h.as_ref(), &home.site.worker);
-    let row = json!({"id":id(0),"repo":HOME});
+    let (h, worker) = (&home.site.h, &home.site.worker);
+    assert_eq!(worker.slots.available_permits(), 1);
+    home.land(&[(LIST, "name\n")]);
+    let head = home.change(&[("units/demo/src/lib.rs", Some("a"))]);
+    // The sender tries again only as the scripted clock goes on: one cut is an outage.
+    home.memory.cut("evt.builder.fault", 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    let held = worker.slots.clone().acquire_owned().await.unwrap();
+    for (n, purpose) in [(0, "ready"), (1, "iterate")] {
+        let mut asked = home.asked(purpose, "demo", &id(n), &head);
+        // So that the second runs too, and takes no result of the first.
+        asked["request"]["body"]["cold"] = (n == 1).into();
+        let row = worker.initial(h.as_ref(), &id(n), asked);
+        worker.submit(h.clone(), row).await.unwrap();
+    }
+    drop(held);
+    worker.drained().await;
+    let ended = async || {
+        for n in [0, 1] {
+            let row = get(h.as_ref(), &id(n)).await.unwrap().value;
+            assert_eq!(row["status"], "pass", "{row}");
+            assert_eq!(row["published"], true, "{row}");
+            assert_eq!(row["reused"], Value::Null, "{row}");
+        }
+    };
+    ended().await;
+    started.abort();
+    assert!(started.await.unwrap_err().is_cancelled());
+    assert!(home.sent().is_empty());
+
+    home.memory.cut("evt.builder.fault", 0);
+    let started = worker.start(h.clone()).await.unwrap();
+    ended().await;
+    assert!(home.sent().is_empty());
+    // A fault that a build meets meanwhile waits with it.
     let fault = Fault {
-        step: "checks-units".into(),
-        findings: vec![json!({"rule":"recipe","file":LIST,"line":3,"message":"no step"})],
+        step: "checks-literals".into(),
+        findings: vec![json!({"rule":"literal","file":"b","line":3,"message":"a name"})],
     };
     let main = Main {
         now: home.main(),
         judge: "x".into(),
         ..Default::default()
     };
-    home.memory.cut("evt.builder.fault", 0);
-    let cut = worker.tell(h, &row, &main, &fault).await.unwrap_err();
-    assert!(is_away(&cut), "{cut:#}");
-    assert!(home.told().is_empty());
-    worker.resume_faults(h).await.unwrap();
-    let told = home.told();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].env.id, format!("fault-{}-checks-units", id(0)));
-    worker.resume_faults(h).await.unwrap();
-    worker.tell(h, &row, &main, &fault).await.unwrap();
-    let sent = home.memory.sent_calls();
-    let sent = sent.iter().filter(|(kind, _)| kind == "evt.builder.fault");
-    assert_eq!(sent.count(), 1);
+    let row = json!({"id":id(2),"repo":HOME});
+    let keep = worker.keep_fault(h.as_ref(), &row, &main, &fault);
+    keep.await.unwrap();
+    assert!(home.sent().is_empty());
+    let sent = home.memory.until(|_| home.sent().len() == 2);
+    full_hub::with_time(&home.clock, sent).await;
+    let ids: Vec<_> = home.sent().iter().map(|m| m.env.id.clone()).collect();
+    let of = |n| ["fault", &id(n), "checks-literals"].join("-");
+    assert_eq!(ids[1], of(2));
+    assert!([of(0), of(1)].contains(&ids[0]), "{ids:?}");
+    // Nothing is left to send.
+    assert_eq!(home.told().await.len(), 2);
+    started.abort();
 }

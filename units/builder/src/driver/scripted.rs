@@ -906,6 +906,60 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
     assert_eq!(log, b"error: first");
 }
 
+/// The review of #4676: the check of the newest main serves the alert alone.
+#[test]
+fn a_newest_main_that_is_not_judged_takes_no_pass_from_a_step() {
+    let found = serde_json::json!({"rule":"r","file":"f","message":"m"});
+    let report = |at: &str| format!("at {at}\n{}\n", serde_json::json!({"findings":[found]}));
+    let ends = |exit| StepRun {
+        exit: Some(exit),
+        ..Default::default()
+    };
+    for (now, told, status) in [
+        (ends(0), 1, StepStatus::Pass),
+        (
+            StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            },
+            0,
+            StepStatus::Pass,
+        ),
+        (
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            },
+            0,
+            StepStatus::Stopped,
+        ),
+    ] {
+        let mut build = Build::new(&[("checks-units", &[])]);
+        let main = std::sync::Arc::new(super::known::Main {
+            commit: "old".into(),
+            now: "new".into(),
+            ..Default::default()
+        });
+        build.opts.main = Some(main.clone());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let at = step.name.strip_prefix("checks-units").unwrap();
+            let (text, run) = match at {
+                "" => (String::new(), ends(3)),
+                "@main" => (report("tree") + &report("old"), ends(0)),
+                "@now" => (report("new"), now.clone()),
+                _ => panic!("{at}"),
+            };
+            std::fs::write(log, text).unwrap();
+            run
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let step = &driven.summary.steps[0];
+        assert_eq!(step.status, status, "{step:?}");
+        assert_eq!(driven.unreachable, status == StepStatus::Stopped);
+        assert_eq!(main.met.lock().unwrap().len(), told);
+    }
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};

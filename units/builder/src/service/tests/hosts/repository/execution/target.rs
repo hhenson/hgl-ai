@@ -18,6 +18,7 @@ fn step(name: &str) -> String {
 pub(super) struct Home {
     _place: tempfile::TempDir,
     pub(super) memory: MemoryHub,
+    pub(super) clock: ScriptedClock,
     pub(super) site: Site,
     pub(super) origin: std::path::PathBuf,
 }
@@ -25,7 +26,7 @@ pub(super) struct Home {
 impl Home {
     pub(super) async fn new() -> Self {
         let place = tempfile::tempdir().unwrap();
-        let (memory, _) = fleet();
+        let (memory, clock) = fleet();
         let mut site = Site::new(&memory, LINUX).await;
         let root = site.root.path().canonicalize().unwrap();
         // A test can leave the answer of a link's program beside it.
@@ -75,6 +76,7 @@ impl Home {
         Self {
             _place: place,
             memory,
+            clock,
             site,
             origin,
         }

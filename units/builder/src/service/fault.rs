@@ -1,45 +1,43 @@
 //! `evt.builder.fault`: one event for a fault of main (hgl-ai#4453), whichever builds and
 //! builders meet it. `doc.builder.fault.<repo>.<step>` holds the findings that were told,
-//! each with when a build last met it, and the event until the hub has it.
+//! each with when a build last met it, and the events that the hub does not have yet. A
+//! build only writes the document. The sender of a started builder does the rest.
 use super::*;
 use crate::driver::known::{Fault, Main, key};
-use hgl_ai_kit::hub::{Revision, nats::MAX_MESSAGE_BYTES};
+use hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES;
 
 const FAULTS: &str = "doc.builder.fault.";
 /// The part of a message that the findings may take. `total` counts the rest.
 const LISTED: usize = MAX_MESSAGE_BYTES / 4;
 
+/// What a document of [`FAULTS`] holds.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Known {
+    repo: String,
+    /// The key of each finding, with when a build last met it.
+    known: BTreeMap<String, i64>,
+    /// The bodies of the events to send, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<Value>,
+}
+
 impl Worker {
-    /// Tell what the steps of build `r` met in main. It never fails the build: the next one
-    /// that meets the fault tells it.
-    pub(super) async fn tell_faults(&self, h: &dyn Hub, r: &Value, main: &Main) {
+    /// Keep what the steps of build `r` met in main, for the sender. It is tried once, so
+    /// that it holds up no build: the next one that meets the fault keeps it.
+    pub(super) async fn keep_faults(&self, h: &dyn Hub, r: &Value, main: &Main) {
         let met = std::mem::take(&mut *main.met.lock().unwrap());
-        let id = r["id"].as_str().unwrap_or_default();
         for fault in &met {
-            let told = self.insist(h, id, || self.tell(h, r, main, fault)).await;
-            if let Err(error) = told {
-                tracing::error!(%id, step = %fault.step, %error, "cannot tell a fault of main");
+            if let Err(error) = self.keep_fault(h, r, main, fault).await {
+                let id = r["id"].as_str().unwrap_or_default();
+                tracing::error!(%id, step = %fault.step, %error, "cannot keep a fault of main");
             }
+        }
+        if !met.is_empty() {
+            self.faults.notify_one();
         }
     }
 
-    /// Send the events that a former start left.
-    pub(super) async fn resume_faults(&self, h: &dyn Hub) -> Result<()> {
-        for name in h.doc_keys(FAULTS).await? {
-            let Some(d) = h.doc_get(&name).await? else {
-                continue;
-            };
-            match send(h, &name, d.value, d.revision).await {
-                Err(error) if is_away(&error) => return Err(error),
-                // It must not keep a builder from its start.
-                Err(error) => tracing::error!(%name, %error, "cannot tell a fault of main"),
-                Ok(()) => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn tell(
+    pub(super) async fn keep_fault(
         &self,
         h: &dyn Hub,
         r: &Value,
@@ -49,42 +47,90 @@ impl Worker {
         let repo = field(r, "repo")?;
         let name = format!("{FAULTS}{repo}.{}", fault.step);
         loop {
-            let old = match h.doc_get(&name).await? {
-                Some(d) if !d.value["event"].is_null() => {
-                    send(h, &name, d.value, d.revision).await?;
-                    continue;
-                }
-                old => old,
+            let old = h.doc_get(&name).await?;
+            let mut held = match &old {
+                Some(d) => serde_json::from_value(d.value.clone())?,
+                None => Known {
+                    repo: repo.into(),
+                    ..Default::default()
+                },
             };
             let now = h.clock().now().timestamp();
             let kept = self.lane.cfg.waits.get().fault_known.as_secs() as i64;
-            let mut known: BTreeMap<String, i64> = match &old {
-                Some(d) => serde_json::from_value(d.value["known"].clone())?,
-                None => BTreeMap::new(),
-            };
-            known.retain(|_, met| now - *met < kept);
+            held.known.retain(|_, met| now - *met < kept);
             let mut new = Vec::new();
             for finding in &fault.findings {
-                if known.insert(key(finding), now).is_none() {
+                if held.known.insert(key(finding), now).is_none() {
                     new.push(finding);
                 }
             }
-            let mut value = json!({"known":known});
             if !new.is_empty() {
-                value["event"] = event(field(r, "id")?, main, &fault.step, &new);
-                value["repo"] = repo.into();
+                let event = event(field(r, "id")?, main, &fault.step, &new);
+                held.events.push(event);
             }
             let saved = match &old {
-                Some(d) => h.doc_update(&name, value.clone(), d.revision).await,
-                None => h.doc_create(&name, value.clone()).await,
+                Some(d) => h.doc_update(&name, json!(held), d.revision).await,
+                None => h.doc_create(&name, json!(held)).await,
             };
             match saved {
-                Ok(revision) => return send(h, &name, value, revision).await,
+                Ok(_) => return Ok(()),
                 Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         }
     }
+
+    /// Send what is kept, at the start and after each build that met a fault. While the hub
+    /// takes no event it is tried again, beside the builds.
+    pub(super) async fn tell_faults(&self, h: &dyn Hub) {
+        loop {
+            match send_faults(h).await {
+                Ok(()) => self.faults.notified().await,
+                Err(error) => {
+                    tracing::warn!(%error, "a fault of main is told later");
+                    self.result_pause(h).await;
+                }
+            }
+        }
+    }
+}
+
+/// Send the events that any builder kept.
+pub(super) async fn send_faults(h: &dyn Hub) -> Result<()> {
+    for name in h.doc_keys(FAULTS).await? {
+        match send(h, &name).await {
+            Err(error) if is_away(&error) => return Err(error),
+            // It must not keep the others waiting.
+            Err(error) => tracing::error!(%name, %error, "cannot tell a fault of main"),
+            Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
+/// An event's id is of the build and the step, so the hub and its readers know it when two
+/// builders send it, or one again after a lost answer.
+async fn send(h: &dyn Hub, name: &str) -> Result<()> {
+    while let Some(d) = h.doc_get(name).await? {
+        let mut held: Known = serde_json::from_value(d.value)?;
+        if held.events.is_empty() {
+            break;
+        }
+        let body = held.events.remove(0);
+        let id = format!("fault-{}-{}", field(&body, "build")?, field(&body, "step")?);
+        let about = About {
+            repo: Some(held.repo.clone()),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.builder.fault", body).v(1).id(id);
+        h.publish(draft.about(about)).await?;
+        match h.doc_update(name, json!(held), d.revision).await {
+            // A build or another builder wrote it meanwhile: read it again.
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn event(build: &str, main: &Main, step: &str, new: &[&Value]) -> Value {
@@ -121,28 +167,4 @@ fn event(build: &str, main: &Main, step: &str, new: &[&Value]) -> Value {
         body["program"] = json!(program);
     }
     body
-}
-
-/// Send the event that the document holds, if any. Its id is of the build and the step, so the hub
-/// and its readers know it when two builders send it, or one again after a lost answer.
-async fn send(h: &dyn Hub, name: &str, mut value: Value, revision: Revision) -> Result<()> {
-    let body = value["event"].take();
-    if body.is_null() {
-        return Ok(());
-    }
-    let id = format!("fault-{}-{}", field(&body, "build")?, field(&body, "step")?);
-    let about = About {
-        repo: value["repo"].as_str().map(str::to_owned),
-        ..Default::default()
-    };
-    let draft = Draft::new("evt.builder.fault", body).v(1).id(id);
-    h.publish(draft.about(about)).await?;
-    let held = value.as_object_mut().unwrap();
-    held.remove("event");
-    held.remove("repo");
-    match h.doc_update(name, value, revision).await {
-        // Another builder sent it too.
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
 }

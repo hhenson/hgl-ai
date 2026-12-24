@@ -237,6 +237,8 @@ pub struct Worker {
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    /// A build has kept a fault of main to tell.
+    faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
@@ -272,6 +274,7 @@ impl Worker {
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
+            faults: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -663,6 +666,7 @@ impl Worker {
         drop(permit);
         let mut released = false;
         let mut freed = true;
+        let mut main = None;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
             Some((leader, ReuseKind::Pass))
         } else {
@@ -718,15 +722,16 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            let main = job.opts.main.clone();
+            main = job.opts.main.clone();
             let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
             freed = self.free(&tree_key, id).await?;
             released = true;
-            if let Some(main) = main {
-                self.tell_faults(h.as_ref(), &d.value, &main).await;
-            }
             result
         };
+        // Before the result is saved, so that a stop between the two does not lose it.
+        if let Some(main) = main {
+            self.keep_faults(h.as_ref(), &d.value, &main).await;
+        }
         if !released {
             freed = self.free(&tree_key, id).await?;
         }
@@ -868,7 +873,6 @@ impl Worker {
             self.submit(h.clone(), r).await?;
         }
         self.free_kept(h.as_ref(), None).await;
-        self.resume_faults(h.as_ref()).await?;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
             // Recovery may have finished a build without waking its peers.

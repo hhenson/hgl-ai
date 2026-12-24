@@ -45,8 +45,8 @@ pub struct Waits {
     /// tries to show the step figures in force.
     #[serde(with = "text")]
     pub rules_retry: Duration,
-    /// Between two tries to save the result of an ended build, to free a taken reply and
-    /// to serve requests again, after the hub did not take a write.
+    /// Between two tries to save the result of an ended build, to free a taken reply, to
+    /// tell a fault of main and to serve requests again, after the hub did not take a write.
     #[serde(with = "text")]
     pub result_retry: Duration,
     /// How long the hub keeps a piece of an artifact that nobody said was taken, after

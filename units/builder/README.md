@@ -61,7 +61,7 @@ the key and never its value.
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
-| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
+| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply, to tell a fault of main and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
@@ -439,9 +439,12 @@ before, and so does a program that could not judge.
   `waits.fault_known` is forgotten.
 - A change can start from an older main. So the program also runs on the newest main that
   the checkout knows, and what that no longer has is not told. `main` is that commit.
-- The document has the event before it is sent and until the hub has it. After a stop the
-  next start, or the next build that meets a fault of that step, sends it under its old id.
-- An alert that cannot be sent fails no build.
+  The run on it has the time of a step for itself. Without its answer the step passes all
+  the same, and a later build tells the fault.
+- A build only writes the document, once, with the event to send. The builder sends it
+  beside its builds, at its start too, and again after `waits.result_retry` while the hub
+  does not take it. So an alert holds up no build, no result and no start. An event sent
+  again keeps its id.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.

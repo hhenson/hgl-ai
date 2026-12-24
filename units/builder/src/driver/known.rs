@@ -52,50 +52,23 @@ pub(crate) fn key(finding: &Value) -> String {
 }
 
 impl Main {
-    /// The same check of the tree and of main, each as one line of JSON after one with its
-    /// name. The checkout of main borrows the objects of the build's own, which a step
-    /// cannot write.
+    /// The same check of the tree and of the main that it starts from, each as one line of
+    /// JSON after one with its name.
     fn script(&self, run: &str) -> String {
-        let mut commits = self.commit.clone();
-        if self.now != self.commit {
-            commits = format!("{commits} {}", self.now);
-        }
         format!(
-            "echo 'at tree'\n\
-             {run} --json 2>/dev/null\n\
-             main=\"$TMPDIR/main\"\n\
-             for at in {commits}; do\n\
-             echo \"at $at\"\n\
-             rm -rf \"$main\" && git init -q \"$main\" &&\n\
-             git rev-parse --path-format=absolute --git-path objects \
-             > \"$main/.git/objects/info/alternates\" &&\n\
-             git -C \"$main\" update-ref HEAD \"$at\" && git -C \"$main\" read-tree HEAD &&\n\
-             git -C \"$main\" checkout-index -q -a &&\n\
-             {run} --root \"$main\" --json 2>/dev/null\n\
-             done\n\
-             exit 0\n"
+            "echo 'at tree'\n{run} --json 2>/dev/null\n{}",
+            on(&self.commit, run)
         )
     }
 
-    /// Why none of the findings is of the change, and which of them main still has.
-    /// `None`: one is of the change, or it is not known.
+    /// Why none of the findings is of the change, and those findings. `None`: one is of the
+    /// change, or it is not known.
     pub(crate) fn excuse(&self, log: &str) -> Option<(String, Vec<Value>)> {
-        let mut at = "";
-        let mut reports = BTreeMap::new();
-        for line in log.lines() {
-            if let Some(name) = line.strip_prefix("at ") {
-                at = name;
-            } else if let Ok(mut report) = serde_json::from_str::<Value>(line)
-                && let Value::Array(findings) = report["findings"].take()
-            {
-                reports.insert(at, findings);
-            }
-        }
-        let main = reports.get(self.commit.as_str())?;
-        let found: Vec<_> = (reports.get("tree")?.iter())
-            .filter(|f| f["advisory"] != true)
-            .collect();
-        let of_main = |f: &&Value| {
+        let mut reports = reports(log);
+        let main = reports.remove(self.commit.as_str())?;
+        let mut found = reports.remove("tree")?;
+        found.retain(|f| f["advisory"] != true);
+        let of_main = |f: &Value| {
             main.contains(f)
                 && f["file"]
                     .as_str()
@@ -109,53 +82,126 @@ impl Main {
             .filter_map(|f| Some(format!("{} ({})", f["file"].as_str()?, f["rule"].as_str()?)))
             .collect();
         let named = Vec::from_iter(named).join(", ");
-        let n = found.len();
-        let known: BTreeSet<_> = found.iter().map(|f| key(f)).collect();
-        // Where the program could not judge it, a later build says it.
-        let now = reports.remove(self.now.as_str()).unwrap_or_default();
-        let still = now.into_iter().filter(|f| known.contains(&key(f)));
         let why = format!(
-            "a fault of main or of the rules, not of this change: {n} found by {}, \
+            "a fault of main or of the rules, not of this change: {} found by {}, \
              the same on main and in no file of the change: {named}",
+            found.len(),
             self.judge
         );
-        Some((why, still.collect()))
+        Some((why, found))
+    }
+
+    /// Those of `found` that the newest main still has, as the program gave them there.
+    /// None where it could not judge that main: a later build says it.
+    pub(crate) fn still(&self, found: &[Value], log: &str) -> Vec<Value> {
+        let known: BTreeSet<_> = found.iter().map(key).collect();
+        let mut now = reports(log).remove(self.now.as_str()).unwrap_or_default();
+        now.retain(|f| known.contains(&key(f)));
+        now
     }
 }
 
+/// The check of main at `commit`. Its checkout borrows the objects of the build's own,
+/// which a step cannot write.
+fn on(commit: &str, run: &str) -> String {
+    format!(
+        "echo 'at {commit}'\n\
+         main=\"$TMPDIR/main\"\n\
+         rm -rf \"$main\" && git init -q \"$main\" &&\n\
+         git rev-parse --path-format=absolute --git-path objects \
+         > \"$main/.git/objects/info/alternates\" &&\n\
+         git -C \"$main\" update-ref HEAD {commit} && git -C \"$main\" read-tree HEAD &&\n\
+         git -C \"$main\" checkout-index -q -a &&\n\
+         {run} --root \"$main\" --json 2>/dev/null\n\
+         exit 0\n"
+    )
+}
+
+/// The findings of each report, by the name in the line before it.
+fn reports(log: &str) -> BTreeMap<&str, Vec<Value>> {
+    let mut at = "";
+    let mut reports = BTreeMap::new();
+    for line in log.lines() {
+        if let Some(name) = line.strip_prefix("at ") {
+            at = name;
+        } else if let Ok(mut report) = serde_json::from_str::<Value>(line)
+            && let Value::Array(findings) = report["findings"].take()
+        {
+            reports.insert(at, findings);
+        }
+    }
+    reports
+}
+
+/// What the comparison with main says of a check that found something.
+pub(super) enum Compared {
+    /// Nothing that is known, or that it is of the change.
+    Fails,
+    /// Why the failure is not one of the change.
+    Excused(String),
+    /// The executor lost its command.
+    Lost,
+}
+
 impl StepContext<'_> {
-    /// Why the failure of a built-in check is not one of the change, if it is not.
     pub(super) fn of_main(
         &self,
         step: &Step,
         spec: &StepSpec,
         exit: Option<i32>,
         cancel: &Cancel,
-    ) -> Option<String> {
-        let main = self.opts.main.as_ref()?;
+    ) -> Compared {
         // Main has no change that `checks-change` could judge.
-        if exit != Some(FOUND)
-            || !crate::lane::reserved_check(step)
-            || step.name == "checks-change"
-            || cancel.is_cancelled()
-        {
-            return None;
-        }
-        let mut both = spec.clone();
-        both.name.push_str("@main");
-        both.script = main.script(&spec.script);
-        let log = self.opts.log_dir.join(format!("{}.log", both.name));
-        let run = self.exec.run_step(self.ws, &both, &log, cancel);
-        let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
-        if !whole || run.stopped || run.unreachable {
-            return None;
-        }
-        let (why, findings) = main.excuse(&String::from_utf8_lossy(&read_log(&log)))?;
+        let Some(main) = self.opts.main.as_ref().filter(|_| {
+            exit == Some(FOUND)
+                && crate::lane::reserved_check(step)
+                && step.name != "checks-change"
+                && !cancel.is_cancelled()
+        }) else {
+            return Compared::Fails;
+        };
+        // Its log, if it ran to its end. Each has the time of a step for itself.
+        let compare = |at: &str, script: String| {
+            let mut spec = spec.clone();
+            spec.name.push_str(at);
+            spec.script = script;
+            let log = self.opts.log_dir.join(format!("{}.log", spec.name));
+            let run = self.exec.run_step(self.ws, &spec, &log, cancel);
+            if run.unreachable {
+                return Err(());
+            }
+            let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
+            Ok((whole && !run.stopped)
+                .then(|| String::from_utf8_lossy(&read_log(&log)).into_owned()))
+        };
+        let log = match compare("@main", main.script(&spec.script)) {
+            Ok(Some(log)) => log,
+            Ok(None) => return Compared::Fails,
+            Err(()) => return Compared::Lost,
+        };
+        let Some((why, found)) = main.excuse(&log) else {
+            return Compared::Fails;
+        };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");
-        if !findings.is_empty() {
-            let step = step.name.clone();
-            main.met.lock().unwrap().push(Fault { step, findings });
+        // Only the alert needs the newest main, so the step passes without an answer.
+        let newest = if main.now == main.commit {
+            Some(log)
+        } else {
+            match compare("@now", on(&main.now, &spec.script)) {
+                Ok(log) => log,
+                Err(()) => return Compared::Lost,
+            }
+        };
+        match newest.map(|log| main.still(&found, &log)) {
+            None => {
+                tracing::warn!(step = %step.name, "the newest main could not be judged");
+            }
+            Some(findings) if !findings.is_empty() => {
+                let step = step.name.clone();
+                main.met.lock().unwrap().push(Fault { step, findings });
+            }
+            Some(_) => {}
         }
-        Some(crate::redact::single_line(&why, 400))
+        Compared::Excused(crate::redact::single_line(&why, 400))
     }
 }
