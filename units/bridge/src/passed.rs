@@ -103,12 +103,14 @@ pub(super) async fn arrived(
         // The document alone says whose the note is: a later move, a drop or a
         // turn leaves this one nothing to do.
         let doc = bus.hub.doc_get(&dispatch::note_key(&first)).await?;
-        let waits = doc.is_some_and(|doc| {
-            readable(bus, &first, &doc.value)
-                && doc.value.get("end").is_none()
-                && ways::ours(name, &doc.value["seat"])
+        let ours = doc.filter(|doc| {
+            readable(bus, &first, &doc.value) && ways::ours(name, &doc.value["seat"])
         });
-        if !waits {
+        let end = ours.as_ref().map(|doc| &doc.value["end"]);
+        if end.is_none_or(|end| !end.is_null()) {
+            if end.is_some_and(|end| end["kind"] == "drop" && end.get("cleared").is_some()) {
+                state_drop(bus, name, &first, msg).await?;
+            }
             d.ack().await?;
             return Ok(None);
         }
@@ -125,6 +127,23 @@ pub(super) async fn arrived(
     let (subject, delivered) = (d.subject.clone(), d.delivered);
     let d = Delivery::new(subject, Ok(note), delivered, d.into_acker());
     Ok(Some((d, Some(place))))
+}
+
+/// State the drop of the moved note `first` at the clearing of `name`, or of its
+/// topic for the note's task: a bridge can have stopped between the two. `word` is
+/// the `moved` note, which has the task too: the hub may hold `first` no longer.
+async fn state_drop(bus: &Bus, name: &str, first: &str, word: &Message) -> Result<()> {
+    let msg = bus.hub.fetch(first).await?;
+    let topic = if seat::is_bound(name) {
+        None
+    } else {
+        topics::name(name, msg.as_ref().unwrap_or(word))?
+    };
+    let name = topic.as_deref().unwrap_or(name);
+    match &msg {
+        Some(msg) => completion::dropped(bus, name, msg).await,
+        None => completion::dropped_gone(bus, name, first, word).await,
+    }
 }
 
 impl Known {
