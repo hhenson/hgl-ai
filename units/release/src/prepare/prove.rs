@@ -139,9 +139,15 @@ impl Preparer {
             Some(_) => None,
         };
         if let Some((key, reason)) = unset {
-            // What a look found at the other steps stays until one comes there again.
-            let other = |n: &Note| n.step != "proof" && n.stop.is_some();
-            w.waits.notes.retain(other);
+            // This look goes no further. What one before found stays until another comes there.
+            let gate = format!("gate.{repo}");
+            w.waits.notes.retain(|n| {
+                let stop = n.stop.as_ref();
+                stop.is_some_and(|(cause, of)| cause != "setting" || *of != gate && *of != key)
+            });
+            for note in &mut w.waits.notes {
+                note.kept = true;
+            }
             w.waits
                 .notes
                 .insert(0, note("proof", reason, Some(("setting", &key))));
@@ -531,7 +537,10 @@ impl Preparer {
             );
             notes.push(note("reviews", reason, None));
         }
-        if !missing.is_empty() && *revoked == Revoked::Unknown {
+        // At a new cut the lander may have to say anew what landed. The file is no better then.
+        let landing = |n: &Note| n.stop.as_ref().is_some_and(|(_, of)| of == "landing");
+        let known = waits.notes.iter().any(landing);
+        if (known || !missing.is_empty()) && *revoked == Revoked::Unknown {
             let why = self.rules.now().err();
             let why = why.map_or_else(|| "they could not be read".into(), |e| format!("{e:#}"));
             let reason = format!(
@@ -1042,7 +1051,12 @@ pub async fn waits_of(hub: &dyn Hub, run: &Run) -> Result<Waits> {
 fn note(step: &str, reason: String, stop: Option<(&str, &str)>) -> Note {
     let step = step.into();
     let stop = stop.map(|(cause, of)| (cause.to_owned(), of.to_owned()));
-    Note { step, reason, stop }
+    Note {
+        step,
+        reason,
+        stop,
+        kept: false,
+    }
 }
 
 /// Whether an issue's title names the commit status.

@@ -28,7 +28,7 @@ use crate::{
     issue::{self, Issue},
     list::{From, List},
     redact::line,
-    sources::{Answered, Foreign, Forge, Github, Wrong, wrong},
+    sources::{Answered, At, Foreign, Forge, Github, Wrong, wrong},
     stops::{self, Of, Stop, When},
 };
 
@@ -153,8 +153,8 @@ enum End {
 struct Stand {
     due: Option<Due>,
     end: Option<End>,
-    /// What the last try found, until it is written down.
-    news: Option<News>,
+    /// What each try found, until it is written down.
+    news: Vec<News>,
 }
 
 /// What keeps a sync from passing, as `evt.release.stopped` knows it: the cause and what it
@@ -164,10 +164,100 @@ type Cause = (String, Option<String>);
 /// What a try found, for the stops that the operator is told of.
 #[derive(Clone, Debug)]
 struct News {
-    /// Where it came to. `None`: it passed.
-    cause: Option<Cause>,
+    way: Way,
     /// The sync stopped there.
     stop: Option<Stop>,
+}
+
+/// How far a try came. A check is a word, or where there is one for each of several things,
+/// that word and the thing.
+#[derive(Clone, Debug, Default)]
+struct Way {
+    /// It passed.
+    whole: bool,
+    past: BTreeSet<&'static str>,
+    /// Of those that are one for each: the things that did not pass. Any other did, or is not
+    /// there any more.
+    left: BTreeMap<&'static str, BTreeSet<String>>,
+}
+
+impl Way {
+    fn is_past(&self, check: &str) -> bool {
+        let (word, thing) = check.split_once(' ').unwrap_or((check, ""));
+        let left = self.left.get(word);
+        self.whole || self.past.contains(word) || left.is_some_and(|left| !left.contains(thing))
+    }
+}
+
+/// The checks of each act, in their order.
+mod checks {
+    pub const LOOK: &[&str] = &["look"];
+    /// `Github::is_synced`. [`At`](crate::sources::At) says where it failed.
+    pub const SYNCED: &[&str] = &["read", "main", "range", "tree-read", "tree"];
+    pub const PINS: &[&str] = &["pins", "modules"];
+    pub const PINNED: &[&str] = &["read-of"];
+    pub const TAKE: &[&str] = &["read", "main", "fetch"];
+    pub const PUSH: &[&str] = &["read-both", "foreign", "push", "after", "tree"];
+}
+
+/// A try that is under way.
+struct Try {
+    act: &'static str,
+    checks: &'static [&'static str],
+    /// The repository whose turn it is, of the pinned ones.
+    of: Option<String>,
+    way: Way,
+}
+
+impl Try {
+    fn new() -> Self {
+        Self {
+            act: act::READ_FORGE,
+            checks: checks::LOOK,
+            of: None,
+            way: Way::default(),
+        }
+    }
+
+    fn goes_to(&mut self, act: &'static str, checks: &'static [&'static str]) {
+        (self.act, self.checks, self.of) = (act, checks, None);
+    }
+
+    fn done(&mut self) {
+        self.way.past.extend(self.checks);
+    }
+
+    /// What it failed at: the cause, and the check. Those of the act before that one are past.
+    fn failed(&mut self, error: &anyhow::Error) -> (Cause, String) {
+        let (cause, of) = cause_of(error, self.act);
+        let word = match (cause.as_str(), error.downcast_ref::<At>()) {
+            ("foreign_commit", _) => "foreign",
+            ("no_main", _) => "main",
+            ("other_tree", _) => "tree",
+            ("submodule", _) => "modules",
+            (_, Some(At::Range)) => "range",
+            (_, Some(At::Tree)) => "tree-read",
+            (_, Some(At::Fetch)) => "fetch",
+            (_, Some(At::Push)) => "push",
+            (_, Some(At::After)) => "after",
+            (_, None) => self.checks[0],
+        };
+        if let Some(at) = self.checks.iter().position(|check| *check == word) {
+            self.way.past.extend(&self.checks[..at]);
+        }
+        let check = match (cause.as_str(), &of, &self.of) {
+            ("other_tree", Some(commit), _) => {
+                // GitHub's `main` is there now, and at no other.
+                let left = BTreeSet::from([commit.clone()]);
+                self.way.left.insert("tree", left);
+                format!("tree {commit}")
+            }
+            (word @ ("pin" | "submodule"), Some(of), _) => format!("{word} {of}"),
+            (_, _, Some(repo)) => format!("{word} {repo}"),
+            _ => word.to_owned(),
+        };
+        ((cause, of), check)
+    }
 }
 
 /// What a sync does when it fails.
@@ -198,30 +288,6 @@ fn cause_of(error: &anyhow::Error, act: &str) -> Cause {
         Some(status) => of("limit", Some(format!("{act}:{status}"))),
         None => of("limit", Some(act.into())),
     }
-}
-
-/// Where in a sync a cause is met. `None`: that is not known of it.
-fn place((cause, of): (&str, Option<&str>)) -> Option<u8> {
-    let of = of.unwrap_or_default();
-    let act = of.split(':').next().unwrap_or_default();
-    Some(match (cause, act) {
-        ("limit", act::READ_FORGE) => 0,
-        ("limit", act::READ_GITHUB) => 1,
-        ("no_main", _) => 2,
-        ("other_tree", _) => 3,
-        ("submodule", _) => 4,
-        ("pin", _) => 5,
-        // A push begins with a read, so its failure does not show that no commit is foreign.
-        ("foreign_commit", _) | ("limit", act::PUSH_FORGE | act::PUSH_GITHUB) => 6,
-        _ => return None,
-    })
-}
-
-/// Whether a try that came to `now` came past what stopped one before.
-fn is_past(before: (&str, Option<&str>), now: Option<&Cause>) -> bool {
-    let Some((cause, of)) = now else { return true };
-    let places = place(before).zip(place((cause, of.as_deref())));
-    places.is_some_and(|(before, now)| before < now)
 }
 
 /// A commit that a repository pins is not on GitHub's `main` of the other one.
@@ -368,30 +434,28 @@ impl Syncer {
         next.chain(again).min()
     }
 
-    /// Tell the operator of each stop, once. Whether all could be.
+    /// Tell the operator of each stop, once, by what each try found in their order. Whether all
+    /// could be.
     async fn tell(&self) -> bool {
-        let news = |(repo, stand): (&String, &Stand)| Some((repo.clone(), stand.news.clone()?));
-        let all: Vec<_> = self.stands().iter().filter_map(news).collect();
+        let next = |repo: &str| self.stands().get(repo)?.news.first().cloned();
+        let repos: Vec<_> = self.stands().keys().cloned().collect();
         let mut told = true;
-        for (repo, news) in all {
-            let (of, stop) = (
-                Of {
+        for repo in repos {
+            while let Some(news) = next(&repo) {
+                let of = Of {
                     repo: &repo,
                     run: None,
-                },
-                news.stop.as_slice(),
-            );
-            let past = |cause: &str, of: Option<&str>| is_past((cause, of), news.cause.as_ref());
-            match stops::tell(self.hub.as_ref(), &of, stop, past).await {
-                Ok(_) => {
-                    if let Some(stand) = self.stands().get_mut(&repo) {
-                        stand.news = None;
-                    }
-                }
-                Err(e) => {
+                };
+                let past = |check: &str| news.way.is_past(check);
+                let went = stops::tell(self.hub.as_ref(), &of, news.stop.as_slice(), past);
+                if let Err(e) = went.await {
                     let why = line(&format!("{e:#}"));
                     tracing::warn!(%repo, %why, "how its sync stands is not written down");
                     told = false;
+                    break;
+                }
+                if let Some(stand) = self.stands().get_mut(&repo) {
+                    stand.news.remove(0);
                 }
             }
         }
@@ -413,16 +477,18 @@ impl Syncer {
         tried.insert(repo.to_owned());
         // A wish that comes from now on is another one.
         let was = self.stands().entry(repo.to_owned()).or_default().due.take();
-        let mut act = act::READ_FORGE;
+        let mut now = Try::new();
         let went = match self
             .list
             .synced(repo)
             .is_some_and(|s| s.from == From::Github)
         {
-            true => self.to_forge(repo, &mut act).await,
-            false => self.to_github(repo, figures, tried, &mut act).await,
+            true => self.to_forge(repo, &mut now).await,
+            false => self.to_github(repo, figures, tried, &mut now).await,
         };
-        let cause = went.as_ref().err().map(|e| cause_of(e, act));
+        now.way.whole = went.is_ok();
+        let met = went.as_ref().err().map(|e| now.failed(e));
+        let way = now.way;
         let went = match went {
             Err(e) if e.is::<Foreign>() => Err(self.report(repo, e, figures).await),
             went => went,
@@ -431,14 +497,11 @@ impl Syncer {
         let failed = was.and_then(|due| due.failed);
         let mut stands = self.stands();
         let stand = stands.entry(repo.to_owned()).or_default();
-        stand.news = Some(News {
-            cause: cause.clone(),
-            stop: None,
-        });
         let error = match went {
             Ok(commit) => {
                 tracing::info!(%repo, %commit, "synced");
                 stand.end = Some(End::Synced(now, commit));
+                stand.news.push(News { way, stop: None });
                 return;
             }
             Err(e) => e,
@@ -454,6 +517,7 @@ impl Syncer {
             let failed = Some((until, tries, reason));
             // One that was asked for meanwhile comes sooner, and has its own limit.
             stand.due.get_or_insert(Due { at, failed });
+            stand.news.push(News { way, stop: None });
             return;
         }
         tracing::warn!(%repo, why = %reason, "the sync stops");
@@ -466,17 +530,18 @@ impl Syncer {
         };
         let reason = format!("{reason}{limit}");
         let command = format!("hgl-ai release sync {first}");
-        let stop = cause.clone().map(|(cause, of)| Stop {
+        let stop = met.map(|((cause, of), check)| Stop {
             cause,
             of,
             step: None,
             reason: reason.clone(),
             command: Some(command.clone()),
+            check,
             id: None,
-            at: None,
+            at: Some(utc_stamp(now)),
             when: When::Now,
         });
-        stand.news = Some(News { cause, stop });
+        stand.news.push(News { way, stop });
         stand.end = Some(End::Stopped {
             at: now,
             reason,
@@ -490,65 +555,86 @@ impl Syncer {
         repo: &str,
         figures: &Figures,
         tried: &mut BTreeSet<String>,
-        act: &mut &'static str,
+        now: &mut Try,
     ) -> Result<String> {
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
         let seen = forge.look(repo).await;
         let main = seen.context("the forge cannot be read")?.main;
-        *act = act::READ_GITHUB;
+        now.done();
+        now.goes_to(act::READ_GITHUB, checks::SYNCED);
         if github.is_synced(repo, &main).await? {
             return Ok(main);
         }
-        *act = act::READ_FORGE;
-        let pins = cut::pins(forge, &self.list, repo, &main).await?;
-        *act = act::READ_GITHUB;
-        for (of, commit) in pins {
+        // GitHub's does not hold it, so no tree was read, and none is wrong.
+        now.way.past.extend(["read", "main", "range", "tree"]);
+        now.goes_to(act::READ_FORGE, checks::PINS);
+        let all = forge.pins(repo, &main).await?;
+        now.done();
+        let unnamed = all.iter().filter(|pin| pin.url.is_none());
+        let unnamed = unnamed.map(|pin| line(&pin.path)).collect();
+        now.way.left.insert("submodule", unnamed);
+        let pins = cut::listed(&self.list, &main, &all)?;
+        let repos: BTreeSet<_> = pins.iter().map(|(of, _)| of.clone()).collect();
+        now.way.left.insert("read-of", repos.clone());
+        now.way.left.insert("pin", repos);
+        for (at, (of, commit)) in pins.iter().enumerate() {
+            now.goes_to(act::READ_GITHUB, checks::PINNED);
+            now.of = Some(of.clone());
+            // It can be pinned at two commits.
+            let last = !pins[at + 1..].iter().any(|(next, _)| next == of);
+            let mut passes = |check: &str| {
+                if let Some(left) = now.way.left.get_mut(check).filter(|_| last) {
+                    left.remove(of);
+                }
+            };
             let there = async || {
-                let there = github.on_main(&of, &commit).await;
+                let there = github.on_main(of, commit).await;
                 there.with_context(|| format!("GitHub's main of {of} cannot be read"))
             };
-            if there().await? {
-                continue;
-            }
+            let mut held = there().await?;
             // One that waits for this repository itself, or was tried just now, is not again.
-            if figures.serves(&of) && !tried.contains(&of) {
-                Box::pin(self.try_one(&of, figures, tried)).await;
-                if there().await? {
-                    continue;
+            if !held && figures.serves(of) && !tried.contains(of) {
+                Box::pin(self.try_one(of, figures, tried)).await;
+                held = there().await?;
+            }
+            passes("read-of");
+            if !held {
+                return Err(Pinned {
+                    repo: of.clone(),
+                    commit: commit.clone(),
+                    served: figures.serves(of),
                 }
+                .into());
             }
-            let served = figures.serves(&of);
-            let repo = of;
-            return Err(Pinned {
-                repo,
-                commit,
-                served,
-            }
-            .into());
+            passes("pin");
         }
-        *act = act::PUSH_GITHUB;
+        now.goes_to(act::PUSH_GITHUB, checks::PUSH);
         github.bring_up(repo, &main, &figures.committer).await?;
         Ok(main)
     }
 
     /// The forge's `main` forward to GitHub's.
-    async fn to_forge(&self, repo: &str, act: &mut &'static str) -> Result<String> {
+    async fn to_forge(&self, repo: &str, now: &mut Try) -> Result<String> {
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
         let look = async || {
             let seen = forge.look(repo).await;
             anyhow::Ok(seen.context("the forge cannot be read")?.main)
         };
         let from = look().await?;
-        *act = act::READ_GITHUB;
+        now.done();
+        now.goes_to(act::READ_GITHUB, checks::TAKE);
         let main = github.take_main(repo).await?;
         if from == main {
             return Ok(main);
         }
-        *act = act::PUSH_FORGE;
+        now.done();
+        now.goes_to(act::PUSH_FORGE, checks::PUSH);
         if let Some(own) = forge.beyond(repo, &from, &main).await?.first() {
             let (commit, at) = (own.commit.clone(), own.at);
             return Err(Foreign { commit, at }.into());
         }
+        now.way.past.extend(["read-both", "foreign"]);
+        now.goes_to(act::PUSH_FORGE, &["push"]);
         let pushed = forge.push_main(repo, &main, &from).await;
         // The answer to a push can be lost: what counts is what is there.
         let there = look().await?;

@@ -4,6 +4,8 @@
 //! It is written before the event goes out and after it, so neither a tick nor a restart tells
 //! of one again. No other unit reads it.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result, ensure};
 use chrono::Duration;
 use hgl_ai_kit::{
@@ -52,17 +54,26 @@ pub struct Stop {
     pub step: Option<String>,
     pub reason: String,
     pub command: Option<String>,
-    /// Its own id and time, where its run's document has them.
+    /// The check that met it, for whether one comes past it.
+    pub check: String,
+    /// Its own id, where its run's document has it.
     pub id: Option<String>,
+    /// When it was met, if that is not now.
     pub at: Option<String>,
     pub when: When,
 }
 
-/// A stop that has not ended.
+/// A stop that has not ended, or whose event has not gone out.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Row {
     id: String,
+    /// Where it was met. It ends once all of these are past.
+    checks: BTreeSet<String>,
+    /// Its event is to go out, also if the stop ends before it could.
+    due: bool,
     told: bool,
+    /// Met again, it is another stop.
+    ended: bool,
     /// The event's.
     body: Value,
 }
@@ -94,7 +105,10 @@ impl Row {
         }
         Self {
             id: stop.id.clone().unwrap_or_else(new_id),
+            checks: BTreeSet::from([stop.check.clone()]),
+            due: false,
             told: false,
+            ended: false,
             body,
         }
     }
@@ -104,24 +118,23 @@ impl Row {
     }
 
     fn is(&self, stop: &Stop) -> bool {
-        self.word("cause") == Some(&stop.cause)
+        !self.ended
+            && self.word("cause") == Some(&stop.cause)
             && self.word("of") == stop.of.as_deref()
             && stop.id.as_ref().is_none_or(|id| *id == self.id)
-            && stop
-                .at
-                .as_deref()
-                .is_none_or(|at| self.word("at") == Some(at))
+            // One of a run that an earlier version wrote has no id.
+            && (stop.cause != "stopped" || stop.at.as_deref() == self.word("at"))
     }
 }
 
-/// Take what is met now: a stop that is new begins, and one that is not met ends where `over`
-/// says so of its cause and what that names. Then send the event of each that is due. When the
-/// next one is.
+/// Take what is met now. A stop that is new begins. One ends when each check that met it is
+/// past, as `past` says, and does not meet it now. Then send the event of each that is due,
+/// also of one that ended before it could go out. When the next one is due.
 pub async fn tell(
     hub: &dyn Hub,
     of: &Of<'_>,
     met: &[Stop],
-    over: impl Fn(&str, Option<&str>) -> bool,
+    past: impl Fn(&str) -> bool,
 ) -> Result<Option<Time>> {
     let what = if of.run.is_some() { "run" } else { "sync" };
     let repo = key_token(of.repo).map_err(anyhow::Error::msg)?;
@@ -138,17 +151,40 @@ pub async fn tell(
         });
     }
     let mut held = saved.clone();
-    held.stops.retain(|row| {
-        let its = row.word("run") == of.run.as_ref().map(|run| run.id);
-        let there = || met.iter().any(|stop| row.is(stop));
-        its && (there() || !over(row.word("cause").unwrap_or_default(), row.word("of")))
-    });
+    let run = of.run.as_ref().map(|run| run.id);
+    for row in &mut held.stops {
+        let meets = |check: &str| met.iter().any(|stop| stop.check == check && row.is(stop));
+        let mut left = row.checks.clone();
+        left.retain(|check| meets(check) || !past(check));
+        row.ended |= left.is_empty() || row.word("run") != run;
+        row.checks = left;
+    }
     for stop in met.iter().filter(|stop| stop.when != When::Held) {
-        if !held.stops.iter().any(|row| row.is(stop)) {
-            held.stops.push(Row::new(of, stop, now));
+        match held.stops.iter_mut().find(|row| row.is(stop)) {
+            Some(row) => {
+                row.checks.insert(stop.check.clone());
+            }
+            None => held.stops.push(Row::new(of, stop, now)),
         }
     }
-    let mut save = async |held: &Record| -> Result<()> {
+    let mut next: Option<Time> = None;
+    for row in held.stops.iter_mut().filter(|row| !row.due) {
+        match met.iter().find(|stop| row.is(stop)).map(|stop| stop.when) {
+            // What is not met now can be gone.
+            None | Some(When::Held) => {}
+            Some(When::Now) => row.due = true,
+            Some(When::After(wait)) => {
+                let began = row.word("at").and_then(parse_stamp);
+                let due = began.context("a stop has no time")? + wait;
+                row.due = now >= due;
+                if !row.due {
+                    next = Some(next.map_or(due, |next| next.min(due)));
+                }
+            }
+        }
+    }
+    let mut save = async |held: &mut Record| -> Result<()> {
+        held.stops.retain(|row| !row.ended || row.due && !row.told);
         if *held != saved {
             let value = json!(held);
             revision = Some(match revision {
@@ -159,26 +195,8 @@ pub async fn tell(
         }
         Ok(())
     };
-    save(&held).await?;
-    let mut next: Option<Time> = None;
-    for at in 0..held.stops.len() {
-        let row = &held.stops[at];
-        if row.told {
-            continue;
-        }
-        match met.iter().find(|stop| row.is(stop)).map(|stop| stop.when) {
-            // One that is not met now was to be told of at once, and could not be.
-            None | Some(When::Now) => {}
-            Some(When::Held) => continue,
-            Some(When::After(wait)) => {
-                let began = row.word("at").and_then(parse_stamp);
-                let due = began.context("a stop has no time")? + wait;
-                if now < due {
-                    next = Some(next.map_or(due, |next| next.min(due)));
-                    continue;
-                }
-            }
-        }
+    save(&mut held).await?;
+    while let Some(row) = held.stops.iter_mut().find(|row| row.due && !row.told) {
         ensure!(
             schema::accepts(&format!("{KIND}.v1"), &row.body),
             "the event of a stop does not match its contract"
@@ -189,8 +207,8 @@ pub async fn tell(
         };
         let event = Draft::new(KIND, row.body.clone()).id(&row.id).about(about);
         hub.publish(event).await?;
-        held.stops[at].told = true;
-        save(&held).await?;
+        row.told = true;
+        save(&mut held).await?;
     }
     Ok(next)
 }

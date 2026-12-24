@@ -11,7 +11,7 @@ use crate::{
     list::{Cut, Entry, How, List, Names, Scheme, Source},
     redact::line,
     run::{Change, Need, Run, Since},
-    sources::{Forge, Github, Landing, Seen, Tagged, wrong, wrong_by},
+    sources::{Forge, Github, Landing, Pin, Seen, Tagged, wrong, wrong_by},
 };
 
 /// The last release: the highest tag on GitHub that was not abandoned.
@@ -414,8 +414,13 @@ pub async fn pins(
     repo: &str,
     commit: &str,
 ) -> Result<Vec<(String, String)>> {
+    listed(list, commit, &forge.pins(repo, commit).await?)
+}
+
+/// Of `all` pins of a commit, those of a repository in the list.
+pub fn listed(list: &List, commit: &str, all: &[Pin]) -> Result<Vec<(String, String)>> {
     let mut pins = Vec::new();
-    for pin in forge.pins(repo, commit).await? {
+    for pin in all {
         let url = pin.url.as_deref().ok_or_else(|| {
             let path = line(&pin.path);
             let why = format!("the submodule {path} at {commit} has no URL in .gitmodules");
@@ -425,7 +430,7 @@ pub async fn pins(
         let name = name.unwrap_or_default();
         let name = name.strip_suffix(".git").unwrap_or(name);
         if list.release(name).is_some() || list.synced(name).is_some() {
-            pins.push((name.to_owned(), pin.commit));
+            pins.push((name.to_owned(), pin.commit.clone()));
         }
     }
     Ok(pins)

@@ -50,7 +50,12 @@ pub enum Alert {
     /// The commit of the landing.
     NoReceipt(String),
     /// Another cause, and what it names. It may go by itself.
-    Other(String, String),
+    Other {
+        cause: String,
+        of: String,
+        /// The last look did not come to it.
+        kept: bool,
+    },
 }
 
 impl Stall {
@@ -209,7 +214,8 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     let notes = waits.notes.iter();
     out.extend(notes.map(|note| {
         let alert = note.stop.clone();
-        let alert = alert.map(|(cause, of)| Alert::Other(cause, of));
+        let kept = note.kept;
+        let alert = alert.map(|(cause, of)| Alert::Other { cause, of, kept });
         Stall::new(&note.step, &note.reason, None).alert(alert)
     }));
     out

@@ -688,6 +688,83 @@ async fn a_label_that_stays_missing_is_told_once() {
     assert_eq!(case.bench.causes()[2..], told);
 }
 
+/// A look that a missing setting ends sees nothing of the statuses, so their stop goes on. It
+/// does not begin there either.
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_is_told_once_over_a_missing_setting() {
+    let case = Case::new().await;
+    let read = |can: bool| case.bench.board.lock().unwrap().no_statuses = !can;
+    let without = SETTINGS.split_once('\n').unwrap().1;
+    let later = async || {
+        case.bench.clock.advance(Duration::minutes(15));
+        case.look().await;
+    };
+    read(false);
+    case.prepare().await;
+    case.bench.settings(without);
+    case.look().await;
+    later().await;
+    // Of the statuses it is not known whether they can be read by now.
+    assert_eq!(case.bench.causes(), ["setting status_by"]);
+    case.bench.settings(SETTINGS);
+    case.look().await;
+    let told = ["setting status_by", "unread commit-statuses"];
+    assert_eq!(case.bench.causes(), told);
+    case.bench
+        .settings(&format!("stop_wait = \"1h\"\n{without}"));
+    case.look().await;
+    case.bench.settings(SETTINGS);
+    case.look().await;
+    later().await;
+    assert_eq!(case.bench.causes(), told);
+    // Read once, it is over.
+    read(true);
+    case.look().await;
+    read(false);
+    case.look().await;
+    later().await;
+    assert_eq!(case.bench.causes()[2..], told[1..]);
+}
+
+/// The document of what a run waits for cannot be read, which stops the run. Of that the
+/// operator is told, and what else was told of has not ended.
+#[tokio::test]
+async fn a_run_that_its_own_document_stops_is_told_of() {
+    const KEY: &str = "doc.release.waits.hgraph";
+    let case = Case::new().await;
+    case.bench
+        .settings(&format!("retry_for = \"1m\"\n{SETTINGS}"));
+    case.bench.board.lock().unwrap().no_label = vec!["release-blocker".into()];
+    case.prepare().await;
+    case.bench.clock.advance(Duration::minutes(15));
+    case.look().await;
+    let label = "setting release-blocker";
+    assert_eq!(case.bench.causes(), [label]);
+
+    let unit = case.bench.unit();
+    let good = unit.doc_get(KEY).await.unwrap().unwrap();
+    let bad = json!({ "run": 4 });
+    let at = unit.doc_update(KEY, bad, good.revision).await.unwrap();
+    case.look().await;
+    case.bench.clock.advance(Duration::minutes(1));
+    case.look().await;
+    case.look().await;
+    let run = case.bench.run("hgraph").await;
+    assert_eq!(run["stop"]["id"], case.bench.alerts()[1].0);
+    assert_eq!(case.bench.causes(), [label, "stopped"]);
+
+    unit.doc_update(KEY, good.value, at).await.unwrap();
+    let on = |run: &mut Value| {
+        run.as_object_mut().unwrap().remove("stop");
+        let steps = run["steps"].as_array_mut().unwrap();
+        steps.retain(|s| s["state"] != "stopped");
+    };
+    case.bench.change("hgraph", on).await;
+    case.look().await;
+    case.look().await;
+    assert_eq!(case.bench.causes(), [label, "stopped"]);
+}
+
 // --- The commit status -------------------------------------------------------------------
 
 #[tokio::test]

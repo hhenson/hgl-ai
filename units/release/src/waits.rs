@@ -102,6 +102,9 @@ pub struct Note {
     /// has them. `None`: it goes by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<(String, String)>,
+    /// The last look did not come to it, so it is as one before found it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 impl Waits {

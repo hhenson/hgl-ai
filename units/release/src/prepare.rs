@@ -68,6 +68,9 @@ struct Held {
     run: Run,
 }
 
+/// Of the two checks of a run's stops: its document, and that of what it waits for.
+const WAITS: &str = "waits";
+
 pub struct Preparer {
     hub: Arc<dyn Hub>,
     pub list: Arc<List>,
@@ -396,12 +399,13 @@ impl Preparer {
             },
             Err(e) => Err(e),
         };
-        let went = match went {
-            Ok(next) => match self.tell(&r.repo, began, &figures).await {
-                Ok(due) => Ok([next, due].into_iter().flatten().min()),
+        let hub_is_gone = went.as_ref().is_err_and(|e| e.is::<HubError>());
+        let went = match hub_is_gone {
+            true => went,
+            false => match self.tell(&r.repo, began, &figures).await {
+                Ok(due) => went.map(|next| [next, due].into_iter().flatten().min()),
                 Err(e) => Err(e),
             },
-            Err(e) => Err(e),
         };
         match went {
             Ok(next) => next,
@@ -471,11 +475,13 @@ impl Preparer {
             return Ok(None);
         };
         let waits = match waits_of(hub, &run).await {
-            Ok(waits) => waits,
+            Ok(waits) => Some(waits),
             Err(e) if e.is::<HubError>() => return Err(e),
-            // What stands is not known, so nothing begins or ends.
-            Err(_) => return Ok(None),
+            // What only they say is not known, so nothing of it begins or ends.
+            Err(_) => None,
         };
+        let known = waits.is_some();
+        let waits = waits.unwrap_or_default();
         let mut met = Vec::new();
         for stall in status::stalls(&run, &waits, &self.list) {
             let Some(alert) = stall.alert else { continue };
@@ -489,6 +495,10 @@ impl Preparer {
                 now => now,
             };
             let (mut id, mut at) = (None, None);
+            let check = match alert {
+                Alert::NoReceipt(_) | Alert::Other { .. } => WAITS,
+                _ => "run",
+            };
             let (cause, of, when) = match alert {
                 Alert::Stopped { id: own, at: since } => {
                     (id, at) = (own, Some(since));
@@ -496,7 +506,10 @@ impl Preparer {
                 }
                 Alert::NotRun(of) => ("not_run".to_owned(), Some(of), now),
                 Alert::NoReceipt(commit) => ("no_receipt".to_owned(), Some(commit), now),
-                Alert::Other(cause, of) => (cause, Some(of), later),
+                Alert::Other { cause, of, kept } => {
+                    let when = if kept { When::Held } else { later };
+                    (cause, Some(of), when)
+                }
                 Alert::Need(need) => {
                     let when = match self.brings(&run, &need, began, figures).await? {
                         true => When::Held,
@@ -512,6 +525,7 @@ impl Preparer {
                 step: Some(stall.step),
                 reason: line(&stall.reason),
                 command: stall.command,
+                check: check.into(),
                 id,
                 at,
                 when,
@@ -525,7 +539,7 @@ impl Preparer {
             }),
         };
         // The documents say what the last look found, so what is not there is gone.
-        stops::tell(hub, &of, &met, |_, _| true).await
+        stops::tell(hub, &of, &met, |check| known || check != WAITS).await
     }
 
     /// Whether what the run needs comes without a person: by a run of the other repository, or

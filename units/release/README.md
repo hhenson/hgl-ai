@@ -248,15 +248,19 @@ No look, tick or restart repeats it. The notifier's part is not here.
 | `foreign_commit`, `other_tree`, `no_main`, `pin`, `submodule`, `limit`, `wrong` | The commit, the repository, the path, or what was done and the status | When the sync stops | A sync passes, or comes past the check that stopped it |
 
 - **A stop that comes back is new** once the unit has found it gone, also if it looks the same.
-  A try that fails earlier in the sync does not show that it is gone, nor does a restart. For
-  what is told after `stop_wait`, that time starts again.
+  A try that fails before it comes to that check does not show that, nor does a restart. Each
+  read, push, pin and submodule of a sync is a check of its own. For what is told after
+  `stop_wait`, that time starts again.
+- **What a look did not come to** goes on as it was, and does not begin: the later checks where
+  `gate.REPO` or `status_by` is missing, and all that `doc.release.waits.REPO` says while it
+  cannot be read. The run's own `stop` is told of then too.
 - **None is sent** for what has an issue, since that asks for the work; for a need that another
   run or the sync brings, since that tells of its own stop; for what else a run waits for once
   it has stopped; and for why no run could be started, which is `start-REPO` in `health`.
 - **The id** of a run's stop is `stop.id` of `doc.release.run.REPO`, written with the stop. The
   stops that have not ended are in `doc.release.stops.run.REPO` and `doc.release.stops.sync.REPO`,
   each with its id and its event, written before the event goes out and after it. So one that was
-  cut off sends the same id again. No other unit reads them. If one cannot be read, its stops are
+  cut off sends the same id again, also where the stop has ended by then. No other unit reads them. If one cannot be read, its stops are
   told of once more.
 
 ## GitHub

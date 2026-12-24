@@ -49,6 +49,42 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+/// Where in an act on GitHub's `main` it failed, for what of that act went well before: the
+/// context of its error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Whether it holds the forge's.
+    Range,
+    Tree,
+    Fetch,
+    /// It holds no commit of its own.
+    Push,
+    /// It took the push.
+    After,
+}
+
+impl At {
+    /// What is wrong says so itself.
+    pub fn of<T>(self, went: Result<T>) -> Result<T> {
+        went.map_err(|e| match e.is::<Wrong>() {
+            true => e,
+            false => e.context(self),
+        })
+    }
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Range => "GitHub's main cannot be compared with the forge's",
+            Self::Tree => "the tree of GitHub's main cannot be compared",
+            Self::Fetch => "GitHub's main cannot be fetched",
+            Self::Push => "GitHub's main cannot be pushed",
+            Self::After => "GitHub's main cannot be read after the push",
+        })
+    }
+}
+
 /// The forge's repository as it is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {

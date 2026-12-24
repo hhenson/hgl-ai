@@ -346,6 +346,124 @@ async fn another_cause_is_another_stop() {
     assert_eq!(bench.causes()[4..], pushes);
 }
 
+/// Two reads of the forge are one cause and two checks. An error between them shows nothing of
+/// the second.
+#[tokio::test]
+async fn a_failure_goes_on_while_a_sync_does_not_come_past_it() {
+    let bench = synced(&["hgraph"]);
+    let go = async |fails: Option<&'static str>| {
+        bench.world.fails("hgraph", fails);
+        tick(&bench, &bench.syncer()).await;
+    };
+    for fails in ["pins", "is_synced", "pins"] {
+        go(Some(fails)).await;
+    }
+    let both = ["limit read-forge", "limit read-github"];
+    assert_eq!(bench.causes(), both);
+    // It came past GitHub's.
+    go(Some("is_synced")).await;
+    assert_eq!(bench.causes()[2..], ["limit read-github"]);
+    go(None).await;
+    bench.world.land("hgraph", "More (#2)", &[]);
+    go(Some("pins")).await;
+    assert_eq!(bench.causes()[3..], ["limit read-forge"]);
+}
+
+/// Each pin is a check of its own, and so is reading the repository that it is of.
+#[tokio::test]
+async fn a_pin_that_is_there_ends_its_stop_whatever_the_next_does() {
+    let bench = synced(&["hgl_core", "hgl_spec", "hgraph"]);
+    bench.sync_settings(&["hgl_core"], "retry_for = \"1m\"");
+    let world = &bench.world;
+    let go = async || tick(&bench, &bench.syncer()).await;
+    let spec = Some("https://github.example/some/hgl_spec.git");
+    let graph = Some("https://github.example/some/hgraph.git");
+    world.pin("hgl_core", "spec", spec, OWN);
+    world.pin("hgl_core", "graph", graph, OWN);
+    go().await;
+    world.push("hgl_spec", OWN);
+    go().await;
+    go().await;
+    assert_eq!(bench.causes(), ["pin hgl_spec", "pin hgraph"]);
+    // The first pins another commit that is not there. Of the second nothing is seen.
+    world.land("hgl_core", "Pin (#2)", &[]);
+    world.unpin("hgl_core");
+    world.pin("hgl_core", "spec", spec, PIN);
+    world.pin("hgl_core", "graph", graph, OWN);
+    go().await;
+    assert_eq!(bench.causes()[2..], ["pin hgl_spec"]);
+    world.fails("hgl_spec", Some("on_main"));
+    go().await;
+    world.fails("hgl_spec", None);
+    go().await;
+    assert_eq!(bench.causes()[3..], ["limit read-github"]);
+    world.push("hgl_spec", PIN);
+    go().await;
+    assert_eq!(bench.causes().len(), 4);
+    // It can be there at one of two commits.
+    world.land("hgl_core", "Pin (#3)", &[]);
+    world.unpin("hgl_core");
+    world.pin("hgl_core", "one", spec, PIN);
+    world.pin("hgl_core", "two", spec, OWN);
+    world.pin("hgl_core", "three", spec, &"7".repeat(40));
+    go().await;
+    go().await;
+    assert_eq!(bench.causes()[4..], ["pin hgl_spec"]);
+}
+
+/// The push shows that no commit is foreign any more, and one that is there again is new.
+#[tokio::test]
+async fn a_push_that_fails_ends_what_kept_it_from_being_tried() {
+    let bench = synced(&["hgraph"]);
+    let _forge = bench.adaptor(None).await;
+    let world = &bench.world;
+    let go = async || tick(&bench, &bench.syncer()).await;
+    world.refuses("hgraph", Some(403));
+    let foreign = format!("foreign_commit {OWN}");
+    for own in [Some(OWN), None, Some(OWN), None] {
+        world.own("hgraph", own);
+        go().await;
+    }
+    let told = [&*foreign, "limit push-github:403", &*foreign];
+    assert_eq!(bench.causes(), told);
+}
+
+/// What was to be told of is, also where the next try finds it gone.
+#[tokio::test]
+async fn an_event_that_could_not_go_out_goes_out_though_its_stop_has_ended() {
+    const KEY: &str = "doc.release.stops.sync.hgraph";
+    // Written down and not sent, or neither.
+    for (name, restart) in [("evt.release.stopped", true), (KEY, false)] {
+        let bench = synced(&["hgraph"]);
+        bench.world.wrong("hgraph", Some(("no_main", None)));
+        bench.bus.cut(name, 0);
+        bench.bus.cut(name, 0);
+        let mut syncer = bench.syncer();
+        syncer.ask_all();
+        assert!(syncer.pass().await.is_some());
+        assert!(bench.alerts().is_empty());
+        let began = json!(utc_stamp(bench.now()));
+        bench.clock.advance(Duration::minutes(5));
+        let tree = Some(("other_tree", Some(OWN)));
+        bench.world.wrong("hgraph", tree);
+        if restart {
+            syncer = bench.syncer();
+        }
+        tick(&bench, &syncer).await;
+        tick(&bench, &syncer).await;
+        assert_eq!(
+            bench.causes(),
+            ["no_main", &format!("other_tree {OWN}")],
+            "{name}"
+        );
+        assert_eq!(bench.alerts()[0].2["at"], began, "{name}");
+        // It has ended, so the next one is new.
+        bench.world.wrong("hgraph", Some(("no_main", None)));
+        tick(&bench, &syncer).await;
+        assert_eq!(bench.causes()[2..], ["no_main"], "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_repository_that_waits_for_another_is_told_of_as_well() {
     let bench = synced(&["hgl_spec", "hgl_core"]);
