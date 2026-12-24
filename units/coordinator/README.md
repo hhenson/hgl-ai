@@ -286,6 +286,7 @@ up a decision.
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
+| `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -520,8 +521,10 @@ slice 1. Bridge writers and lander events replace forge reads and comments.
 Work goes back for findings in a receipt that answers a request of the
 current visit, for a `BLOCKED` with failure `checks_failed` or
 `build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
-with any other failure is refused as contradictory. Only the typed fields of
-`evt.lander.refused` count, and only with `retry` false at the current head.
+with any other failure is refused as contradictory. It can also go
+back where the forge itself says that the head does not merge (below). Only the
+typed fields of `evt.lander.refused` count, and only with `retry` false at the
+current head.
 The request it answers must first be seen in this visit, in a status or a
 refusal, and no later lander event may have named another main. It must
 also be of the entry that the land step stands in. An event that
@@ -562,6 +565,31 @@ and `class` are left out, since no event here names them.
 For a merge conflict the note's `conflict.base` is the `main` of the newest such
 refusal, which the role merges (#3086). Any other send-back has no `conflict`.
 If the next head conflicts with a newer `main`, its own send-back names that one.
+
+A Ready whose head no longer merges with `main` never gets to the lander, and the
+forge adaptor may never confirm it (#4428). With `forge_conflicts` 1, `mergeable`
+false in a `pull-request-opened` at the current head is such a conflict too, with
+or without the comparison. There has to be a Ready at that head, and the pull
+request is no draft. The base is the newest `main` that a lander event named. With
+none known, nothing goes back. A gate that failed later ran on a clean merge, so
+then the statement counts no more. If the forge says later that the head merges,
+a send-back for its word alone is withdrawn and the change goes on as it is, also
+with a further Ready.
+
+A head that stays gets one more send-back for a newer `main`, once the author's
+last note is over: where the forge states the conflict again after that `main`, and
+once for each statement where the lander named the `main` only after it.
+
+The key is 0 as long as the adaptor passes on what Forgejo answers: Forgejo says
+false also while it still checks a head, or if the check failed. Three parts are
+for `units/forge`, and then the key can be 1:
+
+- leave `mergeable` out until the check is over;
+- state it again when it changes, also while a Ready is put off (today only a
+  start, a webhook or `forge override read` states it);
+- if it can, name the `main` that was checked, for the base.
+
+With 0 the statement serves the operator's `assign` alone.
 
 ### A dispute of the findings
 
@@ -1107,8 +1135,12 @@ any class if `--model` names the model.
 If the newest fault that the lander found at the current head is a merge
 conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
 each of the three cases (#3086). The base is the `main` of that refusal, also
-where `main` has moved on since. A conflict that only the forge knows of is not
-named: no refusal gives its commit.
+where `main` has moved on since. The same holds where the forge says that the
+head does not merge, with the newest `main` as the base, also with no Ready and
+whatever `forge_conflicts` is (#4428). If the forge has not said so yet, `hgl-ai
+forge override read REPO PR --reason TEXT` makes it state the pull request as it
+is now. It can say so of a head that it still checks. The worker then merges a
+`main` that does not conflict, and nothing else is held up.
 
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
