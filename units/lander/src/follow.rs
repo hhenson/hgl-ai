@@ -503,11 +503,6 @@ impl Mains {
         self.recorded.iter().map(String::as_str).chain(told)
     }
 
-    /// The place up to which it was read.
-    pub(crate) fn through(&self) -> u64 {
-        self.through
-    }
-
     /// Whether the last [Self::read] came to the end of EVT.
     pub(crate) fn whole(&self) -> bool {
         self.whole
@@ -517,9 +512,10 @@ impl Mains {
     /// nothing that was read. It records nothing.
     pub(crate) async fn read(&mut self, hub: &dyn Hub, repo: &str, mended: &Mended) -> Result<()> {
         self.whole = false;
-        let evt = hub.stream_state("evt.>").await?;
         let (skips, _) = read_skips(hub, repo, mended).await?;
         let doc = hub.doc_get(&By::Owner.key(repo)?).await?;
+        // After the documents, so that it has what came while they were read.
+        let evt = hub.stream_state("evt.>").await?;
         // One that cannot be read is made anew by [look].
         let saved = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
         let mut cursor: Cursor = saved.unwrap_or_else(|| Cursor::start(evt.created));

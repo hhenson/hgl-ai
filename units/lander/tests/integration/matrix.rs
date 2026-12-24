@@ -774,11 +774,11 @@ async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Res
     Ok(())
 }
 
-/// Forge tells of that merge only once the lander has read what it told of, or has judged
-/// the change and read that again, or is about to refuse it.
+/// Forge tells of that merge only once the lander has judged the change: at each of the two
+/// reads before the status is told, and of the two right before the refusal.
 #[tokio::test]
 async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Result<()> {
-    for reads in [2, 3, 4] {
+    for reads in [3, 4, 5, 6] {
         let by = who("owner", "owner@example.invalid");
         let Newer {
             rig,
@@ -790,7 +790,7 @@ async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Resul
         moved(&fleet, &old).await?;
         install_checks(&fleet)?;
         let (lander, running) = begin(&fleet).await?;
-        // Each read has the tail of EVT by then. The first one is for the record.
+        // Each read has this once. The first two are for the record and the judgement.
         let point = "get:doc.lander.skipped.demo";
         let mut read = hub.gate(point);
         let act = async {
@@ -817,6 +817,40 @@ async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Resul
         assert!(asked(&fleet).is_empty(), "{reads}");
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// Another event at each read stops no refusal: only another merge does.
+#[tokio::test]
+async fn a_busy_hub_holds_up_no_refusal() -> Result<()> {
+    let rig = rig(&["units/demo/src/a", "units/next/src/a"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    let coordinator = fleet.hub("coordinator");
+    let busy = async {
+        let point = "get:doc.lander.skipped.demo";
+        let mut read = hub.gate(point);
+        for _ in 0..50 {
+            read.reached().await;
+            let other = Draft::new("evt.coordinator.decision", json!({})).v(2);
+            coordinator.publish(other).await?;
+            let next = hub.gate(point);
+            read.open();
+            read = next;
+        }
+        Err::<(), _>(anyhow::anyhow!("no refusal after 50 reads"))
+    };
+    tokio::select! {
+        biased;
+        () = hub.until(ended) => {}
+        done = busy => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let refused = stated(&hub, REFUSED);
+    let why = refused[0].body.to_string();
+    assert!(why.contains("the change crosses units"), "{why}");
+    running.stop().await?;
     Ok(())
 }
 

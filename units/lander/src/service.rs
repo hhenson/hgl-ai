@@ -165,6 +165,9 @@ fn older_main(main: &str, newer: &str) -> String {
     )
 }
 
+/// How often a head is compared in one turn before a refusal, where each time another merge
+/// came meanwhile.
+const COMPARISONS: usize = 3;
 /// Line 1 while a merge that Forge has told of can still be unread (#4815).
 const UNREAD: &str = "the merges that Forge has told of are still read: the change is judged \
                       against main once they are";
@@ -1429,23 +1432,29 @@ impl Lander {
             return Ok(None);
         }
         let main = judged.main.as_deref().context("missing main")?;
-        loop {
+        let mut compared: Option<BTreeSet<String>> = None;
+        for _ in 0..COMPARISONS {
             let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
             Box::pin(read).await?;
             if !lane.mains.whole() {
-                lane.unread = true;
-                return Ok(Some(UNREAD.into()));
+                break;
+            }
+            // Only a merge that came since the comparison calls for another, so other
+            // events hold up nothing.
+            let known = lane.known_mains();
+            let is_old = |of: &BTreeSet<String>| known.iter().all(|main| of.contains(*main));
+            if compared.as_ref().is_some_and(is_old) {
+                return Ok(None);
             }
             let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-            let known = lane.known_mains();
             if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
                 return Ok(Some(older_main(main, &newer)));
             }
-            // What came during the read or the comparison is read too.
-            if self.newest().await? <= lane.mains.through() {
-                return Ok(None);
-            }
+            compared = Some(known.into_iter().map(str::to_owned).collect());
         }
+        // The other asks have their turn first.
+        lane.unread = true;
+        Ok(Some(UNREAD.into()))
     }
 
     async fn consider(

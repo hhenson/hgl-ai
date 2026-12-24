@@ -33,8 +33,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    judged against the older `main`, and the next look reads it again (#4815). One look reads
    at most 1000 events, and the next follows at once. Until all are read, line 1 is `missing`,
    and no merge is staged, no gate asked for and no refusal made that rests on `main`. They
-   are read again right before such a refusal. A push to `main` without a pull request, and a merge
-   that Forge has not told of yet, are not known.
+   are read again right before such a refusal, which waits only if that brings another
+   merge. A push to `main` without a pull request, and a merge that Forge has not told of
+   yet, are not known.
    Then ask the forge's receiver about the PR and its task, before any
    evidence is read. The answer names the receiver, the source branch's visit
    and a digest of the forge's own facts.
