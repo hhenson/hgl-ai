@@ -3,7 +3,6 @@
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use crate::{
     attempt::{Answer, Attempt, Land, question},
@@ -133,80 +132,6 @@ impl Remotes {
         Ok(lands
             .filter(|land| land.base == *base && land.head == *head)
             .collect())
-    }
-
-    /// The last landing here: what the newest mark that states one says, and its merge,
-    /// if `main` holds that. `main` and the mark move in one push.
-    pub(crate) async fn last_landing(&self) -> Result<Option<(Attempt, String)>> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
-        let Some(mark) = self.current_mark().await? else {
-            return Ok(None);
-        };
-        // As [Attempt::message] writes it.
-        let land = "--grep=\"land\":{";
-        let args = [
-            "log",
-            "-z",
-            "-n",
-            "1",
-            "--format=%B",
-            "--fixed-strings",
-            land,
-            &mark,
-        ];
-        let text = self.ws.run_checked(&args, None, None).await?;
-        let mut stated = text
-            .split('\0')
-            .filter_map(|text| Attempt::of_message(text).ok());
-        let Some(attempt) = stated.next() else {
-            return Ok(None);
-        };
-        let Some(Land { base, head, .. }) = &attempt.land else {
-            return Ok(None);
-        };
-        if !full_head(base) || !full_head(head) || !self.ws.commit_exists(base).await? {
-            return Ok(None);
-        }
-        let range = format!("{base}..{main}");
-        let args = ["rev-list", "--merges", "--parents", &range];
-        let merges = self.ws.run_checked(&args, None, None).await?;
-        let parents = format!(" {base} {head}");
-        let merge = merges.lines().find_map(|row| row.strip_suffix(&parents));
-        let merge = merge.map(str::to_owned);
-        Ok(merge.map(|merge| (attempt, merge)))
-    }
-
-    /// The merges on `main`, by each head that they joined to it.
-    pub(crate) async fn merges(&self) -> Result<BTreeMap<String, Vec<String>>> {
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
-        let args = ["rev-list", "--merges", "--parents", &main];
-        let rows = self.ws.run_checked(&args, None, None).await?;
-        let mut merges = BTreeMap::<String, Vec<String>>::new();
-        for row in rows.lines() {
-            let mut commits = row.split_whitespace();
-            let Some(merge) = commits.next() else {
-                continue;
-            };
-            for head in commits.skip(1) {
-                merges.entry(head.into()).or_default().push(merge.into());
-            }
-        }
-        Ok(merges)
-    }
-
-    /// [Self::advance_mark_if] on the forge with this receiver and on no other: the new mark
-    /// names it, and another receiver refuses that.
-    pub(crate) async fn fence_for(&self, receiver: &str, allowed: &Allowed<'_>) -> Result<String> {
-        let previous = self.current_mark().await?.unwrap_or_default();
-        self.advance_from(receiver, &previous, allowed).await
     }
 
     /// The first Git action on startup or takeover: no older push can land

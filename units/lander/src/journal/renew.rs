@@ -19,6 +19,9 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+mod forge;
+use forge::Told;
+
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
@@ -118,8 +121,7 @@ impl Renewal<'_> {
     /// No push of an earlier attempt can land after this. Only the forge that the operator
     /// named takes it.
     async fn fence(&self) -> Result<()> {
-        let mark = self.remotes.fence_for(self.receiver, self.allowed);
-        mark.await.map(drop)
+        self.remotes.fence_for(self.receiver, self.allowed).await
     }
 }
 
@@ -1031,8 +1033,8 @@ impl Sorter<'_> {
     /// What the events say of the asks that no document tells the target of. Each status of
     /// an ask names it. Of one that has none, the pull request can still be known: then it is
     /// told at the head that Forge last named. The events are read to their end, as the asker
-    /// can have read further than the lander's own copy. That reaches a coordinator that still waits:
-    /// after a push it waits for the ask of an earlier head no more, and sends another.
+    /// can have read further than the lander's own copy. That reaches a coordinator that still
+    /// waits: after a push it waits for the ask of an earlier head no more, and sends another.
     async fn find(
         &self,
         all: &mut BTreeMap<String, Known>,
@@ -1040,7 +1042,7 @@ impl Sorter<'_> {
         public: &Value,
     ) -> Result<()> {
         let kinds = ["evt.lander.status".to_owned(), "evt.forge.pr".to_owned()];
-        let mut heads = BTreeMap::<u64, String>::new();
+        let mut heads = BTreeMap::<u64, BTreeMap<u64, Told>>::new();
         let tail = self.hub.events_tail().await?;
         let mut at = Place::new(hub::EVENTS, 0);
         loop {
@@ -1051,9 +1053,8 @@ impl Sorter<'_> {
             at = place;
             let EventStep::Event(m) = step else { continue };
             if m.env.kind == "evt.forge.pr" {
-                let about = m.env.about.filter(|a| a.repo.as_deref() == Some(self.repo));
-                if let Some((pr, head)) = about.and_then(|a| a.pr.zip(a.head)) {
-                    heads.insert(pr, head);
+                if let Some((pr, told)) = Told::of(&m, self.repo) {
+                    heads.entry(pr).or_default().insert(m.place.seq, told);
                 }
                 continue;
             }
@@ -1075,10 +1076,9 @@ impl Sorter<'_> {
             let Some(pr) = pr.filter(|pr| *pr > 0) else {
                 continue;
             };
-            let head = match heads.get(&pr) {
-                Some(head) => Some(head.clone()),
-                None => self.kept_head(pr).await?,
-            };
+            let mut told = self.kept_heads(pr).await?;
+            told.extend(heads.get(&pr).cloned().unwrap_or_default());
+            let head = Told::newest(told.values());
             k.latest = true;
             let issue = abouts.iter().find_map(|about| about["issue"].as_u64());
             let about = json!({"pr": pr, "head": head, "issue": issue});
@@ -1087,8 +1087,9 @@ impl Sorter<'_> {
         Ok(())
     }
 
-    /// The newest head of a pull request whose events have left EVT.
-    async fn kept_head(&self, pr: u64) -> Result<Option<String>> {
+    /// What the lander's own copy of the events has of a pull request's head, each at its
+    /// place: a newer push can have left EVT before an older one that was told late.
+    async fn kept_heads(&self, pr: u64) -> Result<BTreeMap<u64, Told>> {
         let facts = self.r.history.lock().await.of_pull(self.repo, pr).await;
         let facts = match facts {
             Err(e) if !e.is::<HubError>() => {
@@ -1098,8 +1099,11 @@ impl Sorter<'_> {
             }
             facts => facts?,
         };
-        let mut told = facts.iter().rev().filter(|m| m.env.kind == "evt.forge.pr");
-        Ok(told.find_map(|m| m.env.about.as_ref()?.head.clone()))
+        let told = facts.iter().filter_map(|m| {
+            let (of, told) = Told::of(m, self.repo)?;
+            (of == pr).then_some((m.place.seq, told))
+        });
+        Ok(told.collect())
     }
 
     async fn ends(&self, kept: &Kept) -> Result<Ends> {

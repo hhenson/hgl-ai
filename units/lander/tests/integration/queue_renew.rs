@@ -598,10 +598,11 @@ async fn the_ask_of_a_missed_attempt_has_a_new_revision_whatever_its_row_shows()
 /// The public queue does not have it yet. Its row names another request, or its target is
 /// left in the events alone: in a status, or in what Forge told of the pull request. By
 /// that it is not certain which head it was for, and the record says so. The push can be one
-/// that the asker has read of and the lander has not.
+/// that the asker has read of and the lander has not. An older one that Forge tells of after
+/// it changes nothing.
 #[tokio::test]
 async fn a_damaged_ask_that_only_the_old_queue_had_is_refused_by_its_own_request() -> Result<()> {
-    for damage in ["request", "status", "forge", "pushed"] {
+    for damage in ["request", "status", "forge", "pushed", "late"] {
         let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
         left_queued(&fleet).await?;
         let mut head = fleet.rig.staged.head.clone();
@@ -624,24 +625,26 @@ async fn a_damaged_ask_that_only_the_old_queue_had_is_refused_by_its_own_request
         .await?;
         owe_public(&fleet, json!([])).await?;
         let (_lander, mut running) = fleet.start(fleet.site()).await?;
-        if damage == "pushed" {
+        if matches!(damage, "pushed" | "late") {
             // The lander gets past no event from here on, and still takes requests.
             for _ in 0..20 {
                 hub.cut(EVIDENCE, 0);
             }
-            let facts = fleet.facts().await?;
-            let mut moved = facts.into_iter().rfind(|m| m.env.kind == "evt.forge.pr");
-            let moved = moved.as_mut().unwrap();
-            head = "e".repeat(40);
-            moved.env.id = "moved".into();
-            moved.env.about.as_mut().unwrap().head = Some(head.clone());
-            let event = jetstream::draft(moved);
-            fleet.hub("forge").publish(event).await?;
+            let old = std::mem::replace(&mut head, "e".repeat(40));
+            let pushes = [(11, &head), (10, &old)];
+            let told = if damage == "late" { 2 } else { 1 };
+            for (push, to) in &pushes[..told] {
+                let mut about = fleet.landing().about.unwrap();
+                about.head = Some(to.to_string());
+                let body = json!({"kind":"pull-request-synchronized","push":push});
+                let event = Draft::new("evt.forge.pr", body).id(format!("push-{push}"));
+                fleet.hub("forge").publish(event.about(about)).await?;
+            }
             running.wait(|s| s.stuck.is_some()).await;
         }
         done(renewal(&fleet, at).await?);
         let guessed = set_aside(&hub).contains("the head is not known");
-        let by_forge = matches!(damage, "forge" | "pushed");
+        let by_forge = matches!(damage, "forge" | "pushed" | "late");
         assert_eq!(guessed, by_forge, "{}", set_aside(&hub));
         let told = stated(&hub, REFUSED);
         let told = told.iter().find(|m| m.body["request"] == "land-34");
