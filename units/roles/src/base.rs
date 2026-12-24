@@ -4,18 +4,16 @@ use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     distil::Place,
     job::{Job, matches},
+    limits::Limits,
     redact::single_line,
     soft_limit::Control,
 };
-use hgl_ai_kit::settings;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 
 /// Where a project's layer starts. No row of the rules places it.
 const PROJECT: &str = "AGENTS.md";
 /// Far above the cap of any layer, which is about 30,000 tokens.
-const MAX_BYTES: usize = 1 << 20;
+const MAX_BYTES: u64 = 1 << 20;
 
 /// One layer, for the prompt.
 pub struct Layer {
@@ -33,13 +31,6 @@ impl Place {
     }
 }
 
-/// `[tree]` of the host file, of which this takes the one key: roles and tree reach the same
-/// forge under the same login.
-#[derive(Deserialize)]
-struct Remote {
-    clone_url: String,
-}
-
 /// The core, the project's and the role's, in that order, and then the layer `own` that the
 /// note is for, where it is none of them. One that cannot be read holds up nothing: a note
 /// comes once, and its lines would be lost.
@@ -51,26 +42,24 @@ pub async fn load(
     control: &mut Control<'_>,
 ) -> Vec<Layer> {
     let mut layers = wanted(j, rules, own);
-    let url = settings::host_file_from(|key| env.get(OsStr::new(key)).cloned())
-        .and_then(|file| settings::load_from::<Remote>(&file, "tree"))
-        .map(|remote| remote.clone_url);
+    let limits = Limits::read(env);
     for layer in &mut layers {
-        let read = match &url {
+        // Also an end that came before the first layer: the next step would forget it.
+        if control.ended().is_some() {
+            break;
+        }
+        let read = match limits.clone_url(&layer.place.repo) {
             Ok(url) => {
                 let version = layer.key.and_then(|key| j.layers[key].as_str());
-                let url = url.replace("{repo}", &layer.place.repo);
                 let stop = control.stop.clone();
                 let read = read(&url, layer.place.file(), version, stop);
                 control.step(read).await.map_err(|e| e.to_string())
             }
-            Err(e) => Err(format!("the host file gives no [tree] clone_url: {e}")),
+            Err(why) => Err(why),
         };
         layer.read = read.map_err(|why| single_line(&why, 300));
         if let Err(why) = &layer.read {
             tracing::warn!("{} is not read: {why}", layer.name);
-        }
-        if control.ended().is_some() {
-            break;
         }
     }
     layers
@@ -79,7 +68,14 @@ pub async fn load(
 fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
     let note = &j.items()[0].note;
     let context = &rules["context"];
-    let repo = [&note["body"]["repo"], &note["env"]["about"]["repo"]];
+    // Only a project's lines name it in the body. The bridge stamps the worker that sent them,
+    // and leaves `about` empty.
+    let env = &note["env"];
+    let repo = [
+        &note["body"]["repo"],
+        &env["seat_parts"]["repo"],
+        &env["about"]["repo"],
+    ];
     let repo = repo.into_iter().find_map(Value::as_str);
     let project = repo
         .filter(|s| matches(s, crate::distil::REPO))
@@ -158,11 +154,14 @@ async fn read(
     ];
     git.remote(dir, fetch).await?;
     let blob = format!("{commit}:{file}");
-    let text = git.run_bytes_env(dir, ["cat-file", "blob", &blob], &[])?;
-    if text.len() > MAX_BYTES {
-        let why = format!("{file} has {} bytes, over {MAX_BYTES}", text.len());
+    // Before the read, which holds the whole file in memory.
+    let size = git.run(dir, ["cat-file", "-s", &blob])?;
+    let size = size.trim();
+    if !size.parse::<u64>().is_ok_and(|n| n <= MAX_BYTES) {
+        let why = format!("{file} has {size} bytes, over {MAX_BYTES}");
         return Err(TreeError::Invalid(why));
     }
+    let text = git.run_bytes_env(dir, ["cat-file", "blob", &blob], &[])?;
     Ok((commit, String::from_utf8_lossy(&text).into_owned()))
 }
 
@@ -175,4 +174,50 @@ pub fn versions(layers: &[Layer]) -> Value {
         }
     }
     versions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{contract, example};
+
+    #[tokio::test]
+    async fn an_end_before_the_first_layer_starts_no_read() {
+        let mut v = example("control-seat-topic");
+        v["turn_id"] = json!("20261219T111000Z-host-a-architect-1-1");
+        v["role"] = json!("architect");
+        v["seat"]["name"] = json!("architect");
+        v.as_object_mut().unwrap().remove("topic");
+        v["binding"].as_object_mut().unwrap().remove("number");
+        v["notes"][0]["note"] = contract("roles/note.distil.v1.examples/ok/project.json");
+        let j = Job::parse(&v).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // The file is not there, so a layer that is tried says that it has no address.
+        let env: Env = [
+            (
+                "HGL_AI_HOST_FILE".into(),
+                dir.path().join("host.toml").into(),
+            ),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let own = Place {
+            repo: "demo".into(),
+            path: None,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut control = Control::new(&j, rx);
+        let layers = load(&env, &j, &Value::Null, &own, &mut control).await;
+        let unset = Err("[roles] clone_url is not set".to_owned());
+        assert_eq!(layers[0].read, unset);
+        // As the read of the rules does, a step takes the end.
+        let end = json!({"turn":j.turn_id,"reason":"stuck","decision":{"action":"end"}});
+        tx.send(end).await.unwrap();
+        let stop = control.stop.clone();
+        control.step(stop.asked()).await;
+        assert!(control.ended().is_some());
+        let layers = load(&env, &j, &Value::Null, &own, &mut control).await;
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].read, Err("it was not read".to_owned()));
+    }
 }

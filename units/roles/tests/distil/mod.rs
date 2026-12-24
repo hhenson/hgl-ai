@@ -33,6 +33,8 @@ if [ -f before ]; then sh before; fi
 exec run/program "$@"
 "#,
         );
+        // Never the settings of the user who runs these tests, which name a real forge.
+        f.host_file("[roles]\n");
         f
     }
 
@@ -59,7 +61,7 @@ exec run/program "$@"
             head.trim().to_owned()
         });
         let url = format!("{}/layers/{{repo}}", self.root.display());
-        self.host_file(&format!("[tree]\nclone_url = '{url}'\n"));
+        self.host_file(&format!("[roles]\nclone_url = '{url}'\n"));
         commits
     }
 
@@ -79,7 +81,8 @@ exec run/program "$@"
     }
 }
 
-/// The request as the bridge writes it for the contract's example `name`.
+/// The request as the bridge writes it for the contract's example `name`: it stamps the
+/// worker, and `about` names nothing.
 fn distil(name: &str) -> Value {
     let mut req = assign();
     for key in ["create", "thread"] {
@@ -92,6 +95,16 @@ fn distil(name: &str) -> Value {
     req["target"] = json!({"kind":"inbox"});
     req["topics"] = json!([]);
     req["notes"][0]["note"] = contract(&format!("roles/note.distil.v1.examples/ok/{name}.json"));
+    let env = req["notes"][0]["note"]["env"].as_object_mut().unwrap();
+    env.remove("about");
+    env.remove("seat");
+    let role = if env["role"] == "reviewer" {
+        "review"
+    } else {
+        "impl"
+    };
+    let worker = json!({"kind":"worker","role":role,"repo":"demo","issue":12});
+    env.insert("seat_parts".into(), worker);
     req
 }
 
@@ -220,12 +233,11 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
 #[test]
 fn a_project_s_lines_need_no_place_in_the_rules_and_the_turn_can_propose_nothing() {
     let f = Fixture::distiller();
-    f.host_file("[roles]\n");
     let env = |held: Held| assert!(held.env.contains("HGL_AI_TURN_REPO=demo\n"), "{}", held.env);
     let r = f.distilled(&distil("project"), no_rules, env);
     assert_eq!(r["outcome"], "clean", "{r}");
     names_no_task(&f, &r, &["evt.roles.run"]);
-    // Without a forge in the host file the run goes on, and is told so.
+    // Without the forge's address in the host file the run goes on, and is told so.
     assert_eq!(r["layers"], json!({}));
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     assert!(prompt.contains("The text of the project layer is not at hand"));
@@ -273,6 +285,19 @@ fn the_prompt_starts_with_the_layers_at_their_versions_and_the_open_topics() {
     });
     assert!(at.is_sorted(), "{at:?} {prompt}");
     assert!(!prompt.contains("Core, new.") && !prompt.contains("The text of the"));
+}
+
+#[test]
+fn a_layer_that_is_too_large_is_named_and_left_out() {
+    let f = Fixture::distiller();
+    let large = "Too long. ".repeat(110_000);
+    f.layer("demo", "AGENTS.md", ["Project.", &large]);
+    let r = f.distilled(&distil("project"), no_rules, |_| ());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["layers"], json!({}));
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("AGENTS.md has 1100000 bytes, over 1048576"));
+    assert!(!prompt.contains("Too long."));
 }
 
 #[test]

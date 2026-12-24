@@ -23,8 +23,8 @@ the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
-`merge_main`, the numbers of `bundle_*`, which triage's prompt shows, and
-`comment_bytes`, which a prompt shows where it cuts.
+`merge_main`, the numbers of `bundle_*`, which triage's prompt shows,
+`comment_bytes`, which a prompt shows where it cuts, and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -43,6 +43,7 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -574,15 +575,15 @@ repository, without a label, and puts its origin above the text. It refuses ever
 other write. `note send` and `ask` are refused. The turn changes no file: the
 change is made under the task that it opened.
 
-The prompt starts with the base: the core, the project's `AGENTS.md` where the
-note names a repository, and the architect's layer, then the layer that the
-lines are for, then the seat's open `topics`. Each is read from the forge at its
-commit in the request's `layers`, else at the tip of `main`. The address is
-`clone_url` of `[tree]` in the host file. The result's `layers` has the commits
-of the base that were read. A layer that the rules do not place is left out. One
-that has a place and cannot be read is named in the prompt with the reason, and
-the run goes on, since the note does not come again. No other turn loads the
-layers yet.
+The prompt starts with the base: the core, the `AGENTS.md` of the project that
+the lines are for or else of the worker that sent them, and the architect's
+layer, then the layer that the lines are for, then the seat's open `topics`.
+Each is read from the forge at its commit in the request's `layers`, else at
+the tip of `main`. The address is `clone_url` of `[roles]` in the host file.
+The result's `layers` has the commits of the base that were read. A layer that
+the rules do not place is left out. One that has a place and cannot be read is
+named in the prompt with the reason, and the run goes on, since the note does
+not come again. No other turn loads the layers yet.
 
 ## End of a task
 

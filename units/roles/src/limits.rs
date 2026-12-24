@@ -170,7 +170,15 @@ pub struct Switch {
 /// The role's own merge of main into the task's branch (hgl-ai#3793).
 pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
 
-/// Seconds of a wait, a count, or a switch's boolean.
+/// Where the forge has a repository, for the context layers (hgl-ai#3433). It has no default.
+const CLONE_URL: &str = "clone_url";
+
+/// An address without the repository's place would give one repository's text for every other's.
+fn names_repo(value: &Value) -> bool {
+    value.as_str().is_some_and(|url| url.contains("{repo}"))
+}
+
+/// Seconds of a wait, a count, a switch's boolean, or the forge's address.
 type Set = BTreeMap<String, Value>;
 
 /// The settings in force now.
@@ -213,6 +221,13 @@ impl Limits {
 
     pub fn count(&self, count: &Count) -> u64 {
         count.of(&self.set)
+    }
+
+    /// The address of `repo` on the forge, or why there is none.
+    pub fn clone_url(&self, repo: &str) -> Result<String, String> {
+        let url = self.set.get(CLONE_URL).and_then(Value::as_str);
+        url.map(|url| url.replace("{repo}", repo))
+            .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
     }
 
     /// The numbers on bundles in force, for the prompt that has them.
@@ -308,6 +323,13 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
             set.insert(key.clone(), value.clone());
             continue;
         }
+        if key == CLONE_URL {
+            if !names_repo(value) {
+                return Err(format!("{key} is not an address with {{repo}}"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         if let Some(Count { least, most, .. }) = COUNTS.iter().find(|c| c.name == key) {
             if !value
                 .as_u64()
@@ -360,7 +382,10 @@ impl Kept {
                     .chain(counts)
                     .any(|(name, range)| name == key && range.contains(&n))
             }
-            None => key == MERGE_MAIN.name && value.is_boolean(),
+            None => {
+                key == MERGE_MAIN.name && value.is_boolean()
+                    || key == CLONE_URL && names_repo(value)
+            }
         };
         (set.iter().all(fits) && sizes(&set).is_ok()).then_some(set)
     }
@@ -431,6 +456,36 @@ mod tests {
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
         std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
+    }
+
+    #[test]
+    fn the_forge_s_address_has_a_place_for_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let now = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            Limits::read(&env).clone_url("demo")
+        };
+        let unset = "[roles] clone_url is not set";
+        // Another unit's table is not read.
+        let tree = "[tree]\nclone_url = \"https://s3cret.invalid/{repo}\"\n";
+        assert_eq!(now(tree).unwrap_err(), unset);
+        let fixed = "[roles]\nclone_url = \"https://s3cret.invalid/other\"\n";
+        assert_eq!(
+            now(fixed).unwrap_err(),
+            format!(
+                "{unset}, the last good value; the host file is refused: \
+                 clone_url is not an address with {{repo}}"
+            )
+        );
+        let good = "[roles]\nclone_url = \"https://forge.invalid/{repo}.git\"\n";
+        assert_eq!(now(good).unwrap(), "https://forge.invalid/demo.git");
+        assert_eq!(now(fixed).unwrap(), "https://forge.invalid/demo.git");
     }
 
     #[test]
