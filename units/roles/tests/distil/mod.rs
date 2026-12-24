@@ -291,12 +291,16 @@ fn the_prompt_starts_with_the_layers_at_their_versions_and_the_open_topics() {
 fn a_layer_that_is_too_large_is_named_and_left_out() {
     let f = Fixture::distiller();
     let large = "Too long. ".repeat(110_000);
-    f.layer("demo", "AGENTS.md", ["Project.", &large]);
-    let r = f.distilled(&distil("project"), no_rules, |_| ());
+    let project = f.layer("demo", "AGENTS.md", ["Project.", &large]);
+    let mut req = distil("project");
+    // The example pins a commit that this repository does not have.
+    req["layers"] = json!({"project":project[1]});
+    let r = f.distilled(&req, no_rules, |_| ());
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(r["layers"], json!({}));
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
-    assert!(prompt.contains("AGENTS.md has 1100000 bytes, over 1048576"));
+    let why = "AGENTS.md has 1100000 bytes, over 1048576";
+    assert!(prompt.contains(why), "{prompt}");
     assert!(!prompt.contains("Too long."));
 }
 
