@@ -35,8 +35,8 @@ pub enum Merge {
     Waits(String, Vec<Conflict>, Vec<String>),
     /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
-    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
-    Without(String, Vec<Conflict>),
+    /// Not the one that brings the branch up to date (hgl-ai#3793), and why.
+    Without(String),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -159,11 +159,8 @@ pub fn conflict_line(c: &Conflict) -> String {
 fn merging(s: &mut String, merge: &Merge) {
     let (base, conflicts, both) = match merge {
         Merge::Waits(base, conflicts, both) => (base, conflicts, both),
-        Merge::Without(why, conflicts) => {
+        Merge::Without(why) => {
             let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
-            for c in conflicts {
-                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
-            }
             return;
         }
         Merge::Failed(base, why) => {
