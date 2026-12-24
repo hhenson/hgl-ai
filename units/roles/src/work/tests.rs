@@ -921,6 +921,35 @@ fn conflict_markers_of_a_configured_size_are_refused() {
     assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
 }
 
+/// hgl-ai#4879: Git shows the file as binary, and its text merge leaves markers in it.
+#[cfg(feature = "integration")]
+#[test]
+fn conflict_markers_in_a_file_without_a_text_diff_are_refused() {
+    let e = env();
+    e.write(".gitattributes", "c.txt -diff merge=text\n");
+    e.write("c.txt", "ours\n");
+    e.turn_end().unwrap();
+    let before = e.head();
+    commit(&e.git, &e.seed, "c.txt", "theirs\n", "main moved");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let pushed = e.pushes();
+    // Unmerged in the index, then marked as resolved.
+    for add in [false, true] {
+        if add {
+            e.git.run(&e.src(), ["add", "c.txt"]).unwrap();
+        }
+        match e.turn_end().unwrap_err() {
+            Refused::Conflict(n) => assert_eq!(n.items[0], "c.txt:1", "{n:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!((e.head(), e.pushes()), (before.clone(), pushed));
+    }
+    e.write("c.txt", "both\n");
+    assert!(e.turn_end().unwrap().pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^2"), base);
+}
+
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
 #[cfg(feature = "integration")]
 #[test]
@@ -2482,19 +2511,29 @@ fn a_merge_that_no_model_was_shown_is_undone() {
             std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
             e.write("new-on-main.txt", "theirs\n");
         }
-        e.trees.drop_merge(&e.dir, false).unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
         assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
         assert_eq!(e.record().merging, None);
     }
 
-    // Once shown, only an untouched one goes, and only after a failed run.
-    e.trees.merge_main(&e.dir, &base, false).unwrap();
+    // Once shown, an untouched one goes until a run accepted it, and never a changed one.
+    let shown = |accepted| {
+        e.trees.merge_main(&e.dir, &base, false).unwrap();
+        let mut rec = e.record();
+        let merging = rec.merging.as_mut().unwrap();
+        (merging.shown, merging.accepted) = (true, accepted);
+        write_work(&e.dir, &rec).unwrap();
+        e.trees.drop_merge(&e.dir).unwrap();
+        e.record().merging.is_some()
+    };
+    assert!(!shown(false));
+    assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
+    assert!(shown(true));
     let mut rec = e.record();
-    rec.merging.as_mut().unwrap().shown = true;
+    rec.merging.as_mut().unwrap().accepted = false;
     write_work(&e.dir, &rec).unwrap();
-    e.trees.drop_merge(&e.dir, false).unwrap();
     e.write("both.txt", "settled\n");
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!(
         std::fs::read_to_string(e.src().join("both.txt")).unwrap(),
         "settled\n"
@@ -2632,14 +2671,14 @@ fn a_merge_is_not_undone_over_what_replaced_a_submodule() {
     e.shown(&base);
     assert_eq!(e.record().behind, Behind::from([("dep".into(), old)]));
     // Untouched, it goes.
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!((e.record().merging, e.status()), (None, String::new()));
 
     e.shown(&base);
     let dep = e.src().join("dep");
     std::fs::remove_dir_all(&dep).unwrap();
     std::fs::write(&dep, "mine\n").unwrap();
-    e.trees.drop_merge(&e.dir, true).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert!(e.record().merging.is_some());
     assert_eq!(std::fs::read_to_string(&dep).unwrap(), "mine\n");
 }
@@ -2665,7 +2704,7 @@ fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
         matches!(&merged, Merged::No(why) if why.contains("without a commit")),
         "{merged:?}"
     );
-    e.trees.drop_merge(&e.dir, false).unwrap();
+    e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!(e.head(), before);
     assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
 }

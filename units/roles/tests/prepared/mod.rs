@@ -596,7 +596,7 @@ fn main_is_merged_only_after_the_yes() {
     let f = Fixture::new();
     let main = f.conflicting();
     f.model("echo settled >both; rm gone");
-    let mut j = conflict::sent_back(&main);
+    let mut j = f.sent_back(&main);
     j["turn_id"] = json!(FIRST);
     let start = f.head();
     for yes in [false, true] {

@@ -209,7 +209,9 @@ impl Checkout {
     /// Merge the main of a conflict sent back, or bring the branch up to date where the
     /// turn begins or repairs the work. From here a run can have seen the merge.
     async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
-        let not = if let Some(base) = j.conflict() {
+        let not = if let Some(why) = self.stale_conflict(j)? {
+            Some(prompt::Merge::Without(why, vec![]))
+        } else if let Some(base) = j.conflict() {
             match self.trees.merge_main(&self.dir, base, false)? {
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
@@ -230,9 +232,35 @@ impl Checkout {
         self.journal(|rec| {
             if let Some(merging) = &mut rec.merging {
                 merging.shown = true;
+                merging.accepted = false;
             }
         })?;
         Ok(merge)
+    }
+
+    /// Why no merge begins for the conflict sent back, where that is not of this head. One
+    /// that waits or is in the branch already is no new merge.
+    fn stale_conflict(&self, j: &Job) -> Result<Option<String>> {
+        let Some(base) = j.conflict() else {
+            return Ok(None);
+        };
+        let head = self.trees.head()?;
+        if self.trees.merging(&self.dir)?.is_some()
+            || self.trees.holds(&self.trees.checkout, &head, base)?
+        {
+            return Ok(None);
+        }
+        Ok(j.stale_conflict(&head))
+    }
+
+    /// The run that was shown the merge ended well: what it left is its resolution, also
+    /// where it changed nothing.
+    fn accept_merge(&self) -> Result<()> {
+        self.journal(|rec| {
+            if let Some(merging) = &mut rec.merging {
+                merging.accepted = merging.shown;
+            }
+        })
     }
 
     /// Merge the tip of origin's main where that is clean (hgl-ai#3793), else say why the
@@ -281,7 +309,7 @@ impl Checkout {
         tracing::warn!("the Ready build goes on without the newest main: {why}");
         // A merge without its commit is nobody's work. One with it in the journal stays, and
         // the step below finishes it.
-        if let Err(e) = self.trees.drop_merge(&self.dir, false) {
+        if let Err(e) = self.trees.drop_merge(&self.dir) {
             let why = format!("the merge of main could not be undone: {e}");
             let end = self.ended(start, end["head"].as_str(), Some(why), true);
             return (end, committed);
@@ -731,9 +759,9 @@ async fn run_held(
             &way::renew(&j.key())
         )
     );
-    // Nobody has seen a merge that a dead role left before its launch. One that it was
-    // committing is its round end's.
-    ck.trees.drop_merge(&ck.dir, false)?;
+    // Nobody has settled a merge that a dead role left as Git made it, unless its run ended
+    // well. One that it was committing is its round end's.
+    ck.trees.drop_merge(&ck.dir)?;
     // Refuse a wrong base before anything is committed or merged.
     if let Some(base) = j.conflict() {
         control.step(ck.trees.on_main(base)).await?;
@@ -1045,19 +1073,15 @@ async fn run_held(
     let (end, committed) = match runs.settle().await {
         Ok(_idle) => {
             // Without a model that looked at it, a conflict without markers is not settled.
-            let undone = if run.error.is_some() || run.quota {
-                ck.trees.drop_merge(&ck.dir, true)
+            let well = run.error.is_none() && !run.quota && control.ended().is_none();
+            let settled = if well {
+                ck.accept_merge()
             } else {
-                Ok(())
+                ck.trees.drop_merge(&ck.dir).map_err(Into::into)
             };
-            match undone {
+            match settled {
                 // Without a build to come, a head that moved again serves nobody.
-                Ok(())
-                    if handler.out.borrow().ready.is_some()
-                        && run.error.is_none()
-                        && !run.quota
-                        && control.ended().is_none() =>
-                {
+                Ok(()) if handler.out.borrow().ready.is_some() && well => {
                     control.step(ck.ready_end(env, &start)).await
                 }
                 Ok(()) => control.step(ck.round_end(&start, Until::Push)).await,

@@ -337,7 +337,7 @@ fn a_merge_never_takes_an_ignored_local_file() {
             fs::write(&path, "mine\n").unwrap();
             let main = f.land(&[(landed, "main\n")]);
             let req = if sent_back {
-                conflict::sent_back(&main)
+                f.sent_back(&main)
             } else {
                 assign()
             };

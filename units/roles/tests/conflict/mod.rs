@@ -55,17 +55,29 @@ impl Fixture {
         Some(out.trim().to_owned())
     }
 
+    /// The coordinator's note that the branch, as it is now, conflicts with main.
+    pub fn sent_back(&self, base: &str) -> Value {
+        let mut j = assign();
+        let note = &mut j["notes"][0]["note"];
+        note["env"]["kind"] = json!("note.sendback");
+        note["env"]["about"]["pr"] = json!(40);
+        note["env"]["about"]["head"] = json!(self.head());
+        note["body"] = json!({"text":"The branch conflicts with main.","conflict":{"base":base}});
+        j
+    }
+
+    /// `gone` alone is left to settle, and it has no markers. Returns the branch's head.
+    fn only_gone(&self) -> String {
+        let git = |args: &[&str]| self.git.run(&self.src, args).unwrap();
+        fs::write(self.src.join("both"), "main\n").unwrap();
+        git(&["commit", "-qam", "as main"]);
+        git(&["push", "-q", "origin", "q12-fix"]);
+        self.head()
+    }
+
     fn prompt(&self) -> String {
         fs::read_to_string(self.root.join("prompt")).unwrap()
     }
-}
-
-pub fn sent_back(base: &str) -> Value {
-    let mut j = assign();
-    let note = &mut j["notes"][0]["note"];
-    note["env"]["kind"] = json!("note.sendback");
-    note["body"] = json!({"text":"The branch conflicts with main.","conflict":{"base":base}});
-    j
 }
 
 #[test]
@@ -74,7 +86,8 @@ fn a_model_that_only_edits_files_settles_a_conflict_with_main() {
     let main = f.conflicting();
     let before = f.head();
     f.model("echo settled >both; rm gone");
-    let r = f.turn(&sent_back(&main));
+    let note = f.sent_back(&main);
+    let r = f.turn(&note);
     assert_eq!(r["outcome"], "clean", "{r}");
     f.pushed(&r);
     assert_eq!(
@@ -96,7 +109,7 @@ fn a_model_that_only_edits_files_settles_a_conflict_with_main() {
 
     // The same note again finds that commit in the branch.
     f.model("echo more >>both");
-    let mut again = sent_back(&main);
+    let mut again = note;
     again["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
     f.pushed(&f.turn(&again));
     assert!(f.rev("HEAD^2").is_none());
@@ -109,7 +122,7 @@ fn markers_left_in_a_file_hold_the_merge_until_a_later_turn_settles_them() {
     let main = f.conflicting();
     let before = f.head();
     f.model("cp both seen; echo new >own");
-    let mut j = sent_back(&main);
+    let mut j = f.sent_back(&main);
     let r = f.turn(&j);
     assert_eq!(r["round_end"]["pushed"], false, "{r}");
     assert_eq!(r["round_end"]["head"], before);
@@ -173,7 +186,7 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
 
     // One turn empties the file and asks for it: the next one finds it whole.
     f.model(": >both; test ! -s both; hgl-ai roles merge-again --file both >../../../first");
-    let why = held(&f.turn(&sent_back(&main)));
+    let why = held(&f.turn(&f.sent_back(&main)));
 
     // That one loses it, and a marker holds the merge.
     f.model("cp both ../../../next; echo '<<<<<<< lost' >both");
@@ -237,24 +250,79 @@ fn a_spoiled_merge_is_offered_afresh_as_a_file_or_whole() {
 fn a_run_that_never_looked_leaves_no_merge() {
     let f = Fixture::new();
     let main = f.conflicting();
-    // `gone` alone is left to settle, and it has no markers.
     let git = |args: &[&str]| f.git.run(&f.src, args).unwrap();
-    fs::write(f.src.join("both"), "main\n").unwrap();
-    git(&["commit", "-qam", "as main"]);
-    git(&["push", "-q", "origin", "q12-fix"]);
-    let before = f.head();
+    let before = f.only_gone();
     f.model("");
     f.run.answer("cannot-start.json").unwrap();
-    let r = f.turn(&sent_back(&main));
+    let r = f.turn(&f.sent_back(&main));
     assert_eq!(r["failure"]["ending"]["kind"], "start-failed", "{r}");
     assert_eq!(r["round_end"]["pushed"], true);
     assert_eq!(f.head(), before);
     assert!(git(&["status", "--porcelain"]).is_empty());
 
     f.run.answer("codex-ok.json").unwrap();
-    f.pushed(&f.turn(&sent_back(&main)));
+    f.pushed(&f.turn(&f.sent_back(&main)));
     assert_eq!(f.rev("HEAD^2"), Some(main));
     assert_eq!(f.show("HEAD:gone"), "main\n");
+}
+
+/// hgl-ai#4879: Git's own choice for `gone` is a resolution only once a run left it so.
+#[test]
+fn a_role_killed_with_an_untouched_merge_commits_it_only_after_a_run_that_ended_well() {
+    for ran in [false, true] {
+        let f = Fixture::new();
+        let main = f.conflicting();
+        let before = f.only_gone();
+        if ran {
+            f.model("");
+            f.git_at("commit-tree", 1, "kill -9 $PPID");
+        } else {
+            // The role asks the adaptor where the seat is, and dies before the launch.
+            script(&f.root.join("bin/seat-claude"), "kill -9 $PPID");
+        }
+        let output = f.command(&f.sent_back(&main)).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(f.run.runs().len(), usize::from(ran));
+        assert_eq!(f.rev("MERGE_HEAD"), Some(main.clone()));
+        if ran {
+            fs::remove_file(f.root.join("bin/git")).unwrap();
+        }
+
+        f.model("");
+        let mut next = main_moved::said();
+        next["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+        next["owed"] = json!({"turn":"evt-killed"});
+        let r = f.turn(&next);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!(r["owed_end"]["head"], json!(f.head()), "{r}");
+        if ran {
+            assert_eq!(f.rev("HEAD^2"), Some(main));
+            assert_eq!(f.show("HEAD:gone"), "main\n");
+        } else {
+            assert_eq!(f.head(), before);
+            assert!(!f.src.join("gone").exists());
+        }
+    }
+}
+
+/// hgl-ai#4879: the branch moved between the refusal and the note's turn.
+#[test]
+fn a_late_conflict_of_another_head_is_not_merged() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let late = f.sent_back(&main);
+    let of = f.head();
+    let now = f.only_gone();
+    f.model("echo note >own");
+    let r = f.turn(&late);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(f.rev("HEAD^1"), Some(now.clone()));
+    assert!(f.rev("HEAD^2").is_none());
+    let prompt = f.prompt();
+    let why = format!("is of head {of}, and the branch is at {now}");
+    assert!(prompt.contains(&why), "{prompt}");
 }
 
 #[test]
@@ -263,12 +331,12 @@ fn only_a_commit_on_main_is_merged() {
     f.conflicting();
     let before = f.head();
     for base in [&before, &"1".repeat(40)] {
-        let r = f.turn(&sent_back(base));
+        let r = f.turn(&f.sent_back(base));
         assert_eq!(r["outcome"], "prep-failed", "{r}");
         let why = r["why"].as_str().unwrap();
         assert!(why.ends_with("is not on main at origin"), "{why}");
     }
-    let out = f.command(&sent_back("main")).output().unwrap();
+    let out = f.command(&f.sent_back("main")).output().unwrap();
     assert!(!out.status.success(), "{out:?}");
     assert!(f.run.runs().is_empty());
     assert_eq!(f.head(), before);
@@ -293,7 +361,7 @@ fn a_conflict_that_no_edit_settles_is_not_merged_and_the_prompt_says_why() {
     let main = f.head();
     git(&["checkout", "-q", "q12-fix"]);
     f.model("echo note >own");
-    let r = f.turn(&sent_back(&main));
+    let r = f.turn(&f.sent_back(&main));
     f.pushed(&r);
     assert_eq!(f.rev("HEAD^1"), Some(before));
     assert!(f.rev("HEAD^2").is_none());

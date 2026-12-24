@@ -183,6 +183,10 @@ pub struct Merging {
     /// Set before a launch. Until then nobody else wrote: the merge can be undone.
     #[serde(default)]
     pub shown: bool,
+    /// The last run that was shown the merge ended well. Until then a work tree as the merge
+    /// left it is nobody's resolution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
 }
 
 /// A commit and the head it was made on, journaled before the branch moves to it.
@@ -1657,16 +1661,29 @@ impl Trees {
     }
 
     /// The staged patch against `base`, and the path of each of its file sections. A
-    /// typechange (`T`, a file to a symlink, say) is two sections of one path.
+    /// typechange (`T`, a file to a symlink, say) is two sections of one path. With `only`
+    /// it is of these paths, each as text whatever its attributes say.
     fn staged_patch(
         &self,
         src: &Path,
         base: &str,
+        only: Option<&[Vec<u8>]>,
         env: &[(&str, &OsStr)],
     ) -> Result<(String, Vec<Vec<u8>>)> {
-        let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
-        a.extend([base.to_string(), "--".to_string()]);
-        let out = self.git.run_bytes_env(src, &a, env)?;
+        let diff = |options: &[&str]| -> Vec<std::ffi::OsString> {
+            let mut a = args(&["--literal-pathspecs", "diff", "--cached", "--no-renames"]);
+            a.extend(options.iter().map(|o| o.to_string()));
+            a.extend([base.to_string(), "--".to_string()]);
+            let paths = only.unwrap_or_default().iter();
+            let paths = paths.map(|p| os_path(p).into_os_string());
+            a.into_iter()
+                .map(std::ffi::OsString::from)
+                .chain(paths)
+                .collect()
+        };
+        let out = self
+            .git
+            .run_bytes_env(src, diff(&["--name-status", "-z"]), env)?;
         let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
         let mut names = Vec::new();
         for pair in fields.chunks(2) {
@@ -1677,22 +1694,17 @@ impl Trees {
                 names.extend(std::iter::repeat_n(path.to_vec(), n));
             }
         }
-        let diff = self.git.run_env(
-            src,
-            args(&[
-                "diff",
-                "--cached",
-                "-U0",
-                "--no-renames",
-                "--no-color",
-                "--no-ext-diff",
-                "--submodule=short",
-                "--no-prefix",
-                base,
-                "--",
-            ]),
-            env,
-        )?;
+        let mut options = vec![
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--submodule=short",
+            "--no-prefix",
+        ];
+        if only.is_some() {
+            options.extend(["--text", "--no-textconv"]);
+        }
+        let diff = self.git.run_env(src, diff(&options), env)?;
         let (_, sections) = added_lines(&diff);
         if sections != names.len() {
             return Err(TreeError::Invalid(format!(
@@ -1701,6 +1713,43 @@ impl Trees {
             )));
         }
         Ok((diff, names))
+    }
+
+    /// The lines of [`Trees::staged_patch`] that neither `base` nor `theirs` has in that
+    /// file: the path, the line's number and its text.
+    fn own_lines(
+        &self,
+        src: &Path,
+        base: &str,
+        theirs: Option<&str>,
+        only: Option<&[Vec<u8>]>,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<(Vec<u8>, u64, String)>> {
+        // Every file section of the patch, in its order: section `i` is `names[i]`.
+        let (diff, names) = self.staged_patch(src, base, only, env)?;
+        let (mut added, _) = added_lines(&diff);
+        if let Some(theirs) = theirs {
+            let (diff, own_names) = self.staged_patch(src, theirs, only, env)?;
+            let own: std::collections::HashSet<(&[u8], &str)> = added_lines(&diff)
+                .0
+                .into_iter()
+                .filter_map(|(i, _, text)| Some((own_names.get(i)?.as_slice(), text)))
+                .collect();
+            added.retain(|(i, _, text)| {
+                names
+                    .get(*i)
+                    .is_none_or(|name| own.contains(&(name.as_slice(), *text)))
+            });
+        }
+        added
+            .into_iter()
+            .map(|(i, line, text)| {
+                let path = names.get(i).ok_or_else(|| {
+                    TreeError::Invalid("the staged patch and its file list differ".into())
+                });
+                path.map(|path| (path.clone(), line, text.to_owned()))
+            })
+            .collect()
     }
 
     /// Whether `head` holds `commit` (is it or descends from it).
@@ -1814,14 +1863,14 @@ impl Trees {
             changed.retain(|p| own.contains(p));
         }
         let (mut hygiene, mut size) = (Hits::default(), Named::default());
-        for p in changed {
-            let name = String::from_utf8_lossy(&p);
+        for p in &changed {
+            let name = String::from_utf8_lossy(p);
             if let Some(rule) = rules.files.iter().find(|r| r.finds.is_match(&name)) {
                 excluded.insert(p.clone());
                 hygiene.push(rule, &name, None);
             }
             // A file's bytes; a gitlink's directory is no file.
-            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
+            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(p)))
                 && !m.is_dir()
                 && m.len() > rules.max_file_bytes
             {
@@ -1829,49 +1878,24 @@ impl Trees {
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
-        // Every file section of the patch, in its order: section `i` is `names[i]`.
-        let (diff, names) = self.staged_patch(src, base, env)?;
-        let (mut added, _) = added_lines(&diff);
-        if let Some(theirs) = theirs {
-            let (diff, own_names) = self.staged_patch(src, theirs, env)?;
-            let own: std::collections::HashSet<(&[u8], &str)> = added_lines(&diff)
-                .0
-                .into_iter()
-                .filter_map(|(i, _, text)| Some((own_names.get(i)?.as_slice(), text)))
-                .collect();
-            added.retain(|(i, _, text)| {
-                names
-                    .get(*i)
-                    .is_none_or(|name| own.contains(&(name.as_slice(), *text)))
-            });
-        }
-        // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
-        let sizes = if merging {
-            let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
-            sections.dedup();
-            let paths: Vec<&[u8]> = sections
-                .iter()
-                .filter_map(|i| names.get(*i).map(Vec::as_slice))
-                .collect();
-            self.marker_sizes(src, &paths, env)?
-        } else {
-            Default::default()
-        };
-        let mut markers = Named::default();
-        for (i, line, text) in &added {
-            let Some(path) = names.get(*i) else {
-                return Err(TreeError::Invalid(
-                    "the staged patch and its file list differ".into(),
-                ));
-            };
-            let name = String::from_utf8_lossy(path);
-            if let Some(rule) = rules.lines.iter().find(|r| r.finds.is_match(text)) {
-                excluded.insert(path.clone());
-                hygiene.push(rule, &name, Some(*line));
+        for (path, line, text) in self.own_lines(src, base, theirs, None, env)? {
+            if let Some(rule) = rules.lines.iter().find(|r| r.finds.is_match(&text)) {
+                hygiene.push(rule, &String::from_utf8_lossy(&path), Some(line));
+                excluded.insert(path);
             }
-            if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
-                excluded.insert(path.clone());
-                markers.push(&format!("{name}:{line}"));
+        }
+        // In a merge, conflict markers of each path's own size (`conflict-marker-size`), also
+        // in a file that Git shows as binary (`-diff`): a text merge writes them there too.
+        let mut markers = Named::default();
+        let paths: Vec<_> = changed.into_iter().filter(|_| merging).collect();
+        for chunk in paths.chunks(200) {
+            let names: Vec<_> = chunk.iter().map(Vec::as_slice).collect();
+            let sizes = self.marker_sizes(src, &names, env)?;
+            for (path, line, text) in self.own_lines(src, base, theirs, Some(chunk), env)? {
+                if is_marker(&text, sizes.get(&path).copied().unwrap_or(7)) {
+                    markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));
+                    excluded.insert(path);
+                }
             }
         }
         Ok(if !markers.is_empty() {
@@ -2088,6 +2112,7 @@ impl Trees {
             base: base.to_string(),
             tree: None,
             shown: false,
+            accepted: false,
         });
         write_work(dir, rec)?;
         let out = self.git.output(
@@ -2131,10 +2156,10 @@ impl Trees {
     }
 
     /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
-    /// (`unused`, after a run that failed) with the work tree as the merge left it. A merge
+    /// with the work tree as the merge left it and no run that accepted that. A merge
     /// whose commit is in the journal stays: the next step finishes that commit, and can do
     /// so only in this merge ([`Trees::finish_journal`]).
-    pub(crate) fn drop_merge(&self, dir: &Path, unused: bool) -> Result<()> {
+    pub(crate) fn drop_merge(&self, dir: &Path) -> Result<()> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let Some(m) = rec.merging.as_ref().filter(|_| rec.committing.is_none()) else {
@@ -2150,7 +2175,7 @@ impl Trees {
                         == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
             )
         };
-        if !m.shown || (unused && untouched()?) {
+        if !m.shown || (!m.accepted && untouched()?) {
             self.undo_merge(dir, &mut rec)?;
         }
         Ok(())
