@@ -132,14 +132,14 @@ impl Trees {
         let begun = || -> Result<bool> {
             Ok(place::real_dir(&dir)?
                 && dir.join(TASK_FILE).symlink_metadata().is_err()
-                && dir.join(REMOVING_FILE).is_file())
+                && (dir.join(REMOVING_FILE).is_file() || keep::saved_legacy(&dir).is_some()))
         };
         let again = begun()?;
         let mut out = if let Some(journal) = self.legacy_journal(&dir) {
             self.finish_legacy(&task, &dir, &journal)?
         } else {
             match self.remove(&seat, &task, review) {
-                Ok(None) => return Err(TreeError::Refused("gone", "no such tree".into())),
+                Ok(None) => self.gone_legacy(&seat, &task, review)?,
                 Ok(Some(removed)) => json!(removed),
                 Err(why) if !place::real_dir(&dir)? => return Err(why),
                 // Its record in place says that nothing was removed yet. This command is the

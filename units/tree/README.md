@@ -118,13 +118,18 @@ Build output and the gate tree go. What cannot be deleted of them, or of a place
 whose work is saved, moves to `.left-<place>-*` beside the places, and the receipt
 counts only what is free. A place whose own files stay names it as `left`.
 
-A retired place is deleted only by the journal of its own removal, which says that
-the work is saved or on the forge. Without that journal its contents are kept. The
+A retired place is deleted only by the whole journal of its own removal, which says
+that the work is saved or on the forge. Without that its contents are kept, also
+where an earlier version began the removal. Work that was saved before stays the
+receipt's `salvage`, and `kept` names the rest. `reopen` waits for both. A removal
+that has begun goes on without the forge. A submodule that is kept no longer names
+its checkout: `core.worktree` and includes leave its configuration, with a copy
+beside it. The
 first command reports a Git error, such as a locked branch. The next one clears a
 lock that no process has, and else leaves the branch in the clone.
 
 A removed place opens in a later life of its task. Where no record says which life
-ended, a late request could be of that one, so only `reopen` opens the place, after
+ended, also where that record is gone, a late request could be of that one, so only `reopen` opens the place, after
 what was saved is dealt with. A removed place's damaged mark is saved in
 `salvage/mark-<place>-*/`.
 

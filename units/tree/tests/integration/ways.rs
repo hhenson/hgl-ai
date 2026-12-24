@@ -131,20 +131,67 @@ fn a_record_that_cannot_be_read() {
     }
 }
 
-/// The life of a place that stands is not that of the mark beside it.
+/// The life of a place that stands is not that of the mark beside it. Without a mark it is
+/// not the first one either, once a request numbered it.
 #[test]
 fn a_place_that_lost_the_record_of_its_life() {
+    for earlier in [false, true] {
+        let f = Fixture::new();
+        if earlier {
+            f.ok(&["make"], of(70));
+            f.free(KEY, turn("impl"));
+            f.ok(&["remove", KEY], Value::Null);
+        }
+        let tree = dir(&f.ok(&["make"], of(71)));
+        f.free(KEY, turn("impl"));
+        fs::remove_file(tree.with_file_name("life.json")).unwrap();
+        stalled(&f, &["make"], of(71), REMOVE);
+        stalled(&f, &["remove", KEY], Value::Null, REMOVE);
+        let saved = kept(&f, KEY);
+        opened_by_hand(&f, &saved);
+    }
+}
+
+/// A mark that lost the number or is gone opens the place to no request.
+#[test]
+fn a_mark_that_lost_the_life() {
+    for gone in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["make"], of(70));
+        f.free(KEY, turn("impl"));
+        f.ok(&["remove", KEY], Value::Null);
+        let path = f.root.join("work/.tasks/.removed-demo#12");
+        if gone {
+            fs::remove_file(&path).unwrap();
+            stalled(&f, &["make"], of(70), REMOVE);
+            f.err(&SALVAGE, Value::Null, "gone");
+        } else {
+            let mut mark: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            mark.as_object_mut().unwrap().remove("life");
+            fs::write(&path, mark.to_string()).unwrap();
+        }
+        let way = "only `hgl-ai tree reopen host-a=demo=12 --reason TEXT`";
+        for life in [70, 71] {
+            stalled(&f, &["make"], of(life), way);
+        }
+        f.ok(&REOPEN, Value::Null);
+        assert_eq!(f.ok(&["make"], of(71))["reused"], false);
+    }
+}
+
+/// The first request of the next life can be for a copy.
+#[test]
+fn a_copy_finishes_a_removal_that_was_cut_short() {
     let f = Fixture::new();
-    f.ok(&["make"], of(70));
+    f.ok(&["make"], make());
     f.free(KEY, turn("impl"));
-    f.ok(&["remove", KEY], Value::Null);
-    let tree = dir(&f.ok(&["make"], of(71)));
-    f.free(KEY, turn("impl"));
-    fs::remove_file(tree.with_file_name("life.json")).unwrap();
-    stalled(&f, &["make"], of(71), REMOVE);
-    stalled(&f, &["remove", KEY], Value::Null, REMOVE);
-    let saved = kept(&f, KEY);
-    opened_by_hand(&f, &saved);
+    let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+    fs::write(&lock, "held").unwrap();
+    f.err(&["remove", KEY], Value::Null, "tree");
+    fs::remove_file(&lock).unwrap();
+    let mut next = copy("debug", &f.head);
+    next["life"] = 70.into();
+    assert_eq!(f.ok(&["copy"], next)["reused"], false);
 }
 
 /// A FIFO in place of a file stops nobody who holds the locks.
@@ -318,6 +365,30 @@ fn a_forge_that_does_not_answer_moves_nothing() {
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
     kept(&f, KEY);
     goes_on(&f, 70);
+}
+
+/// Nor does a place whose survey needs no forge.
+#[test]
+fn a_place_without_work_waits_for_the_forge_too() {
+    for main in [false, true] {
+        let f = Fixture::new();
+        let (key, tree) = if main {
+            let ask = json!({"kind":"main","repo":"demo","user":build()});
+            let tree = dir(&f.ok(&["make"], ask));
+            f.free("host-a=demo", build());
+            ("host-a=demo", tree)
+        } else {
+            let tree = dir(&f.ok(&["copy"], f.gate()));
+            f.free(&format!("{KEY}=gate"), build());
+            (KEY, tree)
+        };
+        f.disconnect();
+        f.err(&["remove", key, "--salvage"], Value::Null, "not-clean");
+        assert!(tree.join("src/README").is_file());
+        fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+        let gone = f.ok(&["remove", key, "--salvage"], Value::Null);
+        assert!(gone["salvage"].is_null() && !tree.exists());
+    }
 }
 
 #[test]

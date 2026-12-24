@@ -4280,7 +4280,7 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("theirs"), "x").unwrap();
     let journal = serde_json::json!({"result":{"key":p.key,"salvage":null},"old":null,"life":7,
-        "disposal":"delete"});
+        "unknown":false,"saved":[],"disposal":"delete"});
     publish(&p.journal_path(&p.retired()), &journal).unwrap();
     let why = TreeError::Remove {
         path: left,
@@ -4299,32 +4299,53 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
 #[test]
 fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
     use crate::place::{Place, publish};
-    use serde_json::json;
-    let whole = |key: &str| json!({"result":{"key":key,"salvage":null},"old":null,"life":8,"disposal":"delete"});
-    let elsewhere = |key: &str| {
-        let mut journal = whole(key);
-        journal["disposal"] = "keep".into();
-        journal["kept"] = "elsewhere/kept-x".into();
-        journal
+    use serde_json::{Value, json};
+    let key = "build-1=demo=12";
+    let whole = json!({"result":{"key":key,"salvage":null},"old":null,"life":8,"unknown":false,
+        "saved":[],"disposal":"delete"});
+    // Each names a kept directory of tree's own, and one part that does not fit.
+    let keep = |e: &Env, salvage: Value, life: Value| {
+        let kept = json!(e.root.join("work/salvage/kept-x"));
+        json!({"result":{"key":key,"salvage":salvage},"old":null,"life":life,"unknown":false,
+            "saved":[kept],"kept":kept,"disposal":"keep"})
     };
-    let damaged = [
-        None,
-        Some(json!({"result":{"key":"build-1=demo=12"}})),
-        Some(elsewhere("build-1=demo=12")),
+    type Damage<'a> = &'a dyn Fn(&Env) -> Option<Value>;
+    let damaged: [Damage; 7] = [
+        &|_| None,
+        &|_| Some(json!({"result":{"key":key}})),
+        &|_| {
+            let mut journal = whole.clone();
+            journal["disposal"] = "keep".into();
+            journal["kept"] = "elsewhere/kept-x".into();
+            Some(journal)
+        },
+        &|_| {
+            // The patch that it names is not there.
+            let mut journal = whole.clone();
+            journal["result"]["salvage"] = "missing.patch".into();
+            journal["saved"] = json!(["missing.patch"]);
+            Some(journal)
+        },
+        &|e| Some(keep(e, Value::Null, 8.into())),
+        &|e| Some(keep(e, "elsewhere".into(), 8.into())),
+        &|e| {
+            let kept = json!(e.root.join("work/salvage/kept-x"));
+            Some(keep(e, kept, Value::Null))
+        },
     ];
     for journal in damaged {
         let e = env();
         let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
         std::fs::create_dir_all(p.dir.join("src")).unwrap();
         std::fs::write(p.dir.join("src/draft"), "draft").unwrap();
-        let mut earlier = whole(&p.key);
+        let mut earlier = whole.clone();
         earlier["life"] = 7.into();
         publish(&p.mark(), &earlier).unwrap();
         publish(&p.root.join("life.json"), &json!({"life":8})).unwrap();
-        e.trees.commit_removal(&p, &whole(&p.key)).unwrap();
+        e.trees.commit_removal(&p, &whole).unwrap();
         let path = p.journal_path(&p.retired());
-        match &journal {
-            Some(journal) => publish(&path, journal).unwrap(),
+        match journal(&e) {
+            Some(journal) => publish(&path, &journal).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
         }
         assert!(e.trees.remove_place(&p.key, false).is_err());
@@ -4337,32 +4358,105 @@ fn a_retired_place_goes_only_by_the_word_of_its_own_journal() {
     }
 }
 
+/// hgl-ai#4780: a removal that stopped under an earlier version saved work that may be
+/// nowhere else. The operator gets it with the rest, and a reopening waits for both.
+#[test]
+fn an_earlier_versions_removal_keeps_its_patch() {
+    use crate::place::{Place, publish};
+    let e = env();
+    let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
+    std::fs::create_dir_all(p.retired().join("demo#12/src")).unwrap();
+    std::fs::write(p.retired().join("demo#12/src/rest"), "rest").unwrap();
+    let patch = e.root.join("work/salvage/task-demo-12.patch");
+    std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    std::fs::write(&patch, "staged").unwrap();
+    let journal =
+        serde_json::json!({"result":{"key":p.key,"salvage":patch},"old":null,"life":8,"opened":[]});
+    publish(&p.journal_path(&p.retired()), &journal).unwrap();
+    assert!(e.trees.remove_place(&p.key, false).is_err());
+    let done = e.trees.remove_place(&p.key, true).unwrap();
+    assert_eq!(done["salvage"], serde_json::json!(patch));
+    let kept = PathBuf::from(done["kept"].as_str().unwrap());
+    assert!(kept.join("demo#12/src/rest").is_file());
+    assert_eq!(p.life().unwrap().life, 8);
+    for (n, saved) in [&patch, &kept].into_iter().enumerate() {
+        let why = e.trees.reopen(&p.key, "again").unwrap_err().to_string();
+        let name = saved.file_name().unwrap().to_str().unwrap();
+        assert!(why.contains(name), "{why}");
+        std::fs::rename(saved, e.root.join(format!("dealt-with-{n}"))).unwrap();
+    }
+    e.trees.reopen(&p.key, "again").unwrap();
+}
+
+/// hgl-ai#4780: a gate tree that neither goes nor moves holds the move of its place. It
+/// never lands in `salvage/`.
+#[test]
+fn a_gate_tree_that_cannot_be_separated_holds_the_move() {
+    use crate::place::{Place, publish};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
+    let retired = p.retired();
+    for tree in ["demo#12", "demo#12-gate"] {
+        std::fs::create_dir_all(retired.join(tree).join("src")).unwrap();
+        std::fs::write(retired.join(tree).join("src/draft"), "draft").unwrap();
+    }
+    let kept = e.root.join("work/salvage/kept-x");
+    std::fs::create_dir_all(&kept).unwrap();
+    let journal = json!({"result":{"key":p.key,"salvage":kept},"old":null,"life":8,"unknown":false,
+        "saved":[kept],"kept":kept,"disposal":"keep","why":"test"});
+    publish(&p.journal_path(&retired), &journal).unwrap();
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&retired, mode).unwrap();
+    };
+    mode(0o500);
+    let stopped = e.trees.finish_place(&p);
+    mode(0o700);
+    assert!(stopped.is_err());
+    assert!(retired.join("demo#12/src/draft").is_file());
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
+    e.trees.finish_place(&p).unwrap();
+    assert!(kept.join("demo#12/src/draft").is_file());
+    assert!(!kept.join("demo#12-gate").exists() && !retired.exists());
+}
+
 /// hgl-ai#4780: the operator's command for a tree of v2 ends a removal that stopped behind
 /// its salvage, and still names that.
 #[test]
 fn a_legacy_removal_that_stops_at_each_retry_is_ended() {
-    let e = env();
-    let (_w1, _src1, src2, branch) = two_trees(&e, 92);
-    std::fs::write(src2.join("dirty.txt"), "unsaved\n").unwrap();
-    let lock = e
-        .root
-        .join(format!("work/clones/demo/refs/heads/{branch}@w2.lock"));
-    std::fs::write(&lock, "").unwrap();
-    let remove = || e.trees.legacy_remove("w2", "demo", "92", false);
-    let dir = e.root.join("work/w2/demo-92");
-    let Err(TreeError::Stalled(_, way)) = remove() else {
-        panic!("a locked branch ends no first attempt");
-    };
-    assert!(way.contains("The same command again"), "{way}");
-    assert!(dir.join(REMOVING_FILE).is_file());
-    let gone = remove().unwrap();
-    assert!(!dir.exists());
-    let patch = std::fs::read_to_string(gone["salvage"].as_str().unwrap()).unwrap();
-    assert!(patch.contains("unsaved"), "{patch}");
-    std::fs::remove_file(&lock).unwrap();
-    let made = e
-        .trees
-        .create(&seat("w2"), &task(92), &implement("Paths"))
-        .unwrap();
-    assert!(!made.reused);
+    // The deletion of the tree can take its record first, or stop only when all is gone.
+    for lost in ["nothing", "record", "tree"] {
+        let e = env();
+        let (_w1, _src1, src2, branch) = two_trees(&e, 92);
+        std::fs::write(src2.join("dirty.txt"), "unsaved\n").unwrap();
+        let lock = e
+            .root
+            .join(format!("work/clones/demo/refs/heads/{branch}@w2.lock"));
+        std::fs::write(&lock, "").unwrap();
+        let remove = || e.trees.legacy_remove("w2", "demo", "92", false);
+        let dir = e.root.join("work/w2/demo-92");
+        let Err(TreeError::Stalled(_, way)) = remove() else {
+            panic!("a locked branch ends no first attempt");
+        };
+        assert!(way.contains("The same command again"), "{way}");
+        match lost {
+            "record" => std::fs::remove_file(dir.join(REMOVING_FILE)).unwrap(),
+            "tree" => std::fs::remove_dir_all(&dir).unwrap(),
+            _ => assert!(dir.join(REMOVING_FILE).is_file()),
+        }
+        let gone = remove().unwrap();
+        assert!(!dir.exists(), "{lost}");
+        assert_eq!(gone["branch"], branch.as_str(), "{lost}");
+        let patch = std::fs::read_to_string(gone["salvage"].as_str().unwrap()).unwrap();
+        assert!(patch.contains("unsaved"), "{patch}");
+        assert!(matches!(remove(), Err(TreeError::Refused("gone", _))));
+        std::fs::remove_file(&lock).unwrap();
+        let made = e
+            .trees
+            .create(&seat("w2"), &task(92), &implement("Paths"))
+            .unwrap();
+        assert!(!made.reused);
+    }
 }

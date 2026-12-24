@@ -276,6 +276,8 @@ impl Trees {
                 }
                 self.remove_dir(&dir)?;
             }
+            // An earlier removal's note says nothing of the tree that is made now.
+            keep::forget_salvage(&dir);
             self.git.run(&clone, ["worktree", "prune"])?;
             for sub in ["tmp", "build"] {
                 mkdir(&dir.join(sub))?;
@@ -983,8 +985,15 @@ impl Trees {
         let dir = dir.to_path_buf();
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
-        let resumed = !record.is_file() && removing.is_file();
-        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
+        let noted = (!record.is_file())
+            .then(|| keep::saved_legacy(&dir))
+            .flatten();
+        let resumed = !record.is_file() && (removing.is_file() || noted.is_some());
+        let (saved, known) = noted.unwrap_or_default();
+        let file = read_task(&dir)
+            .or_else(|_| read_task_file(&removing))
+            .ok()
+            .or(known);
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -992,7 +1001,7 @@ impl Trees {
             .clone_dir(&task.repo)
             .ok()
             .filter(|c| c.join("HEAD").is_file());
-        let mut salvage = resumed.then(|| keep::salvaged_before(&dir)).flatten();
+        let mut salvage = saved;
         let checkout = src.join(".git").exists();
         // The recorded local branch goes with the tree unless another live tree has it now
         // (checked out, or named in its `task.json`): it took it over after an interrupted
@@ -1059,8 +1068,11 @@ impl Trees {
         // whole.
         if record.is_file() {
             // A retry can no longer make the salvage, but still names it.
-            keep::note_salvage(&dir, salvage.as_deref())?;
-            std::fs::rename(&record, &removing).map_err(|e| TreeError::io(&removing, e))?;
+            keep::note_salvage(&dir, salvage.as_deref(), file.as_ref())?;
+            std::fs::rename(&record, &removing).map_err(|e| {
+                keep::forget_salvage(&dir);
+                TreeError::io(&removing, e)
+            })?;
         }
         if checkout && let Some(clone) = &clone {
             let args: [&std::ffi::OsStr; 4] = [

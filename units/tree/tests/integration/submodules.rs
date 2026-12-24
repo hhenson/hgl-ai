@@ -1019,6 +1019,12 @@ fn the_operator_gets_past_work_in_a_submodule() {
     // A Git that was killed left it. No checkout may lead back to the place for that.
     let module = f.git.run(&core, ["rev-parse", "--absolute-git-dir"]);
     let module = PathBuf::from(module.unwrap().trim());
+    // Another file may name the checkout as well.
+    let names = format!("[core]\n\tworktree = {}\n", core.display());
+    fs::write(module.join("extra"), names).unwrap();
+    f.git
+        .run(&core, ["config", "include.path", "extra"])
+        .unwrap();
     fs::write(module.join("config.lock"), "").unwrap();
     let why = w.error(&["remove", KEY], Value::Null, "tree");
     assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
@@ -1034,6 +1040,9 @@ fn the_operator_gets_past_work_in_a_submodule() {
     };
     assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
     assert!(status(CORE).contains("M  README"));
+    let named = ["config", "--includes", "--get", "core.worktree"];
+    let named = f.git.output(&kept.join(CORE), named).unwrap();
+    assert_eq!(named.code, Some(1), "{}", named.stdout);
     assert!(status(DEEP).contains("?? draft"));
 
     let mut next = again();

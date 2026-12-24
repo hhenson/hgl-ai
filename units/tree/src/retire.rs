@@ -54,7 +54,9 @@ impl Trees {
         if !real_dir(&p.root)? {
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
-                publish(&p.mark(), &json!({"key":key}))?;
+                // With the number of a life left behind, the mark was lost.
+                let lost = p.numbered().symlink_metadata().is_ok();
+                publish(&p.mark(), &json!({"key":key,"life":0,"unknown":lost}))?;
             } else if salvage && p.task.is_some() && p.life().is_err() {
                 return self.renew_mark(p);
             }
@@ -65,13 +67,14 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
-        let journal = match self.survey(p, &clone, salvage) {
+        let surveyed = self.survey(p, &clone, salvage);
+        if salvage {
+            // Whatever the survey needed: without the forge the caller asks again.
+            self.forge_answers(p)?;
+        }
+        let journal = match surveyed {
             Ok(journal) => journal,
-            Err(why) if salvage => {
-                // Without the forge nothing is known of the work: the caller asks again.
-                self.forge_answers(p)?;
-                return self.keep_place(p, &clone, &why);
-            }
+            Err(why) if salvage => return self.keep_place(p, &clone, &why),
             Err(why) => return Err(why),
         };
         self.commit_removal(p, &journal)?;
@@ -240,7 +243,8 @@ impl Trees {
             "deregistered":false,"marked":p.task.is_some()});
         Ok(
             json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,
-            "opened":life.opened,"disposal":"delete"}),
+            "opened":life.opened,"disposal":"delete",
+            "saved":saved.iter().collect::<Vec<_>>()}),
         )
     }
 
@@ -277,25 +281,40 @@ impl Trees {
         let journal: Value =
             serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
                 .map_err(|_| invalid("invalid removal journal"))?;
-        let result = &journal["result"];
-        if result["key"] != p.key {
+        if journal["result"]["key"] != p.key {
             return Err(invalid("removal journal names another place"));
         }
-        // Only its own word deletes the place: where the work is, and that the rest may go.
-        let saved = result
-            .get("salvage")
-            .is_some_and(|saved| saved.is_null() || saved.is_string());
-        let told = match (journal["disposal"].as_str(), journal["kept"].as_str()) {
-            (Some("delete"), None) => true,
-            (Some("keep"), Some(kept)) => self.is_kept(Path::new(kept)),
-            _ => false,
-        };
-        if !saved || !told || journal["superseded"] == true {
+        if journal["superseded"] == true || !self.is_whole(p, &journal) {
             return Err(invalid(
                 "the removal journal does not say what becomes of the place",
             ));
         }
         Ok((path, journal))
+    }
+
+    /// Only its own word deletes or moves the place: what becomes of it, where the work is
+    /// and which life ended must agree. What misses a part, as from an earlier version, is
+    /// not believed.
+    fn is_whole(&self, p: &Place, journal: &Value) -> bool {
+        let named = &journal["result"]["salvage"];
+        let Some(saved) = journal["saved"].as_array() else {
+            return false;
+        };
+        let disposed = match (journal["disposal"].as_str(), journal["kept"].as_str()) {
+            // The patch may be the only copy once the place is gone.
+            (Some("delete"), None) => saved
+                .iter()
+                .all(|path| path.as_str().is_some_and(|p| Path::new(p).exists())),
+            (Some("keep"), Some(kept)) => {
+                self.is_kept(Path::new(kept)) && saved.last() == Some(&journal["kept"])
+            }
+            _ => false,
+        };
+        disposed
+            && journal["result"].get("salvage").is_some()
+            && saved.first().unwrap_or(&Value::Null) == named
+            && journal["unknown"].is_boolean()
+            && p.life_agrees(journal)
     }
 
     /// Requires both the place and clone locks.
