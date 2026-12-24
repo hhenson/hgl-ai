@@ -207,38 +207,65 @@ fn a_fifo_in_place_of_the_hook_is_refused_without_a_wait() {
     f.err(&["make"], make(), "tree");
     fs::remove_file(hook(&f)).unwrap();
     f.ok(&["make"], make());
-    // And in place of the log, when the list is removed.
+    // And in place of the log, when the list is removed. A link is refused too.
     let log = shared(&f).join("logs/refs/stash");
     let src = f.root.join("work/.tasks/demo#12/demo#12/src");
     stash_unhooked(&f, &src, "one\n");
+    let moved = f.root.join("log");
+    fs::rename(&log, &moved).unwrap();
+    let made = Command::new("mkfifo").arg(&log).status().unwrap();
+    assert!(made.success());
+    f.err(&["make"], make(), "tree");
     fs::remove_file(&log).unwrap();
-    assert!(Command::new("mkfifo").arg(&log).status().unwrap().success());
+    std::os::unix::fs::symlink(&moved, &log).unwrap();
     f.err(&["make"], make(), "tree");
     assert!(shared(&f).join("refs/stash").exists());
+    fs::remove_file(&log).unwrap();
+    fs::rename(&moved, &log).unwrap();
+    f.ok(&["make"], make());
+    assert_eq!(aside(&f, &src), ["one\n"]);
 }
 
 /// Another Git can store an entry and then the first one again: the tip is as before, and
-/// only the log has the other. The removal itself looks, under Git's lock.
+/// only the log has the other.
 #[test]
-fn removing_the_list_keeps_an_entry_that_only_the_log_has() {
+fn an_entry_that_only_the_log_has_is_kept() {
     let f = Fixture::new();
     let src = dir(&f.ok(&["make"], make())).join("src");
-    stash_unhooked(&f, &src, "one\n");
-    let tip = |src: &Path| {
-        let tip = f.git.run(src, ["rev-parse", "refs/stash"]).unwrap();
+    let tip = || {
+        let tip = f.git.run(&src, ["rev-parse", "refs/stash"]).unwrap();
         tip.trim().to_owned()
     };
-    let one = tip(&src);
+    stash_unhooked(&f, &src, "one\n");
+    let one = tip();
     stash_unhooked(&f, &src, "two\n");
     let again = ["-c", "core.hooksPath=/dev/null", "stash", "store", &one];
     f.git.run(&src, with_identity(&again)).unwrap();
-    assert_eq!(tip(&src), one);
-    // Nothing was read or saved before this.
-    f.git
-        .run(&src, ["update-ref", "-d", "refs/stash", &one])
-        .unwrap();
+    assert_eq!(tip(), one);
+    // A task does not remove the list, whose entries can be of others.
+    assert!(!f.git.output(&src, ["stash", "clear"]).unwrap().ok);
+    assert_eq!(stashed(&f, &src).lines().count(), 3);
+    f.ok(&["make"], other());
     assert_eq!(stashed(&f, &src), "");
     assert_eq!(aside(&f, &src), ["one\n", "two\n"]);
+}
+
+/// A relative setting names a directory in each worktree. Only the first task's has one.
+#[test]
+fn a_relative_hooks_directory_of_another_tree_is_not_switched_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let first = dir(&f.ok(&["make"], make())).join("src");
+    fs::create_dir(first.join(".husky")).unwrap();
+    let hook = ".husky/pre-commit";
+    commit(&f.git, &first, hook, "#!/bin/sh\nexit 0\n", "hook");
+    fs::set_permissions(first.join(hook), fs::Permissions::from_mode(0o755)).unwrap();
+    f.git
+        .run(&first, ["config", "core.hooksPath", ".husky"])
+        .unwrap();
+    f.err(&["make"], other(), "tree");
+    let kept = f.git.run(&first, ["config", "core.hooksPath"]).unwrap();
+    assert_eq!(kept.trim(), ".husky");
 }
 
 #[test]
@@ -246,7 +273,12 @@ fn a_clone_with_another_ref_storage_is_refused() {
     let f = Fixture::new();
     fs::create_dir_all(shared(&f)).unwrap();
     let init = ["init", "--quiet", "--bare", "--ref-format=reftable"];
-    f.git.run(&shared(&f), init).unwrap();
+    let made = f.git.output(&shared(&f), init).unwrap();
+    if made.code == Some(129) && made.stderr.contains("unknown option") {
+        eprintln!("skipped: this Git has no reftable");
+        return;
+    }
+    assert!(made.ok, "{made:?}");
     let (code, refused) = f.call(&["make"], make());
     assert_eq!((code, &refused["code"]), (1, &json!("tree")));
     let why = refused["error"].as_str().unwrap();

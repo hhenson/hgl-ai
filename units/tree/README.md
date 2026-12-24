@@ -34,13 +34,15 @@ entry gets a ref of its own first, `refs/hgl-ai/stash/<commit>`, since an
 autostash can hold an edit that is no longer in the checkout. Git prints the
 commit, and `git stash apply COMMIT` takes it. Entries already in the shared
 list, from before the hook or of a Git without hooks, as **roles** runs it, are
-set aside under such refs too. While one cannot be, no tree is given out.
+set aside under such refs too. While one cannot be, no tree is given out. The
+hook also refuses to remove that list, as `git stash clear` does.
 Nothing deletes these refs. A submodule's stash is its tree's own.
 
 The clone's own `core.hooksPath` names its `hooks` directory, so that no other
 setting switches the hook off. `make` and `copy` refuse with the error `tree`,
 and change nothing of it, where the guard would not hold or would cost another
-hook: a `core.hooksPath` that tree's Git reads and whose directory has a hook, a
+hook: a `core.hooksPath` that tree's Git reads and whose directory has a hook
+(a relative one is looked up in every worktree of the clone), a
 worktree setting that goes before the clone's, another `reference-transaction`
 hook in the clone, a file system without execution, or refs that are not stored
 as `files`. A setting whose directory has no hook is overridden.

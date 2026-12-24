@@ -4,7 +4,7 @@
 //! first gets a ref of its own.
 use super::*;
 use crate::place::real_dir;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 const STASH: &str = "refs/stash";
@@ -22,15 +22,8 @@ while read -r _ new name; do
     case $new in
     *[!0]*) ;;
     *)
-        # A removal. Git holds the lock of the ref here, so the log cannot change: each
-        # entry gets its ref before the log goes, or nothing goes.
-        log=$(git rev-parse --git-path logs/refs/stash) || exit 1
-        [ -e "$log" ] || continue
-        [ -f "$log" ] || exit 1
-        while read -r _ oid _ || [ -n "$oid" ]; do
-            git update-ref "refs/hgl-ai/stash/$oid" "$oid" </dev/null || exit 1
-        done <"$log" || exit 1
-        continue
+        echo "hgl-ai: the shared stash list is not removed: it can hold entries of other tasks. The next tree make sets them aside." >&2
+        exit 1
         ;;
     esac
     # Packing the refs writes the value that is there.
@@ -63,7 +56,7 @@ impl Trees {
         install(&hooks, &hook)?;
         self.use_hooks(clone, src, &hooks, &hook)?;
         if has_stash(clone)? {
-            self.set_stash_aside(clone, &hooks)?;
+            self.set_stash_aside(clone)?;
         }
         Ok(())
     }
@@ -92,21 +85,42 @@ impl Trees {
             Err(TreeError::Git { code: Some(1), .. }) => return Ok(()),
             Err(e) => return Err(e),
         };
+        let mut worktrees = Vec::new();
         for path in nul_paths(&set) {
-            // Git takes a relative one from the top of the worktree.
-            let dir = src.join(OsStr::from_bytes(path));
-            if dir != hooks
-                && let Some(name) = first_hook(&dir)?
-            {
-                return Err(refused(format!(
-                    "core.hooksPath names {}, which has the hook {}. A task tree runs only the \
-                     hooks of the shared clone: unset it, or move the hook to the clone",
-                    dir.display(),
-                    name.to_string_lossy()
-                )));
+            let path = Path::new(OsStr::from_bytes(path));
+            // Git takes a relative one from the top of the worktree that it runs in, and the
+            // setting can be for all of them.
+            let dirs = if path.is_absolute() {
+                vec![path.to_owned()]
+            } else {
+                if worktrees.is_empty() {
+                    worktrees = self.worktrees(src)?;
+                }
+                worktrees.iter().map(|top| top.join(path)).collect()
+            };
+            for dir in dirs.iter().filter(|dir| *dir != hooks) {
+                if let Some(name) = first_hook(dir)? {
+                    return Err(refused(format!(
+                        "core.hooksPath names {}, which has the hook {}. A task tree runs only \
+                         the hooks of the shared clone: unset it, or move the hook to the clone",
+                        dir.display(),
+                        name.to_string_lossy()
+                    )));
+                }
             }
         }
         Ok(())
+    }
+
+    /// The top of every worktree of the clone, `src` among them.
+    fn worktrees(&self, src: &Path) -> Result<Vec<PathBuf>> {
+        let args = ["worktree", "list", "--porcelain", "-z"];
+        let listed = self.git.run_bytes_env(src, args, &[])?;
+        Ok(nul_paths(&listed)
+            .filter_map(|line| line.strip_prefix(b"worktree "))
+            .map(|top| PathBuf::from(OsStr::from_bytes(top)))
+            .chain([src.to_owned()])
+            .collect())
     }
 
     /// A `core.hooksPath` elsewhere would switch the hook off, so the clone has its own.
@@ -136,26 +150,41 @@ impl Trees {
         Ok(())
     }
 
-    /// The entries from before the hook, and those of a Git that ran without hooks. The
-    /// hook gives every entry of the log its ref while Git holds the lock for the removal.
-    fn set_stash_aside(&self, clone: &Path, hooks: &Path) -> Result<()> {
+    /// The entries from before the hook, and those of a Git that ran without hooks. Every
+    /// entry of the log gets its ref while Git holds the lock for the removal of the list.
+    fn set_stash_aside(&self, clone: &Path) -> Result<()> {
         let tip = self.rev(clone, STASH)?;
-        // A list without a log has this one entry.
-        self.git
-            .run(clone, ["update-ref", &format!("{ASIDE}/{tip}"), &tip])?;
-        // Named here too: the removal must not run without the hook.
-        let mut own = std::ffi::OsString::from("core.hooksPath=");
-        own.push(hooks);
-        let args: [&OsStr; 6] = [
-            "-c".as_ref(),
-            &own,
-            "update-ref".as_ref(),
-            "-d".as_ref(),
-            STASH.as_ref(),
-            tip.as_ref(),
-        ];
-        self.git.run(clone, args).map(drop)
+        let log = clone.join("logs").join(STASH);
+        self.git.delete_ref_holding(clone, STASH, &tip, || {
+            let mut entries = match open_file(&log)? {
+                Some(file) => logged(file).map_err(|e| TreeError::io(&log, e))?,
+                None => Vec::new(),
+            };
+            // A list without a log has this one entry.
+            entries.push(tip.clone());
+            for oid in &entries {
+                self.git
+                    .run(clone, ["update-ref", &format!("{ASIDE}/{oid}"), oid])?;
+            }
+            Ok(())
+        })
     }
+}
+
+/// The commits of a reflog. An error where it cannot be read to its end as one.
+fn logged(mut log: impl Read) -> std::io::Result<Vec<String>> {
+    let mut text = Vec::new();
+    log.read_to_end(&mut text)?;
+    String::from_utf8_lossy(&text)
+        .lines()
+        .map(|line| {
+            line.split(' ')
+                .nth(1)
+                .filter(|oid| check_head(oid).is_ok())
+                .map(str::to_owned)
+                .ok_or_else(|| std::io::Error::other("not a log of refs"))
+        })
+        .collect()
 }
 
 /// Whether Git would run the hook at `path`: it asks the same. Also false for a file with
@@ -183,30 +212,37 @@ fn first_hook(dir: &Path) -> Result<Option<std::ffi::OsString>> {
     Ok(None)
 }
 
-/// The bytes of a regular file. Never follows a link or waits on a FIFO: the clone lock
-/// is held. `None` where there is no file, also where Git left an empty directory.
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
-    let read = || {
-        let mut file = std::fs::OpenOptions::new()
+/// Open a regular file. Never follows a link or waits on a FIFO: the clone lock is held.
+/// `None` where there is no file, also where Git left an empty directory.
+fn open_file(path: &Path) -> Result<Option<std::fs::File>> {
+    let open = || {
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let meta = file.metadata()?;
-        if meta.is_dir() {
-            return Ok(None);
+        if meta.is_file() {
+            Ok(Some(file))
+        } else if meta.is_dir() {
+            Ok(None)
+        } else {
+            Err(std::io::Error::other("not a regular file"))
         }
-        if !meta.is_file() {
-            return Err(std::io::Error::other("not a regular file"));
-        }
-        let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
-        Ok(Some(text))
     };
-    match read() {
+    match open() {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        read => read.map_err(|e| TreeError::io(path, e)),
+        opened => opened.map_err(|e| TreeError::io(path, e)),
     }
+}
+
+fn read_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_file(path)? else {
+        return Ok(None);
+    };
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)
+        .map_err(|e| TreeError::io(path, e))?;
+    Ok(Some(text))
 }
 
 fn install(hooks: &Path, hook: &Path) -> Result<()> {
@@ -260,4 +296,26 @@ fn has_stash(clone: &Path) -> Result<bool> {
     };
     Ok(read_file(&clone.join(STASH))?.is_some()
         || read_file(&clone.join("packed-refs"))?.is_some_and(packed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk that fails where a line of the log ends.
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read failed"))
+        }
+    }
+
+    #[test]
+    fn a_log_that_is_not_read_to_its_end_is_an_error() {
+        let (old, new) = ("0".repeat(40), "a".repeat(40));
+        let line = format!("{old} {new} t <t@example.invalid> 1 +0000\tone\n");
+        assert_eq!(logged(line.as_bytes()).unwrap(), [new]);
+        assert!(logged(line.as_bytes().chain(Broken)).is_err());
+        assert!(logged(format!("{line}garbage\n").as_bytes()).is_err());
+    }
 }
