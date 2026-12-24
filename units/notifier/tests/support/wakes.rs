@@ -207,8 +207,13 @@ async fn a_restart_between_the_event_and_the_note_sends_one_note() {
     up.stop().await;
     assert!(notes_of(&fleet.bus).is_empty());
     fleet.after(600);
-    let recording = fleet.bus.gate(&format!("put:{}", wake::RECORD));
+    // The first write fixes what the note says, the second records that it is sent.
+    let point = format!("put:{}", wake::RECORD);
+    let (fixing, recording) = (fleet.bus.gate(&point), fleet.bus.gate(&point));
     let up = fleet.start().await;
+    fixing.reached().await;
+    assert!(notes_of(&fleet.bus).is_empty());
+    fixing.open();
     recording.reached().await;
     assert_eq!(notes_of(&fleet.bus).len(), 1);
     up.stop().await;
@@ -217,6 +222,64 @@ async fn a_restart_between_the_event_and_the_note_sends_one_note() {
     let notes = notes_of(&fleet.bus);
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].body.get("more"), None);
+}
+
+/// The unit was down past the end of a gathering: its note goes at the start, before the
+/// event that came meanwhile is read. That one is of the same wake, and names its note.
+#[tokio::test]
+async fn an_event_read_after_its_note_went_joins_that_wake() {
+    let rows = json!([{ "event": BACK, "stage": "beside", "per_day": 10 }]);
+    let fleet = Fleet::waking(rows, 5).await;
+    let mut up = fleet.start().await;
+    fleet.rolled_back("e1", "bridge").await;
+    assert_eq!(handled(&mut up, "e1").await, Handled::Done);
+    up.stop().await;
+    fleet.after(60);
+    fleet.rolled_back("e2", "bridge").await;
+    fleet.after(600);
+    let reading = fleet.bus.gate("create:doc.notifier.item.e2");
+    let mut up = fleet.start().await;
+    reading.reached().await;
+    let notes = fleet.noted(1).await;
+    assert_eq!(notes[0].body.get("more"), None);
+    assert_eq!(fleet.counted("20261218", 1).await, [1, 1, 1]);
+    reading.open();
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    for id in ["e1", "e2"] {
+        let name = format!("doc.notifier.item.{id}");
+        let named = |v: &Value| v["wake"] == notes[0].env.id;
+        fleet.once(&name, named).await;
+    }
+    assert_eq!(fleet.counted("20261218", 1).await, [1, 2, 1]);
+    assert_eq!(notes_of(&fleet.bus).len(), 1);
+}
+
+/// Each row counts the event. One note tells of it, by the first row with room for one.
+#[tokio::test]
+async fn an_event_of_two_rows_counts_for_both_and_sends_one_note() {
+    let rows = json!([
+        { "event": BACK, "stage": "beside", "per_day": 1 },
+        { "event": BACK, "when": { "unit": ["bridge"] }, "stage": "beside", "per_day": 10 },
+    ]);
+    let fleet = Fleet::waking(rows, 0).await;
+    let mut up = fleet.start().await;
+    for (id, second) in [("e1", 0), ("e2", 1)] {
+        fleet.rolled_back(id, "bridge").await;
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        let sent = |v: &Value| {
+            let rows = &v["days"]["20261218"];
+            rows[0]["notes"] == 1 && rows[1]["notes"] == second
+        };
+        fleet.once(wake::RECORD, sent).await;
+    }
+    let record = fleet.once(wake::RECORD, |_| true).await;
+    for row in [0, 1] {
+        let row = &record["days"]["20261218"][row];
+        assert_eq!((&row["wakes"], &row["events"]), (&json!(2), &json!(2)));
+    }
+    let notes = notes_of(&fleet.bus);
+    let woke: Vec<_> = notes.iter().map(|n| &n.body["event"]["id"]).collect();
+    assert_eq!(woke, ["e1", "e2"]);
 }
 
 /// The deputy's answer to a wake is an event too.

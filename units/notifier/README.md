@@ -71,9 +71,11 @@ gets it as if there were no `wakes`.
   builder's fault, the message of an override or the repository; else the event itself.
 - **The day** is that of a wake's first event, in UTC, also for the limit. Past the limit the
   count goes on.
-- An event sends one note at most, by the first `beside` row that it matches. What the
-  deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
+- Each row that an event matches counts it. One note at most tells of it, by the first
+  `beside` row with room for one. What the deputy itself sends wakes nothing. With no `deputy` in the rules no note is sent.
 - The item of each event of a wake gets the note's id as `wake`.
+- An event that is read after its wake's note went, as after a restart, is counted in that
+  wake and its item names the note. The note's `more` does not have it.
 - `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
   restart loses and repeats nothing. A process killed after a note and before its record
   sends the note again under its id, which the hub stores once within its duplicate window.

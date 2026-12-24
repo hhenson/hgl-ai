@@ -122,6 +122,19 @@ struct Woke {
     link: String,
 }
 
+/// Where the note of a wake is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Post {
+    /// It has none: it is counted only.
+    None,
+    /// It is sent once the time is over.
+    Waits,
+    /// What it says is fixed, and it may be out.
+    Sending,
+    Sent,
+}
+
 /// One wake: the first event of a subject, and those that came within the time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Gathering {
@@ -129,7 +142,7 @@ struct Gathering {
     stage: Stage,
     subject: String,
     first: Woke,
-    /// How many more events it has.
+    /// How many more events its note tells of.
     more: u64,
     #[serde(with = "compact")]
     at: Time,
@@ -137,9 +150,8 @@ struct Gathering {
     until: Time,
     /// The id of its note, fixed before it is sent: sent again, it is the same note.
     note: String,
-    /// The note is still to be sent.
-    waits: bool,
-    /// The items that the owner has of its events.
+    post: Post,
+    /// The items of its events that are still to name the note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     items: Vec<String>,
 }
@@ -213,53 +225,68 @@ impl Record {
         let over = self.seen.len().saturating_sub(KEPT);
         self.seen.drain(..over);
         // The events come in their order, so nothing more joins one whose time is over.
-        self.open.retain(|g| g.waits || event.at < g.until);
+        self.open.retain(|g| {
+            let ended = matches!(g.post, Post::None | Post::Sent) && g.items.is_empty();
+            !ended || event.at < g.until
+        });
         let oldest = day(event.at - keep);
         self.days.retain(|day, _| *day >= oldest);
-        let mut noted = false;
-        for WakeRow {
-            row,
-            stage,
-            per_day,
-        } in rows
-        {
-            // One event is one note at most, that of the first row.
-            if *stage == Stage::Beside && std::mem::replace(&mut noted, true) {
-                continue;
-            }
-            let of_row = |g: &Gathering| g.row == *row && g.stage == *stage;
-            let joins = self.open.iter_mut().find(|g| {
-                of_row(g) && g.subject == event.subject && g.at <= event.at && event.at < g.until
-            });
-            if let Some(g) = joins {
-                g.more += 1;
-                if event.item && g.waits && g.items.len() < KEPT {
-                    g.items.push(event.woke.id.clone());
+        let joins = |r: &&WakeRow| {
+            self.open.iter().position(|g| {
+                g.row == r.row
+                    && g.stage == r.stage
+                    && g.subject == event.subject
+                    && g.at <= event.at
+                    && event.at < g.until
+            })
+        };
+        let joins: Vec<Option<usize>> = rows.iter().map(joins).collect();
+        // Each row counts the event, and one note at most tells of it: one that is there
+        // already, or else that of the first row with room for one.
+        let noted = |i: &usize| self.open[*i].post != Post::None;
+        let mut free = wakes.deputy.is_some() && !joins.iter().flatten().any(noted);
+        let mut told = false;
+        for (r, joined) in rows.iter().zip(joins) {
+            if let Some(i) = joined {
+                let g = &mut self.open[i];
+                if g.post != Post::None && !told {
+                    told = true;
+                    // One that comes after the note is fixed is not in its number.
+                    if g.post == Post::Waits {
+                        g.more += 1;
+                    }
+                    if event.item && g.items.len() < KEPT {
+                        g.items.push(event.woke.id.clone());
+                    }
                 }
-                let day = day(g.at);
-                self.row_mut(day, row, *stage).events += 1;
+                let of = day(g.at);
+                self.row_mut(of, &r.row, r.stage).events += 1;
                 continue;
             }
             let today = day(event.at);
-            let waiting = self.open.iter();
-            let waiting = waiting.filter(|g| of_row(g) && g.waits && day(g.at) == today);
-            let waiting = waiting.count() as u64;
-            let counted = self.row_mut(today, row, *stage);
+            let due = |g: &&Gathering| {
+                g.row == r.row
+                    && g.stage == r.stage
+                    && matches!(g.post, Post::Waits | Post::Sending)
+                    && day(g.at) == today
+            };
+            let due = self.open.iter().filter(due).count() as u64;
+            let counted = self.row_mut(today, &r.row, r.stage);
             counted.wakes += 1;
             counted.events += 1;
-            let waits = *stage == Stage::Beside
-                && wakes.deputy.is_some()
-                && counted.notes + waiting < *per_day;
+            let room = counted.notes + due < r.per_day;
+            let waits = free && r.stage == Stage::Beside && room;
+            free &= !waits;
             self.open.push(Gathering {
-                row: row.clone(),
-                stage: *stage,
+                row: r.row.clone(),
+                stage: r.stage,
                 subject: event.subject.clone(),
                 first: event.woke.clone(),
                 more: 0,
                 at: event.at,
                 until: event.at + Duration::minutes(wakes.gather as i64),
                 note: new_id(),
-                waits,
+                post: if waits { Post::Waits } else { Post::None },
                 items: if event.item && waits {
                     vec![event.woke.id.clone()]
                 } else {
@@ -385,23 +412,57 @@ impl Waker {
         }
     }
 
-    /// Send what is due, and say when the next is.
+    /// Send what is due, let the items name their notes, and say when the next is due.
     async fn pass(&self) -> hub::Result<Option<Time>> {
-        let (record, _) = load(self.hub.as_ref()).await?;
-        let now = self.hub.clock().now();
-        let (due, later): (Vec<_>, Vec<_>) = record
-            .open
-            .into_iter()
-            .filter(|g| g.waits)
-            .partition(|g| g.until <= now);
-        for gathering in &due {
-            self.send(gathering).await?;
+        let hub = self.hub.as_ref();
+        let (record, _) = load(hub).await?;
+        let now = hub.clock().now();
+        for g in &record.open {
+            if g.post == Post::Sending || (g.post == Post::Waits && g.until <= now) {
+                self.send(&g.note).await?;
+            }
         }
-        Ok(later.iter().map(|g| g.until).min())
+        // Read again: also an event that joined a wake after its note went.
+        let (record, _) = load(hub).await?;
+        for g in &record.open {
+            if g.post == Post::Sent && !g.items.is_empty() {
+                for id in &g.items {
+                    mark(hub, id, &g.note).await?;
+                }
+                change(hub, |record| {
+                    let mut open = record.open.iter_mut();
+                    let Some(o) = open.find(|o| o.note == g.note) else {
+                        return false;
+                    };
+                    o.items.retain(|id| !g.items.contains(id));
+                    true
+                })
+                .await?;
+            }
+        }
+        let waits = record.open.iter().filter(|g| g.post == Post::Waits);
+        Ok(waits.map(|g| g.until).min())
     }
 
-    async fn send(&self, g: &Gathering) -> hub::Result<()> {
+    /// Fix what the note `id` says, send it, and record that.
+    async fn send(&self, id: &str) -> hub::Result<()> {
         let hub = self.hub.as_ref();
+        let mut fixed = None;
+        change(hub, |record| {
+            let g = record.open.iter_mut().find(|g| g.note == id);
+            let Some(g) = g.filter(|g| matches!(g.post, Post::Waits | Post::Sending)) else {
+                fixed = None;
+                return false;
+            };
+            let first = g.post == Post::Waits;
+            g.post = Post::Sending;
+            fixed = Some(g.clone());
+            first
+        })
+        .await?;
+        let Some(g) = fixed else {
+            return Ok(());
+        };
         let rules = hub.doc_get(RULES).await?;
         let sent = match rules.and_then(|r| deputy(&r.value)) {
             None => false,
@@ -410,32 +471,29 @@ impl Waker {
                 if g.more > 0 {
                     body["more"] = json!(g.more);
                 }
-                let note = Draft::new("note.wake", body).id(&g.note);
+                let note = Draft::new("note.wake", body).id(id);
                 match hub.send_note_to(&Seat::Control { name }, note).await {
                     Ok(_) => true,
                     // It would be refused again. A lost note is no loss.
                     Err(e @ (HubError::Denied { .. } | HubError::Invalid(_))) => {
-                        tracing::error!(note = g.note, "a wake is not sent: {e}");
+                        tracing::error!(note = id, "a wake is not sent: {e}");
                         false
                     }
                     Err(e) => return Err(e),
                 }
             }
         };
-        if sent {
-            for id in &g.items {
-                mark(hub, id, &g.note).await?;
-            }
-        }
         change(hub, |record| {
             let mut open = record.open.iter_mut();
-            let Some(open) = open.find(|o| o.note == g.note && o.waits) else {
+            let Some(o) = open.find(|o| o.note == id && o.post == Post::Sending) else {
                 return false;
             };
-            open.waits = false;
-            open.items.clear();
             if sent {
+                o.post = Post::Sent;
                 record.row_mut(day(g.at), &g.row, g.stage).notes += 1;
+            } else {
+                o.post = Post::None;
+                o.items.clear();
             }
             true
         })
