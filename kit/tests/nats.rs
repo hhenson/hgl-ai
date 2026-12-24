@@ -1577,6 +1577,119 @@ async fn a_reader_whose_consumer_the_hub_dropped_reads_on() {
     let r2 = hub.doc_update(name, json!(2), r1).await.unwrap();
     assert_eq!(w.next().await.unwrap().unwrap().revision, r1);
     assert_eq!(w.next().await.unwrap().unwrap().revision, r2);
+
+    // So does a watch of a prefix, over a bucket never written, one with documents of other
+    // prefixes only, and one with a document of its own (hgl-ai#4669).
+    let hub = f.connect("shelf").await;
+    for (n, there) in ["", "doc.shelf.other.a", "doc.shelf.p2.old"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut expected = Vec::new();
+        if !there.is_empty() {
+            let r = hub.doc_create(there, json!(0)).await.unwrap();
+            if there.starts_with(&format!("doc.shelf.p{n}.")) {
+                expected.push((there.to_owned(), r));
+            }
+        }
+        let mut w = hub
+            .doc_watch_all(&format!("doc.shelf.p{n}."))
+            .await
+            .unwrap();
+        drop_consumers("KV_doc_shelf").await;
+        let name = format!("doc.shelf.p{n}.a");
+        let r1 = hub.doc_create(&name, json!(1)).await.unwrap();
+        let r2 = hub.doc_update(&name, json!(2), r1).await.unwrap();
+        expected.extend([(name.clone(), r1), (name, r2)]);
+        for want in expected {
+            let got = w.next().await.unwrap().unwrap();
+            assert_eq!((got.name, got.revision), want, "p{n}");
+        }
+    }
+}
+
+/// Its way answers not yet, until the request `req.aside.release`.
+#[derive(Clone, Default)]
+struct Waits(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Waits {
+    async fn request(&self, _: &hgl_ai_kit::Ctx, _: &Message) -> Reply {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Reply::done()
+    }
+
+    async fn way_or_later(
+        &self,
+        _: &hgl_ai_kit::Ctx,
+        _: &Message,
+        _: &hgl_ai_kit::Override,
+    ) -> Option<hgl_ai_kit::WayOutcome> {
+        let released = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        released.then(|| hgl_ai_kit::WayOutcome::Done(Default::default()))
+    }
+}
+
+/// PC-22, PC-10: more ways that answer not yet than JetStream's default cap on pending
+/// deliveries (1000) keep no later request from the unit, also after a restart, and on a
+/// consumer that an earlier version made with that cap (hgl-ai#4669).
+#[tokio::test]
+async fn ways_that_answer_not_yet_leave_the_requests_after_them_a_way_in() {
+    const MANY: usize = 1001;
+    let f = Nats::start().await;
+    let stream = f.hub.admin().get_stream("REQ").await.unwrap();
+    let old = async_nats::jetstream::consumer::pull::Config {
+        durable_name: Some("req_aside".into()),
+        description: Some("the requests of aside".into()),
+        filter_subject: "req.aside.>".into(),
+        ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+        ack_wait: std::time::Duration::from_secs(300),
+        max_deliver: -1,
+        ..Default::default()
+    };
+    stream.create_consumer(old).await.unwrap();
+    let cap = async || {
+        let info = stream.consumer_info("req_aside").await.unwrap();
+        (info.config.max_ack_pending, info.num_ack_pending)
+    };
+    assert_eq!(cap().await, (1000, 0));
+    let send = async |name: &str, id: String, body: serde_json::Value| {
+        let request = json!({
+            "env": { "id": id, "kind": format!("req.aside.{name}"), "v": 1,
+                     "time": "20261218T000000Z", "sender": "asker" },
+            "body": body,
+        });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        f.inject(&format!("req.aside.{name}"), bytes).await;
+    };
+    let ways = (0..MANY).map(|n| {
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        send("override", format!("w{n}"), body)
+    });
+    futures::future::join_all(ways).await;
+    let unit = Waits::default();
+    let start = async || {
+        hgl_ai_kit::Service::new("aside", "v1", f.connect("aside").await)
+            .boot(f.clock.now(), None)
+            .ways(&["loosen"])
+            // On the hub's own clock: none comes again in this test.
+            .retry(chrono::Duration::hours(1))
+            .start(unit.clone())
+            .await
+            .unwrap()
+    };
+    let mut service = start().await;
+    service.wait(|s| s.deferred.len() == MANY).await;
+    send("health", "h1".into(), json!({})).await;
+    service.wait(|s| s.answered == ["h1"]).await;
+    service.stop().await.unwrap();
+    assert_eq!(cap().await, (-1, MANY));
+    let mut service = start().await;
+    send("health", "h2".into(), json!({})).await;
+    send("release", "r1".into(), json!({})).await;
+    service.wait(|s| s.answered == ["h2", "r1"]).await;
+    assert!(unit.0.load(std::sync::atomic::Ordering::SeqCst));
+    service.stop().await.unwrap();
 }
 
 /// What the hub in memory refuses or keeps open, on NATS: no key is at revision 0, a
