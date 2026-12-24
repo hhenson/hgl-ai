@@ -107,7 +107,7 @@ impl Draft {
 /// separate from audit commands. Ignore the rest of the vendor file.
 #[derive(serde::Deserialize)]
 pub struct Capture {
-    summary: Option<String>,
+    pub summary: Option<String>,
     #[serde(default)]
     actions: Vec<Value>,
     #[serde(default)]

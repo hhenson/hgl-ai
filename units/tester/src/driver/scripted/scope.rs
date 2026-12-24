@@ -334,3 +334,32 @@ fn a_plan_that_is_not_the_steps_of_this_host_one_for_one_is_not_run() {
         assert!(reason.contains(why), "{reason}");
     }
 }
+
+/// hgl-ai#3206: the state that a step gets follows the dependencies of the run, not those
+/// of the recipe. Without `b` nothing makes `c` wait for `a`.
+#[test]
+fn a_step_builds_on_the_steps_that_the_run_makes_it_wait_for() {
+    let after = |needs: &[&str], only: Option<&[&str]>, without: Option<&str>| {
+        let mut build = Build::new(&[("a", &[]), ("b", &["step:a"]), ("c", needs)]);
+        build.opts.only = only.map(|o| o.iter().map(|s| (*s).to_owned()).collect());
+        build.opts.without = without.map(Into::into);
+        let seen = std::sync::Mutex::new(None);
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name == "c" {
+                *seen.lock().unwrap() = Some(step.after.clone());
+            }
+            pass()
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        seen.into_inner().unwrap().expect("c ran")
+    };
+    let through = &["step:b"][..];
+    assert_eq!(after(through, None, None), ["a", "b"]);
+    assert!(after(through, Some(&["a", "c"]), None).is_empty());
+    assert_eq!(after(through, Some(&["b", "c"]), None), ["b"]);
+    // An omitted step passes its prerequisites on, and `c` waits for them.
+    assert_eq!(after(through, None, Some("b")), ["a"]);
+    let both = &["step:a", "step:b"][..];
+    assert_eq!(after(both, Some(&["a", "c"]), None), ["a"]);
+}
