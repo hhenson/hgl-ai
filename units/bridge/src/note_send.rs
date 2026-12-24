@@ -1418,8 +1418,6 @@ mod relay_tests {
         for ((mut p, mut handler), example) in cases {
             handler.cfg.binding["runtime"] = json!("codex");
             handler.cfg.binding["host"] = json!(kit::testing::player::PLAYED_HOST);
-            // The seat's turn, and not the command's.
-            handler.job = "20261219T120000Z-host-a-other-8".into();
             let (examples, _) = p.contracts.examples("evt.roles.run.v2").unwrap();
             let file = format!("ok/{example}.json");
             let found = examples.iter().find(|e| e.file.ends_with(&file)).unwrap();

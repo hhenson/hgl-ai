@@ -123,6 +123,7 @@ impl Worker {
             let roots = own.roots();
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
+            let mut stated = 0;
             let times = u64::from(job.opts.times);
             let mut progress = |s: &Summary| {
                 let _ = crate::store::write_status(&job.opts.log_dir, s);
@@ -146,6 +147,11 @@ impl Worker {
                 }
                 changes.extend(running.difference(&now).map(|_| now.first().cloned()));
                 changes.extend(now.difference(&running).map(|v| Some(v.clone())));
+                // Suites that end without a start change the count alone.
+                if changes.is_empty() && left != stated {
+                    changes.push(now.first().cloned());
+                }
+                stated = left;
                 for suite in changes {
                     first = false;
                     // Only an end or a closure stops the program.

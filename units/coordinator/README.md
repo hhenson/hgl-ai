@@ -1277,6 +1277,43 @@ There is no command for it (#3604):
 3. Open the issue again, then the pull request. The task waits until it has
    `ready`, and then gets a worker.
 
+### The review of a change that has landed
+
+The release unit files an issue U for a head that landed without a review and
+sends `req.coordinator.review` (#4638). U gets the ordinary `note.review` about
+the landed pull request, with `main` before the landing as its `base`. The text
+quotes the findings that the request names, by their EVT places, and says when U
+was closed by hand. The rules pick the reviewer, for the class of the task that
+the change was of. No family that wrote the change is picked, also where a stage
+would take one. The rules also exclude, where they say so, a family that signed the
+head off. The writers, the sign-offs and the class come from one read of that
+task's timeline, up to the landing. The class is by the labels of the life that
+landed; without them the strictest review does. A lost turn or sign-off leaves the
+writers unknown.
+
+The landed pull request is never one of U's own, so U ends as any issue does when
+it is closed. In a later life the bind has `again` and `life`.
+
+While the review is out, U gets no author, also by `step assign`. A failed or
+spent turn, an idle reviewer, `coordinator again` and `step review` work as for
+any review. The first receipt for that pull request and head, for any of its
+notes, ends it, and U can then have an author.
+
+A request goes out only under the rules that it was picked by. If they change
+while its bind is open, it is picked again. A bind that is needed no longer is
+settled first: written or void. Its note then never goes out.
+
+| Answer | When |
+| --- | --- |
+| accepted, with the decision's ID | the review is out, now or since before |
+| not yet (`again` true) | U is closed, its last life is not settled or its worker not cleared; a question holds it; it has an author; no reviewer is free; the bridge refused the bind or gave no answer; the forge has not shown U open since the closing that is named, or that closing began no new life (close it and open it again); the task of the change is not proved, or state is behind; the repository is followed |
+| refused (`again` false) | the writers of the change cannot be known: EVT lost an event from before its landing, the turns have a gap, or it merged as the change of no task; it landed at another head; or it is U's own |
+| refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
+
+The row keeps the first answer to each ID, through every life of U. A bind with
+no answer is not yet for its request. It is tried again by itself, and the next
+request then gets the review.
+
 ## Ways out
 
 Each state in which the coordinator refuses, waits or stops, against the card in
