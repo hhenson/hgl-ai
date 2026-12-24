@@ -720,9 +720,14 @@ impl Deployer<'_, '_> {
         self.cancelled().await
     }
 
-    // What `cancel` decided stays, however many rounds the marker takes.
+    // What `cancel` decided stays, however many rounds the marker takes, and also if the
+    // agent is killed at its removal: so the decision is saved first.
     async fn cancelled(&mut self) -> Result<()> {
-        self.record.cancelling = Some(self.flight.id().into());
+        let id = Some(self.flight.id());
+        if self.marker.is_some() && self.record.cancelling.as_deref() != id {
+            self.record.cancelling = id.map(Into::into);
+            self.save().await?;
+        }
         if !self.unmarked() {
             return self.save().await;
         }

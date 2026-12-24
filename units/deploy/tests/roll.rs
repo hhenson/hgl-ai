@@ -554,6 +554,8 @@ struct Fake {
     replaced: bool,
     // For each removal of the marker, if the disk then fails to take it. Later ones work.
     unsynced: Mutex<Vec<bool>>,
+    // The agent is killed right after a removal of the marker.
+    killed: bool,
     // The install gives up halfway.
     halfway: bool,
     // How often the service cannot be put back.
@@ -584,6 +586,7 @@ impl Fake {
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
+            killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
         }
@@ -669,10 +672,13 @@ impl Helper for Fake {
         !self.replaced
     }
     fn unmark(&self, marker: &std::path::Path) -> Result<()> {
-        match std::fs::remove_file(marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        // What an agent does: this helper only adds what goes wrong.
+        let real: hgl_ai_deploy::local::Local = serde_json::from_value(json!({
+            "helper": "none", "stage": "none", "binary": "none",
+            "artifact": "none", "service": true,
+        }))?;
+        real.unmark(marker)?;
+        assert!(!self.killed, "killed once the marker is gone");
         let mut plan = self.unsynced.lock().unwrap();
         anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
         Ok(())

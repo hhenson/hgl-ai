@@ -299,6 +299,37 @@ async fn a_refusal_stays_one_while_the_marker_cannot_go() {
     running.stop().await.unwrap();
 }
 
+/// The marker is gone and the report does not say yet that the order is over. The next
+/// agent ends it as refused, and not as one that was cut off and can be given again.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_stays_one_if_the_agent_is_killed_at_the_removal() {
+    use futures::FutureExt;
+    for there in [false, true] {
+        let (f, running, p, mut local) = own().await;
+        if there {
+            std::fs::write(path(&f), STAMP).unwrap();
+        }
+        (local.refuse, local.killed) = (true, true);
+        let cut = std::panic::AssertUnwindSafe(f.apply(&p, &local));
+        assert!(cut.catch_unwind().await.is_err(), "not killed");
+        assert!(noted(&f).is_none());
+        let id = p.flight.as_ref().unwrap().id();
+        assert_ne!(unit(&f).await["completed"], json!(id));
+
+        (local.refuse, local.killed) = (false, false);
+        f.apply(&p, &local).await.unwrap();
+        let ended = unit(&f).await;
+        assert_eq!(
+            (&ended["state"], &ended["installed"], &ended["completed"]),
+            (&json!("idle"), &json!(OLD), &json!(id))
+        );
+        assert_eq!(ended["reason"], "check refused");
+        assert_eq!(ended["interrupted"], Value::Null);
+        assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+        running.stop().await.unwrap();
+    }
+}
+
 /// The answer to `override end` goes out with the end of the order, also where the disk
 /// fails at any removal of the marker.
 #[tokio::test(start_paused = true)]
