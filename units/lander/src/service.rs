@@ -10,9 +10,10 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Works},
+    journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
+    overrides::Aside,
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -100,6 +101,8 @@ struct Lane {
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
     unproven: BTreeMap<String, String>,
+    /// Why the last attempt let none of this round start.
+    stuck: Option<String>,
     /// Who brought the owner's word for an ask, and its thread.
     words: BTreeMap<String, String>,
     /// The last settings that could be read serve the repository.
@@ -498,15 +501,38 @@ impl Lander {
         ensure!(ov.way == "drop", CLOSED);
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        let aside = match Aside::of(&ov.item)? {
+            Some(named) => {
+                let remotes = self.site.remotes(repo, &s, None).await?;
+                let mut remotes = remotes.context("no Git remotes")?;
+                let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
+                remotes.ws.set_timeout(limit);
+                Some((named, remotes))
+            }
+            None => None,
+        };
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
         // The kit records this answer for good, so give it only once the
         // journal says whether the entry was dropped.
-        let (ask, action) = loop {
+        let (ask, after) = loop {
             let tried = async {
                 let journal = self.journal(&mut slot, repo, &s.figures).await?;
                 let tail = self.hub.stream_state("evt.>").await?;
-                journal.drop_ask(&req.env.id, &json!(ov.item), &tail).await
+                let (by, item) = (&req.env.id, json!(ov.item));
+                if let Some((named, remotes)) = &aside {
+                    let done = journal.set_aside(by, &item, &tail, remotes, named);
+                    return done.await.map(Some);
+                }
+                let dropped = journal.drop_ask(by, &item, &tail).await?;
+                Ok(dropped.map(|(ask, action)| {
+                    // An unsettled push is settled first: landed, or dropped.
+                    let after = match action {
+                        Withdrawal::Removed => Value::Null,
+                        Withdrawal::Reconcile => json!({"dropping":ask.request}),
+                    };
+                    (ask, after)
+                }))
             }
             .await;
             match tried {
@@ -523,14 +549,12 @@ impl Lander {
                 Err(e) => return Err(e),
             }
         };
+        // The mark can have moved.
+        slot.fenced &= aside.is_none();
         r.news.send_modify(|n| *n += 1);
         Ok(Changed {
             before: Some(json!(ask)),
-            // An unsettled push is settled first: landed, or dropped.
-            after: Some(match action {
-                Withdrawal::Removed => Value::Null,
-                Withdrawal::Reconcile => json!({"dropping":ask.request}),
-            }),
+            after: Some(after),
             ..Default::default()
         })
     }
@@ -631,6 +655,7 @@ impl Lander {
             told: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
+            stuck: None,
             words: BTreeMap::new(),
             served: false,
         };
@@ -700,6 +725,7 @@ impl Lander {
             lane.served = true;
         }
         let mut trouble = None;
+        lane.stuck = None;
         let asks = {
             let mut slot = r.slot.lock().await;
             // A changed lease length needs another lease.
@@ -726,8 +752,30 @@ impl Lander {
                     asks.retain(|a| Some(a) != refusing.as_ref());
                     trouble = Some(format!("{e:#}"));
                 }
-                Err(e) => {
+                Err(mut e) => {
+                    // A push that is not settled holds up every ask.
+                    let waits = journal.outstanding() && !lease_lost(&e);
+                    if waits {
+                        if let Ok(now) = remotes.identity().await {
+                            e = journal.stuck(&e, &now).into();
+                        }
+                        if let Err(untold) =
+                            self.tell_all(&mut lane.told, &lane.words, &asks, &e).await
+                        {
+                            let why = redact(&untold.to_string());
+                            tracing::warn!(repo = lane.repo, %why, "status not sent");
+                        }
+                    }
                     self.let_go(&lane.repo, &mut slot).await;
+                    drop(slot);
+                    // It can take long. A head pushed meanwhile is noted all the
+                    // same, or its evidence would not count afterwards.
+                    if waits
+                        && let Err(unseen) = self.see(&mut lane.visits, &lane.repo, remotes).await
+                    {
+                        let why = redact(&format!("{unseen:#}"));
+                        tracing::warn!(repo = lane.repo, %why, "visits not known");
+                    }
                     return Err(e);
                 }
             }
@@ -925,7 +973,9 @@ impl Lander {
         }
         // The round has the trouble, and looks again after its wait.
         if end.is_none() && lane.mark.is_none() {
-            let body = judged.unproven(ask, place, UNFENCED)?;
+            // An earlier ask of this round can have used the mark up in vain.
+            let why = lane.stuck.as_deref().unwrap_or(UNFENCED);
+            let body = judged.unproven(ask, place, why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;
                 lane.told.insert(ask.request.clone(), body);
@@ -984,6 +1034,27 @@ impl Lander {
         self.same_evt().await?;
         self.tail.fetch_max(place, Ordering::Relaxed);
         Ok(place)
+    }
+
+    /// Each ask waits for the same reason, before any of it is judged.
+    async fn tell_all(
+        &self,
+        told: &mut BTreeMap<String, Value>,
+        words: &BTreeMap<String, String>,
+        asks: &[LandAsk],
+        why: &anyhow::Error,
+    ) -> Result<()> {
+        for (i, ask) in asks.iter().enumerate() {
+            let place = (i + 1, asks.len());
+            let mut judged = Judged::default();
+            judged.standing.word = words.get(&ask.request).cloned();
+            let body = judged.unproven(ask, place, &format!("{why:#}"))?;
+            if told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                told.insert(ask.request.clone(), body);
+            }
+        }
+        Ok(())
     }
 
     /// Whether the entry stands under a lease that is still ours.
@@ -1418,14 +1489,19 @@ impl Lander {
             // The next attempt needs a proof of its own.
             let e = sent.err();
             let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
+            lane.stuck = e.downcast_ref::<Stuck>().map(Stuck::to_string);
             let why = match e.downcast_ref::<Unmet>() {
                 Some(unmet) if !proven && unmet.is_on(1) => {
                     lane.unproven.insert(ask.request.clone(), unmet.to_string());
                     unmet.to_string()
                 }
-                _ => {
+                unmet => {
                     lane.unproven.remove(&ask.request);
-                    UNPROVEN.into()
+                    match unmet {
+                        // The next look shows it on its own line.
+                        Some(_) => UNPROVEN.into(),
+                        None => format!("the last attempt did not land: {e:#}"),
+                    }
                 }
             };
             // What the forge showed for this attempt alone, such as a hold.

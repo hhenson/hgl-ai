@@ -4,6 +4,7 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
+    overrides::{Aside, Outcome as Said},
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -155,7 +156,23 @@ const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 struct Dropped {
     by: String,
     ask: LandAsk,
+    /// What [Journal::set_aside] answered. The kit can ask again before it has
+    /// recorded that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aside: Option<Value>,
 }
+
+/// Why the last attempt holds up the others, with the operator's way past it.
+#[derive(Debug)]
+pub struct Stuck(String);
+
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Stuck {}
 
 /// A head whose entry an operator dropped (#3384). A request that was sent
 /// before the drop can still come: the coordinator's count no more, until the
@@ -218,6 +235,23 @@ struct Kept {
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
+}
+
+impl Kept {
+    /// Only an earlier drop of the same head is replaced: this one can be
+    /// a stale head, and the branch still at another dropped one (#3468).
+    fn fence(&mut self, ask: &LandAsk, tail: &hub::StreamState) {
+        let fence = Fence {
+            pr: ask.pr,
+            task: ask.task(),
+            head: ask.head.clone(),
+            after: tail.last,
+            made: Some(tail.created),
+        };
+        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
+        self.fences.retain(|f| !same(f));
+        self.fences.push(fence);
+    }
 }
 
 /// What this lander knows of its own outstanding push.
@@ -620,21 +654,128 @@ impl Journal {
         kept.dropped = Some(Dropped {
             by: by.into(),
             ask: ask.clone(),
+            aside: None,
         });
-        // Only an earlier drop of the same head is replaced: this one can be
-        // a stale head, and the branch still at another dropped one (#3468).
-        let fence = Fence {
-            pr: ask.pr,
-            task: ask.task(),
-            head: ask.head.clone(),
-            after: tail.last,
-            made: Some(tail.created),
-        };
-        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
-        kept.fences.retain(|f| !same(f));
-        kept.fences.push(fence);
+        kept.fence(&ask, tail);
         self.save(kept).await?;
         Ok(Some((ask, action)))
+    }
+
+    /// `why` the last attempt holds up the others, with the operator's way past
+    /// it (#4297). `now`: the forge's identity.
+    pub fn stuck(&self, why: &anyhow::Error, now: &str) -> Stuck {
+        let why = format!("{why:#}");
+        let Some(r) = self.record() else {
+            return Stuck(why);
+        };
+        // A status line is cut at its end, and the command has to fit.
+        let why: String = why.chars().take(100).collect();
+        let a = &r.ask;
+        Stuck(format!(
+            "{why}. If the forge is no copy, set it aside: hgl-ai land override drop {}#{} {} \
+             --at {} --ask-id {} --attempt {} --was {} --receiver {now} --reason TEXT",
+            a.repo, a.pr, a.head, a.revision, a.request, r.nonce, r.primary
+        ))
+    }
+
+    /// Set the last attempt aside for the override `by`, so that it holds up no
+    /// other. Its own ask leaves the queue. The operator vouches that the forge is
+    /// no copy, and for an attempt that is not over also says what became of it.
+    /// The answer has that ask, and what was set aside.
+    pub async fn set_aside(
+        &mut self,
+        by: &str,
+        item: &Value,
+        tail: &hub::StreamState,
+        remote: &Remotes,
+        named: &Aside,
+    ) -> Result<(LandAsk, Value)> {
+        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
+            let set_aside = done.aside.context("that override set no attempt aside")?;
+            return Ok((done.ask, set_aside));
+        }
+        let mut record = self
+            .record()
+            .filter(|r| {
+                r.nonce == named.attempt && r.primary == named.was && r.ask.matches_item(item)
+            })
+            .context("the last attempt is not the one that was named")?
+            .clone();
+        ensure!(
+            remote.identity().await? == named.receiver,
+            "the forge does not have that receiver now"
+        );
+        let open = record.outstanding();
+        ensure!(
+            open || named.outcome.is_none(),
+            "that attempt is over, so it takes no outcome"
+        );
+        // Before main is read: no push of it can land after this.
+        let mark = match named.outcome {
+            Some(_) => Some(remote.advance_mark().await?),
+            None => None,
+        };
+        let main = match remote.on_primary(&record.staged).await {
+            Ok(true) => "main holds",
+            Ok(false) => "main does not hold",
+            Err(_) => "it is not known whether main holds",
+        };
+        ensure!(
+            !open || named.outcome.is_some(),
+            "{main} the landing of that attempt. Say which is right: run it again with \
+             --outcome landed or --outcome missed"
+        );
+        let set_aside = json!({
+            "attempt":record.nonce,
+            "was":record.primary,
+            "receiver":named.receiver,
+            "merge":record.staged.merge,
+            "state":record.state,
+            "main":main,
+            "outcome":named.outcome.map(Said::word)
+        });
+        self.refresh().await?;
+        let ask = record.ask.clone();
+        let mut kept = self.kept.clone();
+        kept.attempt = None;
+        let first = self.count_first;
+        match (named.outcome, mark) {
+            (Some(Said::Landed), Some(mark)) => {
+                ensure!(
+                    main == "main holds",
+                    "{main} that landing, so it cannot be stated"
+                );
+                kept.queue.withdraw(item)?;
+                kept.counted.add(&record.nonce, Fate::Landed, first);
+                // What is left is to state it, as after any landing.
+                (record.primary, record.mark) = (named.receiver.clone(), mark);
+                record.state = State::Landed;
+                kept.attempt = Some(record);
+                kept.fence(&ask, tail);
+            }
+            (Some(_), _) => {
+                kept.queue.withdraw(item)?;
+                kept.queue.settle(&ask, false)?;
+                kept.counted.add(&record.nonce, Fate::Unknown, first);
+                kept.fence(&ask, tail);
+            }
+            // It missed, and its ask waits for another attempt.
+            (None, _) => {
+                let asks = self.queue().asks().iter();
+                let mut left = asks.filter(|a| self.refusing() != Some(*a));
+                if let Some(left) = left.find(|a| a.request == ask.request) {
+                    kept.queue.refuse(left)?;
+                    kept.fence(&ask, tail);
+                }
+            }
+        }
+        kept.dropped = Some(Dropped {
+            by: by.into(),
+            ask: ask.clone(),
+            aside: Some(set_aside.clone()),
+        });
+        self.save(kept).await?;
+        Ok((ask, set_aside))
     }
 
     /// The place of the newest drop for this task at this head, in the EVT made
@@ -707,11 +848,20 @@ impl Journal {
         read: impl Fn() -> u64,
     ) -> Result<()> {
         self.sent = Sent::No;
-        // Before any write. Later attempts stay on the original primary.
+        // Before any write. The receiver that answered for the change takes it.
         let primary = remote.identity().await?;
+        if let Ok(asked) = gate.asked {
+            ensure!(asked.receiver == primary, OTHER_PRIMARY);
+        }
+        // An attempt that is over binds none to its identity, which `renew`
+        // replaces (#4297). A backup need not have its mark then.
         if let Some(old) = &self.kept.attempt {
-            ensure!(old.primary == primary, OTHER_PRIMARY);
-            remote.bound(&old.mark).await?;
+            let bound = match old.primary == primary {
+                true => remote.bound(&old.mark).await.map(drop),
+                false if old.outstanding() => Err(anyhow::anyhow!(OTHER_PRIMARY)),
+                false => Ok(()),
+            };
+            bound.map_err(|e| self.stuck(&e, &primary))?;
         }
         self.refresh().await?;
         let mut kept = self.kept.clone();
@@ -740,14 +890,17 @@ impl Journal {
             )
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
-        ensure!(asked.receiver == primary, OTHER_PRIMARY);
         let before = decision.before(self.hub.as_ref()).await?;
         if let Some(old) = &self.kept.attempt {
-            ensure!(old.mark != mark, "spent mark");
-            ensure!(
-                old.state != State::Finished || old.staged.merge != staged.merge,
-                "already landed"
-            );
+            let landed = old.state == State::Finished && old.staged.merge == staged.merge;
+            let why = match (old.mark == mark, landed) {
+                (true, _) => Some("spent mark"),
+                (_, true) => Some("already landed"),
+                _ => None,
+            };
+            if let Some(why) = why {
+                return Err(self.stuck(&anyhow::anyhow!(why), &primary).into());
+            }
         }
         let record = Record {
             ask: active,
