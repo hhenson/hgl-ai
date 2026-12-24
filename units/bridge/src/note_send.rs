@@ -488,9 +488,25 @@ impl Handler {
                 body["binding"] = self.cfg.binding["number"].clone();
             }
         }
+        // The Ready of an override is the one that was asked for, and goes out once,
+        // whichever of its turns sends it.
+        let mut made = None;
+        if kind == ways::MADE {
+            let seat = self.bus.record(&self.doc).await?.value.clone();
+            made = ways::Made::fit(&seat, &mut about, &body)?;
+        }
+        if let Some(made) = &made {
+            if made.sent(&self.bus).await? {
+                return Ok(json!({"id":made.id}));
+            }
+            made.stands(&self.bus).await?;
+        }
         let stable = stable.filter(|_| kind.starts_with("note."));
         let once = stable.is_some();
-        let id = stable.unwrap_or_else(new_id);
+        let id = match &made {
+            Some(made) => made.id.clone(),
+            None => stable.unwrap_or_else(new_id),
+        };
         let ask = match kind {
             "req.builder.run" | "req.tester.run" => {
                 ensure!(
@@ -628,6 +644,10 @@ impl Handler {
                 return Ok(json!({"id":id}));
             }
             self.publish(draft, to).await?;
+            if let Some(made) = &made {
+                // The hub stores nothing under an id that another message took meanwhile.
+                ensure!(made.sent(&self.bus).await?, "the Ready is not on the hub");
+            }
             Ok(json!({"id":id}))
         }
     }

@@ -7996,27 +7996,45 @@ async fn an_idle_that_a_turn_cannot_state_is_refused_and_ends_no_wait() {
     let mut no_note = with(&end, "notes", json!([]));
     no_note["body"]["trigger"] = json!([]);
     let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":7});
-    for (case, bad) in [
+    let mut crashed = with(&end, "phase", json!("failed"));
+    crashed["body"]["outcome"] = json!("failed");
+    crashed["body"]["ending"] = json!({"kind":"crashed","exit":1});
+    for (case, mut bad) in [
         ("blocked", with(&end, "outcome", json!("blocked"))),
         ("failed", with(&end, "phase", json!("failed"))),
+        ("crashed", crashed),
         ("started", with(&start, "phase", json!("started"))),
         ("topic", with(&end, "seat", topic)),
         ("no note", no_note),
     ] {
-        let (_, c) = context();
-        let p = Projector::default();
-        let report = report_seven("test", "20261219-083000-ab0003", "asked-in-the-turn");
-        apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
-        apply(&p, &c, start.clone(), 2).await;
-        apply(&p, &c, report, 3).await;
-        let mut bad = bad;
         bad["env"]["id"] = json!("bad-idle");
-        refuse(&p, &c, bad, 4, case).await;
-        apply(&p, &c, end.clone(), 5).await;
-        apply(&p, &c, bridge_seven("waiting"), 6).await;
-        let task = get(&c, "task.demo.7").await;
-        assert_eq!(task["state"]["for"], "test", "{case}: {}", task["state"]);
-        assert_eq!(task["state"]["detail"], "no room", "{case}");
+        // It comes now, or an older build of this unit put it in the index.
+        for indexed in [false, true] {
+            let (_, c) = context();
+            let mut p = Projector::default();
+            let report = report_seven("test", "20261219-083000-ab0003", "asked-in-the-turn");
+            apply(&p, &c, assign_seven("impl", "assign-more", 122), 1).await;
+            apply(&p, &c, start.clone(), 2).await;
+            apply(&p, &c, report, 3).await;
+            if indexed {
+                c.hub
+                    .doc_create(
+                        "doc.state.event.00000000000000000004",
+                        json!({"message":msg(bad.clone(), 4).to_json()}),
+                    )
+                    .await
+                    .unwrap();
+                // It has no picture, so it reads the whole index.
+                p = Projector::default();
+            } else {
+                refuse(&p, &c, bad.clone(), 4, case).await;
+            }
+            apply(&p, &c, end.clone(), 5).await;
+            apply(&p, &c, bridge_seven("waiting"), 6).await;
+            let state = get(&c, "task.demo.7").await["state"].clone();
+            assert_eq!(state["for"], "test", "{case}, indexed {indexed}: {state}");
+            assert_eq!(state["detail"], "no room", "{case}, indexed {indexed}");
+        }
     }
 }
 

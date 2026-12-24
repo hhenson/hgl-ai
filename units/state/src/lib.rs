@@ -1227,10 +1227,12 @@ async fn replay(
                 provisional = provisional.or(Some(msg.place.seq));
             }
         }
-        // Older indexes could admit conflicting targets or helper asks.
-        // Apply the live checks before discovery and the requester fold.
+        // Older indexes could admit conflicting targets, helper asks or an
+        // `idle` that its turn cannot state. Apply the live checks before
+        // discovery and the requester fold.
         if *applied
             && (pipeline::is_result(&msg.env.kind)
+                || (msg.env.kind == "evt.bridge.turn" && msg.body.get("idle").is_some())
                 || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
         {
             let event = Event::new(msg, at.clone());
