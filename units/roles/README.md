@@ -805,7 +805,7 @@ Moved from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543` for #2487.
   limits and bounded audit. The kit commands and bridge request replace
   linked services, session selection and direct publication.
 - `crates/bridge` supplies the per-turn listener. `crates/hgl-ai` supplies the
-  in-turn note client and target checks. Redaction comes from `crates/proto`.
+  in-turn note client and target checks. Redaction is the module `redact` of `kit/`.
 
 The v3 binding, request and result conversion, two-part handoff, and
 Ready on a tester pass are new. Roles reads the summary in the adaptor's
