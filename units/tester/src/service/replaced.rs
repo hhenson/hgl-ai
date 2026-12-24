@@ -25,10 +25,15 @@ fn gate(r: &Value) -> Option<[&Value; 5]> {
 /// The document of the newest build of the gate of `r`, and when the build of `r` was
 /// asked for. Builders can finish in another order than they were asked, so that time
 /// decides. It is by the sender's clock, so each sender has a document of its own.
-/// `build` is the builder's record of it.
+/// `build` is the builder's record of it. Its request must be for the pull request that the
+/// event names: a time asked for another one says nothing of this gate.
 fn asked<'a>(r: &Value, build: &'a Value) -> Option<(String, &'a str)> {
     let gate = gate(r)?;
     let env = &build["asked"]["request"]["env"];
+    let about = &env["about"];
+    if about["repo"] != r["repo"] || about["pr"] != r["about"]["pr"] {
+        return None;
+    }
     let (by, at) = (env["sender"].as_str()?, env["time"].as_str()?);
     let slot = hex::encode(Sha256::digest(json!([by, gate]).to_string()));
     Some((format!("doc.tester.gate.{slot}"), at))
@@ -188,6 +193,7 @@ mod tests {
         let mut doc = built["body"].clone();
         doc["asked"] = example("doc.builder.build.v2", "gate-pass-replaced.json")["asked"].clone();
         doc["asked"]["request"]["env"]["time"] = time.into();
+        doc["asked"]["request"]["env"]["about"] = built["env"]["about"].clone();
         let name = format!("{}{build}", lane::BUILDS);
         p.connect("builder").doc_create(&name, doc).await.unwrap();
         let place = hgl_ai_kit::Place::new("examples", 1);
@@ -293,10 +299,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_build_whose_record_does_not_fit_its_event_replaces_nothing() {
         let edits = [
-            ("id", "20261219-090500-cccccc".to_owned()),
-            ("head", "a".repeat(40)),
-            ("base_sha", "b".repeat(40)),
-            ("status", "fail".to_owned()),
+            ("/id", json!("20261219-090500-cccccc")),
+            ("/head", json!("a".repeat(40))),
+            ("/base_sha", json!("b".repeat(40))),
+            ("/status", json!("fail")),
+            ("/asked/request/env/about/pr", json!(35)),
+            ("/asked/request/env/about/repo", json!("another")),
         ];
         for (field, other) in edits {
             let e = Examples::new();
@@ -310,7 +318,7 @@ mod tests {
             let name = format!("{}20261219-090500-bbbbbb", lane::BUILDS);
             let mut record = h.doc_get(&name).await.unwrap().unwrap();
             let sound = record.value.clone();
-            record.value[field] = other.into();
+            *record.value.pointer_mut(field).unwrap() = other;
             let builder = p.connect("builder");
             let wrong = builder.doc_update(&name, record.value, record.revision);
             let revision = wrong.await.unwrap();
@@ -322,6 +330,10 @@ mod tests {
             builder.doc_update(&name, sound, revision).await.unwrap();
             w.note_gate(h.as_ref(), &new).await.unwrap();
             assert!(why(h.as_ref(), &old, &build).await.unwrap().is_some());
+            // Nor is a run dropped by the time of a request for another pull request.
+            let mut build = build;
+            build["asked"]["request"]["env"]["about"]["pr"] = 35.into();
+            assert_eq!(why(h.as_ref(), &old, &build).await.unwrap(), None);
         }
     }
 
