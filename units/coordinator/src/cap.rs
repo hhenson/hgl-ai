@@ -21,7 +21,9 @@ impl Task {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Work {
-    // A control seat only takes a task slot by an explicit assignment.
+    /// The control seat that works the task itself. It is read from the turns
+    /// with each snapshot (`Row::control`), and never saved.
+    #[serde(skip)]
     pub control: Option<String>,
     pub class: Option<Complexity>,
     // Absent in rows from before #3470, until the task's labels change.
@@ -94,6 +96,9 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// The tasks with a worker that an open question to the owner holds,
+    /// whoever asked it (question.rs).
+    pub(crate) asked: BTreeSet<Task>,
     /// Hosts whose bridge gave no answer to a bind of another task.
     pub(crate) silent: BTreeSet<String>,
     /// The tasks with a seat document that cannot be read, and why. Each goes
@@ -300,13 +305,13 @@ impl Snapshot {
         tasks
     }
 
-    /// Whether a worker of the task waits for the owner's answer while nothing
-    /// else of the task goes on. A worker whose document cannot be read is in
-    /// doubt, and so at work.
+    /// Whether the task waits for the owner's answer while nothing of it goes
+    /// on: a worker of it asked, or a question of any seat holds it. A worker
+    /// whose document cannot be read is in doubt, and so at work.
     pub(crate) fn waits_for_owner(&self, task: &Task) -> bool {
         let own = self.workers.iter();
         let own = own.filter(|(w, h)| w.task == *task && !h.cleared);
-        let mut asks = false;
+        let mut asks = self.asked.contains(task);
         for (w, h) in own {
             if h.busy || self.ask_open(w) {
                 return false;

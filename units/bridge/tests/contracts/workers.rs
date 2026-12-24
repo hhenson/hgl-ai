@@ -1422,9 +1422,13 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     w.check();
 }
 
+/// The place in EVT at which the task's issue was opened again.
+const LIFE: u64 = 118204;
+
 /// The bind that starts the worker's next life.
 fn again(mut body: Value) -> Value {
     body["again"] = json!(true);
+    body["life"] = json!(LIFE);
     body
 }
 
@@ -1481,6 +1485,9 @@ async fn opened_again(restart: bool) {
     let request = &runs[2];
     assert_eq!(request["binding"]["number"], 2);
     assert_eq!(request["binding"]["level"], "task-only");
+    // Tree makes the task's place again only for its new life.
+    assert_eq!(request["life"], LIFE);
+    assert!(runs[..2].iter().all(|r| r.get("life").is_none()));
     assert!(request["thread"].is_object());
     assert!(request["binding"].get("session").is_none());
     for key in ["handoff", "history", "owed"] {
@@ -1494,6 +1501,9 @@ async fn opened_again(restart: bool) {
         .live_and_clear(again(here("impl", 2)), "closed-again")
         .await;
     assert_eq!(doc["bindings"][1]["released"], true);
+    assert_eq!(doc["bindings"][1]["life"], LIFE);
+    // The closing turn takes the place too.
+    assert_eq!(w.roles.runs().last().unwrap()["life"], LIFE);
     let numbers = |state: &str| -> Vec<_> {
         let of = |s: Value| s["binding"]["number"].clone();
         w.seats(state).into_iter().map(of).collect()

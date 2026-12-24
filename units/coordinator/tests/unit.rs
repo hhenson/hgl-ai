@@ -1080,31 +1080,18 @@ fn a_held_final_cannot_hide_loss_of_the_first_review_on_rebind() {
 
 #[test]
 fn an_existing_writer_can_move_even_if_the_review_mix_is_already_blocked() {
-    for control in [false, true] {
-        let mut f = fixtures();
-        let worker = task(1).worker("impl");
-        f.bound(1, "impl", "a", "balanced");
-        if control {
-            f.rules.seat.push(Control {
-                role: None,
-                name: "ctl".into(),
-                account: Some("c".into()),
-                model: Some("frontier".into()),
-                ..Default::default()
-            });
-            f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
-        } else {
-            f.snapshot
-                .record_turn(&json!({"seat":worker.parts(),"can_write":true,"family":"two"}))
-                .unwrap();
-        }
-        // The sole review family already wrote. Moving to it adds no writer.
-        let next = f
-            .pool()
-            .recommend(&worker, CLASS, Request::Failover, None)
-            .unwrap();
-        assert_eq!(next.binding.model.as_deref(), Some("frontier"));
-    }
+    let mut f = fixtures();
+    let worker = task(1).worker("impl");
+    f.bound(1, "impl", "a", "balanced");
+    f.snapshot
+        .record_turn(&json!({"seat":worker.parts(),"can_write":true,"family":"two"}))
+        .unwrap();
+    // The sole review family already wrote. Moving to it adds no writer.
+    let next = f
+        .pool()
+        .recommend(&worker, CLASS, Request::Failover, None)
+        .unwrap();
+    assert_eq!(next.binding.model.as_deref(), Some("frontier"));
 }
 
 #[test]

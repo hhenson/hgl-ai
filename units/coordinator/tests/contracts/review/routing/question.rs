@@ -2,7 +2,8 @@
 use super::ask_again::{step, take};
 use super::landing::{asked, give, keeps_contracts, lands, queue};
 use super::*;
-use crate::question::{answer, ask, over};
+use crate::question::{answer, ask, holds, over};
+use crate::room::assigned;
 use crate::step::{refusal, set_aside};
 
 fn told(p: &Player) -> Vec<Message> {
@@ -47,6 +48,110 @@ async fn a_ready_gets_its_review_and_its_landing_after_the_answers() {
     assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
+}
+
+const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
+
+/// The question holds demo#12, and the coordinator takes the watcher's word.
+/// It names the pull request, which state does not link to the task yet.
+async fn held(p: &Player, ctx: &Ctx) {
+    ask(p, "q-0123abcd", Some("demo#40")).await;
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    give(ctx, &holds(p)[0]).await;
+}
+
+/// The Ready is in, and its review waits: no account took it then.
+async fn unreviewed(p: &Player, ctx: &Ctx, m: &Message) {
+    let limit = async |n: Value| {
+        revise(p, "rules", "doc.rules.rules", |r| {
+            r["accounts"]["codex-b"]["workers"] = n;
+        })
+        .await;
+    };
+    limit(json!(0)).await;
+    give(ctx, m).await;
+    assert!(asks(p).is_empty());
+    limit(json!(9)).await;
+}
+
+/// N is 1, and the task is idle after its Ready (#4570).
+#[tokio::test]
+async fn a_held_task_lends_its_place_and_goes_on_over_a_full_count() {
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    counts(&p, 1).await;
+    give(&ctx, &queued(&p, 22, 77).await).await;
+    unreviewed(&p, &ctx, &m).await;
+    assert!(assigned(&p).is_empty());
+    held(&p, &ctx).await;
+    assert_eq!(assigned(&p), [77]);
+    give(&ctx, &queued(&p, 23, 66).await).await;
+    assert!(asks(&p).is_empty());
+
+    answer(&p, "q-0123abcd", "answered").await;
+    give(&ctx, &over(&p, &ctx, 1).await).await;
+    assert_eq!((asks(&p).len(), assigned(&p)), (1, vec![77]));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_hold_that_another_event_found_first_offers_the_place_too() {
+    let (p, unit, ctx, m) = setup_route(14, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    counts(&p, 1).await;
+    give(&ctx, &queued(&p, 22, 77).await).await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    give(&ctx, &m).await;
+    assert!(asks(&p).is_empty() && assigned(&p).is_empty());
+    for _ in 0..2 {
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        assert_eq!(holds(&p).len(), 1);
+        give(&ctx, &holds(&p)[0]).await;
+        assert_eq!(assigned(&p), [77]);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_held_task_with_a_build_running_keeps_its_place() {
+    let (p, unit, ctx, m) = setup_route(14, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    counts(&p, 1).await;
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["asks"] = json!([{"id":"ask-1","kind":"build","ref":"b-1"}]);
+    })
+    .await;
+    give(&ctx, &queued(&p, 22, 77).await).await;
+    unreviewed(&p, &ctx, &m).await;
+    held(&p, &ctx).await;
+    assert!(assigned(&p).is_empty());
+    answer(&p, "q-0123abcd", "answered").await;
+    give(&ctx, &over(&p, &ctx, 1).await).await;
+    assert_eq!((asks(&p).len(), assigned(&p).len()), (1, 0));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_step_under_the_question_counts_while_its_worker_is_about_to_work() {
+    let (p, unit, ctx, m) = setup_route(14, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    counts(&p, 1).await;
+    held(&p, &ctx).await;
+    give(&ctx, &m).await;
+    set_aside(take(&lands(), &ctx, &step("ov-1", |_| ())).await);
+    assert_eq!(asks(&p).len(), 1);
+    give(&ctx, &queued(&p, 22, 77).await).await;
+    assert!(assigned(&p).is_empty());
+    // Its reviewer is bound and idle, so nothing of the task goes on again.
+    bridge_wrote(&p, &bind_requests(&p)[0]).await;
+    give(&ctx, &queued(&p, 23, 66).await).await;
+    assert_eq!(assigned(&p), [66]);
+    assert!(answering.findings().is_empty());
 }
 
 /// Neither was ever asked for: the question came before the Ready.

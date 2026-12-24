@@ -713,7 +713,7 @@ fn renew(place: &Place, repo: u64, reason: &str) -> Result<()> {
         let Some((push, process)) = record.running(None)? else {
             replace(&file, &format!("{}\n", hgl_ai_kit::hub::new_id()))?;
             let before = record.line()?;
-            record.forget()?;
+            record.forget(place)?;
             let text = format!("repository {repo} was renewed: {reason}. Its record was {before}");
             report::note(place, &text);
             return Ok(());
