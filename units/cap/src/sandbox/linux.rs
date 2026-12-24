@@ -1,5 +1,5 @@
-//! Linux filesystem and socket policy. Build and pin every grant in the supervisor.
-//! Require Landlock ABI 3 (including truncate), or fail before starting the command.
+//! Linux filesystem, signal and socket policy. Build and pin every grant in the supervisor.
+//! Require Landlock ABI 6 (signal scope), or fail before starting the command.
 //! The command enters its scope first. A hidden step of cap ([`confine_and_exec`]) then
 //! applies the policy to itself and becomes the command, so the command needs no bus.
 use super::{LaunchOptions, Role, Root, broker, filter, filter::Sockets};
@@ -51,19 +51,27 @@ impl Rules {
         let attr = landlock_ruleset_attr {
             handled_access_fs: ALL.into(),
             handled_access_net: 0,
-            scoped: 0,
+            // Every seat of a host is one account, so its user ID stops no signal. The run
+            // reaches its own processes and those of a sandbox inside it (hgl-ai#3067).
+            scoped: LANDLOCK_SCOPE_SIGNAL.into(),
         };
-        // SAFETY: attr is initialized and live. Only the filesystem field is used.
+        // SAFETY: attr is initialized and live, and the size is its own.
         let fd = unsafe {
             libc::syscall(
                 libc::SYS_landlock_create_ruleset,
                 &attr,
-                size_of::<u64>(),
+                size_of::<landlock_ruleset_attr>(),
                 0,
             )
         };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            // An older kernel does not know the field that holds the scope.
+            return Err(if error.raw_os_error() == Some(libc::E2BIG) {
+                io::Error::other("the sandbox needs Linux 6.12 or later (Landlock ABI 6)")
+            } else {
+                error
+            });
         }
         // SAFETY: create_ruleset returned a new descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };

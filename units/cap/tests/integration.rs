@@ -1602,6 +1602,100 @@ fn every_profile_refuses_each_way_to_a_named_socket() {
     }
 }
 
+/// The script of a process that says its number and lives until it reads a line. The mark
+/// is the argument after it.
+#[cfg(target_os = "linux")]
+const WAITS: &str = "echo $$; read line; echo lived";
+
+/// Runs only as the command of the test below: ends each process whose command line has
+/// the mark, as `pkill -f` does. One is its own, the others are outside its sandbox.
+#[test]
+#[cfg(target_os = "linux")]
+fn pattern_kill_helper() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let Ok(mark) = std::env::var("CAP_KILL_MARK") else {
+        return;
+    };
+    let other: i32 = std::env::var("CAP_KILL_OTHER").unwrap().parse().unwrap();
+    let mut own = Command::new("sh")
+        .args(["-c", WAITS, &mark])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(own.stdout.as_mut().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let own_pid = own.id() as i32;
+    assert_eq!(ready.trim(), own_pid.to_string());
+    let (mut reached, mut refused) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        // A process that ended meanwhile has no command line.
+        let line = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        if !String::from_utf8_lossy(&line).contains(&mark) {
+            continue;
+        }
+        // SAFETY: kill has no memory-safety preconditions.
+        match errno(unsafe { libc::kill(pid, libc::SIGTERM) }.into()) {
+            0 => reached.push(pid),
+            error => refused.push((pid, error)),
+        }
+    }
+    assert_eq!(reached, [own_pid]);
+    assert!(refused.contains(&(other, libc::EPERM)), "{refused:?}");
+    assert_eq!(own.wait().unwrap().signal(), Some(libc::SIGTERM));
+}
+
+/// Two runs each have a process with the same command line. A kill by pattern in one ends
+/// its own and leaves the other run alone (hgl-ai#3067).
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pattern_kill_in_one_run_leaves_the_other_runs_process_alone() {
+    let mark = format!("cap-kill-mark-{}", std::process::id());
+    let args = ["1G", "--profile", "build", "--", "sh", "-c", WAITS, &mark];
+    let mut other = cap(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(other.stdout.take().unwrap());
+    let mut pid = String::new();
+    said.read_line(&mut pid).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for profile in [
+        "seat", "reviewer", "debugger", "build", "test", "fetch", "source",
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "pattern_kill_helper",
+        ];
+        let out = cap(&args)
+            .env("CAP_KILL_MARK", &mark)
+            .env("CAP_KILL_OTHER", pid.trim())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+    other.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut rest = String::new();
+    said.read_line(&mut rest).unwrap();
+    let out = other.wait_with_output().unwrap();
+    assert_eq!(rest, "lived\n", "{out:?}");
+    assert_eq!(check(&args, &out)["exit"], 0, "{out:?}");
+}
+
 /// Runs only as the command of the test below, with a socket `s` in each of the
 /// directories `in` and `out`, the first of which is the one it asked for.
 #[test]
@@ -2189,10 +2283,11 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
     assert_eq!(inner["method"], "rlimit", "{log}");
 }
 
-/// Where the filter cannot be installed there is no command, under either method.
+/// Where the filter cannot be installed, or the kernel is too old for the signal scope,
+/// there is no command, under either method.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_host_without_the_filter_starts_no_sandboxed_command() {
+fn a_host_without_the_filter_or_the_signal_scope_starts_no_sandboxed_command() {
     use std::os::unix::process::CommandExt;
     let dir = tempfile::tempdir().unwrap();
     let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
@@ -2201,22 +2296,33 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         jf,
         k,
     };
-    // An outer filter that answers seccomp(2) as a kernel without it does.
-    let outer = [
-        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        op(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            libc::SYS_seccomp as u32,
-            1,
-        ),
-        op(
-            libc::BPF_RET | libc::BPF_K,
-            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
-            0,
-        ),
-        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
-    ];
-    for scope in [true, false] {
+    // An outer filter that answers one call as a kernel without the feature does.
+    let without = |call: libc::c_long, error: i32| {
+        [
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, call as u32, 1),
+            op(
+                libc::BPF_RET | libc::BPF_K,
+                libc::SECCOMP_RET_ERRNO | error as u32,
+                0,
+            ),
+            op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+        ]
+    };
+    let filter = (
+        without(libc::SYS_seccomp, libc::EINVAL),
+        "hgl-ai cap: cannot apply the sandbox: ",
+    );
+    let signals = (
+        without(libc::SYS_landlock_create_ruleset, libc::E2BIG),
+        "hgl-ai cap: the sandbox needs Linux 6.12 or later",
+    );
+    for ((outer, want), scope) in [
+        (filter, true),
+        (filter, false),
+        (signals, true),
+        (signals, false),
+    ] {
         let args = ["512M", "--profile", "build", "--", "echo", "ran"];
         let mut cmd = cap(&args);
         if !scope {
@@ -2242,10 +2348,7 @@ fn a_host_without_the_filter_starts_no_sandboxed_command() {
         assert!(out.stdout.is_empty(), "{record}");
         assert_eq!(record["exit"], 1, "{record}");
         let error = record["error"].as_str().unwrap();
-        assert!(
-            error.starts_with("hgl-ai cap: cannot apply the sandbox: "),
-            "{error}"
-        );
+        assert!(error.starts_with(want), "{error}");
     }
 }
 
