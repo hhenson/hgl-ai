@@ -46,6 +46,8 @@ const UNREAD: usize = usize::MAX;
 pub(crate) struct Tree<'a> {
     nodes: Vec<Node<'a>>,
     ids: BTreeMap<*const Value, usize>,
+    /// What `redirect` found: a caller may have known more of its instance than is said.
+    redirected: Set,
 }
 
 impl<'a> Tree<'a> {
@@ -53,6 +55,7 @@ impl<'a> Tree<'a> {
         let mut tree = Self {
             nodes: Vec::new(),
             ids: BTreeMap::new(),
+            redirected: Set::new(),
         };
         // The files that a reference leads into at a place that is not known.
         let mut unread = BTreeSet::new();
@@ -91,6 +94,72 @@ impl<'a> Tree<'a> {
             node.unread |= unread.contains(node.file);
         }
         tree
+    }
+
+    /// Takes a schema of this tree, and what it was before the change. By a reference that
+    /// it did not have at that place, a caller comes to a target for which the old tree does
+    /// not say what the caller knew. What is reached so is open. Returns the files of it.
+    pub(crate) fn redirect(&mut self, was: &Value, now: &Value) -> BTreeSet<String> {
+        let mut from = Vec::new();
+        self.new_references(Some(was), now, &mut from);
+        let mut files = BTreeSet::new();
+        if from.is_empty() {
+            return files;
+        }
+        let mut held: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (id, node) in self.nodes.iter().enumerate() {
+            if let Some((holder, _)) = node.holder {
+                held.entry(holder).or_default().push(id);
+            }
+        }
+        let mut pending: Vec<usize> = Vec::new();
+        for id in from {
+            let Node {
+                file,
+                schema,
+                target,
+                ..
+            } = self.nodes[id];
+            if target.is_none()
+                && let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+            {
+                // It names no place in its file, which is all unread.
+                let relative = reference.split('#').next().unwrap_or_default();
+                files.insert(target_path(file, relative));
+            }
+            pending.extend(target);
+        }
+        while let Some(id) = pending.pop() {
+            if !self.redirected.insert(id) {
+                continue;
+            }
+            files.insert(self.nodes[id].file.to_owned());
+            pending.extend(self.nodes[id].target);
+            pending.extend(held.get(&id).into_iter().flatten());
+        }
+        files
+    }
+
+    /// The schemas in `now` whose `$ref` is not what stood at the same place in `was`.
+    fn new_references(&self, was: Option<&Value>, now: &Value, out: &mut Vec<usize>) {
+        let before = |word: &str| was.and_then(|was| was.get(word));
+        if now.get("$ref").is_some_and(Value::is_string) && now.get("$ref") != before("$ref") {
+            out.extend(self.id(now));
+        }
+        let properties = now.get("properties").and_then(Value::as_object);
+        for (name, child) in properties.into_iter().flatten() {
+            let was = before("properties").and_then(|all| all.get(name));
+            self.new_references(was, child, out);
+        }
+        for word in ["items", "additionalProperties"] {
+            if let Some(child) = now.get(word) {
+                self.new_references(before(word), child, out);
+            }
+        }
+        for (i, branch) in list(now, "oneOf").enumerate() {
+            let was = before("oneOf").and_then(|all| all.get(i));
+            self.new_references(was, branch, out);
+        }
     }
 
     fn id(&self, schema: &Value) -> Option<usize> {
@@ -257,6 +326,9 @@ impl<'a> Tree<'a> {
             }
             let mut set = Set::new();
             self.brings(id, &mut set);
+            if self.redirected.contains(&id) {
+                set.insert(UNREAD);
+            }
             sets.insert(id, set);
             pending.extend(&self.nodes[id].callers);
             pending.extend(self.nodes[id].holder.map(|(holder, _)| holder));

@@ -531,7 +531,9 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
             let home = home()?;
-            return start::hub(verb, |args| linux::control(&home, args));
+            let control = |args: &[&str]| linux::control(&home, args);
+            let apart = || components::busy_beside(&sys::RealSystem, &home);
+            return start::hub(verb, control, apart);
         }
         ["install", "policy-pin"] => return whole(client::Host::open()?.repin(&request()?)),
         ["install", "readers", verb @ ("running" | "stop")] => {

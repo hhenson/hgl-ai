@@ -228,7 +228,7 @@ async fn a_restart_and_a_retry_follow_the_same_plan() {
     }
 }
 
-/// hgl-ai#3685: the steps follow the read that comes with the artifacts, not the first one.
+/// hgl-ai#3685: the steps follow the read that comes with the artifacts, not the run's first.
 #[tokio::test]
 async fn a_record_that_changes_after_the_first_read_is_not_run() {
     type Change = fn(&mut Value);
@@ -251,8 +251,7 @@ async fn a_record_that_changes_after_the_first_read_is_not_run() {
         built["body"]["tree"] = "d".repeat(40).into();
         record(&p, &built, |_| {}).await;
         let (w, mut service) = start(&p, &e, dir.path()).await;
-        let build = built["body"]["id"].as_str().unwrap();
-        let first = p.hub.gate(&format!("get:doc.builder.build.{build}"));
+        let first = hold_run(&p, &built);
         deliver(&mut p, &mut service, BUILT, &built).await;
         // The held read has the record as it was.
         first.reached().await;
