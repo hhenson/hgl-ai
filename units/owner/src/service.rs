@@ -334,10 +334,12 @@ impl Unit for Owner {
     }
 
     /// `close THREAD`: closed with no answer, and each act of it that is on its way ended. It
-    /// states no word of the owner.
-    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+    /// states no word of the owner. While the hub is away it is `None`: the kit asks again under
+    /// the same request, which goes on with what it began, and its one record says how it ended.
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         if ov.way != CLOSE {
-            return WayOutcome::Refused(format!("{} is not a way of this unit", ov.way));
+            let why = format!("{} is not a way of this unit", ov.way);
+            return Some(WayOutcome::Refused(why));
         }
         let ev = Event {
             thread: ov.item.id.clone().unwrap_or_default(),
@@ -352,7 +354,7 @@ impl Unit for Owner {
         };
         let limits = self.live.refresh().limits();
         let hub = &self.noted(ctx);
-        match store::record(hub, &ev, &limits).await {
+        Some(match store::record(hub, &ev, &limits).await {
             Ok(r) => {
                 // The task that sends the acts does it too, once it comes to them.
                 if let Err(e) = gate::clear(hub, &r.after).await {
@@ -371,7 +373,11 @@ impl Unit for Owner {
                     ..Changed::default()
                 })
             }
+            Err(Error::Hub(e @ HubError::Unreachable { .. })) => {
+                tracing::warn!(thread = ev.thread, "a close is not finished: {e}");
+                return None;
+            }
             Err(e) => WayOutcome::Refused(e.to_string()),
-        }
+        })
     }
 }

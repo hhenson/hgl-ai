@@ -102,6 +102,9 @@ struct Proposed {
     /// As the record had it last, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last: Option<Proposal>,
+    /// The operator's close that wrote `last` ([`lost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closed_by: Option<String>,
 }
 
 /// An act that is let through, as it goes out.
@@ -570,6 +573,7 @@ async fn weigh(
         dropped: None,
         button: came.button,
         last: None,
+        closed_by: None,
     };
     // The one that it replaces makes room for it.
     let gives_way =
@@ -931,6 +935,7 @@ async fn show_again(
         tap: None,
         dropped: None,
         last: None,
+        closed_by: None,
         ..s.clone()
     };
     // One that a button or the table let through is not in the record yet. There it says that it
@@ -1158,64 +1163,108 @@ pub(crate) async fn clear(hub: &dyn Hub, t: &Thread) -> Result<()> {
         match t.proposal(id) {
             // A later one, where the same close runs twice.
             Some(p) if !p.state.ended() => continue,
-            None if !dropped(hub, &t.id, id).await? => continue,
-            _ => forget(hub, &name).await?,
+            Some(_) => {}
+            // One that is not recorded yet. Without its proposal nothing can go on with it.
+            None if known(hub, &t.id, id)
+                .await?
+                .is_some_and(|s| s.last.is_none()) =>
+            {
+                continue;
+            }
+            None => {}
         }
+        forget(hub, &name).await?;
     }
     Ok(())
+}
+
+/// The proposal `id` as it came; `None` where it is gone or cannot be read.
+async fn known(hub: &dyn Hub, thread: &str, id: &str) -> Result<Option<Proposed>> {
+    match read(hub, &proposed_name(thread, id)).await {
+        Err(Error::Hub(HubError::Invalid(_))) => Ok(None),
+        read => read,
+    }
 }
 
 /// Whether the record of `thread` dropped the proposal `id`, which has its end then.
 async fn dropped(hub: &dyn Hub, thread: &str, id: &str) -> Result<bool> {
-    let s = read::<Proposed>(hub, &proposed_name(thread, id)).await?;
+    let s = known(hub, thread, id).await?;
     Ok(s.and_then(|s| s.last).is_some_and(|p| p.state.ended()))
 }
 
-/// End each proposal that `t`, as the operator's close leaves it, does not have: it was lost when
-/// the record was mended, or is not recorded yet. This comes before the record is written. So a
-/// close that stops on its way is asked again, and once the record is there nothing brings such a
-/// proposal back or sends its act.
-pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread) -> Result<()> {
-    for prefix in [PROPOSED, DOING] {
-        let of = format!("{prefix}{}.", t.id);
-        for name in hub.doc_keys(&of).await? {
-            let id = name.strip_prefix(&of).unwrap_or_default();
-            if t.proposal(id).is_some() {
-                continue;
-            }
-            match prefix {
-                PROPOSED => lost(hub, t, id).await?,
-                _ => forget(hub, &name).await?,
-            }
-        }
-    }
-    Ok(())
+/// The ids under `prefix` of `t` that its record has no card for.
+async fn cardless(hub: &dyn Hub, prefix: &str, t: &Thread) -> Result<Vec<String>> {
+    let of = format!("{prefix}{}.", t.id);
+    let names = hub.doc_keys(&of).await?;
+    let ids = names.iter().filter_map(|name| name.strip_prefix(&of));
+    let ids = ids.filter(|id| t.proposal(id).is_none());
+    Ok(ids.map(str::to_owned).collect())
 }
 
-/// Write the end of the proposal `id`, which the record of `t` does not have, where a dropped one
-/// has it.
-async fn lost(hub: &dyn Hub, t: &Thread, id: &str) -> Result<()> {
-    let s = match read::<Proposed>(hub, &proposed_name(&t.id, id)).await {
-        Ok(Some(s)) => s,
-        // Nothing can go on with it.
-        Ok(None) | Err(Error::Hub(HubError::Invalid(_))) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if s.last.is_some() {
-        return Ok(());
+/// Whether the operator's close `request` has a proposal or an act of `t` to end that the record
+/// does not show: one without an end, or one that this close ended before it was stopped.
+pub(crate) async fn has_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result<bool> {
+    for id in cardless(hub, PROPOSED, t).await? {
+        let s = known(hub, &t.id, &id).await?;
+        if s.is_some_and(|s| s.last.is_none() || s.closed_by.as_deref() == Some(request)) {
+            return Ok(true);
+        }
     }
-    // Without its long parts, which would stand in the document twice: [`whole`] gives them back.
-    let mut ended = Proposal {
-        request: None,
-        shows: None,
-        ..s.proposal
-    };
-    if !ended.state.ended() {
-        ended.state = ProposalState::Closed;
-        ended.ended_at = Some(t.updated_at.clone());
-        ended.reason = Some(ENDED.to_owned());
+    for id in cardless(hub, DOING, t).await? {
+        if known(hub, &t.id, &id).await?.is_none() {
+            return Ok(true);
+        }
     }
-    keep(hub, &t.id, &ended).await
+    Ok(false)
+}
+
+/// End each proposal that `t`, as the operator's close `request` leaves it, has no card for: it
+/// was lost, or is not recorded yet. This comes before the record is written, so once that is
+/// there nothing brings such a proposal back or sends its act. Whether there is one beside the
+/// record.
+pub(crate) async fn end_lost(hub: &dyn Hub, t: &Thread, request: &str) -> Result<bool> {
+    let mut any = false;
+    for id in cardless(hub, PROPOSED, t).await? {
+        any |= lost(hub, t, &id, request).await?;
+    }
+    Ok(any)
+}
+
+/// Write the end of the proposal `id` where a dropped one has it. `false`: it cannot be read, so
+/// nothing can go on with it.
+async fn lost(hub: &dyn Hub, t: &Thread, id: &str, request: &str) -> Result<bool> {
+    let name = proposed_name(&t.id, id);
+    loop {
+        let doc = match hub.doc_get(&name).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) | Err(HubError::Invalid(_)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let revision = doc.revision;
+        let Ok(mut s) = decode::<Proposed>(doc) else {
+            return Ok(false);
+        };
+        if s.last.is_some() {
+            return Ok(true);
+        }
+        // Without its long parts, which would stand in the document twice: [`whole`] gives them
+        // back.
+        let mut ended = Proposal {
+            request: None,
+            shows: None,
+            ..s.proposal.clone()
+        };
+        if !ended.state.ended() {
+            ended.state = ProposalState::Closed;
+            ended.ended_at = Some(t.updated_at.clone());
+            ended.reason = Some(ENDED.to_owned());
+        }
+        s.last = Some(ended);
+        s.closed_by = Some(request.to_owned());
+        if written(hub.doc_update(&name, encode(&s), revision).await)? {
+            return Ok(true);
+        }
+    }
 }
 
 /// [`forget`], where the act is of a round before the try `tries`: the owner can have tapped

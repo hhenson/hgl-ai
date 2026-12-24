@@ -515,7 +515,10 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             (t, revision)
         });
         if let Body::Closed { mended, .. } = &mut ev.body {
-            *mended = unread.is_some();
+            *mended = match &old {
+                Some((t, _)) if unread.is_none() => gate::has_lost(hub, t, &ev.id).await?,
+                _ => unread.is_some(),
+            };
         }
         let ev = &ev;
         // A thread's own first event is not a message of a question's record.
@@ -551,10 +554,12 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
         {
             plan(hub, &ev.id, &event, of).await?;
         }
-        if matches!(ev.body, Body::Closed { .. }) {
-            gate::end_lost(hub, &after).await?;
-        }
         keep(hub, &ev.thread, &after.bound(limits), revision).await?;
+        if matches!(ev.body, Body::Closed { .. }) {
+            // The thread is then shown with what is beside its record.
+            let beside = gate::end_lost(hub, &after, &ev.id).await?;
+            after.cut |= beside;
+        }
         let written = match revision {
             Some(r) => hub.doc_update(&name, encode(&after), r).await,
             None => hub.doc_create(&name, encode(&after)).await,

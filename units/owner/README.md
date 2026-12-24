@@ -219,7 +219,7 @@ Each state in which the unit refuses, waits or stops, against the card in
 | A question that nothing will answer: asked twice, overtaken, its asker gone | `hgl-ai thread list --open`, which names the command | `close` |
 | An open thread of v2, once v2 is gone | the refusal | `close` |
 | An act that is `doing` and has no end, also in a thread that has its own | the health check `proposals`, the refusal of a tap | `close`. For a landing or a roll the owner's `decline` too |
-| An act whose document cannot be read | the health check `proposals` | `close` |
+| An act whose document cannot be read, or whose card the thread's record lost | the health check `proposals` | `close` |
 | A thread's record that cannot be read or that its contract refuses: nothing lands, and its messages are stuck | `hgl-ai thread list`, and the health checks `messages` and, from the unit's next start or write of it until it is mended, `texts` | `close`, which mends it |
 | A record under a key that is of no thread: nothing lands | as above | **none yet**: `override.owner.v1` lets no way name such a key. It needs one that removes a record by its key and revision |
 | A thread with as many open proposals as it can have | the reason of the refused one | decline one, or a new conversation |
@@ -238,8 +238,9 @@ Each state in which the unit refuses, waits or stops, against the card in
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
-  The same tap or button again is told so. The end of an act that a damaged record lost is written
-  before the record is, so a close that fails on its way is asked again.
+  The same tap or button again is told so. Where the record lost the card of an act, its end is
+  written first, and `hgl-ai thread show` has it. Where the hub goes away meanwhile, the same close
+  goes on by itself once it is back.
 - **How a thread ended stays.** On one that is answered, withdrawn or closed `close` ends only what is
   still open in it, or mends its record. With neither it is refused.
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record

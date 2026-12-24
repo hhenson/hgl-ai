@@ -318,9 +318,18 @@ async fn a_key_of_no_thread_is_named() {
     }
 }
 
+/// How a record can lose the card of an act.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// The card cannot be read.
+    Malformed,
+    /// There is none, and the record is good without it.
+    Absent,
+}
+
 /// An answered question whose act is on its way after the tap `t-1`, and whose record lost the
 /// card.
-async fn with_a_lost_card(act: Value) -> Gate {
+async fn with_a_lost_card(act: Value, how: Lost) -> Gate {
     let mut gate = Gate::new().await;
     gate.forge_or_not(|_| None);
     gate.fleet.question(&mut gate.up).await;
@@ -330,60 +339,90 @@ async fn with_a_lost_card(act: Value) -> Gate {
     let tapped = gate.accepts("t-1", "p-1").await;
     assert_eq!(tapped.state, State::Done, "{tapped:?}");
     gate.writes(1).await;
-    let lost = json!({ "proposals": [{ "id": "p-1", "state": "?" }] });
-    gate.fleet
-        .breaks(&format!("doc.owner.thread.{Q}"), lost)
-        .await;
+    let name = format!("doc.owner.thread.{Q}");
+    let hub = gate.fleet.owner();
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut value = doc.value;
+    match how {
+        Lost::Malformed => value["proposals"] = json!([{ "id": "p-1", "state": "?" }]),
+        Lost::Absent => drop(value.as_object_mut().unwrap().remove("proposals")),
+    }
+    hub.doc_update(&name, value, doc.revision).await.unwrap();
     gate
 }
 
-/// The hub goes away at each write of a close that mends a record without the card of an act. The
-/// close is asked again then, and a replay of the tap neither sends the act nor brings it back.
+/// The hub goes away at a write of a close. The same request goes on once it is back, and its one
+/// record says what was done. A replay of the tap neither sends the act nor brings it back.
 #[tokio::test]
-async fn a_close_that_fails_on_its_way_is_asked_again() {
-    for kind in ["proposed", "doing", "thread"] {
-        for readable in [true, false] {
-            let gate = with_a_lost_card(task("p-1", "Slow")).await;
-            let doing = format!("doc.owner.doing.{Q}.p-1");
-            if !readable {
-                gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
-            }
-            gate.fleet.bus.cut(
-                &match kind {
+async fn a_close_goes_on_under_its_own_request() {
+    for at in ["proposed", "thread"] {
+        for how in [Lost::Malformed, Lost::Absent] {
+            for readable in [true, false] {
+                let case = format!("{at} {how:?} {readable}");
+                let mut gate = with_a_lost_card(task("p-1", "Slow"), how).await;
+                if !readable {
+                    let doing = format!("doc.owner.doing.{Q}.p-1");
+                    gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
+                }
+                let point = match at {
                     "thread" => format!("doc.owner.thread.{Q}"),
-                    _ => format!("doc.owner.{kind}.{Q}.p-1"),
-                },
-                0,
-            );
-            let failed = gate.fleet.closes("o-1", Q).await;
-            assert!(refusal(&failed).contains("cut at"), "{kind}: {failed:?}");
-            let done = gate.fleet.closes("o-2", Q).await;
-            assert_eq!(done.state, State::Done, "{kind}: {done:?}");
-            assert!(leftovers(&gate.fleet).await.is_empty(), "{kind}");
+                    _ => format!("doc.owner.proposed.{Q}.p-1"),
+                };
+                gate.fleet.bus.cut(&point, 0);
+                let (fleet, up) = (&gate.fleet, &mut gate.up);
+                let back = async {
+                    up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+                    assert!(fleet.sent("evt.owner.override").is_empty(), "{case}");
+                    // The kit asks again after this long.
+                    fleet.clock.advance(Duration::seconds(30));
+                };
+                let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+                assert_eq!(done.state, State::Done, "{case}: {done:?}");
+                assert!(leftovers(&gate.fleet).await.is_empty(), "{case}");
 
-            let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
-                panic!("{kind}: taken")
-            };
-            assert!(why.0.contains("whether it was done is not known"), "{why}");
-            let t = gate.fleet.thread(Q).await;
-            assert_eq!(t["state"], "answered", "{kind}");
-            assert!(t["proposals"].is_null(), "{kind}: {t}");
-            assert_eq!(gate.fleet.sent(WRITE).len(), 1, "{kind}");
+                assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
+                let records = gate.fleet.sent("evt.owner.override");
+                assert_eq!(records.len(), 1, "{case}");
+                let record = &records[0].2;
+                assert_eq!(record["outcome"], "done", "{case}: {record}");
+                match how {
+                    Lost::Malformed => assert_eq!(record["before"]["proposals"][0]["state"], "?"),
+                    Lost::Absent => assert!(record["before"]["proposals"].is_null(), "{case}"),
+                }
+                assert_eq!(record["before"]["state"], "answered", "{case}");
+                assert_eq!(record["after"], gate.fleet.thread(Q).await, "{case}");
+
+                let Err(store::Error::Refused(why)) = gate.again("t-1").await else {
+                    panic!("{case}: taken")
+                };
+                assert!(why.0.contains("whether it was done is not known"), "{why}");
+                assert_eq!(gate.fleet.sent(WRITE).len(), 1, "{case}");
+                let shown = gate.fleet.show(&["show", Q]).await.unwrap().value;
+                assert_eq!(shown["state"], "answered", "{case}");
+                let card = &shown["proposals"][0];
+                assert_eq!(card["state"], "closed", "{case}: {shown}");
+                assert!(card["reason"].as_str().unwrap().contains("is not known"));
+                assert_eq!(card["request"], task("p-1", "Slow")["request"], "{case}");
+                // It has nothing left to end.
+                let more = gate.fleet.closes("o-2", Q).await;
+                assert!(refusal(&more).contains("it is answered"), "{case}");
+            }
         }
     }
 }
 
-/// Once the mended record is written, nothing is left to be done for a card that it lost: a stop
-/// right after it leaves no act behind.
+/// Once the record is written, a lost card has its end. An act that the close could not clear up
+/// goes at the next start, unsent.
 #[tokio::test]
-async fn a_lost_card_has_its_end_before_the_record_is_written() {
-    let gate = with_a_lost_card(task("p-1", "Slow")).await;
+async fn an_act_left_by_a_close_goes_at_the_next_start() {
+    let gate = with_a_lost_card(task("p-1", "Slow"), Lost::Malformed).await;
     let hub = gate.fleet.owner();
-    let point = format!("wrote:doc.owner.thread.{Q}");
-    let held = gate.fleet.bus.gate(&point);
+    let doing = format!("doc.owner.doing.{Q}.p-1");
+    gate.fleet.breaks(&doing, json!({ "by": "?" })).await;
+    let held = gate.fleet.bus.gate(&format!("wrote:doc.owner.thread.{Q}"));
+    gate.fleet.bus.cut(&doing, 0);
     let looks = async {
         held.reached().await;
-        assert!(leftovers(&gate.fleet).await.is_empty());
         let name = format!("doc.owner.proposed.{Q}.p-1");
         let last = hub.doc_get(&name).await.unwrap().unwrap().value["last"].clone();
         assert_eq!(last["state"], "closed", "{last}");
@@ -391,6 +430,12 @@ async fn a_lost_card_has_its_end_before_the_record_is_written() {
     };
     let (done, ()) = tokio::join!(gate.fleet.closes("o-1", Q), looks);
     assert_eq!(done.state, State::Done, "{done:?}");
+    assert_eq!(leftovers(&gate.fleet).await.len(), 1);
+    gate.up.stop().await.unwrap();
+    let mut left = hub.doc_watch(&doing).await.unwrap();
+    let _up = gate.fleet.start().await;
+    while !left.next().await.unwrap().unwrap().is_deleted() {}
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
 }
 
 /// The end of a lost card is short, so that it fits beside a long request, and the thread still
@@ -400,7 +445,7 @@ async fn the_end_of_a_long_lost_card_fits() {
     let mut long = task("p-1", "Slow");
     // The document has it twice as it is: in the request, and in what the card shows.
     long["request"]["body"]["body"] = json!("x".repeat(400 << 10));
-    let gate = with_a_lost_card(long.clone()).await;
+    let gate = with_a_lost_card(long.clone(), Lost::Malformed).await;
     assert_eq!(gate.fleet.closes("o-1", Q).await.state, State::Done);
     let name = format!("doc.owner.proposed.{Q}.p-1");
     let kept = gate.fleet.owner().doc_get(&name).await.unwrap().unwrap();
