@@ -755,7 +755,8 @@ and the claim is not seen.
 Work that was stopped or not run gives no reply. Once every try at it has ended so,
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
-as any other. The records are read again just before the note is claimed.
+as any other. That none is under way is concluded only once the index holds every record
+that the hub lists. The records are read again just before the note is claimed.
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that

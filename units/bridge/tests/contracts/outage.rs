@@ -190,6 +190,9 @@ impl Hub for Away {
     async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch(name).await
     }
+    async fn stream_state(&self, of: &str) -> hub::Result<hub::StreamState> {
+        self.hub.stream_state(of).await
+    }
     async fn doc_watch_all(&self, prefix: &str) -> hub::Result<Revisions> {
         self.hub.doc_watch_all(prefix).await
     }

@@ -39,6 +39,8 @@ struct Index {
     through: u64,
     /// Every record from before the watch is here.
     whole: bool,
+    /// Every record is here that the hub listed when its bucket was at this sequence.
+    listed: u64,
     awaited: bool,
 }
 
@@ -93,7 +95,38 @@ impl Kin {
         None
     }
 
-    /// The same for a reader that follows nothing. Each record is read once for it.
+    /// That the index holds every record that is on the hub now. An error: it does not yet.
+    /// What was written after all that a look knows is told by the hub's own list alone. It
+    /// is as long as the history, so it is read only where the bucket has moved since.
+    async fn current(&self, bus: &Bus, of: &str) -> Result<()> {
+        if !self.known.lock().unwrap().followed {
+            return Ok(());
+        }
+        let last = bus.hub.stream_state(&format!("{of}>")).await?.last;
+        let seen = |index: &Index| index.whole && index.listed >= last;
+        if self.known.lock().unwrap().of.get(of).is_some_and(seen) {
+            return Ok(());
+        }
+        let names = bus.hub.doc_keys(of).await?;
+        let here = {
+            let mut known = self.known.lock().unwrap();
+            let index = known.of.entry(of.into()).or_default();
+            let here = index.whole && names.iter().all(|name| index.names.contains_key(name));
+            if here {
+                index.listed = last;
+            } else {
+                index.awaited = true;
+            }
+            here
+        };
+        if !here {
+            self.looks.send_modify(|n| *n += 1);
+            anyhow::bail!("the newest records under {of} are not read yet");
+        }
+        Ok(())
+    }
+
+    /// [`Self::followed`] for a reader that follows nothing. Each record is read once for it.
     async fn listed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
         for name in bus.hub.doc_keys(of).await? {
             let known = |index: &Index| index.names.contains_key(&name);
@@ -870,7 +903,17 @@ pub(super) async fn given_up(bus: &Bus, value: &Value, msg: &Message) -> Vec<Val
 /// at it was stopped or not run, and none is under way. No reply is sent for
 /// such work. A record that cannot be read proves nothing.
 pub(super) async fn fruitless(bus: &Bus, value: &Value, ask: &Value) -> bool {
-    match over_without_result(bus, value, ask).await {
+    let over = async {
+        if !over_without_result(bus, value, ask).await? {
+            return Ok::<_, anyhow::Error>(false);
+        }
+        // A new try can be on the hub and not in the index yet.
+        for of in [BUILDS, RUNS] {
+            bus.bound.kin.current(bus, of).await?;
+        }
+        over_without_result(bus, value, ask).await
+    };
+    match over.await {
         Ok(over) => over,
         Err(error) => {
             tracing::warn!("the work of an ask is not known to be over: {error:#}");
@@ -2163,6 +2206,30 @@ mod tests {
             }
         };
         assert_eq!(found, None);
+    }
+
+    /// A new try that the hub has and the index does not is under way all the same.
+    #[tokio::test(start_paused = true)]
+    async fn work_is_not_over_while_a_try_is_not_in_the_index() {
+        let rig = Rig::new();
+        let (desk, ask) = (desk(), json!({"id":"ask-a","kind":"build","ref":FIRST}));
+        let ended = |id: &str| changed(&build(id, "iterate"), |b| b["status"] = json!("not-run"));
+        rig.put(BUILDS, &ended(FIRST)).await;
+        let _index = follow(&rig.bus);
+        let over = || fruitless(&rig.bus, &desk, &ask);
+        let known = async || {
+            while !over().await {
+                rig.bus.bound.kin.moved().await;
+            }
+        };
+        known().await;
+        let next = changed(&ended(LATER), |b| b["status"] = json!("running"));
+        rig.put(BUILDS, &next).await;
+        assert!(!over().await, "not in the index");
+        rig.bus.bound.kin.moved().await;
+        assert!(!over().await, "under way");
+        rig.put(BUILDS, &ended(LATER)).await;
+        known().await;
     }
 
     /// A worker's or a topic's result states the whole task, as roles requires, and its
