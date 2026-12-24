@@ -224,8 +224,17 @@ pub(crate) enum Merged {
     Yes,
     /// Nothing was merged, and why.
     No(String),
-    /// Nothing was merged: a clean merge was asked for, and these conflict.
-    Conflicts(Vec<Conflict>),
+}
+
+/// What a merge of main is for. It decides which one stays in the checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeFor {
+    /// A conflict that was sent back: the worker settles what it leaves.
+    SentBack,
+    /// The start of any other turn. The same, but not where it bares ignored local files.
+    Start,
+    /// A Ready build. No model comes after it, so only a clean merge stays.
+    Ready,
 }
 
 /// Who a commit is for: the turn's seat and model.
@@ -1998,7 +2007,7 @@ impl Trees {
         Ok(named)
     }
 
-    /// The untracked files after a clean merge into a clean checkout: ignored until then.
+    /// The untracked files after a merge into a clean checkout: ignored until then.
     fn no_longer_ignored(&self, src: &Path) -> Result<Option<Named>> {
         let out = self.git.run_bytes_env(
             src,
@@ -2032,13 +2041,12 @@ impl Trees {
             .collect())
     }
 
-    /// Merge `base` into the checkout without a commit. With `clean`, a merge that leaves
-    /// anything to settle is undone. Recorded first: a merge that no model was shown is
-    /// undone, never committed.
-    pub(crate) fn merge_main(&self, dir: &Path, base: &str, clean: bool) -> Result<Merged> {
+    /// Merge `base` into the checkout without a commit, or undo it where `purpose` cannot
+    /// have it. Recorded first: a merge that no model was shown is undone, never committed.
+    pub(crate) fn merge_main(&self, dir: &Path, base: &str, purpose: MergeFor) -> Result<Merged> {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        self.merge_locked(dir, &mut rec, base, clean)
+        self.merge_locked(dir, &mut rec, base, purpose)
     }
 
     /// [`Trees::merge_main`] under the work lock.
@@ -2047,7 +2055,7 @@ impl Trees {
         dir: &Path,
         rec: &mut WorkRecord,
         base: &str,
-        clean: bool,
+        purpose: MergeFor,
     ) -> Result<Merged> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
@@ -2110,11 +2118,15 @@ impl Trees {
             Merged::No(single_line(why.unwrap_or("git merge failed").trim(), 300))
         } else {
             let conflicts = self.conflicts(src)?;
-            if clean && !conflicts.is_empty() {
-                Merged::Conflicts(conflicts)
+            if purpose == MergeFor::Ready && !conflicts.is_empty() {
+                let mut named = Named::default();
+                conflicts.iter().for_each(|c| named.push(&c.path));
+                Merged::No(format!("it conflicts in {named}"))
             } else if let Some(pin) = conflicts.iter().find(|c| c.pin) {
                 Merged::No(format!("both sides moved the submodule {}", pin.path))
-            } else if clean && let Some(shown) = self.no_longer_ignored(src)? {
+            } else if purpose != MergeFor::SentBack
+                && let Some(shown) = self.no_longer_ignored(src)?
+            {
                 // The round end would commit them.
                 Merged::No(format!("it no longer ignores local files: {shown}"))
             } else {
@@ -2194,10 +2206,9 @@ impl Trees {
         }
         still(wanted)?;
         self.undo_merge(dir, &mut rec)?;
-        let not = match self.merge_locked(dir, &mut rec, &base, false) {
+        let not = match self.merge_locked(dir, &mut rec, &base, MergeFor::SentBack) {
             Ok(Merged::Yes) => None,
             Ok(Merged::No(why)) => Some(why),
-            Ok(Merged::Conflicts(_)) => Some("it conflicts".into()),
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = not {
