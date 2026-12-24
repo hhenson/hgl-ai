@@ -922,6 +922,12 @@ impl Journal {
         Ok(action)
     }
 
+    /// [Self::dropped] under the lease.
+    pub async fn dropped_by(&self, by: &str) -> Result<Option<(LandAsk, Value)>> {
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by).await?;
+        Ok(done.map(|d| d.after(self.queue())))
+    }
+
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
@@ -973,7 +979,8 @@ impl Journal {
     /// Set the last attempt aside for the override `by`, so that it holds up no
     /// other. Its own ask leaves the queue. The operator vouches that the forge is
     /// no copy, and for an attempt that is not over also says what became of it.
-    /// The answer has that ask, and what was set aside.
+    /// The answer has that ask, and what was set aside. `allowed` is asked last before
+    /// the mark moves: whether the settings still allow it.
     pub async fn set_aside(
         &mut self,
         by: &str,
@@ -981,6 +988,7 @@ impl Journal {
         tail: &hub::StreamState,
         remote: &Remotes,
         named: &Aside,
+        allowed: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(LandAsk, Value)> {
         let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
         if let Some(done) = done.await? {
@@ -1003,6 +1011,7 @@ impl Journal {
             open || named.outcome.is_none(),
             "that attempt is over, so it takes no outcome"
         );
+        allowed()?;
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
             Some(_) => Some(remote.advance_mark().await?),

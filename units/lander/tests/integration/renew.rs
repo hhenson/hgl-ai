@@ -395,6 +395,61 @@ async fn a_repeated_override_records_all_that_was_set_aside() -> Result<()> {
     Ok(())
 }
 
+/// The owner sets `followed` while a `set-aside` waits: for the lease, or for the kit's
+/// next request after a write that failed. Only one that is saved by then is done.
+#[tokio::test]
+async fn a_set_aside_that_waits_does_nothing_once_the_repository_is_followed() -> Result<()> {
+    for (cut, done) in [
+        // The lease is not taken.
+        (Some((KEY, 0)), false),
+        // The public queue is written with the lease, and again after the save.
+        (Some((QUEUE, 1)), true),
+        (None, false),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_open(&fleet, &hub, false).await?;
+        let open = attempt_of(&hub);
+        renew(&fleet)?;
+        let mark = fleet.on(MARK).await?;
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        let words = [("outcome", "missed")];
+        let ask = aside(&fleet, "aside", &open, &words);
+        let follow = || super::follow::settings(&fleet, "followed=true");
+        let (reply, changed) = if let Some((name, after)) = cut {
+            hub.cut(name, after);
+            tokio::join!(ask, async {
+                running.wait(|s| s.deferred.len() == 1).await;
+                let changed = follow();
+                fleet.clock.advance(seconds(RETRY));
+                changed
+            })
+        } else {
+            let lease = hub.gate(&format!("get:{KEY}"));
+            tokio::join!(ask, async {
+                lease.reached().await;
+                let changed = follow();
+                lease.open();
+                changed
+            })
+        };
+        changed?;
+        let reply = reply?;
+        if done {
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+            let after = &record(&hub, "aside")["after"];
+            assert_eq!(after["attempt"], open["nonce"]);
+            assert_eq!(attempt_of(&hub), Value::Null);
+        } else {
+            let why = refusal(reply);
+            assert!(why.contains("another lander"), "{cut:?}: {why}");
+            assert_eq!(fleet.on(MARK).await?, mark, "{cut:?}");
+            assert_eq!(attempt_of(&hub), open, "{cut:?}");
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// #4321: a refusal that cannot be stated hid why every ask waits.
 #[tokio::test]
 async fn a_refusal_that_cannot_be_stated_hides_no_other_stall() -> Result<()> {

@@ -451,6 +451,93 @@ async fn an_override_that_is_no_longer_allowed_is_not_pushed() -> Result<()> {
     Ok(())
 }
 
+/// The owner takes the repository out of the landing settings.
+fn removed(fleet: &Fleet) -> Result<()> {
+    let text = "[landing]\noverriders=['operator']\n[github.gate.other]\ntier3_paths=[]\n";
+    Ok(std::fs::write(fleet.dir.path().join("landing.toml"), text)?)
+}
+
+/// While the override is judged, or between the save of its attempt and the push.
+#[tokio::test]
+async fn an_override_of_a_repository_that_left_the_settings_is_not_pushed() -> Result<()> {
+    for attempted in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let mark = fleet.on(MARK).await?;
+        let judging = (!attempted).then(|| hub.gate(&format!("get:{}", adaptor::key(34))));
+        let act = async {
+            let taken_out = async {
+                match &judging {
+                    Some(judging) => judging.reached().await,
+                    None => hub.until(saved).await,
+                }
+                let taken_out = removed(&fleet);
+                if let Some(judging) = &judging {
+                    judging.open();
+                }
+                taken_out
+            };
+            let (reply, taken_out) = tokio::join!(
+                biased;
+                fleet.ask("operator", over(&fleet, "merge-1")),
+                taken_out
+            );
+            taken_out?;
+            reply
+        };
+        let why = refusal(serving(&lander, act).await?);
+        assert!(why.contains("no landing settings"), "{why}");
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        assert_eq!(saved(&hub), attempted);
+        if !attempted {
+            assert_eq!(fleet.on(MARK).await?, mark);
+        }
+        assert!(stated(&hub, LANDED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// This write of the public queue fails, and the owner takes the repository out before the
+/// kit asks again. `false`: how the override ended was not saved by then.
+async fn removed_after(after: usize) -> Result<bool> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(QUEUE, after);
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        tokio::pin!(ask);
+        tokio::select! {
+            biased;
+            reply = &mut ask => panic!("no write failed after the end was saved: {reply:?}"),
+            _ = running.wait(|s| !s.deferred.is_empty()) => {}
+        }
+        if !saved(&hub) || attempt_of(&hub)["state"] != "Finished" {
+            return Ok(false);
+        }
+        removed(&fleet)?;
+        fleet.clock.advance(seconds(RETRY));
+        let reply = ask.await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        let main = fleet.on(MAIN).await?;
+        assert_eq!(record(&hub, "merge-1")["after"]["merge_commit"], main);
+        assert_eq!(stated(&hub, LANDED).len(), 1);
+        Ok(true)
+    };
+    let done = serving(&lander, act).await?;
+    running.stop().await?;
+    Ok(done)
+}
+
+#[tokio::test]
+async fn an_override_keeps_its_answer_when_the_repository_leaves_the_settings() -> Result<()> {
+    let mut after = 0;
+    while !removed_after(after).await? {
+        after += 1;
+    }
+    Ok(())
+}
+
 /// The hub does not answer a read of the judgement. The front takes other requests
 /// meanwhile, and the head lands.
 #[tokio::test]

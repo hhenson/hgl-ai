@@ -229,7 +229,8 @@ fn landing_file(s: &Settings) -> Result<Value> {
 }
 
 /// Whether the sender may override in this repository. The settings and its name. Only
-/// `skip-merge` moves nothing on the forge, so it is for a followed one too.
+/// `skip-merge` moves nothing on the forge, so it is for a followed one too. A `drop` and a
+/// `set-aside` are also for one that left the settings, as its journal can owe a settlement.
 fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value, &'a str)> {
     let file = landing_file(s)?;
     ensure!(
@@ -246,6 +247,11 @@ fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value
     ensure!(
         ov.way == SKIP_MERGE || !follow::is_followed(&file, repo),
         follow::REFUSED
+    );
+    ensure!(
+        !matches!(ov.way.as_str(), "merge" | SKIP_MERGE)
+            || file["github"]["gate"][repo].is_object(),
+        "no landing settings for this repository"
     );
     Ok((file, repo))
 }
@@ -712,12 +718,15 @@ impl Lander {
         let id = &req.env.id;
         let waited = self.waiting.lock().expect("overrides").remove(id);
         let s = self.settings.current();
-        // One that this run allowed can be saved by now, whatever changed since.
-        if !waited && let Err(no) = permitted(&s, req, ov) {
-            // So can one that an earlier run or another instance allowed.
+        if let Err(no) = permitted(&s, req, ov) {
             let Some(repo) = ov.item.repo.as_deref() else {
                 return Err(no);
             };
+            // One that this run allowed can be saved by now, whatever changed since.
+            if waited {
+                return self.saved_drop(repo, id, &s, no).await;
+            }
+            // So can one that an earlier run or another instance allowed.
             return match Journal::dropped(self.hub.as_ref(), repo, id).await {
                 Ok(Some((ask, after))) => {
                     self.poke(Some(repo));
@@ -728,10 +737,7 @@ impl Lander {
             };
         }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
-        let later = |e: &anyhow::Error| {
-            self.note(repo, Some(format!("override {id}: {e:#}")));
-            self.waiting.lock().expect("overrides").insert(id.clone());
-        };
+        let later = |e: &anyhow::Error| self.drop_later(repo, id, e);
         let aside = match Aside::of(&ov.way, &ov.item)? {
             None => None,
             Some(named) => match self.own_remotes(repo, &s, None).await {
@@ -748,12 +754,18 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let tried = async {
             let journal = self.journal(&mut slot, repo, &s.figures).await?;
+            if let Some(done) = journal.dropped_by(id).await? {
+                return Ok(Some(done));
+            }
             let tail = self.hub.stream_state("evt.>").await?;
             let item = json!(ov.item);
+            // The settings can have changed during the waits before this.
+            let allowed = || permitted(&self.settings.current(), req, ov).map(drop);
             if let Some((named, remotes)) = &aside {
-                let done = journal.set_aside(id, &item, &tail, remotes, named);
+                let done = journal.set_aside(id, &item, &tail, remotes, named, &allowed);
                 return done.await.map(Some);
             }
+            allowed()?;
             let done = journal.drop_ask(id, &item, &tail).await?;
             Ok(done.map(|(ask, action)| {
                 let after = left(&ask, action);
@@ -776,6 +788,44 @@ impl Lander {
         slot.fenced &= aside.is_none();
         r.news.send_modify(|n| *n += 1);
         Ok(Some(dropped(&ask, after)))
+    }
+
+    /// The kit asks for this `drop` or `set-aside` again.
+    fn drop_later(&self, repo: &str, id: &str, why: &anyhow::Error) {
+        self.note(repo, Some(format!("override {id}: {why:#}")));
+        self.waiting.lock().expect("overrides").insert(id.into());
+    }
+
+    /// The answer to a `drop` or `set-aside` that this run allowed and could not end, and
+    /// that the settings no longer allow, for the reason `no`. It is read under a new
+    /// lease, which fences a write still on its way, and nothing else is done.
+    async fn saved_drop(
+        &self,
+        repo: &str,
+        id: &str,
+        s: &Settings,
+        no: anyhow::Error,
+    ) -> Result<Option<Changed>> {
+        let r = self.repo(repo);
+        let mut slot = r.slot.lock().await;
+        let saved = async {
+            let journal = self.journal(&mut slot, repo, &s.figures).await?;
+            journal.dropped_by(id).await
+        }
+        .await;
+        match saved {
+            Ok(Some((ask, after))) => {
+                r.news.send_modify(|n| *n += 1);
+                Ok(Some(dropped(&ask, after)))
+            }
+            Ok(None) => Err(no),
+            Err(e) if lease_lost(&e) => {
+                self.drop_later(repo, id, &e);
+                self.let_go(repo, &mut slot).await;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Remotes with a workspace of their own, beside the one of the loop: those `held`
