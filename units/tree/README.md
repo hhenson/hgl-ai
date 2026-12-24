@@ -49,10 +49,8 @@ commit keeps it until its reflog is cleared. The files are judged by the status 
 the tree itself, so an ignored one that is no build output keeps it. A
 repository of a submodule that Git cannot read does too.
 
-`--salvage` and the removal of a legacy tree save nothing of a submodule: they
-refuse such work as `not-clean`. A legacy tree with submodules must also have
-each at its commit and no ignored file but build output. Push or drop the work
-first, or clean the tree, and ask again.
+A patch holds nothing of a submodule. For such work `--salvage` and the removal
+of a legacy tree keep the place whole ([ways out](#ways-out)).
 
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
@@ -71,7 +69,8 @@ any separate local branch tip against the forge. A failed forge lookup
 returns `not-clean` so the caller can retry. For an override,
 `remove KEY --salvage` saves work missing from the forge now, outside the
 place, even for a kept head. The result's `salvage` is null,
-a patch path, or a JSON file mapping each affected key to its patch.
+a patch path, a JSON file mapping each affected key to its patch, or the
+directory of a place that was kept whole ([ways out](#ways-out)).
 A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
@@ -91,6 +90,33 @@ the life that it ended with and records the time, the reason and what the mark
 said. It refuses with `not-on-forge` while the mark names unsaved work: a
 salvage file that is still in `salvage/`, or a branch tip that the forge lacks.
 Push that work, move the salvage file away and run it again.
+
+## Ways out
+
+Tree is a command, so the operator reaches a way through the service that runs it
+on the host (hgl-ai#4780). An error that asking again may not end names the way.
+
+| Way | Command |
+| --- | --- |
+| `remove KEY --salvage` | `hgl-ai bridge override tree remove KEY --reason TEXT`, `hgl-ai build override tree-remove KEY --reason TEXT` |
+| `set-branch KEY BRANCH` | `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT` |
+| a later `life` | close the issue and open it again |
+| `reopen KEY --reason TEXT` | on the host |
+
+`remove KEY --salvage` refuses a place with a user (`in-use`), one that is gone,
+and one whose repository's forge does not answer. Where the work fits in no patch, or
+tree cannot judge the place, the whole place moves to `salvage/kept-<place>-*`:
+work in a submodule, an ignored file, a merge or rebase that has not ended, a
+damaged checkout, a file that tree did not make, a main tree with changes, or a
+record that cannot be read. `kept.json` in it says why. Build output and the gate
+tree go. Each checkout stays a worktree of the shared clone, detached from its
+branch, so Git reads it, its index and its submodules there, and the task can
+have the branch again. Delete the directory once its work is dealt with.
+
+It also ends a removal that cannot finish, because its journal is damaged or a
+file belongs to another user, and marks a removed place anew whose mark cannot be
+read. The task goes on in its next life. A `user.json` that cannot be read counts
+as no user: the service checks first that none of its turns runs there.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.

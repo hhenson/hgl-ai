@@ -6,19 +6,42 @@ use serde_json::{Value, json};
 
 const JOURNAL: &str = ".removal.json";
 
+impl Place {
+    /// Where a removal's journal is, with the place at `root`. A task's moves with the
+    /// whole place so its permanent mark cannot precede the rename. Main has no tombstone
+    /// and its root is the checkout itself, which must stay retryable until the rename.
+    pub(crate) fn journal_path(&self, root: &Path) -> PathBuf {
+        if self.task.is_some() {
+            root.join(JOURNAL)
+        } else {
+            self.mark()
+        }
+    }
+}
+
 impl Trees {
-    pub(crate) fn retire(&self, key: &str, salvage: bool) -> Result<Value> {
+    /// `remove`: a whole place. With `salvage`, for the operator, each state of the place has
+    /// an end: what tree cannot save as patches it keeps whole (`keep.rs`).
+    pub(crate) fn remove_place(&self, key: &str, salvage: bool) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
         }
+        self.past(&p, self.retire(&p, salvage))
+    }
+
+    fn retire(&self, p: &Place, salvage: bool) -> Result<Value> {
+        let key = &p.key;
         let _held = self.inspect_lock(&p.root)?;
         if real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
-            let receipt = self.finish_place(&p)?;
+            if salvage {
+                return self.finish_or_keep(p);
+            }
+            let receipt = self.finish_place(p)?;
             // A plain request may finish an earlier salvage's cleanup, but
             // only the salvage command can return that saved work's path.
-            if !salvage && !receipt["salvage"].is_null() {
+            if !receipt["salvage"].is_null() {
                 return Err(TreeError::Refused("gone", format!("{key} is gone")));
             }
             return Ok(receipt);
@@ -28,15 +51,51 @@ impl Trees {
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
                 publish(&p.mark(), &json!({"key":key}))?;
+            } else if salvage && p.task.is_some() && p.life().is_err() {
+                return self.renew_mark(p);
             }
             return Err(TreeError::Refused("gone", format!("{key} is gone")));
         }
-        let trees = p.trees(self)?;
-        for tree in &trees {
-            tree.check_user(None)?;
+        let mut unread = None;
+        for tree in p.every(self)? {
+            match tree.check_user(None) {
+                Ok(_) => {}
+                Err(e) if salvage && !matches!(e, TreeError::Refused(..)) => unread = Some(e),
+                Err(e) => return Err(e),
+            }
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
+        let mut forge_away = false;
+        let journal = match unread {
+            Some(e) => Err(e),
+            None => self.survey(p, &clone, salvage, &mut forge_away),
+        };
+        let journal = match journal {
+            Ok(journal) => journal,
+            // Without the forge nothing is known yet: the caller asks again.
+            Err(why) if salvage && !forge_away => return self.keep_place(p, &clone, &why),
+            Err(why) => return Err(why),
+        };
+        publish(&p.journal_path(&p.root), &journal)?;
+        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
+        if salvage {
+            return self.finish_or_keep(p);
+        }
+        self.finish_place(p)
+    }
+
+    /// Judge each tree of the place, and save its work where `salvage` asks for it. Returns
+    /// the removal's journal. `forge_away` says that an error is only a failed lookup.
+    fn survey(
+        &self,
+        p: &Place,
+        clone: &Path,
+        salvage: bool,
+        forge_away: &mut bool,
+    ) -> Result<Value> {
+        let key = &p.key;
+        let trees = p.trees(self)?;
         let mut tips = None;
         let mut branch = None;
         let mut local = None;
@@ -63,7 +122,7 @@ impl Trees {
             let file = recorded.then(|| tree.file(task)).transpose()?;
             self.verify_checkout(&tree.dir, &tree.repo)?;
             let tip = match &file {
-                Some(file) => self.local_tip(&clone, file)?,
+                Some(file) => self.local_tip(clone, file)?,
                 None => None,
             };
             if tree.suffix.is_none()
@@ -72,7 +131,7 @@ impl Trees {
                 branch = file.branch.clone();
                 if let (Some(b), Some(oid)) = (file.local(), &tip)
                     && self
-                        .live_tree_of(&clone, &p.repo, b, Some(&tree.dir))?
+                        .live_tree_of(clone, &p.repo, b, Some(&tree.dir))?
                         .is_none()
                 {
                     old = Some(oid.clone());
@@ -89,7 +148,9 @@ impl Trees {
             let other_tip = tip.as_deref().filter(|oid| *oid != head);
             if (!kept || other_tip.is_some()) && tips.is_none() {
                 // Callers retry a failed lookup but park work reported as not-on-forge.
-                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1);
+                let listed = self.pushed_heads(clone, &tree.repo, "");
+                *forge_away = listed.is_err();
+                tips = Some(listed?.1);
             }
             let tips = tips.as_deref().unwrap_or_default();
             let commits = match (&file, kept, other_tip) {
@@ -160,20 +221,7 @@ impl Trees {
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
-        // A task's journal moves with the whole place so its permanent mark
-        // cannot precede the rename. Main has no tombstone and its root is
-        // the checkout itself, which must stay retryable until the rename.
-        let journal = if p.task.is_some() {
-            p.root.join(JOURNAL)
-        } else {
-            p.mark()
-        };
-        publish(
-            &journal,
-            &json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}),
-        )?;
-        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
-        self.finish_place(&p)
+        Ok(json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}))
     }
 
     /// Keep v2's patch path for a single tree. For multiple trees return
@@ -196,25 +244,31 @@ impl Trees {
         Ok(Some(path))
     }
 
-    /// Requires both the place and clone locks.
-    pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
-        let retired = p.retired();
-        let marker = p.mark();
+    /// The record of the removal that retired the place, and where it is.
+    pub(crate) fn journal(&self, p: &Place) -> Result<(PathBuf, Value)> {
         // A mark can be that of an earlier removal, after which the place was opened
         // again. The journal in the directory is always this one's.
-        let moved = retired.join(JOURNAL);
-        let path = if p.task.is_some() && moved.symlink_metadata().is_ok() {
+        let moved = p.journal_path(&p.retired());
+        let path = if moved.symlink_metadata().is_ok() {
             moved
         } else {
-            marker.clone()
+            p.mark()
         };
         let journal: Value =
             serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
                 .map_err(|_| invalid("invalid removal journal"))?;
-        let receipt = &journal["result"];
-        if receipt["key"] != p.key {
+        if journal["result"]["key"] != p.key {
             return Err(invalid("removal journal names another place"));
         }
+        Ok((path, journal))
+    }
+
+    /// Requires both the place and clone locks.
+    pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
+        let retired = p.retired();
+        let marker = p.mark();
+        let (path, journal) = self.journal(p)?;
+        let receipt = &journal["result"];
         // Keep the journal outside the directory before clearing it.
         if path != marker {
             publish(&marker, &journal)?;
@@ -238,7 +292,10 @@ impl Trees {
                 }
             }
         }
-        self.remove_dir(&retired)?;
+        match journal["kept"].as_str() {
+            Some(kept) => self.set_aside(p, &clone, Path::new(kept))?,
+            None => self.remove_dir(&retired)?,
+        }
         if p.task.is_none() {
             std::fs::remove_file(&marker).map_err(|e| TreeError::io(&marker, e))?;
         }

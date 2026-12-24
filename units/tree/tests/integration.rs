@@ -13,6 +13,8 @@ use std::{
 
 #[path = "integration/submodules.rs"]
 mod submodules;
+#[path = "integration/ways.rs"]
+mod ways;
 
 const KEY: &str = "host-a=demo=12";
 const ID: &str = "20261219-090500-ab12cd";
@@ -1227,7 +1229,6 @@ fn unpushed_or_hidden_work_cannot_be_discarded() {
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
     assert_eq!(fs::read_to_string(src.join("ignored")).unwrap(), "keep me");
     assert_eq!(f.head(&path), private);
-    f.err(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     fs::remove_file(src.join("ignored")).unwrap();
     let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     let patch = Path::new(removed["salvage"].as_str().unwrap());
@@ -1433,11 +1434,10 @@ fn interrupted_salvage_leaves_scratch_that_partial_removal_accepts() {
     fs::remove_file(test.join("task.json")).unwrap();
     fs::remove_dir(test.join("tmp")).unwrap();
     fs::write(test.join("src/draft"), "save the draft").unwrap();
-    // Stop removal on the next tree. Record where Git saw the private index
-    // so we can restore the scratch left by a stop during the first salvage.
-    let debug = test.with_file_name("demo#12-debug");
-    fs::create_dir(&debug).unwrap();
-    fs::write(debug.join("foreign"), "keep").unwrap();
+    // Stop removal where the patch is written. Record where Git saw the private
+    // index so we can restore the scratch left by a stop during the salvage.
+    let blocked = f.root.join("work/salvage");
+    fs::write(&blocked, "blocked").unwrap();
     let trace = f.root.join("trace");
     fs::write(
         f.root.join("gitconfig"),
@@ -1447,7 +1447,7 @@ fn interrupted_salvage_leaves_scratch_that_partial_removal_accepts() {
         ),
     )
     .unwrap();
-    f.err(&["remove", KEY, "--salvage"], Value::Null, "bad-request");
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "tree");
     let index = fs::read_to_string(trace)
         .unwrap()
         .lines()
@@ -1463,7 +1463,7 @@ fn interrupted_salvage_leaves_scratch_that_partial_removal_accepts() {
     assert!(index.starts_with(&test));
     fs::create_dir(index.parent().unwrap()).unwrap();
     fs::write(index, "partial").unwrap();
-    fs::remove_file(debug.join("foreign")).unwrap();
+    fs::remove_file(blocked).unwrap();
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
     let result = f.ok(&["remove", KEY, "--salvage"], Value::Null);
     assert!(

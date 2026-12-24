@@ -78,7 +78,7 @@ impl Command for Tree {
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
             ("reopen", [key, _, reason]) => trees.reopen(key, reason),
-            ("remove", [key] | [key, "--salvage"]) => trees.retire(key, args.len() == 2),
+            ("remove", [key] | [key, "--salvage"]) => trees.remove_place(key, args.len() == 2),
             ("remove", [seat, repo, issue, ..]) => {
                 trees.legacy_remove(seat, repo, issue, args.len() == 4)
             }
@@ -90,13 +90,20 @@ impl Command for Tree {
                 Ok(Done::new(value, text))
             }
             Err(e) => {
+                let (e, way) = match e {
+                    TreeError::Stalled(e, way) => (*e, Some(way)),
+                    e => (e, None),
+                };
                 let code = match &e {
                     TreeError::Refused(c, _) => *c,
                     TreeError::BranchBlocked(_) => "not-clean",
                     TreeError::Invalid(_) => "bad-request",
                     _ => "tree",
                 };
-                let message = single_line(&e.to_string(), 1024);
+                let mut message = single_line(&e.to_string(), 1024);
+                if let Some(way) = way {
+                    message = format!("{message}. {way}");
+                }
                 Err(WithValue::new(
                     anyhow::anyhow!("{message}"),
                     json!({"code":code,"error":message}),
@@ -116,9 +123,18 @@ impl Trees {
         };
         let dir = self.layout.task_dir(&seat, &task, review)?;
         let _held = self.inspect_lock(&dir)?;
-        let removed = self
-            .remove(&seat, &task, review)?
-            .ok_or_else(|| TreeError::Refused("gone", "no such tree".into()))?;
+        let removed = match self.remove(&seat, &task, review) {
+            // Its record in place says that nothing was removed yet. This command is the
+            // operator's, so the tree goes to salvage whole.
+            Err(why)
+                if place::real_dir(&dir)?
+                    && dir.join(REMOVING_FILE).symlink_metadata().is_err() =>
+            {
+                Some(self.keep_legacy(&seat, &task, review, &why)?)
+            }
+            done => done?,
+        }
+        .ok_or_else(|| TreeError::Refused("gone", "no such tree".into()))?;
         let mut out = json!(removed);
         out["deregistered"] = false.into();
         Ok(out)
@@ -156,16 +172,30 @@ impl Trees {
             let held = self.inspect_lock(&row.dir)?;
             (row.dir, held, None)
         };
-        if let Some(p) = &place {
+        let changed = self.change_branch_at(&dir, key, branch, place.as_ref());
+        drop(lock);
+        match &place {
+            Some(p) => self.past(p, changed),
+            None => changed,
+        }
+    }
+
+    fn change_branch_at(
+        &self,
+        dir: &Path,
+        key: &str,
+        branch: &str,
+        place: Option<&Place>,
+    ) -> Result<Value> {
+        if let Some(p) = place {
             p.check_user(None)?;
         }
-        let mut file = read_task(&dir)?;
-        if self.record(&dir, &file, 0).key() != key {
+        let mut file = read_task(dir)?;
+        if self.record(dir, &file, 0).key() != key {
             return Err(TreeError::Invalid("task.json names another tree".into()));
         }
-        self.clean_head(&dir, &file.repo)?;
-        self.set_branch(&dir, &mut file, branch)?;
-        drop(lock);
+        self.clean_head(dir, &file.repo)?;
+        self.set_branch(dir, &mut file, branch)?;
         Ok(json!({"key":key,"branch":branch}))
     }
 
@@ -189,7 +219,7 @@ impl Trees {
         }
         for p in self.places()? {
             let _held = self.inspect_lock(&p.root)?;
-            for tree in p.trees(self)? {
+            for tree in self.past(&p, p.trees(self))? {
                 let mut row = if let Some(task) = &tree.task {
                     // As in v2, keep partial trees visible with the identity
                     // from the layout when no usable record was published.
@@ -206,8 +236,11 @@ impl Trees {
                     .suffix
                     .unwrap_or(if tree.task.is_some() { "task" } else { "main" })
                     .into();
-                if let Some(user) = place::user_at(&tree.dir)? {
-                    row["user"] = json!(user);
+                match place::user_at(&tree.dir) {
+                    Ok(Some(user)) => row["user"] = json!(user),
+                    Ok(None) => {}
+                    // One bad record hides no other tree. The commands on this one name it.
+                    Err(e) => tracing::warn!(key = %row["key"], "the user of a tree: {e}"),
                 }
                 found.push((tree.dir, row));
             }

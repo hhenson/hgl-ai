@@ -363,8 +363,6 @@ fn work_in_a_submodule_is_reported_and_stays() {
     let kept = |name: &str| {
         let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
         assert!(why.contains(&format!("submodule {name}")), "{why}");
-        let why = w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
-        assert!(why.contains("submodule spec/core"), "{why}");
         assert!(core.join("README").is_file());
     };
     fs::write(core.join("README"), "edit").unwrap();
@@ -481,7 +479,6 @@ fn a_pinned_commit_that_only_the_tree_has_is_not_lost() {
         f.free(KEY, turn("impl"));
         let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
         assert!(why.contains("commit in submodule spec/core"), "{why}");
-        w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
         f.git.run(&core, ["push", "origin", "mine"]).unwrap();
         f.ok(&["remove", KEY], Value::Null);
     }
@@ -518,7 +515,6 @@ fn staged_work_without_a_directory_is_kept() {
     assert!(why.contains("submodule spec/core"), "{why}");
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("edit in submodule spec/core"), "{why}");
-    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     assert_eq!(staged(), "unique");
 }
 
@@ -575,7 +571,6 @@ fn an_ignored_leftover_of_a_submodule_is_reported() {
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("(edit)"), "{why}");
-    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     assert_eq!(fs::read_to_string(core.join("README")).unwrap(), "edit");
 }
 
@@ -616,8 +611,6 @@ fn a_leftover_of_another_name_than_its_path_is_reported() {
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("(edit)"), "{why}");
-    let why = w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
-    assert!(why.contains("ignored sub/"), "{why}");
     assert_eq!(fs::read_to_string(sub.join("README")).unwrap(), "edit");
 }
 
@@ -638,10 +631,8 @@ fn a_broken_repository_keeps_the_tree() {
     for inner in ["logs", "refs/remotes"] {
         fs::remove_dir_all(head.with_file_name(inner)).unwrap();
     }
-    for args in [&["remove", KEY][..], &["remove", KEY, "--salvage"]] {
-        let why = w.error(args, Value::Null, "tree");
-        assert!(why.contains("submodule spec/core/"), "{why}");
-    }
+    let why = w.error(&["remove", KEY], Value::Null, "tree");
+    assert!(why.contains("submodule spec/core/"), "{why}");
     assert!(head.with_file_name("config").is_file());
     fs::write(&head, text).unwrap();
     f.ok(&["remove", KEY], Value::Null);
@@ -830,7 +821,6 @@ fn a_ref_of_any_name_is_no_proof() {
             why.contains("commit in submodule spec/core"),
             "{name}: {why}"
         );
-        w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     };
     let names = [
         "refs/heads/mine",
@@ -911,7 +901,6 @@ fn an_older_stash_keeps_the_tree() {
     push("stash@{0}", "newest");
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("commit in submodule spec/core"), "{why}");
-    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     assert_eq!(
         f.git.run(&core, ["show", "stash@{1}:README"]).unwrap(),
         "older"
@@ -933,7 +922,6 @@ fn a_commit_that_a_detached_head_left_keeps_the_tree() {
     f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
     assert!(why.contains("commit in submodule spec/core"), "{why}");
-    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     let to = format!("{mine}:refs/heads/mine");
     f.git.run(&core, ["push", "origin", &to]).unwrap();
     f.ok(&["remove", KEY], Value::Null);
@@ -1002,9 +990,6 @@ fn no_removal_loses_an_edit_below_a_path_that_git_quotes() {
     f.free(KEY, turn("impl"));
     w.error(&["remove", KEY], Value::Null, "not-on-forge");
     held(&file);
-    let why = w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
-    assert!(why.contains(r#"untracked sub\"one\n\ttwo é/"#), "{why}");
-    held(&file);
     // Without the edit nobody works there, and the parent's own edit is saved.
     f.git
         .run(file.parent().unwrap(), ["checkout", "README"])
@@ -1013,4 +998,41 @@ fn no_removal_loses_an_edit_below_a_path_that_git_quotes() {
     let patch = fs::read_to_string(gone["salvage"].as_str().unwrap()).unwrap();
     assert!(patch.contains("+ours"), "{patch}");
     assert!(!tree.exists());
+}
+
+/// hgl-ai#4780: a patch holds nothing of a submodule. For the operator the place goes to
+/// salvage whole, where Git still reads the submodule, and the task goes on.
+#[test]
+fn the_operator_gets_past_work_in_a_submodule() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let core = tree.join("src").join(CORE);
+    let deep = tree.join("src").join(DEEP);
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    fs::write(core.join("README"), "staged").unwrap();
+    f.git.run(&core, ["add", "README"]).unwrap();
+    fs::write(deep.join("draft"), "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("hgl-ai bridge override tree remove"), "{why}");
+
+    let gone = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(!tree.parent().unwrap().exists());
+    let kept = PathBuf::from(gone["salvage"].as_str().unwrap()).join("demo#12/src");
+    let status = |path: &str| {
+        let at = kept.join(path);
+        let top = f.git.run(&at, ["rev-parse", "--show-toplevel"]).unwrap();
+        assert_eq!(Path::new(top.trim()), at);
+        f.git.run(&at, ["status", "--porcelain"]).unwrap()
+    };
+    assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
+    assert!(status(CORE).contains("M  README"));
+    assert!(status(DEEP).contains("?? draft"));
+
+    let mut next = again();
+    next["life"] = 70.into();
+    w.proved(&dir(&f.ok(&["make"], next)));
+    // Another command prunes what no checkout uses. The kept one is in use.
+    assert_eq!(rev(f, &kept.join(CORE), "HEAD"), mine);
 }

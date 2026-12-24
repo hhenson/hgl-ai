@@ -2,6 +2,7 @@
 mod checkout;
 pub mod command;
 mod confined;
+mod keep;
 mod lock;
 mod model;
 mod place;
@@ -70,6 +71,9 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// An error of a task's place, and the way past it.
+    #[error("{0}")]
+    Stalled(Box<TreeError>, String),
 }
 
 impl TreeError {

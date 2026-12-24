@@ -108,7 +108,18 @@ impl User {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
     pub fn busy(&self, key: &str) -> TreeError {
-        TreeError::Refused("in-use", format!("{} has {key}", json!(self)))
+        let end = match self {
+            Self::Turn { .. } => {
+                "the turn's end frees it, or the start of its host's bridge".to_owned()
+            }
+            Self::Build { build } => {
+                format!("`hgl-ai build override end {build} --reason TEXT` ends it")
+            }
+            Self::Run { run } => {
+                format!("`hgl-ai test override end {run} --reason TEXT` ends it")
+            }
+        };
+        TreeError::Refused("in-use", format!("{} has {key}: {end}", json!(self)))
     }
 }
 
@@ -202,13 +213,20 @@ impl Place {
     pub fn primary(&self, t: &Trees) -> Result<Self> {
         Self::parse(t, self.key.rsplit_once('=').unwrap().0)
     }
-    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+    /// The trees that the place can hold, whatever stands there.
+    pub fn every(&self, t: &Trees) -> Result<Vec<Self>> {
         let mut found = Vec::new();
         for tail in ["", "=test", "=debug", "=gate"] {
             if self.task.is_none() && !tail.is_empty() {
                 break;
             }
-            let tree = Self::parse(t, &format!("{}{tail}", self.key))?;
+            found.push(Self::parse(t, &format!("{}{tail}", self.key))?);
+        }
+        Ok(found)
+    }
+    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for tree in self.every(t)? {
             if real_dir(&tree.dir)? {
                 found.push(tree)
             }
@@ -364,12 +382,13 @@ impl Trees {
                 let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
                     continue;
                 };
-                let place =
-                    Place::parse(self, &format!("{}={}", self.host, name.replace('#', "=")))?;
-                if place.root != entry.path() || place.suffix.is_some() {
-                    return Err(invalid("unexpected place name"));
+                // What tree did not make is no place. It hides no other one.
+                match Place::parse(self, &format!("{}={}", self.host, name.replace('#', "="))) {
+                    Ok(place) if place.root == entry.path() && place.suffix.is_none() => {
+                        places.push(place)
+                    }
+                    _ => tracing::warn!(path = %entry.path().display(), "no place of a task"),
                 }
-                places.push(place);
             }
         }
         Ok(places)

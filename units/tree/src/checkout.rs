@@ -178,7 +178,7 @@ impl Ask {
 
 impl Trees {
     pub(crate) fn take(&self, request: &Value, copy: bool) -> Result<Value> {
-        let mut ask: Ask = parse(request)?;
+        let ask: Ask = parse(request)?;
         let user = User::read(&ask.user)?;
         let delivery = ask.validate(request, &user, copy)?;
         let mut key = if let Some(task) = &ask.task {
@@ -192,18 +192,31 @@ impl Trees {
             key.push_str(ask.purpose.as_ref().unwrap())
         }
         let p = Place::parse(self, &key)?;
+        let taken = self.take_place(&p, ask, request, (&user, delivery), copy);
+        self.past(&p, taken)
+    }
+
+    fn take_place(
+        &self,
+        p: &Place,
+        mut ask: Ask,
+        request: &Value,
+        (user, delivery): (&User, Option<Delivery>),
+        copy: bool,
+    ) -> Result<Value> {
+        let key = &p.key;
         let _held = self.inspect_lock(&p.root)?;
         if p.task.is_none() && real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
-            self.finish_place(&p)?;
+            self.finish_place(p)?;
         }
         if p.task.is_some() {
-            self.admit(&p, ask.life, &user)?;
+            self.admit(p, ask.life, user)?;
         } else {
             // Clears a stale journal of the main tree.
             p.removed()?;
         }
-        p.check_user(Some(&user))?;
+        p.check_user(Some(user))?;
         let dir = &p.dir;
         let exists = real_dir(dir)?;
         if exists {
@@ -213,10 +226,10 @@ impl Trees {
         }
         let reused = exists && p.recorded()?;
         if exists && !reused {
-            self.recover_partial(&p)?;
+            self.recover_partial(p)?;
         }
         if reused {
-            self.ready_submodules(&p)?;
+            self.ready_submodules(p)?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -229,7 +242,7 @@ impl Trees {
                 && let Some(what) = ask.create.as_ref()
                 && (!reused || p.file(task)?.review)
             {
-                let branch = self.branch_for(&p, task, what, &request["create"])?;
+                let branch = self.branch_for(p, task, what, &request["create"])?;
                 let _guard = self.lock_clone(&task.repo)?;
                 let clone = self.ensure_clone(&task.repo)?;
                 let head = self.branch_start(&clone, what, &branch, &request["create"])?;
@@ -243,30 +256,30 @@ impl Trees {
                 // task.json. A build or run must qualify before any of that.
                 let non_turn = !matches!(user, User::Turn { .. });
                 if non_turn && reused {
-                    self.check_worker_input(&p, &p.file(task)?)?;
+                    self.check_worker_input(p, &p.file(task)?)?;
                 }
-                let made = self.worker(&p, task, &ask, request, delivery)?;
-                self.fill_place(&p, Fill::Worker)?;
+                let made = self.worker(p, task, &ask, request, delivery)?;
+                self.fill_place(p, Fill::Worker)?;
                 result["reused"] = made.reused.into();
                 if non_turn {
-                    self.check_worker_input(&p, &made.file)?;
+                    self.check_worker_input(p, &made.file)?;
                 }
                 if let Some(head) = made.pushed_pr_head {
                     result["pushed_pr_head"] = head.into()
                 }
                 made.file
             } else {
-                let file = self.checkout(&p, task, &ask, reused)?;
+                let file = self.checkout(p, task, &ask, reused)?;
                 let gate = p.suffix == Some("gate");
-                self.fill_place(&p, if gate { Fill::Gate } else { Fill::Copy })?;
+                self.fill_place(p, if gate { Fill::Gate } else { Fill::Copy })?;
                 file
             };
             result["file"] = json!(file);
         } else {
-            self.main_tree(&p, ask.at.as_deref(), reused)?;
-            self.fill_place(&p, Fill::Copy)?;
+            self.main_tree(p, ask.at.as_deref(), reused)?;
+            self.fill_place(p, Fill::Copy)?;
         }
-        clean::write_fresh(dir, "user.json", &user)?;
+        clean::write_fresh(dir, "user.json", user)?;
         Ok(result)
     }
 
@@ -464,9 +477,13 @@ impl Trees {
                 && matches!(what, Create::Implement { .. })
                 && f.branch.as_deref() != Some(&branch)
             {
-                return Err(TreeError::BranchBlocked(
-                    "requested branch differs from the working tree".into(),
-                ));
+                return Err(TreeError::BranchBlocked(format!(
+                    "requested branch differs from the working tree: where the checkout is \
+                         on it, `hgl-ai bridge override tree set-branch {} {} --reason TEXT` \
+                         records it",
+                    p.key,
+                    refresh_label(&branch)
+                )));
             }
         }
         let made = self.create_for_checked(
@@ -480,6 +497,13 @@ impl Trees {
             && matches!(what, Create::Implement { .. })
             && let Refresh::Blocked { why, .. } = self.refresh_branch(&made.dir, &made.file)?
         {
+            if why.starts_with("HEAD is on branch") {
+                return Err(TreeError::BranchBlocked(format!(
+                    "{why}: `hgl-ai bridge override tree set-branch {} BRANCH --reason TEXT` \
+                     makes a pushed branch the tree's own",
+                    p.key
+                )));
+            }
             return Err(TreeError::BranchBlocked(why));
         }
         Ok(made)

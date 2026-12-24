@@ -4268,3 +4268,28 @@ fn late_wake_salvages_only_its_own_tree_and_preserves_an_intervening_push() {
     assert_eq!(patches.len(), 1);
     assert!(patches[0].contains("private work") && patches[0].contains("scratch"));
 }
+
+/// hgl-ai#4780: a file of another user stays in a retired place, whatever is asked. What is
+/// left goes to salvage, and the task's next life is not held.
+#[test]
+fn a_retired_place_with_a_file_that_cannot_go_is_set_aside() {
+    use crate::place::{Place, publish};
+    let e = env();
+    let p = Place::parse(&e.trees, "build-1=demo=12").unwrap();
+    let left = p.retired().join("demo#12/tmp");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("theirs"), "x").unwrap();
+    let journal = serde_json::json!({"result":{"key":p.key,"salvage":null},"old":null,"life":7});
+    publish(&p.journal_path(&p.retired()), &journal).unwrap();
+    let why = TreeError::Remove {
+        path: left,
+        uid: 55_000,
+        detail: "denied".into(),
+    };
+    let done = e.trees.keep_rest(&p, Some(journal), &why).unwrap();
+    let kept = PathBuf::from(done["salvage"].as_str().unwrap());
+    assert!(kept.join("demo#12/tmp/theirs").is_file());
+    assert!(!p.retired().exists());
+    assert!(p.removed().unwrap());
+    assert_eq!(p.life().unwrap().life, 7);
+}

@@ -60,6 +60,22 @@ impl Place {
         Ok(life)
     }
 
+    /// [`Place::life`] of a place whose records may be damaged: the best that one of them
+    /// still says.
+    pub fn life_left(&self) -> Life {
+        for path in [self.root.join(LIFE), self.retired().join(LIFE), self.mark()] {
+            if let Ok(Some(text)) = read(&path)
+                && let Ok(mut life) = place::parse::<Life>(&text)
+            {
+                if let Some(branch) = text["result"]["branch"].as_str() {
+                    life.branch = Some(branch.to_owned());
+                }
+                return life;
+            }
+        }
+        Life::default()
+    }
+
     fn keep_life(&self, life: &Life) -> Result<()> {
         mkdir(&self.root)?;
         publish(&self.root.join(LIFE), life)
@@ -119,6 +135,11 @@ impl Trees {
         if p.task.is_none() || p.suffix.is_some() {
             return Err(invalid("reopen takes a task's whole place"));
         }
+        self.past(&p, self.reopen_place(&p, reason))
+    }
+
+    fn reopen_place(&self, p: &Place, reason: &str) -> Result<Value> {
+        let key = &p.key;
         if reason.trim().is_empty() || reason.chars().count() > REASON_CHARS {
             return Err(invalid("a reason has 1 to 4096 characters"));
         }
@@ -131,13 +152,34 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         if real_dir(&p.retired())? {
-            self.finish_place(&p)?;
+            self.finish_place(p)?;
         }
-        self.check_saved(&p)?;
+        self.check_saved(p)?;
         let at = utc_now_stamp();
         let reason = single_line(reason, 4 * REASON_CHARS);
         let life = p.open(None, json!({"at":at,"reason":reason}))?;
         Ok(json!({"key":key,"opened_at":at,"reason":reason,"branch":life.branch,"life":life.life}))
+    }
+
+    /// The mark of a place that is gone cannot be read, so no life gets past it. For the
+    /// operator: save it, and mark the place anew. The next life opens it.
+    pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
+        let salvage = self.layout.salvage_dir();
+        real_dir(&salvage)?;
+        mkdir(&salvage)?;
+        let name = p.root.file_name().unwrap_or_default().to_string_lossy();
+        let mark = p.mark();
+        let saved = salvage.join(format!("mark-{name}-{}.json", utc_now_stamp()));
+        if let Err(e) = std::fs::hard_link(&mark, &saved)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(TreeError::io(&mark, e));
+        }
+        publish(&mark, &json!({"key":p.key}))?;
+        Ok(
+            json!({"key":p.key,"dir":p.root,"branch":null,"local_branch":null,
+            "freed_bytes":0,"trees":[],"salvage":saved,"deregistered":false,"marked":true}),
+        )
     }
 
     /// Refuse while the mark names work that a new tree would start without: a salvage
@@ -145,7 +187,13 @@ impl Trees {
     /// Requires the clone lock.
     fn check_saved(&self, p: &Place) -> Result<()> {
         let mark = read(&p.mark())?.unwrap_or_default();
-        let unsaved = |what: String| Err(TreeError::Refused("not-on-forge", what));
+        let unsaved = |what: String| {
+            let later = "or close the issue and open it again: its next life has a new place";
+            Err(TreeError::Refused(
+                "not-on-forge",
+                format!("{what}; {later}"),
+            ))
+        };
         if let Some(saved) = mark["result"]["salvage"].as_str() {
             match Path::new(saved).symlink_metadata() {
                 Ok(_) => {
