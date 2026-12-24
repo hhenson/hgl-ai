@@ -1115,11 +1115,13 @@ impl Dispatch {
         let rules = rules(hub).await?;
         Self::restore(hub, &worker.task, s).await?;
         let usage = Self::usage(hub).await?;
+        let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
             snapshot: s,
             usage: &usage,
+            signed_out: &signed_out,
             now,
         };
         let choice = pool.recommend(worker, class, Request::Bind, None);
@@ -1129,7 +1131,7 @@ impl Dispatch {
                 .check_admission(&worker.task, &pool.snapshot.in_hand())
                 .is_ok();
         s.spent = if short {
-            rules.spent(&usage, now)
+            rules.spent(&usage, &signed_out, now)
         } else {
             BTreeSet::new()
         };
@@ -1668,11 +1670,18 @@ impl Dispatch {
             }
             return Ok(Handled::Done);
         }
-        if let Fact::Reading(account) = &fact {
-            allowance::heard(hub, account).await?;
-            return Ok(Handled::Done);
-        }
-        if matches!(fact, Fact::Allowance) {
+        // A review that waits for the login alone is not listed, so the sign-in
+        // itself offers the room. What usage still holds back is listed then.
+        let back = match &fact {
+            Fact::Reading(reading) => {
+                if !allowance::heard(hub, reading, m.place.seq).await? {
+                    return Ok(Handled::Done);
+                }
+                true
+            }
+            fact => matches!(fact, Fact::Allowance),
+        };
+        if back {
             // A review of work in hand goes before a new task.
             self.route_reviews(hub, m.place.seq, None, None, None)
                 .await?;

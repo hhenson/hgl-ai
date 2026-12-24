@@ -58,7 +58,8 @@ fn changes(docs: Revisions) -> BoxStream<'static, Result<()>> {
 async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallible> {
     let clock = hub.clock();
     let mut changed = SelectAll::new();
-    // `ran_out` in the list of waits spends an account before a reading does,
+    // The list of waits has the logins that are signed out, and the turns that
+    // ran out (`ran_out`), which spend an account before a reading does,
     // and the list of open binds names the hosts that do not answer.
     let lists = [allowance::WAITS, again::BIND.doc];
     for name in [dispatch::RULES, dispatch::KEY].into_iter().chain(lists) {
@@ -105,10 +106,12 @@ async fn look(hub: &dyn Hub) -> Result<Option<Time>> {
     // For any task, so also the hosts that one of the listed tasks waits for.
     snapshot.silent = again::silent_hosts(hub, None).await?;
     let usage = Dispatch::usage(hub).await?;
+    let signed_out = allowance::signed_out(hub).await?;
     let pool = Pool {
         rules: &rules,
         snapshot: &snapshot,
         usage: &usage,
+        signed_out: &signed_out,
         now: hub.clock().now(),
     };
     let accounts = serde_json::to_value(pool.accounts())?;

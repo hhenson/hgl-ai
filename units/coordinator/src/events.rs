@@ -140,8 +140,8 @@ pub(crate) enum Fact {
     Again(Task),
     /// An account can be used again, for a task that waits.
     Allowance,
-    /// A bridge read an account. Usage keeps the reading in this document.
-    Reading(String),
+    /// A bridge read a login. Usage keeps the figures of one that is signed in.
+    Reading(crate::allowance::Reading),
     /// A step of the operator or the controller is still open.
     StepAgain(Task),
     /// A bind that no bridge answered is due again.
@@ -417,13 +417,20 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts("evt.bridge.account.v1", b),
                 "invalid account event"
             );
-            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
-            Ok(match (b["runtime"].as_str(), account) {
-                (Some(runtime), Some(account)) => {
-                    Fact::Reading(crate::allowance::account(runtime, account))
-                }
-                _ => Fact::Other,
-            })
+            let text = |name: &str| b[name].as_str().with_context(|| format!("missing {name}"));
+            // A signed-out report can omit the host. Its bridge always names it.
+            let host = m.env.sender.strip_prefix("bridge.");
+            let login = crate::allowance::Login {
+                host: host.context("missing host")?.into(),
+                login: text("login")?.into(),
+            };
+            let account = if b["signed_in"] == true {
+                let (runtime, account) = (text("runtime")?, text("account")?);
+                Some(crate::allowance::account(runtime, account))
+            } else {
+                None
+            };
+            Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
