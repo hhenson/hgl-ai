@@ -23,6 +23,11 @@ struct Played {
     bad: RefCell<BTreeSet<String>>,
     /// They get ready and end.
     ends: RefCell<BTreeSet<String>>,
+    /// They got ready at their last start, so they can have work.
+    ready: RefCell<BTreeSet<String>>,
+    killed: Cell<u32>,
+    /// This word fails for this service, or for the helper.
+    refused: RefCell<Option<(&'static str, String)>>,
     /// What the helper's `status` begins with.
     journal: RefCell<String>,
     /// Since when the agent runs.
@@ -34,9 +39,25 @@ impl Io for Played {
         cut()?;
         let words: Vec<_> = args.iter().filter(|a| !a.starts_with("--")).collect();
         let service = args.last().unwrap().to_string();
+        self.refuse(words[0], &service)?;
+        if matches!(*words[0], "enable" | "disable" | "start" | "stop") {
+            for service in &words[1..] {
+                ensure!(self.units().join(service).exists(), "{service} not loaded");
+            }
+        }
         match *words[0] {
             "show" if args.contains(&"ExecMainStartTimestamp") => {
                 return Ok(self.since.get().into());
+            }
+            "show" if args.contains(&"ActiveEnterTimestampMonotonic") => {
+                let ready = if self.ready.borrow().contains(&service) {
+                    7
+                } else {
+                    3
+                };
+                return Ok(format!(
+                    "ActiveEnterTimestampMonotonic={ready}\nInactiveExitTimestampMonotonic=5"
+                ));
             }
             "show" => return Ok(self.is(&service).into()),
             "enable" => {
@@ -63,7 +84,12 @@ impl Io for Played {
             }
             "start" => self.start(&service)?,
             "stop" => drop(self.state.borrow_mut().remove(&service)),
-            "kill" | "reset-failed" | "daemon-reload" => (),
+            "kill" => {
+                let works = self.ready.borrow().contains(&service);
+                assert!(!works, "{service} is killed with its work");
+                self.killed.set(self.killed.get() + 1);
+            }
+            "reset-failed" | "daemon-reload" => (),
             _ => panic!("{args:?}"),
         }
         Ok(String::new())
@@ -71,6 +97,7 @@ impl Io for Played {
 
     fn helper(&self, unit: &Unit, verb: &str) -> Result<String> {
         cut()?;
+        self.refuse(verb, "")?;
         let journal = self.journal.borrow().clone();
         let stage = |name| fs::read(unit.dir.join("stage").join(name)).unwrap();
         let slots = self.apps.iter().flat_map(|app| SLOTS.map(|s| slot(app, s)));
@@ -161,6 +188,9 @@ impl Played {
             state: Default::default(),
             bad: Default::default(),
             ends: Default::default(),
+            ready: Default::default(),
+            killed: Default::default(),
+            refused: Default::default(),
             journal: RefCell::new(format!("installed {OLD}")),
             since: Cell::new("Fri 2100-01-01 00:00:00.000000 UTC"),
         };
@@ -205,6 +235,14 @@ impl Played {
                 .unwrap();
         }
         new
+    }
+    fn refuse(&self, word: &str, service: &str) -> Result<()> {
+        let refused = self.refused.borrow();
+        let this = refused
+            .as_ref()
+            .is_some_and(|(w, s)| *w == word && s == service);
+        ensure!(!this, "{word} {service} is refused");
+        Ok(())
     }
     /// Everything on the disk as it was. The rest is for the caller.
     fn restore(&self, saved: &Files) {
@@ -284,6 +322,11 @@ impl Played {
             }
         }
         let bad = self.bad.borrow().contains(service);
+        if bad {
+            self.ready.borrow_mut().remove(service);
+        } else {
+            self.ready.borrow_mut().insert(service.into());
+        }
         if !self.ends.borrow().contains(service) {
             let state = if bad { "activating" } else { "active" };
             self.state.borrow_mut().insert(service.into(), state);
@@ -433,10 +476,6 @@ fn cut_off(name: &'static str, to: Side, newer: bool) {
                     Err(e) if e.contains("is no pair here") => {
                         assert!(then == Side::Single && host.all(then), "{at}");
                     }
-                    // The run that was cut off had ended the move but for its last words.
-                    Err(e) if e.contains("runs as a pair already") => {
-                        assert!(release.is_some() && host.runs() == vec![to; host.apps.len()]);
-                    }
                     Err(e) => {
                         assert!(then == to && ready != New::Works, "{at}: {e}");
                         assert!(host.runs().contains(&from), "{at}: {e}");
@@ -492,6 +531,45 @@ fn a_slot_that_gets_ready_and_ends_gives_way_to_the_single_service() {
         host.go(Side::Slot, None).unwrap();
         assert!(host.all(Side::Slot));
     }
+}
+
+/// It can have taken work before the last checks of the move.
+#[test]
+fn a_slot_that_got_ready_ends_its_work_before_the_single_service_runs_again() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let last = slot(host.apps.last().unwrap(), "a");
+        for fault in [("verify", String::new()), ("enable", last.clone())] {
+            *host.refused.borrow_mut() = Some(fault);
+            let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+            assert!(why.starts_with("the single service runs again"), "{why}");
+            assert!(why.contains("is refused"), "{why}");
+            assert!(host.all(Side::Single));
+            assert_eq!(host.killed.get(), 0);
+        }
+        // One that did not get ready has none, and is not waited for.
+        *host.refused.borrow_mut() = None;
+        host.bad.borrow_mut().insert(last);
+        assert!(host.go(Side::Slot, None).is_err());
+        assert!(host.all(Side::Single));
+        assert_eq!(host.killed.get(), 1);
+    }
+}
+
+/// Only the same release ends a move that was cut off, and only then.
+#[test]
+fn a_release_is_repeated_only_to_end_its_own_move() {
+    let host = Played::new("lander");
+    host.stage("two");
+    host.go(Side::Slot, Some(NEW)).unwrap();
+    let again = |release| host.go(Side::Slot, Some(release)).unwrap_err().to_string();
+    assert!(again(NEW).contains("runs as a pair already"));
+    host.control(&["enable", &single("lander")], None).unwrap();
+    assert!(again(OLD).contains("runs as a pair already"));
+    assert!(enabled(&host.home(), &single("lander")));
+    host.go(Side::Slot, Some(NEW)).unwrap();
+    assert!(host.all(Side::Slot));
+    assert_eq!(host.program(), ["two"]);
 }
 
 #[test]

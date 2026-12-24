@@ -150,8 +150,10 @@ tick decides it, at the latest after `wait`. The command shows `pending` and the
 request's ID after 30 seconds. Give the same `--id` again for the outcome.
 
 A restart or a failed read before the install does not end an override or a
-rollback, unless `interruptions` orders in a row end so. A refusal or a
-roll-back does.
+rollback, unless `interruptions` orders in a row end so. Nor does a restart in the
+middle of the helper's install: the agent takes that back, and the version did not
+fail. A refusal or any other roll-back does, also after an install that the helper
+itself gave up.
 
 What an override rolled is then wanted, until a landing that comes after the
 override was taken, or a later roll. So is what a signed order rolled, once
@@ -177,7 +179,7 @@ of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
-| `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
+| `interruptions` | 10 | Orders in a row that end before the install or in it, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
@@ -315,17 +317,18 @@ order stays open until the new agent runs:
 
 If the new agent fails, systemd runs the way back before it starts the agent
 again: `ExecStopPost` of the agent's own service (hgl-ai#4069). It rolls the
-helper back, and the old agent then records a failed roll with its pin. If the
-way back is cut off or refused, the agent starts all the same, and its next
-failure repeats it. It acts only while the helper has the version in the file,
-and only if the run that failed began with the program that is there now. So a
-crash of the old agent after the install puts nothing back: the new one starts.
-The file is removed before the report says that the order is over, so a
-later crash puts nothing back. If it cannot be removed, the order stays open and
-the agent tries again in each round. A `broken` order is open too: what is
-installed can be a version that does not start, so its way back stays until the
-order is ended. An agent that finds no such order at its start removes it too. An
-older version does not: roll back to one only with an operator watching.
+helper back, and the old agent then records a failed roll with its pin. If the way
+back is cut off or refused, the agent starts all the same, and its next failure
+repeats it. It acts only while the helper has the version in the file, and only if
+the run that failed began with the program that is there now. So a crash of the
+old agent after the install puts nothing back: the new one starts. The file is
+removed before the report says that the order is over, so a later crash puts
+nothing back. If it cannot be removed, the order stays open and the agent tries
+again in each round. A refused order is still refused then. A `broken` order is
+open too: what is installed can be a version that does not start, so its way back
+stays until the order is ended. An agent that finds no such order at its start
+removes it too. An older version does not: roll back to one only with an operator
+watching.
 
 systemd does not say why the new agent failed. If the hub is away as it starts, a
 good version also counts as failed.

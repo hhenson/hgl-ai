@@ -1056,10 +1056,11 @@ on them: the single service ends its work with systemd's own limit.
    its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
    Then one request to systemd stops that one and starts the selected slot, and the helper is
    asked for `ready to roll`. A slot that is not ready within `wait_seconds`, or that ended
-   since, is stopped, and the single service runs again. That one stays enabled until the slot
-   has proved itself, so a boot in the middle has a service. If the command is cut off, repeat
-   it as it was. Only a slot that does not get ready while nobody waits for it leaves nothing
-   running, until that or a boot.
+   since, is stopped, and the single service runs again. A slot that got ready before a later
+   check failed ends its work first, which has no limit but `stop_seconds`. The single service
+   stays enabled until the slot has proved itself, so a boot in the middle has a service. If the
+   command is cut off, repeat it as it was. Only a slot that does not get ready while nobody
+   waits for it leaves nothing running, until that or a boot.
 2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
    journal of each unit that it has, and would roll a unit that is no pair:
 

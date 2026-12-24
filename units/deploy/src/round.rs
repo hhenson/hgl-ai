@@ -31,6 +31,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
+const CUT_OFF: &str = "interrupted install";
 /// The least time for an agent to see its new program and end: a few of its looks.
 const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
@@ -548,6 +549,9 @@ impl Deployer<'_, '_> {
         if self.record.state == State::Broken {
             return self.mend().await;
         }
+        if self.record.cancelling.as_deref() == Some(id) {
+            return self.cancelled().await;
+        }
         if self.record.pending.is_some() {
             return self.notify().await;
         }
@@ -667,7 +671,8 @@ impl Deployer<'_, '_> {
     /// open for the next round. An error here would end the agent, and with the marker
     /// there that alone puts the version before back.
     fn unmarked(&self) -> bool {
-        let removed = self.marker.as_ref().map_or(Ok(()), Marker::remove);
+        let marker = self.marker.as_ref();
+        let removed = marker.map_or(Ok(()), |m| self.local.unmark(m.path()));
         if let Err(e) = &removed {
             tracing::warn!(error = %e, "the order stays open: cannot remove the marker");
         }
@@ -676,13 +681,24 @@ impl Deployer<'_, '_> {
 
     // Nothing is installed. An interrupted order can be given again.
     async fn cancel(&mut self, why: &str, interrupted: bool) -> Result<()> {
+        self.record.reason = Some(why.chars().take(200).collect());
+        self.record.interrupted = interrupted.then(|| self.flight.id().into());
+        self.cancelled().await
+    }
+
+    // What `cancel` decided stays, however many rounds the marker takes.
+    async fn cancelled(&mut self) -> Result<()> {
+        self.record.cancelling = Some(self.flight.id().into());
         if !self.unmarked() {
             return self.save().await;
         }
-        self.record.reason = Some(why.chars().take(200).collect());
+        self.cancelled_unmarked().await
+    }
+
+    async fn cancelled_unmarked(&mut self) -> Result<()> {
+        self.record.cancelling = None;
         self.record.journal.finish("not installed");
         self.record.completed = Some(self.flight.id().into());
-        self.record.interrupted = interrupted.then(|| self.flight.id().into());
         self.record.work = None;
         self.enter(State::Idle).await
     }
@@ -705,7 +721,8 @@ impl Deployer<'_, '_> {
             return Ok(());
         }
         let found = self.repaired().await?;
-        // Before the answer is noted, as that is asked for once.
+        // Before the answer is noted, as that is asked for once. So the ends below must not
+        // try it again: a failure there would leave the unit broken with its answer spent.
         if found.is_ok() && !self.unmarked() {
             return self.save().await;
         }
@@ -735,10 +752,11 @@ impl Deployer<'_, '_> {
             self.record.reason = Some(why.clone());
         }
         if main_in || fell_back {
-            return self.finish(!main_in).await;
+            return self.finish_unmarked(!main_in).await;
         }
-        let why = self.record.reason.clone();
-        self.cancel(why.as_deref().unwrap_or(ENDED), false).await
+        self.record.reason.get_or_insert_with(|| ENDED.into());
+        self.record.interrupted = None;
+        self.cancelled_unmarked().await
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
@@ -822,7 +840,16 @@ impl Deployer<'_, '_> {
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
-                self.record.reason = Some("incomplete transaction".into());
+                let installing = matches!(self.record.state, State::Checking | State::Installing);
+                if installing && !just_invoked {
+                    // A stop of the agent or a reboot cut the helper off, and nothing has
+                    // judged the version. `restore` keeps to this also after a restart.
+                    self.record.withdrawn = true;
+                    self.record.reason = Some(CUT_OFF.into());
+                    self.record.interrupted = Some(self.flight.id().into());
+                } else {
+                    self.record.reason = Some("incomplete transaction".into());
+                }
             }
             Inspection::Complete {
                 installed,
@@ -967,7 +994,13 @@ impl Deployer<'_, '_> {
         let (_, base) = self.change();
         self.before_wait().await?;
         match self.healthy(&base).await {
-            Some(true) if self.record.withdrawn => self.cancel(ENDED, false).await,
+            Some(true) if self.record.withdrawn => {
+                let cut_off = self.record.interrupted.as_deref() == Some(self.flight.id());
+                match cut_off && !self.ended {
+                    true => self.cancel(CUT_OFF, true).await,
+                    false => self.cancel(ENDED, false).await,
+                }
+            }
             Some(true) => self.finish(true).await,
             None => self.save().await,
             Some(false) => {
@@ -1103,12 +1136,18 @@ impl Deployer<'_, '_> {
         why
     }
 
-    // Commit an outbox entry before either publication. Reuse the same id
-    // after a crash, including a lost reply from the rules unit.
+    // Unlike a refusal, this is judged again while the marker is there: a crash of the
+    // new agent then still puts the version before back.
     async fn finish(&mut self, restored: bool) -> Result<()> {
         if !self.unmarked() {
             return self.save().await;
         }
+        self.finish_unmarked(restored).await
+    }
+
+    // Commit an outbox entry before either publication. Reuse the same id
+    // after a crash, including a lost reply from the rules unit.
+    async fn finish_unmarked(&mut self, restored: bool) -> Result<()> {
         let op = self.flight.op();
         if restored {
             let why = self.mark_failed();

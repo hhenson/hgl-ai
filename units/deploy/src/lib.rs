@@ -213,10 +213,14 @@ pub struct Record {
     #[serde(default)]
     pub failed_builds: Set<String>,
     pub completed: Option<String>,
-    /// The completed order, where it ended before the install and nothing
-    /// refused it: a restart or a failed read. It can be given again.
+    /// The order that ended before its install was complete, where nothing refused
+    /// it: a restart or a failed read. It can be given again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<String>,
+    /// The order that is refused or interrupted, with its reason, while the marker of
+    /// deploy's own roll is still to be removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelling: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,
@@ -226,8 +230,8 @@ pub struct Record {
     /// The last look at this unit while it was broken. The next order clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<end::Repair>,
-    /// The roll-back under way takes back an order that was ended. Its build did
-    /// not fail.
+    /// The roll-back under way takes back an order that was ended, or an install that
+    /// was cut off. Its build did not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
 }

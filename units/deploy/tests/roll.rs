@@ -544,6 +544,10 @@ struct Fake {
     unavailable: Mutex<(usize, bool)>,
     // The agent still runs the program that this helper replaced.
     replaced: bool,
+    // For each removal of the marker, if the disk then fails to take it. Later ones work.
+    unsynced: Mutex<Vec<bool>>,
+    // The install gives up halfway.
+    halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
 }
@@ -568,6 +572,8 @@ impl Fake {
             busy: false,
             unavailable: Mutex::new((0, false)),
             replaced: false,
+            unsynced: Mutex::new(vec![]),
+            halfway: false,
             unsettled: Mutex::new(0),
         }
     }
@@ -628,6 +634,13 @@ impl Helper for Fake {
         else {
             unreachable!()
         };
+        if self.halfway {
+            *self.image.lock().unwrap() = Inspection::Incomplete {
+                candidate: previous.unwrap(),
+                prior: installed,
+            };
+            anyhow::bail!("no space");
+        }
         *self.image.lock().unwrap() = Inspection::Complete {
             installed: previous.unwrap(),
             previous: Some(installed),
@@ -639,6 +652,15 @@ impl Helper for Fake {
     }
     fn runs_here(&self) -> bool {
         !self.replaced
+    }
+    fn unmark(&self, marker: &std::path::Path) -> Result<()> {
+        match std::fs::remove_file(marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut plan = self.unsynced.lock().unwrap();
+        anyhow::ensure!(plan.is_empty() || !plan.remove(0), "not synced");
+        Ok(())
     }
     async fn rollback(&self) -> Result<()> {
         self.log("rollback");
@@ -1368,21 +1390,54 @@ async fn ambiguous_incomplete_slot_never_authorizes_rollback() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn restart_after_each_file_switch_only_verifies_the_active_set() {
+async fn a_restart_within_the_install_takes_it_back_and_the_version_did_not_fail() {
     let (f, running) = memory().await;
     let (p, local) = interrupted(&f).await;
     let (candidate, prior) = pair();
     *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
-    let ((), _) = tokio::join!(
-        async { f.apply(&p, &local).await.unwrap() },
-        f.answer("rules", "req.rules.set", json!({"changed":2}))
-    );
+    tokio::select! {
+        ended = f.apply(&p, &local) => ended.unwrap(),
+        _ = f.answer("rules", "req.rules.set", json!({"changed":1})) => panic!("pinned"),
+    }
     f.apply(&p, &local).await.unwrap();
-    assert_eq!(f.report().await["units"]["builder"]["installed"], OLD);
+    let record = f.report().await["units"]["builder"].clone();
+    assert_eq!(record["installed"], OLD);
+    assert_eq!(record["reason"], "interrupted install");
+    assert_eq!(
+        (&record["failed"], &record["failed_builds"]),
+        (&json!({}), &json!([]))
+    );
+    // Else the other unit goes first now.
+    f.pin(&["deploy"]).await;
+    assert!(f.tick().await.flight.is_none());
+    let retry = f.tick().await;
+    assert_ne!(retry.flight.as_ref().unwrap().id(), p.flight.unwrap().id());
+    f.apply(&retry, &local).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["installed"], MAIN);
     assert_eq!(
         *local.calls.lock().unwrap(),
-        ["check", "install", "rollback", "health"]
+        [
+            "check", "install", "rollback", "health", "check", "install", "health"
+        ]
     );
+    running.stop().await.unwrap();
+}
+
+/// The helper itself gave up, so the next order would end the same way.
+#[tokio::test(start_paused = true)]
+async fn an_install_that_fails_halfway_is_a_failed_version() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let mut local = Fake::new(false);
+    local.halfway = true;
+    let ((), pin) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    assert_eq!(pin.body["value"]["reason"], "incomplete transaction");
+    let record = f.report().await["units"]["builder"].clone();
+    assert_eq!(record["failed"][MAIN], "incomplete transaction");
     running.stop().await.unwrap();
 }
 
@@ -1684,15 +1739,14 @@ async fn idle_with_identified_incomplete_slots_restores_the_journal_pair() {
     let local = Fake::new(false);
     let (candidate, prior) = pair();
     *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
-    let (result, pin) = tokio::join!(
-        f.apply(&p, &local),
-        f.answer("rules", "req.rules.set", json!({"changed":1}))
-    );
-    result.unwrap();
-    assert_eq!(pin.body["value"]["build"], BASE);
+    tokio::select! {
+        ended = f.apply(&p, &local) => ended.unwrap(),
+        _ = f.answer("rules", "req.rules.set", json!({"changed":1})) => panic!("pinned"),
+    }
     let report = f.report().await;
     assert_eq!(report["units"]["builder"]["installed"], OLD);
     assert_eq!(report["units"]["builder"]["state"], "idle");
+    assert_eq!(report["units"]["builder"]["failed_builds"], json!([]));
     assert_eq!(*local.calls.lock().unwrap(), ["rollback", "health"]);
     running.stop().await.unwrap();
 }
@@ -1802,15 +1856,7 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
         *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
         *local.unavailable.lock().unwrap() = (attempts, after_rollback);
         let stuck = attempts == usize::MAX;
-        if stuck {
-            f.apply(&p, &local).await.unwrap();
-        } else {
-            let (result, _) = tokio::join!(
-                f.apply(&p, &local),
-                f.answer("rules", "req.rules.set", json!({"changed":1}))
-            );
-            result.unwrap();
-        }
+        f.apply(&p, &local).await.unwrap();
         let r = f.report().await;
         let record = &r["units"]["builder"];
         assert_eq!(record["state"], if stuck { "broken" } else { "idle" });
