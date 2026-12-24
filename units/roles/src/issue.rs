@@ -89,7 +89,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Proposal> {
 }
 
 /// The turn's start, by its ID, as the forge writes a time.
-fn started(turn: &str) -> Option<String> {
+pub fn started(turn: &str) -> Option<String> {
     let at = turn.get(..16).filter(|_| job::turn_id(turn))?;
     parse_stamp(at)?;
     Some(format!(

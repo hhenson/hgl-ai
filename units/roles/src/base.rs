@@ -1,10 +1,10 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
-//! the request's version has them on the forge. Only [`crate::distil`]'s turn loads them yet.
+//! the request's version has them on the forge. Only [`crate::lines`]'s turn loads them yet.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
-    distil::Place,
     job::{Job, matches},
     limits::Limits,
+    lines::Place,
     redact::single_line,
     soft_limit::Control,
 };
@@ -78,7 +78,7 @@ fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
     ];
     let repo = repo.into_iter().find_map(Value::as_str);
     let project = repo
-        .filter(|s| matches(s, crate::distil::REPO))
+        .filter(|s| matches(s, crate::lines::REPO))
         .map(|repo| Place {
             repo: repo.into(),
             path: None,
@@ -87,13 +87,13 @@ fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
         (
             "core",
             "the core layer".to_owned(),
-            crate::distil::row(&context["core"]),
+            crate::lines::row(&context["core"]),
         ),
         ("project", "the project layer".to_owned(), project),
         (
             "role",
             format!("the layer of the role {}", j.role),
-            crate::distil::row(&context["layers"][&j.role]),
+            crate::lines::row(&context["layers"][&j.role]),
         ),
     ];
     let unread = || Err("it was not read".to_owned());
@@ -111,7 +111,7 @@ fn wanted(j: &Job, rules: &Value, own: &Place) -> Vec<Layer> {
     if layers.iter().all(|l| l.place != *own) {
         layers.push(Layer {
             key: None,
-            name: crate::distil::layer(j),
+            name: crate::lines::layer(j),
             place: own.clone(),
             read: unread(),
         });

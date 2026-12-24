@@ -37,6 +37,13 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
+        // A gate tree is scratch: what it holds is never saved.
+        let kept_of: Vec<_> = trees
+            .iter()
+            .filter(|tree| tree.suffix != Some("gate"))
+            .map(|tree| tree.dir.clone())
+            .collect();
+        let mut work = Vec::new();
         let mut tips = None;
         let mut branch = None;
         let mut local = None;
@@ -44,6 +51,8 @@ impl Trees {
         let mut copies = Vec::new();
         let mut unpublished = Vec::new();
         let mut patches = BTreeMap::new();
+        // The mark names each file of the salvage: the first can be moved away alone.
+        let mut files = Vec::new();
         for tree in trees {
             if tree.suffix.is_some() {
                 copies.push(tree.key.clone())
@@ -83,6 +92,16 @@ impl Trees {
             let head = self
                 .head_and_state(&src)
                 .map_err(TreeError::BranchBlocked)?;
+            if tree.suffix.is_none()
+                && let Some(file) = &file
+            {
+                // The unchanged merge of a review stands for the head that it reviews.
+                work.push(match &file.head {
+                    Some(topic) if file.review && head == file.start => topic.clone(),
+                    _ => head.clone(),
+                });
+                work.extend(tip.clone());
+            }
             // The proof covers exactly HEAD. A detached checkout can also
             // own a different local branch tip, which still needs live proof.
             let kept = !salvage && recorded && tree.kept_head(&head);
@@ -131,7 +150,7 @@ impl Trees {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let who = Seat::new(tree.suffix.unwrap_or("task"))?;
-                let patch = self
+                let (patch, staged) = self
                     .salvage_tree(
                         &src,
                         &who,
@@ -141,6 +160,10 @@ impl Trees {
                         SalvageOrigin::Advertised(tips),
                     )?
                     .ok_or_else(|| invalid("could not save unpublished work"))?;
+                let bundle = patch.with_extension("bundle");
+                files.push(patch.clone());
+                files.extend(bundle.is_file().then_some(bundle));
+                files.extend(staged);
                 patches.insert(tree.key, patch);
             }
         }
@@ -151,15 +174,23 @@ impl Trees {
             ));
         }
         let saved = self.salvage_path(patches)?;
+        let kept = if p.task.is_some() {
+            self.keep_evidence(&p, &kept_of, &clone, &work)?
+        } else {
+            None
+        };
         let life = if p.task.is_some() {
             p.life()?
         } else {
             Default::default()
         };
         let branch = branch.or(life.branch);
-        let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
+        let mut receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
+        if let Some(kept) = kept {
+            receipt["kept"] = kept;
+        }
         // A task's journal moves with the whole place so its permanent mark
         // cannot precede the rename. Main has no tombstone and its root is
         // the checkout itself, which must stay retryable until the rename.
@@ -170,7 +201,8 @@ impl Trees {
         };
         publish(
             &journal,
-            &json!({"result":receipt,"old":old,"life":life.life,"opened":life.opened}),
+            &json!({"result":receipt,"old":old,"saved":files,"life":life.life,
+                "opened":life.opened}),
         )?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)

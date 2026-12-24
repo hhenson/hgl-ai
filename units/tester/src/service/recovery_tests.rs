@@ -301,7 +301,13 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
 #[tokio::test]
 async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
     let examples = Examples::new();
-    for saved in [Some(&b""[..]), Some(b"{\"v\":1,"), None] {
+    let unknown = br#"{"status":"password=fixture"}"#;
+    for saved in [
+        Some(&b""[..]),
+        Some(&b"{\"v\":1,"[..]),
+        Some(&unknown[..]),
+        None,
+    ] {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
@@ -739,6 +745,79 @@ async fn closure_converges_with_publication_and_answers_logs_from_its_tombstone(
     assert_eq!(w.request(h.as_ref(), &log).await.unwrap(), reply);
 }
 
+/// hgl-ai#3206: the closure stopped with a part of the output removed.
+#[tokio::test]
+async fn a_log_that_a_closure_removed_in_part_is_gone_and_a_wrong_request_is_still_told() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (run, mut summary) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let dir = w.lane.take(&run).unwrap();
+    summary.steps = ["first", "second"]
+        .map(|name| {
+            let mut row = crate::build::StepSummary::new(name, crate::build::StepStatus::Pass);
+            row.log = Some(format!("{name}.log"));
+            std::fs::write(dir.join(format!("{name}.log")), name).unwrap();
+            row
+        })
+        .into();
+    crate::store::write_final(&dir, &summary).unwrap();
+    let example = p
+        .contracts
+        .examples("req.tester.log.v1")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.file.ends_with("step.json"))
+        .unwrap()
+        .value;
+    let ask = async |step: &str, bytes: Option<&str>| {
+        let mut log = example.clone();
+        log["body"] = json!({"id":id,"step":step});
+        if let Some(bytes) = bytes {
+            log["body"]["bytes"] = bytes.into();
+        }
+        let place = hgl_ai_kit::Place::new("examples", 1);
+        let log = Message::decode(&serde_json::to_vec(&log).unwrap(), place).unwrap();
+        w.request(h.as_ref(), &log).await
+    };
+    let t = task(&run).unwrap();
+    let gone = Reply::value(json!({"gone":"with-task","task":t}));
+
+    // A lost log alone is no closure.
+    std::fs::remove_file(dir.join("first.log")).unwrap();
+    assert!(ask("first", None).await.is_err());
+    h.doc_create(&closed(&t), t.clone()).await.unwrap();
+    assert_eq!(ask("first", None).await.unwrap(), gone);
+    // What is left is still served, and tells a wrong request.
+    let left = ask("second", None).await.unwrap().value.unwrap();
+    assert!(left["data"].is_string(), "{left}");
+    for step in ["first", "second"] {
+        assert!(ask(step, Some("wrong")).await.is_err());
+    }
+    let e = ask("third", None).await.unwrap_err();
+    assert!(e.is::<crate::log::NoStep>(), "{e}");
+    let e = ask("artifacts/first/other.xml", None).await.unwrap_err();
+    assert!(!e.is::<crate::log::Gone>(), "{e}");
+
+    let status = dir.join(crate::store::STATUS_FILE);
+    let saved = std::fs::read(&status).unwrap();
+    // One that is there and cannot be read was not removed.
+    std::fs::write(&status, "{").unwrap();
+    assert!(ask("second", None).await.is_err());
+    // A long one is read through its index.
+    std::fs::write(&status, vec![b' '; crate::log::MAX_STATUS as usize + 1]).unwrap();
+    assert_eq!(ask("second", None).await.unwrap(), gone);
+    std::fs::write(&status, saved).unwrap();
+    assert!(ask("second", None).await.is_ok());
+    std::fs::remove_file(&status).unwrap();
+    assert!(dir.exists());
+    assert_eq!(ask("second", None).await.unwrap(), gone);
+}
+
 /// Make `run` one that an event started for `purpose`. No seat asks for it.
 fn planned_for(run: &mut Value, purpose: &str) {
     run["purpose"] = purpose.into();
@@ -845,6 +924,86 @@ async fn shared_runs_start_on_no_issue() {
         assert_eq!(about.head.as_deref(), run["head"].as_str());
         assert_eq!(started.body["task"].is_object(), issue.is_some());
     }
+}
+
+/// hgl-ai#3196: the reasons of the steps carried the path of a log to every reader.
+#[tokio::test]
+async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
+    let examples = Examples::new();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().canonicalize().unwrap().join("tester root");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for (status, step) in [
+        (BuildStatus::NotRun, StepStatus::NotRun),
+        (BuildStatus::Fail, StepStatus::Fail),
+    ] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let (run, mut summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&run, "id").unwrap();
+        // The run's directory has the root's real name, not the one that is set.
+        let why = |root: &Path| Some(format!("{}: denied", root.join("logs/a.log").display()));
+        summary.status = status;
+        summary.steps[0].status = step;
+        summary.steps[0].reason = why(&real);
+        summary.steps[0].first_attempt = Some(Box::new(crate::build::FailedAttempt {
+            exit: Some(1),
+            reason: why(&link),
+            wall_ms: 1,
+            log_bytes: 0,
+            errors: 0,
+            warnings: 0,
+            artifacts: vec![],
+        }));
+        let (set, named) = (link.display(), real.display());
+        summary.tests.failures = vec![crate::build::TestFailure {
+            step: summary.steps[0].name.clone(),
+            name: "t".into(),
+            message: format!("cc -I{set}/a -I{named}/b {set} {set}/c https://forge.example/x"),
+            start: 0,
+            end: 0,
+            source: None,
+        }];
+        let w = worker(&link);
+        w.finish(h.as_ref(), id, &Ok(summary)).await.unwrap();
+        let saved = get(h.as_ref(), id).await.unwrap().value;
+        let row = &saved["steps"][0];
+        assert_eq!(row["reason"], "[path]/logs/a.log: denied");
+        assert_eq!(row["first_attempt"]["reason"], "[path]/logs/a.log: denied");
+        assert_eq!(
+            saved["tests"]["failures"][0]["message"],
+            "cc -I[path]/a -I[path]/b [path] [path]/c https://forge.example/x"
+        );
+        let mut told = vec![saved.to_string()];
+        for m in p.hub.stored() {
+            told.push(String::from_utf8(m.bytes.clone()).unwrap());
+        }
+        assert!(told.len() > 1);
+        for text in told {
+            assert!(!text.contains("tester root"), "{text}");
+            assert!(!text.contains(dir.path().to_str().unwrap()), "{text}");
+        }
+    }
+}
+
+/// hgl-ai#3196: no prune finds the lock file of a run whose directory is gone.
+#[tokio::test]
+async fn a_start_removes_the_lock_files_that_nobody_holds() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (left, held) = ("20261218-172233-9c04ee", "20261218-172234-9c04ee");
+    let other = crate::live::Live::new(&root.path().join("logs"));
+    let _held = other.register(held, 1).unwrap();
+    std::fs::write(other.dir().join(left), b"pid 1\n").unwrap();
+    worker(root.path())
+        .start(p.connect("tester"))
+        .await
+        .unwrap();
+    assert!(!other.dir().join(left).exists());
+    assert!(other.dir().join(held).is_file());
 }
 
 #[test]

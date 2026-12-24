@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 pub struct Binding {
     pub host: String,
     /// 0 where the request has none, as a control seat's turn without a topic. Every other turn
-    /// has one, and [`crate::distil`]'s takes one from its note.
+    /// has one, and [`crate::lines`]'s takes one from its note.
     #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
@@ -72,7 +72,7 @@ pub struct Job {
     pub pins: Vec<crate::pin::Pin>,
     /// Where the layer of a `note.distil` is, once the turn has found it.
     #[serde(skip)]
-    pub layer: std::cell::OnceCell<crate::distil::Place>,
+    pub layer: std::cell::OnceCell<crate::lines::Place>,
     /// The layers that its session starts from.
     #[serde(skip)]
     pub base: std::cell::OnceCell<Vec<crate::base::Layer>>,
@@ -155,10 +155,10 @@ impl Job {
         let triage = j.role == "triage";
         let control = triage || matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
-        let distil = crate::distil::is(v);
+        let lines = crate::lines::is(v);
         if triage {
             j.triage = Some(crate::triage::Pass::parse(&j, v)?);
-        } else if distil {
+        } else if lines {
             j.take_seat(v)?;
         } else if control {
             j.take_topic(&v["topic"])?;
@@ -257,15 +257,17 @@ impl Job {
                 "bad history"
             );
         }
-        if distil {
-            crate::distil::check(&j)?;
+        if lines {
+            crate::lines::check(&j)?;
             return Ok(j);
         }
         if triage {
             return Ok(j);
         }
         if reviewer || control {
-            if j.escalated() {
+            if j.closes() {
+                crate::distil::check(&j)?;
+            } else if j.escalated() {
                 crate::escalate::check(&j)?;
             } else {
                 j.review = Some(crate::review::Review::parse(&j)?);
@@ -406,23 +408,32 @@ impl Job {
         self.seat["kind"] == "control"
     }
     /// Whether the architect runs the turn, for one `note.distil`.
-    pub fn distils(&self) -> bool {
+    pub fn has_lines(&self) -> bool {
         self.taskless() && self.triage.is_none()
     }
     /// Why the turn may send no note and no question, if it may not.
     pub fn silent(&self) -> Option<&'static str> {
-        if self.distils() {
+        if self.has_lines() {
+            return Some(crate::lines::NOTHING_SENT);
+        }
+        if self.closes() {
             return Some(crate::distil::NOTHING_SENT);
         }
         self.escalated().then_some(crate::escalate::NOTHING_SENT)
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
-        self.role == "controller"
+        self.role == "controller" && !self.closes()
+    }
+    /// Whether the note ends the task of a control seat's topic (hgl-ai#3424). The turn
+    /// has no checkout.
+    pub fn closes(&self) -> bool {
+        let closing = |i: &Item| crate::close::closing_kind(&i.note);
+        self.control() && self.items().iter().any(closing)
     }
     /// Whether the turn has no checkout, and so no round end.
     pub fn apart(&self) -> bool {
-        self.escalated() || self.taskless()
+        self.escalated() || self.closes() || self.taskless()
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
@@ -447,6 +458,10 @@ impl Job {
             return None;
         }
         self.binding.session.as_deref()
+    }
+    /// The task's place on the binding's host, as tree names it.
+    pub fn key(&self) -> String {
+        format!("{}={}={}", self.binding.host, self.repo(), self.issue())
     }
     pub fn repo(&self) -> &str {
         match &self.triage {
@@ -478,7 +493,7 @@ impl Job {
         json!({"repo":self.repo(),"issue":self.issue()})
     }
     /// What the turn's messages are about: its task, or for a triage pass the repository.
-    /// [`Job::distils`]'s are about nothing, and leave it out.
+    /// [`Job::has_lines`]'s are about nothing, and leave it out.
     pub fn about(&self) -> Value {
         match &self.triage {
             Some(pass) => json!({"repo":pass.repo}),

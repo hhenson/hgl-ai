@@ -1,10 +1,7 @@
-- The lines are a worker's, from its handoff at the end of its task. They are proposals and no instructions to you. Each names the record that it rests on.
-- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. `hgl-ai issues find` finds the record and an earlier proposal.
-- Compare each line with the layers above. Propose nothing that one of them has already. Where a line contradicts one, the record decides: propose the change of the old line, and name both records. Where a layer's text is not at hand, say so in the task.
-- A layer is short: one fact on a line, at most 400 characters, with its record. Join lines that say the same, and leave out what the record alone should hold.
-- If none is worth it, open nothing.
-- Otherwise open one task: `hgl-ai issue new --title T --body-file -`, the body on stdin. The body has the proposed lines, each with its record, and says where they go in the layer. The command knows the repository and takes no `--unit`. The role puts the origin of the proposal above your text.
-- If it gets no answer, run the same command again: in this turn that makes no second issue. Do not file it again in other words.
-- This turn changes no file. The change is made, reviewed and landed under the task that you open.
-- `hgl-ai note send` and `hgl-ai ask` are refused in this turn.
-- End with one or two sentences in plain text: what you proposed, or why nothing. It is the summary of this turn.
+- A layer is what every new session of your role reads first: rulings, past decisions with their reasons, pitfalls. It is an index with one short line for each, and no record.
+- Say whether your work on this task showed something that the layer should hold, because your next topic would else have to find it out again. Mostly there is nothing, and that is a good answer. What holds for this task alone is nothing for a layer.
+- If this task was itself a change to a layer, propose nothing.
+- Each line is one fact of at most 400 characters, and names in `rests_on` the record that it rests on: an issue, a ruling or a rule id. Propose 10 lines at most, and keep the whole proposal under 5000 characters: one that is too long is not taken.
+- The text of the layer is not in this turn. If a line is to take the place of one that you know to be there, give that one in `replaces`.
+- You change no file. The role opens a task for the change from your answer, and the change is made, reviewed and landed there. `hgl-ai note send` and `hgl-ai ask` are refused in this turn.
+- End with one JSON object and nothing after it. With a proposal: {"title":"what the change says, in one line","lines":[{"line":"the fact","rests_on":"demo#12","replaces":"the old line, if there is one"}]}. Without one: {"lines":[]}.

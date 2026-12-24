@@ -121,7 +121,13 @@ fn an_open_question_holds_an_override_too() {
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["messages"], json!([]));
     let why = r["failure"]["why"].as_str().unwrap();
-    assert!(why.contains("q-0123abcd"), "{why}");
+    for part in [
+        "q-0123abcd",
+        "`hgl-ai thread override close ID --reason TEXT`",
+        "`hgl-ai coordinator override step demo#12 assign --reason TEXT`",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
     // Answered, withdrawn or closed, it is no more in the list.
     j["handoff"]["record"]["role"]["asked"] = json!([]);
     assert!(find(&f.turn(&j), "evt.roles.ready").is_some());

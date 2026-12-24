@@ -295,6 +295,9 @@ impl Executor for Local {
         let mut out = super::Collected::default();
         let mut total = 0u64;
         let limit = target.limit;
+        // Something that matches could not be read. Whatever its name is now, the
+        // attempt can make a report of it.
+        let mut unread = false;
         // A glob matches files in a single directory. Use its ordinal
         // instead of copying absolute or child-controlled parent paths.
         for (index, p) in patterns.iter().enumerate() {
@@ -315,17 +318,20 @@ impl Executor for Local {
                 // A glob in a directory that was never produced has no matches.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                unread = true;
                 out.reports_incomplete |= selects_xml;
                 continue;
             };
             let mut names = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
+                    unread = true;
                     out.reports_incomplete |= selects_xml;
                     continue;
                 };
@@ -334,8 +340,9 @@ impl Executor for Local {
                     if n != "." && n != ".." && wildcard(&pat, n) {
                         names.push(n.to_owned());
                     }
-                } else if name.to_bytes().ends_with(b".xml") && wildcard(&pat, name.to_bytes()) {
-                    out.reports_incomplete = true;
+                } else if wildcard(&pat, name.to_bytes()) {
+                    unread = true;
+                    out.reports_incomplete |= name.to_bytes().ends_with(b".xml");
                 }
             }
             names.sort();
@@ -360,11 +367,21 @@ impl Executor for Local {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        unread = true;
                         out.reports_incomplete |= name.ends_with(".xml");
                         let name = crate::redact::single_line(&name, 200);
                         out.left_out.push(format!("{name} {e}"));
                     }
                 }
+            }
+        }
+        // The attempt can open what is closed here, and move or rename it. The
+        // workspace was listed when it was made, so its files are known all the same.
+        if target.before && unread {
+            for (path, version) in self.states.files(ws) {
+                let seen = target.seen.files.entry(version);
+                let seen = seen.or_insert_with(|| super::Seen::of(None));
+                seen.paths.insert(path);
             }
         }
         out
@@ -473,6 +490,28 @@ fn refusal(
     }
 }
 
+impl super::Seen {
+    fn of(path: Option<PathBuf>) -> Self {
+        Self {
+            paths: path.into_iter().collect(),
+            others: super::Others::Seen,
+            digest: None,
+            unchanged: false,
+        }
+    }
+}
+
+fn file_version(meta: &std::fs::Metadata) -> super::FileVersion {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    )
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -483,9 +522,12 @@ fn copy_artifact(
     count: usize,
     (limit, used): (ArtifactLimit, u64),
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
+    use super::Others;
     use rustix::fs::{Mode, OFlags, openat};
+    use std::collections::btree_map::Entry;
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+    let report = name.ends_with(".xml");
     let mut file = std::fs::File::from(openat(
         directory,
         name,
@@ -494,22 +536,32 @@ fn copy_artifact(
     )?);
     let meta = file.metadata()?;
     let refused = refusal(&meta, count, limit, used).map(std::io::Error::other);
-    let version = (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-    );
+    let version = file_version(&meta);
     // Inventory every version even at the limit, so retries
     // continue to exclude unchanged first-attempt reports.
     let path = dir.join(name);
-    match target.seen.entry(version) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(super::Seen { path, digest: None });
+    let aliased = || std::io::Error::other("moved, or has two names");
+    // The bytes of a file that is only handed on say nothing about its other names.
+    let mut handed_on = false;
+    match target.seen.files.entry(version) {
+        Entry::Vacant(entry) => {
+            entry.insert(super::Seen::of(Some(path)));
         }
-        std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().path == path => {
-            if !meta.is_file() {
+        Entry::Occupied(mut entry) if target.before => {
+            entry.get_mut().paths.insert(path);
+            return Ok(None);
+        }
+        Entry::Occupied(mut entry) if !report && !matches!(entry.get().others, Others::Seen) => {
+            match &entry.get().others {
+                Others::Kept(kept) if *kept == path => return Ok(None),
+                Others::Kept(_) => return Err(aliased()),
+                _ => entry.get_mut().others = Others::Kept(path),
+            }
+            handed_on = true;
+        }
+        Entry::Occupied(mut entry) if entry.get().paths.contains(&path) => {
+            // One comparison is enough for all the names of a file.
+            if !meta.is_file() || entry.get().unchanged {
                 return Ok(None);
             }
             let Some(before) = entry.get().digest else {
@@ -518,15 +570,16 @@ fn copy_artifact(
             };
             let limit = meta.len() + 1;
             if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
+                entry.get_mut().unchanged = true;
                 return Ok(None);
             }
-            // Not read again until the copy below is whole.
+            // Not read again until the copy below is whole. Its other names are now
+            // names of this report.
             entry.get_mut().digest = None;
+            entry.get_mut().paths = [path].into();
             std::io::Seek::rewind(&mut file)?;
         }
-        std::collections::btree_map::Entry::Occupied(_) => {
-            return Err(std::io::Error::other("moved, or has two names"));
-        }
+        Entry::Occupied(_) => return Err(aliased()),
     }
     if let Some(e) = refused {
         return Err(e);
@@ -537,7 +590,7 @@ fn copy_artifact(
     if bytes != meta.len() {
         return Err(std::io::Error::other("changed while it was copied"));
     }
-    if let Some(seen) = target.seen.get_mut(&version) {
+    if !handed_on && let Some(seen) = target.seen.files.get_mut(&version) {
         seen.digest = Some(digest);
     }
     let to = dest.join(name);
@@ -547,6 +600,52 @@ fn copy_artifact(
         ))?;
     tmp.persist_noclobber(&to)?;
     Ok(Some((to, bytes)))
+}
+
+#[test]
+fn the_names_of_an_unchanged_file_are_compared_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("reports");
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::write(reports.join("a.xml"), "old").unwrap();
+    std::fs::hard_link(reports.join("a.xml"), reports.join("b.xml")).unwrap();
+    let directory: std::os::fd::OwnedFd = std::fs::File::open(&reports).unwrap().into();
+    let mut seen = super::ArtifactVersions::default();
+    let mut collect = |name: &str, before: bool| {
+        let limit = ArtifactLimit::default();
+        let dest = dir.path().join(if before { "before" } else { "after" });
+        let mut target = super::ArtifactTarget {
+            before,
+            dir: &dest,
+            seen: &mut seen,
+            limit,
+        };
+        let copy = copy_artifact(
+            &directory,
+            &reports,
+            name,
+            &dest,
+            &mut target,
+            0,
+            (limit, 0),
+        );
+        copy.unwrap().is_some()
+    };
+    assert!(collect("a.xml", true) && !collect("b.xml", true));
+    assert!(!collect("a.xml", false));
+    // Other bytes of the same version: only one more comparison could tell.
+    let time = reports
+        .join("a.xml")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(reports.join("a.xml"), "new").unwrap();
+    let file = std::fs::File::options()
+        .write(true)
+        .open(reports.join("a.xml"));
+    file.unwrap().set_modified(time).unwrap();
+    assert!(!collect("b.xml", false));
 }
 
 #[test]

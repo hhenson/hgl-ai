@@ -407,7 +407,7 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
 }
 
 /// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
-pub fn distil(j: &Job, limits: &Limits) -> String {
+pub fn lines(j: &Job, limits: &Limits) -> String {
     let b = &j.binding;
     let place = match j.layer.get() {
         Some(place) => match &place.path {
@@ -445,13 +445,35 @@ pub fn distil(j: &Job, limits: &Limits) -> String {
         b.runtime,
         b.family,
         b.model,
-        crate::distil::layer(j),
-        include_str!("../skills/distil.md")
+        crate::lines::layer(j),
+        include_str!("../skills/lines.md")
     );
     s.push_str(&crate::relay::commands(&j.role, limits));
     s.push_str("The note, with text from the worker\n");
     let note = &j.items()[0].note;
     let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+    s
+}
+
+/// A control seat's last turn on a task, for the layer of its role (hgl-ai#3424).
+pub fn distil(j: &Job, place: &crate::distil::Place, limits: &Limits) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nTask {}#{} is over, as the note below says, and this is your last turn on it: your session on it is then forgotten. The layer of your role is `{}` in the repository `{}`. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        place.path,
+        place.repo,
+        include_str!("../skills/distil.md")
+    );
+    s.push_str(&crate::relay::lookups());
+    context(j, limits, &mut s);
     s
 }
 
