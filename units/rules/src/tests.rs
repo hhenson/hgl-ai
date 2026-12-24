@@ -2,6 +2,8 @@
 mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
+#[path = "../tests/support/inputs.rs"]
+mod inputs;
 mod lifecycle;
 mod relay;
 mod review;
@@ -1956,4 +1958,38 @@ async fn recovery_keeps_an_account_even_without_a_live_login() {
     recover_latest(&ctx).await;
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+}
+
+/// The build lists the folder of examples, so one that is added later is tested too.
+#[test]
+fn every_mix_example_is_accepted_but_the_one_without_models() {
+    // From before the document had `models`. An example is never changed, readers still
+    // accept its shape, and rules never infers a model's family (hgl-ai#3117).
+    const WITHOUT_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json";
+    let mut old = None;
+    let mut passed = 0;
+    for (name, text) in inputs::CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.starts_with("rules/doc.rules.v2.examples/ok/"))
+    {
+        let doc: Value = serde_json::from_str(text).unwrap();
+        if doc.get("mix").is_none() {
+            continue;
+        }
+        assert!(schema::accepts("doc.rules.v2", &doc), "{name}");
+        if name == WITHOUT_MODELS {
+            old = Some(doc);
+            continue;
+        }
+        validate::typed(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
+        passed += 1;
+    }
+    assert!(passed > 0);
+
+    let mut old = old.expect(WITHOUT_MODELS);
+    let refused = |doc: &Value| validate::typed(doc).unwrap_err().to_string();
+    // Its control seats are checked before its mix.
+    assert_eq!(refused(&old), "missing model or mismatched family");
+    old.as_object_mut().unwrap().remove("seat").unwrap();
+    assert_eq!(refused(&old), "unknown mix model");
 }
