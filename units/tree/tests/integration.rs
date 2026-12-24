@@ -1853,21 +1853,74 @@ fn a_place_is_not_opened_by_hand_while_an_earlier_salvage_is_left() {
         };
         refused(&[&index, &patches[0], &patches[1]]);
         fs::remove_file(&index).unwrap();
-        if named {
-            refused(&[&patches[0], &patches[1]]);
-            fs::remove_file(&patches[0]).unwrap();
-            refused(&[&patches[1]]);
-        }
-        for patch in &patches {
-            let _ = fs::remove_file(patch);
-        }
+        refused(&[&patches[0], &patches[1]]);
+        fs::remove_file(&patches[0]).unwrap();
+        refused(&[&patches[1]]);
+        fs::remove_file(&patches[1]).unwrap();
         f.ok(&REOPEN, Value::Null);
         f.ok(&["make"], of(70));
     }
 }
 
-/// #4531: the branch tip of an earlier removal counts too, until an opening by hand has
-/// checked it.
+/// Review of #4821: only the separate patch has an edit that was staged and then undone in
+/// the file.
+#[test]
+fn a_place_is_not_opened_by_hand_while_a_file_beside_its_patch_is_left() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    commit(&f.git, &src, "mine", "mine", "mine");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    f.git
+        .run(&src, ["restore", "--source=HEAD", "--worktree", "base"])
+        .unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = PathBuf::from(saved["salvage"].as_str().unwrap());
+    let text = fs::read_to_string(&patch).unwrap();
+    let staged = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# staged patch: "));
+    let staged = PathBuf::from(staged.unwrap());
+    assert!(fs::read_to_string(&staged).unwrap().contains("staged only"));
+    let bundle = patch.with_extension("bundle");
+    fs::remove_file(&patch).unwrap();
+    for file in [&staged, &bundle] {
+        let (code, refused) = f.call(&REOPEN, Value::Null);
+        assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+        let why = refused["error"].as_str().unwrap();
+        assert!(
+            why.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{why}"
+        );
+        fs::remove_file(file).unwrap();
+    }
+    let (_, refused) = f.call(&REOPEN, Value::Null);
+    let why = refused["error"].as_str().unwrap();
+    assert!(why.contains("the task's branch ended at"), "{why}");
+}
+
+/// Review of #4821: a rebase after an opening by hand can take the tip off the forge.
+#[test]
+fn an_opening_by_hand_does_not_settle_the_tip_before_it() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    f.ok(&REOPEN, Value::Null);
+    f.rebase_topic();
+    f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let (code, refused) = f.call(&REOPEN, Value::Null);
+    assert_eq!((code, &refused["code"]), (1, &json!("not-on-forge")));
+    assert!(refused["error"].as_str().unwrap().contains(&f.head));
+    let to = format!("{}:refs/heads/before", f.head);
+    f.git.run(&f.seed, ["push", "origin", &to]).unwrap();
+    f.ok(&REOPEN, Value::Null);
+}
+
+/// #4531: the branch tip of an earlier removal counts too.
 #[test]
 fn a_place_is_not_opened_by_hand_while_the_forge_lacks_an_earlier_tip() {
     let f = Fixture::new();

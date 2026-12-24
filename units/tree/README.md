@@ -33,7 +33,7 @@ error `tree` and names the submodule. The next `make` or `copy` finishes it.
 A first clone that was stopped is made anew. A repository whose directory is gone
 follows a changed address too, before a fetch and before `remove` asks its forge.
 Where the next commit has ordinary files in the place of a clean submodule, its
-directory goes first. If a worker's tree is refused the move, it is put back.
+directory stands aside, and comes back as it was if the move is refused.
 
 A submodule follows the pin while it stands, without an edit, at a commit that
 its forge gave or still has on a branch or tag. An object that only the tree
@@ -92,8 +92,9 @@ each opening, and the next mark takes them over.
 `reopen KEY --reason TEXT` is the way out by hand. It opens a removed place in
 the life that it ended with and records the time, the reason and what the mark
 said. It refuses with `not-on-forge` while the mark names unsaved work, of the
-last removal or of one before it: a salvage file that is still in `salvage/`, each
-patch of an index included, or a branch tip that the forge lacks. Push that work,
+last removal or of one before it: a salvage file that is still in `salvage/`, with
+each patch of an index, its bundle and its staged patch, or a branch tip that the
+forge lacks, also one that a later rebase replaced. Push that work,
 move the salvage files away and run it again. An earlier tip that the clone no
 longer has is passed over.
 

@@ -145,7 +145,11 @@ impl Trees {
     /// or of an earlier one: a salvage that is still where the removal put it, or a branch
     /// tip that the forge lacks now. Requires the clone lock.
     fn check_saved(&self, p: &Place) -> Result<()> {
-        let mark = read(&p.mark())?.unwrap_or_default();
+        let mut mark = read(&p.mark())?.unwrap_or_default();
+        if self.name_salvaged(&mut mark)? {
+            // Before a refusal: the operator can move the index away first.
+            publish(&p.mark(), &mark)?;
+        }
         let opened = mark["opened"].as_array().map_or(&[][..], Vec::as_slice);
         let unsaved = |what: String| Err(TreeError::Refused("not-on-forge", what));
         let mut left = Vec::new();
@@ -171,11 +175,7 @@ impl Trees {
                 left.join(", ")
             ));
         }
-        // An opening by hand has checked the tip before it. A later rebase is no loss.
-        let earlier = opened
-            .iter()
-            .filter(|o| o["reason"].is_null())
-            .filter_map(|o| o["after"]["old"].as_str());
+        let earlier = opened.iter().filter_map(|o| o["after"]["old"].as_str());
         let last = mark["old"].as_str();
         let tips_then: Vec<_> = last.into_iter().chain(earlier).collect();
         if tips_then.is_empty() {
@@ -201,28 +201,84 @@ impl Trees {
         }
         Ok(())
     }
+
+    /// Complete the records of a mark that do not name the files of their salvage, as those
+    /// of an earlier version. Whether one was changed.
+    fn name_salvaged(&self, mark: &mut Value) -> Result<bool> {
+        let mut changed = self.name_files(mark)?;
+        if let Some(opened) = mark.get_mut("opened").and_then(Value::as_array_mut) {
+            for after in opened.iter_mut().filter_map(|o| o.get_mut("after")) {
+                changed |= self.name_files(after)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn name_files(&self, record: &mut Value) -> Result<bool> {
+        if record["saved"].is_array() {
+            return Ok(false);
+        }
+        let Some(file) = record["result"]["salvage"].as_str() else {
+            return Ok(false);
+        };
+        let files = self.salvaged(Path::new(file))?;
+        if files.is_empty() {
+            return Ok(false);
+        }
+        record["saved"] = json!(files);
+        Ok(true)
+    }
+
+    /// The files of the salvage at `file`, a patch or an index of patches: each patch, the
+    /// bundle beside it and the separate patch of staged changes that it names.
+    pub(crate) fn salvaged(&self, file: &Path) -> Result<Vec<PathBuf>> {
+        let load = |path: &Path| match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(TreeError::io(path, e)),
+        };
+        let patches: Vec<PathBuf> = if file.extension().is_some_and(|e| e == "json") {
+            let Some(index) = load(file)? else {
+                return Ok(Vec::new());
+            };
+            serde_json::from_slice::<BTreeMap<String, PathBuf>>(&index)
+                .map_err(|source| TreeError::Json {
+                    path: file.to_owned(),
+                    source,
+                })?
+                .into_values()
+                .collect()
+        } else {
+            vec![file.to_owned()]
+        };
+        let dir = self.layout.salvage_dir();
+        let mut files = Vec::new();
+        for patch in patches {
+            let bundle = patch.with_extension("bundle");
+            if bundle.symlink_metadata().is_ok() {
+                files.push(bundle);
+            }
+            let text = load(&patch)?.unwrap_or_default();
+            files.extend(
+                text.split(|&b| b == b'\n')
+                    .filter_map(|line| line.strip_prefix(STAGED_PATCH.as_bytes()))
+                    .filter_map(|path| std::str::from_utf8(path).ok())
+                    .map(PathBuf::from)
+                    // A commit message in the patch can have such a line too.
+                    .filter(|path| path.parent() == Some(dir.as_path())),
+            );
+            files.push(patch);
+        }
+        Ok(files)
+    }
 }
 
-/// The salvage that the record of a removal names: its file, and each patch where that file
-/// is an index. An older record does not name the patches, so the index is read.
+/// The salvage that the record of a removal names, with the files that belong to it.
 fn saved_files(record: &Value) -> Vec<PathBuf> {
-    let Some(file) = record["result"]["salvage"].as_str().map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let patches = if let Some(saved) = record["saved"].as_array() {
-        saved
-            .iter()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect()
-    } else if file.extension().is_some_and(|e| e == "json") {
-        read_regular(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<BTreeMap<String, PathBuf>>(&text).ok())
-            .map(|index| index.into_values().collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    std::iter::once(file).chain(patches).collect()
+    let saved = record["saved"].as_array().into_iter().flatten();
+    std::iter::once(&record["result"]["salvage"])
+        .chain(saved)
+        .filter_map(Value::as_str)
+        .map(PathBuf::from)
+        .collect()
 }

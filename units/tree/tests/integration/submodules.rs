@@ -1103,27 +1103,95 @@ fn a_submodule_that_comes_back_follows_its_changed_address() {
 /// Ruling on #4685: the forge that `.gitmodules` names now decides at a removal.
 #[test]
 fn a_removal_asks_the_new_forge_of_a_submodule_without_a_directory() {
+    for deinit in [false, true] {
+        let w = world();
+        let f = &w.f;
+        let tree = f.topic();
+        let src = tree.join("src");
+        let core = src.join(CORE);
+        let moved = mirror(&w);
+        let start = rev(f, &core, "HEAD");
+        f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
+        commit(&f.git, &core, "mine", "mine", "mine");
+        f.git.run(&core, ["push", "origin", "mine"]).unwrap();
+        f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+        readdress(&w, &src, &moved);
+        record(f, &src);
+        push(f, &src, "topic");
+        if deinit {
+            f.git
+                .run(&src, ["submodule", "deinit", "--force", CORE])
+                .unwrap();
+        } else {
+            fs::remove_dir_all(&core).unwrap();
+        }
+        f.free(KEY, turn("impl"));
+        // Git cannot take the new address: the old forge is no answer.
+        let lock = f.root.join("work/clones/demo/config.lock");
+        fs::write(&lock, "held").unwrap();
+        let why = w.error(&["remove", KEY], Value::Null, "tree");
+        assert!(why.contains("submodule spec/core"), "{why}");
+        fs::remove_file(lock).unwrap();
+        let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(why.contains("commit in submodule spec/core"), "{why}");
+        let first = f.root.join("core.git");
+        f.git
+            .run(&first, ["push", moved.to_str().unwrap(), "mine"])
+            .unwrap();
+        f.ok(&["remove", KEY], Value::Null);
+        assert!(!tree.exists());
+    }
+}
+
+/// Review of #4821: the address of a nested submodule is relative to its parent's.
+#[test]
+fn a_removal_resolves_a_nested_address_against_the_new_forge() {
     let w = world();
     let f = &w.f;
+    let args = ["config", "--file", ".gitmodules"];
+    let relative = ["submodule.spec/deep.url", "../deep.git"];
+    f.git
+        .run(&w.core, args.into_iter().chain(relative))
+        .unwrap();
+    f.git.run(&w.core, ["add", ".gitmodules"]).unwrap();
+    let pin = record(f, &w.core);
+    push(f, &w.core, "main");
+    w.pin("topic", &pin);
     let tree = f.topic();
     let src = tree.join("src");
-    let core = src.join(CORE);
-    let moved = mirror(&w);
-    let start = rev(f, &core, "HEAD");
-    f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
-    commit(&f.git, &core, "mine", "mine", "mine");
-    f.git.run(&core, ["push", "origin", "mine"]).unwrap();
-    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
-    readdress(&w, &src, &moved);
+    let deep = src.join(DEEP);
+    let other = f.root.join("other");
+    for repo in ["core.git", "deep.git"] {
+        let paths = [f.root.join(repo), other.join(repo)];
+        let clone = ["clone", "--quiet", "--bare"].into_iter();
+        f.git
+            .run(
+                &f.root,
+                clone.chain(paths.iter().map(|p| p.to_str().unwrap())),
+            )
+            .unwrap();
+    }
+    let start = rev(f, &deep, "HEAD");
+    f.git.run(&deep, ["checkout", "-b", "mine"]).unwrap();
+    commit(&f.git, &deep, "mine", "mine", "mine");
+    f.git.run(&deep, ["push", "origin", "mine"]).unwrap();
+    f.git.run(&deep, ["checkout", "--detach", &start]).unwrap();
+    readdress(&w, &src, &other.join("core.git"));
     record(f, &src);
     push(f, &src, "topic");
-    fs::remove_dir_all(&core).unwrap();
+    fs::remove_dir_all(src.join(CORE)).unwrap();
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
-    assert!(why.contains("commit in submodule spec/core"), "{why}");
-    let first = f.root.join("core.git");
+    assert!(
+        why.contains(&format!("commit in submodule {DEEP}")),
+        "{why}"
+    );
+    let to = other.join("deep.git");
     f.git
-        .run(&first, ["push", moved.to_str().unwrap(), "mine"])
+        .run(
+            &f.root.join("deep.git"),
+            ["push", to.to_str().unwrap(), "mine"],
+        )
         .unwrap();
     f.ok(&["remove", KEY], Value::Null);
     assert!(!tree.exists());
@@ -1195,15 +1263,19 @@ fn a_restore_leaves_nothing_of_a_replaced_submodule() {
         }
         f.git.run(&src, ["checkout", "--detach", &at]).unwrap();
         assert!(src.join(CORE).join(".git").is_file());
+        // The branch cannot move: the checkout goes back, and the directory as it was.
+        let pin = w.at(&tree, CORE);
+        let lock = f.root.join("work/clones/demo/refs/heads/topic.lock");
+        fs::write(&lock, "held").unwrap();
+        w.error(&["make"], again(), "not-clean");
+        assert_eq!(f.head(&tree), at);
+        assert!(src.join(CORE).join(".git").is_file());
+        assert_eq!(w.at(&tree, CORE), pin);
+        assert!(src.join(DEEP).join("README").is_file());
         if !leftover {
-            // The branch cannot move: the checkout goes back, with its submodule.
-            let lock = f.root.join("work/clones/demo/refs/heads/topic.lock");
-            fs::write(&lock, "held").unwrap();
-            w.error(&["make"], again(), "not-clean");
-            assert_eq!(f.head(&tree), at);
             w.proved(&tree);
-            fs::remove_file(lock).unwrap();
         }
+        fs::remove_file(lock).unwrap();
         f.ok(&["make"], again());
         assert_eq!(f.head(&tree), head);
         let on = f.git.run(&src, ["symbolic-ref", "--short", "HEAD"]);

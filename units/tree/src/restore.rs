@@ -235,23 +235,19 @@ impl Trees {
                 ["--no-replace-objects", "read-tree", "-m", "-u", from, to],
             )
         };
-        let moved = self
-            .vacate_submodules(src, target, Fill::Worker)
-            .map_err(|_| blocked("could not clear the directories of replaced submodules"))
-            .and_then(|()| {
-                checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))
-            });
-        if let Err(e) = moved {
-            self.put_back_submodules(src);
-            return Err(e);
-        }
-        if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
-            checkout(target, head)
-                .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
-            self.put_back_submodules(src);
-            return Err(e);
-        }
-        Ok(())
+        self.vacating(src, &[target], Fill::Worker, || {
+            checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))?;
+            if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
+                checkout(target, head)
+                    .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
+                return Err(e);
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            e @ TreeError::BranchBlocked(_) => e,
+            _ => blocked("could not clear the directories of replaced submodules"),
+        })
     }
 
     fn attach_restored_branch(

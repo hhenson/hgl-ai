@@ -84,6 +84,8 @@ impl TreeError {
 pub type Result<T> = std::result::Result<T, TreeError>;
 
 pub const TASK_FILE: &str = "task.json";
+/// In a salvage patch, before the path of the separate patch of its staged changes.
+const STAGED_PATCH: &str = "# staged patch: ";
 /// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
 /// gone), kept until the removal finishes so a retry knows the branch to delete.
 pub const REMOVING_FILE: &str = "task.removing.json";
@@ -427,13 +429,9 @@ impl Trees {
             // Conversion or retry after checkout. Keep the worktree and its
             // output. The same branch selection and salvage apply as on add.
             let args = ["checkout", "--no-overwrite-ignore", track, "-B", &own, from];
-            let moved = self
-                .vacate_submodules(&src, from, submodule::Fill::Worker)
-                .and_then(|()| self.git.run(&src, args));
-            if let Err(e) = moved {
-                self.put_back_submodules(&src);
-                return Err(e);
-            }
+            self.vacating(&src, &[from], submodule::Fill::Worker, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             let args: [&std::ffi::OsStr; 7] = [
                 "worktree".as_ref(),
@@ -635,19 +633,16 @@ impl Trees {
             main.as_ref(),
         ];
         if src.join(".git").exists() {
-            for next in [main.as_str(), head] {
-                self.vacate_submodules(&src, next, submodule::Fill::Copy)?;
-            }
-            self.git.run(
-                &src,
-                [
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    "--no-overwrite-ignore",
-                    &main,
-                ],
-            )?;
+            let args = [
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-overwrite-ignore",
+                &main,
+            ];
+            self.vacating(&src, &[&main, head], submodule::Fill::Copy, || {
+                self.git.run(&src, args)
+            })?;
         } else {
             self.git.run(clone, args)?;
         }
@@ -1192,7 +1187,7 @@ impl Trees {
                     let mut patch = format!("# hgl-ai salvage of {seat} {}#{} at {now}\n# staged changes against {base}\n", task.repo, task.issue).into_bytes();
                     patch.extend(staged);
                     let path = self.write_salvage(seat, task, &now, patch, None)?;
-                    let mut both = format!("# staged patch: {}\n", path.display()).into_bytes();
+                    let mut both = format!("{STAGED_PATCH}{}\n", path.display()).into_bytes();
                     both.extend(diff);
                     diff = both;
                 }
@@ -1708,13 +1703,9 @@ impl Trees {
             "--quiet",
             pushed,
         ];
-        let moved = self
-            .vacate_submodules(src, pushed, submodule::Fill::Worker)
-            .and_then(|()| self.git.run(src, args));
-        if let Err(e) = moved {
-            self.put_back_submodules(src);
-            return Err(e);
-        }
+        self.vacating(src, &[pushed], submodule::Fill::Worker, || {
+            self.git.run(src, args)
+        })?;
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 

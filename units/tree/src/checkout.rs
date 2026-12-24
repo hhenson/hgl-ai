@@ -620,9 +620,7 @@ impl Trees {
                 self.git
                     .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
                 self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
-                for next in [base, head] {
-                    self.vacate_submodules(&dir.join("src"), next, Fill::Gate)?;
-                }
+                self.vacating(&dir.join("src"), &[base, head], Fill::Gate, || Ok(()))?;
             } else {
                 self.safe_to_move(dir, &f, &tips)?;
             }
@@ -706,11 +704,8 @@ impl Trees {
         let src = p.dir.join("src");
         if reused {
             self.clean_head(&p.dir, &p.repo)?;
-            self.vacate_submodules(&src, start, Fill::Copy)?;
-            self.git.run(
-                &src,
-                ["checkout", "--no-overwrite-ignore", "--detach", start],
-            )?;
+            let args = ["checkout", "--no-overwrite-ignore", "--detach", start];
+            self.vacating(&src, &[start], Fill::Copy, || self.git.run(&src, args))?;
         } else {
             for sub in ["build", "tmp"] {
                 mkdir(&p.dir.join(sub))?
