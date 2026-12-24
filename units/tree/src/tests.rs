@@ -2589,6 +2589,43 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
     (trees, marker)
 }
 
+/// Git, or a wrapper of it, can say more on stderr than a pipe holds before it answers.
+#[test]
+fn a_talkative_git_does_not_stop_a_locked_removal() {
+    let e = env();
+    let (trees, _) = faulty_trees(&e);
+    let made = e
+        .trees
+        .create(&seat("w1"), &task(84), &implement("Talk"))
+        .unwrap();
+    let src = made.dir.join("src");
+    let head = e.git.run(&src, ["rev-parse", "HEAD"]).unwrap();
+    let head = head.trim();
+    let wrapper = e.root.join("git-faulty");
+    let script = "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x >&2\nexec git \"$@\"\n";
+    // Written by another process, as in `faulty_trees`: this one never has it open to write.
+    let written = std::process::Command::new("sh")
+        .args(["-c", r#"printf %s "$1" >"$2""#, "sh", script])
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let clone = e.root.join("work/clones/demo");
+    let name = "refs/hgl-ai/probe";
+    let exists = || e.git.check(&clone, ["show-ref", "--exists", name]).unwrap();
+    e.git.run(&clone, ["update-ref", name, head]).unwrap();
+    let delete = |held: Result<()>| {
+        trees
+            .git
+            .delete_ref_holding(&clone, name, head, || held)
+            .is_ok()
+    };
+    assert!(!delete(Err(TreeError::Invalid("stop".into()))));
+    assert!(exists(), "an error while the lock is held keeps the ref");
+    assert!(delete(Ok(())));
+    assert!(!exists());
+}
+
 /// r6's finding 1 at ba5640e0: whichever ref read fails (exit 128), a create never resets
 /// a leftover branch's private commit unsalvaged. It fails, leaving the branch as it was,
 /// or it salvages first; once git works again the commit is salvaged.
@@ -4381,10 +4418,10 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     std::fs::create_dir_all(p.retired().join("demo#12/src")).unwrap();
     std::fs::write(p.retired().join("demo#12/src/rest"), "rest").unwrap();
     let patch = e.root.join("work/salvage/task-demo-12.patch");
+    let copies = serde_json::json!({"dir":"files-x","files":["notes"],"left":[]});
     std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
     std::fs::write(&patch, "staged").unwrap();
-    let journal =
-        serde_json::json!({"result":{"key":p.key,"salvage":patch},"old":null,"life":8,"opened":[]});
+    let journal = serde_json::json!({"result":{"key":p.key,"salvage":patch,"kept":copies},"old":null,"life":8,"opened":[]});
     let path = p.journal_path(&p.retired());
     publish(&path, &journal).unwrap();
     assert!(e.trees.remove_place(&p.key, false).is_err());
@@ -4399,7 +4436,8 @@ fn an_earlier_versions_removal_keeps_its_patch() {
     std::fs::remove_dir_all(&clone).unwrap();
     let done = e.trees.remove_place(&p.key, true).unwrap();
     assert_eq!(done["salvage"], serde_json::json!(patch));
-    let kept = PathBuf::from(done["kept"].as_str().unwrap());
+    assert_eq!(done["kept"], copies);
+    let kept = PathBuf::from(done["rest"].as_str().unwrap());
     assert!(kept.join("demo#12/src/rest").is_file());
     assert_eq!(p.life().unwrap().life, 8);
     // The receipt alone guards both.
@@ -4515,7 +4553,7 @@ fn a_salvage_note_alone_discards_no_later_work() {
         let salvage = PathBuf::from(gone["salvage"].as_str().unwrap());
         let later = if committed {
             assert_eq!(salvage, earlier);
-            PathBuf::from(gone["kept"].as_str().unwrap()).join("src/later.txt")
+            PathBuf::from(gone["rest"].as_str().unwrap()).join("src/later.txt")
         } else {
             salvage
         };

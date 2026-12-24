@@ -976,6 +976,10 @@ impl Lane {
             ),
         };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        // A proof reads the change's, so that none lands which no artifact could be built by.
+        if stamped(repo, purpose) || proof && repo == crate::unit::HOME {
+            self.keeps_stamp(&ws.src, unit, &candidate)?;
+        }
         let omissions = candidate.left_out.clone();
         let whole = whole::planned(unit, purpose)
             .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
@@ -1169,6 +1173,32 @@ impl Lane {
             whole,
             reviewed,
         })
+    }
+
+    /// Refuse a unit whose recipe or shell scripts name the stamp: one that sets it would
+    /// compile another commit into a program than the record has (hgl-ai#3522).
+    fn keeps_stamp(&self, src: &str, unit: &str, recipe: &Recipe) -> Result<()> {
+        let name = driver::STAMP_ENV;
+        let refuse = |by: &str| -> Result<()> {
+            let why = format!("{by} names {name}, which only the builder sets");
+            Err(InvalidSteps(crate::recipe::RecipeError::Invalid(why)).into())
+        };
+        for step in &recipe.steps {
+            if step.scripts().any(|script| script.contains(name)) {
+                return refuse(&format!("the script of step {}", step.name));
+            }
+        }
+        let scripts = format!(":(glob){}", crate::unit::path(unit, "**/*.sh"));
+        let mut args = vec!["--no-literal-pathspecs", "grep", "-l", "-F", "-e", name];
+        args.extend(["HEAD", "--", &scripts]);
+        let out = self.exec.git(src, &args);
+        let out = out.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        // Git ends with 1 where no file has it.
+        ensure!(out.ok || out.code == Some(1), "cannot read the scripts");
+        match out.stdout.lines().next() {
+            Some(file) => refuse(file.trim_start_matches("HEAD:")),
+            None => Ok(()),
+        }
     }
 
     /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its

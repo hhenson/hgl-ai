@@ -2,6 +2,7 @@
 mod checkout;
 pub mod command;
 mod confined;
+mod evidence;
 mod keep;
 mod lock;
 mod model;
@@ -18,6 +19,7 @@ pub mod layout;
 mod remove;
 mod restore;
 pub mod slug;
+mod stash;
 mod submodule;
 
 use std::collections::{BTreeMap, HashSet};
@@ -1781,7 +1783,13 @@ impl Trees {
         let url = self.remote.clone_url_for(repo);
         if !clone.join("HEAD").is_file() {
             mkdir(&clone)?;
-            self.git.run(&clone, ["init", "--quiet", "--bare"])?;
+            // The guard of the shared stash knows this storage alone, whatever a login's
+            // configuration prefers.
+            self.git.run_env(
+                &clone,
+                ["init", "--quiet", "--bare"],
+                &[("GIT_DEFAULT_REF_FORMAT", OsStr::new("files"))],
+            )?;
         }
         // A shared clone whose `core.bare` is not a boolean (hgl-ai#1078) is refused
         // before any use: git would read its working tree from the wrong place.

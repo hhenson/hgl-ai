@@ -222,6 +222,7 @@ fn a_removal_that_lost_a_patch() {
         for dir in [&tree, &test] {
             fs::write(dir.join("src/draft"), "draft").unwrap();
         }
+        fs::write(tree.join("measured.txt"), "42 ms").unwrap();
         f.free(KEY, turn("impl"));
         f.free(&format!("{KEY}=test"), turn("test"));
         let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
@@ -267,7 +268,9 @@ fn a_removal_that_lost_a_patch() {
         assert_eq!(named.len(), 2 + damaged.len(), "{named:?}");
         let named: Vec<_> = named.values().collect();
         assert!(named.contains(&other) && named.contains(&&json!(left)));
-        let kept = Path::new(gone["kept"].as_str().unwrap());
+        // The copies of files beside the checkouts are still named.
+        assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
+        let kept = Path::new(gone["rest"].as_str().unwrap());
         for name in ["demo#12", "demo#12-test"] {
             let draft = kept.join(name).join("src/draft");
             assert_eq!(fs::read_to_string(draft).unwrap(), "draft");

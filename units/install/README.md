@@ -1179,7 +1179,8 @@ added:
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
 | `memory_mib` or `file_mib` larger | By a reload |
 | `reply_age_seconds` | At once |
-| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| A right goes | Refused, and named. Only `install rights` knows which versions still use it |
+| A key, a unit or a host goes | Refused, and named |
 | `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
 | Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
 | Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
@@ -1200,6 +1201,59 @@ If it is interrupted, or the hub refuses the reload, repeat it.
 The console's key may also change, or go to a login of its own and back, this way. The console
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
+
+### Rights from the versions in use
+
+`install rights` changes what units may do on the hub, by a reload, while they run (#4104).
+Deploy runs it on the hub's host before a roll (#4088). It reads one JSON request on
+stdin:
+
+```json
+{"in_use": {"bridge": ["<version>", "<version>"]},
+ "files": {"bridge": {"<version>": {"contracts/bridge/hub.toml": "..."}}}}
+```
+
+- `in_use` names each unit's versions that are wanted, installed or kept, on any host.
+- `files` has the `files` of each version's build record, whole. Those of a version that is
+  held already need not come again. Another text for a file that is held is refused, and so are
+  files of a version that `in_use` does not name.
+- A unit with no version named keeps what it has, as the forge's receiver does.
+- A version that nobody gave the files of is said. Its unit then loses nothing.
+
+A version brings the rights of its own unit only: its `hub.toml`, and each request row in any
+file that names it as a sender. A right goes with the last version in use that has it. Every
+unit can still read all events, notes and documents (#2479). The `unit.toml` is held for the
+change that ends that, and gives nothing yet.
+
+| Given | Left out and named |
+| --- | --- |
+| A write under the unit's own names | Any other write, such as `note.>` or `evt.roles.>` |
+| A read of events, notes and documents | An `access` row of any other kind, such as `stream` on `REQ` |
+| A request to another unit | `req.*.override`; a request to owner, rules, lander, deploy or release, or to every unit, but for `health` and `req.owner.find` |
+| | A new identity, a setting of the hub, a right of the operator's, and what this installer does not know |
+
+A left-out right that the hub has already is kept and not named. With `--json` the answer has
+`left_out`, a list of `unit`, `version`, `of` (whose right: a unit, `operator` or `hub`), `right`
+and `by_apply` (whether this installer's `install apply` can give it). Leaving rights out is no
+failure: the exit code is 0 and the rest is given. A unit has to wait only for a right that is
+its own (`of`). The console's requests are always named: its row is there, and no key of it may
+send one yet (#3931). A version of it that runs lacks them too.
+
+What the operator may ask of every unit is in the common file of each version. Such a right goes
+with the last version held that has it. While the files of a held version are not known, or lack
+the common one, those that the hub has stay. An older installer brings none back then either.
+
+`install prepare` names the left-out rights, and `install apply` gives them. Once `rights` has
+run, apply takes the rights of each unit whose files are held from those and not from its own
+build. So an older installer takes nothing back and brings back nothing that went. For a new
+identity install the installer that has it, then apply.
+
+The files and the rights given are in `nats/rights`. The first run needs a hub with exactly the
+rights of this installer, else it says to run `install apply` first. It says so also where more
+than rights would change, as a key that root keeps, or where the hub's service is not enabled.
+`verify` takes no left-out right for a drift. A run that was cut off is repeated. So is one that says `another
+installer owns the hub`: `doctor` and each other command on the hub hold its lock while they run.
+If the hub refuses the reload it keeps the old rights, and the command fails.
 
 ### The hub's folder on a filesystem of its own
 

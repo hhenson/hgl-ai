@@ -144,6 +144,13 @@ impl Trees {
     fn survey(&self, p: &Place, clone: &Path, salvage: bool) -> Result<Value> {
         let key = &p.key;
         let trees = p.trees(self)?;
+        // A gate tree is scratch: what it holds is never saved.
+        let kept_of: Vec<_> = trees
+            .iter()
+            .filter(|tree| tree.suffix != Some("gate"))
+            .map(|tree| tree.dir.clone())
+            .collect();
+        let mut work = Vec::new();
         let mut tips = None;
         let mut branch = None;
         let mut local = None;
@@ -192,6 +199,16 @@ impl Trees {
             let head = self
                 .head_and_state(&src)
                 .map_err(TreeError::BranchBlocked)?;
+            if tree.suffix.is_none()
+                && let Some(file) = &file
+            {
+                // The unchanged merge of a review stands for the head that it reviews.
+                work.push(match &file.head {
+                    Some(topic) if file.review && head == file.start => topic.clone(),
+                    _ => head.clone(),
+                });
+                work.extend(tip.clone());
+            }
             // The proof covers exactly HEAD. A detached checkout can also
             // own a different local branch tip, which still needs live proof.
             let kept = !salvage && recorded && tree.kept_head(&head);
@@ -282,9 +299,15 @@ impl Trees {
             Default::default()
         };
         let branch = branch.or(life.branch);
-        let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
+        let mut receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
+        // Last: a place that is kept whole needs no copy of its files.
+        if p.task.is_some()
+            && let Some(kept) = self.keep_evidence(p, &kept_of, clone, &work)?
+        {
+            receipt["kept"] = kept;
+        }
         Ok(
             json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,
             "opened":life.opened,"disposal":"delete",
@@ -362,7 +385,7 @@ impl Trees {
             }
             (Some("keep"), Some(kept)) => {
                 // The receipt names the rest apart from what was saved before.
-                let rest = &journal["result"]["kept"];
+                let rest = &journal["result"]["rest"];
                 let told = if saved.len() > 1 {
                     *rest == journal["kept"]
                 } else {

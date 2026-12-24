@@ -211,16 +211,27 @@ impl Trees {
                 let old;
                 let files;
                 (saved, files, old) = self.saved_before(p)?;
+                let copies = [&path, &p.mark()].into_iter().find_map(|path| {
+                    let journal: Value = serde_json::from_str(&read_regular(path).ok()?).ok()?;
+                    let ours = journal["result"]["key"] == p.key && journal["superseded"] != true;
+                    let copies = &journal["result"]["kept"];
+                    (ours && copies.is_object()).then(|| copies.clone())
+                });
                 keep_unread(&path, &p.retired())?;
-                json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
+                let mut journal = json!({"result":{"key":p.key,"dir":p.root,"branch":life.branch,
                         "local_branch":null,"freed_bytes":0,"trees":[],"salvage":null,
                         "deregistered":false,"marked":p.task.is_some()},
-                    "old":old,"files":files,"life":life.life,"unknown":life.unknown,"opened":life.opened})
+                    "old":old,"files":files,"life":life.life,"unknown":life.unknown,"opened":life.opened});
+                if let Some(copies) = copies {
+                    // Of the files beside the checkouts (`evidence.rs`).
+                    journal["result"]["kept"] = copies;
+                }
+                journal
             }
         };
         // What was saved before stays the receipt's salvage, with the rest beside it.
         saved.retain(|path| journal["kept"] != **path && journal["result"]["mark"] != **path);
-        journal["result"]["kept"] = match saved.is_empty() {
+        journal["result"]["rest"] = match saved.is_empty() {
             true => Value::Null,
             false => json!(kept.path()),
         };
@@ -426,7 +437,7 @@ impl Trees {
             salvage: Some(earlier.clone().unwrap_or_else(|| kept.path().to_owned())),
         });
         if earlier.is_some() {
-            receipt["kept"] = json!(kept.path());
+            receipt["rest"] = json!(kept.path());
         }
         let journal = json!({"result":receipt,"kept":kept.path(),"why":reason(why)});
         publish(&beside(&dir, KEEPING), &journal)?;
@@ -736,7 +747,7 @@ pub(crate) fn saved_paths(journal: &Value) -> Vec<String> {
     // The rest of the place is named three times, so that a damaged mark still guards it.
     let more = journal["saved"].as_array().into_iter().flatten();
     let more = more.chain([
-        &journal["result"]["kept"],
+        &journal["result"]["rest"],
         &journal["kept"],
         &journal["result"]["mark"],
     ]);

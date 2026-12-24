@@ -289,7 +289,9 @@ impl Trees {
     fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         self.verify_checkout(&place.dir, &place.repo)?;
-        self.fill_submodules(&place.dir.join("src"), how)
+        let src = place.dir.join("src");
+        self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)?;
+        self.fill_submodules(&src, how)
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.

@@ -535,6 +535,17 @@ impl Step {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
     }
 
+    /// Its commands for every platform.
+    pub(crate) fn scripts(&self) -> impl Iterator<Item = &str> {
+        let (one, more) = match &self.run {
+            Run::One(s) => (Some(s), None),
+            Run::PerPlatform(m) => (None, Some(m.values())),
+        };
+        one.into_iter()
+            .chain(more.into_iter().flatten())
+            .map(String::as_str)
+    }
+
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
         match &self.run {
