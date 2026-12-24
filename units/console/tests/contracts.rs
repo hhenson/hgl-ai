@@ -45,6 +45,23 @@ async fn the_documents() {
     assert!(report.played.len() > 40, "{:?}", report.played);
 }
 
+/// The page offers each role that a line can be for, and no other.
+#[test]
+fn the_page_knows_whom_a_line_can_be_for() {
+    let model = include_str!("../web/model.js");
+    let list = model.split_once("export const FOR = ").unwrap().1;
+    let mut page: Vec<String> = serde_json::from_str(list.split_once(';').unwrap().0).unwrap();
+    let rules: serde_json::Value =
+        serde_json::from_str(&CONTRACTS["rules/doc.rules.v2.schema.json"]).unwrap();
+    let line = &rules["properties"]["ways"]["additionalProperties"]["properties"];
+    let known = line["roles"]["items"]["enum"].clone();
+    let mut known: Vec<String> = serde_json::from_value(known).unwrap();
+    page.sort();
+    known.sort();
+    assert_eq!(page, known);
+    assert!(model.contains(&format!("MOST_CHARS = {};", line["text"]["maxLength"])));
+}
+
 /// The search that is sent for a reader, and what unit owner gives.
 #[test]
 fn a_search_and_its_result() {

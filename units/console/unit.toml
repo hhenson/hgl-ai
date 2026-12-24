@@ -1,5 +1,5 @@
 name = "console"
-job = "Shows the fleet to the owner on the web. It sends the signed-in owner's answer to a question or tap on a proposal, and a reader's search of the threads."
+job = "Shows the fleet to the owner on the web. It sends the signed-in owner's answer to a question, tap on a proposal and change of a way of working, and a reader's search of the threads."
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = []
 consumes = [

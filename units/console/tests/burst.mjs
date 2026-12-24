@@ -58,6 +58,9 @@ export const question = (id, minutes, issue) => ({
   },
 });
 
+/** The rules with these ways of working, by their ids. */
+export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
+
 /** A conversation with one proposal of the deputy, to change a rule. */
 export const proposal = (id, minutes, more = {}) => ({
   [`doc.owner.thread.${id}`]: {

@@ -1,6 +1,6 @@
-//! The owner's answer and tap: who may give one, what is sent of it, and what the page is told;
-//! and a reader's search. The console's router is called in this process, on the hub's scripted
-//! clock: no socket.
+//! The owner's answer, tap, and change of a way of working: who may send one, what is sent of
+//! it, and what the page is told; and a reader's search. The console's router is called in this
+//! process, on the hub's scripted clock: no socket.
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
@@ -150,6 +150,7 @@ impl Desk {
             hub: Arc::new(hub.connect("console")) as Arc<dyn Hub>,
             live: live.clone(),
             auth,
+            past: Default::default(),
         }));
         let owner = hub.connect("owner");
         Self {
@@ -376,6 +377,163 @@ async fn the_page_is_told_when_an_answer_is_not_recorded() {
     assert_eq!((status, why.contains("not known")), (504, true), "{why}");
     // The same words again are another try.
     assert_ne!(first.env.id, second.env.id);
+}
+
+const LINE_PATH: &str = "/api/ways/short";
+
+fn way(text: &str) -> Value {
+    json!({ "text": text, "roles": ["deputy"], "thread": "c-39830001", "at": "20261223T160000Z" })
+}
+
+impl Desk {
+    /// The rules with these lines, as unit rules writes them.
+    async fn rules(&self, ways: Value) -> hgl_ai_kit::Revision {
+        let rules = self.hub.connect("rules");
+        let name = "doc.rules.rules";
+        let value = json!({ "ways": ways });
+        match rules.doc_get(name).await.unwrap() {
+            None => rules.doc_create(name, value).await.unwrap(),
+            Some(old) => rules.doc_update(name, value, old.revision).await.unwrap(),
+        }
+    }
+
+    /// The versions of each line that the page is given.
+    async fn past(&self) -> Value {
+        let request = Request::get("/api/ways").header("host", ADDRESS);
+        let request = request.body(Body::empty()).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["lines"].take()
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_a_line_goes_to_unit_owner_as_a_plain_act() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let old = way("Short.");
+    let at = desk.rules(json!({ "short": old })).await;
+
+    let new = json!({ "text": "Shorter.", "roles": ["all"], "thread": "c-39830001" });
+    let said = json!({ "shown": old, "line": new });
+    let nobody = Reader::default();
+    assert_eq!(desk.told(nobody.post(LINE_PATH, &said)).await.0, 401);
+    let (status, why, ask) = desk.asks(owner.post(LINE_PATH, &said), done()).await;
+    assert_eq!((status, why.as_str()), (200, ""));
+    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 2));
+    assert!(schema::accepts("req.owner.answer.v2", &ask.body));
+    let request = &ask.body["request"];
+    assert_eq!(request["kind"], "req.rules.set");
+    let asked = &request["body"];
+    assert_eq!(asked["key"], "ways.short");
+    // Only at the revision that was looked at, so nobody else's change is lost.
+    assert_eq!(asked["if_revision"], json!(at));
+    // It is said now.
+    let mut value = asked["value"].clone();
+    let now = value.as_object_mut().unwrap().remove("at").unwrap();
+    assert_eq!(value, new);
+    assert_ne!(now, old["at"]);
+    // Unit owner says that it was tapped, not the page.
+    assert!(asked.get("tapped").is_none());
+    assert_eq!(
+        [&ask.body["act"], &ask.body["user"], &ask.body["handle"]],
+        ["way", FIRST, "This Dude"]
+    );
+    // The session by its hash, which opens nothing.
+    let session = ask.body["session"].as_str().unwrap();
+    assert_eq!(session.len(), 64);
+    assert!(!owner.cookie.as_ref().unwrap().contains(session));
+    assert_ne!(owner.key.as_deref(), Some(session));
+
+    // One is taken out by a null, and put back as it was, with its own time.
+    let out = json!({ "shown": old, "line": null });
+    let (_, _, ask) = desk.asks(owner.post(LINE_PATH, &out), done()).await;
+    assert_eq!(ask.body["request"]["body"]["value"], Value::Null);
+    desk.rules(json!({})).await;
+    let back = json!({ "shown": null, "line": old });
+    let (_, _, ask) = desk.asks(owner.post(LINE_PATH, &back), done()).await;
+    assert_eq!(ask.body["request"]["body"]["value"], old);
+}
+
+#[tokio::test]
+async fn a_line_that_changed_meanwhile_or_is_none_is_not_sent() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.answer", &["console"]);
+    let owner = desk.readers[0].clone();
+    let (old, now) = (way("Short."), way("Somebody else was here."));
+    desk.rules(json!({ "short": now })).await;
+    for shown in [&old, &Value::Null] {
+        let said = json!({ "shown": shown, "line": way("Mine.") });
+        let (status, why) = desk.told(owner.post(LINE_PATH, &said)).await;
+        assert_eq!((status, why.contains("meanwhile")), (409, true), "{why}");
+    }
+    let line = |line: Value| json!({ "shown": now, "line": line });
+    for (path, said, status) in [
+        (LINE_PATH, line(way(&"x".repeat(201))), 400),
+        (LINE_PATH, line(way("two\nlines")), 400),
+        (LINE_PATH, line(json!({ "text": "x", "roles": [] })), 400),
+        (
+            LINE_PATH,
+            line(json!({ "text": "x", "roles": ["janitor"] })),
+            400,
+        ),
+        // What the page has masked would be lost.
+        (LINE_PATH, line(way("Use [redacted].")), 400),
+        ("/api/ways/a%20b", line(way("x")), 400),
+        (
+            LINE_PATH,
+            line(json!({ "text": "x", "roles": ["all"], "more": 1 })),
+            422,
+        ),
+        // A field that is missing takes nothing out.
+        (LINE_PATH, json!({ "shown": now }), 422),
+        (LINE_PATH, json!({ "line": null }), 422),
+    ] {
+        let (got, why) = desk.told(owner.post(path, &said)).await;
+        assert_eq!(
+            (got, why.contains("not sent")),
+            (status, true),
+            "{said}: {why}"
+        );
+    }
+    // The first that unit owner gets is a good one. Until it takes such an act it refuses.
+    let refusal = json!({ "state": "refused", "reason": "not taken here yet" });
+    let good = line(way("Mine."));
+    let (status, why, _) = desk.asks(owner.post(LINE_PATH, &good), Some(refusal)).await;
+    assert_eq!(status, 409);
+    assert!(
+        why.contains("It was not taken: not taken here yet"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn the_page_has_the_earlier_versions_of_each_line_with_their_time() {
+    let desk = Desk::new().await;
+    assert_eq!(desk.past().await, json!({}));
+    let rules = desk.hub.connect("rules");
+    let archive = async |n: u64, ways: Value| {
+        let value =
+            json!({ "document": { "ways": ways }, "event": { "stamp": format!("at-{n}") } });
+        let name = format!("doc.rules.archive.r{n}");
+        rules.doc_create(&name, value).await.unwrap();
+    };
+    let (a, b, other) = (way("A."), way("B."), way("Other."));
+    // By number and not by name: 10 is after 9.
+    archive(9, json!({ "short": a })).await;
+    archive(10, json!({ "short": a, "other": other })).await;
+    archive(12, json!({ "short": b, "other": other })).await;
+    let version = |n: u64, line: &Value| json!({ "at": format!("at-{n}"), "line": line });
+    let mut all = json!({
+        "short": [version(9, &a), version(12, &b)], "other": [version(10, &other)],
+    });
+    assert_eq!(desk.past().await, all);
+    // What comes later is added to what was read.
+    archive(13, json!({ "short": b })).await;
+    all["other"] = json!([version(10, &other), version(13, &Value::Null)]);
+    assert_eq!(desk.past().await, all);
 }
 
 const TALK: &str = "c-39640001";

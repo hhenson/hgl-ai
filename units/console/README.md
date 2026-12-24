@@ -1,9 +1,9 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-Everybody who reaches it reads it. It sends the answer to a question and the tap on a proposal,
-for an owner who signed in with a passkey, and a reader's search of the threads, which changes
-nothing.
+Everybody who reaches it reads it. For an owner who signed in with a passkey it sends the answer
+to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
+a search of the threads, which changes nothing.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -73,6 +73,7 @@ nothing.
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
+- **How you work**, `#ways`: the owner's ways of working (below).
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -297,6 +298,32 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
   and the operator sees to 7. Until then each answer fails as "not sent".
 
+## How you work
+
+`#ways` has every line of `ways` in `doc.rules`, each with the roles that it is for and the
+thread in which the owner said it (hgl-ai#3987). A signed-in owner corrects a line, adds one or
+takes one out, each with one tap.
+
+- **`POST api/ways/<id>`** has the line as it stood on the page (`shown`) and the new one, or
+  null to take it out. It goes to unit owner as `req.owner.answer.v2`, type `act`, act `way`,
+  with the `req.rules.set` for `ways.<id>`. It holds from each role's next turn.
+- **Nobody's change is lost:** a line that is no longer as it was shown is not sent, but shown
+  again. The request has the revision that was looked at (`if_revision`), so rules refuses it
+  if anything in the rules changed after that. Then the same tap can be tried again.
+- **"Taken" is only unit owner's `done`.** Until it takes a plain act (hgl-ai#3974) it refuses
+  each one, and the page says that the change was not taken. The right to send is the same as
+  for an answer, and is withheld in the same way.
+- **Taking a change back** is a change like any other: an earlier version is put back as it
+  was. `GET api/ways` has the versions, from `doc.rules.archive.r<N>`, each with the time from
+  which it held. No contract describes the archive; units/rules/README.md does. What was read
+  of it is kept in memory.
+- **A lost reply:** the next tap compares what is written with the line that stands. Where they
+  are the same it was taken. Else nothing is sent, and what is written becomes a correction.
+- **The caps,** 60 lines of 200 characters, are those of unit rules, and said before a tap.
+- A corrected line keeps its thread, also one that is added again after somebody took it out. A
+  new one has none, since unit owner makes the act's thread only when it takes it. A line with a
+  masked part cannot be sent from here.
+
 ## The owner's tap
 
 `POST api/threads/<id>/proposals/<proposal>/accept`, `decline` or `back`, as an answer goes, but in
@@ -376,7 +403,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
-| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a tap or a search |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a tap, a change or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
@@ -428,9 +455,10 @@ Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the 
 on a live hub and the page's own tests, which need `node`.
 
 How the page moves, and the list of threads, are tested in a real Chrome, also by hand:
-`node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` the second
-writes pictures of the list and of a thread there: light, dark and on a phone, with invented threads.
+`node --test tests/smooth.test.mjs tests/threads.test.mjs`. With `HGL_AI_TEST_PICTURES=DIR` they
+write pictures there, light, dark and on a phone, with invented text: the first of "How you
+work", the second of the list and of a thread.
 It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
 one leaves these tests out and says so. A step of the browser that does not end is stopped
-after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's sandbox on
-Linux does not open `/opt`, where Chrome is.
+after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's
+sandbox on Linux does not open `/opt`, where Chrome is.
