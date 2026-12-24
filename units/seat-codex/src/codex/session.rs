@@ -8,7 +8,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -194,7 +194,7 @@ pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
 
 /// Read the complete session header or fail closed, even when the tail is readable.
 pub(super) fn header(file: &mut fs::File, limit: u64) -> io::Result<Value> {
-    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::io::{BufRead as _, BufReader};
     let mut head = Vec::new();
     BufReader::new(file.take(limit + 1)).read_until(b'\n', &mut head)?;
     if head.len() as u64 > limit {
@@ -300,7 +300,6 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
 }
 
 pub fn read_bounded(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
     let f = open_regular(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut buf = Vec::new();
     f.take(MAX_BUNDLE + 1)
@@ -499,9 +498,9 @@ fn ended_dir(login: &Path) -> PathBuf {
 
 /// The end of a task in a directory's name, in UTC: `20261223T153856123Z`.
 const ENDED: &str = "%Y%m%dT%H%M%S%3fZ";
-/// Where `forget` gathers and checks the rollouts, in the binding's directory: one that is
-/// cut off leaves nothing unchecked among the ended ones, and the next goes on with it.
-const GATHERED: &str = ".hgl-ended";
+/// Where `forget` makes a transcript whole before it is among the ended ones, each in
+/// `<binding's key>.<a new id>`: beside the bindings, where no turn can write.
+const ENDING: &str = ".ending";
 
 /// Open a directory, and not through a link.
 const DIR: OFlags = OFlags::RDONLY
@@ -569,31 +568,42 @@ fn regular(at: &OwnedFd, name: &str) -> io::Result<bool> {
     }
 }
 
-/// Whether the file `name` is the rollout of session `id`. Its owner can read it then.
-fn genuine(at: &OwnedFd, name: &str, id: &str) -> io::Result<bool> {
+/// Open the regular file `name` that a turn left, whatever permissions it took from it.
+fn turns_file(at: &OwnedFd, name: &str) -> io::Result<Option<fs::File>> {
     if !regular(at, name)? {
-        return Ok(false);
+        return Ok(None);
     }
     let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let owner = Mode::RUSR | Mode::WUSR;
-    let file = match openat(at, name, read, Mode::empty()) {
-        Err(Errno::ACCESS) => {
-            restore(at, name, owner)?;
-            openat(at, name, read, Mode::empty())?
-        }
-        file => file?,
+    let open = || openat(at, name, read, Mode::empty());
+    let file = match open() {
+        Err(Errno::ACCESS) => restore(at, name, Mode::RUSR | Mode::WUSR).and_then(|()| open()),
+        file => file,
     };
-    let mut file = fs::File::from(file);
+    let file = match file {
+        Ok(file) => fs::File::from(file),
+        Err(Errno::NOENT | Errno::LOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Ok(false);
-    }
-    fchmod(&file, owner)?;
-    match header(&mut file, MAX_BUNDLE) {
+    Ok((meta.is_file() && meta.nlink() == 1).then_some(file))
+}
+
+/// Whether `file` begins as the rollout of session `id`.
+fn genuine(file: &mut fs::File, id: &str) -> io::Result<bool> {
+    file.rewind()?;
+    match header(file, MAX_BUNDLE) {
         Ok(meta) => Ok(meta["id"] == id),
         // A failure of this host says nothing about the file.
         Err(e) if e.raw_os_error().is_some() => Err(e),
         Err(_) => Ok(false),
+    }
+}
+
+/// The adaptor's own directory `name`, made if it is not there.
+fn own_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    match mkdirat(at, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => Ok(open_dir(at, name)?),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -616,55 +626,79 @@ fn each_day(
     Ok(())
 }
 
-/// Move the CLI's rollouts out of the binding's directory `home`, before that goes. A turn
-/// can write there, so each directory is held open and never reached through a link. What
-/// is no rollout could be the sign-in: all are checked in `home`, and only then moved, in
-/// one step. The date in a rollout's name is its directory's, so no two have one name.
+/// Copy the CLI's rollouts from the binding's directory `home` to the ended ones, before it
+/// goes. A turn, or what it left running, can write in `home` at any time: each directory
+/// is held open and never reached through a link, and what is kept is a copy that nothing
+/// but the adaptor has open, checked as such. What is no rollout could be the sign-in.
 fn keep(sessions: &OwnedFd, home: &OwnedFd, b: &Binding, now: DateTime<Utc>) -> io::Result<()> {
-    let gathered = match turns_dir(home, GATHERED)? {
-        Some(dir) => dir,
-        None => {
-            remove(home, GATHERED)?;
-            mkdirat(home, GATHERED, Mode::RWXU)?;
-            open_dir(home, GATHERED)?
-        }
-    };
-    if let Some(rollouts) = turns_dir(home, "sessions")? {
-        each_day(&rollouts, "", &mut |day, date| {
-            for name in names(day)? {
-                let Ok(name) = name.to_str() else { continue };
-                let dated = rollout(name)
-                    .is_some_and(|(stamp, _)| stamp.format("%Y/%m/%d/").to_string() == date);
-                if dated && regular(day, name)? {
-                    // A rename keeps the time of the last write, by which `usage` finds
-                    // the newest.
-                    renameat(day, name, &gathered, name)?;
-                }
-            }
-            Ok(())
-        })?;
-    }
-    let mut any = false;
-    for name in names(&gathered)? {
-        let id = name.to_str().ok().and_then(|n| Some((n, rollout(n)?.1)));
-        if let Some((name, id)) = id
-            && genuine(&gathered, name, id)?
-        {
-            any = true;
-        } else {
-            remove(&gathered, name.as_c_str())?;
-        }
-    }
-    if !any {
+    let Some(rollouts) = turns_dir(home, "sessions")? else {
         return Ok(());
+    };
+    let ending = own_dir(sessions, ENDING)?;
+    // Its own name: a second `forget` of this binding can remove it, and not fill it.
+    let whole = format!("{}.{}", b.key(), uuid::Uuid::new_v4());
+    let to = own_dir(&ending, &whole)?;
+    let kept = each_day(&rollouts, "", &mut |day, date| copy_day(day, date, &to)).and_then(|()| {
+        if names(&to)?.is_empty() {
+            return Ok(());
+        }
+        let ended = own_dir(sessions, ".ended")?;
+        let name = format!("{}.{}", b.key(), now.format(ENDED));
+        Ok(renameat(&ending, &whole, &ended, name)?)
+    });
+    // Nothing is there any more where it was kept.
+    let cleared = remove(&ending, whole.as_str());
+    kept.and(cleared)
+}
+
+/// Copy the rollouts in the directory `day` of `date` to `to`. The date in a rollout's name
+/// is its directory's, so no two have one name.
+fn copy_day(day: &OwnedFd, date: &str, to: &OwnedFd) -> io::Result<()> {
+    for name in names(day)? {
+        let Ok(name) = name.to_str() else { continue };
+        let Some((stamp, id)) = rollout(name) else {
+            continue;
+        };
+        if stamp.format("%Y/%m/%d/").to_string() != date {
+            continue;
+        }
+        let Some(mut file) = turns_file(day, name)? else {
+            continue;
+        };
+        if !genuine(&mut file, id)? {
+            continue;
+        }
+        let new = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let mut copy = fs::File::from(openat(to, name, new, Mode::RUSR | Mode::WUSR)?);
+        let meta = file.metadata()?;
+        file.rewind()?;
+        // No more than there is now: a writer could go on for ever.
+        io::copy(&mut (&mut file).take(meta.len()), &mut copy)?;
+        // It can have changed since the check.
+        if genuine(&mut copy, id)? {
+            // By this time `usage` finds the newest.
+            copy.set_modified(meta.modified()?)?;
+        } else {
+            remove(to, name)?;
+        }
     }
-    match mkdirat(sessions, ".ended", Mode::RWXU) {
-        Ok(()) | Err(Errno::EXIST) => {}
-        Err(e) => return Err(e.into()),
+    Ok(())
+}
+
+/// Remove what a `forget` of this binding left when it was cut off.
+fn clear_cut_off(sessions: &OwnedFd, b: &Binding) -> io::Result<()> {
+    let ending = match open_dir(sessions, ENDING) {
+        Err(Errno::NOENT) => return Ok(()),
+        ending => ending?,
+    };
+    let key = b.key();
+    for name in names(&ending)? {
+        let of = name.to_str().ok().and_then(|n| n.rsplit_once('.'));
+        if of.is_some_and(|(of, _)| of == key) {
+            remove(&ending, name.as_c_str())?;
+        }
     }
-    let ended = open_dir(sessions, ".ended")?;
-    let name = format!("{}.{}", b.key(), now.format(ENDED));
-    Ok(renameat(home, GATHERED, &ended, name)?)
+    Ok(())
 }
 
 /// Delete the transcripts of the tasks that ended `keep` or longer before `now`. One that
@@ -742,6 +776,7 @@ pub fn forget(login: &Path, b: &Binding, kept: bool, now: DateTime<Utc>) -> io::
             .open(&mark)?;
         writeln!(f, "{}\n{}", tag.name, tag.id)?;
     }
+    clear_cut_off(&sessions, b)?;
     if kept {
         keep(&sessions, &home, b, now)?;
     }
@@ -942,13 +977,62 @@ mod tests {
         assert!(forget(login, &b, true, at(0)).is_err());
         assert!(dir.exists());
         assert_eq!(ended_dir(login).read_dir().unwrap().count(), 1);
+        let ending = login.join("sessions").join(ENDING);
+        assert_eq!(ending.read_dir().unwrap().count(), 0);
+        // As a process that stops half-way, for this binding and for another.
+        let left = ["worker.impl.demo.12.1.x", "worker.impl.demo.12.10.x"].map(|n| ending.join(n));
+        for left in &left {
+            private_dir(left).unwrap();
+            fs::write(left.join("unchecked"), "x").unwrap();
+        }
 
         assert!(forget(login, &b, true, at(1)).unwrap());
         assert!(!dir.exists());
+        assert!(!left[0].exists() && left[1].exists());
         let kept = ended_dir(login).join("worker.impl.demo.12.1.20261223T000001000Z");
         assert_eq!(kept.read_dir().unwrap().count(), 1);
         let text = fs::read_to_string(kept.join(file.file_name().unwrap())).unwrap();
         assert_eq!(text, bundle("one"));
+    }
+
+    /// What a turn left running still has the rollout open, and can put anything under any
+    /// name in the binding. Neither reaches what is kept, nor stops the `forget`.
+    #[test]
+    fn a_writer_in_the_binding_reaches_no_kept_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        import(
+            login,
+            &b,
+            bundle("one").as_bytes(),
+            Level::Full,
+            "m",
+            "1",
+            "m",
+        )
+        .unwrap();
+        let dir = binding_dir(login, &b);
+        let file = find(&dir, "one").unwrap();
+        let name = file.file_name().unwrap();
+        // The names that the adaptor uses, or used, taken by directories that are not empty.
+        for taken in [".hgl-ended", ".ending", ".ended"] {
+            let taken = dir.join(taken).join(name);
+            fs::create_dir_all(&taken).unwrap();
+            fs::write(taken.join("token"), "x").unwrap();
+        }
+        let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        let written = DateTime::parse_from_rfc3339("2026-11-27T18:00:00Z").unwrap();
+        writer.set_modified(written.into()).unwrap();
+        assert!(forget(login, &b, true, at(0)).unwrap());
+        assert!(!dir.exists());
+        writer.write_all(b"a sign-in").unwrap();
+        let kept = ended_dir(login).join("worker.impl.demo.12.1.20261223T000000000Z");
+        assert_eq!(kept.read_dir().unwrap().count(), 1);
+        let kept = kept.join(name);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), bundle("one"));
+        let time = kept.metadata().unwrap().modified().unwrap();
+        assert_eq!(DateTime::<Utc>::from(time), written);
     }
 
     /// Whatever permissions a turn took from the owner, with a transcript kept or not.

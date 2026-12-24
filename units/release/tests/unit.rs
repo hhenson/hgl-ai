@@ -324,6 +324,64 @@ fn a_list_that_contradicts_itself_is_refused() {
     assert!(matches!(&chain.releases[2].prepare, Some(Prepare::After(a)) if a == "a"));
 }
 
+/// Each check after publication is a step of its own, by a name that the run, `settle` and
+/// the published event all take (hgl-ai#4665).
+#[test]
+fn a_target_whose_check_cannot_be_named_is_refused() {
+    let sources = |name: &str, more: &str| {
+        V2.replace("name = \"assets\"", &format!("name = \"{name}\""))
+            .replacen("[[release]]", &format!("[[release]]\n{more}"), 1)
+    };
+    let adapter = |name: &str, more: &str| {
+        format!(
+            "[[release]]\n{more}\n\
+             [release.version]\nsource = \"file\"\nscheme = \"semver\"\ntag = \"{{version}}\"\n\
+             path = \"VERSION\"\n[release.trigger]\nkind = \"none\"\n\
+             [[release.target]]\nname = \"{name}\"\nkind = \"script\"\n"
+        )
+    };
+    let pypi = "pypi = [\"demo\"]";
+    let longest = "a".repeat(94);
+    let patterns = [
+        (
+            "doc.release.run.v1",
+            "/properties/steps/items/properties/name",
+        ),
+        ("doc.release.run.v1", "/properties/stop/properties/step"),
+        (
+            "override.release.v2",
+            "/oneOf/1/properties/item/properties/step",
+        ),
+        (
+            "evt.release.published.v1",
+            "/properties/set_aside/items/properties/step",
+        ),
+    ]
+    .map(|(id, at)| {
+        let schema: Value =
+            serde_json::from_str(&CONTRACTS[&format!("release/{id}.schema.json")]).unwrap();
+        let pattern = schema.pointer(at).unwrap()["pattern"].as_str().unwrap();
+        regex::Regex::new(pattern).unwrap()
+    });
+    for form in [&sources as &dyn Fn(&str, &str) -> String, &adapter] {
+        for name in [&longest, "Assets.2_x-y", "pypi"] {
+            let list = list(&form(name, ""));
+            let check = format!("check-{name}");
+            assert!(names(&plan::after(&list.releases[0])).contains(&check.as_str()));
+            for pattern in &patterns {
+                assert!(pattern.is_match(&check), "{check} by {pattern}");
+            }
+        }
+        for name in [&format!("{longest}a"), "_assets", "-assets", ""] {
+            let got = refused(&form(name, ""));
+            assert!(got.contains("publish target names"), "{name}: {got}");
+        }
+        let got = refused(&form("pypi", pypi));
+        assert!(got.contains("is named `pypi`"), "{got}");
+        list(&form("assets", pypi));
+    }
+}
+
 /// The steps of each repository, in their order, by their names in `doc.release.run.v1`.
 #[test]
 fn the_plan_has_the_steps_of_each_repository() {

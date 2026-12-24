@@ -41,7 +41,7 @@ Each binding keeps its own dated rollouts, session tag and captures.
 
 ## The transcript of an ended task
 
-`forget` moves the binding's rollouts to
+`forget` copies the binding's rollouts to
 `<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the link
 to the sign-in too (#4125). A person reads the `.jsonl` files there. No run continues them,
 and links and other files that a turn left among them are not kept: a rollout has its
@@ -56,10 +56,12 @@ still reads the limits in the kept ones.
 - With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
   `health` shows both. Where that file is there and cannot be read, nothing is deleted until
   the setting is corrected.
-- `forget` checks the files in the binding's directory (`.hgl-ended`) and moves them in one
-  step. One that was cut off is finished by the next `forget` of that binding.
+- What is kept is a checked copy, made in `sessions/.ending/` where no turn can write, and
+  moved to `.ended/` when it is whole. So `forget` needs the room for it, and fails and can
+  be repeated without. The next `forget` of a binding clears what one that was cut off left.
 - An earlier version refuses the key and deletes none of these: before a roll back, take the
-  key out of the host file and remove `sessions/.ended/`.
+  key out of the host file and remove `sessions/.ended/` and
+  `sessions/.ending/`.
 
 ## Usage
 
