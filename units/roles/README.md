@@ -157,8 +157,14 @@ A tree with another change, or with a merge that waits, is `failed` too. A
 refusal comes before `prepared`, sets no pin, has no round end and leaves
 no debt. A path without a `have`, or whose `have` has no `sha`, is not
 compared. Several notes count in the order sent, each against what those
-before it leave, and one refusal refuses them all. The turn asks for no
-Ready build and sends no message yet (#3081).
+before it leave, and one refusal refuses them all.
+
+After the push the turn sends its Ready at the pushed head (#3081), with no
+Ready build before it. The Ready names no account, model or family. A turn
+that commits nothing sends it too where the branch is ahead of origin's
+`main`. If `main` has all of the branch, the turn is `clean` and sends none:
+the pull request would be empty. If the branch or `main` cannot be read after
+the push, the turn is `failed`, and the same note again sends the Ready.
 
 ## Checkout and merges
 
