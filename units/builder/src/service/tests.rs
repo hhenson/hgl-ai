@@ -980,7 +980,8 @@ async fn a_gate_gets_the_first_free_place() {
     let mut docs = Vec::new();
     for (issue, (id, purpose)) in asked.into_iter().enumerate() {
         let mut r = record(id, "queued");
-        r["issue"] = (issue + 1).into();
+        // Each has a checkout of its own. A gate's is that of the task it is asked about.
+        r["asked"] = json!({"request":{"env":{"about":{"repo":"demo","issue":issue + 1}}}});
         r["purpose"] = purpose.into();
         h.doc_create(&key(id), r).await.unwrap();
         docs.push(get(h.as_ref(), id).await.unwrap());

@@ -72,6 +72,10 @@ Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
+`serve` holds `builder.lock` in its `root` until its last build has ended. Another
+`serve` with that `root` ends at once with `already serving` and changes nothing. The
+builds that a handover left queued start under the next `serve` after that (#3229).
+
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
 cannot write the record. A build that the former builder still accepts goes
