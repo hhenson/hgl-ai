@@ -216,7 +216,7 @@ Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
 | `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
 | `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
 
-From units: `redact.rs` with its cases and the shape of `settings.rs` from the coordinator,
+From units: the line layout of `redact.rs` and the shape of `settings.rs` from the coordinator,
 `schema.rs`, `build.rs` and `way.rs` from usage.
 
 ## Left of hgl-ai#2400
