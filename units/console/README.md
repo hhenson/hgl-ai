@@ -1,8 +1,9 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-Everybody who reaches it reads it. It sends the answer to a question, for an owner who signed in
-with a passkey, and a reader's search of the threads, which changes nothing.
+Everybody who reaches it reads it. It sends the answer to a question and the tap on a proposal,
+for an owner who signed in with a passkey, and a reader's search of the threads, which changes
+nothing.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -41,6 +42,14 @@ with a passkey, and a reader's search of the threads, which changes nothing.
   and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
   is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
   open one on its card (below).
+- **Proposals**, on the first screen beside the open questions, from the `proposals` of every
+  `doc.owner.thread`: a card for each that waits for a tap, the oldest first, then those under way,
+  then the newest that ended within a day; older ones of that day are folded. A card has the
+  deputy's sentence and under it what unit owner read itself (`shows`), with the request's target.
+  It says what became of it: done with a link to what was changed, refused and why, or still under
+  way. What the table of powers let through at once has the same card, marked as the deputy's. The
+  record does not say when an act began: "since" is there only for a tap in this tab, else the
+  card has the time of the proposal. A signed-in reader decides on the card (below).
 - **Threads**, `#threads`: every question and conversation, and what happened beside them (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
@@ -255,9 +264,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 
 ## The owner's answer
 
-`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
-the one thing that the page sends to be recorded: `req.owner.answer` to unit owner, which checks and records
-it. The card then shows the record.
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`):
+`req.owner.answer` to unit owner, which checks and records it. The card then shows the record.
 
 - **What was tapped is what is sent:** the option by its label, also the recommended one;
   none of them; or the owner's own words. A note can go with the first two. An answer is
@@ -288,6 +296,31 @@ it. The card then shows the record.
 
   `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
   and the operator sees to 7. Until then each answer fails as "not sent".
+
+## The owner's tap
+
+`POST api/threads/<id>/proposals/<proposal>/accept`, `decline` or `back`, as an answer goes, but in
+`req.owner.answer.v2` (`src/tap.rs`, `web/tap.js`).
+
+- **What was seen is what is let through.** The tap says what the card had. The page compares it
+  with its documents and the console with the hub's record. Where they differ, or the proposal no
+  longer waits, nothing is sent, and the card says what differs.
+- **For a rule** it has `shown`, the value that the key had on the card. It is read from the
+  record, since the page's text is masked. Unit owner compares it with the rules.
+- **`session`** is the last part of the name of the session's document, a hash: it opens nothing.
+- **A change of `powers`** needs a new touch of a passkey of the same user first
+  (`auth/passkey/touch/start`). Its proof goes with the tap, counts once and in that session
+  alone, and gives `touched_at`. To leave such a card needs none.
+- **"Take it back"** is on a rule that was set, the last change of its key, within that day. It
+  sends `act` with the key's earlier value, never a `revert`. The console looks into the rules
+  first: where the key no longer has what the card gave it, nothing is sent and the card says what
+  it has. The request names the revision that was read (`if_revision`), so a change in between, or
+  a second tap, is refused by unit rules. Unit owner refuses `act` until hgl-ai#3974, and the card
+  says so.
+- **A card with selected text** changes only as a whole, once the selection is over, so its
+  buttons never say more than its text (`data-whole`).
+- **Once:** the buttons are off from the tap until the record goes on, and unit owner takes one
+  tap on a proposal.
 
 ## Settings
 
@@ -343,7 +376,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
-| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer or a search |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer, a tap or a search |
 | `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
 | `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 | `weekday_days` | 6 | 0 to 6 | Within how many days from now a time on another day has its weekday, not its date; 0: always the date |
