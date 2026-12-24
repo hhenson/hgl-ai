@@ -110,16 +110,54 @@ fn crossing(diff: &Diff) -> Option<(String, String)> {
     let touched = diff.touched();
     let areas = areas(&touched);
     let (_, second) = areas.iter().nth(1)?;
-    // Each file is there before and after: a lock that comes or goes is no refresh.
+    // Each is a regular file before and after: a lock that comes, goes or is a link is no
+    // refresh.
     let only_dependencies = touched.iter().any(|p| kit_dependency(p))
-        && touched
-            .iter()
-            .all(|p| diff.modified.contains(*p) && (kit_dependency(p) || unit_lock(p)));
+        && touched.iter().all(|p| {
+            diff.modified.contains(*p)
+                && !diff.irregular.contains(*p)
+                && (kit_dependency(p) || unit_lock(p))
+        });
     if only_dependencies || allowed_together(&touched) {
         return None;
     }
     let names: Vec<&str> = areas.keys().map(String::as_str).collect();
     Some((second[0].to_owned(), names.join(" ")))
+}
+
+/// The `unit-name` rule on one change: the first path in each directory under `units/` that
+/// it touches and that may not have its name, and why. `units` are the directories that the
+/// change leaves there: one that it removes whole is a cleanup.
+fn misnamed(diff: &Diff, units: &BTreeSet<String>) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (area, paths) in areas(&diff.touched()) {
+        let Some(unit) = area.strip_prefix("units/") else {
+            continue;
+        };
+        if !units.contains(unit) {
+            continue;
+        }
+        let why = if !unit_name(unit) {
+            "not a unit name ([a-z0-9][a-z0-9_-]*)"
+        } else if RESERVED.contains(&unit) {
+            "a reserved name, which a target that is no unit has"
+        } else {
+            continue;
+        };
+        found.push((paths[0].to_owned(), format!("{area}: {why}")));
+    }
+    found
+}
+
+/// The directories under `units/` that hold a file of the head.
+fn units(input: &Input, diff: &Diff) -> Result<BTreeSet<String>> {
+    let paths = input.head.paths()?;
+    Ok(paths
+        .iter()
+        // A checkout lists a file that is gone from the disk and still in the index.
+        .filter(|path| !diff.removed.contains(*path))
+        .filter_map(|path| owner(path).strip_prefix("units/").map(str::to_owned))
+        .collect())
 }
 
 const ONE_AREA: &str =
@@ -139,22 +177,8 @@ pub fn check(input: &Input) -> Result<Report> {
     let areas = areas(&touched);
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
-    for (area, paths) in &areas {
-        let Some(unit) = area.strip_prefix("units/") else {
-            continue;
-        };
-        let why = if !unit_name(unit) {
-            "not a unit name ([a-z0-9][a-z0-9_-]*)"
-        } else if RESERVED.contains(&unit) {
-            "a reserved name, which a target that is no unit has"
-        } else {
-            continue;
-        };
-        report.push(Finding::new(
-            "unit-name",
-            paths[0],
-            format!("units/{unit}: {why}"),
-        ));
+    for (file, message) in misnamed(&diff, &units(input, &diff)?) {
+        report.push(Finding::new("unit-name", file, message));
     }
     // Before the batch's members, which return early: the sum of a batch keeps it too.
     if let Some(base) = &input.base {
@@ -175,9 +199,27 @@ pub fn check(input: &Input) -> Result<Report> {
     let message = match batch {
         Batch::Of(members) => {
             for member in &members {
-                let (at, (file, names)) = if let Some(crossed) = crossing(&member.own) {
+                // A later member may take back a name that this one brings.
+                for (at, change) in [
+                    ("alone", &member.own),
+                    ("merged onto the base", &member.landed),
+                ] {
+                    let found = misnamed(&change.diff, &change.units);
+                    if found.is_empty() {
+                        continue;
+                    }
+                    for (file, message) in found {
+                        let message = format!(
+                            "{message}; batch member #{} at {} {at}",
+                            member.pr, member.head
+                        );
+                        report.push(Finding::new("unit-name", file, message));
+                    }
+                    break;
+                }
+                let (at, (file, names)) = if let Some(crossed) = crossing(&member.own.diff) {
                     ("alone", crossed)
-                } else if let Some(crossed) = crossing(&member.landed) {
+                } else if let Some(crossed) = crossing(&member.landed.diff) {
                     ("merged onto the base", crossed)
                 } else {
                     continue;
@@ -443,6 +485,19 @@ mod tests {
         }
         for path in ["units/kits/src/lib.rs", "units/repository"] {
             assert_eq!(rules(&check(&change(&[path])).unwrap()), [], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_misnamed_directory_may_be_removed_whole() {
+        for name in ["kit", "contracts", "repository", "Bad_Name"] {
+            let (one, two) = (format!("units/{name}/a.rs"), format!("units/{name}/b.rs"));
+            let base = [(one.as_str(), "a"), (two.as_str(), "a")];
+            let report = check(&input(&base, &[])).unwrap();
+            assert_eq!(rules(&report), [], "{name}");
+            // What is left of it still has the name.
+            let report = check(&input(&base, &base[1..])).unwrap();
+            assert_eq!(rules(&report), [("unit-name", one.as_str())], "{name}");
         }
     }
 
