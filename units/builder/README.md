@@ -125,9 +125,11 @@ the three times in milliseconds, which are never off.
 | `step_small_total_mib` | 4096 | What the steps that passed one this way hold together, over both builders in a handover. 0: none passes. |
 | `step_growth_percent` | 25 | Linux: the pool and `MemAvailable` each hold back this share of the growth still expected of all running steps. |
 | `step_growth_largest_percent` | 100 | The least held back, as a share of the largest growth of one step. |
-| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it asks for. |
-| `step_peak_runs` | 10 | The passing runs that count as recent, at most 1000. 0: a step asks for its cap. |
-| `step_peaks_kept` | 50 | The passing runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
+| `step_peak_margin_percent` | 10 | Added to a step's highest recent peak to give what it reserves, in percent of the peak. |
+| `step_peak_margin_mib` | 256 | The least that is added, at most 1048576. |
+| `step_unmeasured_gib` | 32 | What a step without a measured run reserves if its recipe sets no `memcap_gb`: 1 to 32. |
+| `step_peak_runs` | 10 | The measured runs that count as recent, at most 1000. A very high peak drops out after that many. 0: each step reserves as before its first run. |
+| `step_peaks_kept` | 50 | The measured runs kept for each step, at most 1000 and never fewer than `step_peak_runs`. A higher value keeps more from then on; a lower one drops the oldest at the next run. |
 | `step_min_jobs` | 2 | The least jobs of a step whose recipe sets no `min_jobs`. |
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
@@ -136,6 +138,22 @@ the three times in milliseconds, which are never off.
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+
+With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
+`peak_bytes` of its recent runs and the margin, but no more than its limit, and no margin
+beyond the pool. The runs that count are those of the same repository, unit, step and
+purpose on this host, passed or failed. A step that was stopped does not count.
+
+- Before its first measured run a step reserves its recipe's `memcap_gb`, and without
+  one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
+  jobs is reserved instead.
+- The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
+  more than it reserved goes on, and its new peak counts from the next run.
+- On macOS a step still reserves its limit: the record of its profile holds the two
+  together.
+
+The build's record has both for each step, `reserved_bytes` and `peak_bytes`, and `build
+status` shows them as `reserved` and `peak`, the latter with the limit.
 
 `step_artifacts_mib` is no admission rule. It also holds on a lane without a
 step pool, and for each step that ends after a change. A step passes only with
@@ -181,9 +199,9 @@ over, and a former builder writes it no more. The builder logs
 each change with the old and the new value. A row that the hub does not take
 is written again later, and the figures change all the same.
 
-The builder processes of a lane share the peaks of their steps in
-`ledger/.peaks`, so a handover loses none. The newest runs are those whose
-step completed last; its time is in the build's summary (`peak_at_us`). A
+A start reads the peaks from the hub's records of this host's builds. The builder
+processes of a lane share those of their steps in `ledger/.peaks`, so a handover
+loses none. The newest runs are those whose step ended last; its time is in the build's summary (`peak_at_us`). A
 write that fails is tried again at each admission check and before the
 process ends. Their waiting steps form one line, by the time each joined: an
 earlier step that fits goes before a small step that would pass a protected
@@ -486,8 +504,29 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
+direction, and `--id ID`, to ask again under the id of a request that got no answer.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
+
+## Past a stall
+
+`build status ID` names in `way_out` the command that gets past the build's state.
+
+- `override end ID` ends a pending build as not run. That is also one that no job runs
+  any more, since its last write failed or a start could not settle it.
+- Any other builder ends a build of one that will not come back: one that is retired
+  (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
+  no longer in the host file. Its sign of life must be too old. For a removed one name
+  the builder that is to act: `override end ID --host HOST`. `again` then places the
+  build anew, as it does one that such a builder had ended as not run.
+- A landed artifact that no builder has taken yet, such as a release that waits for its
+  packages, has no build record. `build list` and `build status` show it all the same,
+  and `override end` ends it. `again` places it anew.
+- A build of a former start that cannot be settled does not stop the start. A checkout
+  that cannot be freed is tried again every `waits.kept_retry`.
+
+## At task end
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending

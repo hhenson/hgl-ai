@@ -5,8 +5,11 @@ use crate::{config::Builder, exec::ARTIFACT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// The limit of a step without `memcap_gb`.
+const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
+
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 20] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -15,6 +18,9 @@ pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
     ("step_growth_percent", 0, 100),
     ("step_growth_largest_percent", 0, 100),
     ("step_peak_margin_percent", 0, u32::MAX),
+    ("step_peak_margin_mib", 0, 1 << 20),
+    // More than its limit no step can use.
+    ("step_unmeasured_gib", 1, LIMIT_GIB),
     ("step_peak_runs", 0, 1000),
     ("step_peaks_kept", 0, 1000),
     ("step_min_jobs", 0, 1024),
@@ -71,10 +77,14 @@ pub(super) struct Rules {
     pub growth_percent: u32,
     /// The least held back, as a share of the largest growth of one step.
     pub largest_percent: u32,
-    /// Added to the highest of a step's last `peak_runs` passing peaks.
+    /// Added to the highest of a step's last `peak_runs` measured peaks, in percent of it.
     pub margin: u32,
+    /// The least that is added, in bytes.
+    pub least_margin: u64,
     pub peak_runs: usize,
-    /// The passing runs kept for each step, so that a higher `peak_runs` finds them. Never
+    /// What a step without a measured run reserves where its recipe sets no `memcap_gb`.
+    pub unmeasured: u64,
+    /// The measured runs kept for each step, so that a higher `peak_runs` finds them. Never
     /// fewer than that.
     pub peaks_kept: usize,
     /// The least jobs of a step without `min_jobs`.
@@ -104,6 +114,8 @@ impl Rules {
             growth_percent: 25,
             largest_percent: 100,
             margin: 10,
+            least_margin: 256 << 20,
+            unmeasured: u64::from(LIMIT_GIB) << 30,
             peak_runs: 10,
             peaks_kept: 50,
             min_jobs: 2,
@@ -151,6 +163,8 @@ impl Rules {
             growth_percent: cfg.step_growth_percent.unwrap_or(was.growth_percent),
             largest_percent: (cfg.step_growth_largest_percent).unwrap_or(was.largest_percent),
             margin: cfg.step_peak_margin_percent.unwrap_or(was.margin),
+            least_margin: mib(cfg.step_peak_margin_mib, was.least_margin),
+            unmeasured: (cfg.step_unmeasured_gib).map_or(was.unmeasured, |n| u64::from(n) << 30),
             peak_runs,
             peaks_kept: runs(cfg.step_peaks_kept, was.peaks_kept).max(peak_runs),
             min_jobs: cfg.step_min_jobs.map_or(was.min_jobs, |n| n as usize),
@@ -164,6 +178,12 @@ impl Rules {
             reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
             artifacts: artifacts(cfg)?,
         })
+    }
+
+    /// A measured `peak` with its margin.
+    pub fn above(&self, peak: u64) -> u64 {
+        let share = peak.saturating_mul(self.margin.into()).div_ceil(100);
+        peak.saturating_add(share.max(self.least_margin))
     }
 
     /// The figures under their settings' names.
@@ -186,6 +206,8 @@ impl Rules {
             "step_growth_percent": self.growth_percent,
             "step_growth_largest_percent": self.largest_percent,
             "step_peak_margin_percent": self.margin,
+            "step_peak_margin_mib": self.least_margin >> 20,
+            "step_unmeasured_gib": self.unmeasured >> 30,
             "step_peak_runs": self.peak_runs,
             "step_peaks_kept": self.peaks_kept,
             "step_min_jobs": self.min_jobs,
@@ -346,7 +368,8 @@ mod tests {
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
                 "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
-                "step_peak_margin_percent":10,"step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
+                "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
+                "step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
                 "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256})
         );
@@ -377,9 +400,13 @@ mod tests {
         let rules = Rules::new(&cfg, RAM).unwrap();
         assert_eq!((rules.total, rules.reserve), (RAM, 0));
         assert_eq!(rules.backfill, Duration::MAX);
-        assert_eq!((rules.small, rules.passed, rules.margin), (0, 0, 0));
+        assert_eq!((rules.small, rules.passed, rules.above(5)), (0, 0, 5));
         assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
         assert_eq!(rules.artifacts, u64::MAX);
+        // The share of a large peak, and at least the set amount of a small one.
+        let usual = Rules::of(RAM);
+        assert_eq!(usual.above(20 << 30), 22 << 30);
+        assert_eq!(usual.above(100 << 20), 356 << 20);
         let more = Builder {
             step_peak_runs: Some(80),
             ..Default::default()

@@ -4,12 +4,12 @@ use crate::waits::Waits;
 use hgl_ai_kit::Clock as _;
 
 /// How long a sign of life holds, unless it is set.
-fn holds() -> chrono::Duration {
+pub(super) fn holds() -> chrono::Duration {
     chrono::Duration::from_std(Waits::default().alive_for).unwrap()
 }
 
 /// The builder of host-b, on Linux too. Its peer host-a is only in the host file.
-async fn live(site: &Site) -> Worker {
+pub(super) async fn live(site: &Site) -> Worker {
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.get_mut(LINUX).unwrap();
     peer.platform = Platform::Linux;
@@ -27,7 +27,7 @@ async fn live(site: &Site) -> Worker {
     Worker::new(lane)
 }
 
-fn landing() -> (Message, String, String) {
+pub(super) fn landing() -> (Message, String, String) {
     let mut event = landed(&"a".repeat(40));
     event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
     let id = next_id(&event, "demo-linux-x86_64");
@@ -36,7 +36,11 @@ fn landing() -> (Message, String, String) {
 }
 
 /// The answer to `draft`. One passed on to the builder that is down gets none.
-async fn answered(bridge: &dyn Hub, service: &mut Running, draft: Draft) -> Box<Message> {
+pub(super) async fn answered(
+    bridge: &dyn Hub,
+    service: &mut Running,
+    draft: Draft,
+) -> Box<Message> {
     let until = bridge.clock().now() + chrono::Duration::seconds(30);
     tokio::select! {
         answer = bridge.request(draft, until) => reply(answer),
@@ -52,7 +56,7 @@ async fn seen(h: &dyn Hub, host: &str) -> alive::Seen {
     alive::seen(h, host, now).await.unwrap()
 }
 
-async fn doc(h: &dyn Hub, name: &str) -> Value {
+pub(super) async fn doc(h: &dyn Hub, name: &str) -> Value {
     h.doc_get(name).await.unwrap().unwrap().value
 }
 
@@ -61,7 +65,7 @@ fn queued(memory: &MemoryHub, id: &str) -> usize {
     writes.iter().filter(|w| w.name == key(id)).count()
 }
 
-async fn stop(worker: &Worker) {
+pub(super) async fn stop(worker: &Worker) {
     worker.quiesce();
     worker.drained().await;
 }
@@ -194,7 +198,7 @@ async fn a_request_with_no_live_builder_is_not_run_with_the_reason() {
     stop(&linux.worker).await;
 }
 
-fn again(id: &str) -> Message {
+pub(super) fn again(id: &str) -> Message {
     let mut ask = placement::gate();
     ask.env.kind = "req.builder.again".into();
     ask.body = json!({"id":id});

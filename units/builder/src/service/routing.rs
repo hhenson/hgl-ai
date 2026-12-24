@@ -6,6 +6,8 @@ use crate::{
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
+const NOT_ELIGIBLE: &str = "builder no longer eligible: ask for a new build";
+
 enum Target<'a> {
     Request(Option<&'a str>),
     // An election is provisional until the owner commits the submission.
@@ -498,7 +500,7 @@ impl Worker {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
             let old = get(h, id).await?.value;
-            if place_retry(&old) {
+            if self.placed_anew(h, &old).await? {
                 let ask = &old["asked"];
                 return self
                     .select_plan(
@@ -564,7 +566,7 @@ impl Worker {
             (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
                 away(h, r, &builder, &reason)
             }
-            _ => bail!("builder no longer eligible"),
+            _ => bail!(NOT_ELIGIBLE),
         }
         Ok(())
     }
@@ -590,7 +592,7 @@ impl Worker {
             match selected {
                 Placement::Run(_) => {}
                 Placement::Away(_, reason) => bail!(reason),
-                _ => bail!("builder no longer eligible"),
+                _ => bail!(NOT_ELIGIBLE),
             }
         }
         Ok(())
