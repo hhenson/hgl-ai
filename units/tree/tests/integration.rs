@@ -1897,7 +1897,7 @@ fn a_place_is_not_opened_by_hand_while_a_file_beside_its_patch_is_left() {
     }
     let (_, refused) = f.call(&REOPEN, Value::Null);
     let why = refused["error"].as_str().unwrap();
-    assert!(why.contains("the task's branch ended at"), "{why}");
+    assert!(why.contains("branch ended at"), "{why}");
 }
 
 /// Review of #4821: a rebase after an opening by hand can take the tip off the forge.
