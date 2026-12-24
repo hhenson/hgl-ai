@@ -1067,10 +1067,31 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
     let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
     assert!(why.ends_with("it was not undone: added.txt"), "{why}");
     assert!(e.record().merging.is_some() && e.git_dir().join("MERGE_HEAD").exists());
+    // So does one that only the index has, and somebody's resolution of the conflict.
+    git(&["add", "added.txt"]);
     e.write("added.txt", "theirs\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: added.txt"), "{why}");
+    assert_eq!(git(&["show", ":added.txt"]), "mine\n");
+    git(&["add", "added.txt"]);
+    let conflict = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    e.write("both.txt", "settled\n");
+    let why = e.trees.drop_merge(&e.dir).unwrap_err().to_string();
+    assert!(why.ends_with("it was not undone: both.txt"), "{why}");
+    let text = std::fs::read_to_string(src.join("both.txt")).unwrap();
+    assert_eq!(text, "settled\n");
+    e.write("both.txt", &conflict);
     e.trees.drop_merge(&e.dir).unwrap();
     gone();
     assert_eq!(e.status(), "");
+
+    // The role died after it marked the merge as shown, and before the launch.
+    e.at("merge", &edit);
+    e.shown(&base);
+    e.trees.drop_merge(&e.dir).unwrap();
+    gone();
+    kept();
+    clear();
 
     // The branch moved before the next role.
     e.at("merge", &edit);
@@ -2816,8 +2837,11 @@ fn a_merge_is_not_undone_over_what_replaced_a_submodule() {
     let base = e.land(&["update-index", "--cacheinfo", &pin]);
     e.shown(&base);
     assert_eq!(e.record().behind, Behind::from([("dep".into(), old)]));
-    // Untouched, it goes.
+    // Untouched, it goes, with its pin, also where Git is told to pass over submodules.
+    let git = |args: &[&str]| e.git.run(&e.src(), args).unwrap();
+    git(&["config", "diff.ignoreSubmodules", "all"]);
     e.trees.drop_merge(&e.dir).unwrap();
+    git(&["config", "--unset", "diff.ignoreSubmodules"]);
     assert_eq!((e.record().merging, e.status()), (None, String::new()));
 
     e.shown(&base);

@@ -187,8 +187,8 @@ pub struct Merging {
     /// left it is nobody's resolution.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accepted: bool,
-    /// All of it goes, with what the model changed. A role that dies in that has the next one
-    /// go on with it.
+    /// A model asked for the merge afresh: all of it goes, with every other change. A role
+    /// that dies in that has the next one go on with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undoing: bool,
     /// The branch's head when the merge began.
@@ -2295,6 +2295,9 @@ impl Trees {
             return self.conflicts(src);
         }
         still(wanted)?;
+        if let Some(merging) = &mut rec.merging {
+            merging.undoing = true;
+        }
         self.undo_merge(dir, &mut rec)?;
         let not = match self.merge_locked(dir, &mut rec, &base, false, &|_| None) {
             Ok(Merged::Yes) => None,
@@ -2366,10 +2369,9 @@ impl Trees {
         Ok(())
     }
 
-    /// Undo the role's merge. One that a model was shown goes with all that the model did. Of
-    /// one that nobody was shown only the merge's own files go ([`Trees::undo_unseen`]), and
-    /// it is left as it is where the branch moved since it began: any other change in the
-    /// checkout is somebody else's.
+    /// Undo the role's merge. Only its own files go ([`Trees::undo_files`]), but for a model
+    /// that asked for the merge afresh. One that nobody was shown is left as it is where the
+    /// branch moved since it began.
     fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
         let src = &self.checkout;
         let Some(git_dir) = self.git.checkout_git_dir(src)? else {
@@ -2397,15 +2399,14 @@ impl Trees {
             rec.merging = None;
             return write_work(dir, rec);
         }
-        if m.shown {
-            m.undoing = true;
+        if m.undoing {
             write_work(dir, rec)?;
             self.git
                 .run(src, args(&["read-tree", "--reset", "-u", "HEAD"]))?;
             self.git.run(src, args(&["clean", "--quiet", "-ffd"]))?;
         } else {
             let base = m.base.clone();
-            self.undo_unseen(src, &git_dir, &base, &rec.behind)?;
+            self.undo_files(src, &git_dir, &base, &rec.behind)?;
         }
         for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
             match std::fs::remove_file(git_dir.join(f)) {
@@ -2419,67 +2420,50 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// Put back what the merge of `base` onto HEAD changes, and nothing else. A file that is
-    /// neither as HEAD has it nor as the merge writes it is somebody's: then nothing is
-    /// changed. Git's text of a conflict is not known here, so a conflicted file goes, and the
-    /// log has the tree of the files as they were.
-    fn undo_unseen(&self, src: &Path, git_dir: &Path, base: &str, behind: &Behind) -> Result<()> {
-        // By these names, since Git gives them to the files of some conflicts.
-        let out = self.git.output(
-            src,
-            args(&[
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                "--name-only",
-                "-z",
-                "HEAD",
-                base,
-            ]),
-        )?;
-        // The tree, and with 1 the conflicted paths.
-        let mut listed = out.stdout.split('\0').filter(|s| !s.is_empty());
-        let merged = listed.next().unwrap_or_default();
-        if !matches!(out.code, Some(0 | 1)) || crate::check_head(merged).is_err() {
-            return Err(TreeError::Git {
-                args: "merge-tree".into(),
-                code: out.code,
-                stderr: single_line(out.stderr.trim(), 300),
-            });
-        }
-        let mut conflicted: BTreeSet<Vec<u8>> = listed.map(|p| p.as_bytes().to_vec()).collect();
-        let unmerged = self.git.run_bytes_env(
-            src,
-            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
-            &[],
-        )?;
-        conflicted.extend(crate::nul_paths(&unmerged).map(<[u8]>::to_vec));
-        let mut touched = self.changed_paths(src, &["HEAD", merged])?;
-        touched.extend(conflicted.iter().cloned());
-
+    /// Put back what the merge of `base` onto HEAD changes, and nothing else. A file of it
+    /// that is neither as HEAD has it nor as the merge wrote it, in the checkout or in the
+    /// index, is somebody's: then nothing is changed.
+    fn undo_files(&self, src: &Path, git_dir: &Path, base: &str, behind: &Behind) -> Result<()> {
+        let merged = self.merged_tree(src, git_dir, base)?;
         // `<mode> <object> <stage>\t<path>`
         let stages = self
             .git
             .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
-        let pins: BTreeSet<&[u8]> = crate::nul_paths(&stages)
-            .filter(|entry| entry.starts_with(b"160000 "))
-            .filter_map(|entry| entry.splitn(2, |b| *b == b'\t').nth(1))
-            .collect();
-        let pins: Vec<_> = pins.into_iter().collect();
-        let now = self.work_tree_at(src, git_dir, behind, &pins)?;
-        tracing::warn!(%base, "a merge that no run was shown is undone: the files before it are tree {now}");
-        let mut changed = self.changed_paths(src, &["HEAD", &now])?;
-        changed.retain(|p| touched.contains(p));
-        let other = self.changed_paths(src, &[merged, &now])?;
-        let mut edited = Named::default();
-        for p in changed.iter().filter(|p| other.contains(*p)) {
-            if !conflicted.contains(p) {
-                edited.push(&String::from_utf8_lossy(p));
+        let mut touched = self.changed_paths(src, &["HEAD", &merged])?;
+        let mut pins = BTreeSet::new();
+        for entry in crate::nul_paths(&stages) {
+            let Some(path) = entry.splitn(2, |b| *b == b'\t').nth(1) else {
+                continue;
+            };
+            touched.insert(path.to_vec());
+            if entry.starts_with(b"160000 ") {
+                pins.insert(path);
             }
         }
+
+        let pins: Vec<_> = pins.into_iter().collect();
+        let now = self.work_tree_at(src, git_dir, behind, &pins)?;
+        tracing::warn!(%base, "a merge is undone: the files before it are tree {now}");
+        let mut changed = self.changed_paths(src, &["HEAD", &now])?;
+        changed.retain(|p| touched.contains(p));
+        let mut edited = self.changed_paths(src, &[&merged, &now])?;
+        edited.retain(|p| changed.contains(p));
+        // The index can hold another version than the checkout. Its unmerged entries are the
+        // merge's.
+        let staged = |tree: &str| self.changed_paths(src, &["--cached", "--diff-filter=u", tree]);
+        let (ours, theirs) = (staged("HEAD")?, staged(&merged)?);
+        edited.extend(
+            ours.intersection(&theirs)
+                .filter(|p| touched.contains(*p))
+                .cloned(),
+        );
         if !edited.is_empty() {
+            let mut names = Named::default();
+            for p in &edited {
+                names.push(&String::from_utf8_lossy(p));
+            }
             return Err(TreeError::Invalid(format!(
-                "somebody changed files of a merge of main that the role began, and it was not undone: {edited}"
+                "somebody changed files of a merge of main that the role began, and it was not undone: {names}"
             )));
         }
 
@@ -2531,9 +2515,51 @@ impl Trees {
         Ok(())
     }
 
-    /// The paths of `git diff` between two trees, with any options before them.
+    /// The tree that the merge of `base` onto HEAD wrote to the checkout, with the markers of
+    /// its conflicts: as Git recorded it, or where it did not get so far, made again.
+    fn merged_tree(&self, src: &Path, git_dir: &Path, base: &str) -> Result<String> {
+        if merge_heads(git_dir)?.as_deref() == Some(&[base.to_string()]) {
+            let auto = ["rev-parse", "--verify", "--quiet", "AUTO_MERGE^{tree}"];
+            let auto = self.git.output(src, auto)?;
+            let tree = auto.stdout.trim();
+            if auto.ok && crate::check_head(tree).is_ok() {
+                return Ok(tree.to_owned());
+            }
+        }
+        // `HEAD`, since Git writes that name into the conflicts.
+        let out = self.git.output(
+            src,
+            args(&[
+                "-c",
+                "merge.conflictStyle=diff3",
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "HEAD",
+                base,
+            ]),
+        )?;
+        // 1 is a conflict, with its tree on the first line.
+        let tree = out.stdout.lines().next().unwrap_or_default();
+        if !matches!(out.code, Some(0 | 1)) || crate::check_head(tree).is_err() {
+            return Err(TreeError::Git {
+                args: "merge-tree".into(),
+                code: out.code,
+                stderr: single_line(out.stderr.trim(), 300),
+            });
+        }
+        Ok(tree.to_owned())
+    }
+
+    /// The paths of `git diff` with `between`: the trees, and any options before them.
     fn changed_paths(&self, src: &Path, between: &[&str]) -> Result<BTreeSet<Vec<u8>>> {
-        let mut a = args(&["diff", "--name-only", "--no-renames", "-z"]);
+        let mut a = args(&[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+        ]);
         a.extend(between.iter().map(|s| s.to_string()));
         a.push("--".into());
         let out = self.git.run_bytes_env(src, a, &[])?;
