@@ -102,6 +102,8 @@ impl Default for Triage {
 #[serde(default)]
 pub struct StallLimits {
     pub not_run_wait: Option<String>,
+    /// None: the host file's figure holds.
+    pub not_run_tries: Option<usize>,
 }
 
 fn review_rows<'de, D: serde::Deserializer<'de>>(

@@ -1534,8 +1534,14 @@ async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
         .lane
         .ready_input(&ask("repository", Value::Null), &main, &Value::Null);
     use sha2::{Digest, Sha256};
-    let old = json!(["ready.v2", input.unwrap()]).to_string();
-    assert_ne!(k, hex::encode(Sha256::digest(old)));
+    let input = input.unwrap();
+    // The second is from before a build had the pins of its commit (hgl-ai#4140).
+    for old in [
+        json!(["ready.v2", input]),
+        json!(["ready.v3", input, {"plan":1,"full":false}]),
+    ] {
+        assert_ne!(k, hex::encode(Sha256::digest(old.to_string())));
+    }
 
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
     let (_, h) = hub();
@@ -1562,21 +1568,20 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
     let (head, main) = ("a".repeat(40), "b".repeat(40));
     let ready = json!({"repo":"demo","unit":"demo","head":head,"purpose":"ready"});
     use sha2::{Digest, Sha256};
-    let old = hex::encode(Sha256::digest(
-        w.lane
-            .ready_input(&ready, &main, &Value::Null)
-            .unwrap()
-            .to_string(),
-    ));
+    let input = w.lane.ready_input(&ready, &main, &Value::Null).unwrap();
+    let key_of = |input: Value| hex::encode(Sha256::digest(input.to_string()));
+    let old = key_of(input.clone());
+    // From before a build had the pins of its commit (hgl-ai#4140).
+    let old_pins = key_of(json!(["ready.v3", input]));
     let current = w.lane.ready_key(&ready, &main, &Value::Null).unwrap();
-    assert_ne!(old, current);
+    assert!(old != current && old_pins != current);
     let mut gate = record(SECOND, "running");
     gate["purpose"] = "gate".into();
     gate["base"] = main.clone().into();
     gate["asked"] = json!({"request":{"body":
         {"repo":"demo","unit":"demo","head":head,"base":main,"purpose":"gate"}}});
     std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
-    for (stored, answers) in [(old, false), (current, true)] {
+    for (stored, answers) in [(old, false), (old_pins, false), (current, true)] {
         let (_, h) = hub();
         let mut proof = record(FIRST, "pass");
         proof["ready_key"] = stored.into();
