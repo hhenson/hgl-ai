@@ -3,6 +3,7 @@ use super::*;
 use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
+use limits::Live;
 use local::{Helper, Image, Inspection, Report};
 use marker::{Marker, OWN};
 use proof::{Flight, Proof};
@@ -28,10 +29,9 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// For an inspection, with its retries.
-pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
+/// No setting: what the hub takes in one document, less room for what an order adds.
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -44,6 +44,7 @@ pub struct Store<'a> {
     saved_at: hgl_ai_kit::Time,
     /// The last save failed, which ends the pass.
     lost: bool,
+    live: Live,
 }
 impl<'h> Store<'h> {
     pub async fn load(hub: &'h dyn Hub, label: &str) -> Result<Self> {
@@ -57,6 +58,7 @@ impl<'h> Store<'h> {
             saved: false,
             saved_at: hub.clock().now(),
             lost: false,
+            live: Live::default(),
         })
     }
     /// Work on this host's order, or else on its restarts. A broken unit
@@ -148,7 +150,8 @@ impl<'h> Store<'h> {
     }
     // Save at once: what follows can fail, and a bad file can come next.
     async fn refresh(&mut self, options: &Options) -> Result<()> {
-        if self.host.limits.refresh(options.file.as_deref()) {
+        let changed = take_limits(&mut self.host, options, &self.live);
+        if changed {
             self.save().await?;
         }
         Ok(())
@@ -175,6 +178,18 @@ impl<'h> Store<'h> {
         self.saved_at = self.hub.clock().now();
         Ok(())
     }
+}
+
+/// Read the host file again, and put its figures in force in this process. True means
+/// that the report no longer shows them.
+fn take_limits(host: &mut Host, options: &Options, live: &Live) -> bool {
+    let changed = host.limits.refresh(options.file.as_deref());
+    let values = host.limits.values;
+    live.set(values);
+    for local in options.agent.iter().flat_map(|agent| agent.units.values()) {
+        local.live.set(values);
+    }
+    changed
 }
 
 fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &restart::Boot) {
@@ -280,6 +295,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
     let (plan, _) = Plan::load(h.as_ref()).await?;
+    // Before the first call of a helper. The save below stores them.
+    let live = Live::default();
+    take_limits(&mut host, options, &live);
     let units = cfg.units.iter();
     let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
     host.take_units(&units.collect(), &options.host, &plan)
@@ -289,8 +307,6 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
     if host.own_is_idle() {
         marker.tidy();
     }
-    // The save below stores the limits.
-    let _ = host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
     let mut store = Store {
         hub: h.as_ref(),
@@ -300,11 +316,12 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         saved: false,
         saved_at: h.clock().now(),
         lost: false,
+        live: live.clone(),
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
     let mut rules = h.doc_watch(RULES).await?;
-    let mut watch = upgrade::watch_binary();
+    let mut watch = upgrade::watch_binary(live);
     // The report is saved: only now is this agent ready for the service manager.
     let clock = h.clock();
     let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
@@ -329,7 +346,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
         if let Some(path) = turn.await? {
-            local::reboot(&path).await?;
+            local::reboot(&path, &store.host.limits).await?;
         }
     }
 }
@@ -412,6 +429,9 @@ impl Deployer<'_, '_> {
     }
     fn health_budget(&self) -> Duration {
         Duration::from_secs(self.store.host.limits.health_seconds)
+    }
+    fn ask_wait(&self) -> Duration {
+        self.store.host.limits.ask_wait()
     }
     /// The set now no longer has this flight under way on this host.
     async fn ended_meanwhile(&self) -> Result<bool> {
@@ -640,7 +660,8 @@ impl Deployer<'_, '_> {
         body["signer"] = json!(f.signed.signer);
         body["signature"] = json!(f.signed.signature);
         self.before_wait().await?;
-        ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
+        let draft = Draft::new("req.deploy.roll", body).id(id);
+        ask(self.proof.hub, self.ask_wait(), draft).await?;
         let status = Status {
             installed: base.version.clone(),
             previous: self.record.prior.clone(),
@@ -853,8 +874,11 @@ impl Deployer<'_, '_> {
     // one deadline across them, never the mutating command on a read error.
     async fn inspect(&mut self) -> Result<Option<Inspection>> {
         self.before_wait().await?;
-        let deadline = tokio::time::Instant::now() + INSPECT_WAIT;
-        let found = wait_for_evidence(INSPECT_WAIT, Duration::from_secs(5), || async {
+        let limits = self.store.host.limits.values;
+        let budget = Duration::from_secs(limits.inspect_seconds);
+        let every = Duration::from_secs(limits.inspect_every_seconds);
+        let deadline = tokio::time::Instant::now() + budget;
+        let found = wait_for_evidence(budget, every, || async {
             self.local.inspect_before(deadline).await.ok()
         });
         Ok(found.await)
@@ -1078,6 +1102,24 @@ impl Deployer<'_, '_> {
         })
     }
 
+    // A roll never passes after its deadline. A version already put back
+    // has no other to give way to, so an agent that was away still asks.
+    // Nor has a repaired one. The proof of an agent is that it starts, which
+    // can be later than that, as on a host that was off.
+    fn answer_budget(&self) -> Duration {
+        let own = self.marker.is_some();
+        let mut most = self.health_budget();
+        if own {
+            most = most.max(self.own_end());
+        }
+        let left = most.saturating_sub(self.in_stage());
+        if own || matches!(self.record.state, State::Restoring | State::Broken) {
+            let least = self.store.host.limits.health_restored_seconds;
+            return left.max(Duration::from_secs(least));
+        }
+        left
+    }
+
     // Two processes run until the drain, and either can take the request.
     // Ask until the one that published this `up` answers. A process that
     // restarts meanwhile publishes another.
@@ -1085,13 +1127,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let mut budget = self.health_budget().saturating_sub(self.in_stage());
-        // A roll never passes after its deadline. A version already put back
-        // has no other to give way to, so an agent that was away still asks.
-        // Nor has a repaired one.
-        if matches!(self.record.state, State::Restoring | State::Broken) {
-            budget = budget.max(Duration::from_secs(limits.health_restored_seconds));
-        }
+        let budget = self.answer_budget();
         if budget.is_zero() {
             return None;
         }
@@ -1100,7 +1136,8 @@ impl Deployer<'_, '_> {
             let (p, _) = Plan::load(h).await.ok()?;
             let up = self.started(&p, image).unwrap_or(up);
             let request = Draft::new(format!("req.{}.health", op.unit), json!({}));
-            let v = ask(h, request.host(&op.host)).await.ok()?;
+            let answer = ask(h, limits.ask_wait(), request.host(&op.host)).await;
+            let v = answer.ok()?;
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
             let own = if v["id"].is_null() {
@@ -1135,11 +1172,12 @@ impl Deployer<'_, '_> {
         if service && up.is_none() {
             let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
+            let ready = self.store.host.limits.ready_seconds;
             if self.record.state == State::Verifying
                 && self
                     .record
                     .journal
-                    .observe(&status, now / 1_000_000)
+                    .observe(&status, now / 1_000_000, ready)
                     .is_some()
             {
                 return Some(false);
@@ -1155,7 +1193,11 @@ impl Deployer<'_, '_> {
                 v
             })
         } else {
-            self.local.command_health().await.ok()
+            let until = tokio::time::Instant::now() + self.answer_budget();
+            let answer = tokio::time::timeout_at(until, self.local.command_health()).await;
+            // One that is there only when the time is over is late too.
+            let answer = answer.ok().and_then(Result::ok);
+            answer.filter(|_| tokio::time::Instant::now() < until)
         };
         let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()
@@ -1237,7 +1279,8 @@ impl Deployer<'_, '_> {
             n => digest(("pin", self.flight.id(), n)),
         };
         let body = json!({"key":format!("pins.{unit}"),"value":pin,"by":"deploy","reason":why,"if_revision":rules.revision.0});
-        ask(h, Draft::new("req.rules.set", body).id(id)).await?;
+        let draft = Draft::new("req.rules.set", body).id(id);
+        ask(h, self.ask_wait(), draft).await?;
         Ok(())
     }
 

@@ -141,6 +141,23 @@ fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
     )
 }
 
+/// Whether each request that a control seat still has to send again can be: its replay
+/// would end the loop of every seat.
+pub(super) fn readable(bus: &Bus, seat: &str, value: &Value) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .filter(|ask| ask.get("request").is_some() && dispatch::waiting(ask))
+        .all(|ask| {
+            let sender = ask["request"]["sender"].as_str();
+            sender.is_some_and(is_sender) && draft_for(bus, seat, ask).is_ok()
+        })
+}
+
+/// Whether `sender` is a bridge, which is what a draft can be sent again through.
+pub(super) fn is_sender(sender: &str) -> bool {
+    mailbox(sender).is_ok()
+}
+
 fn mailbox(sender: &str) -> Result<String> {
     let host = sender
         .strip_prefix("bridge.")
@@ -358,20 +375,28 @@ impl SeatRt {
     // Drive recovery alongside the inbox. A silent builder must never
     // prevent a lease refresh, an answer note or a cancellation.
     pub(super) async fn resume_sends(&mut self, bus: &Bus) -> Result<()> {
-        if self.retiring || !self.replays.is_empty() {
+        if self.retiring || self.held.is_some() || !self.replays.is_empty() {
             return Ok(());
         }
-        let running = self.running.as_ref().map(|r| r.id.as_str());
-        resume(bus, &self.cfg.name, &self.doc, running, &mut self.replays).await?;
-        for (name, doc) in &self.topics {
+        let running = self.running.as_ref().map(|r| r.id.clone());
+        let turn = running.as_deref();
+        resume(bus, &self.cfg.name, &self.doc, turn, &mut self.replays).await?;
+        let topics: Vec<_> = self
+            .topics
+            .iter()
+            .filter(|(name, _)| !self.unread.contains_key(*name))
+            .map(|(name, doc)| (name.clone(), doc.clone()))
+            .collect();
+        for (name, doc) in topics {
             // A topic that another host held moves here with its next note.
-            let here = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                bindings::host(&doc.value) == Some(bus.host()?)
-            };
-            if here {
-                resume(bus, name, doc, running, &mut self.replays).await?;
+            let value = self.read_topic(bus, &name, &doc).await?;
+            let host = bus.host()?;
+            if value.is_some_and(|value| bindings::host(&value) == Some(host)) {
+                let running = running.as_deref();
+                let sent = resume(bus, &name, &doc, running, &mut self.replays).await;
+                if let Err(error) = sent {
+                    self.hold_topic(error)?;
+                }
             }
         }
         Ok(())
