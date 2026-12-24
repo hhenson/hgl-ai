@@ -182,6 +182,8 @@ pub struct Standing {
     review: Option<Value>,
     /// Who brought the owner's word for the ask, and its thread.
     pub(crate) word: Option<String>,
+    /// The override that sets aside what does not hold, and who sent it.
+    pub(crate) aside: Option<String>,
 }
 
 impl Standing {
@@ -274,6 +276,14 @@ impl Standing {
         ended.and_then(|r| r.lacked).into_iter().collect()
     }
 
+    /// Each prerequisite that does not hold, as `evt.lander.landed.v1` has it.
+    pub(crate) fn unmet(&self) -> Vec<Value> {
+        let rows = (1..=7).map(|n| (n, self.row(n)));
+        rows.filter(|(_, r)| r.status != Status::Holds)
+            .map(|(n, r)| json!({"item":n,"name":NAMES[n - 1],"status":r.status,"record":r.record}))
+            .collect()
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -285,6 +295,9 @@ impl Standing {
         let mut asked = format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request);
         if let Some(word) = &self.word {
             asked += &line(&format!(", at the owner's word from {word}"));
+        }
+        if let Some(aside) = &self.aside {
+            asked += &line(&format!(", {aside}"));
         }
         let rows: Vec<_> = (1..=9)
             .map(|n| match n {
@@ -316,6 +329,11 @@ impl Standing {
             (false, _) => ("fails", format!("fails: {fails}")),
             (true, false) => ("not_ready", format!("missing: {missing}")),
             (true, true) => ("ready", "all hold; land singly".into()),
+        };
+        let said = match &self.aside {
+            Some(aside) if outcome == "ready" => format!("{aside}; {said}"),
+            Some(aside) => format!("{aside} sets it aside: {said}"),
+            None => said,
         };
         // Its name alone hides why the ask waits.
         let said = match &rows[0] {

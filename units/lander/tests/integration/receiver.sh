@@ -74,10 +74,13 @@ if [ -e "$here/refuse" ]; then
   rm "$here/refuse"
   exit 1
 fi
-[ "$(field by)" = rules ] || refuse "not by the rules"
+case $(field by) in
+  rules) [ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "the forge's facts changed" ;;
+  override) case $text in *'"evidence"'*) refuse "an override with evidence" ;; esac ;;
+  *) refuse "neither by the rules nor by an override" ;;
+esac
 [ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
 [ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||
   refuse "the merge does not join base and head"
 [ "$(field head)" = "$(source_of "$(field pr)")" ] || refuse "the source branch moved"
 [ "$(field visit)" = "$(visit "$(field pr)")" ] || refuse "the source branch is at another visit"
-[ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "the forge's facts changed"

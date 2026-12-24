@@ -18,6 +18,7 @@ mod attempt;
 mod follow;
 mod loss;
 mod matrix;
+mod overrides;
 mod renew;
 mod repository;
 
@@ -1486,7 +1487,7 @@ async fn a_late_finding_stops_the_push_and_other_work_does_not() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<()> {
+async fn only_a_named_overrider_drops_an_ask_or_merges() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -1501,14 +1502,17 @@ async fn only_a_named_overrider_drops_an_ask_and_merge_stays_closed() -> Result<
         let body = json!({"way":way,"item":item,"reason":"stuck"});
         Draft::new("req.lander.override", body).id(id)
     };
-    let merge = fleet.ask("operator", request("merge", "merge-1")).await?;
-    assert_eq!(merge.state, Said::Refused);
-    assert!(merge.reason.unwrap().contains("#2962"));
     let landing = fleet.dir.path().join("landing.toml");
     let text = std::fs::read_to_string(&landing)?;
     std::fs::write(&landing, text.replace("['operator']", "[]"))?;
-    let denied = fleet.ask("operator", request("drop", "drop-1")).await?;
-    assert_eq!(denied.state, Said::Refused);
+    for way in ["drop", "merge"] {
+        let denied = request(way, &format!("{way}-1"));
+        let denied = fleet.ask("operator", denied).await?;
+        assert_eq!(denied.state, Said::Refused, "{way}");
+        let why = denied.reason.unwrap();
+        assert!(why.contains("do not name this sender"), "{why}");
+    }
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
     std::fs::write(&landing, text)?;
     let dropped = fleet.ask("operator", request("drop", "drop-2")).await?;

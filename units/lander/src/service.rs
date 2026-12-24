@@ -10,14 +10,14 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
+    journal::{Asked, Gate, GateUnit, Journal, Merged, Overridden, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
     overrides::Aside,
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
-    required::Source,
+    required::{self, Source},
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, Standing, Unmet, blocked, of_target, on, refused},
@@ -35,10 +35,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, watch};
-
-const CLOSED: &str = "override merge stays closed until the forge verifies the pull request \
-                      head as it accepts a landing (hgl-ai#2962)";
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 /// The two Git ends of a repository. The test tier plays the forge. On any
 /// forge a landing needs the receiver's answer (#2962).
@@ -109,6 +106,23 @@ struct Lane {
     served: bool,
 }
 
+impl Lane {
+    fn new(repo: String) -> Self {
+        Self {
+            repo,
+            remotes: None,
+            mark: None,
+            asked: BTreeMap::new(),
+            told: BTreeMap::new(),
+            visits: None,
+            unproven: BTreeMap::new(),
+            stuck: None,
+            words: BTreeMap::new(),
+            served: false,
+        }
+    }
+}
+
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The health check has the reason.
@@ -146,16 +160,39 @@ impl Judged {
         Ok(body)
     }
 
+    /// The status of an override, which has no place in the queue.
+    fn set_aside(&mut self, ask: &LandAsk, by: &str) -> Result<Value> {
+        self.standing.aside = Some(format!("override {} by {by}", ask.request));
+        let mut body = self.status(ask, (1, 1))?;
+        body.as_object_mut().context("no status")?.remove("queue");
+        Ok(body)
+    }
+
     fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Value> {
         self.standing.replace(1, on(1, why));
         self.status(ask, place)
     }
 }
 
+/// What a judgement of an ask gave, with what it was made of.
+struct Look {
+    judged: Judged,
+    view: View,
+    /// `Err`: why the forge cannot check a landing.
+    asked: Result<Asked, String>,
+}
+
 enum Next {
     Waits,
     /// Something changed: look at the whole queue again.
     Again,
+}
+
+/// An `override merge` on its way from the kit's service to [Lander::work].
+struct Merging {
+    req: Message,
+    ov: Override,
+    answer: oneshot::Sender<Option<WayOutcome>>,
 }
 
 pub struct Lander {
@@ -176,6 +213,8 @@ pub struct Lander {
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
+    merging: mpsc::UnboundedSender<Merging>,
+    merges: Mutex<mpsc::UnboundedReceiver<Merging>>,
 }
 
 struct Front(Arc<Lander>);
@@ -188,6 +227,47 @@ fn landing_file(s: &Settings) -> Result<Value> {
         "invalid landing settings"
     );
     Ok(file)
+}
+
+/// The landing settings, if they let this sender override in this repository.
+fn may_override(s: &Settings, req: &Message, ov: &Override) -> Result<Value> {
+    let file = landing_file(s)?;
+    ensure!(
+        file["landing"]["overriders"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|who| *who == req.env.sender)),
+        "the landing settings do not name this sender as one that may override"
+    );
+    ensure!(
+        schema::accepts("override.lander.v1", &req.body),
+        "invalid override request"
+    );
+    let repo = ov.item.repo.as_deref().context("missing repository")?;
+    ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+    Ok(file)
+}
+
+/// The settings that `override merge` needs beside that.
+fn may_merge(s: &Settings, req: &Message, ov: &Override) -> Result<Value> {
+    let file = may_override(s, req, ov)?;
+    let repo = ov.item.repo.as_deref().context("missing repository")?;
+    ensure!(
+        file["github"]["gate"].get(repo).is_some(),
+        "no landing settings for this repository"
+    );
+    ensure!(!ov.reason.trim().is_empty(), "the override gives no reason");
+    Ok(file)
+}
+
+fn ended(merged: Merged) -> WayOutcome {
+    match merged {
+        Merged::Landed { set_aside, after } => WayOutcome::Done(Changed {
+            set_aside,
+            after: Some(after),
+            ..Default::default()
+        }),
+        Merged::Refused(why) => WayOutcome::Refused(why),
+    }
 }
 
 fn lease_lost(e: &anyhow::Error) -> bool {
@@ -244,7 +324,10 @@ impl Lander {
         if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
             tracing::error!(why = %redact(&why.to_string()), "evidence not confirmed");
         }
+        let (merging, merges) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
+            merging,
+            merges: Mutex::new(merges),
             history: Mutex::new(history),
             remade: Notify::new(),
             // Envelopes carry whole seconds.
@@ -486,29 +569,12 @@ impl Lander {
     }
 
     async fn override_(&self, req: &Message, ov: &Override) -> Result<Changed> {
+        ensure!(ov.way == "drop", "not a way of the lander");
         let s = self.settings.current();
-        let file = landing_file(&s)?;
-        ensure!(
-            file["landing"]["overriders"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|who| *who == req.env.sender)),
-            "the landing settings do not name this sender as one that may override"
-        );
-        ensure!(
-            schema::accepts("override.lander.v1", &req.body),
-            "invalid override request"
-        );
-        ensure!(ov.way == "drop", CLOSED);
+        may_override(&s, req, ov)?;
         let repo = ov.item.repo.as_deref().context("missing repository")?;
-        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
         let aside = match Aside::of(&ov.item)? {
-            Some(named) => {
-                let remotes = self.site.remotes(repo, &s, None).await?;
-                let mut remotes = remotes.context("no Git remotes")?;
-                let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
-                remotes.ws.set_timeout(limit);
-                Some((named, remotes))
-            }
+            Some(named) => Some((named, self.own_remotes(repo, &s).await?)),
             None => None,
         };
         let r = self.repo(repo);
@@ -559,6 +625,221 @@ impl Lander {
         })
     }
 
+    /// Remotes with a workspace of their own, beside the one of the loop.
+    async fn own_remotes(&self, repo: &str, s: &Settings) -> Result<Remotes> {
+        let remotes = self.site.remotes(repo, s, None).await?;
+        let mut remotes = remotes.context("no Git remotes")?;
+        let limit = std::time::Duration::from_secs(s.figures.git_seconds.into());
+        remotes.ws.set_timeout(limit);
+        Ok(remotes)
+    }
+
+    /// `override merge` (#4327): land the head that it names without the evidence.
+    /// It takes the repository's slot, so it goes ahead of every ask that waits
+    /// and only a merge under way comes first. `None`: not yet, and the kit runs it
+    /// again under the same ID. So it is until its push is settled, or, before
+    /// any push, until its sender waits no more.
+    async fn merge(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        let id = &req.env.id;
+        let repo = ov.item.repo.as_deref()?;
+        let s = self.settings.current();
+        let remotes = self.own_remotes(repo, &s).await;
+        // A new workspace reads the whole history once. Do that before the lease
+        // is needed. An error shows again below.
+        if let Ok(r) = &remotes {
+            let read = r.ws.fetch_ref_history(&r.forge, MAIN, "refs/hgl/main");
+            let _ = read.await;
+        }
+        let r = self.repo(repo);
+        let mut slot = r.slot.lock().await;
+        let tried = Box::pin(self.merge_now(req, ov, &s, remotes, &mut slot)).await;
+        r.news.send_modify(|n| *n += 1);
+        let e = match tried {
+            Ok(outcome) => return Some(outcome),
+            Err(e) => e,
+        };
+        self.note(repo, Some(format!("override {id}: {e:#}")));
+        if lease_lost(&e) {
+            self.let_go(repo, &mut slot).await;
+            return None;
+        }
+        // While its push is not settled it can have landed: that is no refusal.
+        if slot.journal.as_ref().is_none_or(|j| j.merging(id)) {
+            return None;
+        }
+        let next = self.now() + seconds(s.figures.retry_seconds);
+        if req.env.until.is_some_and(|until| next < until) {
+            return None;
+        }
+        Some(WayOutcome::Refused(redact(&format!("{e:#}"))))
+    }
+
+    /// One try, under the repository's slot. An error is no answer yet.
+    async fn merge_now(
+        &self,
+        req: &Message,
+        ov: &Override,
+        s: &Settings,
+        remotes: Result<Remotes>,
+        slot: &mut Slot,
+    ) -> Result<WayOutcome> {
+        let refuse = |why: String| Ok(WayOutcome::Refused(why));
+        let id = &req.env.id;
+        let repo = ov.item.repo.as_deref().context("missing repository")?;
+        // The mark moves below, so the loop needs another.
+        slot.fenced = false;
+        let journal = self.journal(slot, repo, &s.figures).await?;
+        if let Some(merged) = journal.merged(id).await? {
+            return Ok(ended(merged));
+        }
+        // An unsettled push of a followed repository waits for the owner's line.
+        let file = landing_file(s)?;
+        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+        let mut remotes = remotes?;
+        let show = |j: &Journal| self.show_count(repo, j);
+        let settled = settle(journal, &remotes, show).await;
+        settled.context("an earlier push is not settled")?;
+        if let Some(merged) = journal.merged(id).await? {
+            return Ok(ended(merged));
+        }
+        // Its sender was told that the outcome is not known, and can ask again.
+        if req.env.until.is_none_or(|until| until <= self.now()) {
+            return refuse("it did not land while its sender waited".into());
+        }
+        // It is about another ask. That it cannot be stated holds up nothing.
+        if let Err(e) = journal.state_refusal().await
+            && lease_lost(&e)
+        {
+            return Err(e);
+        }
+
+        let pr = ov.item.pr.context("missing pull request")?;
+        let head = ov.item.head.as_deref().context("missing head")?;
+        let main = remotes.ws.remote_ref(&remotes.forge, MAIN).await?;
+        let main = main.context("main is absent")?;
+        match remotes.ws.remote_ref(&remotes.forge, &pull_ref(pr)).await? {
+            Some(now) if now == head => {}
+            Some(now) => return refuse(format!("the pull request head moved to {now}")),
+            None => return refuse(format!("the forge has no pull request {pr}")),
+        }
+        let staged = match remotes.stage(pr, &main, head, self.now()).await {
+            Err(e) if e.is::<Unmet>() => return refuse(e.to_string()),
+            staged => staged?,
+        };
+        // It names the visit to which the receiver holds the push.
+        let answer = remotes.ask(Some((pr, &[]))).await?;
+        let source = answer.source.as_ref();
+        let source = source.context("the receiver named no source")?;
+        if source.head != head {
+            return refuse(format!("the source branch moved to {}", source.head));
+        }
+        let mark = remotes.advance_mark().await?;
+
+        // For the record alone: without it the landing names no task.
+        let task = self.history.lock().await.task_of(repo, pr).await;
+        let task = task.unwrap_or_default().or_else(|| {
+            let mut asks = journal.queue().asks().iter();
+            asks.find(|a| a.pr == pr && a.head == head)
+                .and_then(|a| a.issue)
+        });
+        let asked_at = req.accepted_at().unwrap_or(req.env.time).timestamp();
+        let ask = LandAsk {
+            repo: repo.into(),
+            pr,
+            issue: task.filter(|task| *task != pr),
+            head: head.into(),
+            asked_at: Time::from_timestamp(asked_at, 0).context("no time")?,
+            request: id.clone(),
+            revision: 1,
+            under_way: true,
+        };
+        let paths = follow::paths(&remotes.ws, &staged.main, &staged.merge).await?;
+        let touched = required::touched(&remotes.ws, &file, repo, &staged.merge, &paths);
+        let mut units = touched.await?;
+        units.retain(|unit| {
+            let named = follow::can_name(unit);
+            if !named {
+                tracing::warn!(repo, pr, unit = %unit.unit, "a unit of a merge cannot be named");
+            }
+            named
+        });
+
+        journal.refresh().await?;
+        let (mut judged, held) = self.as_it_stands(s, &ask, remotes, &staged, &mark).await?;
+        remotes = held;
+        judged.targets = units.clone();
+        journal.refresh().await?;
+        let body = judged.set_aside(&ask, &req.env.sender)?;
+        self.tell(&ask, &body).await?;
+        let overridden = Overridden {
+            request: id.clone(),
+            by: req.env.sender.clone(),
+            // The landed event has one line. The override's own record has it whole.
+            reason: ov.reason.split_whitespace().collect::<Vec<_>>().join(" "),
+            unmet: judged.standing.unmet(),
+            units,
+        };
+        let allowed = || may_merge(&self.settings.current(), req, ov).map(drop);
+        let sent = journal
+            .merge(&remotes, staged, mark, &answer, ask, overridden, allowed)
+            .await;
+        // Also after an error: only `main` says whether it landed.
+        settle(journal, &remotes, show).await?;
+        match journal.merged(id).await? {
+            Some(merged) => Ok(ended(merged)),
+            None => {
+                sent?;
+                anyhow::bail!("the push did not land")
+            }
+        }
+    }
+
+    /// Each prerequisite of an override as it stands, for the record. Nothing here
+    /// can keep the override from landing: what fails or hangs in the judging is
+    /// itself what did not hold. The remotes come back, or new ones where a
+    /// judgement that was cut short can have left a lock in the workspace.
+    async fn as_it_stands(
+        &self,
+        s: &Settings,
+        ask: &LandAsk,
+        remotes: Remotes,
+        staged: &Staged,
+        mark: &str,
+    ) -> Result<(Judged, Remotes)> {
+        let mut lane = Lane::new(ask.repo.clone());
+        lane.remotes = Some(remotes);
+        lane.mark = Some(mark.into());
+        let share = (s.figures.lease_seconds / s.figures.lease_refreshes).max(1);
+        let until = self.now() + seconds(share);
+        let clock = self.hub.clock();
+        let looked = tokio::select! {
+            biased;
+            looked = Box::pin(self.look(&mut lane, s, ask)) => Some(looked),
+            () = clock.until(until) => None,
+        };
+        let remotes = match (&looked, lane.remotes.take()) {
+            (Some(_), Some(remotes)) => remotes,
+            _ => {
+                let remotes = self.own_remotes(&ask.repo, s).await?;
+                let main = &staged.main;
+                let again = remotes.stage(ask.pr, main, &ask.head, self.now()).await?;
+                ensure!(again == *staged, "the staged merge changed");
+                remotes
+            }
+        };
+        let why = match looked {
+            Some(Ok(look)) => return Ok((look.judged, remotes)),
+            Some(Err(e)) => format!("not judged: {e:#}"),
+            None => "not judged in time".into(),
+        };
+        let mut judged = Judged {
+            main: Some(staged.main.clone()),
+            ..Default::default()
+        };
+        judged.standing.replace(1, on(1, why));
+        Ok((judged, remotes))
+    }
+
     /// The repositories with a loop: those of the landing settings, served or
     /// followed, and any whose journal can still owe a settlement.
     async fn served(&self, s: &Settings) -> Result<BTreeSet<String>> {
@@ -584,7 +865,48 @@ impl Lander {
             biased;
             ended = self.watch_evt() => ended,
             ended = self.serve() => ended,
+            ended = self.merge_each() => ended,
         }
+    }
+
+    /// Run each `override merge` beside the landing loops, which judge for longer
+    /// than an override should wait. The slot of its repository keeps them apart.
+    async fn merge_each(&self) -> Result<()> {
+        let mut merges = self.merges.lock().await;
+        while let Some(m) = merges.recv().await {
+            // The service that asked has stopped. The hub gives the request again.
+            if m.answer.is_closed() {
+                continue;
+            }
+            let outcome = self.merge(&m.req, &m.ov).await;
+            let _ = m.answer.send(outcome);
+        }
+        anyhow::bail!("the overrides ended")
+    }
+
+    /// Have [Self::work] run an `override merge` that is allowed. `None`, not yet,
+    /// also where that has ended.
+    async fn hand_over(&self, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        let Some(repo) = ov.item.repo.as_deref() else {
+            return Some(WayOutcome::Refused("missing repository".into()));
+        };
+        // One that has pushed is settled and answered, whoever may override by now.
+        match Journal::merge_began(self.hub.as_ref(), repo, &req.env.id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(e) = may_merge(&self.settings.current(), req, ov) {
+                    return Some(WayOutcome::Refused(redact(&e.to_string())));
+                }
+            }
+            Err(e) => {
+                self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
+                return None;
+            }
+        }
+        let (answer, outcome) = oneshot::channel();
+        let (req, ov) = (req.clone(), ov.clone());
+        self.merging.send(Merging { req, ov, answer }).ok()?;
+        outcome.await.ok().flatten()
     }
 
     /// Ends once EVT was made again. What a start could not save of the
@@ -647,18 +969,7 @@ impl Lander {
 
     async fn keep(&self, name: String) {
         let mut news = self.repo(&name).news.subscribe();
-        let mut lane = Lane {
-            repo: name,
-            remotes: None,
-            mark: None,
-            asked: BTreeMap::new(),
-            told: BTreeMap::new(),
-            visits: None,
-            unproven: BTreeMap::new(),
-            stuck: None,
-            words: BTreeMap::new(),
-            served: false,
-        };
+        let mut lane = Lane::new(name);
         loop {
             news.borrow_and_update();
             let figures = self.settings.current().figures;
@@ -902,15 +1213,9 @@ impl Lander {
         Ok((source.head, asked))
     }
 
-    async fn consider(
-        &self,
-        lane: &mut Lane,
-        r: &Repo,
-        s: &Settings,
-        ask: &LandAsk,
-        place: (usize, usize),
-        gating: &mut bool,
-    ) -> Result<Next> {
+    /// Read what there is about an ask, and judge it. No push and no request
+    /// follows from this alone.
+    async fn look(&self, lane: &mut Lane, s: &Settings, ask: &LandAsk) -> Result<Look> {
         self.same_evt().await?;
         let target = Target {
             repo: &ask.repo,
@@ -933,7 +1238,6 @@ impl Lander {
             Ok((head, _)) => Err(format!("the source branch is at {head}")),
             Err(e) => Err(format!("{e:#}")),
         };
-        let asked = asked.as_ref().map_err(String::as_str);
         let lost = self.history.lock().await.lost();
         let turns = match lost {
             Some(lost) => {
@@ -942,12 +1246,32 @@ impl Lander {
             }
             None => None,
         };
-        let (mut view, task) = {
+        let (view, task) = {
             let mut history = self.history.lock().await;
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
-        let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
+        let said = asked.as_ref().map_err(String::as_str);
+        let judged = self.judge(lane, s, ask, said, &view, task).await?;
+        Ok(Look {
+            judged,
+            view,
+            asked,
+        })
+    }
+
+    async fn consider(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        place: (usize, usize),
+        gating: &mut bool,
+    ) -> Result<Next> {
+        let look = self.look(lane, s, ask).await?;
+        let (mut judged, mut view, asked) = (look.judged, look.view, look.asked);
+        let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
@@ -1752,6 +2076,14 @@ impl Unit for Front {
         match self.0.override_(req, ov).await {
             Ok(changed) => WayOutcome::Done(changed),
             Err(e) => WayOutcome::Refused(redact(&e.to_string())),
+        }
+    }
+
+    /// A merge can have to wait. The unit's other requests go on meanwhile.
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        match ov.way.as_str() {
+            "merge" => self.0.hand_over(req, ov).await,
+            _ => Some(self.way(ctx, req, ov).await),
         }
     }
 }

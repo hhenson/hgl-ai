@@ -1,6 +1,6 @@
 //! Recreate the event after a restart solely from the saved attempt.
 use super::{Outcome, Record};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,8 +17,28 @@ impl Record {
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
+        let s = &self.staged;
+        let merge = json!({
+            "merge_commit":s.merge,
+            "resulting_main":s.merge,
+            "previous_main":s.main
+        });
+        if let Some(o) = &self.overridden {
+            return self.event(json!({
+                "merge":merge,
+                "units":o.units,
+                "mark":"override",
+                "override":{
+                    "request":o.request,
+                    "by":o.by,
+                    "reason":o.reason,
+                    "unmet":o.unmet
+                }
+            }));
+        }
         let review = self.landed_review()?;
-        let platforms = &self.unit.platforms;
+        let unit = self.unit.as_ref().context("no gate target")?;
+        let platforms = &unit.platforms;
         ensure!(
             !platforms.is_empty()
                 && platforms
@@ -30,23 +50,22 @@ impl Record {
         );
         // Nothing is deployed from `repository`, the kit or the contracts. The other
         // targets of the kit's gate are proofs (`Record::proofs`) and did not change.
-        let deployed: Vec<_> = [&self.unit]
+        let deployed: Vec<_> = [unit]
             .into_iter()
             .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
-        let s = &self.staged;
         let mut body = json!({
-            "merge": {
-                "merge_commit":s.merge,
-                "resulting_main":s.merge,
-                "previous_main":s.main
-            },
+            "merge":merge,
             "units":deployed,
             "mark":"rules"
         });
         if let Some(review) = review {
             body["review"] = review;
         }
+        self.event(body)
+    }
+
+    fn event(&self, body: Value) -> Result<Draft> {
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -58,7 +77,8 @@ impl Record {
 
     /// `None`: the landing settings waived it, so the event has none.
     fn landed_review(&self) -> Result<Option<Value>> {
-        let (rule, path, stages) = match &self.review.outcome {
+        let review = self.review.as_ref().context("missing saved judgement")?;
+        let (rule, path, stages) = match &review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { .. } => return Ok(None),
             _ => anyhow::bail!("missing saved judgement"),
@@ -78,7 +98,7 @@ impl Record {
             taken.push(stage);
         }
         Ok(Some(json!({
-            "revision":self.review.revision,
+            "revision":review.revision,
             "rule":rule,
             "path":path,
             "stages":taken
@@ -90,7 +110,7 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Proved, Staged, State},
+        journal::{GateUnit, LandAsk, Overridden, Proved, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
@@ -143,13 +163,14 @@ mod tests {
             primary: "primary".into(),
             mark: "c".repeat(40),
             state: State::Landed,
-            unit: GateUnit {
+            unit: Some(GateUnit {
                 unit: "tree".into(),
                 platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
-            },
+            }),
+            overridden: None,
             proofs: Vec::new(),
             read: None,
-            review: Judgement {
+            review: Some(Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
                     rule: "gpt-only".into(),
@@ -159,7 +180,7 @@ mod tests {
                         stage("final", 53, "review-final", "gemini-4-carbon"),
                     ],
                 },
-            },
+            }),
         };
         record.validate("demo")?;
         let draft = record.landed()?;
@@ -171,7 +192,7 @@ mod tests {
         assert_eq!(draft.body, body);
         // As evt.lander.landed.v1.examples/ok/repository.json has it.
         for target in ["repository", "kit", "contracts"] {
-            record.unit.unit = target.into();
+            record.unit.as_mut().unwrap().unit = target.into();
             record.validate("demo")?;
             assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
         }
@@ -183,7 +204,7 @@ mod tests {
             verdict: 8,
             records: [("doc.builder.build.x".to_owned(), 1)].into(),
         };
-        record.unit.unit = "kit".into();
+        record.unit.as_mut().unwrap().unit = "kit".into();
         record.proofs = vec![
             proof("kit", "linux-x86_64"),
             proof("kit", "macos-arm64"),
@@ -204,8 +225,8 @@ mod tests {
         record.proofs = whole;
 
         // A review that the settings waive leaves the event without one.
-        let judged = record.review.clone();
-        record.review = judged.clone().waived(2);
+        let judged = record.review.clone().unwrap();
+        record.review = Some(judged.clone().waived(2));
         let saved = serde_json::to_value(&record)?;
         assert_eq!(
             saved["review"],
@@ -215,13 +236,76 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
-        record.review = judged.clone().waived(0);
+        record.review = Some(judged.clone().waived(0));
         assert!(record.validate("demo").is_err());
         for revision in [None, Some(0)] {
-            record.review = judged.clone().waived(2);
-            record.review.revision = revision;
+            let mut review = judged.clone().waived(2);
+            review.revision = revision;
+            record.review = Some(review);
             assert!(record.validate("demo").is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_override_states_who_why_and_what_did_not_hold() -> Result<()> {
+        let example = include_bytes!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-override.json"
+        );
+        let expected = Message::decode(example, Place::new("EVT", 60)).unwrap();
+        let (merge, of) = (&expected.body["merge"], &expected.body["override"]);
+        let text = |v: &Value| v.as_str().unwrap().to_owned();
+        let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
+        let mut record = Record {
+            nonce: "n-0002".into(),
+            ask: LandAsk {
+                repo: "hgl-ai".into(),
+                pr: 2411,
+                head: head.clone(),
+                issue: None,
+                asked_at: Time::UNIX_EPOCH,
+                request: text(&of["request"]),
+                revision: 1,
+                under_way: true,
+            },
+            staged: Staged {
+                pr: 2411,
+                main: text(&merge["previous_main"]),
+                head,
+                tree: "b".repeat(40),
+                merge: text(&merge["merge_commit"]),
+            },
+            primary: "primary".into(),
+            mark: "c".repeat(40),
+            state: State::Dispatched,
+            unit: None,
+            proofs: Vec::new(),
+            read: None,
+            review: None,
+            overridden: Some(Overridden {
+                request: text(&of["request"]),
+                by: text(&of["by"]),
+                reason: text(&of["reason"]),
+                unmet: of["unmet"].as_array().unwrap().clone(),
+                units: serde_json::from_value(expected.body["units"].clone())?,
+            }),
+        };
+        record.validate("hgl-ai")?;
+        let draft = record.landed()?;
+        assert_eq!(draft.id, Some(expected.env.id));
+        assert_eq!(draft.about, expected.env.about);
+        assert_eq!(draft.body, expected.body);
+        let restored: Record = serde_json::from_value(serde_json::to_value(&record)?)?;
+        assert_eq!(restored, record);
+        // It never has evidence of its own, nor another's ask.
+        record.unit = Some(GateUnit {
+            unit: "rules".into(),
+            platforms: vec!["linux-x86_64".into()],
+        });
+        assert!(record.validate("hgl-ai").is_err());
+        record.unit = None;
+        record.ask.request = "land".into();
+        assert!(record.validate("hgl-ai").is_err());
         Ok(())
     }
 }

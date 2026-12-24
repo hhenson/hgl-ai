@@ -62,7 +62,7 @@ fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<(
         head: "b".repeat(40),
         visit: "c".repeat(64),
         by: By::Rules,
-        evidence: Evidence {
+        evidence: Some(Evidence {
             issues: vec![7],
             facts: "d".repeat(64),
             hub: vec![Bound {
@@ -72,7 +72,7 @@ fn the_message_keeps_the_nanoseconds_and_a_fence_states_no_landing() -> Result<(
                 created: created.parse()?,
             }],
             settings: digest(b"[landing]\n"),
-        },
+        }),
     };
     let attempt = Attempt::new(RECEIVER, "n-1", Some(land));
     let text = attempt.message()?;
@@ -109,6 +109,7 @@ fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
         example!("lander/landing-attempt.v1.examples/ok/rules"),
         example!("lander/landing-attempt.v1.examples/ok/no-issues"),
         example!("lander/landing-attempt.v1.examples/ok/mark-alone"),
+        example!("lander/landing-attempt.v1.examples/ok/override"),
     ] {
         let attempt: Attempt = serde_json::from_value(example.clone())?;
         let text = attempt.message()?;
@@ -132,15 +133,26 @@ fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
         }
         assert_eq!(stated, example);
     }
-    // This lander has no override to state.
-    let other = example!("lander/landing-attempt.v1.examples/ok/override");
-    assert!(serde_json::from_value::<Attempt>(other).is_err());
-
     let good = example!("lander/landing-attempt.v1.examples/ok/rules");
     let mut bad: Attempt = serde_json::from_value(good)?;
     bad.land.as_mut().unwrap().visit = "4c94".into();
     let why = bad.message().unwrap_err().to_string();
     assert_eq!(why, "the attempt breaks landing-attempt.v1");
+    // Evidence is there by the rules, and never with an override.
+    for (from, by) in [
+        (
+            example!("lander/landing-attempt.v1.examples/ok/rules"),
+            By::Override,
+        ),
+        (
+            example!("lander/landing-attempt.v1.examples/ok/override"),
+            By::Rules,
+        ),
+    ] {
+        let mut bad: Attempt = serde_json::from_value(from)?;
+        bad.land.as_mut().unwrap().by = by;
+        assert!(bad.message().is_err(), "{by:?}");
+    }
     Ok(())
 }
 

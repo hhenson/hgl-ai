@@ -144,6 +144,17 @@ fn is_merge(m: &Message, repo: &str) -> bool {
     whole
 }
 
+/// Whether a landed event can name this unit.
+pub(crate) fn can_name(unit: &GateUnit) -> bool {
+    let some = "1".repeat(40);
+    let body = json!({
+        "merge": {"merge_commit": some, "resulting_main": some},
+        "units": [unit],
+        "mark": "followed"
+    });
+    schema::accepts("evt.lander.landed.v1", &body)
+}
+
 /// State one merge, unless it is stated. Returns the `main` that it left.
 /// `mains`: `main` after each of the merges recorded before it.
 async fn record(
@@ -178,27 +189,23 @@ async fn record(
     let (base, previous) = before(ws, main, head, mains).await?;
     let paths = paths(ws, &base, main).await?;
     let mut units = required::touched(ws, file, repo, main, &paths).await?;
-    let body = |units: &[GateUnit]| {
-        let mut body = json!({
-            "merge": {"merge_commit": merge, "resulting_main": main},
-            "units": units,
-            "mark": "followed"
-        });
-        if previous {
-            body["merge"]["previous_main"] = json!(base);
-        }
-        body
-    };
     // Its manifest is another lander's to judge. One that cannot be named does
     // not hold up the others.
     units.retain(|unit| {
-        let named = schema::accepts("evt.lander.landed.v1", &body(std::slice::from_ref(unit)));
+        let named = can_name(unit);
         if !named {
             tracing::warn!(repo, pr, unit = %unit.unit, "a unit of a merge cannot be named");
         }
         named
     });
-    let body = body(&units);
+    let mut body = json!({
+        "merge": {"merge_commit": merge, "resulting_main": main},
+        "units": units,
+        "mark": "followed"
+    });
+    if previous {
+        body["merge"]["previous_main"] = json!(base);
+    }
     ensure!(
         schema::accepts("evt.lander.landed.v1", &body),
         "invalid landed event"
@@ -276,7 +283,7 @@ async fn before(
 
 /// The paths that differ, a rename by both names. Another lander let them in, so
 /// one that is not UTF-8 is read as far as it can be: its unit still shows.
-async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
+pub(crate) async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
     let args = [
         "diff",
         "-z",

@@ -390,8 +390,37 @@ can come days later, so its asks for that head are refused. An ask from the
 owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
-another head does not (#3468). `override merge` is
-refused until #2962.
+another head does not (#3468).
+
+### Without the evidence
+
+`hgl-ai land override merge REPO#PR HEAD --reason TEXT` (#4327) lands that head though a
+review, a sign-off, a gate or any other of the first seven lines does not hold. It needs a
+sender that `landing.overriders` names, and a served repository.
+
+- **What is set aside** is the evidence, also a hold, a freeze and a change that crosses
+  units. The head, `main` and the branch's visit are not: the receiver checks them in the
+  push, and the pull request has to be open. The attempt says `by: override` and has no evidence.
+- **When.** It needs no ask and no place in the queue. It waits for a merge that is under
+  way, and for no ask that waits for evidence.
+- **Status.** `evt.lander.status` has the override's ID as its `request`, and each line as it
+  stands. The summary says that the override sets it aside. What cannot be judged, or not
+  within a third of the lease (`lease_seconds` / `lease_refreshes`), is line 1 `missing`
+  and stops nothing. The lines after it can then be ones that were not judged.
+- **Landed.** `evt.lander.landed` has the mark `override`, who, why, each line that did not
+  hold and every unit touched, with the platforms of its row. An open ask for the same
+  head leaves the queue with it.
+- **Refused**, and spent: the head moved, it conflicts with `main` or is on it already. A
+  fault, such as a forge or a second host that is away, is tried again every 30 seconds
+  while the sender waits (5 minutes), and is then the reason of the refusal. Send a new
+  override for another try.
+- **Once.** The attempt is saved before its one push. After a lost answer or a restart it
+  is settled from Git, and `doc.lander.merge.<id>` keeps how it ended. One whose push did
+  not land and whose sender waits no more is refused, and not pushed again. The same
+  `--id` gives the same answer.
+- An override is not among the [counted](#attempt) attempts. One that is not over can hold
+  up the others, and is [set aside](#an-attempt-that-holds-up-the-others) like any other: as
+  `missed` it is spent.
 
 ### Closing
 
@@ -416,7 +445,7 @@ the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
 v2's `hygiene_files` and `hygiene_lines` with their defaults (`src/hygiene.rs`), on
 what the staged merge changes on `main`: generated files by name, and added lines
 with a path under a home directory or an agent's temporary directory. Line 1 `fails`
-and names them, and the ask ends `blocked`. There is no setting and no override: v2's
+and names them, and the ask ends `blocked`. There is no setting: v2's
 `--hygiene-read` is not carried.
 
 ### Attempt
@@ -631,6 +660,10 @@ and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
+`overrides.rs` lands a head with no gate and no review by `override merge`, and one that
+crosses units. A moved head and a conflict are refused with `main` and the mark as they
+were. A lander stopped before and after the push answers once.
+
 `renew.rs` gives the played receiver another identity after a landing, and while an attempt
 is not over. There and where the mark is lost the operator sets the attempt aside, and
 the next ask lands.
@@ -658,8 +691,7 @@ both refs before the next holder reconciles the missed push.
 ## Limits before live use
 
 - The forge must run the receiver with `landing-attempt.v1` (#3358) and with
-  hub reads of every bound stream (`contracts/receiver/hub.toml`). `override merge`
-  stays closed.
+  hub reads of every bound stream (`contracts/receiver/hub.toml`).
 - Each refresh writes the risk document again, also when nothing changed. One
   between the last read and the push gives a hub refusal, which counts. The count
   keeps the refused subject.
