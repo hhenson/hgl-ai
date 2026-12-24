@@ -279,6 +279,37 @@ async fn the_operator_ends_a_task_whose_merge_has_no_record_once() {
     }
 }
 
+/// The coordinator stopped between the save of a review step and its decision.
+/// The operator's `closed` comes before the event is given again (#4435).
+#[tokio::test]
+async fn the_operators_end_supersedes_only_decisions_on_record() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &pull(20, 40, "pull-request-merged")).await;
+    let shut = issue(21, "issue-closed");
+    p.hub.cut("evt.coordinator.decision", 0);
+    let first = service().handle(&ctx, &shut).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    assert_eq!(one(&ctx).await.trigger, 21);
+    let place = |id: &str| {
+        let mut said = all(&p, "evt.coordinator.decision").into_iter();
+        said.find(|m| m.env.id == id).map(|m| m.place.seq)
+    };
+    assert_eq!(place("inputs-21"), None);
+
+    crate::step::set_aside(close_by_word(&ctx, "ov-1").await);
+    assert!(ended(&ctx).await);
+    let said = all(&p, "evt.coordinator.decision");
+    let end = said.iter().find(|m| m.body["supersedes"] == "inputs-21");
+    let end = end.expect("the end replaces the review decision");
+    let owed = place("inputs-21").expect("the review decision is on record");
+    assert!(owed < end.place.seq);
+    // The event given again adds nothing.
+    play(&ctx, &shut).await;
+    assert_eq!(all(&p, "evt.coordinator.decision").len(), said.len());
+    assert_eq!(decisions(&p, "closed").len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn an_issue_closed_with_no_landing_ends_once_its_pr_is_closed() {
     for pull_first in [true, false] {

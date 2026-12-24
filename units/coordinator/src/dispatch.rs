@@ -167,6 +167,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // The last open bind that a step's `--over` made void (#4435).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voided: Option<Box<step::Voided>>,
     // The workers that stand still, and the turns that the controller gave.
     #[serde(default)]
     one_more: Box<routing::OneMore>,
@@ -271,6 +274,7 @@ impl Row {
             parked: None,
             last_note: None,
             stepped: None,
+            voided: None,
             one_more: Default::default(),
             unserved: Vec::new(),
             refused_ready: None,

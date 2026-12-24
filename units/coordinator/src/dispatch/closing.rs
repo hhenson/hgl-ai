@@ -595,6 +595,9 @@ impl Dispatch {
                      --reason TEXT"
                 ));
             }
+            // The end supersedes the row's review decision, which a stop can
+            // have kept off the record.
+            Self::publish_review(hub, &j.row).await?;
             let at = hub.events_tail().await?.seq;
             let word = Word {
                 by: asked.clone(),
