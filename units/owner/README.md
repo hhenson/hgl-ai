@@ -47,8 +47,8 @@ message, request, health check or start. The health check `inputs` names what is
 ## The question of a release
 
 `evt.release.question` becomes a thread as a seat's question does (`src/release.rs`,
-hgl-ai#4346). Its `seat` is `release`, and where the question has no `context`, that is made
-from its parts, with what is missing first.
+hgl-ai#4346). Its `seat` is `release`. Its `context` is made from the parts of the release,
+with what is missing first, and a `context` of the question's own comes after them.
 
 - **A yes is taken from the console alone, with `session`,** the name of a session that a passkey
   opened (`req.owner.answer.v2`). From Slack, relayed, or from a page that gives no session it is

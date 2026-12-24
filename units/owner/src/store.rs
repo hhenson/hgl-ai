@@ -676,9 +676,11 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
         && env.kind == RELEASE_QUESTION
     {
         let asked = Release::of(&msg.body, ask)?;
-        if ask.context.trim().is_empty() {
-            ask.context = asked.text();
-        }
+        // Its parts come first: the record cuts a long text at its end.
+        ask.context = match ask.context.trim() {
+            "" => asked.text(),
+            given => format!("{}\n\n{given}", asked.text()),
+        };
         release = Some(asked.cut);
     }
     let ev = Event {

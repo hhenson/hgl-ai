@@ -135,6 +135,35 @@ async fn a_card_says_what_is_missing() {
     }
 }
 
+/// A context of the question's own hides none of the release's parts, also where the record
+/// has to shorten it.
+#[tokio::test]
+async fn a_context_of_its_own_comes_after_the_parts() {
+    let short = "Asked under an override.".to_owned();
+    let long = format!("Asked under an override. {}END", "w".repeat(20 << 10));
+    for given in [short, long] {
+        let fleet = Fleet::new().await;
+        let mut up = fleet.start().await;
+        let mut body = example("ask-with-something-missing");
+        body["context"] = json!(given);
+        let asked = fleet.release_says(&mut up, "ask-1", body).await;
+        assert_eq!(asked, Handled::Done);
+        let t = fleet.thread(Q).await;
+        let card = t["context"].as_str().unwrap();
+        let at = |part: &str| card.find(part).unwrap_or_else(|| panic!("{part}: {card}"));
+        let parts = [
+            at(COMMIT),
+            at("- The proof on windows-x86_64 failed."),
+            at("- platform windows-x86_64: failed"),
+            at("- hgraph#812 A slow start with many keys"),
+            at("Asked under an override."),
+        ];
+        assert!(parts.is_sorted(), "{parts:?}: {card}");
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        assert!(full["context"].as_str().unwrap().ends_with(&given));
+    }
+}
+
 /// Slack, the operator and a page with no session: none can say yes, or claim a session. The
 /// question stays open for the page.
 #[tokio::test]
