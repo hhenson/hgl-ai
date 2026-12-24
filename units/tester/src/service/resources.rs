@@ -5,7 +5,6 @@
 use super::*;
 use crate::driver::figures;
 use hgl_ai_kit::Revisions;
-use std::cmp::Ordering as Order;
 
 const RULES: &str = "doc.rules.rules";
 /// By host: the figures in force, and what was refused.
@@ -19,12 +18,16 @@ struct Following {
     refused: Value,
     unknown: Vec<String>,
     written: Option<Value>,
+    /// The document that is applied. The hub's revisions start again when it is built anew,
+    /// so they only compare within one watch.
+    taken: Option<Doc>,
+    /// Whether the watch has come as far as that.
+    reached: bool,
+    /// A change that the watch gave, until it is known whether it counts.
+    held: Option<Doc>,
+    /// The hub did not say so far what is there now.
+    unsure: bool,
 }
-
-/// A watch of the rules document and the value that is applied already, if there is a
-/// document. The hub's revisions start again when it is built anew, so they only compare
-/// within one watch.
-type Watch = (Revisions, Option<Doc>);
 
 impl Worker {
     /// Take the figures that the rules document has now, then each change to them, until
@@ -67,10 +70,14 @@ impl Following {
             refused: Value::Null,
             unknown: Vec::new(),
             written: None,
+            taken: None,
+            reached: false,
+            held: None,
+            unsure: false,
         }
     }
 
-    async fn run(mut self, h: Bus, mut watch: Result<Watch>) {
+    async fn run(mut self, h: Bus, mut watch: Result<Revisions>) {
         loop {
             let error = match watch {
                 Ok(watch) => self.follow(h.as_ref(), watch).await,
@@ -84,18 +91,28 @@ impl Following {
 
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
-    async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
+    async fn open(&mut self, h: &dyn Hub) -> Result<Revisions> {
         let changes = h.doc_watch(RULES).await;
         let now = h.doc_get(RULES).await?;
         self.take(h, now.as_ref()).await?;
-        Ok((changes?, now))
+        // What the former watch gave last still counts before a bad set. Whether it was
+        // deleted in between, that watch can no longer tell.
+        let held = self.held.take().filter(|d| !d.is_deleted());
+        if let (Some(held), Some(now)) = (held, &now)
+            && !self.refused.is_null()
+            && now.revision > held.revision
+        {
+            self.take(h, Some(&held)).await?;
+            self.take(h, Some(now)).await?;
+        }
+        (self.taken, self.reached, self.unsure) = (now, false, false);
+        changes.map_err(Into::into)
     }
 
     /// Take each change until the watch ends, which is why it returns. A write of the row
     /// that failed is tried again meanwhile, and stops no change.
-    async fn follow(&mut self, h: &dyn Hub, (mut changes, mut taken): Watch) -> anyhow::Error {
+    async fn follow(&mut self, h: &dyn Hub, mut changes: Revisions) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
-        let mut held = None;
         // The file may have changed since the document was taken.
         self.reread(h).await;
         loop {
@@ -106,64 +123,88 @@ impl Following {
                         Some(Err(error)) => return error.into(),
                         None => return anyhow::anyhow!("the watch of {RULES} ended"),
                     };
-                    if let Err(error) = self.change(h, doc, &mut taken, &mut held).await {
+                    if let Err(error) = self.change(h, doc).await {
                         return error;
                     }
                 }
                 Ok(()) = file.changed() => self.reread(h).await,
-                () = self.pause(h), if self.owes() => self.show(h).await,
+                () = self.pause(h), if self.owes() || self.unsure => {
+                    if self.unsure && let Err(error) = self.look(h).await {
+                        return error;
+                    }
+                    self.show(h).await;
+                }
             }
         }
     }
 
-    /// Take the next change of a watch, in the order of the writes. The watch may still hold
-    /// what is older than the value `taken`, and what was deleted since. A value that is no
-    /// longer the current one is `held` until the next change says which: only a deletion
-    /// drops it. Otherwise it counts, so that a good set before a bad one is the last good
-    /// one, however few revisions the hub keeps.
-    async fn change(
-        &mut self,
-        h: &dyn Hub,
-        doc: Doc,
-        taken: &mut Option<Doc>,
-        held: &mut Option<Doc>,
-    ) -> Result<()> {
+    /// The next change of a watch, in the order of the writes. The watch may still hold what
+    /// is older than the document taken, and what was deleted since. The order tells, and not
+    /// the former revisions, of which the hub keeps few.
+    async fn change(&mut self, h: &dyn Hub, doc: Doc) -> Result<()> {
         if doc.is_deleted() {
-            let after_held = held.take().is_some();
-            let Some(at) = taken.as_ref() else {
+            let after_held = self.held.take().is_some_and(|d| !d.is_deleted());
+            self.unsure = false;
+            let Some(at) = &self.taken else {
                 return Ok(());
             };
-            // A deletion has no revision, but the time of the hub that wrote both.
-            let newer = after_held
-                || match doc.created.cmp(&at.created) {
-                    Order::Greater => true,
-                    Order::Less => false,
-                    Order::Equal => h.doc_get_at(RULES, at.revision).await?.is_none(),
-                };
-            if !newer {
+            // It has no revision, but the time of the hub, as the document has.
+            if self.reached || after_held || doc.created > at.created {
+                return self.count(h, doc).await;
+            }
+            if doc.created < at.created {
                 return Ok(());
             }
-            *taken = None;
-            return self.take(h, None).await;
+        } else {
+            let at = self.taken.as_ref().map(|d| d.revision);
+            if at.is_some_and(|at| doc.revision <= at) {
+                // A deletion held was before this one.
+                (self.held, self.unsure) = (None, false);
+                self.reached |= at == Some(doc.revision);
+                return Ok(());
+            }
+            // The one held was not deleted, so a good set before a bad one is the last good.
+            if let Some(held) = self.held.take() {
+                self.count(h, held).await?;
+            }
         }
-        if taken.as_ref().is_some_and(|at| doc.revision <= at.revision) {
+        self.held = Some(doc);
+        self.look(h).await
+    }
+
+    /// Whether the change held counts. Where the document is newer, the next change tells.
+    async fn look(&mut self, h: &dyn Hub) -> Result<()> {
+        let now = match h.doc_get(RULES).await {
+            Ok(now) => now.map(|d| d.revision),
+            Err(error) => {
+                tracing::warn!(%error, "a change of the step figures waits for the hub");
+                self.unsure = true;
+                return Ok(());
+            }
+        };
+        self.unsure = false;
+        let Some(held) = self.held.take() else {
+            return Ok(());
+        };
+        let at = match held.is_deleted() {
+            true => self.taken.as_ref().map(|d| d.revision),
+            false => Some(held.revision),
+        };
+        if now > at {
+            self.held = Some(held);
             return Ok(());
         }
-        if let Some(former) = held.take() {
-            self.take(h, Some(&former)).await?;
-            *taken = Some(former);
+        // A deletion counts if nothing is there, and a value if it is.
+        if held.is_deleted() == now.is_none() {
+            self.count(h, held).await?;
         }
-        match h.doc_get(RULES).await? {
-            // Its deletion follows.
-            None => return Ok(()),
-            Some(now) if now.revision > doc.revision => {
-                *held = Some(doc);
-                return Ok(());
-            }
-            Some(_) => {}
-        }
+        Ok(())
+    }
+
+    async fn count(&mut self, h: &dyn Hub, doc: Doc) -> Result<()> {
         self.take(h, Some(&doc)).await?;
-        *taken = Some(doc);
+        self.taken = Some(doc).filter(|d| !d.is_deleted());
+        self.reached = true;
         Ok(())
     }
 
@@ -526,35 +567,38 @@ mod tests {
         }
     }
 
-    /// The deletion is in the watch, and the document made after it is taken already.
+    /// The deletion is in the watch, and the document made after it is taken already. The
+    /// hub's times need not tell them apart, and it no longer keeps the value taken.
     #[tokio::test(start_paused = true)]
     async fn a_deletion_older_than_the_value_taken_changes_nothing() {
-        let site = Site::new();
-        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
-        let w = site.start();
-        let changes = site.h.doc_watch(RULES).await.unwrap();
-        let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
-        site.rules.doc_delete(RULES, former).await.unwrap();
-        site.clock.advance(chrono::Duration::seconds(1));
-        site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+        for apart in [0, 1] {
+            let site = Site::new();
+            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            let w = site.start();
+            let changes = site.h.doc_watch(RULES).await.unwrap();
+            let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
+            site.rules.doc_delete(RULES, former).await.unwrap();
+            site.clock.advance(chrono::Duration::seconds(apart));
+            site.set(json!({"step_min_jobs":{"test-a":5}})).await;
 
-        // The hub no longer keeps the value taken either.
-        let cut = crate::cut::Cut::new(site.h.clone());
-        cut.forget_revisions();
-        let h: &dyn Hub = cut.as_ref();
-        let mut following = Following::new(w.lane.clone());
-        let now = h.doc_get(RULES).await.unwrap().unwrap();
-        following.take(h, Some(&now)).await.unwrap();
-        let mut rows = h.doc_watch(ROW).await.unwrap();
-        assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
-        site.set(json!({"step_min_jobs":{"test-a":6}})).await;
-        let row = tokio::select! {
-            error = following.follow(h, (changes, Some(now))) => panic!("{error}"),
-            row = rows.next() => row.unwrap().unwrap().value,
-        };
-        // The next row after 5: the host file's 2 was never in force.
-        assert_eq!(*min_jobs(&row), 6, "{row}");
-        w.shutdown().await;
+            let cut = crate::cut::Cut::new(site.h.clone());
+            cut.forget_revisions();
+            let h: &dyn Hub = cut.as_ref();
+            let mut following = Following::new(w.lane.clone());
+            following.open(h).await.unwrap();
+            let mut rows = h.doc_watch(ROW).await.unwrap();
+            assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
+            for _ in 0..5 {
+                site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+            }
+            let row = tokio::select! {
+                error = following.follow(h, changes) => panic!("{error}"),
+                row = rows.next() => row.unwrap().unwrap().value,
+            };
+            // The next row after 5: the host file's 2 was never in force.
+            assert_eq!(*min_jobs(&row), 6, "{row}");
+            w.shutdown().await;
+        }
     }
 
     /// Both deletions came after the values that the watch still holds, the second one
@@ -581,10 +625,11 @@ mod tests {
             let changes = stream::iter(held).chain(later).boxed();
             let mut following = Following::new(w.lane.clone());
             following.take(h, taken).await.unwrap();
+            following.taken = taken.cloned();
             let mut rows = h.doc_watch(ROW).await.unwrap();
             let first = rows.next().await.unwrap().unwrap().value;
             assert_eq!(*min_jobs(&first), if taken.is_some() { 5 } else { 2 });
-            let follow = following.follow(h, (changes, taken.cloned()));
+            let follow = following.follow(h, changes);
             tokio::pin!(follow);
             let mut next = async || {
                 tokio::select! {
@@ -640,6 +685,61 @@ mod tests {
         assert_eq!(*min_jobs(&row), 4, "{row}");
         assert_eq!(row["in_force"]["rules_revision"], good);
         w.shutdown().await;
+    }
+
+    /// A good set was given, and then the hub did not say whether it is the current one, or
+    /// the watch ended. Meanwhile a bad one follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_good_set_that_the_watch_gave_outlasts_a_fault_of_the_hub() {
+        for ended in [false, true] {
+            let mut site = Site::new();
+            let w = site.start();
+            let cut = crate::cut::Cut::new(site.h.clone());
+            let mut following = Following::new(w.lane.clone());
+            let mut watch = following.open(cut.as_ref()).await.unwrap();
+            let mut rows = site.h.doc_watch(ROW).await.unwrap();
+            assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 2);
+            let good = site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
+            let mut newest = 0;
+            if ended {
+                let given = site.h.doc_get(RULES).await.unwrap().unwrap();
+                newest = site.set(bad.clone()).await;
+                watch = stream::iter([Ok(given)]).boxed();
+            } else {
+                cut.fail_next_read(RULES);
+            }
+            let run = following.run(cut.clone(), Ok(watch));
+            tokio::pin!(run);
+            // Armed after the fault.
+            let retry = tokio::select! {
+                () = &mut run => unreachable!("it runs on"),
+                retry = site.waits.recv() => retry.unwrap(),
+            };
+            if !ended {
+                newest = site.set(bad).await;
+            }
+            site.clock.advance(retry);
+            let last = async {
+                loop {
+                    let row = rows.next().await.unwrap().unwrap().value;
+                    if row["refused"]["rules_revision"] == newest {
+                        let good = row["in_force"]["rules_revision"] == good;
+                        // The refusal is shown before the good set is found again.
+                        if good || !ended {
+                            break row;
+                        }
+                    }
+                }
+            };
+            let row = tokio::select! {
+                () = &mut run => unreachable!("it runs on"),
+                row = last => row,
+            };
+            assert_eq!(*min_jobs(&row), 4, "{row}");
+            assert_eq!(row["in_force"]["rules_revision"], good);
+            w.shutdown().await;
+        }
     }
 
     /// Otherwise a run that looks again each minute goes on so to the end of that minute.
