@@ -209,7 +209,7 @@ fn packs_nothing(list: Option<&[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// The units that a merge by another lander touched and left in the tree, each
+/// Of the units that a merge by another lander touched, those left in the tree, each
 /// with the platforms of its gate: those of the owner's row. A followed
 /// repository needs no rows. Then they are those of the manifest, and of them only
 /// the ones that the repository's own `verdicts` name, where it has any.
@@ -218,9 +218,9 @@ pub(crate) async fn touched(
     file: &Value,
     repo: &str,
     merge: &str,
-    paths: &BTreeSet<String>,
+    units: BTreeSet<String>,
 ) -> Result<Vec<GateUnit>> {
-    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let units: Vec<String> = units.into_iter().collect();
     let texts = manifests(ws, merge, &units).await?;
     let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
     let mut found = Vec::new();

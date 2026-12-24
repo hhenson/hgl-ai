@@ -1,7 +1,10 @@
 ; Part 3 of 4, no outside network: loopback only, for tests that start their
 ; own servers (nats-server). Parameters: PROXY_PORT (the egress proxy, which
 ; test steps must not reach).
-; Open point: loopback reaches every service on this host, not only ours.
+; Accepted (hgl-ai#3894): a run reaches every TCP service on loopback, but for
+; the ports denied below, also one that runs outside its sandbox and cap. What
+; such an outside service starts is outside them too. The rule for operators is
+; in units/cap/README.md.
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))

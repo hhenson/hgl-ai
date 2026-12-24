@@ -51,6 +51,9 @@ case "$1" in
     echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
     exit 0 ;;
   app-server)
+    # hgl-ai#3687: nor may the limits call. The CLI refuses --ignore-user-config here.
+    [ "$2 $3 $4 $5" = "--disable apps --disable plugins" ] || exit 2
+    shift 4
     [ "$2" = -c ] && [ "$3" = 'cli_auth_credentials_store="file"' ] && [ "$#" = 3 ] || exit 2
     ask() { read -r line; case "$line" in *"\"$1\""*) ;; *) exit 2 ;; esac; }
     ask initialize
@@ -125,6 +128,10 @@ case "$prompt" in
   hang) exec cat "$CODEX_HOME/block" ;;
   quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
+  flagged)
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
+    echo '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}'
+    exit 1 ;;
   crash) exit 139 ;;
   *tool*) echo '{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","exit_code":0}}' ;;
 esac

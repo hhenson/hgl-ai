@@ -290,6 +290,9 @@ async fn a_packed_service_names_the_version_that_deploy_verifies() {
         let child = Command::new(program)
             .arg("serve")
             .env("HGL_AI_HOST_FILE", &settings)
+            // A turn has them, and the program is to go to this test's hub (hgl-ai#4334).
+            .env_remove("HGL_AI_RELAY")
+            .env_remove("HGL_AI_NOTE_TOKEN")
             .spawn()
             .unwrap();
         let running = Program(child);

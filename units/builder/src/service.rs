@@ -98,6 +98,22 @@ pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<St
     }
     Ok(field(&row.value, "host")?.to_owned())
 }
+/// A worker reads the logs of its own task alone (hgl-ai#4334). `r` is the record that the
+/// request names, not the work that it reuses. Every other asker is served.
+fn of_own_task(m: &Message, r: &Value) -> Result<()> {
+    let sender = m.env.sender.as_str();
+    if sender != "bridge" && !sender.starts_with("bridge.") {
+        return Ok(());
+    }
+    if let Some(Seat::Worker { repo, issue, .. }) = m.env.from_seat() {
+        ensure!(
+            r["repo"] == repo.as_str() && task_issue(r) == Some(issue),
+            "this build is not of your task {repo}#{issue}, and a worker reads the logs of its \
+             own task alone; read a reused result under the ID of the task's own build"
+        );
+    }
+    Ok(())
+}
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
     format!(
@@ -1452,6 +1468,9 @@ impl Worker {
     }
     async fn read(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
+        if m.env.kind == "req.builder.log" {
+            of_own_task(m, &d.value)?;
+        }
         let owner = get(h, work(&d.value)).await?;
         ensure!(
             owner.value["host"] == self.lane.cfg.host,

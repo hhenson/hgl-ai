@@ -226,11 +226,12 @@ impl Deploy {
             );
             roll.signed = Some(signed);
         } else {
+            // As the hub has it (contracts/deploy/hub.toml). The console and Slack asked
+            // before the owner unit did. One of theirs taken then can be given again.
+            let sender = m.env.sender.as_str();
             ensure!(
-                matches!(
-                    m.env.sender.as_str(),
-                    "console" | "slack" | "operator" | "deploy"
-                ),
+                matches!(sender, "owner" | "operator" | "deploy")
+                    || (matches!(sender, "console" | "slack") && plan.took_request(&m.env.id)),
                 "unknown sender"
             );
         }

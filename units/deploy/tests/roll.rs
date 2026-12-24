@@ -735,8 +735,8 @@ async fn memory() -> (Fleet, hgl_ai_kit::Running) {
 }
 async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     let (hub, clock) = MemoryHub::scripted();
+    hub.only("req.deploy.roll", &["deploy", "owner", "operator"]);
     for subject in [
-        "req.deploy.roll",
         "req.rules.set",
         "req.builder.again",
         "req.tester.again",
@@ -749,7 +749,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     hub.only("req.tester.override", &["operator"]);
     let mut f = Fleet::new(
         IDS.iter()
-            .chain(["operator"].iter())
+            .chain(["operator", "owner"].iter())
             .map(|name| Arc::new(hub.connect(name)) as Arc<dyn Hub>)
             .collect(),
         key.public_key(),

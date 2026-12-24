@@ -130,7 +130,7 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         "--profile",
         profile,
     ]);
-    if j.review.is_none() {
+    if j.writes() {
         cmd.arg("--writable").arg(cwd);
     }
     cmd.arg("--writable")
@@ -468,29 +468,32 @@ pub async fn launch(
     let mut session = path(&where_)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
-    if j.review.is_some() {
+    if !j.writes() {
         session = session
             .canonicalize()
             .context("missing binding directory")?;
-        let git = &handler.trees.git;
-        let git_dir = git
-            .checkout_git_dir(cwd)?
-            .context("missing Git directory")?;
-        let common = git.run_bytes_env(
-            cwd,
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            &[],
-        )?;
-        let common = OsStr::from_bytes(
-            common
-                .strip_suffix(b"\n")
-                .context("missing common Git directory")?,
-        );
-        let common = Path::new(common).canonicalize()?;
+        let mut apart = vec![dir.to_owned(), cwd.clone()];
+        if j.review.is_some() {
+            let git = &handler.trees.git;
+            let git_dir = git
+                .checkout_git_dir(cwd)?
+                .context("missing Git directory")?;
+            let common = git.run_bytes_env(
+                cwd,
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                &[],
+            )?;
+            let common = OsStr::from_bytes(
+                common
+                    .strip_suffix(b"\n")
+                    .context("missing common Git directory")?,
+            );
+            apart.extend([git_dir, Path::new(common).canonicalize()?]);
+        }
         ensure!(
             session.is_dir()
-                && [dir, cwd, &git_dir, &common]
-                    .into_iter()
+                && apart
+                    .iter()
                     .all(|path| !session.starts_with(path) && !path.starts_with(&session)),
             "reviewer session overlaps the task tree"
         );
@@ -511,7 +514,7 @@ pub async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if j.review.is_none() {
+    if j.writes() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
     let bridge = control.bridge.clone();
@@ -582,10 +585,10 @@ pub async fn launch(
     // Only result_ok=true can prove a task-only binding.
     run.proof = run.session.as_ref().map(|id| {
         // The adaptor tags its vendor id under this binding's session name.
-        let session = if j.review.is_some() {
-            j.session_name()
-        } else {
+        let session = if j.writes() {
             id.clone()
+        } else {
+            j.session_name()
         };
         json!({"session":session,"result_ok":run.result["result_ok"]})
     });

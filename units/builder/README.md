@@ -564,6 +564,14 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`build --help` lists the commands and reads no setting. In a turn, where
+`HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
+read no host file. An override that names a host is refused there. `serve`,
+`shell`, `drain`, `resume`, `handover`, `retire` and `waits` always use the hub
+of the host file.
+A worker reads with `log` only the builds of its own task (#4334). An artifact or
+release build is of no task. A reused result is read under the ID of the task's
+own build. A `log` for a step that is not there names the steps that have one.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
 Build and tree overrides follow the saved owner. Use `--host HOST` for

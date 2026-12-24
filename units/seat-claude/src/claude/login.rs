@@ -1,6 +1,7 @@
 //! `login` (cmd.seat.login.v1): sign an account's login directory in from afar. Written
 //! new: v2 printed the commands of `login::sign_in` for a person to run in a terminal;
-//! here the adaptor runs `claude auth login` itself, under the login's directory, shows
+//! here the adaptor runs `claude auth login` itself, in a directory apart under the
+//! login's (hgl-ai#4670: a renewal must not replace what it writes), shows
 //! the address it prints as the `code` line, and gives it the code that the person
 //! pastes back (one line of stdin). Claude Code has no device code: `by: device` is not
 //! available.
@@ -16,6 +17,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
+use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use hgl_ai_kit::adaptor::{proc, unattended};
@@ -99,10 +101,12 @@ pub async fn login(
         .logins
         .checked(account)
         .map_err(|e| local(e.to_string()))?;
+    let staged =
+        Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
     let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
-    cmd.env(VARIABLE, &dir)
+    cmd.env(VARIABLE, staged.dir())
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -200,13 +204,12 @@ pub async fn login(
         Some(r) => r?,
         None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
-    if !ok || !auth::present(&dir) {
+    if !ok || !auth::present(staged.dir()) {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     // The running workers of the account go on under the new sign-in.
-    if let Err(e) = super::renewal::signed_in(&dir) {
-        tracing::warn!("giving the bindings the new sign-in: {e}");
-    }
+    signed_in(&dir, &staged)
+        .map_err(|e| local(format!("keeping the new sign-in, so sign in again: {e}")))?;
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 

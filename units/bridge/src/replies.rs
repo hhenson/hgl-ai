@@ -5,6 +5,7 @@
 use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The hub identities of the builder and the tester, as their hub.toml files
@@ -522,9 +523,10 @@ async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bo
 }
 
 /// The records of the work that `ours` takes, from `id` on, less those that a
-/// `fresh` replaced. None at all where one that replaces another is not written
-/// yet. An id starts with the second in which its work was asked for, by the
-/// clock of the host that asked: records an hour older are not read.
+/// `fresh` replaced, or whose reused result it replaced. None at all where an
+/// attempt that takes over from one of these is not written yet. An id starts
+/// with the second in which its work was asked for, by the clock of the host
+/// that asked: records an hour older are not read.
 async fn attempts(
     bus: &Bus,
     of: &str,
@@ -548,13 +550,61 @@ async fn attempts(
             found.push(doc.value);
         }
     }
-    let written = |by: &Value| found.iter().any(|r| r["id"] == *by);
-    let mut replaced = found.iter().filter_map(|r| r.get("replaced"));
-    if !replaced.all(|r| written(&r["by"])) {
-        return Ok(Vec::new());
+    let (mut current, mut gone) = (Vec::new(), Vec::new());
+    for r in &found {
+        let mut replaced = r.get("replaced").cloned();
+        if replaced.is_none()
+            && let Some(from) = r["reused"]["from"].as_str()
+        {
+            let source = record(bus, of, from).await?;
+            replaced = source.and_then(|s| s.get("replaced").cloned());
+        }
+        match replaced {
+            Some(replaced) => gone.push((&r["id"], replaced)),
+            None => current.push(r.clone()),
+        }
     }
-    found.retain(|r| r.get("replaced").is_none());
-    Ok(found)
+    for (_, replaced) in &gone {
+        let by = replaced["by"].as_str().context("replaced by no work")?;
+        let Some(fresh) = record(bus, of, by).await? else {
+            return Ok(Vec::new());
+        };
+        // Another asker's `fresh` gives no reply here: an attempt that was made
+        // again from `old` does. A run names that one, and is made again from a
+        // result only once that is replaced. A build has only its id, which the
+        // builder makes from the override. No clock proves the order.
+        let others = !ours(&fresh);
+        let made_from = |r: &Value, old: &Value| match of {
+            BUILDS => replaced["override"]
+                .as_str()
+                .zip(old.as_str())
+                .and_then(|(request, old)| answer_id(by, request, old))
+                .is_some_and(|id| r["id"] == id),
+            _ => r["retry_of"] == *old,
+        };
+        // Two attempts at this ask can have had the one result. It is asked
+        // again for one of them, which answers for both.
+        let again = |r: &Value| {
+            gone.iter()
+                .any(|(old, other)| other["by"] == by && made_from(r, old))
+        };
+        let taken_over = found.iter().any(|r| r["id"] == by || (others && again(r)));
+        if !taken_over {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(current)
+}
+
+/// The id under which the builder asks again for `old`, whose result the `fresh`
+/// override `request` replaced by `by` for another asker: `next_id` in the
+/// builder's `answer_again`. Were that rule to change, no attempt would have
+/// this id, and the wait would stay.
+fn answer_id(by: &str, request: &str, old: &str) -> Option<String> {
+    let second = by.get(.."20261217-000000".len())?;
+    let hash = Sha256::digest(format!("{request}:fresh-\"{old}\""));
+    let hash = u64::from_be_bytes(hash[..8].try_into().ok()?) >> 1;
+    Some(format!("{second}-{:06x}", hash & 0xff_ffff))
 }
 
 /// What a record and a summary both state is equal.

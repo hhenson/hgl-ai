@@ -66,6 +66,9 @@ impl Command for Build {
         let (cmd, args) = args
             .split_first()
             .context("expected build or builder command")?;
+        if matches!(cmd.as_str(), "--help" | "-h") {
+            return Ok(Done::new(json!({"help":HELP}), HELP));
+        }
         if cmd == "recipe" && args.len() == 1 {
             let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
             return display(serde_json::to_value(r)?);
@@ -82,9 +85,21 @@ impl Command for Build {
             }
             return display(value);
         }
-        let path = ctx.host_file()?;
-        let config: HubSettings = settings::load_from(&path, "hub")?;
+        let own_identity = matches!(
+            cmd.as_str(),
+            "serve" | "shell" | "drain" | "resume" | "handover" | "retire" | "waits"
+        );
         tokio::runtime::Runtime::new()?.block_on(async {
+            if !own_identity {
+                // In a turn this is the turn's relay, and no host file is read.
+                let hub = hgl_ai_kit::command::hub(ctx, || {
+                    Ok(settings::load_from(&ctx.host_file()?, "hub")?)
+                })
+                .await?;
+                return client(hub.as_ref(), cmd, args, ctx.request.clone()).await;
+            }
+            let path = ctx.host_file()?;
+            let config: HubSettings = settings::load_from(&path, "hub")?;
             let hub = Arc::new(
                 NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
                     .await?,
@@ -98,16 +113,35 @@ impl Command for Build {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
                     waits(hub.as_ref(), &cfg.host, args).await
                 }
-                "serve" | "shell" => {
+                _ => {
                     let mut cfg: Settings = settings::load_from(&path, "builder")?;
                     cfg.waits = Live::of(path);
                     administer(hub, cfg, cmd, args).await
                 }
-                _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
             }
         })
     }
 }
+const HELP: &str = "\
+hgl-ai build COMMAND
+run --request FILE                     ask for a build
+again BUILD                            ask again for a build that did not run
+status BUILD                           its record, and the command that gets past its state
+list [UNIT]                            the builds
+speed [UNIT]                           the times of the builds that passed
+log BUILD [--step STEP] [--bytes FROM-TO]  the log of a step, first of one that failed
+artifact BUILD --step PATH [--bytes FROM-TO]  a part of an artifact
+resources [HOST]                       the step figures in force
+override [WAY ITEM --reason TEXT]      get past a stall; alone it lists the ways
+recipe FILE                            check a recipe file
+recipe activate UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
+health                                 check the settings
+On a builder's host:
+shell BUILD                            a shell in the place of a build
+waits [--host HOST]                    the waits in force
+serve | handover                       run the builder; hand over to its successor
+drain | resume | retire [--host HOST]  set the state of a builder
+Each takes --json and --host-file FILE.";
 fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
@@ -720,6 +754,154 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::testing::relay::PlayedRelay;
+    use std::ffi::OsString;
+
+    /// The command with `env`, and with a host file that is not there.
+    async fn command(env: BTreeMap<OsString, OsString>, args: &[&str]) -> Result<Done> {
+        let args = ["build"].iter().chain(args).map(|a| a.to_string());
+        let ctx = Ctx {
+            host_file: Some("no-such-host-file.toml".into()),
+            args: args.collect(),
+            env,
+            ..Ctx::default()
+        };
+        tokio::task::spawn_blocking(move || Build.run(&ctx))
+            .await
+            .unwrap()
+    }
+
+    /// A hub with the builder's rights, and the relay of a controller's turn on it. The
+    /// relay would send an override, so that a refusal of one is the command's.
+    async fn turn() -> (
+        hgl_ai_kit::hub::memory::MemoryHub,
+        hgl_ai_kit::clock::ScriptedClock,
+        PlayedRelay,
+    ) {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&crate::rights(false));
+        hub.unit("bridge", "bridge", true);
+        let sends = [
+            ("req.builder.again", 2),
+            ("req.builder.log", 1),
+            ("req.builder.override", 2),
+        ];
+        let bridge = Arc::new(hub.connect("bridge.host-a"));
+        let relay = PlayedRelay::serve(bridge, "desk", "controller", &sends)
+            .await
+            .unwrap();
+        (hub, clock, relay)
+    }
+
+    const BUILT: &str = "20261218-160000-7a6b5c";
+
+    /// hgl-ai#3674
+    #[tokio::test]
+    async fn a_command_in_a_turn_gives_the_output_of_the_hub() {
+        use futures::StreamExt;
+        let (hub, _, relay) = turn().await;
+        let builder = hub.connect("builder");
+        let op = hub.connect("operator");
+        let row = json!({"v":1,"id":BUILT,"repo":"demo","unit":"demo","purpose":"ready",
+            "host":"host-a","platform":"linux","arch":"x86_64","executor":"local",
+            "status":"pass","started_at":"20261218T160000Z","log_dir":"","steps":[]});
+        let name = format!("doc.builder.build.{BUILT}");
+        builder.doc_create(&name, row).await.unwrap();
+        let claim = json!({"host":"host-a","asked":{"event":{"body":{"unit":"release"}}}});
+        let untaken = claim_doc("20261218-160000-7a6b5d");
+        builder.doc_create(&untaken, claim).await.unwrap();
+        for args in [
+            &["status", BUILT][..],
+            &["list"],
+            &["list", "demo"],
+            &["speed"],
+        ] {
+            let rest: Vec<_> = args[1..].iter().map(|a| a.to_string()).collect();
+            let on_hub = client(&op, args[0], &rest, None).await.unwrap();
+            assert_eq!(command(relay.env(), args).await.unwrap(), on_hub);
+        }
+
+        let mut requests = builder.requests("builder").await.unwrap();
+        let mut answer = async |value: Value| {
+            let d = requests.next().await.unwrap().unwrap();
+            let m = d.message.clone().unwrap();
+            let body = json!({"id":m.env.id,"state":"done","value":value});
+            builder.answer(&m, body).await.unwrap();
+            d.ack().await.unwrap();
+            m
+        };
+        let log = json!({"data":STANDARD.encode("a line of the log\n")});
+        for (args, value, text) in [
+            (
+                &["log", BUILT, "--step", "check"][..],
+                log,
+                "a line of the log\n",
+            ),
+            (
+                &["again", BUILT][..],
+                json!({"id":"20261218-160000-7a6b5e"}),
+                "20261218-160000-7a6b5e",
+            ),
+        ] {
+            let rest: Vec<_> = args[1..].iter().map(|a| a.to_string()).collect();
+            let asked = client(&op, args[0], &rest, None);
+            let (on_hub, first) = tokio::join!(asked, answer(value.clone()));
+            let (in_turn, second) = tokio::join!(command(relay.env(), args), answer(value));
+            let on_hub = on_hub.unwrap();
+            assert_eq!(on_hub.text, text);
+            assert_eq!(in_turn.unwrap(), on_hub);
+            assert_eq!(second.body, first.body);
+            assert_eq!(second.env.v, first.env.v);
+            assert_eq!(second.env.seat.as_deref(), Some("desk"));
+        }
+    }
+
+    /// hgl-ai#3674
+    #[tokio::test]
+    async fn an_again_in_a_turn_with_no_answer_names_its_id() {
+        let (hub, clock, relay) = turn().await;
+        let late = async {
+            hub.until(|h| !h.stored().is_empty()).await;
+            clock.advance(chrono::Duration::seconds(61));
+        };
+        let (done, ()) = tokio::join!(command(relay.env(), &["again", BUILT]), late);
+        let id = hub.stored()[0].decode().unwrap().env.id;
+        let why = done.unwrap_err().to_string();
+        assert_eq!(why, format!("outcome unknown for {id}"));
+    }
+
+    /// hgl-ai#3674
+    #[tokio::test]
+    async fn an_override_in_a_turn_is_not_sent() {
+        let (hub, _, relay) = turn().await;
+        let args = [
+            "override",
+            "tree-remove",
+            "host-b=demo=12",
+            "--reason",
+            "done",
+        ];
+        let why = command(relay.env(), &args).await.unwrap_err().to_string();
+        assert!(why.contains("to the host host-b"), "{why}");
+        assert!(relay.exchanges().is_empty());
+        assert!(hub.stored().is_empty());
+    }
+
+    /// hgl-ai#4334
+    #[tokio::test]
+    async fn help_reads_no_host_file_and_no_hub_setting() {
+        let unusable = BTreeMap::from([("HGL_AI_RELAY".into(), "nothing".into())]);
+        for env in [BTreeMap::new(), unusable.clone()] {
+            for flag in ["--help", "-h"] {
+                let done = command(env.clone(), &[flag]).await.unwrap();
+                assert_eq!(done.text, HELP);
+            }
+        }
+        // The control: another command does read it.
+        let why = command(unusable, &["status", BUILT]).await.unwrap_err();
+        assert!(why.to_string().contains("HGL_AI_RELAY"), "{why}");
+        assert!(command(BTreeMap::new(), &["status", BUILT]).await.is_err());
+    }
     #[cfg(feature = "integration")]
     fn hub() -> (
         hgl_ai_kit::hub::memory::MemoryHub,

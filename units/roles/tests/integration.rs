@@ -18,6 +18,7 @@ mod busy;
 mod close;
 mod conflict;
 mod ended;
+mod escalate;
 mod main_moved;
 mod overridden;
 mod pin;

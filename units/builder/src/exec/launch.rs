@@ -1844,38 +1844,38 @@ mod tests {
         }
         drop(hold);
 
-        // A log that opens and takes no write: a pipe whose reader leaves before the step
-        // writes. The sandbox of a release's test run refuses `/dev/full`. No open waits
-        // for another end: `held` has both until the step runs, and so has its log.
-        let ((lost, held), (up, told), (go, mut release)) = (
+        // The log is a pipe that loses its reader once the step runs. The tester's sandbox
+        // has no /dev/full. The step writes more than a pipe holds, so the write fails even
+        // if a process that another test forks has the reader for a moment.
+        let ((lost, reader), (up, held), (go, mut release)) = (
             fifo(dir.path(), "lost"),
             fifo(dir.path(), "up"),
             fifo(dir.path(), "go"),
         );
-        let mut full = std::fs::File::options().write(true).open(&lost).unwrap();
-        let mut told = io::BufReader::new(told);
-        let ran = std::thread::scope(|scope| {
+        let script = format!(
+            "echo up > '{up}'; read -r _ < '{go}'; head -c {} /dev/zero",
+            2 * PIPE_BYTES
+        );
+        // A reader alone, opened while the hold lets it: the step's thread takes the hold
+        // along, so a step that ends before it says `up` ends the read too.
+        let mut says = io::BufReader::new(std::fs::File::open(&up).unwrap());
+        let (said, ran) = std::thread::scope(|scope| {
             let step = scope.spawn(|| {
-                let script = format!("echo up > '{up}'; read -r _ < '{go}'; echo lost");
-                let ran = run(&script, Path::new(&lost));
-                // A step that did not start fails the test, and does not hang it.
-                std::fs::write(&up, "ended\n").unwrap();
-                ran
+                let _held = held;
+                run(&script, Path::new(&lost))
             });
-            let mut line = String::new();
-            told.read_line(&mut line).unwrap();
-            assert_eq!(line, "up\n");
-            drop(held);
-            // It ends when no reader is left: a child of another test can hold a copy of
-            // the end until it execs.
-            io::copy(&mut io::repeat(0), &mut full).unwrap_err();
+            let mut said = String::new();
+            says.read_line(&mut said).unwrap();
+            drop(reader);
             release.write_all(b"go\n").unwrap();
-            step.join().unwrap()
+            (said, step.join().unwrap())
         });
-        let why = ran.error.unwrap_or_default();
-        assert_eq!(ran.exit, Some(0), "{why}");
-        let not_whole = format!("the log is not whole: {lost}: ");
-        assert!(why.starts_with(&not_whole), "{why}");
+        assert_eq!((&*said, ran.exit), ("up\n", Some(0)), "{:?}", ran.error);
+        let why = ran.error.unwrap();
+        assert!(
+            why.starts_with(&format!("the log is not whole: {lost}: ")),
+            "{why}"
+        );
     }
 
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,

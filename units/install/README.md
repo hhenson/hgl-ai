@@ -1354,7 +1354,9 @@ the agent's `reboot` helper, which nothing here supplies.
 
 ## Host changes
 
-List other host labels in `other_hosts`. To revoke one, remove it from
+List other host labels in `other_hosts`. A label has at most 24 characters,
+as each host gets a builder and a tester identity and the lander takes no
+result with a longer host. Install refuses a longer one. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders, drain the
 host's deliveries and stop its readers. Keep the hub running. Apply checks
 the host's readers before recording removal and again before restart.
@@ -1556,4 +1558,6 @@ programs, played peers and disposable local JetStream servers, including
 v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
-directory with four test threads. No live host setup.
+directory with four test threads. `tests.toml` names the tests that the tester's
+sandbox can never run. They run by `sh ci/v3-gate.sh --integration install` alone,
+on Linux. No live host setup.

@@ -43,6 +43,7 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
         return None;
     }
     let why = match kind.split('.').next() {
+        Some("evt") if role == "controller" => ": its turn sends no event",
         Some("evt") => ": an event goes out with `hgl-ai note send`",
         Some("note") => ": a turn sends no note to another seat",
         Some("override") => ": only the operator sends an override",
@@ -172,8 +173,12 @@ mod tests {
                 let passes = refused(true, role, kind).is_none();
                 assert_eq!(passes, role == "controller", "{role} {kind}");
             }
+            let event = match role {
+                "controller" => "sends no event",
+                _ => "`hgl-ai note send`",
+            };
             for (kind, why) in [
-                ("evt.roles.done", "`hgl-ai note send`"),
+                ("evt.roles.done", event),
                 ("note.report", "no note to another seat"),
                 ("override.forge", "only the operator"),
                 ("req.builder.run", "may not send req.builder.run"),

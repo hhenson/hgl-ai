@@ -141,7 +141,10 @@ impl Owner {
     async fn resume(&self, hub: &dyn Hub) -> store::Result<()> {
         if self.unfinished.load(Ordering::Relaxed) {
             let limits = self.live.refresh().limits();
-            store::resume(hub, &limits, self.live.console().as_deref()).await?;
+            let done = store::resume(hub, &limits, self.live.console().as_deref()).await;
+            // A tap among them has put its act on its way, also where a later input failed.
+            self.work.wake();
+            done?;
             self.unfinished.store(false, Ordering::Relaxed);
         }
         Ok(())
