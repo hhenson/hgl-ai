@@ -356,6 +356,7 @@ takes one out, each with one tap.
   figure or no price.
 - **What wakes it:** each row of `wakes` in words, with the times as notifier caps them (a day). Not how often it counted: that is in
   `doc.notifier.wakes`, which has no contract, so the hub gives the console no right to read it.
+  The page says that the counts are not there yet; they are a task of their own (hgl-ai#3993, comment 162836).
   `hgl-ai notifier wakes` shows it.
 
 ## The owner's tap

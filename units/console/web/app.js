@@ -566,7 +566,7 @@ function deputyView() {
         wakeSays(all),
         h("ul", { class: "card list wakes" }, wakes.map((w) =>
           h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does)))),
-        h("p", { class: "quiet" }, "How often each row counted is in no document that this page may read. The command ", h("code", null, "hgl-ai notifier wakes"), " shows it.")]),
+        h("p", { class: "quiet" }, "How often each row counted is not on this page yet. The command ", h("code", null, "hgl-ai notifier wakes"), " shows it.")]),
   ];
 }
 
