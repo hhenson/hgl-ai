@@ -390,6 +390,12 @@ impl Deployer<'_, '_> {
     fn health_budget(&self) -> Duration {
         Duration::from_secs(self.store.host.limits.health_seconds)
     }
+    /// The set now no longer has this flight under way on this host.
+    async fn ended_meanwhile(&self) -> Result<bool> {
+        let (live, _) = Plan::load(self.proof.hub).await?;
+        let live = live.order_of(&self.flight.op().host);
+        Ok(!live.is_some_and(|(f, ended)| !ended && f.id() == self.flight.id()))
+    }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
         self.store
@@ -862,6 +868,13 @@ impl Deployer<'_, '_> {
                     self.record.prior_without =
                         std::mem::replace(&mut self.record.without, self.flight.without.clone());
                     self.record.build = main.build.clone();
+                }
+                // `ended` is from the start of the pass, and the operator can have ended the
+                // flight since: ending it changes no report, so no save notices. Look at
+                // the set again, saved just before, so that no hand-over follows an end.
+                if !self.ended && !reverting && self.record.state != State::Verifying {
+                    self.before_wait().await?;
+                    self.ended = self.ended_meanwhile().await?;
                 }
                 if self.ended && !reverting && self.record.state != State::Verifying {
                     self.record.withdrawn = true;

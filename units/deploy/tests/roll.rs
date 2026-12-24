@@ -539,6 +539,8 @@ struct Fake {
     refuse: bool,
     broken: bool,
     stage: Option<tokio::sync::Barrier>,
+    // The same, once the install is done.
+    installed: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
@@ -568,6 +570,7 @@ impl Fake {
             refuse: false,
             broken: false,
             stage: None,
+            installed: None,
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
@@ -645,6 +648,10 @@ impl Helper for Fake {
             installed: previous.unwrap(),
             previous: Some(installed),
         };
+        if let Some(stage) = &self.installed {
+            stage.wait().await;
+            stage.wait().await;
+        }
         Ok(())
     }
     fn install_in_flight(&self) -> Result<bool> {
