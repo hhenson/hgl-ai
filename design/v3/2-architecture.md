@@ -235,9 +235,7 @@ and a hold on all seats leaves it out unless the hold names it, as with the cont
    Claude on the Agy account at a time, for example. N counts tasks, and not workers (the
    owner, 2026-12-19, hgl-ai#2452). A task takes one place of N from the decision that
    starts it until it lands or closes, whether a turn of it runs or not (the owner,
-   2026-12-15, hgl-ai#2268). One exception: a task that waits for the owner's answer, with
-   nothing else of it going on, gives up its place until a turn takes the answer (the
-   owner, 2026-12-24, hgl-ai#4401). Its workers take no further place, so a task in review holds
+   2026-12-15, hgl-ai#2268). Its workers take no further place, so a task in review holds
    one place, as a task that is still being written does. A limit counts the workers that
    are bound to its account, each from the step that binds it until its task is over,
    whether a turn of it runs or not. A debugger and a test writer are the one exception.

@@ -70,8 +70,7 @@ sequenceDiagram
   writes the binding, and the worker's first note follows.
 - A task is started only while the fleet's count, N, has room for it. N counts the
   tasks in hand and not their workers: a task takes one place from this decision until
-  it lands or closes (the owner, 2026-12-19, hgl-ai#2452), but for the time that it only
-  waits for the owner's answer (the owner, 2026-12-24, hgl-ai#4401). A worker is bound only while
+  it lands or closes (the owner, 2026-12-19, hgl-ai#2452). A worker is bound only while
   its account's limit has room. Where N or the limit has none the task waits, and
   `hgl-ai status` says for what.
 - A new task is started only while its reviews, and those of the tasks already started,
