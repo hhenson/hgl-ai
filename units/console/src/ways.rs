@@ -10,16 +10,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use hgl_ai_kit::{Hub, HubError, clock::utc_stamp, hub::Draft};
+use hgl_ai_kit::{Hub, HubError, clock::utc_stamp, hub::Draft, redact::single_line};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
     answer::{By, REQUEST, Told, Words, ask},
-    feed,
-    redact::single_line,
-    schema,
+    feed, schema,
     web::App,
 };
 
