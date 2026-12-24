@@ -26,6 +26,34 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+After each checkout `make` and `copy` put every submodule, nested ones too, at
+its commit (#4597). The address is the one in `.gitmodules`. A login's Git
+configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
+error `tree` and names the submodule. The next `make` or `copy` finishes it.
+A first clone that was stopped is made anew.
+
+A submodule follows the pin while it stands, without an edit, at a commit that
+its forge gave or still has on a branch or tag. An object that only the tree
+has is no proof. Tree records each such commit under `refs/hgl-ai/forge/` in
+the submodule's repository, and no other local ref counts. A submodule that a
+worker changed stays as it is. A review, test, debug, main or build use of such
+a tree is refused as `not-clean`. A gate tree's submodules are reset.
+
+`remove` reports a submodule's work as `not-on-forge`: edits, staged changes,
+and commits of any of its refs, reflogs or a `HEAD` that its forge lacks, also
+where its directory is gone or the present commit no longer has it. Only the forge proves
+a commit: by such a record, by a branch or tag that reaches it, or by handing
+it over by its id to an empty repository. The commit of a deleted branch passes
+while the forge still serves it. Without an answer the tree stays. An amended
+commit keeps it until its reflog is cleared. The files are judged by the status of
+the tree itself, so an ignored one that is no build output keeps it. A
+repository of a submodule that Git cannot read does too.
+
+`--salvage` and the removal of a legacy tree save nothing of a submodule: they
+refuse such work as `not-clean`. A legacy tree with submodules must also have
+each at its commit and no ignored file but build output. Push or drop the work
+first, or clean the tree, and ask again.
+
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
 when both recorded parents are pushed. An unchanged clean head needs no

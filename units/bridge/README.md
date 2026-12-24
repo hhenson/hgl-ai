@@ -648,9 +648,10 @@ result (hgl-ai#4635). The note then waits until the attempt that takes over for 
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
 was made again from the replaced one. For a run that is the one whose `retry_of` names
 it. For a build it is the one that the builder's `answer_again` asks for, known by its
-whole id. No order is taken from the time in an id, as each has the clock of the host
-that asked. No record links a build that was made again by hand: after another asker's
-`fresh` the wait for it stays.
+whole id. Where several attempts at the ask had the replaced result, one made again
+from any of them answers for all. No order is taken from the time in an id, as each has
+the clock of the host that asked. No record links a build that was made again by hand:
+after another asker's `fresh` the wait for it stays.
 
 A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
 again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends

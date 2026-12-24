@@ -564,7 +564,7 @@ async fn attempts(
             None => current.push(r.clone()),
         }
     }
-    for (old, replaced) in gone {
+    for (_, replaced) in &gone {
         let by = replaced["by"].as_str().context("replaced by no work")?;
         let Some(fresh) = record(bus, of, by).await? else {
             return Ok(Vec::new());
@@ -574,13 +574,19 @@ async fn attempts(
         // result only once that is replaced. A build has only its id, which the
         // builder makes from the override. No clock proves the order.
         let others = !ours(&fresh);
-        let answer = replaced["override"]
-            .as_str()
-            .zip(old.as_str())
-            .and_then(|(request, old)| answer_id(by, request, old));
-        let again = |r: &Value| match of {
-            BUILDS => answer.is_some() && r["id"].as_str() == answer.as_deref(),
+        let made_from = |r: &Value, old: &Value| match of {
+            BUILDS => replaced["override"]
+                .as_str()
+                .zip(old.as_str())
+                .and_then(|(request, old)| answer_id(by, request, old))
+                .is_some_and(|id| r["id"] == id),
             _ => r["retry_of"] == *old,
+        };
+        // Two attempts at this ask can have had the one result. It is asked
+        // again for one of them, which answers for both.
+        let again = |r: &Value| {
+            gone.iter()
+                .any(|(old, other)| other["by"] == by && made_from(r, old))
         };
         let taken_over = found.iter().any(|r| r["id"] == by || (others && again(r)));
         if !taken_over {

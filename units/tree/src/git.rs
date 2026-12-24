@@ -227,8 +227,10 @@ impl TreeGit {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        // A shared clone, or a submodule's repository in one of its worktrees.
         let bare = cwd.parent() == Some(self.clones.as_path());
-        let git_dir = if bare {
+        let module = !bare && cwd.starts_with(&self.clones);
+        let git_dir = if bare || module {
             cwd.to_path_buf()
         } else {
             self.checkout_git_dir(cwd)?
