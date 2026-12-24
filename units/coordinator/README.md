@@ -419,6 +419,7 @@ up a decision.
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
 | `forge_conflicts` | 0 | 0 to 1 | 1: the forge's word that a head does not merge sends it back by itself. Only with an adaptor that says so after the forge's check alone (see "Send-backs") |
+| `seat_repeat_s` | 300 | 0 to 86400 | Seconds for which a reviewer's stated state stands for each repeat of it, by the events' own times. The next repeat routes the task again; 0 lets each one (see "A seat's state that comes again") |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -581,6 +582,20 @@ each ask against the real `main`, and its word replaces the checkout's. A
 review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
+
+### A seat's state that comes again
+
+A bridge states what each seat does now (`idle`, `busy`, `held`, `limited` and so
+on) over and over (#4679). Of a seat that is no reviewer such an `evt.bridge.seat`
+is done at once. For a reviewer it routes the task when it says something new: a
+state, a hold, a binding number, a host, an account or a model. The times of its
+turns are nothing new. A repeat can find that what stood in the way of a review or
+of a closing note is gone, though no event says so. So it routes too, but only
+once the last statement that was taken up is `seat_repeat_s` old, by the times of
+the two events. Any other repeat costs one read. `doc.coordinator.seat.<seat>`
+holds that last statement. It is saved after the route, so one that was cut is
+taken up when it comes again. A binding that is written, cleared or released is
+always taken up, and `cleared` removes the record.
 
 ### The designer's read of a contract
 
