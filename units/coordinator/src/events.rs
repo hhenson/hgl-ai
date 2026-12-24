@@ -440,6 +440,21 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             };
             Ok(Fact::Reading(crate::allowance::Reading { login, account }))
         }
+        // Only the triage passes read these two (dispatch/triage.rs).
+        ("evt.bridge.note", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.bridge.note.v1", b),
+                "invalid note event"
+            );
+            Ok(Fact::Other)
+        }
+        ("evt.scheduler.tick", 1) => {
+            ensure!(
+                m.env.sender == "scheduler" && crate::schema::accepts("evt.scheduler.tick.v1", b),
+                "invalid tick"
+            );
+            Ok(Fact::Other)
+        }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
             let a = about()?;

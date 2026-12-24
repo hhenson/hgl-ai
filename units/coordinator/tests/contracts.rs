@@ -36,6 +36,7 @@ fn contracts() -> Vec<PathBuf> {
         "builder",
         "tester",
         "owner",
+        "scheduler",
     ]
     .map(|name| root.join(name))
     .into()
@@ -1881,6 +1882,8 @@ mod room;
 mod start_labels;
 #[path = "contracts/step.rs"]
 mod step;
+#[path = "contracts/triage.rs"]
+mod triage;
 #[path = "contracts/why.rs"]
 mod why;
 
