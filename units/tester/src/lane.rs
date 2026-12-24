@@ -754,6 +754,8 @@ impl Lane {
                 && b["host"] == r["builder"],
             "build changed"
         );
+        // The steps follow the plan of this read, and the run holds the one of its start.
+        crate::plan::same_plan(r, &b)?;
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;

@@ -367,25 +367,30 @@ async fn abandoned_intents_allow_late_commit_without_consumer_capacity() {
     let mut req = custom(&p, &built);
     let until = message(&req).env.until.unwrap();
     p.clock.set(until - Duration::seconds(20));
-    // More abandoned intents than the scan's concurrency. Each index
-    // lands, but expiry cancels the wait before a binding is sent.
+    // The index lands, but expiry cancels the wait before a binding is sent.
+    // The refusal leaves a marker, so nothing is left to recover.
+    let name = "doc.tester.request.expired";
+    let index = format!("{name}.intent.0.test-a");
+    let held = cut.hold_create_reply(&index);
+    let mut recorded = h.doc_watch(&index).await.unwrap();
+    let mut expired = req.clone();
+    expired["env"]["id"] = "expired".into();
+    let end = h.clock().now() + Duration::seconds(1);
+    expired["env"]["until"] = hgl_ai_kit::clock::utc_stamp(end).into();
+    let before = p.hub.replies().len();
+    let place = p.give_raw(RUN, &expired).unwrap();
+    recorded.next().await.unwrap().unwrap();
+    p.clock.set(end);
+    let reply = answer(&p, &mut service, &expired, before, place).await;
+    assert_eq!(reply, Reply::refused("late: request expired"));
+    assert!(held.is_closed());
+    let marker = h.doc_get(name).await.unwrap().unwrap().value;
+    assert_eq!(marker, json!({"expired":true}));
+    // More abandoned intents than the scan's concurrency, as testers leave
+    // them that end between the index and the binding.
     for i in 0..18 {
-        let name = format!("doc.tester.request.abandoned-{i}");
-        let index = format!("{name}.intent.0.test-a");
-        let held = cut.hold_create_reply(&index);
-        let mut recorded = h.doc_watch(&index).await.unwrap();
-        let mut abandoned = req.clone();
-        abandoned["env"]["id"] = format!("abandoned-{i}").into();
-        let end = h.clock().now() + Duration::seconds(1);
-        abandoned["env"]["until"] = hgl_ai_kit::clock::utc_stamp(end).into();
-        let before = p.hub.replies().len();
-        let place = p.give_raw(RUN, &abandoned).unwrap();
-        recorded.next().await.unwrap().unwrap();
-        p.clock.set(end);
-        let reply = answer(&p, &mut service, &abandoned, before, place).await;
-        assert_eq!(reply, Reply::refused("late: request expired"));
-        assert!(held.is_closed());
-        assert!(h.doc_get(&name).await.unwrap().is_none());
+        let index = format!("doc.tester.request.abandoned-{i}.intent.0.test-a");
+        h.doc_create(&index, true.into()).await.unwrap();
     }
     req["env"]["id"] = "z-delayed".into();
     let name = "doc.tester.request.z-delayed";
@@ -869,19 +874,68 @@ async fn late_request_without_a_saved_submission_makes_no_run() {
         let req = message(&req);
         p.clock.set(req.env.until.unwrap());
         let name = format!("doc.tester.{prefix}.{}", req.env.id);
+        let mut before = None;
         for marked in [false, true] {
-            if marked {
-                h.doc_create(&name, json!({"expired":true})).await.unwrap();
-            }
             assert_eq!(
                 tester.request(&ctx, &req).await,
                 Reply::refused("late: request expired"),
                 "{prefix} {marked}"
             );
+            // The write of an earlier delivery, still on its way, comes too late.
+            let write = json!({"id":"20261218-181501-123456"});
+            let landed = match before {
+                None => h.doc_create(&name, write).await,
+                Some(revision) => h.doc_update(&name, write, revision).await,
+            };
+            assert!(
+                matches!(landed, Err(hgl_ai_kit::HubError::Conflict { .. })),
+                "{prefix} {marked}"
+            );
+            let marker = h.doc_get(&name).await.unwrap().unwrap();
+            assert_eq!(marker.value, json!({"expired":true}));
+            before = Some(marker.revision);
         }
     }
     let rows = crate::service::records(h.as_ref()).await.unwrap();
     assert!(rows.is_empty(), "{rows:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// The first delivery's write lands after the late one has looked for it.
+#[tokio::test]
+async fn late_request_answers_from_a_binding_that_lands_before_its_marker() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, service) = start(&p, &e, dir.path()).await;
+    w.finish_discovery().await;
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: h.clone(),
+    };
+    let req = message(&custom(&p, &built));
+    let run = crate::plan::request(h.as_ref(), &lane(dir.path()), &req)
+        .await
+        .unwrap();
+    p.clock.set(req.env.until.unwrap());
+    let name = format!("doc.tester.request.{}", req.env.id);
+    let looked = p.hub.gate(&format!("get:{name}"));
+    let landing = async {
+        looked.reached().await;
+        let binding = json!({"id":run["id"],"submission":run});
+        h.doc_create(&name, binding).await.unwrap();
+        looked.open();
+    };
+    let (reply, ()) = tokio::join!(tester.request(&ctx, &req), landing);
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    assert_eq!(reply.value, Some(json!({"id":run["id"]})));
+    w.drained().await;
+    assert_eq!(events(&p, "note.test").len(), 1);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

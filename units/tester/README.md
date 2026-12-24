@@ -95,7 +95,8 @@ is under [Past a stall](#past-a-stall).
 For `run`, `again` and `log`, the request deadline stops both in-flight
 reads and retries. A `run` or `again` whose submission was saved in time
 keeps its answer when it is delivered again after the deadline: the same
-run, and no second one. Without a saved submission it is refused as late.
+run, and no second one. Without a saved submission it is refused as late, and
+an expiry marker then shuts out a write that is still on its way.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost acknowledgement, an empty
 read can race a delayed write. At expiry the tester tries to write an
@@ -143,6 +144,7 @@ is worked out beside the program, so a run that ends at once can lack it.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
+A suite that ends without a start is counted out of `suites_left` too.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
 outcome or stop the program.
@@ -423,7 +425,9 @@ A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
 in cap's profile. Such a test stays out of `tests.toml` and belongs in the
 integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
 A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
-not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
+not write it: the tester passes the directory to cap as `--readable`. A path there that is
+not absolute, or whose directory holds the tester's `root`, is refused: the step is not run,
+with that reason. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
 read it only where cap lets every step read, as below `/usr`.
 Packed runs use a directory per run under the tester root. Task runs

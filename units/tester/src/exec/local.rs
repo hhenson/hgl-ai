@@ -81,7 +81,8 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     let words = shlex::split(script).ok_or_else(invalid)?;
     let directory = |s: &str| {
         !s.is_empty()
-            && !s.starts_with('-')
+            // `cd -` and `cd -P` are no names. A path is joined to where the step is.
+            && (s.contains('/') || !s.starts_with('-'))
             && Path::new(s).components().all(|c| {
                 matches!(
                     c,
@@ -114,6 +115,23 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
     }
     Ok(commands)
 }
+/// The directory of an SDK that a step may read whole. One that holds `work`, a run's
+/// directory below the tester's root, would show the step what other runs keep there.
+fn sdk_directory(configured: Option<&String>, work: &Path) -> std::io::Result<PathBuf> {
+    let refused = |why: &str| Err(std::io::Error::other(why));
+    let Some(dir) = configured.map(Path::new) else {
+        return refused("not configured");
+    };
+    if !dir.is_absolute() {
+        return refused("its path in [tester.sdk] is not absolute");
+    }
+    // cap takes no link, and a host may configure one.
+    let dir = dir.canonicalize()?;
+    if work.starts_with(&dir) {
+        return refused("its path in [tester.sdk] holds the tester's root");
+    }
+    Ok(dir)
+}
 impl Local {
     fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
         let mut roots = vec![PathBuf::from(&ws.src), PathBuf::from(&ws.build)];
@@ -139,10 +157,8 @@ impl Local {
         launch.log_budget = step.log_budget;
         launch.packed = true;
         for name in &step.sdks {
-            // cap takes no link, and a host may configure one.
-            let dir = self.sdk.get(name).map(|dir| Path::new(dir).canonicalize());
-            let dir = dir.unwrap_or_else(|| Err(std::io::Error::other("not configured")));
-            let dir = dir.map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
+            let dir = sdk_directory(self.sdk.get(name), &self.input_root)
+                .map_err(|e| std::io::Error::other(format!("needs sdk:{name}: {e}")))?;
             launch.readable.push(dir);
         }
         launch.readable.extend(self.rustup_home.clone());
@@ -562,7 +578,7 @@ fn only_packed_programs_are_test_commands() {
 
 #[test]
 fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
-    for dir in ["units", "./units", "units/demo", "."] {
+    for dir in ["units", "./units", "units/demo", ".", "-suite/demo", "./-P"] {
         let script = format!("cd {dir} && tests/check");
         assert!(packed_command(&script).is_ok(), "{script}");
     }
@@ -570,8 +586,42 @@ fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
         let script = format!("cd {dir} && tests/check");
         assert!(packed_command(&script).is_err(), "{script}");
     }
+    assert!(packed_command("-suite/tests/check --all").is_ok());
     assert!(packed_command("cd units && check").is_err());
+    assert!(packed_command("cd units && -check").is_err());
     assert!(packed_command("cd units").is_err());
+}
+
+#[test]
+fn an_sdk_is_an_absolute_directory_that_does_not_hold_the_testers_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    let work = at.join("root/logs/run/work");
+    let sdk = at.join("sdk");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir(&sdk).unwrap();
+    let link = |name: &str, to: &Path| {
+        let link = at.join(name);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        link
+    };
+    let of = |path: &Path| sdk_directory(Some(&path.display().to_string()), &work);
+    assert_eq!(of(&sdk).unwrap(), sdk);
+    assert_eq!(of(&link("to-sdk", &sdk)).unwrap(), sdk);
+    // This one exists, wherever the test runs.
+    let e = of(Path::new(".")).unwrap_err().to_string();
+    assert!(e.contains("not absolute"), "{e}");
+    for above in [
+        PathBuf::from("/"),
+        at.clone(),
+        at.join("root"),
+        link("to-root", &at),
+    ] {
+        let e = of(&above).unwrap_err().to_string();
+        assert!(e.contains("holds the tester's root"), "{e}");
+    }
+    assert!(of(&at.join("absent")).is_err());
+    assert!(sdk_directory(None, &work).is_err());
 }
 
 #[test]
