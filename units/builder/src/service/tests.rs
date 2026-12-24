@@ -241,7 +241,8 @@ async fn a_start_goes_on_past_a_build_whose_checkout_it_cannot_free() {
     assert!(worker.kept.has(FIRST));
 }
 
-/// hgl-ai#4518: the kit has no outcome yet, and the same request comes with a new time.
+/// hgl-ai#4518: the kit has no outcome yet, and the same request comes with a new time. The
+/// last time a builder from before `first-asked` had made the build.
 #[tokio::test(start_paused = true)]
 async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
     for way in ["fresh", "without"] {
@@ -263,12 +264,17 @@ async fn an_override_that_is_sent_again_names_the_build_that_it_made() {
         let ov = serde_json::from_value(body.clone()).unwrap();
         let mut ask = message(&body);
         let mut told = Vec::new();
-        for _ in 0..2 {
+        for earlier in [false, false, true] {
+            if earlier {
+                let first = h.doc_get("doc.builder.first-asked.ask").await.unwrap();
+                let first = first.unwrap();
+                h.doc_delete(&first.name, first.revision).await.unwrap();
+            }
             let done = worker.way(h.clone(), &ask, &ov).await.unwrap();
             told.push(done.after.unwrap()["id"].clone());
             ask.env.time += chrono::Duration::hours(1);
         }
-        assert_eq!(told[0], told[1], "{way}");
+        assert!(told.iter().all(|id| *id == told[0]), "{way}: {told:?}");
         assert_eq!(records(h.as_ref()).await.unwrap().len(), 2, "{way}");
         if way == "fresh" {
             let old = get(h.as_ref(), FIRST).await.unwrap().value;

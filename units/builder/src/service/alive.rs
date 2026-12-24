@@ -11,17 +11,29 @@ fn name(host: &str) -> String {
     format!("{SIGNS}{host}")
 }
 
-/// Another builder, which gives a sign of life at `now`, where that of `host` gives none.
-pub(crate) async fn stand_in(h: &dyn Hub, host: &str, now: Time) -> Result<Option<String>> {
+/// Another builder that can act for the one of `host`, whose sign of life no longer holds.
+/// The caller may write no mark, and its own clock says nothing of the hub's time. The hub
+/// had the newest sign, so it is at least that late there.
+pub(crate) async fn stand_in(h: &dyn Hub, host: &str) -> Result<Option<String>> {
+    let mut signs = Vec::new();
+    for name in h.doc_keys(SIGNS).await? {
+        if let Some(of) = name.strip_prefix(SIGNS)
+            && let Some(sign) = h.doc_get(&name).await?
+        {
+            signs.push((sign.created, of.to_owned()));
+        }
+    }
+    signs.sort_unstable();
+    let Some(&(now, _)) = signs.last() else {
+        return Ok(None);
+    };
     if seen(h, host, now).await?.answers {
         return Ok(None);
     }
-    for sign in h.doc_keys(SIGNS).await? {
-        if let Some(other) = sign.strip_prefix(SIGNS)
-            && other != host
-            && seen(h, other, now).await?.answers
-        {
-            return Ok(Some(other.to_owned()));
+    // The newest first: it is the least likely to be gone too.
+    for (_, other) in signs.into_iter().rev() {
+        if other != host && seen(h, &other, now).await?.answers {
+            return Ok(Some(other));
         }
     }
     Ok(None)

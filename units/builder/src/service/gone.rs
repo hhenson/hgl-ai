@@ -65,14 +65,15 @@ impl Worker {
     /// `end` of the build `id` of another builder, which is gone and so cannot do it. An
     /// end that is written is never answered as refused, so this waits for the hub.
     pub(super) async fn end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
-        self.insist(h, id, || self.try_end_of_gone(h, id)).await
+        self.insist(h, id, || Box::pin(self.try_end_of_gone(h, id)))
+            .await
     }
 
     async fn try_end_of_gone(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         loop {
             let d = get(h, id).await?;
             // Written by an earlier try, whose answer was lost. The builder may be back.
-            if !pending(&d.value) && d.value["away"] == d.value["host"] {
+            if unplaced(&d.value) {
                 break;
             }
             // Again before each write: it follows the read of the revision that it is for,
@@ -90,7 +91,19 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.try_publish_ended(h, id).await
+    }
+
+    /// Finish the publication of the build `id`, which has ended without a builder. Any
+    /// builder can.
+    pub(super) async fn publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        self.insist(h, id, || Box::pin(self.try_publish_ended(h, id)))
+            .await
+    }
+
+    async fn try_publish_ended(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         publish(h, &get(h, id).await?.value).await?;
+        self.artifact_ended(h, id).await?;
         get(h, id).await
     }
 

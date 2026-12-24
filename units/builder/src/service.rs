@@ -107,10 +107,17 @@ fn next_id(m: &Message, part: &str) -> String {
 }
 
 /// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
-/// builds. Sent again outside the hub's deduplication, it has a later time.
-async fn as_first_asked(h: &dyn Hub, m: &Message) -> Result<Message> {
+/// builds. Sent again outside the hub's deduplication, it has a later time. `made`: the
+/// build that an earlier delivery made, whose ID has the time.
+async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<Message> {
     let name = format!("doc.builder.first-asked.{}", m.env.id);
     let mut m = m.clone();
+    if let Some(made) = made {
+        crate::build::check_build_id(made)?;
+        let stamp = format!("{}T{}Z", &made[..8], &made[9..15]);
+        m.env.time = hgl_ai_kit::clock::parse_stamp(&stamp).context("bad time of a build ID")?;
+        return Ok(m);
+    }
     let time = json!({"time":utc_stamp(m.env.time)});
     match h.doc_create(&name, time).await {
         Ok(_) => {}
@@ -122,6 +129,27 @@ async fn as_first_asked(h: &dyn Hub, m: &Message) -> Result<Message> {
         Err(e) => return Err(e.into()),
     }
     Ok(m)
+}
+/// The build that an earlier delivery of the `fresh` or `without` `m` of `old` made. A
+/// builder from before `first-asked` left no other trace of the time of its request.
+async fn made_before(h: &dyn Hub, m: &Message, old: &Value, way: &str) -> Result<Option<String>> {
+    if way == "fresh" {
+        let leader = get(h, work(old)).await?.value;
+        let replaced = &leader["replaced"];
+        let own = replaced["override"] == m.env.id.as_str();
+        let by = replaced["by"].as_str().filter(|_| own);
+        return Ok(by.map(str::to_owned));
+    }
+    // The end of the ID does not depend on the time.
+    let id = next_id(m, way);
+    let end = &id[id.len() - 7..];
+    let made = records(h).await?.into_iter().find(|r| {
+        r["without"].is_string()
+            && r["without"] == m.body["value"]
+            && r["asked"] == old["asked"]
+            && r["id"].as_str().is_some_and(|id| id.ends_with(end))
+    });
+    Ok(made.and_then(|r| r["id"].as_str().map(str::to_owned)))
 }
 fn check_unjudged(id: &str, r: &Value) -> Result<()> {
     ensure!(
@@ -1022,7 +1050,10 @@ impl Worker {
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
-        let d = if d.value["host"] == self.lane.cfg.host {
+        let d = if unplaced(&d.value) {
+            // Maybe the end of an earlier delivery, by any builder that stopped after it.
+            self.publish_ended(h, id).await?
+        } else if d.value["host"] == self.lane.cfg.host {
             self.stop(h, id).await?
         } else {
             self.end_of_gone(h, id).await?
@@ -1889,7 +1920,8 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
-                    let m = &as_first_asked(h.as_ref(), m).await?;
+                    let made = made_before(h.as_ref(), m, &d.value, way).await?;
+                    let m = &as_first_asked(h.as_ref(), m, made.as_deref()).await?;
                     change.after = self.again(h.clone(), m, &d.value, way).await?.value;
                     if way == "fresh"
                         && let Some(after) = &mut change.after

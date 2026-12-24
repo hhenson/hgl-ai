@@ -566,7 +566,9 @@ and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
 `override` alone lists the ways. Each takes `--thread ID`, the thread of the owner's
 direction, and `--id ID`, to ask again under the id of a request that got no answer.
-Once a builder has taken that request, the repeat goes to the host that it first named.
+The repeat goes where the first one went. The id that the command makes says where, and
+once a builder has taken a request the kit's record of it does too. With an id of your
+own, and before any builder has taken it, the repeat looks for the host anew.
 A repeated `fresh` or `without` names the same new build: the time of the first request
 is kept in `doc.builder.first-asked.<id>`.
 Build and tree overrides follow the saved owner. Use `--host HOST` for

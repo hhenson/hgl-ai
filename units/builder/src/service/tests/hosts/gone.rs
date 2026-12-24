@@ -392,3 +392,43 @@ async fn an_end_that_is_written_is_not_answered_as_refused() {
     assert_eq!(row["not_run_cause"], "ended", "{row}");
     assert_eq!(not_run_events(&memory, &id).len(), 1);
 }
+
+/// hgl-ai#4518: host-b writes the end of a claim that nobody took, and stops before its
+/// result is out. The hub gives the request again, to host-b or to host-c.
+#[tokio::test(start_paused = true)]
+async fn an_end_that_its_writer_left_is_finished_by_whoever_gets_it_again() {
+    for other in [false, true] {
+        let (memory, _) = fleet();
+        let _a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let peer = live(&b).await;
+        let (event, id, _) = landing();
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        let away = Faulty::at(&b.h, "publish", "evt.builder.not_run", Fault::Away, 1);
+        let stopped = over(&peer, &away, "end", &id).now_or_never();
+        assert!(stopped.is_none());
+        let h = b.h.as_ref();
+        let row = get(h, &id).await.unwrap().value;
+        assert_eq!(
+            (&row["host"], &row["away"], &row["published"]),
+            (&json!(MAC), &json!(LINUX), &Value::Null)
+        );
+        let (next, hub) = if other {
+            let mut cfg = peer.lane.cfg.clone();
+            let like = cfg.peers[LINUX].clone();
+            cfg.peers.insert(MAC.into(), like);
+            cfg.host = "host-c".into();
+            let mut lane = Lane::for_shell(cfg).await.unwrap();
+            lane.exec = peer.lane.exec.clone();
+            lane.arch = peer.lane.arch.clone();
+            let hub: Bus = Arc::new(memory.connect("builder.host-c"));
+            (Worker::new(lane), hub)
+        } else {
+            (live(&b).await, b.h.clone())
+        };
+        let row = over(&next, &hub, "end", &id).await.unwrap().after.unwrap();
+        assert_eq!(row["not_run_cause"], "ended", "{row}");
+        assert_eq!(row["published"], true, "{row}");
+        assert_eq!(not_run_events(&memory, &id).len(), 1);
+    }
+}
