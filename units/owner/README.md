@@ -7,8 +7,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
   `evt.owner.decided.v1`, `req.owner.answer.v1`, `req.owner.find.v1` with its result
   `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
-  `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the controller's and the
-  architect's seat), `doc.state.day.v1` (the lines of the day, for the search) and its own first two events.
+  `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
+  conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search) and its own first two events.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -29,8 +29,16 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 Where the hub is lost between 2 and 4, the reply is `accepted` and the unit goes on at its next
 message, request, health check or start. The health check `inputs` names what is not finished.
 
-- A question's notes go to the seat that asked, a conversation's to the rules' controller or
-  to the controller or architect seat that the owner names.
+- A question's notes go to the seat that asked. A conversation's go to the seat that the owner
+  names (the deputy, the controller, the architect or a designer), else to the deputy, else,
+  where the rules have no section `deputy`, to the controller.
+- `note.said` has its `thread` and `message`, and to the deputy the `model`: the one chosen for
+  that message, or else the one that the conversation was started with. One that is not in
+  `deputy.models` is refused. Where the thread's row has gone from the menu since, the note names
+  none and the menu's default answers.
+- In a thread of the deputy's no other seat is heard (`may_speak`, `src/store.rs`). It is known by
+  its role, and its notes go to the name that the rules give it now. So a new name keeps the open
+  threads; their record still shows the one that they were opened with.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
@@ -48,6 +56,8 @@ message, request, health check or start. The health check `inputs` names what is
   it does not hold. Their line is `by: operator` where it is relayed. A decision with no issue
   of its own has the thread's. One that is replaced says so in its own thread, and is not
   replaced twice.
+- **`links`, `unknown`, `asks_back`, `thread_only`,** on a seat's message, as the seat gave them,
+  and `model` from the envelope.
 - **`changes`:** each `evt.rules.changed` that names the thread, `by: command`.
 
 `decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
@@ -179,13 +189,13 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole; of a thread of v2 the digest of what came in |
+| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, and the question whole; of a thread of v2 the digest of what came in |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
-| `doc.owner.note.<note>` | The thread and the message that a note carries |
+| `doc.owner.note.<note>` | The thread and the message that a note carries, and the model chosen |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
 seat gave them (hgl-ai#3859). None is required. An `outcome` from before the owner has spoken
@@ -239,7 +249,7 @@ shows the values in force.
 | `messages_kept` | 50 | 1 to 500 | The newest messages in a record |
 | `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
 | `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
-| `text_kib` | 16 | 1 to 64 | One text in a record |
+| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Answer, Choice, Decision, DecisionRef, Fate, Message, OPERATOR, OWNER, Priority, QOption,
+    Answer, Choice, Decision, DecisionRef, Fate, Link, Message, OPERATOR, OWNER, Priority, QOption,
     Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
     decision_line, issue_ref, quote_date, valid_label,
 };
@@ -77,6 +77,19 @@ pub enum Body {
         /// It says what came of the owner's answer.
         #[serde(default)]
         outcome: bool,
+        /// The records that it rests on, or what stands in their place.
+        #[serde(default)]
+        links: Vec<Link>,
+        #[serde(default)]
+        unknown: bool,
+        #[serde(default)]
+        asks_back: bool,
+        /// The owner gets no word of it outside the thread.
+        #[serde(default)]
+        thread_only: bool,
+        /// Never read from a body: the envelope says which model said it.
+        #[serde(skip)]
+        model: Option<String>,
     },
     Withdraw {
         #[serde(default)]
@@ -93,6 +106,9 @@ pub enum Body {
     },
     OwnerMessage {
         body: String,
+        /// The model for this message alone.
+        #[serde(default)]
+        model: Option<String>,
     },
     Start {
         /// The seat to talk to, which the unit takes from the rules.
@@ -102,6 +118,9 @@ pub enum Body {
         #[serde(default)]
         issue: Option<String>,
         body: String,
+        /// The model for the thread.
+        #[serde(default)]
+        model: Option<String>,
     },
     Close,
     /// A decision of the owner in one line.
@@ -157,6 +176,14 @@ impl Body {
         match self {
             Body::Answer { .. } | Body::Decide { .. } => Some(decision_id(id)),
             Body::Correct { decision, .. } | Body::Strike { decision } => Some(decision.clone()),
+            _ => None,
+        }
+    }
+
+    /// The model that the owner chose with these words.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Body::OwnerMessage { model, .. } | Body::Start { model, .. } => model.as_deref(),
             _ => None,
         }
     }
@@ -340,6 +367,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             links: Vec::new(),
             unknown: false,
             asks_back: false,
+            thread_only: false,
             model: None,
             left_out: false,
         }
@@ -397,7 +425,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             }
             (
                 Body::Start {
-                    title, issue, body, ..
+                    title,
+                    issue,
+                    body,
+                    model,
+                    ..
                 },
                 _,
             ) => {
@@ -410,6 +442,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 }
                 Ok(Thread {
                     messages: vec![message(body.clone())],
+                    model: model.clone(),
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
@@ -440,12 +473,25 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         Body::Ask(_) | Body::Start { .. } => {
             return Err(refuse(format!("thread {} exists", ev.thread)));
         }
-        Body::Message { text, outcome } => {
+        Body::Message {
+            text,
+            outcome,
+            links,
+            unknown,
+            asks_back,
+            thread_only,
+            model,
+        } => {
             if text.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
             t.messages.push(Message {
                 outcome: *outcome && t.owner_spoke(),
+                links: links.clone(),
+                unknown: *unknown,
+                asks_back: *asks_back,
+                thread_only: *thread_only,
+                model: model.clone(),
                 ..message(text.clone())
             });
         }
@@ -531,7 +577,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.answer = Some(a);
             t.messages.push(message(format!("Answer: {said}")));
         }
-        Body::OwnerMessage { body } => {
+        Body::OwnerMessage { body, .. } => {
             // Its seat is the operator's, which no bridge serves: a note would wait for ever.
             if let Some(day) = &t.day {
                 return Err(refuse(format!(
@@ -672,7 +718,7 @@ pub fn note_text(
             clipped(t.question.trim(), quote),
             t.id,
         )),
-        Body::OwnerMessage { body } => Some(format!(
+        Body::OwnerMessage { body, .. } => Some(format!(
             "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai ask reply {}`. \
              {cite}",
             t.id,
@@ -770,6 +816,7 @@ mod tests {
             title: "Release timing".into(),
             issue: None,
             body: "Can we tag this week?".into(),
+            model: None,
         }
     }
 
@@ -823,6 +870,11 @@ mod tests {
         let text = || Body::Message {
             text: "hi".into(),
             outcome: false,
+            links: vec![],
+            unknown: false,
+            asks_back: false,
+            thread_only: false,
+            model: None,
         };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
         let closed = || Body::Closed { reason: "r".into() };
@@ -869,6 +921,11 @@ mod tests {
             Body::Message {
                 text: "Thursday, after #980 lands.".into(),
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             },
         );
         reply.thread = C.into();
@@ -876,6 +933,7 @@ mod tests {
         assert_eq!((t.messages.len(), t.seq), (2, 6));
         let good = Body::OwnerMessage {
             body: "Good.".into(),
+            model: None,
         };
         let more = owner(C, "r-2", good);
         let t = fold(Some(&t), &more, "").unwrap();
@@ -947,6 +1005,11 @@ mod tests {
             let body = Body::Message {
                 text,
                 outcome: false,
+                links: vec![],
+                unknown: false,
+                asks_back: false,
+                thread_only: false,
+                model: None,
             };
             let ev = agent(&format!("m-{i}"), 2 + i, body);
             fold(Some(t), &ev, "").unwrap()

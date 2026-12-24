@@ -74,8 +74,13 @@ async fn seed(hub: &dyn Hub) {
         ("q-39480001", "question"),
     ];
     for (id, kind) in threads {
+        // The deputy's examples are of its own thread.
+        let seat = match id {
+            "c-39470001" => "deputy",
+            _ => "seat-a",
+        };
         let mut record = json!({
-            "id": id, "kind": kind, "title": "Of an example", "state": "open", "seat": "seat-a",
+            "id": id, "kind": kind, "title": "Of an example", "state": "open", "seat": seat,
             "created_at": "20261127T100000Z", "updated_at": "20261127T100000Z", "seq": 0,
         });
         let decision = |id: &str| {
@@ -103,9 +108,8 @@ async fn seed(hub: &dyn Hub) {
                 "q-39480001" => format!("import:{id}"),
                 _ => format!("opened-{id}"),
             },
-            seat: Seat::Control {
-                name: "seat-a".into(),
-            },
+            seat: Seat::Control { name: seat.into() },
+            deputy: seat == "deputy",
             about: None,
             ask: None,
             import: None,
@@ -123,7 +127,11 @@ async fn seed(hub: &dyn Hub) {
 async fn play(dir: &OwnedDir) {
     let prepare = |player: &mut Player| {
         let rules = json!({ "seat": [{ "name": "seat-ctl", "role": "controller",
-            "account": "claude-a", "model": "model-b" }] });
+            "account": "claude-a", "model": "model-b" }],
+            // The examples of the owner's words choose of this menu.
+            "deputy": { "host": "host-a", "default": "quick", "models": {
+                "quick": { "model": "model-a", "accounts": ["claude-a"] },
+                "deep": { "model": "model-b", "accounts": ["claude-a"] } } } });
         player.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules);
     };
     let start = |hub: Arc<dyn Hub>| async move {

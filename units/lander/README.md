@@ -219,11 +219,14 @@ hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT
 
 - `EVENT` is the ID of the `evt.forge.pr` that the lander stands at. The lander tries once
   more to record it, and sets it aside only if that fails.
-- **Refused** if the merge is recorded now, if the lander stands at another event or the
-  event is of another pull request, if the forge or the hub could not be read, which passes
-  by itself, and if the merge is the lander's own push that is not settled:
-  [`drop --attempt`](#an-attempt-that-holds-up-the-others) is for that. For the last two the
-  health check names no `skip-merge`.
+- It is for good, so only a fault of the merge itself is a reason: it or its commit is not on
+  `main`, another event has its ID, it has no parent, or its record would not be valid.
+- **Refused** if the merge is recorded now, and if the lander stands at another event or the
+  event is of another pull request.
+- **Refused**, and not named by the health check, for any other fault: the forge or the hub
+  cannot be read, a right on the hub is missing, or git fails on the lander's host. Mend that,
+  and the merge is recorded. So too for the lander's own push that is not settled:
+  [`drop --attempt`](#an-attempt-that-holds-up-the-others) is for that.
 - It states no landing. The task of that pull request does not end by it, and deploy is told
   of no unit.
 - `doc.lander.skipped.<repo>` keeps the event by its ID, so it stays aside where EVT is made

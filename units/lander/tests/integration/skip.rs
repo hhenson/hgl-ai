@@ -4,6 +4,7 @@ use super::follow::{merged, recorded, told};
 use super::renew::{left_open, record, refusal, renew};
 use super::repository::with_text;
 use super::*;
+use sha2::{Digest, Sha256};
 
 const SKIPPED: &str = "doc.lander.skipped.demo";
 const COMMAND: &str = "hgl-ai land override skip-merge demo#36 pr-36 --reason TEXT";
@@ -146,7 +147,7 @@ async fn a_forge_that_cannot_be_read_sets_no_merge_aside() -> Result<()> {
         let shown = shown(&fleet, &idle, "main is absent").await?;
         assert!(!shown.contains("skip-merge"), "{shown}");
         let reason = refusal(skip(&fleet, "skip-1", 36, "pr-36").await?);
-        assert!(reason.contains("passes by itself"), "{reason}");
+        assert!(reason.contains("no fault of the merge"), "{reason}");
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
@@ -155,6 +156,121 @@ async fn a_forge_that_cannot_be_read_sets_no_merge_aside() -> Result<()> {
         ended = lander.work() => panic!("{ended:?}"),
     }
     assert!(!kept(&hub));
+    running.stop().await?;
+    Ok(())
+}
+
+/// Git fetches and walks the history, and fails where it reads a commit's text or a diff.
+struct Broken(Played);
+
+#[async_trait]
+impl Site for Broken {
+    async fn remotes(
+        &self,
+        repo: &str,
+        s: &Settings,
+        held: Option<&Remotes>,
+    ) -> Result<Option<Remotes>> {
+        let new = self.0.remotes(repo, s, held).await?;
+        if let Some(new) = &new {
+            let args = ["config", "diff.algorithm", "none-such"];
+            new.ws.run_checked(&args, None, None).await?;
+        }
+        Ok(new)
+    }
+}
+
+/// A local command that fails is a fault of the lander's host. The merge is on `main`, and
+/// is recorded once the fault is gone.
+#[tokio::test]
+async fn a_git_that_fails_sets_no_good_merge_aside() -> Result<()> {
+    for followed in [false, true] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        if followed {
+            follow(&fleet)?;
+        }
+        let s = fleet.rig.staged.clone();
+        let merge = merged(&fleet, &s.main, &s.head).await?;
+        told(&fleet, "pr-36", 36, &s.head, &merge).await?;
+        let r = &fleet.rig.remote;
+        let site = Broken(Played(r.forge.clone(), r.mirror.clone()));
+        let (lander, running) = fleet.start(Box::new(site)).await?;
+        let act = async {
+            let why = if followed {
+                "git diff failed"
+            } else {
+                "git show failed"
+            };
+            let shown = shown(&fleet, &idle, why).await?;
+            assert!(!shown.contains("skip-merge"), "{shown}");
+            let reason = refusal(skip(&fleet, "skip-1", 36, "pr-36").await?);
+            assert!(reason.contains("no fault of the merge"), "{reason}");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        assert!(!kept(&hub) && recorded(&hub).is_empty());
+        running.stop().await?;
+        drop(lander);
+        fleet.clock.advance(seconds(600));
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        until(&lander, &hub, |hub| !recorded(hub).is_empty()).await;
+        assert_eq!(recorded(&hub), [36]);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Another sender holds the ID of the landed event. The event stays aside when the
+/// repository, followed until then, is served and read from the start of EVT.
+#[tokio::test]
+async fn a_merge_whose_id_is_taken_stays_aside_once_the_repository_is_served() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    follow(&fleet)?;
+    let (ws, s) = (&fleet.rig.primary, fleet.rig.staged.clone());
+    let first = merged(&fleet, &s.main, &s.head).await?;
+    let pr = 36;
+    let digest = format!("{:x}", Sha256::digest(format!("demo\0{pr}\0{first}")));
+    let taken = Draft::new("evt.forge.comment", json!({})).id(format!("merged-{}", &digest[..24]));
+    fleet.hub("forge").publish(taken).await?;
+    told(&fleet, "pr-36", pr, &s.head, &first).await?;
+    let head = with_text(ws, &first, "docs/b", "3\n").await?;
+    let second = merged(&fleet, &first, &head).await?;
+    told(&fleet, "pr-35", 35, &head, &second).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        let shown = shown(&fleet, &idle, COMMAND).await?;
+        assert!(shown.contains("conflicting event"), "{shown}");
+        let reply = skip(&fleet, "skip-1", 36, "pr-36").await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        hub.until(|hub| !recorded(hub).is_empty()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(recorded(&hub), [35]);
+    let aside = record(&hub, "skip-1")["set_aside"][0].to_string();
+    assert!(aside.contains("conflicting event"), "{aside}");
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+
+    let units = "[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
+    Fleet::rows(fleet.dir.path(), units)?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    // The place after the later merge, which is behind the one that was set aside.
+    let passed = |hub: &MemoryHub| {
+        let mut writes = hub.writes().into_iter();
+        writes.any(|w| w.name == "doc.lander.byhand.demo" && w.value["mains"][0] == second)
+    };
+    until(&lander, &hub, passed).await;
+    assert_eq!(recorded(&hub), [35]);
     running.stop().await?;
     Ok(())
 }

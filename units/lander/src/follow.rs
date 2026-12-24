@@ -6,7 +6,7 @@ use crate::{
     attempt::{self, Land},
     git::{GitWorkspace, full_head},
     journal::{GateUnit, landed_id},
-    landing::{MAIN, Remotes, Unread},
+    landing::{MAIN, Remotes},
     overrides::SKIP_MERGE,
     plan, queue,
     redact::redact,
@@ -14,7 +14,7 @@ use crate::{
     standing::{LINE, way_past},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Draft, EventStep, Hub, HubError, Message, Place, Revision, Time, hub};
+use hgl_ai_kit::{Draft, EventStep, Hub, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -145,13 +145,16 @@ impl std::fmt::Display for Unsettled {
     }
 }
 
-/// Whether the reason passes by itself: the forge or the hub did not answer.
-fn passes(e: &anyhow::Error) -> bool {
-    let hub = matches!(
-        e.downcast_ref(),
-        Some(HubError::Unreachable { .. } | HubError::NoRoute(_))
-    );
-    hub || e.is::<Unread>()
+/// The merge itself cannot be recorded, as the forge, git and the hub show it. Only this is
+/// a reason to set its event aside, for that is for good. Any other error is taken for a
+/// fault of the lander or of what it reads: a right on the hub, a full disk, the network.
+#[derive(Debug)]
+struct Unrecordable(String);
+
+impl std::fmt::Display for Unrecordable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Why the merges wait at this event, with the way past it where `skip-merge` is one.
@@ -159,7 +162,7 @@ fn waits(m: &Message, repo: &str, e: anyhow::Error) -> anyhow::Error {
     let Some(pr) = m.env.about.as_ref().and_then(|a| a.pr) else {
         return e;
     };
-    if passes(&e) || e.is::<Unsettled>() {
+    if !e.is::<Unrecordable>() {
         return e;
     }
     let id = &m.env.id;
@@ -215,10 +218,11 @@ pub(crate) async fn skip(
         !why.is::<Unsettled>(),
         "the merge of #{of} is a push of this lander that is not settled: set that attempt aside"
     );
-    if passes(&why) || remotes.ws.was_cut() {
+    if !why.is::<Unrecordable>() {
         tracing::warn!(repo, pr, why = %redact(&format!("{why:#}")), "merge not checked");
         anyhow::bail!(
-            "the forge or the hub could not be read, which passes by itself: nothing is set aside"
+            "the merge of #{of} could not be checked, which is no fault of the merge: nothing is \
+             set aside, and the health check landing has the reason"
         );
     }
     let skip = Skip {
@@ -420,14 +424,19 @@ async fn record(
     }
     let ws = &remotes.ws;
     let now = ws.fetch_ref_history(&remotes.forge, MAIN, "refs/hgl/main");
-    let now = now.await.context(Unread)?;
-    let now = now.context("main is absent").context(Unread)?;
+    let now = now.await?.context("main is absent")?;
     ensure!(
         ws.is_ancestor(main, &now).await?,
-        "the merge of #{pr} is not on main: {main}"
+        Unrecordable(format!("the merge of #{pr} is not on main: {main}"))
     );
     let lands = match by {
-        By::Owner => remotes.made(merge).await?,
+        By::Owner => {
+            ensure!(
+                ws.commit_exists(merge).await?,
+                Unrecordable(format!("the merge commit of #{pr} is not on main: {merge}"))
+            );
+            remotes.made(merge).await?
+        }
         By::Followed => Vec::new(),
     };
     if let Some(land) = lands.first() {
@@ -535,7 +544,7 @@ async fn state(hub: &dyn Hub, m: &Message, id: String, body: Value) -> Result<()
     let merge = merge.context("missing merge")?.to_owned();
     ensure!(
         schema::accepts("evt.lander.landed.v1", &body),
-        "invalid landed event"
+        Unrecordable("invalid landed event".into())
     );
     let event = Draft::new(LANDED, body)
         .id(id.clone())
@@ -610,7 +619,7 @@ async fn stated(hub: &dyn Hub, id: &str, merge: &str) -> Result<bool> {
         m.env.sender == "lander"
             && m.env.kind == LANDED
             && m.body["merge"]["merge_commit"] == merge,
-        "conflicting event {id}"
+        Unrecordable(format!("conflicting event {id}"))
     );
     Ok(true)
 }
@@ -639,7 +648,8 @@ async fn before(
     mains: &[String],
 ) -> Result<(String, bool)> {
     let parents = ws.parents_of(main).await?;
-    let first = parents.first().context("the merge has no parent")?;
+    let first = parents.first();
+    let first = first.with_context(|| Unrecordable("the merge has no parent".into()))?;
     if parents[1..].iter().any(|p| p == head) {
         return Ok((first.clone(), true));
     }
@@ -678,6 +688,41 @@ async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::HubError;
+
+    /// A skip is for good, so no fault of the lander or of its surroundings offers it.
+    #[test]
+    fn only_a_fault_of_the_merge_names_the_way_past_it() {
+        let example =
+            include_bytes!("../../../contracts/forge/evt.forge.pr.v1.examples/ok/merged.json");
+        let m = Message::decode(example, Place::new(hub::EVENTS, 1)).unwrap();
+        let said = |e| waits(&m, "hgl-ai", e).to_string();
+        let command = format!(
+            "hgl-ai land override skip-merge hgl-ai#2412 {} --reason TEXT",
+            m.env.id
+        );
+        let shown = said(anyhow::Error::msg(Unrecordable("not on main".into())));
+        assert!(shown.starts_with("not on main"), "{shown}");
+        assert!(shown.ends_with(&command), "{shown}");
+        let denied = HubError::Denied {
+            subject: LANDED.into(),
+            who: "lander".into(),
+        };
+        let unreachable = HubError::Unreachable {
+            url: "x".into(),
+            reason: "y".into(),
+        };
+        for e in [
+            denied.into(),
+            unreachable.into(),
+            HubError::Invalid("no".into()).into(),
+            anyhow::anyhow!("git diff failed"),
+            anyhow::Error::msg(Unsettled("an own push".into())),
+        ] {
+            let why = format!("{e:#}");
+            assert_eq!(said(e), why);
+        }
+    }
 
     #[test]
     fn only_the_line_of_the_repository_itself_makes_it_followed() {
