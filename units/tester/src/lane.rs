@@ -21,12 +21,12 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(crate) mod cleanup;
 mod followed;
-use followed::Followed;
+use followed::{Followed, InForce};
 
 #[derive(Deserialize)]
 pub struct Settings {
@@ -359,13 +359,17 @@ impl Lane {
     pub(crate) fn roots(&self) -> Vec<&Path> {
         self.roots.iter().map(PathBuf::as_path).collect()
     }
+    /// The settings in force, read again.
+    fn in_force_now(&self) -> MutexGuard<'_, InForce> {
+        self.followed.read()
+    }
     /// The figures in force now.
     pub fn figures(&self) -> Figures {
-        self.followed.read().figures.clone()
+        self.in_force_now().figures.clone()
     }
     /// The figures in force, for those who ask the running service.
     pub fn figures_check(&self) -> hgl_ai_kit::Check {
-        let now = self.followed.read();
+        let now = self.in_force_now();
         match now.refused {
             None => hgl_ai_kit::Check::ok("figures", now.to_string()),
             Some(_) => hgl_ai_kit::Check::warn(
@@ -398,7 +402,7 @@ impl Lane {
     }
     /// The step figures in force by name, and the bytes of the pool, if there is one.
     pub(crate) fn step_figures(&self) -> (Value, Option<u64>) {
-        let rules = self.followed.read().rules;
+        let rules = self.in_force_now().rules;
         let pool = self.admission.as_ref().map(|_| rules.total);
         (rules.report(), pool)
     }
