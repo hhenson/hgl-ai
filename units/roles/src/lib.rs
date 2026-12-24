@@ -4,8 +4,10 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 mod ask;
+mod bare;
 mod child;
 mod close;
+mod distil;
 mod endpoint;
 mod escalate;
 mod git;
@@ -276,7 +278,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         };
         if words == ["roles", "turn"] || words == ["turn"] {
             let request = ctx.request.as_ref().context("missing request")?;
-            // A closing note never reaches a model's turn.
+            // A worker's closing note never reaches a model's turn.
             let closing = close::is_closing(request)
                 .then(|| close::Closing::parse(request))
                 .transpose()?;

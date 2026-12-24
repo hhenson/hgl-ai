@@ -3,7 +3,8 @@
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or the controller's for one escalation, or the triage seat's for one pass
-over a repository's issues. The bridge supplies the binding, deliveries and
+over a repository's issues, or the last turn of any of the first three control
+seats on a task. The bridge supplies the binding, deliveries and
 task context. It publishes the returned messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
@@ -107,6 +108,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
 | escalation | false | null | `new` or `resume` |
+| last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -329,8 +331,9 @@ back unchanged. The bridge checks the role again.
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
-sign-off, a designer's contract read, a controller's escalation and a triage
-pass, which has the relay without the flag.
+sign-off, a designer's contract read, a controller's escalation, the last turn
+of each of them on a task, and a triage pass, which has the relay without the
+flag.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -587,8 +590,8 @@ last turn. The note comes alone, names the task by repository and issue
 (a landing's PR number is its own) and the coordinator as sender. It names
 its recipient once: a legacy seat name in `to`, or `to_parts` naming
 this worker by kind, role, repository and issue. Parts a reader does not
-know are ignored (V5). A
-control seat, another task or recipient, or another sender is refused,
+know are ignored (V5).
+Another task or recipient, or another sender is refused,
 as is a handoff record that a turn would refuse. The turn runs no model
 or seat adaptor and starts no checkout. Implementors, reviewers and pin
 workers close from the task's tree, a debugger and a test writer from
@@ -613,6 +616,42 @@ failed close returns them too, since a builder or tester may remove the
 place later and no worker turn follow (workflow 5). Only a busy turn,
 which comes again, returns none. The bridge publishes once, forgets and
 clears (#2489).
+
+### A control seat's last turn
+
+The same note at an architect, a designer or a controller is for a topic whose
+role distils (#3424, workflow 13): the bridge clears any other without a turn.
+The run is as an escalation's, without tree or checkout, in the topic's session.
+The model proposes at most ten lines for its role's layer, or none, as JSON in
+its last words (`skills/distil.md`). `note send` and `ask` are refused.
+
+The role reads the layer's place from `context.layers` of the rules, and
+opens the task there with one `req.forge.write`. Both go through the bridge's
+relay, so the turn needs `--prepared-v1`. Nothing is pushed.
+
+| Case | Outcome | Model |
+| --- | --- | --- |
+| no place for the role's layer, or the task was itself opened by such a turn | `clean`, the reason in `summary` | none |
+| no line proposed | `clean` | ran |
+| the task is open | `clean`, its number in `summary` | ran |
+| the answer cannot be read, or its proposal is too long for `summary` | `clean` with `why` | ran |
+| the task is not known to be open: no answer, or a refusal, which can also mean "not confirmed yet" | `busy`, the proposal in `summary`; the bridge runs the close again, which sends the same write | none in the later run |
+| the same after ten tries, and the forge's search does not have the task | `clean` with `why`, the proposal in `summary` | none |
+| the rules or the task's thread cannot be read | `prep-failed`; after ten tries `clean`, the reason in `summary` | none |
+| the run fails before it has a session | `failed`; after ten tries `clean`, the reason in `summary` | none after ten tries |
+
+`closing-NOTE.json` in the role's state directory has the tries, the write and
+how the close ended, for a bridge that runs it again. A close removes those that
+are 30 days old. The write's `key` is a digest of the note and the seat alone.
+The forge binds a key to one text and one sender. So a run on another host, where
+the file is not, makes no second task: its write is refused, and at the last try
+the role searches for the first one: the one issue there with the title of such a
+task whose own text has the note's line. The search leaves out private
+repositories. A run that finds ten tries spent only searches.
+
+The run may read and look up only, a controller's too: no rule, hold or retry. A
+task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The
+prompt does not have the layer's text: no session loads the layers yet.
 
 ## Source
 

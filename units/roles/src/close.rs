@@ -26,15 +26,17 @@ pub struct Closing {
     unpaid: bool,
 }
 
-/// Whether the request carries a closing note. Such a request is this
-/// module's alone: a closing note never reaches a model's turn.
+/// Whether the request carries a closing note for a worker. Such a request is
+/// this module's alone: it never reaches a model's turn. A control seat's is
+/// [`crate::distil`]'s.
 pub fn is_closing(v: &Value) -> bool {
-    v["notes"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|i| closing_kind(&i["note"])))
+    v["seat"]["kind"] != "control"
+        && v["notes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|i| closing_kind(&i["note"])))
 }
 
-fn closing_kind(note: &Value) -> bool {
+pub(crate) fn closing_kind(note: &Value) -> bool {
     note["env"]["kind"]
         .as_str()
         .is_some_and(|k| CLOSING.contains(&k))
