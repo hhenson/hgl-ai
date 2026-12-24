@@ -68,6 +68,14 @@ on each process, which can refuse a program that a scope would run. Pass
 `--no-address-limit` for a program that reserves far more than it uses. The
 outer scope still holds the whole tree.
 
+The filter closes named sockets only. In every profile that has loopback or the
+network, so all but `source`, a run reaches any TCP service it can connect to, not
+only its own. What that service starts is outside the sandbox and the cap. That is
+accepted (hgl-ai#3894) and left to the operator: run no service on such a host that
+starts what a client names. The builder's rule is the case of a compiler cache server
+([Compiler cache](../builder/README.md#compiler-cache)). On macOS the profiles'
+port rules, below, still hold.
+
 `--sockets DIR` gives a sandboxed run on Linux named Unix sockets below that one
 directory, which must be a writable one or inside one (hgl-ai#3463). Without the flag
 nothing above changes. A filter cannot read an address, so it hands `bind`, `connect`
