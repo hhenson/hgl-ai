@@ -4,11 +4,39 @@
 use serde_json::Value;
 
 use hgl_ai_kit::adaptor::turn::{Parsed, is_network, is_quota, is_rate_limit, str_at};
+
 #[derive(Debug, Default)]
 pub struct Parser {
     p: Parsed,
     quota_hint: bool,
     rate_limit_hint: bool,
+    /// The last structured error is the provider's content refusal.
+    content_refusal: bool,
+}
+
+/// Whether a structured error is the provider's refusal of the content: by its code where
+/// the stream gives one, else by its wording. codex-cli gives only the message today.
+/// `invalid_prompt` also stands for malformed requests, so there the wording decides.
+fn is_content_refusal(code: Option<&str>, msg: &str) -> bool {
+    const CODES: [&str; 4] = [
+        "cyber_policy",
+        "bio_policy",
+        "misalignment_policy_violation",
+        "content_policy_violation",
+    ];
+    const PATTERNS: [&str; 3] = [
+        // "This content was flagged for possible cybersecurity risk", or biological risk.
+        "flagged for possible",
+        "flagged as potentially violating",
+        "blocked due to a misalignment policy violation",
+    ];
+    match code {
+        Some(code) if code != "invalid_prompt" => CODES.contains(&code),
+        _ => {
+            let t = msg.to_lowercase();
+            PATTERNS.iter().any(|p| t.contains(p))
+        }
+    }
 }
 
 impl Parser {
@@ -72,16 +100,18 @@ impl Parser {
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("turn failed");
-                self.error(msg);
+                let code = v.pointer("/error/code").and_then(Value::as_str);
+                self.error(code, msg);
             }
             Some("error") => {
                 let msg = str_at(v, "message").unwrap_or("error");
-                self.error(msg);
+                self.error(str_at(v, "code"), msg);
             }
             _ => {}
         }
     }
-    fn error(&mut self, msg: &str) {
+    fn error(&mut self, code: Option<&str>, msg: &str) {
+        self.content_refusal = is_content_refusal(code, msg) && !is_quota(msg);
         if is_quota(msg) {
             self.quota_hint = true;
         }
@@ -97,15 +127,19 @@ impl Parser {
     /// known from the runtime's error protocol.
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
         let success = exited_ok && self.p.result_ok == Some(true);
-        if !success {
+        if !success && self.content_refusal && self.p.result_ok == Some(false) {
+            // The provider refused the content, before or after work. That is the turn's
+            // cause: a limit or network error that it got past earlier is not.
+            self.p.refused = true;
+        } else if !success {
             // A network error is a passing cause a written rule may retry; it is read
             // from the structured error and the CLI's own last lines only (hgl-ai#1023).
             self.p.network =
                 is_network(self.p.error.as_deref().unwrap_or("")) || is_network(stderr_tail);
             self.p.quota = self.quota_hint;
             self.p.rate_limit = self.rate_limit_hint;
-            // A structured rejection before work began. A stream that
-            // failed after reporting work is not a vendor refusal.
+            // Any other structured rejection is a refusal only before work began. A
+            // stream that failed after reporting work is a crash.
             self.p.refused = !self.p.activity
                 && self.p.result_ok == Some(false)
                 && !self.p.quota
@@ -126,6 +160,7 @@ mod tests {
     const CODEX_OK: &str = include_str!("../../fixtures/codex-ok.jsonl");
     const CODEX_QUOTA: &str = include_str!("../../fixtures/codex-quota.synthetic.jsonl");
     const CODEX_CRASH: &str = include_str!("../../fixtures/codex-crash.synthetic.jsonl");
+    const CODEX_REFUSAL: &str = include_str!("../../fixtures/codex-refusal.synthetic.jsonl");
 
     fn parse(text: &str, exited_ok: bool, stderr: &str) -> Parsed {
         let mut p = Parser::new();
@@ -189,6 +224,71 @@ mod tests {
         assert!(!p.quota, "{p:?}");
         assert!(p.error.is_some());
         assert!(p.activity && !p.refused, "{p:?}");
+    }
+
+    #[test]
+    fn a_content_refusal_after_work_is_refused_with_its_message() {
+        let p = parse(CODEX_REFUSAL, false, "");
+        assert!(p.activity && p.refused, "{p:?}");
+        assert!(!p.success(false) && !p.quota && !p.rate_limit && !p.network);
+        assert_eq!(
+            p.error.as_deref(),
+            Some("This content was flagged for possible cybersecurity risk.")
+        );
+    }
+
+    /// A turn that did work and then failed with this `error`.
+    fn failed_after_work(error: Value) -> Parsed {
+        let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"x"}}"#;
+        let failed = serde_json::json!({"type": "turn.failed", "error": error});
+        parse(&format!("{item}\n{failed}"), false, "")
+    }
+
+    #[test]
+    fn the_providers_code_decides_before_the_wording() {
+        let flagged = "This content was flagged for possible biological risk.";
+        for (code, message, refused) in [
+            ("cyber_policy", "Request declined.", true),
+            ("server_error", flagged, false),
+            ("invalid_prompt", flagged, true),
+            ("invalid_prompt", "Invalid request.", false),
+        ] {
+            let p = failed_after_work(serde_json::json!({"code": code, "message": message}));
+            assert_eq!(p.refused, refused, "{code}: {p:?}");
+            assert_eq!(p.error.as_deref(), Some(message));
+        }
+    }
+
+    #[test]
+    fn other_failures_after_work_are_not_refused() {
+        for message in ["model unavailable", "stream disconnected before completion"] {
+            let p = failed_after_work(serde_json::json!({"message": message}));
+            assert!(!p.refused && !p.quota, "{p:?}");
+        }
+        let p = failed_after_work(serde_json::json!({"message": "You've hit your usage limit."}));
+        assert!(p.quota && !p.refused, "{p:?}");
+        // The refusal's words in the work itself say nothing about the turn.
+        let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"This content was flagged for possible cybersecurity risk"}}"#;
+        let failed = r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#;
+        assert!(!parse(&format!("{item}\n{failed}"), false, "").refused);
+    }
+
+    #[test]
+    fn only_the_last_error_of_a_failed_turn_makes_a_content_refusal() {
+        let limited = r#"{"type":"error","message":"too many requests"}"#;
+        let p = parse(
+            &format!("{limited}\n{CODEX_REFUSAL}"),
+            false,
+            "connection reset",
+        );
+        assert!(
+            p.refused && !p.quota && !p.rate_limit && !p.network,
+            "{p:?}"
+        );
+        let refusal = r#"{"type":"error","message":"This content was flagged for possible cybersecurity risk."}"#;
+        assert!(!parse(&format!("{refusal}\n{CODEX_CRASH}"), false, "").refused);
+        assert!(!parse(&format!("{refusal}\n{CODEX_OK}"), true, "").refused);
+        assert!(!parse(refusal, false, "").refused, "no turn.failed");
     }
 
     #[test]

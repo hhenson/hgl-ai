@@ -37,6 +37,10 @@ account's apps, mail among them, `--disable plugins` those of plugins, and
 trust without which a checkout's `.codex/config.toml` is not read. No role's profile can
 name a server yet. The stand-in refuses a run without the three.
 
+A result is `refused`, with the provider's message in `error`, where the provider refused
+the content, also after work (#3278), or rejected the turn before any work. Another failure
+after work is a crash.
+
 Each binding keeps its own dated rollouts, session tag and captures.
 
 ## The transcript of an ended task

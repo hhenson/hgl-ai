@@ -125,6 +125,10 @@ case "$prompt" in
   hang) exec cat "$CODEX_HOME/block" ;;
   quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
   refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
+  flagged)
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"some work"}}'
+    echo '{"type":"turn.failed","error":{"message":"This content was flagged for possible cybersecurity risk."}}'
+    exit 1 ;;
   crash) exit 139 ;;
   *tool*) echo '{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","exit_code":0}}' ;;
 esac
