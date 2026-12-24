@@ -11,6 +11,7 @@ pub mod app;
 pub mod figures;
 pub mod http;
 pub mod proof;
+pub mod sync;
 
 use std::sync::Arc;
 
@@ -858,6 +859,14 @@ impl Github for Client {
 
     async fn on_main(&self, repo: &str, commit: &str) -> Result<bool> {
         self.step(repo, Step::Read).await?.on_main(commit).await
+    }
+
+    async fn bring_up(&self, repo: &str, main: &str, by: &str) -> Result<String> {
+        self.sync(repo, main, by).await
+    }
+
+    async fn take_main(&self, repo: &str) -> Result<String> {
+        self.take(repo).await
     }
 
     fn check(&self) -> Option<Check> {

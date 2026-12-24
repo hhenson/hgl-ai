@@ -507,7 +507,7 @@ async fn a_pack_that_the_host_fails_is_not_run() {
     let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
     let lane = &site.fixture.lane;
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let packs = lane.cfg.root.join("artifacts");
     let _ = fs::remove_dir_all(&packs);
@@ -554,7 +554,7 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
         let site = Site::new(&recipe).await;
         let lane = &site.fixture.lane;
         let job = lane
-            .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+            .prepare(&site.ask(FIRST), &[], &Default::default())
             .unwrap();
         let s = lane
             .execute_job(&job, &Cancel::default(), &mut |_| {})
@@ -587,7 +587,7 @@ async fn a_retry_keeps_its_new_file_and_one_budget() {
     let site = Site::new(recipe).await;
     let lane = &site.fixture.lane;
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let s = lane
         .execute_job(&job, &Cancel::default(), &mut |_| {})
@@ -921,7 +921,7 @@ async fn a_cancel_ends_the_fetch_of_main_and_the_wait_for_it() {
     let second = {
         let lane = site.worker.lane.clone();
         let (record, cancel) = (site.ask(SECOND), waiting.clone());
-        tokio::task::spawn_blocking(move || lane.prepare(&record, Value::Null, &cancel))
+        tokio::task::spawn_blocking(move || lane.prepare(&record, &[], &cancel))
     };
     waiting.cancel();
     site.worker.active.lock().unwrap()[FIRST].cancel();
@@ -1146,7 +1146,7 @@ async fn the_rules_document_changes_what_a_step_may_keep() {
     let lane = &site.worker.lane;
     // Prepared once: a running build follows the figure too.
     let job = lane
-        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .prepare(&site.ask(FIRST), &[], &Default::default())
         .unwrap();
     let compile = || {
         let s = lane

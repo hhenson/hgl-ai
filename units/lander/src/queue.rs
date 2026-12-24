@@ -11,8 +11,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const OVERDUE_AFTER: u64 = 30 * 60;
-
 /// Why the lander cannot take an ask now. It says nothing of the ask, which can
 /// be taken later (#3407).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +310,13 @@ fn format_age(seconds: u64) -> String {
     }
 }
 
-/// Read only the public views. Age every row at the same hub clock reading.
-pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<PendingLandAsk>> {
+/// Read only the public views. Age every row at the same hub clock reading. One
+/// older than `overdue` seconds is overdue.
+pub async fn read_pending(
+    hub: &dyn Hub,
+    repo: Option<&str>,
+    overdue: u32,
+) -> Result<Vec<PendingLandAsk>> {
     let mut asks = Vec::new();
     if let Some(repo) = repo {
         if let Some(doc) = hub.doc_get(&public_key(repo)?).await? {
@@ -327,10 +330,10 @@ pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<Pendi
             asks.extend(read_document(&repo, &doc.value)?);
         }
     }
-    Ok(pending(asks, hub.clock().now()))
+    Ok(pending(asks, hub.clock().now(), overdue))
 }
 
-fn pending(mut asks: Vec<LandAsk>, now: Time) -> Vec<PendingLandAsk> {
+fn pending(mut asks: Vec<LandAsk>, now: Time, overdue: u32) -> Vec<PendingLandAsk> {
     asks.sort_by(|a, b| (a.asked_at, &a.repo, a.pr).cmp(&(b.asked_at, &b.repo, b.pr)));
     asks.into_iter()
         .map(|entry| {
@@ -338,7 +341,7 @@ fn pending(mut asks: Vec<LandAsk>, now: Time) -> Vec<PendingLandAsk> {
             PendingLandAsk {
                 entry,
                 age_seconds,
-                overdue: age_seconds > OVERDUE_AFTER,
+                overdue: age_seconds > overdue.into(),
             }
         })
         .collect()
@@ -694,7 +697,7 @@ impl Queue {
         Ok(Withdrawal::Removed)
     }
 
-    pub fn pending(&self, now: Time) -> Vec<PendingLandAsk> {
-        pending(self.asks.clone(), now)
+    pub fn pending(&self, now: Time, overdue: u32) -> Vec<PendingLandAsk> {
+        pending(self.asks.clone(), now, overdue)
     }
 }

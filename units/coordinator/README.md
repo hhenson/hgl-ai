@@ -530,14 +530,20 @@ The lander gives a change one gate, by the rows `units` of the landing settings.
 The coordinator reads the same rows for the whole comparison and asks for no
 landing if it finds no gate: no path, a path that no row covers, two targets, a
 reserved name under `units/`, or a target without a row that has platforms. The
-unit `release` is judged by its row, as each other unit. While the lander cannot
-gate it (#4358), the lander's own answer to the ask says so. One
+unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
 of its name. Nothing else here forbids them. Add the row for `kit` or for
 `contracts` only when the builder can pack it (#2689), and for `contracts` also
 when roles can send the designer's read (#2692): with an earlier row an ask ends
 or waits for good (`units/lander/README.md`).
+
+Add the row for `release` only once the lander can gate that unit (#4358). Until
+then a change to `units/release/` with a row waits for good: the lander refuses
+nothing, line 1 of its `evt.lander.status` is `missing` with `no packed inputs
+for the release unit`, and no `escalate` follows here. Without the row the
+`area-unserved` above tells the controller.
+
 The settings are read at the start, so restart the coordinator after a change.
 
 ## Send-backs

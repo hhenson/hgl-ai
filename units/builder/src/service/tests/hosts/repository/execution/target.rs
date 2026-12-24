@@ -4,7 +4,7 @@ use super::*;
 use crate::lane::Prepared;
 use std::collections::BTreeMap;
 
-const HOME: &str = "hgl-ai";
+pub(super) const HOME: &str = "hgl-ai";
 const PLANS: &str = "units/builder/plans/hgl-ai";
 const FOURTH: &str = "20261218-163500-4c2a22";
 
@@ -16,14 +16,14 @@ fn step(name: &str) -> String {
     format!("[[step]]\nname='{name}'\nrun='pwd >> $HGL_AI_BUILD_DIR/ran'\n")
 }
 
-struct Home {
+pub(super) struct Home {
     _place: tempfile::TempDir,
-    site: Site,
-    origin: std::path::PathBuf,
+    pub(super) site: Site,
+    pub(super) origin: std::path::PathBuf,
 }
 
 impl Home {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let place = tempfile::tempdir().unwrap();
         let (memory, _) = fleet();
         let mut site = Site::new(&memory, LINUX).await;
@@ -79,12 +79,12 @@ impl Home {
         }
     }
 
-    fn main(&self) -> String {
+    pub(super) fn main(&self) -> String {
         git(&self.origin, &["rev-parse", "main"])
     }
 
     /// Main itself moves.
-    fn land(&self, files: &[(&str, &str)]) -> String {
+    pub(super) fn land(&self, files: &[(&str, &str)]) -> String {
         for (path, text) in files {
             write(&self.origin, path, text);
         }
@@ -107,11 +107,11 @@ impl Home {
         head
     }
 
-    fn change(&self, files: &[(&str, Option<&str>)]) -> String {
+    pub(super) fn change(&self, files: &[(&str, Option<&str>)]) -> String {
         self.change_at("main", files)
     }
 
-    fn asked(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
+    pub(super) fn asked(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
         let base = self.main();
         let at = if purpose == "gate" {
             git(&self.origin, &["switch", "-qC", "merged", "main"]);
@@ -154,7 +154,7 @@ impl Home {
         edit(&mut asked["request"]["body"]);
         let worker = &self.site.worker;
         let row = worker.initial(self.site.h.as_ref(), FIRST, asked);
-        let job = worker.lane.prepare(&row, Value::Null, &Default::default());
+        let job = worker.lane.prepare(&row, &[], &Default::default());
         assert!(worker.lane.free_owned(FIRST).unwrap());
         job
     }
@@ -166,7 +166,7 @@ impl Home {
         }
     }
 
-    async fn build(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
+    pub(super) async fn build(&self, purpose: &str, unit: &str, id: &str, head: &str) -> Value {
         self.site.build(self.asked(purpose, unit, id, head)).await
     }
 
@@ -178,7 +178,7 @@ impl Home {
 }
 
 impl Site {
-    async fn set_checks(&mut self, checks: std::path::PathBuf) {
+    pub(super) async fn set_checks(&mut self, checks: std::path::PathBuf) {
         let mut cfg = self.worker.lane.cfg.clone();
         cfg.checks = checks;
         let mut lane = Lane::for_shell(cfg).await.unwrap();

@@ -16,7 +16,7 @@ use hgl_ai_release::github::http::{Method, Reply};
 
 use super::{
     github::{GitHub, OWNER, Store},
-    web::git,
+    web::{backend, git},
 };
 
 /// What a token, or its pair for Git, begins with.
@@ -73,6 +73,10 @@ impl Store for Bare {
         let made = git(&self.0, &made);
         self.set("refs/heads/main", Some(&made));
         made
+    }
+
+    fn tree(&self, commit: &str) -> String {
+        git(&self.0, &["rev-parse", &format!("{commit}^{{tree}}")])
     }
 }
 
@@ -206,30 +210,6 @@ impl Served {
         {
             return (403, String::new(), Vec::new());
         }
-        let mut child = Command::new("git")
-            .arg("http-backend")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_PROJECT_ROOT", &self.root)
-            .env("GIT_HTTP_EXPORT_ALL", "1")
-            .env("REMOTE_USER", "app")
-            .env("REQUEST_METHOD", method)
-            .env("PATH_INFO", path)
-            .env("QUERY_STRING", query)
-            .env("CONTENT_TYPE", header("content-type"))
-            .env("CONTENT_LENGTH", body.len().to_string())
-            .env("HTTP_CONTENT_ENCODING", header("content-encoding"))
-            .env("GIT_PROTOCOL", header("git-protocol"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(body).unwrap();
-        let out = child.wait_with_output().unwrap().stdout;
-        let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head = String::from_utf8(out[..end + 2].to_vec()).unwrap();
-        let status = head.lines().find_map(|l| l.strip_prefix("Status: "));
-        let status = status.map_or(200, |s| s[..3].parse().unwrap());
-        (status, head, out[end + 4..].to_vec())
+        backend(&self.root, method, target, header, body)
     }
 }

@@ -1,8 +1,9 @@
 //! The forge as the unit reads it: Git for everything that is in the repository, and the
 //! forge's API for the title of a pull request, which v3's lander does not write into the
-//! landing. Read only.
+//! landing. The one thing it writes is the `main` of a repository that changes on GitHub
+//! first.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use async_trait::async_trait;
@@ -11,9 +12,9 @@ use serde::Deserialize;
 
 use crate::{
     figures::Live,
-    git::{Copy, Remote},
-    list::List,
-    sources::{Forge, Landing, Pin, Seen},
+    git::{Copy, Remote, Shelf},
+    list::{From, List},
+    sources::{Extra, Forge, Landing, Pin, Seen},
 };
 
 /// `[release.forge]`, which `install release` writes. Other keys are for other steps.
@@ -39,7 +40,7 @@ pub struct Fleet {
     /// The address of the forge's pages, without a slash at its end.
     web: String,
     /// Holds a bare copy of each repository.
-    copies: PathBuf,
+    shelf: Arc<Shelf>,
     figures: Arc<Live>,
     list: Arc<List>,
     http: reqwest::Client,
@@ -48,7 +49,7 @@ pub struct Fleet {
 impl Fleet {
     pub fn new(
         settings: Settings,
-        copies: PathBuf,
+        shelf: Arc<Shelf>,
         figures: Arc<Live>,
         list: Arc<List>,
     ) -> Result<Self> {
@@ -71,16 +72,23 @@ impl Fleet {
         Ok(Self {
             web: web.to_owned(),
             settings,
-            copies,
+            shelf,
             figures,
             list,
             http,
         })
     }
 
-    fn wait(&self) -> std::time::Duration {
-        let wait = self.figures.now(&self.list).fetch_wait;
-        wait.to_std().unwrap_or_default()
+    fn wait(&self) -> chrono::Duration {
+        self.figures.now(&self.list).fetch_wait
+    }
+
+    fn remote(&self, repo: &str) -> Result<Remote> {
+        Ok(Remote {
+            url: format!("{}/{}/{repo}.git", self.web, self.settings.owner),
+            authorization: Some(self.token()?),
+            main: self.settings.main.clone(),
+        })
     }
 
     /// Read at each use, so a new one needs no restart. No error shows what it holds.
@@ -95,20 +103,15 @@ impl Fleet {
     }
 
     fn copy(&self, repo: &str) -> Copy {
-        // The list has checked the name: it is one part of a path.
-        Copy::at(self.copies.join(format!("{repo}.git")), self.wait())
+        // The list has checked the name.
+        self.shelf.copy(repo, self.wait())
     }
 }
 
 #[async_trait]
 impl Forge for Fleet {
     async fn look(&self, repo: &str) -> Result<Seen> {
-        let remote = Remote {
-            url: format!("{}/{}/{repo}.git", self.web, self.settings.owner),
-            authorization: Some(self.token()?),
-            main: self.settings.main.clone(),
-        };
-        self.copy(repo).fetch(&remote).await
+        self.copy(repo).fetch(&self.remote(repo)?).await
     }
 
     async fn line(&self, repo: &str, upto: &str) -> Result<Vec<Landing>> {
@@ -123,6 +126,23 @@ impl Forge for Fleet {
         self.copy(repo).pins(commit).await
     }
 
+    async fn beyond(&self, repo: &str, of: &str, without: &str) -> Result<Vec<Extra>> {
+        self.copy(repo).beyond(of, without).await
+    }
+
+    async fn push_main(&self, repo: &str, commit: &str, from: &str) -> Result<()> {
+        // Of every other repository the lander alone moves `main`.
+        let follows = |s: &crate::list::Sync| s.from == From::Github;
+        ensure!(
+            self.list.synced(repo).is_some_and(follows),
+            "the forge's {repo} does not follow GitHub, by the release list"
+        );
+        let name = format!("refs/heads/{}", self.settings.main);
+        let remote = self.remote(repo)?;
+        let push = self.copy(repo);
+        push.push(&remote, &name, commit, Some(from)).await
+    }
+
     async fn title(&self, repo: &str, pr: u64) -> Result<String> {
         #[derive(Deserialize)]
         struct Pull {
@@ -130,7 +150,10 @@ impl Forge for Fleet {
         }
         let owner = &self.settings.owner;
         let url = format!("{}/api/v1/repos/{owner}/{repo}/pulls/{pr}", self.web);
-        let asked = self.http.get(url).timeout(self.wait());
+        let asked = self
+            .http
+            .get(url)
+            .timeout(self.wait().to_std().unwrap_or_default());
         let asked = asked.header(reqwest::header::AUTHORIZATION, self.token()?);
         let reply = asked
             .send()

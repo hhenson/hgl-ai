@@ -1,6 +1,7 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`; `req.release.run` with `prepare`; and the events that start a run or move one
-//! on. The runs themselves are [`Preparer`]'s, which goes on beside the messages.
+//! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
+//! move one on, or start the sync. The runs themselves are [`Preparer`]'s and the sync is
+//! [`Syncer`]'s, and both go on beside the messages.
 
 use std::sync::Arc;
 
@@ -16,19 +17,23 @@ use crate::{
     prepare::{Preparer, Started},
     redact::line,
     schema,
+    sync::Syncer,
 };
 
 /// The tick that prepares what is due.
 const TICK: &str = "release-prepare";
+/// The tick that syncs GitHub with the forge.
+const SYNC_TICK: &str = "github-sync";
 
 struct Release {
     preparer: Arc<Preparer>,
-    drive: tokio::task::JoinHandle<()>,
+    syncer: Arc<Syncer>,
+    drives: [tokio::task::JoinHandle<()>; 2],
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
-        self.drive.abort();
+        self.drives.iter().for_each(tokio::task::JoinHandle::abort);
     }
 }
 
@@ -67,6 +72,7 @@ impl Unit for Release {
         );
         let mut checks = vec![Check::ok("list", detail)];
         checks.extend(self.preparer.checks());
+        checks.extend(self.syncer.checks());
         checks
     }
 
@@ -87,12 +93,23 @@ impl Unit for Release {
         match env.kind.as_str() {
             "evt.scheduler.tick" => {
                 let until = msg.body["not_after"].as_str().and_then(parse_stamp);
-                if msg.body["schedule"] != TICK || until.is_none_or(|until| now > until) {
+                if until.is_none_or(|until| now > until) {
                     return Handled::Done;
                 }
-                let failed = self.preparer.start_due(&env.id).await;
-                self.preparer.wake();
-                tried(failed, now, until)
+                match msg.body["schedule"].as_str() {
+                    Some(TICK) => {
+                        let failed = self.preparer.start_due(&env.id).await;
+                        self.preparer.wake();
+                        tried(failed, now, until)
+                    }
+                    // Done beside the messages. A stop of the service before its end loses
+                    // nothing: the next start syncs.
+                    Some(SYNC_TICK) => {
+                        self.syncer.ask_all();
+                        Handled::Done
+                    }
+                    _ => Handled::Done,
+                }
             }
             "evt.lander.landed" => {
                 let head = env.about.as_ref().and_then(|about| about.head.as_deref());
@@ -143,17 +160,27 @@ impl Unit for Release {
                     }
                 }
             }
-            Some("sync") => Reply::refused("this version does not sync yet (hgl-ai#4350)"),
-            _ => Reply::refused("this version has only `prepare` (the rest: hgl-ai#4357)"),
+            Some("sync") => match self.syncer.ask(repo) {
+                Ok(()) => Reply::accepted(),
+                Err(why) => Reply::refused(line(&why)),
+            },
+            _ => Reply::refused("this version has `prepare` and `sync` (the rest: hgl-ai#4357)"),
         }
     }
 }
 
-/// Start the service. Its open runs go on at once.
-pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer) -> hub::Result<Running> {
-    let preparer = Arc::new(preparer);
-    let drive = tokio::spawn(preparer.clone().drive());
-    let unit = Release { preparer, drive };
+/// Start the service. Its open runs go on at once, and so does the sync.
+pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer, syncer: Syncer) -> hub::Result<Running> {
+    let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
+    let drives = [
+        tokio::spawn(preparer.clone().drive()),
+        tokio::spawn(syncer.clone().drive()),
+    ];
+    let unit = Release {
+        preparer,
+        syncer,
+        drives,
+    };
     Service::new("release", env!("CARGO_PKG_VERSION"), hub)
         .consume(&[
             "evt.scheduler.tick",
