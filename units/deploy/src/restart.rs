@@ -88,7 +88,7 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     let row =
         json!({"id":id,"host":host,"reason":reason,"by":"deploy","at":stamp(h),"restart":true});
     let body = json!({"key":format!("dispatch_hold.{id}"),"value":row,"if_revision":doc.revision.0,"reason":reason,"by":"deploy"});
-    ask(h, Draft::new("req.rules.set", body)).await?;
+    ask(h, ask_wait(h).await, Draft::new("req.rules.set", body)).await?;
     use futures::StreamExt;
     let key = host_key(host);
     let mut reports = h.doc_watch(&key).await?;
@@ -193,7 +193,8 @@ pub async fn step(
                 None => digest(("clear", id, rules.revision)),
                 Some(n) => digest(("clear", id, rules.revision, n)),
             };
-            match ask(h, Draft::new("req.rules.set", body).id(request)).await {
+            let draft = Draft::new("req.rules.set", body).id(request);
+            match ask(h, host.limits.ask_wait(), draft).await {
                 Err(e) if e.is::<Refusal>() => {
                     tracing::warn!(hold = id, error = %e, "cannot clear the hold");
                     host.refused_clears
@@ -256,7 +257,10 @@ impl FleetHealth {
             *first = at;
         }
         let silent = u64::try_from(at.1 - first.1).unwrap_or_default();
-        if units.is_none_or(|u| u.is_empty()) || silent > limits.missing_round_seconds {
+        // Its agent can wait for longer than the service's own file would let it.
+        let own = host.map_or(0, |h| h.limits.missing_round_seconds);
+        let most = limits.missing_round_seconds.max(own);
+        if units.is_none_or(|u| u.is_empty()) || silent > most {
             issues.insert(format!("missing-round-{main}"));
             self.missing.insert(name.into());
         } else {
@@ -280,7 +284,10 @@ impl FleetHealth {
             if head != main {
                 *head = main.into();
             }
-            if now.timestamp() - *since > 3600 && records.clone().all(|r| r.work.is_none()) {
+            let late = now.timestamp() - *since;
+            if u64::try_from(late).is_ok_and(|late| late > limits.behind_seconds)
+                && records.clone().all(|r| r.work.is_none())
+            {
                 issues.insert(format!("behind-{main}"));
             }
         } else {
@@ -481,6 +488,52 @@ mod tests {
             decide(&host, Some(&answer), intent.as_ref(), Some(&up)),
             Some(Restart::Done)
         );
+    }
+
+    #[test]
+    fn a_host_is_behind_after_the_time_in_force() {
+        let mut host = Host::default();
+        host.units.insert("unit".into(), Record::default());
+        let wanted = Map::from([("unit".into(), "main".into())]);
+        let limits = limits::Limits {
+            behind_seconds: 10,
+            ..Default::default()
+        };
+        let mut health = FleetHealth::default();
+        let start = parse_stamp(A).unwrap();
+        for (seconds, behind) in [(0, false), (10, false), (11, true)] {
+            let now = start + chrono::Duration::seconds(seconds);
+            health.observe("demo", Some(&host), "main", &wanted, now, &limits);
+            let active = &health.active["demo"];
+            assert_eq!(active.contains("behind-main"), behind, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_missing_after_the_longer_of_its_time_and_the_services() {
+        let mut host = Host::default();
+        host.units.insert("unit".into(), Record::default());
+        host.limits.values.helper_seconds = 1200;
+        host.limits.values.missing_round_seconds = 1500;
+        let mut health = FleetHealth::default();
+        let start = parse_stamp(A).unwrap();
+        // The service's file changes while the host is silent.
+        for (seconds, service, missing) in [
+            (0, 900, false),
+            (1000, 900, false),
+            (1500, 2000, false),
+            (1501, 2000, false),
+            (1501, 900, true),
+            (2001, 2000, true),
+        ] {
+            let limits = limits::Limits {
+                missing_round_seconds: service,
+                ..Default::default()
+            };
+            let now = start + chrono::Duration::seconds(seconds);
+            health.observe("demo", Some(&host), "main", &Map::new(), now, &limits);
+            assert_eq!(health.missing("demo"), missing, "{seconds} {service}");
+        }
     }
 
     #[test]
