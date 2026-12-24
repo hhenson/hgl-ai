@@ -81,6 +81,13 @@ impl Request {
                 teams: listed(rule, "whitelist_teams"),
             };
             if rule.pattern == pattern(prefix) {
+                // One that matches is enough for the forge, so the other could let in more.
+                ensure!(
+                    own.is_none(),
+                    "{repo} has two tag protections {:?}, and either one alone lets its users \
+                     make release tags. Remove one of them on the forge",
+                    rule.pattern
+                );
                 own = Some(rule);
                 continue;
             }
@@ -680,6 +687,20 @@ mod tests {
                 // Refused after the right to write, so that is gone again.
                 assert_ne!(forge.may("o/one", "v3-release"), "write");
             }
+        }
+        // Either one of two with the own pattern lets its users make the tags, in any order.
+        let own = |id: u64, users: &[&str]| {
+            json!({"id": id, "name_pattern": pattern(""), "whitelist_usernames": users,
+                "whitelist_teams": []})
+        };
+        let exact = ["owner", "v3-release"];
+        for users in [[&["agent"][..], &exact], [&exact, &["agent"]]] {
+            let (_dir, forge, r) = setup();
+            let rules = vec![own(1, users[0]), own(2, users[1])];
+            forge.tags.borrow_mut().insert("o/one".into(), rules);
+            let why = step(&forge, &r, Step::Check).unwrap_err();
+            assert!(why.contains("two tag protections"), "{why}");
+            assert!(forge.writes.borrow().is_empty());
         }
         // `rel-` is the beginning of the second one's tags.
         assert!(elsewhere("rel*", "") && !elsewhere("rel*", "rel-") && !elsewhere("", ""));

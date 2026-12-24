@@ -25,6 +25,8 @@ struct Played {
     ends: RefCell<BTreeSet<String>>,
     /// They got ready at their last start, so they can have work.
     ready: RefCell<BTreeSet<String>>,
+    /// They do not end when they are asked to stop.
+    hangs: RefCell<BTreeSet<String>>,
     killed: Cell<u32>,
     /// This word fails for this service, or for the helper.
     refused: RefCell<Option<(&'static str, String)>>,
@@ -35,7 +37,7 @@ struct Played {
 }
 
 impl Io for Played {
-    fn control(&self, args: &[&str], _: Option<Duration>) -> Result<String> {
+    fn control(&self, args: &[&str], limit: Option<Duration>) -> Result<String> {
         cut()?;
         let words: Vec<_> = args.iter().filter(|a| !a.starts_with("--")).collect();
         let service = args.last().unwrap().to_string();
@@ -83,10 +85,17 @@ impl Io for Played {
                 }
             }
             "start" => self.start(&service)?,
+            "stop" if self.hangs.borrow().contains(&service) => {
+                if !args.contains(&"--no-block") {
+                    let limit = limit.expect("a wait for a program that hangs");
+                    return Err(Expired(format!("{} s are over", limit.as_secs())).into());
+                }
+            }
             "stop" => drop(self.state.borrow_mut().remove(&service)),
             "kill" => {
-                let works = self.ready.borrow().contains(&service);
-                assert!(!works, "{service} is killed with its work");
+                let hung = self.hangs.borrow_mut().remove(&service);
+                assert!(hung, "{service} is killed with its work");
+                self.state.borrow_mut().remove(&service);
                 self.killed.set(self.killed.get() + 1);
             }
             "reset-failed" | "daemon-reload" => (),
@@ -189,6 +198,7 @@ impl Played {
             bad: Default::default(),
             ends: Default::default(),
             ready: Default::default(),
+            hangs: Default::default(),
             killed: Default::default(),
             refused: Default::default(),
             journal: RefCell::new(format!("installed {OLD}")),
@@ -547,11 +557,29 @@ fn a_slot_that_got_ready_ends_its_work_before_the_single_service_runs_again() {
             assert!(host.all(Side::Single));
             assert_eq!(host.killed.get(), 0);
         }
-        // One that did not get ready has none, and is not waited for.
-        *host.refused.borrow_mut() = None;
-        host.bad.borrow_mut().insert(last);
-        assert!(host.go(Side::Slot, None).is_err());
-        assert!(host.all(Side::Single));
+    }
+}
+
+/// It takes requests while a check of its health fails (hgl-ai#4304).
+#[test]
+fn a_slot_that_never_got_ready_is_killed_only_if_it_does_not_end() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        let last = slot(host.apps.last().unwrap(), "a");
+        host.bad.borrow_mut().insert(last.clone());
+        for (hangs, killed) in [(false, 0), (true, 1)] {
+            if hangs {
+                host.hangs.borrow_mut().insert(last.clone());
+            }
+            let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+            assert!(why.starts_with("the single service runs again"), "{why}");
+            assert!(host.all(Side::Single));
+            assert_eq!(host.killed.get(), killed);
+        }
+        // Another failure of the stop is no reason to end the work.
+        *host.refused.borrow_mut() = Some(("stop", last));
+        let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+        assert!(why.starts_with("GOING BACK FAILED TOO"), "{why}");
         assert_eq!(host.killed.get(), 1);
     }
 }
@@ -565,11 +593,31 @@ fn a_release_is_repeated_only_to_end_its_own_move() {
     let again = |release| host.go(Side::Slot, Some(release)).unwrap_err().to_string();
     assert!(again(NEW).contains("runs as a pair already"));
     host.control(&["enable", &single("lander")], None).unwrap();
-    assert!(again(OLD).contains("runs as a pair already"));
+    let why = again(OLD);
+    let ends = format!("is not over, and it has {NEW}, not {OLD}");
+    assert!(why.contains(&ends), "{why}");
+    let ends = format!("install pair lander --release {NEW}");
+    assert!(why.ends_with(&ends), "{why}");
     assert!(enabled(&host.home(), &single("lander")));
     host.go(Side::Slot, Some(NEW)).unwrap();
     assert!(host.all(Side::Slot));
     assert_eq!(host.program(), ["two"]);
+}
+
+/// Deploy has two services, and one can have moved alone (hgl-ai#4304).
+#[test]
+fn a_move_that_is_half_done_ends_only_with_the_release_that_it_has() {
+    let host = Played::new(ALONE);
+    host.go(Side::Slot, None).unwrap();
+    host.control(&["disable", &slot(AGENT, "a")], None).unwrap();
+    host.control(&["enable", "--now", &single(AGENT)], None)
+        .unwrap();
+    host.control(&["stop", &slot(AGENT, "a")], None).unwrap();
+    let why = host.go(Side::Slot, Some(NEW)).unwrap_err().to_string();
+    assert!(why.contains("is not over"), "{why}");
+    assert_eq!(host.runs(), [Side::Slot, Side::Single]);
+    host.go(Side::Slot, Some(OLD)).unwrap();
+    assert!(host.all(Side::Slot));
 }
 
 #[test]
