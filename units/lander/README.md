@@ -195,6 +195,11 @@ hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 
 - The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
   ask for that head again. The other asks stay.
+- Until #4324 is rolled the coordinator does not read this record, and takes its own ask for
+  one that still waits. Unless the attempt landed, it then says nothing and does not ask again,
+  and it refuses `override step` for that landing. After an attempt set aside as missed, or
+  one that was over with its ask still queued, the owner or the operator must ask for the head
+  again by hand, or a new head must come.
 - It passes no test, review or hold. Each ask is judged as always.
 - A head that is pushed while an attempt holds up the others is noted as always, so its
   evidence counts afterwards. That needs the receiver's answer. While the receiver refuses
@@ -859,8 +864,8 @@ both refs before the next holder reconciles the missed push.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`.
-- The coordinator does not read the record of `set-aside` yet (#4324): it does not learn by it
-  that the attempt's ask left the queue.
+- The coordinator does not read the record of `set-aside` yet, so roll #4324 before this
+  version. Before that, [ask again by hand](#an-attempt-that-holds-up-the-others).
 - A merge by another lander or by hand whose event is gone from EVT before the lander read it
   is not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).

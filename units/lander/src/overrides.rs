@@ -43,6 +43,8 @@ pub struct Aside {
     pub outcome: Option<Outcome>,
 }
 
+const NOT_A_DROP: &str =
+    "a drop names no attempt, was, receiver or outcome: the way set-aside does";
 const ASIDE: [&str; 4] = ["attempt", "was", "receiver", "outcome"];
 
 impl Aside {
@@ -53,7 +55,7 @@ impl Aside {
         if way != SET_ASIDE {
             ensure!(
                 way != "drop" || named.iter().all(Option::is_none),
-                "a drop names no attempt, was, receiver or outcome: the way set-aside does"
+                NOT_A_DROP
             );
             return Ok(None);
         }
@@ -140,6 +142,10 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                 if aside && body["item"].get(&flag[2..]).is_none() =>
             {
                 body["item"][&flag[2..]] = json!(value)
+            }
+            // The command of the lander before #4321, as an older status shows it.
+            "--attempt" | "--was" | "--receiver" | "--outcome" if body["way"] == "drop" => {
+                bail!(NOT_A_DROP)
             }
             _ => bail!("invalid or repeated override option"),
         }
@@ -399,11 +405,14 @@ mod tests {
             ("receiver", "r-2"),
             ("outcome", "missed"),
         ] {
-            assert!(by("drop", &format!("--{name} {word}")).is_err(), "{name}");
             let mut body = plain.body.clone();
             body["item"][name] = json!(word);
-            let why = draft(&[], Some(&body)).err().unwrap().to_string();
-            assert!(why.contains("the way set-aside does"), "{why}");
+            for refused in [
+                by("drop", &format!("--{name} {word}")),
+                draft(&[], Some(&body)),
+            ] {
+                assert_eq!(refused.err().unwrap().to_string(), NOT_A_DROP, "{name}");
+            }
         }
         for tail in [
             "",
