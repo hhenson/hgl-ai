@@ -1319,7 +1319,7 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
         let by = format!("drop-{seq}");
         assert!(
             journal
-                .drop_ask(&by, &item, &at(made, 1000 + seq))
+                .drop_ask(&by, &item, &at(made, 1000 + seq), &|| Ok(()))
                 .await?
                 .is_some()
         );
@@ -1338,13 +1338,21 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     // Each drop still has its own answer.
     for seq in 1..=drops.len() {
         let by = format!("drop-{seq}");
-        let (ask, action) = journal.drop_ask(&by, &json!({}), &evt).await?.unwrap();
+        let (ask, action) = journal
+            .drop_ask(&by, &json!({}), &evt, &|| Ok(()))
+            .await?
+            .unwrap();
         assert_eq!(ask.request, format!("ask-{seq}"));
         assert_eq!(action, Withdrawal::Removed);
         let read = Journal::dropped(h.as_ref(), "hgl-ai", &by).await?;
         assert_eq!(read, Some((ask, Value::Null)));
     }
-    assert_eq!(journal.drop_ask("drop-0", &json!({}), &evt).await?, None);
+    assert_eq!(
+        journal
+            .drop_ask("drop-0", &json!({}), &evt, &|| Ok(()))
+            .await?,
+        None
+    );
     for (n, after) in drops.into_iter().skip(1) {
         assert_eq!(
             journal.dropped_at(50, 50, &head(n), made).await?,
@@ -1365,7 +1373,9 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     // An ask for 51 is before it.
     let a = journal.queue().asks().iter().find(|a| a.pr == 50).unwrap();
     let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
-    let dropped = journal.drop_ask("again", &item, &at(again, 3)).await?;
+    let dropped = journal
+        .drop_ask("again", &item, &at(again, 3), &|| Ok(()))
+        .await?;
     assert!(dropped.is_some());
     // The next write moves it over the old one.
     journal

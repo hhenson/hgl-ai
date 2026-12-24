@@ -159,6 +159,7 @@ of another way, line 8 names none. `drop` stands for
 - **The settings** are read again for each try, before the mark moves and last before the
   push. An override that they no longer allow is refused, unless its push was taken before
   that. So is one for a repository that is no longer in them. A saved answer is still given.
+  An attempt that stops before its push is over at once, and the mark does not move again.
 - **The record.** An `evt.lander.status` has the lines as they stand. It is of the
   override's request and has no place in the queue. Another one follows if a later try finds
   other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
@@ -225,9 +226,9 @@ hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 - `evt.lander.override` has the way `set-aside` (`override.lander.v2`, #4321). It keeps
   who asked, when and why, the ask, the attempt with its merge, both identities, what `main`
   showed and the outcome. A refused one is recorded too.
-- The settings are read again before the mark moves, also where the kit asks again after a
-  lost lease. If they no longer allow it, as where the repository is followed by then, it is
-  refused and changes nothing, unless it was saved before that. So is a `drop`.
+- The settings are read again last before the mark moves and last before the save, also where
+  the kit asks again after a lost lease. If they no longer allow it, as where the repository
+  is followed by then, it is refused, unless it was saved before that. So is a `drop`.
 - A `drop` leaves the attempt as it is. One that has `attempt`, `was`, `receiver` or
   `outcome` is refused, by v1 of the contract too, and not taken for a plain one.
 

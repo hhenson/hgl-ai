@@ -765,8 +765,7 @@ impl Lander {
                 let done = journal.set_aside(id, &item, &tail, remotes, named, &allowed);
                 return done.await.map(Some);
             }
-            allowed()?;
-            let done = journal.drop_ask(id, &item, &tail).await?;
+            let done = journal.drop_ask(id, &item, &tail, &allowed).await?;
             Ok(done.map(|(ask, action)| {
                 let after = left(&ask, action);
                 (ask, after)

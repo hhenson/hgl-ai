@@ -487,15 +487,14 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let journal = self.journal(&mut slot, &repo, &s.figures).await?;
         ensure!(!journal.outstanding(), "an earlier landing is not settled");
-        // Asked before the mark moves, and again before `main` does.
+        slot.fenced = false;
+        let journal = slot.journal.as_mut().context("no journal")?;
+        // Asked last before the mark moves, and again before `main` does.
         let allowed = || {
             let s = self.settings.current();
             permitted(&s, named.request, named.over).map(drop)
         };
-        allowed()?;
-        slot.fenced = false;
-        let journal = slot.journal.as_mut().context("no journal")?;
-        let mark = remotes.advance_mark().await?;
+        let mark = remotes.advance_mark_if(&allowed).await?;
         let answered = (plan.receiver.as_str(), plan.visit.as_str());
         let (ask, staged, over) = (plan.ask, plan.staged, plan.over);
         let sent = journal

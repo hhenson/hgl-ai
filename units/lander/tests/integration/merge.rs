@@ -1,5 +1,7 @@
 //! The operator's `merge`: one head lands whatever it lacks (#4306).
-use super::renew::{aside, ask_35, attempt_of, record, refusal, renew, second_change};
+use super::renew::{
+    aside, ask_35, attempt_of, record, refusal, renew, second_change, settings_at_identity,
+};
 use super::repository::{change, set_up};
 use super::*;
 
@@ -451,10 +453,32 @@ async fn an_override_that_is_no_longer_allowed_is_not_pushed() -> Result<()> {
     Ok(())
 }
 
+/// The landing settings without the repository.
+const WITHOUT: &str = "[landing]\noverriders=['operator']\n[github.gate.other]\ntier3_paths=[]\n";
+
 /// The owner takes the repository out of the landing settings.
 fn removed(fleet: &Fleet) -> Result<()> {
-    let text = "[landing]\noverriders=['operator']\n[github.gate.other]\ntier3_paths=[]\n";
-    Ok(std::fs::write(fleet.dir.path().join("landing.toml"), text)?)
+    Ok(std::fs::write(
+        fleet.dir.path().join("landing.toml"),
+        WITHOUT,
+    )?)
+}
+
+/// While the override makes its fence, which has its first question for the identity alone.
+#[tokio::test]
+async fn an_override_moves_no_mark_once_the_repository_left_the_settings() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let mark = fleet.on(MARK).await?;
+    settings_at_identity(&fleet, 1, WITHOUT)?;
+    let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+    let why = refusal(serving(&lander, ask).await?);
+    assert!(why.contains("no landing settings"), "{why}");
+    assert_eq!(fleet.on(MARK).await?, mark);
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    assert!(!saved(&hub) && stated(&hub, LANDED).is_empty());
+    running.stop().await?;
+    Ok(())
 }
 
 /// While the override is judged, or between the save of its attempt and the push.
@@ -489,9 +513,16 @@ async fn an_override_of_a_repository_that_left_the_settings_is_not_pushed() -> R
         assert!(why.contains("no landing settings"), "{why}");
         assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
         assert_eq!(saved(&hub), attempted);
-        if !attempted {
-            assert_eq!(fleet.on(MARK).await?, mark);
-        }
+        // The attempt has its own mark, and none is taken after it.
+        let mark = match attempted {
+            true => {
+                let attempt = attempt_of(&hub);
+                assert_eq!(attempt["state"], "Missed");
+                attempt["mark"].as_str().unwrap().to_owned()
+            }
+            false => mark,
+        };
+        assert_eq!(fleet.on(MARK).await?, mark);
         assert!(stated(&hub, LANDED).is_empty());
         running.stop().await?;
     }
