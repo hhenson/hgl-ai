@@ -577,7 +577,7 @@ pub(super) async fn begin(
     // A new try can begin after the first look, as a `fresh` can for a reply.
     if let Some(msg) = msg
         && !given_up.is_empty()
-        && replies::given_up(bus, &doc.value, msg).await != given_up
+        && !replies::still_given_up(bus, &doc.value, msg, &given_up).await
     {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);

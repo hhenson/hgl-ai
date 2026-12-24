@@ -761,13 +761,15 @@ To find the attempts, a task beside the seat loop follows the build and run reco
 keeps in memory what each was asked for, whatever its id says of its age. A look reads
 again only the records of its ask, and lists none. It asks that task whether they are all
 there: the task lists what the hub has, waits until the index holds each, and wakes the
-loop. Until then the reply waits. A look proves something only where the records are known
-to be all up to the last write in the bucket. A new record shows that by itself. After a
-write of another key it takes a new list, so a reply waits while such writes come faster
-than the list is read. A bucket that was made again is read anew.
-The bridge looks at the records again just before it claims the note. The
+loop. Until then the reply waits. A look needs the records to be all up to the last write in
+the bucket, which a new record shows by itself. After a write of another key it needs a list
+begun after it asked, and later writes of other keys do not hold it up. A bucket that was
+made again is read anew.
+The bridge looks at the records again just before it claims the note, and that look asks
+for itself: the first look's list is no proof for it, nor is one of another note. The
 hub has no write across documents, so a replacement that lands between that read
-and the claim is not seen.
+and the claim is not seen. Where that look rests on a list, neither is one from after the
+list was begun that the watch has not given yet.
 
 Work that was stopped or not run gives no reply. Once every try at it has ended so,
 and none is under way, an `assign` to the worker ends the wait and starts its turn

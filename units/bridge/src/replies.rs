@@ -6,8 +6,53 @@ use super::*;
 use bindings::list;
 use kit::testing::layout::Layout;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::{cell::Cell, collections::BTreeSet, path::Path};
 use tokio::sync::{Notify, watch};
+
+/// How long an unused proof that the records were all there is kept. It only drops what
+/// an admission left that never came to its end: each has its own, asked for by itself.
+const KEPT: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// The admission that a look at the records is for.
+struct Look {
+    note: String,
+    /// Right before the claim, and not the first one.
+    last: bool,
+    /// It asked the follower for what it needs, and comes again.
+    lacked: Cell<bool>,
+}
+
+tokio::task_local! {
+    static LOOK: Look;
+}
+
+/// Run `look` for the admission of `msg`. One within another is part of that. Once a last
+/// look has all that it needs, the next one asks anew.
+async fn looking<T>(bus: &Bus, msg: &Message, last: bool, look: impl Future<Output = T>) -> T {
+    if LOOK.try_with(|_| ()).is_ok() {
+        return look.await;
+    }
+    let this = Look {
+        note: msg.env.id.clone(),
+        last,
+        lacked: Cell::new(false),
+    };
+    let look = async {
+        let found = look.await;
+        if last && !LOOK.with(|look| look.lacked.get()) {
+            bus.bound.kin.spent(&msg.env.id);
+        }
+        found
+    };
+    LOOK.scope(this, look).await
+}
+
+/// Whether a first look for `msg` has to wait: its last one has asked for the records, and
+/// till they are there each try would only write and withdraw the claim.
+fn too_early(bus: &Bus, msg: &Message) -> bool {
+    let last = LOOK.try_with(|look| look.last).unwrap_or_default();
+    !last && bus.bound.kin.awaits(&msg.env.id, true)
+}
 
 /// Which request or event each record of the builder and the tester is of. A record
 /// states it from its first write on and never changes it. A bridge that serves seats
@@ -30,6 +75,10 @@ struct Known {
     of: BTreeMap<String, Index>,
 }
 
+/// What a look needs the records for: what they are of, the note that it is for, if any,
+/// and whether it is that note's last look.
+type Need = (String, String, bool);
+
 /// The records under one prefix, and what is known of their being all.
 #[derive(Default)]
 struct Index {
@@ -41,8 +90,12 @@ struct Index {
     created: Option<Time>,
     /// Every record is here up to this sequence of the bucket.
     through: u64,
-    /// A look found too little.
-    awaited: bool,
+    /// Counts the looks that found too little.
+    asks: u64,
+    /// What those need, by the count at the first of them.
+    awaited: BTreeMap<Need, u64>,
+    /// Every record from before the need was stated is here, as found at that time.
+    granted: BTreeMap<Need, Time>,
 }
 
 impl Index {
@@ -78,17 +131,52 @@ impl Kin {
         change(known.of.entry(of.into()).or_default())
     }
 
-    /// The names of the records that are of `kin`. An error: it is not known that these are
-    /// all, up to the last write that the hub has now. The follower then finds that out,
-    /// and wakes the loop for another look ([`Self::moved`]).
+    /// Whether a look for `note`, or its last one, waits for the follower. That is told
+    /// again, for it can wait for a look itself.
+    pub fn awaits(&self, note: &str, last: bool) -> bool {
+        let of = |need: &Need| need.1 == note && (need.2 || !last);
+        let waits = {
+            let known = self.known.lock().unwrap();
+            known.of.values().any(|i| i.awaited.keys().any(of))
+        };
+        if waits {
+            self.looks.send_modify(|n| *n += 1);
+        }
+        waits
+    }
+
+    /// The admission of `note` is decided: another one needs its own proof.
+    fn spent(&self, note: &str) {
+        for index in self.known.lock().unwrap().of.values_mut() {
+            index.awaited.retain(|need, _| need.1 != note);
+            index.granted.retain(|need, _| need.1 != note);
+        }
+    }
+
+    /// The names of the records that are of `kin`. They are all up to the last write that
+    /// the hub has now, or, as writes of other keys never end, at least up to the first
+    /// time that this look asked. An error: that is not known. The follower then finds it
+    /// out, and wakes the loop for another look ([`Self::moved`]).
     async fn followed(&self, bus: &Bus, of: &str, kin: &str) -> Result<Vec<String>> {
         let state = bus.hub.stream_state(&format!("{of}>")).await?;
+        let now = bus.hub.clock().now();
+        let look = LOOK.try_with(|look| (look.note.clone(), look.last));
+        let (note, last) = look.unwrap_or_default();
+        let need = (kin.to_owned(), note, last);
         let names = self.change(of, |index| {
-            let all = index.created == Some(state.created) && index.through >= state.last;
-            index.awaited |= !all;
-            all.then(|| index.of(kin))
+            let granted = index.granted.get(&need).is_some_and(|at| now - *at < KEPT);
+            let all =
+                index.created == Some(state.created) && (index.through >= state.last || granted);
+            if all {
+                return Some(index.of(kin));
+            }
+            index.asks += 1;
+            index.awaited.entry(need).or_insert(index.asks);
+            None
         });
         if names.is_none() {
+            // A look for no note has none.
+            let _ = LOOK.try_with(|look| look.lacked.set(true));
             self.looks.send_modify(|n| *n += 1);
         }
         names.with_context(|| format!("the records under {of} are not known to be all"))
@@ -138,14 +226,19 @@ async fn keep(bus: &Bus, of: &str) {
             tracing::warn!("the records under {of} are not followed: {error:#}");
         }
         // The next look that needs them asks for them again. The old ones go without the lock.
-        let old = kin.change(of, |index| {
-            let awaited = index.awaited;
+        let (old, waits) = kin.change(of, |index| {
             let none = Index {
-                awaited,
+                asks: index.asks,
+                awaited: std::mem::take(&mut index.awaited),
                 ..Default::default()
             };
-            std::mem::replace(index, none)
+            let waits = !none.awaited.is_empty();
+            (std::mem::replace(index, none), waits)
         });
+        // A watch that worked is opened again for a look that still waits.
+        if waits && old.created.is_some() {
+            looks.mark_changed();
+        }
         drop(old);
         if looks.changed().await.is_err() {
             return;
@@ -169,9 +262,12 @@ struct List {
     missing: BTreeSet<String>,
     /// The bucket's sequence from before the list.
     last: u64,
+    /// The looks that had asked before that.
+    asked: u64,
 }
 
 async fn list_of(bus: &Bus, of: &str, created: Time, given: &Given) -> Result<List> {
+    let asked = bus.bound.kin.change(of, |index| index.asks);
     let state = bus.hub.stream_state(&format!("{of}>")).await?;
     ensure!(state.created == created, "the bucket was made again");
     let mut names = Vec::new();
@@ -183,6 +279,7 @@ async fn list_of(bus: &Bus, of: &str, created: Time, given: &Given) -> Result<Li
     Ok(List {
         missing: names.into_iter().collect(),
         last: state.last,
+        asked,
     })
 }
 
@@ -200,12 +297,23 @@ async fn learn(bus: &Bus, of: &str, looks: &mut watch::Receiver<u64>) -> Result<
         if let Some(done) = list.take_if(|list| list.missing.is_empty()) {
             let through = done.last.max(given.newest);
             given.through = Some(through);
-            let awaited = kin.change(of, |index| {
+            let now = bus.hub.clock().now();
+            let answers = kin.change(of, |index| {
                 index.created = Some(created);
                 index.through = through;
-                std::mem::take(&mut index.awaited)
+                index.granted.retain(|_, at| now - *at < KEPT);
+                // One that asked since has a list of its own next.
+                let awaited = std::mem::take(&mut index.awaited).into_iter();
+                let (had, later): (BTreeMap<_, _>, _) =
+                    awaited.partition(|(_, n)| *n <= done.asked);
+                index.awaited = later;
+                let answers = !had.is_empty();
+                index
+                    .granted
+                    .extend(had.into_keys().map(|need| (need, now)));
+                answers
             });
-            if awaited {
+            if answers {
                 kin.moved.notify_one();
             }
         }
@@ -232,10 +340,8 @@ async fn learn(bus: &Bus, of: &str, looks: &mut watch::Receiver<u64>) -> Result<
             changed = looks.changed(), if list.is_none() => {
                 changed?;
                 // The look can have been at the other records.
-                if kin.change(of, |index| index.awaited) {
-                    // After an error the look still waits, for a watch opened anew.
-                    let now = list_of(bus, of, created, &given).await;
-                    list = Some(now.inspect_err(|_| looks.mark_changed())?);
+                if kin.change(of, |index| !index.awaited.is_empty()) {
+                    list = Some(list_of(bus, of, created, &given).await?);
                 }
             }
         }
@@ -565,7 +671,11 @@ pub(super) async fn prove(
     let row = match ask["kind"].as_str() {
         Some("question") => Some(ask.clone()),
         Some("debug" | "tests") => helped(bus, value, ask, msg).await?,
-        Some("build" | "test") => worked(bus, value, ask, msg).await?,
+        Some("build" | "test") => {
+            ensure!(!too_early(bus, msg), "its last look waits for the records");
+            let look = Box::pin(worked(bus, value, ask, msg));
+            looking(bus, msg, false, look).await?
+        }
         _ => None,
     };
     Ok(row.as_ref().map(public))
@@ -921,15 +1031,23 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
 /// where one may still have its reply, and the note waits as any other.
 pub(super) async fn given_up(bus: &Bus, value: &Value, msg: &Message) -> Vec<Value> {
     let mut ids = Vec::new();
-    if dispatch::assigns(value, msg) {
+    if dispatch::assigns(value, msg) && !too_early(bus, msg) {
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
-            if !fruitless(bus, value, ask).await {
+            let look = Box::pin(fruitless(bus, value, ask));
+            if !looking(bus, msg, false, look).await {
                 return Vec::new();
             }
             ids.push(ask["id"].clone());
         }
     }
     ids
+}
+
+/// Whether the `assign` `msg` still ends the waits `ids` that it was found to end
+/// ([`given_up`]). As [`stands`], the last read before the claim.
+pub(super) async fn still_given_up(bus: &Bus, value: &Value, msg: &Message, ids: &[Value]) -> bool {
+    let look = Box::pin(given_up(bus, value, msg));
+    looking(bus, msg, true, look).await == ids
 }
 
 /// Whether the work that `ask` waits for is over with no result: every attempt
@@ -1362,9 +1480,11 @@ pub(super) fn makes_ready(msg: &Message, found: Option<&Match>) -> bool {
 
 /// Whether `msg` still ends the wait that it was found to end. The records are
 /// the builder's and the tester's: a `fresh` or an `again` can come after the
-/// first look, so this is the last read before the note is claimed. No write of
-/// the hub covers both documents: one that lands between this and the claim is
-/// not seen.
+/// first look, so this is the last read before the note is claimed. What the first look
+/// was told of the records is no proof here: this one asks for itself. No write of the
+/// hub covers both documents: one that lands between this and the claim is not seen, and
+/// where other keys are written all the time, neither is one that comes after what this
+/// look was told and that the watch has not given.
 pub(super) async fn stands(
     bus: &Bus,
     of: (&str, &Value),
@@ -1372,7 +1492,8 @@ pub(super) async fn stands(
     msg: &Message,
     found: &Match,
 ) -> Result<bool> {
-    let now = admit(bus, of, parent, msg).await?.flatten();
+    let look = Box::pin(admit(bus, of, parent, msg));
+    let now = looking(bus, msg, true, look).await?.flatten();
     Ok(now.is_some_and(|now| now.ask == found.ask && now.source == found.source))
 }
 
@@ -2205,54 +2326,76 @@ mod tests {
         assert_eq!(rig.proves(&ask, &of(&retry)).await, None);
     }
 
-    /// Where the records are followed, no look lists them. One proves nothing before the
-    /// follower has found that they are all here up to the hub's last write, and the loop
-    /// hears of that. Another result can come before the next look, or after a proof.
-    #[tokio::test(start_paused = true)]
-    async fn a_look_waits_until_the_records_are_known_to_be_all() {
-        for proven_first in [false, true] {
-            let rig = Rig::new();
-            let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
-            let stopped = changed(&build(FIRST, "iterate"), |b| b["status"] = json!("stopped"));
-            rig.put(BUILDS, &stopped).await;
-            let retry = build(LATER, "iterate");
-            rig.put(BUILDS, &retry).await;
-            let _index = follow(&rig.bus);
-            let (desk, note) = (desk(), of(&retry));
-            let look = || prove(&rig.bus, &desk, &ask, &note);
-            assert!(look().await.is_err(), "nothing is read yet");
-            rig.bus.bound.kin.moved().await;
-            if proven_first {
-                assert!(look().await.unwrap().is_some());
-            }
-            // The watch has not given it yet.
-            rig.put(BUILDS, &build(STRAY, "iterate")).await;
-            assert!(look().await.is_err(), "proven first: {proven_first}");
-            rig.bus.bound.kin.moved().await;
-            assert_eq!(look().await.unwrap(), None, "proven first: {proven_first}");
-        }
-    }
-
-    /// A write of another key moves the bucket on too, and the watch does not give it.
-    #[tokio::test(start_paused = true)]
-    async fn a_look_goes_on_after_a_write_that_is_of_no_record() {
-        let rig = Rig::new();
-        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+    /// A stopped build and its retry, the seat that waits, and the note of the retry.
+    async fn retried(rig: &Rig) -> (Value, Message) {
         let stopped = changed(&build(FIRST, "iterate"), |b| b["status"] = json!("stopped"));
         rig.put(BUILDS, &stopped).await;
         let retry = build(LATER, "iterate");
         rig.put(BUILDS, &retry).await;
+        let ask = json!({"id":"ask-a","kind":"build","ref":FIRST});
+        (changed(&desk(), |d| d["asks"] = json!([ask])), of(&retry))
+    }
+
+    /// Where the records are followed, no look lists them. One proves nothing before the
+    /// follower has found that they are all here, and the loop hears of that. Another
+    /// result can come after the first look: the last one asks for itself.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_look_sees_a_result_that_came_after_the_first() {
+        let rig = Rig::new();
+        let (value, note) = retried(&rig).await;
         let _index = follow(&rig.bus);
-        let (desk, note) = (desk(), of(&retry));
-        let look = || prove(&rig.bus, &desk, &ask, &note);
-        assert!(look().await.is_err(), "nothing is read yet");
+        let first = async || {
+            let found = admit(&rig.bus, (OF, &value), None, &note).await;
+            found.unwrap().flatten()
+        };
+        assert!(first().await.is_none(), "nothing is read yet");
         rig.bus.bound.kin.moved().await;
-        assert!(look().await.unwrap().is_some());
-        let other = "doc.builder.control.other";
-        rig.builder.doc_create(other, json!({})).await.unwrap();
-        assert!(look().await.is_err(), "it could be another attempt");
+        let found = first().await.unwrap();
+        // The watch has not given it yet.
+        rig.put(BUILDS, &build(STRAY, "iterate")).await;
+        let last = async || {
+            let of = (OF, &value);
+            stands(&rig.bus, of, None, &note, &found).await.unwrap()
+        };
+        assert!(!last().await, "not known to be all");
+        assert!(first().await.is_none(), "the last look comes first");
         rig.bus.bound.kin.moved().await;
-        assert!(look().await.unwrap().is_some());
+        assert!(first().await.is_none(), "two results");
+        assert!(!last().await, "two results");
+    }
+
+    /// The builder writes other keys too, and the watch does not give those. A write of
+    /// one after each list and before each look keeps no reply waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_is_taken_while_other_keys_are_written_all_the_time() {
+        let rig = Rig::new();
+        let (value, note) = retried(&rig).await;
+        let _index = follow(&rig.bus);
+        let beats = Cell::new(0);
+        let beat = async || {
+            beats.set(beats.get() + 1);
+            let other = format!("doc.builder.control.other-{}", beats.get());
+            rig.builder.doc_create(&other, json!({})).await.unwrap();
+        };
+        let of = (OF, &value);
+        // One list for the first look and one for the last, and none serves twice.
+        for admission in 1..=2 {
+            let mut lists = 0;
+            loop {
+                beat().await;
+                let found = admit(&rig.bus, of, None, &note).await.unwrap();
+                if let Some(found) = found.flatten() {
+                    beat().await;
+                    if stands(&rig.bus, of, None, &note, &found).await.unwrap() {
+                        break;
+                    }
+                }
+                lists += 1;
+                assert!(lists <= 2, "admission {admission} waits on");
+                rig.bus.bound.kin.moved().await;
+            }
+            assert_eq!(lists, 2, "admission {admission}");
+        }
     }
 
     /// A new try that the hub has and the index does not is under way all the same, also
@@ -2270,21 +2413,26 @@ mod tests {
                 rig.put(BUILDS, &ended(FIRST)).await;
             }
             let _index = follow(&rig.bus);
-            let over = || fruitless(&rig.bus, &desk, &ask);
-            // The list is there, and the try is written before the next look.
-            assert!(!over().await, "nothing is read yet");
+            // The last look of an `assign`: the try is written after the first one.
+            let assign = of(&build(FIRST, "iterate"));
+            let over = |last| {
+                let look = Box::pin(fruitless(&rig.bus, &desk, &ask));
+                looking(&rig.bus, &assign, last, look)
+            };
+            assert!(!over(false).await, "nothing is read yet");
             rig.bus.bound.kin.moved().await;
+            assert!(over(false).await);
             if remade {
                 rig.memory.remake_stream("KV_doc_builder");
                 rig.put(BUILDS, &ended(FIRST)).await;
             }
             let next = changed(&ended(LATER), |b| b["status"] = json!("running"));
             rig.put(BUILDS, &next).await;
-            assert!(!over().await, "not in the index, remade: {remade}");
+            assert!(!over(true).await, "not in the index, remade: {remade}");
             rig.bus.bound.kin.moved().await;
-            assert!(!over().await, "under way, remade: {remade}");
+            assert!(!over(true).await, "under way, remade: {remade}");
             rig.put(BUILDS, &ended(LATER)).await;
-            while !over().await {
+            while !over(true).await {
                 rig.bus.bound.kin.moved().await;
             }
         }
