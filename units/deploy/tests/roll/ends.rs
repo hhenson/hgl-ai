@@ -501,3 +501,58 @@ async fn an_override_ends_where_only_a_gone_host_is_left() {
     assert_eq!(why, "demo gets no order until it reports again");
     running.stop().await.unwrap();
 }
+
+/// The agent is suspended between its last look at the set and the start of the incoming
+/// slot, and the operator ends the flight meanwhile (hgl-ai#4647). The reply it held is
+/// stale on resuming: nothing starts, no build fails, and the next pass sees the end.
+#[tokio::test(start_paused = true)]
+async fn a_look_at_the_set_that_went_stale_before_the_slot_starts_is_looked_at_again() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap().id().to_owned();
+    let hub = f.hub("deploy");
+    let mut local = Fake::new(false);
+    local.authorised = Some(tokio::sync::Barrier::new(2));
+    {
+        let stage = local.authorised.as_ref().unwrap();
+        let apply = f.apply(&p, &local);
+        tokio::pin!(apply);
+        tokio::select! {
+            result = &mut apply => panic!("never looked: {result:?}"),
+            _ = stage.wait() => {}
+        }
+        // The flight is ended, and the clock goes past `authorisation_seconds` (30).
+        let (mut live, rev) = Plan::load(hub).await.unwrap();
+        let taken = live.flight.take().unwrap();
+        live.ended.insert("demo".into(), taken);
+        live.save(hub, rev).await.unwrap();
+        f.memory
+            .as_ref()
+            .unwrap()
+            .1
+            .advance(chrono::Duration::seconds(31));
+        stage.wait().await;
+        apply.await.unwrap();
+    }
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+    let r = unit(&f).await;
+    assert_eq!(r["state"], "installing");
+    assert_eq!(r["failed_builds"], json!([]));
+    assert_eq!(f.report().await["limits"]["authorisation_seconds"], 30);
+    // The next pass has the set as it is now.
+    local.authorised = None;
+    let (live, _) = Plan::load(hub).await.unwrap();
+    f.apply(&live, &local).await.unwrap();
+    assert_eq!(
+        *local.calls.lock().unwrap(),
+        ["check", "install", "rollback", "health"]
+    );
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert_eq!(
+        (&r["failed_builds"], &r["completed"]),
+        (&json!([]), &json!(flight))
+    );
+    running.stop().await.unwrap();
+}

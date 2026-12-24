@@ -543,6 +543,8 @@ struct Fake {
     installed: Option<tokio::sync::Barrier>,
     // The same, in the hand-over, before the incoming slot would start.
     handing: Option<tokio::sync::Barrier>,
+    // The same, after the look at the set of the hand-over, before the slot would start.
+    authorised: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
@@ -574,6 +576,7 @@ impl Fake {
             stage: None,
             installed: None,
             handing: None,
+            authorised: None,
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
@@ -696,6 +699,11 @@ impl Helper for Fake {
             stage.wait().await;
         }
         report.before_start().await?;
+        if let Some(stage) = &self.authorised {
+            stage.wait().await;
+            stage.wait().await;
+        }
+        report.fresh()?;
         Ok(())
     }
     async fn settle(&self, success: bool) -> Result<()> {

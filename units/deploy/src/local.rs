@@ -113,6 +113,12 @@ pub trait Report: Send {
     async fn before_start(&mut self) -> Result<()> {
         self.before_wait().await
     }
+    /// Called right before the helper starts the slot: the look of `before_start` must not
+    /// be older than `authorisation_seconds`, as the agent can have been suspended since.
+    /// Too old, it fails with `Deferred`, and nothing starts.
+    fn fresh(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The flight ended while the hand-over waited: withdraw the install, with no failure.
@@ -124,6 +130,16 @@ impl std::fmt::Display for Withdrawn {
     }
 }
 impl std::error::Error for Withdrawn {}
+
+/// The look at the set is too old to start the slot on: look again at the next pass.
+#[derive(Debug)]
+pub struct Deferred;
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the look at the set was too old to start the incoming slot")
+    }
+}
+impl std::error::Error for Deferred {}
 
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
@@ -354,6 +370,7 @@ impl Helper for Local {
         match self.selection().await? {
             Selection::Active(slot) => {
                 report.before_start().await?;
+                report.fresh()?;
                 self.helper(match slot.other() {
                     Slot::A => "start-a",
                     Slot::B => "start-b",

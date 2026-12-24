@@ -127,6 +127,7 @@ impl<'h> Store<'h> {
             flight: f,
             ended,
             plan: p,
+            authorised_at: None,
             proof: Proof {
                 hub,
                 schemas,
@@ -353,6 +354,8 @@ struct Deployer<'a, 'h> {
     /// The service ended it while this host was gone: give it up.
     ended: bool,
     plan: &'a Plan,
+    /// When the look at the set that the hand-over rests on began.
+    authorised_at: Option<hgl_ai_kit::Time>,
     proof: Proof<'a>,
 }
 
@@ -368,11 +371,23 @@ impl Report for Deployer<'_, '_> {
         Ok(())
     }
     async fn before_start(&mut self) -> Result<()> {
+        // From before the save: all that follows must stay within `authorisation_seconds`.
+        self.authorised_at = Some(self.proof.hub.clock().now());
         self.before_wait().await?;
         // The end of a flight changes no report, so only the set says so.
         if self.ended_meanwhile().await? {
             return Err(local::Withdrawn.into());
         }
+        Ok(())
+    }
+    fn fresh(&self) -> Result<()> {
+        let most = Duration::from_secs(self.store.host.limits.authorisation_seconds);
+        let at = self.authorised_at.context("no look at the set")?;
+        let age = (self.proof.hub.clock().now() - at)
+            .to_std()
+            .unwrap_or_default();
+        // A clock set back shows as no age: only a suspension is to be caught here.
+        ensure!(age <= most, local::Deferred);
         Ok(())
     }
     async fn while_waiting(&mut self) -> Result<()> {
@@ -896,6 +911,10 @@ impl Deployer<'_, '_> {
                         if let Err(e) = local.hand_over(self).await {
                             if self.store.lost {
                                 return Err(e);
+                            }
+                            // Suspended since the look at the set, and nothing started: look again.
+                            if e.is::<local::Deferred>() {
+                                return self.save().await;
                             }
                             // Ended while it waited, and nothing started: no failure.
                             if e.is::<local::Withdrawn>() {
