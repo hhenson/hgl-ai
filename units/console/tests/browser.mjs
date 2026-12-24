@@ -13,13 +13,16 @@ export const HANG_MS = 60_000;
 
 const NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"];
 
-/** The browser: `HGL_AI_TEST_BROWSER`, or the first Chrome on `PATH`; `null` without one. */
+/** The browser: `HGL_AI_TEST_BROWSER`, or the first Chrome on `PATH` that this run may
+ *  open; `null` without one. In cap's sandbox `access` allows one that cannot be started
+ *  (hgl-ai#4314), so it is opened too. */
 export function browser() {
   if (process.env.HGL_AI_TEST_BROWSER) return process.env.HGL_AI_TEST_BROWSER;
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     for (const name of NAMES) {
       try {
         accessSync(join(dir, name), constants.X_OK);
+        closeSync(openSync(join(dir, name), "r"));
         return join(dir, name);
       } catch { /* the next one */ }
     }

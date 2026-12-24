@@ -321,8 +321,7 @@ Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the 
 on a live hub and the page's own tests, which need `node`.
 
 How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
-It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
-tests out and says so. A step of the browser that does not end is stopped after a minute and
-named. **In cap's sandbox on Linux Chrome cannot run** (hgl-ai#4314): it needs a named Unix
-socket and `sendmsg`, and with `sockets = true` the latter is refused. Where the tester finds a
-Chrome, the test fails there.
+It takes the first Chrome on `PATH` that it may open, or `HGL_AI_TEST_BROWSER`. A host without
+one leaves these tests out and says so. A step of the browser that does not end is stopped
+after a minute and named. **v3's tester does not run them** (hgl-ai#4314): cap's sandbox on
+Linux does not open `/opt`, where Chrome is.

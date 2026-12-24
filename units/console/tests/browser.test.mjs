@@ -1,17 +1,17 @@
 // A browser that ends or hangs is a failure that says where, and leaves nothing that keeps node
 // from its end (hgl-ai#4314). Run by tests/integration.rs with node. It needs no browser.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { mock, test } from "node:test";
-import { HANG_MS, open, start } from "./browser.mjs";
+import { HANG_MS, browser, open, start } from "./browser.mjs";
 
 /** A script in the browser's place. */
-function script(t, text) {
+function script(t, text, name = "browser") {
   const dir = mkdtempSync(join(tmpdir(), "no-browser-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const program = join(dir, "browser");
+  const program = join(dir, name);
   writeFileSync(program, `#!/bin/sh\n${text}\n`, { mode: 0o755 });
   return program;
 }
@@ -22,6 +22,24 @@ async function listens() {
   await new Promise(setImmediate);
   return process.getActiveResourcesInfo().includes("TCPServerWrap");
 }
+
+test("a browser that this run may not open is none, but one that is named is taken", { skip: process.getuid() === 0 && "root may open all" }, (t) => {
+  const { PATH, HGL_AI_TEST_BROWSER } = process.env;
+  t.after(() => {
+    process.env.PATH = PATH;
+    if (HGL_AI_TEST_BROWSER) process.env.HGL_AI_TEST_BROWSER = HGL_AI_TEST_BROWSER;
+    else delete process.env.HGL_AI_TEST_BROWSER;
+  });
+  delete process.env.HGL_AI_TEST_BROWSER;
+  const [closed, good] = [script(t, "", "google-chrome"), script(t, "", "chromium")];
+  chmodSync(closed, 0o111);
+  process.env.PATH = dirname(closed);
+  assert.equal(browser(), null);
+  process.env.PATH = [closed, good].map(dirname).join(delimiter);
+  assert.equal(browser(), good);
+  process.env.HGL_AI_TEST_BROWSER = closed;
+  assert.equal(browser(), closed);
+});
 
 test("a browser that ends at once is reported with its words", async (t) => {
   const chrome = start(script(t, "echo 'no socket for you' >&2; exit 3"));

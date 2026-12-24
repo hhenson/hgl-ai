@@ -385,8 +385,8 @@ fn a_browser_that_stops_is_reported() {
 }
 
 /// How the page changes, in a real browser with the page's files as they are embedded. A
-/// host without one runs the rest and says so: a need of the step in `tests.toml` would leave
-/// the whole verdict open there.
+/// host without one, or whose sandbox does not let it start, runs the rest and says so: a
+/// need of the step in `tests.toml` would leave the whole verdict open there.
 #[test]
 fn a_change_moves_the_page_smoothly() {
     let dir = OwnedDir::new("console-smooth").unwrap();
@@ -415,6 +415,6 @@ fn a_change_moves_the_page_smoothly() {
     let text = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{text}");
     if text.contains("# SKIP") {
-        eprintln!("not run: no Chrome on PATH and no HGL_AI_TEST_BROWSER");
+        eprintln!("not run: no Chrome on PATH that may be started, and no HGL_AI_TEST_BROWSER");
     }
 }
