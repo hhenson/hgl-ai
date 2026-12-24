@@ -32,6 +32,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
+const NO_END: &str = "the install does not end";
 /// Twice what one call of a helper can take. Nothing waits any longer for an install that
 /// is still under way then.
 const INSTALL_LIMIT: Duration = Duration::from_secs(1200);
@@ -457,6 +458,7 @@ impl Deployer<'_, '_> {
         }
         self.record.since_us = now;
         self.record.state = state;
+        self.record.order = (!self.record.at_rest()).then(|| self.flight.clone());
         self.save().await
     }
 
@@ -577,6 +579,14 @@ impl Deployer<'_, '_> {
         let f = self.flight;
         let op = f.op();
         let id = f.id();
+        // What was decided stays, also for an order that this host does not accept: the
+        // agent can have another pass before the service reads it.
+        if self.record.completed.as_deref() == Some(id) {
+            return Ok(());
+        }
+        if self.record.state != State::Broken && self.record.cancelling.as_deref() == Some(id) {
+            return self.cancelled().await;
+        }
         if let Err(why) = f.signed.verify(&op.host, keys) {
             // Nothing of it is on this host, and it never will be. An error alone would
             // leave the order open, and it holds the rolls of all hosts.
@@ -584,14 +594,17 @@ impl Deployer<'_, '_> {
             return self.cancel(why, false).await;
         }
         ensure!(self.store.name == host_key(&op.host), "wrong host");
-        if self.record.completed.as_deref() == Some(id) {
-            return Ok(());
-        }
         if self.record.state == State::Broken {
+            // Only the time limit made it broken, and nobody has judged the version. An
+            // ended order is taken back, as it would have been before the limit.
+            if self.ended
+                && self.record.reason.as_deref() == Some(NO_END)
+                && matches!(self.local.install_in_flight(), Ok(false))
+            {
+                self.record.state = State::Installing;
+                return self.reconcile(false).await;
+            }
             return self.mend().await;
-        }
-        if self.record.cancelling.as_deref() == Some(id) {
-            return self.cancelled().await;
         }
         if self.record.pending.is_some() {
             return self.notify().await;
@@ -661,7 +674,13 @@ impl Deployer<'_, '_> {
             // The hub gives a refusal again under this ID for a day, also one that only
             // came late. So the order ends here, and the unit gets another one.
             if e.is::<Refusal>() && !self.ended_meanwhile().await? {
-                return self.cancel(&format!("not confirmed: {e}"), true).await;
+                let why = format!("not confirmed: {e}");
+                if interrupted {
+                    // The switch is half done, so this is not the version before.
+                    self.record.installed = None;
+                    return self.halt(&format!("incomplete install, {why}")).await;
+                }
+                return self.cancel(&why, true).await;
             }
             return Err(e);
         }
@@ -727,11 +746,8 @@ impl Deployer<'_, '_> {
 
     /// The agent has done nothing for this order, and has nothing else under way.
     fn untouched(&self) -> bool {
-        let (r, id) = (&self.record, self.flight.id());
-        r.at_rest()
-            && r.cancelling.is_none()
-            && r.completed.as_deref() != Some(id)
-            && !r.journal.taken(id)
+        let r = &self.record;
+        r.at_rest() && r.cancelling.is_none() && !r.journal.taken(self.flight.id())
     }
 
     /// Before an order for deploy itself ends. If the marker cannot go, the order stays
@@ -772,7 +788,7 @@ impl Deployer<'_, '_> {
 
     // The marker stays: what is installed can be a version that does not start.
     async fn halt(&mut self, why: &str) -> Result<()> {
-        self.record.reason = Some(why.into());
+        self.record.reason = Some(why.chars().take(200).collect());
         self.record.journal.finish("broken");
         self.enter(State::Broken).await
     }
@@ -827,22 +843,32 @@ impl Deployer<'_, '_> {
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
-    /// order that the journal took.
+    /// order that the journal took, which can have dropped its outcome to make room.
     fn fell_back(&self) -> bool {
-        let taken = &self.record.journal.results;
         let stage = |s: State| {
             self.record
                 .seconds
                 .contains_key(s.stage().unwrap_or_default())
         };
         !self.record.withdrawn
-            && taken.contains_key(self.flight.id())
+            && self.record.journal.taken(self.flight.id())
             && (stage(State::RollingBack) || stage(State::Restoring))
     }
 
     /// The image that a repair left, healthy, and the one before it. Or what is wrong.
     async fn repaired(&mut self) -> Result<Result<(Image, Option<Image>), String>> {
         let (main, base) = self.change();
+        // The helper can still switch after a look that finds all well. No other install
+        // starts while the unit is broken, so once this one is over it stays so.
+        match self.local.install_in_flight() {
+            Ok(false) => {}
+            Ok(true) => return Ok(Err("the install is still under way".into())),
+            Err(e) => {
+                return Ok(Err(format!(
+                    "cannot tell whether the install is still under way: {e}"
+                )));
+            }
+        }
         let (installed, previous) = match self.inspect().await? {
             None => return Ok(Err("the helper gives no install status".into())),
             Some(Inspection::Incomplete { .. }) => {
@@ -901,7 +927,7 @@ impl Deployer<'_, '_> {
                 return Ok(());
             }
             // Broken, the operator can end the order once the helper is done or gone.
-            return self.halt("the install does not end").await;
+            return self.halt(NO_END).await;
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
         let Some(status) = self.inspect().await? else {
@@ -1324,6 +1350,7 @@ impl Deployer<'_, '_> {
             .await?;
         self.record.refused_pins = 0;
         self.record.completed = self.record.pending.take();
+        self.record.order = None;
         self.record.work = None;
         self.save().await
     }

@@ -16,14 +16,21 @@ pub(crate) fn pin(unit: &str, version: &str, build: &str, at: &str) -> String {
     format!("hgl-ai rules set pins.{unit} '{pin}' --reason TEXT")
 }
 
-/// Host to the command that lifts each restart hold which is not done.
+/// Host to the command that lifts each restart hold which is not done. A host without a
+/// report has not done it.
 pub(crate) fn restarts(rules: &Value, hosts: &Map<String, Value>) -> Map<String, Vec<String>> {
+    let rows = rules["dispatch_hold"]["holds"].as_array();
+    let names: Set<&str> = rows
+        .into_iter()
+        .flatten()
+        .filter_map(|hold| hold["host"].as_str())
+        .collect();
     let mut found = Map::new();
-    for (key, report) in hosts {
-        let host = key.strip_prefix("doc.deploy.host.").unwrap_or(key);
+    for host in names {
+        let report = hosts.get(&host_key(host));
         let mut clear = Vec::new();
         for id in restart::holds(rules, host).unwrap_or_default() {
-            if report["restarts"][id.to_string()] != "Done" {
+            if report.is_none_or(|r| r["restarts"][id.to_string()] != "Done") {
                 clear.push(format!("hgl-ai hold clear {id} --reason TEXT"));
             }
         }
@@ -44,14 +51,15 @@ impl Plan {
     }
 
     /// Name the way past what holds each unit. The round has named the one of its flight.
-    pub(crate) fn name_ways(&mut self) {
+    /// `fits`: the version of the unit can be installed on the platform.
+    pub(crate) fn name_ways(&mut self, fits: impl Fn(&Self, &str, &str, &str) -> bool) {
         let mut ways = Map::new();
         for unit in self.stalled.keys() {
             // An override that waits already is no reason to ask for another one.
             let mut asks = self.asks.values();
             if !self.no_way.contains(unit)
                 && !asks.any(|r| r.unit == *unit && r.force.is_some())
-                && let Some(way) = self.way_past(unit)
+                && let Some(way) = self.way_past(unit, &fits)
             {
                 ways.insert(unit.clone(), way);
             }
@@ -60,20 +68,33 @@ impl Plan {
         self.ways = ways;
     }
 
-    // An override needs a passed artifact that nothing replaced. Without one the way is
-    // the builder's.
-    fn way_past(&self, unit: &str) -> Option<String> {
+    // An override needs a passed artifact that nothing replaced, for each platform on which
+    // a host runs the unit. Without one the way is the builder's.
+    fn way_past(
+        &self,
+        unit: &str,
+        fits: &impl Fn(&Self, &str, &str, &str) -> bool,
+    ) -> Option<String> {
         let version = self.wanted.get(unit)?;
-        let platforms = self.landed.get(unit)?.get(version)?;
-        for platform in platforms {
-            // Not built yet. Builder's own status says what that waits for.
-            let (id, a) = self.latest_attempt(unit, version, platform, None)?;
-            if !a.passed {
+        let (mut builds, mut named) = (Vec::new(), false);
+        for platform in self.targets.get(unit)? {
+            if !fits(self, unit, version, platform) {
+                return None;
+            }
+            let last = self.latest_attempt(unit, version, platform, None);
+            let Some((id, a)) = last.filter(|(_, a)| a.passed) else {
+                if let Some(id) = self.marked(unit, version, platform) {
+                    named = true;
+                    builds.push(id);
+                    continue;
+                }
+                // Not built yet. Builder's own status says what that waits for.
+                let (id, _) = last?;
                 return Some(match self.retries.contains_key(id) {
                     true => format!("hgl-ai build again {id}"),
                     false => format!("hgl-ai build override without {id} STEP --reason TEXT"),
                 });
-            }
+            };
             match self.waiting.get(id) {
                 Some(cause) if cause == id => {
                     return Some(format!("hgl-ai build override fresh {id} --reason TEXT"));
@@ -87,7 +108,32 @@ impl Plan {
             {
                 return Some(format!("hgl-ai deploy recover {run} --reason TEXT"));
             }
+            // Only by its name, where a later one is no longer kept.
+            named |= self.build_gap(a);
+            builds.push(id);
         }
-        Some(roll(unit, version))
+        let mut way = roll(unit, version);
+        if named {
+            for id in builds {
+                way.push_str(" --build ");
+                way.push_str(id);
+            }
+        }
+        Some(way)
+    }
+
+    /// The newest passed build that was made without a step. An override rolls it by name.
+    fn marked(&self, unit: &str, version: &str, platform: &str) -> Option<&String> {
+        self.builds
+            .iter()
+            .filter(|(id, a)| {
+                a.passed
+                    && !a.without.is_empty()
+                    && (&*a.unit, &*a.version, &*a.platform) == (unit, version, platform)
+                    && !self.waiting.contains_key(*id)
+                    && !self.retried.contains_key(*id)
+            })
+            .max_by_key(|(id, a)| (a.seq, *id))
+            .map(|(id, _)| id)
     }
 }

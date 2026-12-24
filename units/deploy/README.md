@@ -113,7 +113,8 @@ the bridge publishes it. To move a contract to another unit, use
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
-restart that is not done. Restart waits for the agent's decision, which
+restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
+for a hold which is cleared ends with an error. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
@@ -148,21 +149,28 @@ the order's ID in `flight` of deploy status. There are two such cases:
   install the ended order, and takes it back if it was installed but not handed
   over. Until then, or while the unit is still broken, the flight is in `ended`
   and that host gets no other order.
+  A broken unit whose version nobody can tell then holds another roll only by the
+  contracts of the two versions of that order and of the prior one in the report.
 
 An install that is still under way after 20 minutes makes its unit `broken`, too: that
 is twice what one call of the helper can take. Once the helper is done or gone, the flight can
-be ended.
+be ended. Until then `end` is refused, whatever version is there.
 
 An order that the agent cannot begin ends by itself, with nothing installed, and the
 other units go first: its signer is not in the host's `keys.install`, its confirmation
 through `req.deploy.roll` was refused, or the helper gave no status for 150 seconds.
+Where a refused confirmation finds a switch half done, the unit is `broken` instead.
 
 Where rules refuse the pin of a roll-back, the flight stays open and the agent asks
 again. `ways` has the `hgl-ai rules set pins.UNIT` that sets the pin by hand. The agent
 then goes on with that one.
 
-A host with a unit in the middle of an order that is no longer under way, as after the
-set was restored, gets no order. The other hosts do. `stalled` names the host and unit.
+After the set was restored, a host can have a unit in the middle of an order that the set
+no longer has. The report has that order (`order`), and the service puts it in `ended`: the
+agent takes it back, or waits for the repair of a broken unit, and the host then gets orders
+again. The other hosts do meanwhile. A flight in that set which its host has finished before
+is dropped. A report from an older agent does not have the order.
+That host gets none, and `stalled` names the host and unit.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
@@ -315,8 +323,8 @@ host report. One that cannot connect or read a helper is never ready.
 The agent reads its units at its start. One that is no longer in
 `[deploy.agent.units]` loses its installed and prior version in the report. Its
 journal and its failed builds stay. Until it comes back, deploy treats it as a
-unit that this host never had: it gives no order for it, and does not count the
-contracts that it provides. When it comes back, the agent reads its version from
+unit that this host never had: it gives no order for it, does not count the
+contracts that it provides, and rolls the unit back on the other hosts alone. When it comes back, the agent reads its version from
 the helper, as at the first start, so any version can have been installed
 meanwhile. While the unit stays in the settings, a helper that reports another
 version than the record is an error.
@@ -456,9 +464,13 @@ beside the new one, for hours if need be:
   new version. `abandon` ends it too and starts it from the version put back.
 
 `abandon` ends a process with SIGKILL to its whole service, so the work of the
-version that is taken back is lost. It knows that version by the start of the
-process: `from` and `until` beside the journal hold the boot and the uptime
-when the new file came and went. A repeated `abandon` therefore does nothing.
+version that is taken back is lost. It knows that version by the SHA-256 of the
+program that the service's main process runs, so an old process that started again
+at any moment of an install or roll-back, with the right version, works on. It ends
+only the invocation that it looked at, and fails if the process runs neither of the
+two versions. A repeated `abandon` therefore does nothing. The program must be an ELF
+file, not a script, as a script runs as its interpreter: `verify` and the install
+refuse another, also as the version to go back to.
 
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else

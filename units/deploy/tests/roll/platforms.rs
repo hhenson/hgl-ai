@@ -168,3 +168,63 @@ async fn an_override_ends_when_a_host_joins_that_it_has_no_build_for() {
     );
     running.stop().await.unwrap();
 }
+
+fn way(p: &Plan) -> &str {
+    &p.ways["builder"]
+}
+
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_a_way_for_the_platforms_of_the_hosts_only() {
+    let (f, running) = both_gates().await;
+    let plain = format!("hgl-ai deploy override roll builder@{MAIN} --reason TEXT");
+    assert_eq!(way(&f.tick().await), plain);
+    mac_build(&f, "fail").await;
+    assert_eq!(way(&f.tick().await), plain);
+    mac_host(&f).await;
+    assert_eq!(
+        way(&f.tick().await),
+        format!("hgl-ai build override without {MAC_BUILD} STEP --reason TEXT")
+    );
+    running.stop().await.unwrap();
+}
+
+/// The build failed, and builder made it again without the step that failed.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_the_build_that_was_made_without_a_step() {
+    const MARKED: &str = "20261218-182001-aabbcc";
+    let (f, running) = both_gates().await;
+    mac_host(&f).await;
+    mac_build(&f, "pass").await;
+    let (mut failed, _) = fresh_pair(&f).await;
+    failed["status"] = json!("fail");
+    failed["steps"][0]["status"] = json!("fail");
+    failed.as_object_mut().unwrap().remove("test");
+    f.result(failed).await;
+    assert_eq!(
+        way(&f.tick().await),
+        format!("hgl-ai build override without {FRESH_BUILD} STEP --reason TEXT")
+    );
+
+    let (mut marked, _) = fresh_pair(&f).await;
+    marked["id"] = json!(MARKED);
+    marked["asked"]["event"]["body"]["id"] = json!(MARKED);
+    // As in builder's example of a marked artifact.
+    assert_eq!(marked["steps"][1]["name"], "clippy");
+    marked["steps"][1] = json!({"name":"clippy","status":"skipped",
+        "reason":"left out by the override (without)"});
+    marked["without"] = json!("clippy");
+    f.result(marked).await;
+    assert_eq!(
+        way(&f.tick().await),
+        format!(
+            "hgl-ai deploy override roll builder@{MAIN} --reason TEXT \
+             --build {MARKED} --build {MAC_BUILD}"
+        )
+    );
+    // The command goes as it is named.
+    roll(&f, &[MARKED, MAC_BUILD]).await.unwrap();
+    let flight = f.tick().await.flight.unwrap();
+    assert_eq!(flight.op().build, MARKED);
+    assert_eq!(flight.without, ["clippy"]);
+    running.stop().await.unwrap();
+}

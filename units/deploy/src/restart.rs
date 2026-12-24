@@ -92,13 +92,33 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     use futures::StreamExt;
     let key = host_key(host);
     let mut reports = h.doc_watch(&key).await?;
-    while let Some(doc) = reports.next().await {
-        let doc = doc?;
-        if doc.name != key {
+    let mut rules = h.doc_watch(RULES).await?;
+    loop {
+        let (report, cleared) = tokio::select! {
+            biased;
+            next = reports.next() => (next.context("host report watch ended")??, false),
+            next = rules.next() => {
+                let now = next.context("rules watch ended")??;
+                // The first one can be from before the hold.
+                if now.name != RULES
+                    || now.revision <= doc.revision
+                    || self::holds(&now.value, host)?.contains(&id)
+                {
+                    continue;
+                }
+                (h.doc_get(&key).await?.context("unknown host")?, true)
+            }
+        };
+        if report.name != key {
             continue;
         }
-        let state = &doc.value["restarts"][id.to_string()];
+        let state = &report.value["restarts"][id.to_string()];
         if state.is_null() {
+            ensure!(
+                !cleared,
+                "hold {id} is gone, and {host} reports no restart for it: \
+                 `hgl-ai restart {host}` asks again"
+            );
             continue;
         }
         ensure!(
@@ -108,7 +128,6 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
         );
         return Ok(json!({"host":host,"hold":id,"restart":state}));
     }
-    bail!("host report watch ended")
 }
 
 fn decide(

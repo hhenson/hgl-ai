@@ -52,6 +52,52 @@ async fn an_order_whose_confirmation_is_refused_gives_way_to_a_new_one() {
     running.stop().await.unwrap();
 }
 
+/// The report was lost in the middle of a switch, and then the confirmation is refused.
+#[tokio::test(start_paused = true)]
+async fn a_half_done_switch_stays_broken_when_its_confirmation_is_refused() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, mut running) = signed_memory(&key).await;
+    f.seed().await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap().id();
+    let (mut agent, _) = Plan::load(f.hub("deploy")).await.unwrap();
+    let theirs = agent.flight.as_mut().unwrap();
+    let mut order = theirs.signed.order.clone();
+    order.operation.build = FRESH_BUILD.into();
+    theirs.signed = order.sign(&key.keypair()).unwrap();
+    let local = Fake::new(false);
+    let (mut candidate, prior) = pair();
+    candidate.build = FRESH_BUILD.into();
+    *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
+    f.apply(&agent, &local).await.unwrap();
+    let r = builder(&f).await;
+    assert_eq!(r["state"], "broken");
+    assert!(r["installed"].is_null());
+    let why = r["reason"].as_str().unwrap();
+    assert!(why.contains("incomplete install, not confirmed"), "{why}");
+    let shown = f.tick().await;
+    assert_eq!(shown.flight.as_ref().unwrap().id(), flight);
+    assert!(shown.ways["builder"].contains(flight));
+
+    ends::asked(&f, &mut running, "e0", flight).await;
+    f.apply(&f.tick().await, &local).await.unwrap();
+    f.tick().await;
+    let refused = ends::outcome(&f, &mut running, "e0", flight).await;
+    let why = refused["refusal"].as_str().unwrap();
+    assert!(why.contains("the install is not complete"), "{why}");
+
+    ends::put(&local, false);
+    ends::asked(&f, &mut running, "e1", flight).await;
+    f.apply(&f.tick().await, &local).await.unwrap();
+    let r = builder(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert_eq!(r["failed_builds"], json!([]));
+    assert!(f.tick().await.flight.is_none());
+    ends::outcome(&f, &mut running, "e1", flight).await;
+    assert!(f.tick().await.flight.is_some());
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_order_that_the_host_does_not_accept_ends_and_the_others_roll() {
     let (mut f, running) = memory().await;
@@ -61,7 +107,10 @@ async fn an_order_that_the_host_does_not_accept_ends_and_the_others_roll() {
     let other = Credential::generate("signer").unwrap();
     f.opts.keys.install = vec![other.public_key()];
     let local = Fake::new(false);
-    f.apply(&p, &local).await.unwrap();
+    // The agent has another pass before the service reads the first one.
+    for _ in 0..2 {
+        f.apply(&p, &local).await.unwrap();
+    }
     assert!(local.calls.lock().unwrap().is_empty());
     f.opts.keys.install = keys;
     goes_on(&f, &p, "signer not authorized").await;
@@ -100,9 +149,19 @@ async fn an_install_that_does_not_end_can_be_ended() {
     assert_eq!(shown.ways["builder"], way);
     assert!(shown.blocked.unwrap().contains(&way));
 
-    // The helper is gone, and the version before is there.
-    local.busy = false;
+    // The version before is there and healthy, and the helper can still switch.
     ends::put(&local, false);
+    ends::asked(&f, &mut running, "e0", flight).await;
+    f.apply(&f.tick().await, &local).await.unwrap();
+    let shown = f.tick().await;
+    assert_eq!(shown.flight.as_ref().unwrap().id(), flight);
+    let refused = ends::outcome(&f, &mut running, "e0", flight).await;
+    let why = refused["refusal"].as_str().unwrap();
+    assert!(why.contains("the install is still under way"), "{why}");
+    assert_eq!(builder(&f).await["state"], "broken");
+
+    // The helper is gone.
+    local.busy = false;
     ends::asked(&f, &mut running, "e1", flight).await;
     f.apply(&f.tick().await, &local).await.unwrap();
     assert_eq!(builder(&f).await["state"], "idle");
@@ -113,7 +172,80 @@ async fn an_install_that_does_not_end_can_be_ended() {
     running.stop().await.unwrap();
 }
 
-/// The set was restored without the order that broke the unit there.
+async fn lose_the_flight(f: &Fleet) {
+    let h = f.hub("deploy");
+    let (mut set, rev) = Plan::load(h).await.unwrap();
+    assert!(set.flight.take().is_some());
+    set.save(h, rev).await.unwrap();
+}
+
+/// The set was restored without the order that broke the unit. The report has it.
+#[tokio::test(start_paused = true)]
+async fn a_unit_broken_by_a_lost_order_goes_on_once_it_is_repaired() {
+    let (f, running) = memory().await;
+    let (_, flight, local) = ends::broken(&f).await;
+    lose_the_flight(&f).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.ended["demo"].id(), flight);
+    assert!(p.stalled["builder"].contains(&flight), "{:?}", p.stalled);
+    // The agent looks, and it is not repaired.
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(builder(&f).await["state"], "broken");
+    assert!(f.tick().await.flight.is_none());
+
+    ends::put(&local, false);
+    ends::apply_with_pin(&f, &f.tick().await, &local).await;
+    let r = builder(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert!(r["order"].is_null());
+    let p = f.tick().await;
+    assert!(p.ended.is_empty());
+    assert_eq!(unit(&p), Some("deploy"));
+    running.stop().await.unwrap();
+}
+
+/// The restored set has a flight that its host has finished, and other ones after it.
+#[tokio::test(start_paused = true)]
+async fn a_finished_order_in_a_restored_set_is_dropped() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"]["builder"]["completed"] = Value::Null;
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    let refused = f.apply(&p, &Fake::new(false)).await.unwrap_err();
+    assert!(refused.to_string().contains("repeated completed order"));
+    assert!(f.tick().await.flight.is_none());
+    assert_eq!(unit(&f.tick().await), Some("deploy"));
+    running.stop().await.unwrap();
+}
+
+/// The order that the restored set does not have is in the middle of its install: it is
+/// taken back, and rolls again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_order_under_way_is_taken_back_and_the_host_goes_on() {
+    let (f, running) = memory().await;
+    let (first, local) = interrupted(&f).await;
+    ends::put(&local, true);
+    lose_the_flight(&f).await;
+    let p = f.tick().await;
+    let flight = first.flight.as_ref().unwrap().id();
+    assert_eq!(p.ended["demo"].id(), flight);
+    f.apply(&p, &local).await.unwrap();
+    let r = builder(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert_eq!(r["failed_builds"], json!([]));
+    assert_eq!(r["completed"], flight);
+    let p = f.tick().await;
+    assert!(p.ended.is_empty() && p.flight.is_some());
+    running.stop().await.unwrap();
+}
+
+/// The restored set does not have the order that broke the unit, and nor has the report of
+/// an older agent.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_is_not_idle_holds_no_other_host() {
     let (f, running) = memory().await;
@@ -190,5 +322,35 @@ async fn deploy_status_names_the_hold_of_a_restart_that_is_not_done() {
         .unwrap();
     let way = "hgl-ai hold clear 7 --reason TEXT";
     assert_eq!(status["restarts"], json!({"demo":[way]}));
+    // Its report is gone, and the hold is still there.
+    let h = f.hub("deploy");
+    let rev = h.doc_get(HOST).await.unwrap().unwrap().revision;
+    h.doc_delete(HOST, rev).await.unwrap();
+    let status = hgl_ai_deploy::command(f.hub("operator"), &args)
+        .await
+        .unwrap();
+    assert_eq!(status["restarts"], json!({"demo":[way]}));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_whose_hold_is_cleared_first_does_not_wait() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let args = ["restart", "demo"].map(String::from);
+    let (result, ()) = tokio::join!(hgl_ai_deploy::command(f.hub("deploy"), &args), async {
+        let hold = f
+            .answer("rules", "req.rules.set", json!({"changed":2}))
+            .await;
+        let h = f.hub("rules");
+        for holds in [json!([hold.body["value"]]), json!([])] {
+            let rev = h.doc_get(RULES).await.unwrap().unwrap().revision;
+            let rules = json!({"dispatch_hold":{"next":2,"holds":holds}});
+            h.doc_update(RULES, rules, rev).await.unwrap();
+        }
+    });
+    let why = result.unwrap_err().to_string();
+    assert!(why.contains("`hgl-ai restart demo` asks again"), "{why}");
+    assert_eq!(f.report().await["restarts"], json!({}));
     running.stop().await.unwrap();
 }

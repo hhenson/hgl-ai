@@ -170,6 +170,21 @@ impl Plan {
         }
     }
 
+    /// Drop each decided request once the kit has its record, and answers by that. A read
+    /// that fails drops nothing: the decision is only here.
+    pub(crate) async fn drop_ends(&mut self, h: &dyn Hub) -> Result<()> {
+        let decided = self.ends.iter();
+        let decided = decided.filter(|(_, end)| end.state != EndState::Pending);
+        let decided: Vec<_> = decided.map(|(id, _)| id.clone()).collect();
+        for id in decided {
+            let record = format!("doc.deploy.override.{id}");
+            if h.doc_get(&record).await?.is_some() {
+                self.ends.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
     /// Forget an ended flight once its host is back and has given the order up.
     pub(crate) fn settle_ended(&mut self, hosts: &Hosts, unreadable: &[String]) {
         self.ended.retain(|host, f| {
@@ -179,6 +194,21 @@ impl Plan {
             let record = hosts.get(host).and_then(|h| h.units.get(&f.op().unit));
             record.is_some_and(|r| r.completed.as_deref() != Some(f.id()))
         });
+    }
+
+    /// A set that was lost or restored no longer has the order that a unit is in the middle
+    /// of. Its agent gives that order up, as one that ended while the host was gone.
+    pub(crate) fn take_lost(&mut self, hosts: &Hosts) {
+        for (name, host) in hosts {
+            if self.order_of(name).is_some() {
+                continue;
+            }
+            let mut open = host.units.values().filter(|r| !r.at_rest());
+            let lost = open.find_map(|r| r.order.as_ref().filter(|f| f.op().host == *name));
+            if let Some(f) = lost {
+                self.ended.insert(name.clone(), f.clone());
+            }
+        }
     }
 
     /// The order that this host has to work on, and whether it has to give it up.
@@ -234,4 +264,45 @@ fn decide(id: &str, end: &End, r: &Record, report: Option<&Host>) -> Option<Resu
             string(&state)
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_of_a_record_loses_no_decision() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = hub.connect("deploy");
+        let end = |state| End {
+            flight: "flight".into(),
+            unit: "builder".into(),
+            host: "demo".into(),
+            since: "20261218T020000Z".into(),
+            report: 1,
+            state,
+            reason: None,
+            before: None,
+        };
+        let mut p = Plan::default();
+        // The hub refuses to read a document of the second name.
+        for (id, state) in [
+            ("a-recorded", EndState::Done),
+            ("b unreadable", EndState::Done),
+            ("c-unrecorded", EndState::Refused),
+            ("d-pending", EndState::Pending),
+        ] {
+            p.ends.insert(id.into(), end(state));
+        }
+        let record = "doc.deploy.override.a-recorded";
+        hub.doc_create(record, json!({})).await.unwrap();
+        p.drop_ends(&hub).await.unwrap_err();
+        let left: Vec<_> = p.ends.keys().map(String::as_str).collect();
+        assert_eq!(left, ["b unreadable", "c-unrecorded", "d-pending"]);
+
+        p.ends.remove("b unreadable");
+        p.drop_ends(&hub).await.unwrap();
+        let left: Vec<_> = p.ends.keys().map(String::as_str).collect();
+        assert_eq!(left, ["c-unrecorded", "d-pending"]);
+    }
 }

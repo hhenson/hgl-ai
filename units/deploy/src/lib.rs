@@ -194,8 +194,9 @@ impl Host {
             id: self.boot_id.clone(),
         }
     }
-    /// Why this host can take no order while none is under way: a set that was lost or
-    /// restored can leave a unit in the middle of one.
+    /// Why this host can take no order while none is under way. A set that was lost or
+    /// restored can leave a unit in the middle of one, see `Plan::take_lost`. This is for
+    /// a report that does not have the order, from an older agent.
     pub(crate) fn busy(&self, name: &str) -> Option<String> {
         if let Some(why) = &self.blocked {
             return Some(format!("host {name} not idle: {why}"));
@@ -239,6 +240,10 @@ pub struct Record {
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,
+    /// The order that this unit is in the middle of. The service takes it from here where
+    /// the set no longer has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<proof::Flight>,
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]
     pub refused_pins: u32,

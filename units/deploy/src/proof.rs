@@ -89,8 +89,8 @@ pub struct Plan {
     // Requests to end a flight, by ID.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ends: Map<String, end::End>,
-    // Host to the flight that was ended while it was gone. Its agent has yet to
-    // give that order up.
+    // Host to the flight that was ended while it was gone, or that a restored set had
+    // lost. Its agent has yet to give that order up.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ended: Map<String, Flight>,
     pub blocked: Option<String>,
@@ -108,6 +108,9 @@ pub struct Plan {
     pub no_way: Set<String>,
     #[serde(skip)]
     pub turn: Option<String>,
+    // Of this round, too: unit to the platforms of the hosts that run it.
+    #[serde(skip)]
+    pub targets: Map<String, Set<String>>,
     // What each unit that rolls consumes and no version in use provides. It
     // holds no roll: its provider can still be to come.
     #[serde(skip_serializing_if = "Map::is_empty")]
