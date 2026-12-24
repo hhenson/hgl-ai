@@ -888,7 +888,7 @@ async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
         summary.tests.failures = vec![crate::build::TestFailure {
             step: summary.steps[0].name.clone(),
             name: "t".into(),
-            message: format!("cc -I{set}/a -I{named}/b {set} {set}/c https://forge/x"),
+            message: format!("cc -I{set}/a -I{named}/b {set} {set}/c https://forge.example/x"),
             start: 0,
             end: 0,
             source: None,
@@ -901,7 +901,7 @@ async fn a_step_log_that_cannot_be_made_is_told_without_its_path() {
         assert_eq!(row["first_attempt"]["reason"], "[path]/logs/a.log: denied");
         assert_eq!(
             saved["tests"]["failures"][0]["message"],
-            "cc -I[path]/a -I[path]/b [path] [path]/c https://forge/x"
+            "cc -I[path]/a -I[path]/b [path] [path]/c https://forge.example/x"
         );
         let mut told = vec![saved.to_string()];
         for m in p.hub.stored() {
