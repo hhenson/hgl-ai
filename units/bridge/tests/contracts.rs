@@ -262,16 +262,45 @@ fn example_rules() -> Value {
     rules
 }
 
+/// The contracts, at `to`, with the ok overrides of a tree about one of the played host:
+/// a bridge refuses a tree of another host.
+fn with_trees_here(to: PathBuf) -> PathBuf {
+    scope::copy(&std::fs::canonicalize(contracts()).unwrap(), &to);
+    let of = "bridge/override.bridge.v1.examples";
+    std::fs::remove_file(to.join(of)).unwrap();
+    copy_fixtures(&contracts().join(of), &to.join(of));
+    for way in ["tree-remove", "tree-set-branch"] {
+        let file = to.join(of).join(format!("ok/{way}.json"));
+        let mut asked: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        asked["body"]["item"] = json!({"id":format!("{PLAYED_HOST}=demo=12"),"host":PLAYED_HOST});
+        std::fs::write(&file, asked.to_string()).unwrap();
+    }
+    to
+}
+
+/// State's row of the pull request that the ok `ready` names, open at its head.
+fn ready_pull() -> Value {
+    let asked = example("override.bridge.v1.examples/ok/ready.json");
+    let item = &asked["item"];
+    json!({"repo":item["repo"],"number":item["pr"],"head":item["head"],
+        "task":{"repo":item["repo"],"issue":item["issue"]},"folded":{"place":1,"id":"pr-44"}})
+}
+
 #[tokio::test(start_paused = true)]
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
-    let opts = options(dir.path(), "roles".into());
+    let mut opts = options(dir.path(), "roles".into());
+    let tree: hgl_ai_bridge::PlayedTree =
+        std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
+    opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
     let report = contract::service_with(
-        &[contracts()],
+        &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
-            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", example_rules());
+            p.fixtures = Fixtures::new()
+                .doc("doc.rules.v2", "rules", example_rules())
+                .doc("doc.state.pr.v1", "demo.44", ready_pull());
             sender.set(p.connect(&p.identity("builder"))).ok().unwrap();
         },
         |hub| async {
@@ -284,22 +313,7 @@ async fn service() {
         },
     )
     .await;
-    // The examples of a tree are of another host, and the hub has no such pull request.
-    let refused = [
-        ("ready", "44 is no open pull request of demo#24"),
-        ("tree-remove", "the tree is on host-a"),
-        ("tree-set-branch", "the tree is on host-a"),
-    ];
-    assert_eq!(
-        report.findings.len(),
-        refused.len(),
-        "{:#?}",
-        report.findings
-    );
-    for (found, (way, why)) in report.findings.iter().zip(refused) {
-        let of = format!("override.bridge.v1.examples/ok/{way}.json");
-        assert!(found.contains(&of) && found.contains(why), "{found}");
-    }
+    report.assert_clean();
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
 
