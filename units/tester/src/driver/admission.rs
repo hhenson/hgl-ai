@@ -467,7 +467,7 @@ impl Host {
         // Never wait on a pool lock or ledger I/O between spawn and child.wait().
         // The worker holds only weak registrations while idle. If unavailable,
         // the full byte and job reservations remain in force until release.
-        let (usage, reports) = std::sync::mpsc::channel();
+        let (usage, reports) = std::sync::mpsc::channel::<Started>();
         if let Err(e) = std::thread::Builder::new()
             .name("step-usage".into())
             .spawn(move || {
