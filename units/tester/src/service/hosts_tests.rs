@@ -131,6 +131,14 @@ async fn a_new_run_goes_to_a_host_of_its_os_and_processor_and_routing_writes_not
         assert_eq!(host.unwrap().as_deref(), to);
         assert_eq!(two.p.hub.writes().len(), writes);
     }
+    // Only the comparison of their load fails: the first that can has it.
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(PREFIX);
+    request["body"]["build"] = "20261219-120000-000001".into();
+    let host = tester
+        .request_host(&ctx(&(cut as Bus)), &message(&request))
+        .await;
+    assert_eq!(host.unwrap().as_deref(), Some("test-b"));
     // After a failed read the request is still nobody's.
     let mut again = two.example("req.tester.again.v1", "coordinator.json");
     again["body"]["id"] = OLD.into();
@@ -601,4 +609,38 @@ async fn the_log_of_a_run_is_gone_only_with_the_life_of_its_task() {
     closing::open_again(h.as_ref(), &t, 8).await.unwrap();
     assert!(!answers(OLD).await);
     assert!(answers(former).await);
+}
+
+/// hgl-ai#4642: the closure was skipped, the task was given out again, and then the
+/// closure is given to the tester after all.
+#[tokio::test(start_paused = true)]
+async fn an_old_closure_leaves_the_runs_of_a_task_that_was_given_out_since() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["purpose"] = "gate".into();
+        r["about"]["issue"] = 12.into();
+        r["status"] = "queued".into();
+        r.as_object_mut().unwrap().remove("published");
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let mut decision = two.example("evt.coordinator.decision.v2", "assign.json");
+    decision["env"]["about"] = t.clone();
+    let at = |v: &Value, place| {
+        let place = hgl_ai_kit::Place::new("examples", place);
+        Message::decode(&serde_json::to_vec(v).unwrap(), place).unwrap()
+    };
+    // No closure was taken before either of these.
+    for place in [3, 8] {
+        let handled = tester.handle(&ctx(&h), &at(&decision, place)).await;
+        assert_eq!(handled, Handled::Done);
+    }
+    decision["body"]["action"] = "closed".into();
+    decision["body"].as_object_mut().unwrap().remove("note");
+    let handled = tester.handle(&ctx(&h), &at(&decision, 5)).await;
+    assert_eq!(handled, Handled::Done);
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value, run);
+    assert!(!closing::is_closed(h.as_ref(), &t).await.unwrap());
 }

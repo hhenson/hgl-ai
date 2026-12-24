@@ -543,6 +543,9 @@ pub struct Worker {
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+    // Held while the launch records of an earlier process are taken over. That
+    // work goes on when the start that began it is dropped.
+    takeover: Arc<tokio::sync::Mutex<()>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
@@ -586,6 +589,7 @@ impl Worker {
             line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
+            takeover: Default::default(),
             discovery: Default::default(),
             binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
             binding_retries: Default::default(),
@@ -597,7 +601,12 @@ impl Worker {
     pub async fn start(&self, h: Bus) -> Result<()> {
         self.check_identity(h.as_ref())?;
         let launcher = self.lane.launcher.clone();
-        let survey = tokio::task::spawn_blocking(move || launcher.take_over()).await??;
+        let held = self.takeover.clone().lock_owned().await;
+        let survey = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            launcher.take_over()
+        })
+        .await??;
         ensure!(
             survey.live == 0 && survey.unproven.is_empty(),
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
@@ -749,7 +758,8 @@ impl Worker {
             tracing::error!(%e, "request discovery failed");
         }
     }
-    /// End what is left, as not run.
+    /// End what is left, as not run. A takeover that has begun ends first: until then
+    /// it holds launch records, and another tester could not start (hgl-ai#4642).
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
@@ -764,6 +774,10 @@ impl Worker {
             }
         }
         self.drained().await;
+        if self.takeover.try_lock().is_err() {
+            tracing::info!("the exit waits for the cap of a former tester to end");
+            drop(self.takeover.lock().await);
+        }
     }
     /// The error in full goes to this host's log. Others get it without paths.
     fn told(&self, m: &Message, e: &anyhow::Error) -> String {
@@ -1386,14 +1400,16 @@ impl Worker {
             {
                 let t = closing::decided(m).context("no task")?;
                 let lock = self.intake.lock().await;
-                if closing::opened_since(h, &t, m.place.seq).await? {
-                    return Ok(());
-                }
                 let mut ids = Vec::new();
                 for r in records(h).await? {
                     if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
                         ids.push(field(&r, "id")?.to_owned());
                     }
+                }
+                // After the listing: a run of a later life is saved after the decision
+                // that began that life, so where one was listed this read finds it.
+                if closing::opened_since(h, &t, m.place.seq).await? {
+                    return Ok(());
                 }
                 // Fence every launch before publishing closure. Do not wait
                 // for any child or release while holding intake.
