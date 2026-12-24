@@ -425,21 +425,29 @@ fn a_conflict_that_no_edit_settles_is_not_merged_and_the_prompt_says_why() {
     };
     pin("2");
     git(&["push", "-q", "origin", "q12-fix"]);
-    let before = f.head();
     git(&["checkout", "-q", "--detach", "origin/main"]);
     pin("3");
     git(&["push", "-q", "origin", "HEAD:main"]);
     let main = f.head();
     git(&["checkout", "-q", "q12-fix"]);
-    f.model("echo note >own");
-    let r = f.turn(&f.sent_back(&main));
-    f.pushed(&r);
-    assert_eq!(f.rev("HEAD^1"), Some(before));
-    assert!(f.rev("HEAD^2").is_none());
-    let prompt = f.prompt();
-    assert!(prompt.contains("could not merge main"), "{prompt}");
-    assert!(
-        prompt.contains("both sides moved the submodule dep"),
-        "{prompt}"
-    );
+    // Sent back, and met by a turn that takes main of itself.
+    let mut own = main_moved::findings();
+    own["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    for (req, said) in [
+        (f.sent_back(&main), "could not merge main"),
+        (own, "goes on without the newest main"),
+    ] {
+        let before = f.head();
+        f.model("echo note >>own");
+        let r = f.turn(&req);
+        f.pushed(&r);
+        assert_eq!(f.rev("HEAD^1"), Some(before));
+        assert!(f.rev("HEAD^2").is_none());
+        let prompt = f.prompt();
+        assert!(prompt.contains(said), "{prompt}");
+        assert!(
+            prompt.contains("both sides moved the submodule dep"),
+            "{prompt}"
+        );
+    }
 }

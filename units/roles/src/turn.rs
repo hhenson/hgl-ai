@@ -16,7 +16,7 @@ use crate::{
     target::Ask,
     way,
     work::{
-        self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
+        self, Checkpoint, Hits, MergeFor, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
         WorkRecord,
     },
 };
@@ -212,13 +212,13 @@ impl Checkout {
         let not = if let Some(base) = j.conflict() {
             let stale = |head: &str| j.stale_conflict(head);
             match self.trees.merge_conflict(&self.dir, base, &stale)? {
-                Merged::Stale(why) => Some(prompt::Merge::Without(why, vec![])),
+                Merged::Stale(why) => Some(prompt::Merge::Without(why)),
                 Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
                 _ => None,
             }
         } else if j.takes_main() && self.trees.merging(&self.dir)?.is_none() {
-            let why = self.take_main(env).await?;
-            why.map(|(why, conflicts)| prompt::Merge::Without(why, conflicts))
+            let why = self.take_main(env, MergeFor::Start).await?;
+            why.map(prompt::Merge::Without)
         } else {
             None
         };
@@ -242,29 +242,24 @@ impl Checkout {
         })
     }
 
-    /// Merge the tip of origin's main where that is clean (hgl-ai#3793), else say why the
-    /// branch goes on without it, with the conflicts. Only a fault of the checkout is an
-    /// error.
-    async fn take_main(&self, env: &Env) -> Result<Option<(String, Vec<Conflict>)>> {
+    /// Merge the tip of origin's main (hgl-ai#3793), else say why the branch goes on
+    /// without it. Only a fault of the checkout is an error.
+    async fn take_main(&self, env: &Env, purpose: MergeFor) -> Result<Option<String>> {
         if let Some(off) = Limits::read(env).off(&MERGE_MAIN) {
-            return Ok(Some((off, vec![])));
+            return Ok(Some(off));
         }
         let tip = match self.trees.main_tip().await {
             Ok(tip) => tip,
             Err(e) => {
                 let why = self.trees.diagnostic(&e.to_string());
-                return Ok(Some((format!("it could not be fetched ({why})"), vec![])));
+                return Ok(Some(format!("it could not be fetched ({why})")));
             }
         };
-        Ok(match self.trees.merge_main(&self.dir, &tip, true)? {
+        Ok(match self.trees.merge_main(&self.dir, &tip, purpose)? {
             Merged::Yes => None,
             Merged::No(why) | Merged::Stale(why) => {
-                Some((format!("{tip} was not merged, because {why}"), vec![]))
+                Some(format!("{tip} was not merged, because {why}"))
             }
-            Merged::Conflicts(conflicts) => Some((
-                format!("{tip} conflicts with it, and the merge was undone"),
-                conflicts,
-            )),
         })
     }
 
@@ -276,7 +271,7 @@ impl Checkout {
         if end.get("refusal").is_some() {
             return (end, committed);
         }
-        let why = match self.take_main(env).await {
+        let why = match self.take_main(env, MergeFor::Ready).await {
             Ok(None) => {
                 let (end, committed) = self.round_end(start, Until::Push).await;
                 if committed {
@@ -284,7 +279,7 @@ impl Checkout {
                 }
                 end["refusal"].to_string()
             }
-            Ok(Some((why, _))) => why,
+            Ok(Some(why)) => why,
             Err(e) => e.to_string(),
         };
         tracing::warn!("the Ready build goes on without the newest main: {why}");

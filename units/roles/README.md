@@ -187,8 +187,8 @@ end of the merge, so no other Git moves the branch in between. Otherwise the
 prompt says why the branch goes on without it (#4879). The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
-file that `.gitattributes` gives no text diff. A
-conflict without markers takes the file as it stands, or its deletion.
+file that `.gitattributes` keeps out of the diff, under any name. A conflict
+without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown is undone, and so is an untouched one unless the last run
 that was shown it ended well, which the journal records. A model is shown it
@@ -238,16 +238,23 @@ The role also brings the branch up to date with the tip of origin's `main`
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head. Only
-a clean merge stays. Otherwise the branch goes on without it, and at a
-start the prompt gives the reason and the conflicted files. `merge_main =
-false` turns this off, and the prompt says so. A conflict that was sent back
-is merged all the same.
+No other turn does it: a build or a review can be running at the head.
+A merge that conflicts at a start stays in the checkout, with its markers, and
+the worker settles it as one that was sent back (#4921). While a marker is left
+the round end is refused, and the next turn has both the merge and the other
+work. Before a Ready build only a clean merge stays, as no model comes after it:
+the head goes without `main`, the log names the files, and the next turn that
+takes `main`, or the send-back for the conflict, has the merge. Where `main` is
+not merged at a start, the prompt gives the reason. `merge_main = false` turns
+this off, and the prompt says so. A conflict that was sent back is merged all
+the same.
 
 No merge replaces an untracked local file. Git would overwrite an ignored
 one silently, so the role looks first and names what is in the way. Nor does
 a merge of its own stay where `main` stops ignoring a file that is there:
-the round end would commit it.
+the round end would commit it. Where the merge conflicts, the journal keeps
+what was ignored before it. The round end is refused, with the names, while
+the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Asking for a Ready build
 

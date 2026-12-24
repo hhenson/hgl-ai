@@ -69,6 +69,20 @@ pub fn service_binary() -> Option<PathBuf> {
         .or_else(|| std::env::current_exe().ok())
 }
 
+/// The file that this process was started from, also once another has its name.
+#[cfg(target_os = "linux")]
+pub fn own_program() -> Option<BinaryId> {
+    BinaryId::of(Path::new("/proc/self/exe")).ok()
+}
+
+/// macOS has no link to that file. So it is what the path names at the first call, and
+/// `main` makes that one before it does anything else.
+#[cfg(not(target_os = "linux"))]
+pub fn own_program() -> Option<BinaryId> {
+    static OWN: std::sync::OnceLock<Option<BinaryId>> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| BinaryId::of(&service_binary()?).ok())
+}
+
 /// Resolves once `path` names a file other than `start`, the same one at two looks in a
 /// row, `binary_every_seconds` of `live` apart: a file still being written, or a path
 /// missing for a moment during an upgrade, is not taken for the new binary. A changed

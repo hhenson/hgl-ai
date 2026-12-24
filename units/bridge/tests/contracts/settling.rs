@@ -164,7 +164,7 @@ impl W {
     }
 
     /// Wait until a note is queued at its worker.
-    async fn taken(&self, note: &str) {
+    pub(super) async fn taken(&self, note: &str) {
         self.h
             .p
             .hub

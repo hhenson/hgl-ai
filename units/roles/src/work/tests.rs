@@ -1056,8 +1056,8 @@ fn a_conflict_is_merged_only_onto_the_head_that_it_is_of() {
 
     // So does the undoing of a merge that had to be clean.
     e.at("merge", &edit);
-    let merged = e.trees.merge_main(&e.dir, &base, true).unwrap();
-    assert!(matches!(merged, Merged::Conflicts(_)), "{merged:?}");
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::Ready).unwrap();
+    assert_eq!(merged, Merged::No("it conflicts in both.txt".into()));
     gone();
     kept();
     clear();
@@ -2744,7 +2744,10 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         .unwrap();
     e.trees.on_main(&base).now().unwrap();
     for stopped_inside in [false, true] {
-        let merged = e.trees.merge_main(&e.dir, &base, false).unwrap();
+        let merged = e
+            .trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap();
         assert_eq!(merged, Merged::Yes);
         let (at, conflicts) = e.trees.merging(&e.dir).unwrap().unwrap();
         assert_eq!((at, conflicts.len()), (base.clone(), 1));
@@ -2763,7 +2766,9 @@ fn a_merge_that_no_model_was_shown_is_undone() {
 
     // Once shown, an untouched one goes until a run accepted it, and never a changed one.
     let shown = |accepted| {
-        e.trees.merge_main(&e.dir, &base, false).unwrap();
+        e.trees
+            .merge_main(&e.dir, &base, MergeFor::SentBack)
+            .unwrap();
         let mut rec = e.record();
         let merging = rec.merging.as_mut().unwrap();
         (merging.shown, merging.accepted) = (true, accepted);
@@ -2830,7 +2835,9 @@ fn a_merge_begins_again_only_while_it_is_wanted_and_no_step_runs() {
         .run(&e.seed, ["push", "-q", "origin", "main"])
         .unwrap();
     e.trees.on_main(&base).now().unwrap();
-    e.trees.merge_main(&e.dir, &base, false).unwrap();
+    e.trees
+        .merge_main(&e.dir, &base, MergeFor::SentBack)
+        .unwrap();
     let text = || std::fs::read_to_string(e.src().join("both.txt")).unwrap();
     let merged = text();
     e.write("both.txt", "spoiled\n");
@@ -2897,7 +2904,10 @@ impl Env {
     }
     /// Main's merge as a model was shown it.
     fn shown(&self, base: &str) {
-        let merged = self.trees.merge_main(&self.dir, base, false).unwrap();
+        let merged = self
+            .trees
+            .merge_main(&self.dir, base, MergeFor::SentBack)
+            .unwrap();
         assert_eq!(merged, Merged::Yes);
         let mut rec = self.record();
         rec.merging.as_mut().unwrap().shown = true;
@@ -2951,7 +2961,7 @@ fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
     commit(&e.git, &e.seed, "more.txt", "more\n", "main moved again");
     let base = e.land(&[]);
     let before = e.head();
-    let merged = e.trees.merge_main(&e.dir, &base, true).unwrap();
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::Ready).unwrap();
     assert!(
         matches!(&merged, Merged::No(why) if why.contains("without a commit")),
         "{merged:?}"
@@ -2959,6 +2969,36 @@ fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
     e.trees.drop_merge(&e.dir).unwrap();
     assert_eq!(e.head(), before);
     assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
+}
+
+/// hgl-ai#4921: a file over the limit can be more than the memory holds.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_s_mark_check_reads_a_hidden_file_but_none_over_the_size_limit() {
+    let e = env();
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let read = e.root.join("read");
+    // The option of the patch that shows a hidden file's text.
+    e.at("--text", &format!(": >'{}'\n", read.display()));
+    e.write("big.bin", &"\0".repeat(65));
+    match e.turn_end().unwrap_err() {
+        Refused::Size(n) => assert_eq!(n.items, ["big.bin (65 bytes)"]),
+        other => panic!("{other:?}"),
+    }
+    let (rules, until) = (rules(), Until::BeforeRepair);
+    let step = e.trees.work_step(&e.dir, &e.file, None, &rules, until);
+    assert_eq!(step.now().unwrap().unwrap().commit, None);
+    assert!(!read.exists());
+
+    std::fs::remove_file(e.src().join("big.bin")).unwrap();
+    e.write("small.bin", "\0\n<<<<<<< lost\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["small.bin:2"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(read.exists());
 }
 
 /// hgl-ai#4661: only the directory may differ from the head, and not the index.

@@ -96,6 +96,7 @@ impl Command for Tree {
                 };
                 let code = match &e {
                     TreeError::Refused(c, _) => *c,
+                    TreeError::Gone(..) => "gone",
                     TreeError::BranchBlocked(_) => "not-clean",
                     TreeError::Invalid(_) => "bad-request",
                     _ => "tree",
@@ -104,11 +105,13 @@ impl Command for Tree {
                 if let Some(way) = way {
                     message = format!("{message}. {way}");
                 }
-                Err(WithValue::new(
-                    anyhow::anyhow!("{message}"),
-                    json!({"code":code,"error":message}),
-                )
-                .into())
+                let mut value = match e {
+                    TreeError::Gone(_, receipt) => *receipt,
+                    _ => json!({}),
+                };
+                value["code"] = code.into();
+                value["error"] = message.as_str().into();
+                Err(WithValue::new(anyhow::anyhow!("{message}"), value).into())
             }
         }
     }
