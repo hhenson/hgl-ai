@@ -1,7 +1,7 @@
-//! Preparing a release, up to what it needs first: what is new, the version, the cut, the
-//! needs, and the note or the issue that asks for it (hgl-ai#4351; the design on
-//! hgl-ai#4341, section 3). It publishes nothing. All that it writes is the run's document
-//! and one issue.
+//! Preparing a release: what is new, the version, the cut, the needs, and the note or the
+//! issue that asks for it (hgl-ai#4351; the design on hgl-ai#4341, section 3); then the
+//! proofs, the reviews and the blockers ([`prove`], hgl-ai#4352). It publishes nothing. It
+//! writes the unit's documents, asks for builds, and files issues for what is missing.
 //!
 //! Each step first reads what is there and does only what is missing, and the document is
 //! written by its revision. So a run that was stopped anywhere goes on from its document,
@@ -29,9 +29,16 @@ use crate::{
     issue::{self, Issue},
     list::{Entry, List, Next, Prepare},
     redact::line,
+    reviews,
     run::{self, Run, State, StepState},
     sources::{Forge, Github, Wrong, wrong},
+    waits,
 };
+
+mod prove;
+
+pub use prove::waits_of;
+use prove::{Looked, STEPS};
 
 /// What came of a wish to start a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +220,12 @@ impl Preparer {
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
         };
         tracing::info!(%repo, %id, %version, "a release is prepared");
+        let out = view.released().iter().map(|l| l.commit.as_str()).collect();
+        let before = self.now() - figures.keep_receipts;
+        // What is left over holds nothing up, and the next run takes it away.
+        if let Err(e) = reviews::prune(self.hub.as_ref(), repo, &out, before).await {
+            tracing::warn!(%repo, why = %line(&format!("{e:#}")), "old rows are left");
+        }
         self.wake();
         Ok(Started::Yes)
     }
@@ -380,8 +393,15 @@ impl Preparer {
                 ("version", self.version(r, &mut held, figures).await)
             } else if !held.run.done("needs") {
                 ("needs", self.needs(r, &mut held).await)
+            } else if !STEPS.iter().all(|step| held.run.done(step)) {
+                let mut step = STEPS[0];
+                match self.prove(r, &mut held, figures, &mut step).await {
+                    Ok(Looked::On) => (step, Ok(Went::On)),
+                    Ok(Looked::Waits(next)) => return Ok(next),
+                    Err(e) => (step, Err(e)),
+                }
             } else {
-                // The proofs are the next piece's (hgl-ai#4352).
+                // The question is the next piece's.
                 return Ok(None);
             };
             match went {
@@ -412,7 +432,22 @@ impl Preparer {
             // Its first release, also where a tag has come since the run started.
             view.last = None;
         }
-        if let Some((version, at)) = view.landed(forge, r, &abandoned).await? {
+        let waits = waits::of(self.hub.as_ref(), &held.run).await?.waits;
+        let after = match &waits.after {
+            None => None,
+            Some(after) => {
+                let at = view.line.iter().position(|l| l.commit == *after);
+                Some(at.ok_or_else(|| wrong("the landing to cut after is not on main"))?)
+            }
+        };
+        let found = match (after, r.how.next() == Next::File) {
+            (Some(at), false) => {
+                let version = held.run.version.clone();
+                Some((version.context("the run has no version")?, at))
+            }
+            _ => view.landed(forge, r, &abandoned, after).await?,
+        };
+        if let Some((version, at)) = found {
             let commit = view.line[at].commit.clone();
             let mut changes = Vec::new();
             if view.last.is_some() {
@@ -433,7 +468,8 @@ impl Preparer {
             return Ok(Went::On);
         }
         if held.run.issue.is_none() {
-            let issue = self.ask_author(r, &held.run, figures).await?;
+            let after = waits.after.as_deref();
+            let issue = self.ask_author(r, &held.run, after, figures).await?;
             held.value["issue"] = json!(issue);
             self.save(held).await?;
         }
@@ -442,11 +478,21 @@ impl Preparer {
 
     /// File the one issue of the run, or find the one that an earlier try filed: the key
     /// and the body are the run's, so the forge adaptor makes it once.
-    async fn ask_author(&self, r: &Entry, run: &Run, figures: &Figures) -> Result<u64> {
+    async fn ask_author(
+        &self,
+        r: &Entry,
+        run: &Run,
+        after: Option<&str>,
+        figures: &Figures,
+    ) -> Result<u64> {
         let version = run.version.as_deref().context("the run has no version")?;
         let started = parse_stamp(&run.started_at).context("the run has no start")?;
         let (title, body) = cut::issue(r, run, version);
-        let key = format!("version:{}:{}", r.repo, run.started_at);
+        let mut key = format!("version:{}:{}", r.repo, run.started_at);
+        if let Some(after) = after {
+            // Each new cut that needs a version asks for its own.
+            key = format!("{key}:{}", after.get(..12).unwrap_or(after));
+        }
         let issue = Issue {
             key,
             repo: &r.repo,

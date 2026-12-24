@@ -137,11 +137,7 @@ impl Worker {
 
 /// Why a recipe gave no answer, for the log.
 fn why(e: &anyhow::Error) -> String {
-    let text = match e.downcast_ref::<crate::recipe::RecipeError>() {
-        Some(e) => crate::recipe::logged(e),
-        None => e.to_string(),
-    };
-    crate::redact::single_line(&text, HUB_MESSAGE)
+    crate::redact::single_line(&crate::recipe::told(e), HUB_MESSAGE)
 }
 
 /// A run for the newest whole artifact of each unit.
@@ -171,10 +167,12 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             tracing::warn!(%name, "build with an asking seat left out of the night");
             continue;
         }
-        let k = (
-            field(&build, "repo")?.to_owned(),
-            field(&build, "unit")?.to_owned(),
-        );
+        // The contract does not require a unit, and a run is for one.
+        let Some(unit) = build["unit"].as_str() else {
+            tracing::warn!(%name, "build without a unit left out of the night");
+            continue;
+        };
+        let k = (field(&build, "repo")?.to_owned(), unit.to_owned());
         let stamp = (
             field(&build, "started_at")?.to_owned(),
             field(&build, "id")?.to_owned(),
