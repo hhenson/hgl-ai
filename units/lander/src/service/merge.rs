@@ -14,6 +14,10 @@ const WAIT: u32 = 5;
 /// How many seconds the judgement of an override can take.
 const JUDGED: u32 = 60;
 
+/// The workspace of each repository whose override is not settled yet, for the kit's
+/// next repeat.
+type Held = BTreeMap<String, Remotes>;
+
 /// Where the answer to a [Job] comes.
 pub(super) type Answer = oneshot::Receiver<Result<Option<Changed>>>;
 
@@ -60,6 +64,15 @@ fn answer(ended: &Ended) -> Result<Changed> {
         })),
         ..Default::default()
     })
+}
+
+/// Keep the workspace for the next repeat, where the push is not settled.
+fn keep(held: &mut Held, lane: Lane, settled: &Option<Changed>) {
+    if settled.is_none()
+        && let Some(remotes) = lane.remotes
+    {
+        held.insert(lane.repo, remotes);
+    }
 }
 
 impl Lander {
@@ -125,8 +138,9 @@ impl Lander {
     /// Serve each `merge`, one at a time. [Self::work] runs it beside the loops.
     pub async fn merges(&self) -> Result<()> {
         let mut jobs = self.merging.lock().await;
+        let mut held = Held::new();
         while let Some(job) = jobs.recv().await {
-            let done = self.merge(&job.request, &job.over).await;
+            let done = self.merge(&job.request, &job.over, &mut held).await;
             // The front can be gone. Its request comes again.
             let _ = job.answer.send(done);
         }
@@ -135,7 +149,14 @@ impl Lander {
 
     /// `None`: its push is not settled yet, or the lander has a fault of its own. The
     /// kit then asks again, and the front is free meanwhile. An error is the refusal.
-    async fn merge(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+    async fn merge(
+        &self,
+        req: &Message,
+        ov: &Override,
+        held: &mut Held,
+    ) -> Result<Option<Changed>> {
+        // It goes, unless this repeat settles nothing either.
+        let earlier = ov.item.repo.as_deref().and_then(|repo| held.remove(repo));
         let s = self.settings.current();
         let (file, repo) = match permitted(&s, req, ov) {
             Ok(allowed) => allowed,
@@ -159,12 +180,24 @@ impl Lander {
         if self.same_evt().await.is_err_and(|e| e.is::<Remade>()) {
             return Ok(None);
         }
+        // The repository's loop can have settled it since. That needs no Git.
+        let known = Journal::of_override(self.hub.as_ref(), repo, &req.env.id).await;
+        if let Ok(Some(Some(ended))) = known {
+            self.poke(Some(repo));
+            return answer(&ended).map(Some);
+        }
         // In a workspace of its own: the repository's loop can be at work.
+        let again = earlier.is_some();
         let mut lane = Lane::new(repo.to_owned());
-        lane.remotes = Some(self.own_remotes(repo, &s).await?);
+        lane.remotes = Some(self.own_remotes(repo, &s, earlier).await?);
         // It can have landed before the lander stopped.
         if let Some(settled) = self.settled(&s, &lane, &named).await? {
+            keep(held, lane, &settled);
             return Ok(settled);
+        }
+        if again {
+            // A try that fails is final, so none rests on what an earlier one left.
+            lane.remotes = Some(self.own_remotes(repo, &s, None).await?);
         }
         let mut why = String::new();
         for _ in 0..TRIES {
@@ -178,6 +211,7 @@ impl Lander {
                 Ok(()) => {}
                 Err(e) if lease_lost(&e) => {
                     self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
+                    keep(held, lane, &None);
                     return Ok(None);
                 }
                 // The head moved, or it conflicts. Or the last attempt blocks, and the
@@ -186,6 +220,7 @@ impl Lander {
                 Err(e) => why = format!("{e:#}"),
             }
             if let Some(settled) = self.settled(&s, &lane, &named).await? {
+                keep(held, lane, &settled);
                 return Ok(settled);
             }
         }
@@ -204,13 +239,14 @@ impl Lander {
         let (repo, id) = (named.repo, named.request.env.id.as_str());
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
-        // The mark can move.
-        slot.fenced = false;
-        let journal = match self.journal(&mut slot, repo, &s.figures).await {
-            Ok(journal) => journal,
+        let open = match self.journal(&mut slot, repo, &s.figures).await {
+            Ok(journal) => journal.outstanding(),
             Err(e) if lease_lost(&e) => return Ok(Some(None)),
             Err(e) => return Err(e),
         };
+        // Only settling a push moves the mark. Else the loop's own stays good.
+        slot.fenced &= !open;
+        let journal = slot.journal.as_mut().context("no journal")?;
         let show = |j: &Journal| self.show_count(repo, j);
         let done = settle(journal, remotes, show).await;
         self.show_count(repo, journal);
@@ -292,7 +328,7 @@ impl Lander {
             Some(Err(e)) => Err(format!("not judged: {e:#}")),
             None => {
                 // Cut short, it can have left a lock in the workspace.
-                let remotes = self.own_remotes(repo, s).await?;
+                let remotes = self.own_remotes(repo, s, None).await?;
                 let again = remotes.stage(pr, &main, head, self.now()).await?;
                 ensure!(again == staged, "the staged merge changed");
                 lane.remotes = Some(remotes);
@@ -344,9 +380,10 @@ impl Lander {
         let repo = plan.ask.repo.clone();
         let r = self.repo(&repo);
         let mut slot = r.slot.lock().await;
-        slot.fenced = false;
         let journal = self.journal(&mut slot, &repo, &s.figures).await?;
         ensure!(!journal.outstanding(), "an earlier landing is not settled");
+        slot.fenced = false;
+        let journal = slot.journal.as_mut().context("no journal")?;
         let mark = remotes.advance_mark().await?;
         let answered = (plan.receiver.as_str(), plan.visit.as_str());
         let allowed = || {

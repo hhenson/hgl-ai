@@ -650,11 +650,12 @@ impl Queue {
         Ok(())
     }
 
-    /// An override landed this pull request, so no entry of it is needed any more,
-    /// `but` one.
-    pub(crate) fn landed(&mut self, pr: u64, but: Option<&str>) {
+    /// An override landed this head, so no entry of it is needed any more, `but` one.
+    /// An entry for another head has not what it asked for: it is judged, and refused.
+    pub(crate) fn landed(&mut self, pr: u64, head: &str, but: Option<&str>) {
+        let same = |a: &LandAsk| a.pr == pr && a.head == head;
         self.asks
-            .retain(|a| a.pr != pr || a.under_way || but == Some(a.request.as_str()));
+            .retain(|a| !same(a) || a.under_way || but == Some(a.request.as_str()));
     }
 
     /// Reconcile against fenced Git history before this transition. A

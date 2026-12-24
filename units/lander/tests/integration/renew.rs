@@ -383,7 +383,13 @@ async fn a_refusal_that_cannot_be_stated_hides_no_other_stall() -> Result<()> {
     let said = stated(&hub, STATUS);
     let shown = said.iter().find(|m| row(m, 1).1.contains(&command));
     // It is over, and still first of two.
-    assert_eq!(shown.unwrap().body["queue"], json!({"place":1,"of":2}));
+    let shown = shown.unwrap();
+    assert_eq!(shown.body["queue"], json!({"place":1,"of":2}));
+    assert!(
+        !row(shown, 8).1.contains("override merge"),
+        "{}",
+        shown.body
+    );
     assert!(stated(&hub, REFUSED).is_empty());
     let open = attempt_of(&hub);
     assert_eq!(open["ask"]["pr"], 35);
