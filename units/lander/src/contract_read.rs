@@ -5,7 +5,10 @@
 //! and sent the done.
 //! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
-use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts, visits};
+use crate::{
+    evidence::Target, history::READ_RULE, journal::Asked, review_facts::Receipt, schema::accepts,
+    tier::Seen,
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message,
@@ -23,6 +26,27 @@ pub(crate) struct Read {
     asked: u64,
     done: u64,
     ended: u64,
+}
+
+/// Where the head's present visit begins on EVT.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Present {
+    /// Evidence counts only after this place.
+    pub after: u64,
+    /// The first place that is proved to be of this visit. What rests on an
+    /// earlier one can be of an earlier visit.
+    pub began: u64,
+}
+
+impl Present {
+    /// By the newest push that the events show, also one to the same commit, and
+    /// by the receiver's word, for a move that no event told of.
+    pub fn of(seen: &Seen, asked: Option<&Asked>) -> Self {
+        Self {
+            after: seen.after.max(asked.map_or(0, |a| a.after)),
+            began: seen.after.max(asked.map_or(0, |a| a.began)),
+        }
+    }
 }
 
 /// The host of a bridge that sent an event of this kind and version.
@@ -134,26 +158,26 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
     ours.then_some(Word { m, seat, objects })
 }
 
-/// `originals` in the order of their places, and `after` the place that began
-/// the head's present visit. `designer`: the only one that the rules of now name.
+/// `originals` in the order of their places. `designer`: the only one that the
+/// rules of now name.
 pub(crate) fn check(
     t: Target<'_>,
     originals: &[&Message],
-    after: u64,
+    Present { after, began }: Present,
     designer: Option<&str>,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
     // The newest: a later request of this visit replaces the earlier. One whose
-    // note went out in an earlier visit can be put on record in this one. `after`
-    // cannot show that: the lander can first see a visit later than the coordinator.
-    let returned = visits::returned(originals.iter().copied(), (t.repo, t.pr, t.head));
+    // note went out in an earlier visit can be put on record in this one, so its
+    // trigger has to be proved of this one. `after` is too late for that: the lander
+    // can see the first visit later than the coordinator.
     let present = || {
         let all = originals.iter().copied();
         all.filter(move |m| m.place.seq > after)
     };
     let asked = present()
         .filter_map(|m| request(m, t))
-        .rfind(|asked| asked.trigger >= returned);
+        .rfind(|asked| asked.trigger >= began);
     let asked = asked.context(
         "missing: the coordinator's request for the designer's read of the contract at this head",
     )?;
@@ -399,7 +423,8 @@ mod tests {
     ) -> Result<Read> {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let originals = sorted(events);
-        check(target(&head, &main), &originals, after, designer, revoked)
+        let present = Present { after, began: 0 };
+        check(target(&head, &main), &originals, present, designer, revoked)
     }
 
     /// Whether the receipt at EVT 14 can be the final review.
@@ -643,24 +668,17 @@ mod tests {
         }
     }
 
-    /// The branch left the head and came back at EVT 6. The decision for a note of
-    /// the earlier visit is put on record only then.
+    /// The present visit began at EVT 6. The decision for a note of the earlier
+    /// one is put on record only then. `tier/tests.rs` has the events.
     #[test]
     fn a_request_of_an_earlier_visit_is_not_one_of_this() {
-        let head = "a".repeat(40);
-        let pushed = |seq: u64, head: &str, push: u64| {
-            let env = json!({"sender":"forge","about":{"repo":"demo","issue":12,"pr":34,
-                "head":head}});
-            let body = json!({"kind":"pull-request-synchronized","push":push});
-            event(seq, "evt.forge.pr", 1, env, body)
-        };
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
         for (trigger, holds) in [(2, false), (5, false), (6, true)] {
             let mut events = read(&head);
             events[4].body["trigger"] = json!(trigger);
-            events.push(pushed(1, &head, 1));
-            events.push(pushed(3, &"c".repeat(40), 2));
-            events.push(pushed(6, &head, 3));
-            match judged(&events, 6) {
+            let present = Present { after: 6, began: 6 };
+            let (t, originals) = (target(&head, &main), sorted(&events));
+            match check(t, &originals, present, Some("designer"), |_, _| false) {
                 Ok(_) => assert!(holds, "{trigger}"),
                 Err(e) => {
                     let e = e.to_string();

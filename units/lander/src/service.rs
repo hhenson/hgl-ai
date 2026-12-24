@@ -836,12 +836,14 @@ impl Lander {
                 return Err(e);
             }
         };
+        let began = known.began(about.0).context("missing visit")?;
         let asked = Asked {
             receiver: answer.receiver,
             visit: source.visit,
             facts: source.facts,
             issues: about.1.to_vec(),
             after,
+            began,
         };
         Ok((source.head, asked))
     }

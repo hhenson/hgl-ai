@@ -21,6 +21,10 @@ struct Seen {
     made: Time,
     /// The newest place that told of the head when the receiver was asked.
     told: u64,
+    /// Whether the lander knew no other visit of the pull request before. A
+    /// record from before this field does not say, and counts as another.
+    #[serde(default)]
+    first: bool,
 }
 
 pub struct Visits {
@@ -71,16 +75,26 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
+        let first = old.map_or(!self.seen.contains_key(&pr), |old| old.first);
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
             after,
             made: evt.created,
             told,
+            first,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
+    }
+
+    /// The first EVT place that is proved to be of the noted visit. The lander
+    /// saw another visit end by `after`, and cannot tell when. Of the first one
+    /// that it saw, only the events can say.
+    pub fn began(&self, pr: u64) -> Option<u64> {
+        let seen = self.seen.get(&pr)?;
+        Some(if seen.first { 0 } else { seen.after + 1 })
     }
 
     /// The pull requests with a visit.
@@ -200,42 +214,6 @@ pub fn came_back<'a>(
         }
     }
     false
-}
-
-/// The EVT place of the push that last brought the source branch back to this
-/// head, or 0 if it never left it: as `returned` in units/coordinator/src/pull.rs.
-/// `facts` come in the order of their places.
-pub(crate) fn returned<'a>(
-    facts: impl Iterator<Item = &'a Message>,
-    (repo, pr, head): (&str, u64, &str),
-) -> u64 {
-    let (mut been, mut left, mut newest, mut back) = (false, false, 0, 0);
-    for m in facts {
-        let Some(a) = &m.env.about else { continue };
-        if m.env.sender != "forge"
-            || m.env.kind != PULLS
-            || a.repo.as_deref() != Some(repo)
-            || a.pr != Some(pr)
-        {
-            continue;
-        }
-        // A copy of an earlier push moves nothing.
-        let push = m.body["push"].as_u64();
-        if push.is_some_and(|n| n <= newest) {
-            continue;
-        }
-        newest = push.unwrap_or(newest);
-        if a.head.as_deref() == Some(head) {
-            if left && push.is_some() {
-                (left, back) = (false, m.place.seq);
-            }
-            been = true;
-        } else if a.head.is_some() || push.is_some() {
-            // A push that names no head went elsewhere too.
-            left = been;
-        }
-    }
-    back
 }
 
 #[cfg(test)]
