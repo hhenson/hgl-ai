@@ -135,7 +135,7 @@ pub struct Places {
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) rolls: Map<String, (String, u64)>,
     // Of `Plan::wanted` and `Plan::main_versions`. See `settle`.
-    wanted: Map<String, u64>,
+    pub(crate) wanted: Map<String, u64>,
     main_versions: Map<String, u64>,
     // Build or run to the event that gave its evidence.
     pub(crate) builds: Map<String, u64>,

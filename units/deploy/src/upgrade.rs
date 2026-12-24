@@ -10,7 +10,6 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::limits::Live;
 use tokio::sync::watch;
@@ -137,6 +136,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     const EVERY: Duration = Duration::from_secs(30);
 
