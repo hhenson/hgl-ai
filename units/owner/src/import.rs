@@ -175,6 +175,7 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
 /// Keep in `new`, as v2 has the thread now, what was put into it here since it came in.
 fn stays(new: &mut Thread, there: Thread) {
     let mark = mark_id(&there.id);
+    let (v2s, there_open) = (there.is_v2s(), there.is_open());
     let added = there.messages.into_iter().filter(|m| {
         let id = m.id.as_deref().unwrap_or_default();
         !new.has(id) && id != mark
@@ -186,10 +187,16 @@ fn stays(new: &mut Thread, there: Thread) {
         .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
     new.decisions.extend(there.decisions);
     new.changes = there.changes;
-    // The operator closed it here.
-    if new.is_open() {
+    if new.is_open() && !there_open {
+        // The operator closed it here, or `new` is of an older file than its answer.
         new.state = there.state;
+        new.answer = there.answer;
+        if !v2s {
+            new.messages.retain(|m| m.id.as_deref() != Some(&mark));
+        }
     }
+    // v2 has none.
+    new.proposals = there.proposals;
     new.projects.extend(there.projects);
     new.updated_at = new.updated_at.clone().max(there.updated_at);
     new.seq = there.seq;

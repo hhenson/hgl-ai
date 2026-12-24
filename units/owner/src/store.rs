@@ -22,7 +22,7 @@ use futures::future::join_all;
 use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
-    hub::nats::MAX_MESSAGE_BYTES,
+    hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
@@ -189,7 +189,10 @@ pub(crate) async fn opened_at(hub: &dyn Hub, id: &str) -> Result<Option<(Opened,
         return Ok(None);
     };
     let revision = doc.revision;
-    Ok(Some((decode(doc)?, revision)))
+    let mut how: Opened = decode(doc)?;
+    // One written before its repository was checked: the hub takes no message about it.
+    how.about = how.about.filter(|about| about.check().is_ok());
+    Ok(Some((how, revision)))
 }
 
 /// Write `value` over `revision`, or where nothing is yet.
@@ -1092,7 +1095,26 @@ async fn check(hub: &dyn Hub, i: &Input, limits: &Limits, console: Option<&str>)
         ))
         .into());
     }
+    let size = kept_size(next, &i.ev.id, limits);
+    if size > MAX_DOC_BYTES {
+        return Err(refuse(format!(
+            "too long to keep: with the text of its option it would be {size} bytes, over the \
+             hub's limit of {MAX_DOC_BYTES}; shorten it by {} bytes or more",
+            size - MAX_DOC_BYTES
+        ))
+        .into());
+    }
     Ok(())
+}
+
+/// The size of the largest document that [`record`] writes for `t` with the new message
+/// `id`, with room for what comes later: the message's number and the end of its note.
+fn kept_size(mut t: Thread, id: &str, limits: &Limits) -> usize {
+    let left = t.bound(limits);
+    let own = left.cut.iter().filter(|m| m.id.as_deref() == Some(id));
+    let own = own.map(|m| encode(m).to_string().len());
+    let answer = left.answer.iter().map(|a| encode(a).to_string().len());
+    own.chain(answer).fold(t.encoded_len(), usize::max) + ENVELOPE_ROOM
 }
 
 /// The plain button that the input is.

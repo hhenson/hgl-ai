@@ -810,6 +810,24 @@ async fn a_stop_leaves_no_act_half_done() {
     }
 }
 
+/// The health check finishes a tap that a lost hub left between its steps: its act goes out
+/// with no other message or request after it.
+#[tokio::test]
+async fn an_act_goes_out_after_a_health_check() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    gate.proposes(task("p-1")).await;
+    gate.fleet.check("h-1", "inputs").await;
+    let doing = format!("doc.owner.doing.{}.p-1", gate.thread);
+    gate.fleet.bus.cut(&doing, 0);
+    assert_eq!(gate.accepts("t-1", "p-1").await.state, State::Accepted);
+    assert!(gate.fleet.sent(WRITE).is_empty());
+    let (level, detail) = gate.fleet.check("h-2", "inputs").await;
+    assert_eq!(level, Level::Ok, "{detail}");
+    gate.becomes("p-1", "done").await;
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+}
+
 /// A refusal that says only that the outcome is not known is no end: the same write goes out
 /// again under its key, so the forge makes it once. Each time it is a new request, since the
 /// real hub drops an id that it has seen and gives the old reply again.

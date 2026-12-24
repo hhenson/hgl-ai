@@ -532,6 +532,19 @@ async fn an_answer_is_bounded() {
         }
     }
     assert!(pages > 1 && seen.len() == 6);
+    // One thread with more hits than an answer holds: its row has those that fit.
+    let many = Bounds {
+        hits: 100,
+        size: 600,
+        ..bounds
+    };
+    let one = json!({ "words": "word long" });
+    let v = find(&index.held(), &index.boot, &one, &many).unwrap();
+    assert!(v.to_string().len() < 900 && schema::accepts(RESULT, &v));
+    assert_eq!(ids(&v), [c.as_str()]);
+    let found = hits(&v);
+    assert!((1..9).contains(&found.len()), "{found:?}");
+    assert_eq!(found.last().unwrap().0, "r-8", "the newest are kept");
     let v = ask(&json!({ "thread": c, "message": "r-4" }));
     let given = v["messages"].as_array().unwrap();
     assert!(v.to_string().len() < 1500 && given.iter().any(|m| m["id"] == "r-4"));

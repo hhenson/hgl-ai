@@ -562,3 +562,74 @@ async fn the_dry_run_says_what_the_import_does() {
         }
     }
 }
+
+/// More messages than a record keeps do not take the mark away: v3 still takes no answer.
+#[tokio::test]
+async fn a_long_open_thread_stays_v2s() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut rows = vec![open(Q)];
+    rows.extend((0..60).map(|n| {
+        let at = format!("20261202T0800{n:02}Z");
+        row(&format!("dec-{n}"), Q, &format!("Line {n}."), &at)
+    }));
+    let (v, ok) = fleet.brings(&text(&rows), false).await;
+    assert!(ok, "{v}");
+    let t = fleet.thread(Q).await;
+    assert_eq!(
+        (t["messages"].as_array().unwrap().len(), &t["older"]),
+        (50, &json!(12))
+    );
+    let refused = fleet.owner_says("console", "r-1", accept(Q)).await;
+    assert!(refusal(&refused).contains("v2's until v2 is retired"));
+    // Each message is there once, and v2's answer comes in as ever.
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!(full["messages"].as_array().unwrap().len(), 62);
+    fleet.brings(&text(&[answered(Q)]), false).await;
+    assert_eq!(fleet.thread(Q).await["state"], "answered");
+    fleet.said("r-2", say(Q, "Thanks.")).await;
+}
+
+/// A file from before the answer, after one that had it.
+#[tokio::test]
+async fn an_older_file_takes_no_answer_back() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    for file in [open(Q), answered(Q)] {
+        fleet.brings(&text(&[file]), false).await;
+    }
+    let before = fleet.thread(Q).await;
+    let (v, _) = fleet.brings(&text(&[open(Q)]), false).await;
+    assert_eq!(counts(&v, "threads"), [1, 0, 0]);
+    let t = fleet.thread(Q).await;
+    for field in ["state", "answer", "messages", "decisions", "updated_at"] {
+        assert_eq!(t[field], before[field], "{field}");
+    }
+    fleet.said("r-1", say(Q, "Thanks.")).await;
+}
+
+/// v2 knows no proposals: more of its words leave those that wait here.
+#[tokio::test]
+async fn a_later_file_keeps_the_proposals() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    fleet.brings(&text(&[answered(Q)]), false).await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{Q}");
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut t = doc.value;
+    let waiting = json!([{ "id": "p-1", "at": "20261202T080000Z", "act": "task",
+        "sentence": "File a task.", "state": "waiting" }]);
+    t["proposals"] = waiting.clone();
+    hub.doc_update(&name, t, doc.revision).await.unwrap();
+    let _up = fleet.start().await;
+    let mut more = answered(Q);
+    let late = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Landed." });
+    more["messages"].as_array_mut().unwrap().push(late);
+    let (v, _) = fleet.brings(&text(&[more]), false).await;
+    assert_eq!(counts(&v, "threads"), [1, 0, 0]);
+    let now = fleet.thread(Q).await;
+    assert_eq!(now["messages"].as_array().unwrap().len(), 4);
+    assert_eq!(now["proposals"], waiting);
+}

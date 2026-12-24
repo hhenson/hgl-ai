@@ -180,7 +180,12 @@ fn search(held: &Held, boot: &str, body: &Value, bounds: &Bounds) -> Result<Valu
     let (mut size, mut page) = (0, Vec::new());
     for row in rows.into_iter().take(limit) {
         let value = match row.what {
-            What::Thread(e) => shown(e, hits(e, &q, &words, bounds)),
+            What::Thread(e) => {
+                // What the row has without its hits, `,"hits":[]` and the comma after it.
+                let bare = shown(e, vec![]).to_string().len() + 11;
+                let room = bounds.size.saturating_sub(bare);
+                shown(e, hits(e, &q, &words, bounds, room))
+            }
             What::Decision(e, d) => shown(e, vec![decision(d, &words, bounds).1]),
             What::Line(line) => line.value.clone(),
         };
@@ -322,7 +327,8 @@ fn decision(d: &Decision, words: &[String], bounds: &Bounds) -> (usize, Value) {
 
 /// The places of the words in a thread, in its order. Where there are too many, those in
 /// the time that is asked for come first, then those with the most words, then the newest.
-fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds) -> Vec<Value> {
+/// Encoded they take at most `room` bytes, so that the row fits in one answer.
+fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds, mut room: usize) -> Vec<Value> {
     let any = |text: &String| words.iter().any(|w| text.contains(w.as_str()));
     let t = &e.thread;
     let mut all: Vec<(&str, usize, Value)> = Vec::new();
@@ -348,6 +354,14 @@ fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds) -> Vec<Value> {
     let mut best = order.clone();
     best.sort_by_key(|n| Reverse((q.within(all[*n].0), all[*n].1, all[*n].0, *n)));
     best.truncate(bounds.hits);
+    best.retain(|n| {
+        let size = all[*n].2.to_string().len() + 1;
+        let fits = size <= room;
+        if fits {
+            room -= size;
+        }
+        fits
+    });
     order.retain(|n| best.contains(n));
     order.into_iter().map(|n| all[n].2.take()).collect()
 }

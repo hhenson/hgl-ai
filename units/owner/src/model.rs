@@ -738,10 +738,12 @@ impl Thread {
         while self.changes.len() > limits.changes.max(1) {
             left.changes.push(self.changes.remove(0));
         }
-        while self.messages.len() > 1
-            && (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
+        // The mark of a thread of v2 says who takes its answer, so it stays.
+        let mark = crate::import::mark_id(&self.id);
+        while (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
+            && let Some(oldest) = self.oldest_but(&mark)
         {
-            left.dropped.push((self.older, self.messages.remove(0)));
+            left.dropped.push((self.older, oldest));
             self.older += 1;
         }
         let mut texts = limits.text;
@@ -764,6 +766,13 @@ impl Thread {
         cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
         left
+    }
+
+    /// Take out the oldest message that is neither `mark` nor the last one.
+    fn oldest_but(&mut self, mark: &str) -> Option<Message> {
+        let (_, others) = self.messages.split_last()?;
+        let at = others.iter().position(|m| m.id.as_deref() != Some(mark))?;
+        Some(self.messages.remove(at))
     }
 
     /// Take out the oldest proposal that has ended.
@@ -969,14 +978,11 @@ impl Thread {
     }
 }
 
-/// `repo#number` → `(repo, number)`.
+/// `repo#number` → `(repo, number)`, where the hub takes the repository in an envelope.
 pub fn parse_issue(s: &str) -> Option<(String, u64)> {
     let (r, n) = s.rsplit_once('#')?;
-    let ok = !r.is_empty()
-        && r.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let n: u64 = n.parse().ok()?;
-    (ok && n > 0).then(|| (r.to_string(), n))
+    (is_repo(r) && n > 0).then(|| (r.to_string(), n))
 }
 
 /// A repository's name as the contracts have it.
@@ -991,7 +997,7 @@ fn is_repo(s: &str) -> bool {
 /// another identifier.
 pub fn issue_ref(s: &str) -> Option<String> {
     let (repo, n) = parse_issue(s)?;
-    (is_repo(&repo) && n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
+    (n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
 }
 
 /// Characters of a decision's line at most, as `doc.owner.thread.v1` has it.
@@ -1083,6 +1089,8 @@ mod tests {
         assert_eq!(parse_issue("demo#980"), Some(("demo".into(), 980)));
         assert_eq!(parse_issue("spec/rule-7"), None);
         assert_eq!(parse_issue("a#0"), None);
+        assert_eq!(parse_issue(".demo#1"), None);
+        assert_eq!(parse_issue(&format!("{}#1", "r".repeat(101))), None);
         assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
         assert_eq!(issue_ref("demo#980").as_deref(), Some("demo#980"));
         for bad in ["spec/rule-7", ".demo#1", "demo#18446744073709551615"] {
