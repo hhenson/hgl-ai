@@ -1,0 +1,34 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "2h",
+    "--soft",
+    "6G",
+    "--",
+    "cargo",
+    "test"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "memory",
+      "soft": "6G",
+      "text": "hgl-ai cap: the 6G soft memory limit was passed"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 6900000000,
+    "mem_bytes": 8589934592,
+    "started": true,
+    "text": "hgl-ai cap: peak 6.4G of 8.0G"
+  }
+}
