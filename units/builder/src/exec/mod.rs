@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+mod memory;
 pub use local::ccache::CxxStore;
 pub mod record;
 pub use crate::cap::remote_helper;
@@ -333,6 +334,8 @@ pub struct StepRun {
     pub wall: Duration,
     pub cpu: Option<Duration>,
     pub peak: Option<u64>,
+    /// The most it was sampled to hold that the kernel cannot take back (`memory`).
+    pub held: Option<u64>,
     pub cap: Option<u64>,
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
@@ -832,6 +835,10 @@ pub trait Executor: Send + Sync {
     fn settle_outside(&self, _others: &[String]) -> Result<(), HostError> {
         Ok(())
     }
+    /// The same for every command of tree, which may still take a checkout.
+    fn settle_tree(&self) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Whether some command is not proven gone, before another try to end it.
     fn unsettled(&self) -> bool {
         false
@@ -850,6 +857,11 @@ pub trait Executor: Send + Sync {
     /// not use remote owner markers.
     fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
         Ok(())
+    }
+    /// The `locks` of the highest owner marker on a remote, which a rebuilt hub no longer
+    /// knows. `None` without one.
+    fn last_owner(&self) -> Result<Option<u128>, HostError> {
+        Ok(None)
     }
     /// Whether the remote has refused a command of this owner for a higher one.
     fn superseded(&self) -> bool {

@@ -31,8 +31,12 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Whether `f` has its lock now.
 fn try_flock(f: &std::fs::File) -> std::io::Result<bool> {
+    try_flock_as(f, libc::LOCK_EX)
+}
+
+fn try_flock_as(f: &std::fs::File, kind: libc::c_int) -> std::io::Result<bool> {
     // SAFETY: a valid descriptor.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     let e = std::io::Error::last_os_error();
@@ -60,6 +64,15 @@ impl FileLock {
     /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
     /// file listed a moment ago and removed since is not made again.
     pub fn try_lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_existing(path, libc::LOCK_EX)
+    }
+
+    /// The same for a shared hold, which only an exclusive one refuses.
+    pub(crate) fn try_shared_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+        Self::try_existing(path, libc::LOCK_SH)
+    }
+
+    fn try_existing(path: &Path, kind: libc::c_int) -> std::io::Result<Option<FileLock>> {
         let f = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -69,7 +82,7 @@ impl FileLock {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok(try_flock(&f)?.then(|| FileLock(f)))
+        Ok(try_flock_as(&f, kind)?.then(|| FileLock(f)))
     }
 
     /// Another descriptor of the same open file, as a forked child has.

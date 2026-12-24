@@ -664,7 +664,6 @@ async fn a_closure_removes_no_output_of_a_run_that_began_after_it() {
         r["about"]["issue"] = 12.into();
         r["status"] = "running".into();
         r["taking"] = true.into();
-        r["tester_owned"] = true.into();
         r.as_object_mut().unwrap().remove("published");
     })
     .await;

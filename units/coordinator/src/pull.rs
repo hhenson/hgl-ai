@@ -310,7 +310,7 @@ impl From<Stage> for Staged {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Pull {
     pub number: u64,
     // Merged, or closed with no opening on record after its last close.
@@ -330,7 +330,7 @@ pub(crate) struct Pull {
     risk_high: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamp {
     head: Option<String>,
     issue: Option<u64>,

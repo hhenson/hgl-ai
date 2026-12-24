@@ -26,7 +26,16 @@ One loop for each repository of the landing settings, beside the kit's service:
    before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
-   on `main` ends the ask.
+   on `main` ends the ask. Before the merge the head is compared with the
+   `main` that each merge left, whoever merged: of the last 256 merges
+   [recorded](#a-merge-by-hand), of each `evt.forge.pr` since, and of the lander's own last
+   landing. If it holds one that the `main` just read lacks, line 1 is `missing`, nothing is
+   judged against the older `main`, and the next look reads it again (#4815). One look reads
+   at most 1000 events, and the next follows at once. Until all are read, line 1 is `missing`,
+   and no merge is staged, no gate asked for and no refusal made that rests on `main`. They
+   are read again right before such a refusal, which waits only if that brings another
+   merge. A push to `main` without a pull request, and a merge that Forge has not told of
+   yet, are not known.
    Then ask the forge's receiver about the PR and its task, before any
    evidence is read. The answer names the receiver, the source branch's visit
    and a digest of the forge's own facts.
@@ -120,8 +129,9 @@ Each state in which the lander refuses, waits or stops, against the card in
 `hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names, always
 whole, while a line is unmet and `merge` could land that head. Where line 1 has the command
 of another way, line 8 names none. `drop` stands for
-`hgl-ai land override drop`, `set-aside` for `hgl-ai land override set-aside`, and
-`skip-merge` for `hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`.
+`hgl-ai land override drop`, `set-aside` for `hgl-ai land override set-aside`,
+`skip-merge` for `hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`, and
+`queue-renew` for `hgl-ai land override queue-renew`.
 
 | State | Shown | Way past it |
 | --- | --- | --- |
@@ -130,6 +140,7 @@ of another way, line 8 names none. `drop` stands for
 | The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
+| The head holds a commit that a merge left as `main`, and `main` lacks it (#4815) | line 1, with both commits | none needed where `main` was read too early; after a rewrite of `main`, a head without that commit, or `merge` |
 | An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
 | An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
 | A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
@@ -141,9 +152,9 @@ of another way, line 8 names none. `drop` stands for
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
-| `doc.lander.dispatch` cannot be read | the health check `landing`, with the repository, the part and the revision. Nothing is written, so the revision stays | **none yet**: a rewrite of it needs a contract (#4370, #4581) |
+| `doc.lander.dispatch` cannot be read | the health check `landing`, with the part, the revision and the whole command. Nothing is written, so the revision stays | [`queue-renew`](#a-saved-queue-that-cannot-be-read) |
 | `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
-| One of those, a page too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
+| One of those, a page or `doc.lander.dispatch` too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
 ### An override that merges
@@ -383,6 +394,58 @@ saved, which does not say of which EVT its place is: the coordinator's asks for 
 stay refused until the new EVT is past that place. An ask from the owner or the operator admits
 the head. Do not reset the copy by hand.
 
+### A saved queue that cannot be read
+
+`doc.lander.dispatch.<repo>` has the queue and the last attempt. Where a part of it cannot be
+read, nothing of the repository lands, and the lander does not guess (#4581). The health check
+`landing` has the part and the whole command:
+
+```
+hgl-ai land override queue-renew REPO --at REVISION --receiver ID --reason TEXT
+```
+
+See first that the forge's address leads to the right repository and not to a copy. `REVISION`
+is the document's, and `ID` the identity that the forge's receiver has now.
+
+- **Kept.** The old document whole, without its lease, as `doc.lander.renewal.<repo>.<request>`.
+  The override's record has it as `before`, unless the record then passes the 1 MiB of an event: then
+  `set_aside` says so. The kit has no `before_parts` yet. Then the mark
+  moves, so no push of an earlier attempt can land. The mark names
+  `ID`, so a forge with another receiver does not take it.
+- **Decided once.** What is to be done is saved before any of it, as `<that name>.plan`, with the
+  new queue as `<that name>.queue-<digest>` and its lists in pages, `<that name>.lost-<digest>`
+  and `<that name>.listed-<digest>`. A lander that takes over does the same. It
+  asks for the forge's identity again before the plan, before it states anything and before the save.
+- **The attempt** stays if it and its ask read, and is settled as always. If not, the newest mark
+  on the forge that states a landing says what landed last. If `main` holds that merge and it is
+  not stated, the lander states it: mark `rules` with the units from git and no review, or of an
+  override `override`, and `owner` where what was saved of the override does not read. In every
+  other case the attempt missed.
+- **The asks** stay if they read, and are judged as always. The attempt's own waits again, unless
+  it landed or its drop waited. If `dropping` cannot be read, it counts as dropped: ask again.
+  One whose refusal was decided ends by it.
+- **Lost asks** are those that the old document or `doc.lander.queue.<repo>` names and that do not
+  read. Each gets `evt.lander.refused`, whose line says to ask again. What it was for is read from
+  either document, then from the lander's statuses. If only its pull request is known, it is
+  refused at the head that Forge last named, and `set_aside` says so: a coordinator that still
+  waits does so at that head, and after a push it asks anew. If none of it is known, nobody is
+  told. Then push anew, or use `merge`.
+  One that only the public queue, an accepted request or the attempt names is passed over where
+  its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
+- **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
+  again. If the rows do not fit together, the queue is empty and every ask is lost.
+- **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
+  fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
+  256 characters. The last one says how many are left out and how many are cut, and the plan has
+  more: up to 1024 characters of a line and 256 KiB of dropped parts.
+- **Refused** if the lander can read the document, if it is not at `REVISION`, if the receiver is
+  another, if the settings do not allow it as for `drop`, and if the hub or the forge cannot be
+  reached before anything is written. After that the kit asks again until it is done, unless the
+  document, the receiver or the settings have changed.
+- If the lease alone cannot be read, one write drops it, and nothing else changes.
+- It waits for the end of another lander's lease.
+- Nothing lands by it.
+
 ### A saved document that cannot be read
 
 The lander rebuilds its own document (#4370, #4478). Before that it keeps the old value whole
@@ -516,13 +579,52 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the `main` of each, saved before its request leaves, so a restart repeats none after
   `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
   whatever the earlier one answers.
-- **They land in queue order.** An ask whose gate is under way lands before each ask after it.
+- **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead). An ask whose gate is under way lands before each ask after it.
   One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
   other evidence, or whose gate the builder does not take, holds up no other. A gate runs once
   the builder has its record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
-  place. Of two asks for one unit both have a gate, and the landing of the first asks for that
-  of the second again: no gate is on the staged merge of the asks before it yet.
+  place.
+
+### A gate on top of those ahead
+
+With `figures.stack_ahead` above 0, a change that depends on asks ahead of it is gated on the
+`main` that it is to land on (#4864, `src/stack.rs`). With 0, the default, each gate is on `main`
+alone, and of two asks for one unit the landing of the first asks for the gate of the second
+again. **Raise it only once each builder host has a `tree` with #4867**: an older one refuses
+such a base, and the gate is not run.
+
+- **One change depends on another** if the landing of that would void its gate, by the rule above
+  (`voided_by` in `src/past.rs`, the one test of it).
+- **The base** is the `main` of now with those under the ask merged in the order of landing: the
+  ones that it depends on, and the ones that these do. Only an ask that has its pass or lacks
+  its gate alone counts, and none whose request the builder does not take. The build, the `tests.toml`
+  and the platforms are those of the merge with the base. All else is judged on `main`.
+- **A gate is kept** while its base differs from the one of now in no input. So a pass counts once
+  those under it have landed, also as other merges or with other units in between. If one
+  leaves, only the gates on top of it are asked for again. A pass that counts on `main`
+  already lets the ask land. While the gate of an ask before it is under way it cannot land,
+  and is gated on top meanwhile.
+- **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
+  below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
+  those below have landed. The same goes for "not run".
+- **A late ask goes on top.** If one that depends on it has an older gate that still counts, it
+  lands after that one, whatever its place in the queue. After a restart the lander reads from Git what each ask
+  changes before it orders them.
+- **A conflict with one below** ends nothing. Line 5 names that one, and the ask waits without a place.
+- **Past the figure** an ask waits without a place too, and line 5 says so. If the figure falls,
+  what is under way goes on, and nothing more is asked for past it.
+- **Not stacked** are `repository`, `kit`, `contracts` and `release`, and any ask above a change
+  of `units/checks`, as the builder judges by the landed one. They
+  are gated on `main` alone. Another ask can stand on a change of `repository`.
+- **The forge keeps the base** as `refs/landing/ahead/<commit>`, which is no branch and never moves.
+  It is pushed first, then saved in `gates`, then the request leaves. It is deleted once no gate names
+  it. A deletion that fails is tried again at the next look. No request leaves before the forge
+  has its base: one that the forge lost is pushed again first.
+- **A fence** keeps an earlier holder of the lease from deleting a base: `refs/landing/ahead-fence`
+  on the forge moves under each new lease before a base is used, and with each deletion in one
+  atomic push. A drop takes a new lease too: requests on a base then wait for the next look. The mark cannot do this, as the receiver takes no other ref with it.
+- **A limit:** `from_build` cannot replay a gate on such a base before the base is on `main`.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
@@ -736,6 +838,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.retry_seconds` | 30 | wait after an error |
 | `figures.ask_seconds` | 30 | wait for the builder's reply |
 | `figures.gates_ahead` | 6 | how many asks have a gate under way [at once](#gates-ahead), at least 1. With 1 only the first in line. The builder's own limits say what runs |
+| `figures.stack_ahead` | 0 | on how many changes ahead of it a gate [may stand](#a-gate-on-top-of-those-ahead). With 0 on none |
 | `figures.risk_seconds` | 60 | wait for the forge to read the risk again, never past the lease |
 | `figures.git_seconds` | 60 | limit of one Git command |
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
@@ -771,7 +874,8 @@ passes on. `land` alone is refused and never starts the service.
 from `pending`. `override set-aside`
 [sets the last attempt aside](#an-attempt-that-holds-up-the-others): line 1 of a status has
 its command. Use
-`override skip-merge REPO#PR EVENT` with the values from the health check `landing`. The kit
+`override skip-merge REPO#PR EVENT` with the values from the health check `landing`, which also
+has the command of `override queue-renew REPO`. The kit
 also supports `skip ID` and `unskip ID`. Each request takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
@@ -803,7 +907,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   The TOML policy reader runs in tests only.
 - `build.rs` and `schema.rs` copy the rules unit's contract reader. The binary
   includes schemas from this tree and resolves their references without a checkout.
-- `redact.rs` has the masking rule and the shared cases of the other units (#3506), and the escape subset of the rules unit.
+- The masking rule, the escape and the cut of one line are the kit's `redact` module, imported in `lib.rs`.
 - `crates/forge/src/forge/{git,forgejo/land}.rs` supply the isolated Git workspace,
   merge and mirror staging. The mark takes the epoch pattern from
   `crates/release/src/release_back/git.rs`. Recovery fences before reading primary.
@@ -933,15 +1037,21 @@ that fails, and asks, overrides and a line set in the middle of an attempt that 
 landing beside them, with others that Forge names the same merge for. `skip.rs` has a merge
 that cannot be recorded, on either: the way past it, its refusals and an EVT made again.
 `unread.rs` has each saved document that the lander rebuilds, from the unreadable value to the
-work going on.
+work going on. `queue_renew.rs` has the dispatch document, which the operator renews: a bad ask,
+a lost attempt that landed or did not, a pending drop, a wrong shape, a lease, a lost attempt
+of an override, a failure of each write, and another lander after each step.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
-recipe, main moves, an inventory does not fit, and the designer's read is late.
+recipe, main moves, an inventory does not fit, the designer's read is late, and a head has
+merged a newer main than the forge first shows, by whoever moved it.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
 one that then fails, a restart between the gates, the order of the landings, a gate that no
-builder takes, two asks for one unit and the figure `gates_ahead`.
+builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
+on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
+landing in between, a change of the checks, the figure `stack_ahead`, a base that the forge
+lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.

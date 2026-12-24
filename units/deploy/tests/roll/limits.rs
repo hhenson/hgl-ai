@@ -108,7 +108,7 @@ async fn more_builds(f: &Fleet, count: usize) {
     }
 }
 
-async fn ask_roll(f: &Fleet) -> Reply {
+pub(super) async fn ask_roll(f: &Fleet) -> Reply {
     let hub = f.hub("deploy");
     let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
     let until = hub.clock().now() + chrono::Duration::seconds(30);
@@ -132,6 +132,7 @@ async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        installer: std::env::current_exe().ok(),
         file: None,
     };
     let ctx = Ctx {
@@ -613,10 +614,10 @@ pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        installer: None,
         file: f.opts.file.clone(),
     };
-    Deploy::new(opts, key.keypair())
-        .unwrap()
+    deploy(opts, key)
         .start(
             f.clients["deploy"].clone(),
             parse_stamp(BOOT).unwrap(),

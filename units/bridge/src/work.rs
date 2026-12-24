@@ -34,11 +34,50 @@ pub(super) fn ends_task(msg: &Message, seat: &kit::hub::Seat) -> bool {
     closes(msg) && dispatch::task(msg) == seat::task(seat)
 }
 
-/// Whether a topic's turn for this note claims the task's tree (roles, turn and
-/// close): an architect's sign-off reads it, and a closure removes it. A
-/// second claim ends busy, with its note spent.
-pub(super) fn claims(msg: &Message) -> bool {
-    msg.env.kind == "note.signoff" || closes(msg)
+/// What the answer to the coordinator's request for a contract read is about, where
+/// `msg` is one for the topic `seat` of the role `role` (hgl-ai#2691). The note has the
+/// name of its step (`note_id` in the coordinator's routing), which its answer names as
+/// its ask. None: it is another note, or one for another seat or task.
+pub(super) fn contract_read(
+    msg: &Message,
+    role: &str,
+    seat: &kit::hub::Seat,
+) -> Option<kit::About> {
+    let kit::hub::Seat::Topic { name, repo, issue } = seat else {
+        return None;
+    };
+    let env = &msg.env;
+    let about = env.about.as_ref()?;
+    let addressed = match env.recipient()? {
+        kit::hub::Seat::Control { name: to } => to == *name,
+        to => to == *seat,
+    };
+    let asked = role == "designer"
+        && env.kind == "note.assign"
+        && env.v == 1
+        && env.sender == "coordinator"
+        && addressed
+        && about.repo.as_ref() == Some(repo)
+        && about.issue == Some(*issue)
+        && about.pr.is_some_and(|pr| pr > 0)
+        && about.head.is_some()
+        && env.id == format!("note-{}", about.step.as_deref()?);
+    asked.then(|| kit::About {
+        repo: about.repo.clone(),
+        issue: about.issue,
+        pr: about.pr,
+        head: about.head.clone(),
+        step: about.step.clone(),
+        ask: Some(env.id.clone()),
+        ..Default::default()
+    })
+}
+
+/// Whether the turn of the topic `seat` for this note claims the task's tree (roles,
+/// turn and close): an architect's sign-off and a designer's contract read read it, and
+/// a closure removes it. A second claim ends busy, with its note spent.
+pub(super) fn claims(msg: &Message, role: &str, seat: &kit::hub::Seat) -> bool {
+    msg.env.kind == "note.signoff" || contract_read(msg, role, seat).is_some() || closes(msg)
 }
 
 /// A note for a worker or a topic that names another task, or a closure that
@@ -137,6 +176,8 @@ pub(super) struct Order<'a> {
     pub note: Option<(&'a Message, u64)>,
     /// The end whose round end this turn takes up first.
     pub owing: Option<&'a Value>,
+    /// The row of the `ready` override that starts it, with no note and no debt.
+    pub ready: Option<&'a Value>,
     /// The note is a closure that a turn took and could not finish: it runs
     /// again, with no admission of its own.
     pub again: bool,
@@ -285,7 +326,10 @@ impl Order<'_> {
         } else {
             None
         };
-        ensure!(self.note.is_some() || self.owing.is_some(), "nothing to do");
+        ensure!(
+            self.note.is_some() || self.owing.is_some() || self.ready.is_some(),
+            "nothing to do"
+        );
 
         let at = utc_stamp(now);
         let id = format!("{at}-{host}-{}-{}", token(&cfg.name), new_id());
@@ -310,8 +354,8 @@ impl Order<'_> {
         let mut request = json!({"turn_id":id,"seat":seat,"role":cfg.role,"binding":cfg.binding,
             "target":target});
         // Without it tree refuses the place of a task that was opened again.
-        if let Some(life) = bindings::in_force(value).and_then(|b| b.get("life")) {
-            request["life"] = life.clone();
+        if let Some(life) = bindings::task_life(value) {
+            request["life"] = json!(life);
         }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
@@ -348,6 +392,13 @@ impl Order<'_> {
             }
             turn["owed"] = owing["id"].clone();
             start["from_turn"] = owing["id"].clone();
+        }
+        if let Some(row) = self.ready {
+            let by = &row["request"];
+            start["override"] = by.clone();
+            turn["override"] = by.clone();
+            request["override"] = json!({"request":by,"way":ways::READY,"repo":task["repo"],
+                "issue":task["issue"],"head":row["head"]});
         }
         if let Some(revision) = value["handoff"]["revision"].as_u64() {
             // Only the record at the named revision is in force.
@@ -389,6 +440,9 @@ impl Order<'_> {
             request,
             delivered: false,
             ready: false,
+            read: self
+                .note
+                .and_then(|(msg, _)| contract_read(msg, &cfg.role, &seat)),
         };
         let given_up = match self.note {
             Some((msg, _)) => replies::given_up(bus, value, msg).await,
@@ -464,10 +518,14 @@ pub(super) async fn begin(
     let mut doc = doc.lock().await;
     seat::read(bus, &mut doc).await?;
     let host = bus.host()?;
-    let ready = bindings::in_force(&doc.value)
-        .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
+    // The row of a `ready` waits still, at the revision that the start replaces.
+    let by = &job.turn["override"];
+    let asked = by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by);
+    let ready = asked
+        && bindings::in_force(&doc.value)
+            .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
-        && (msg.is_none() || doc.value.get("ended").is_none())
+        && ((msg.is_none() && by.is_null()) || doc.value.get("ended").is_none())
         && doc.value["cleared"] != true
         && bindings::published(&doc.value);
     if !ready {
@@ -647,13 +705,14 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
-    let handler = note_send::Handler::new(
+    let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
         doc,
         (turn.clone(), job.id.clone()),
         warning.clone(),
     );
+    handler.read = job.read.clone();
     let running = RunningTurn {
         id: turn,
         job: job.id.clone(),
@@ -897,6 +956,7 @@ pub(super) async fn first(
         control: None,
         note: None,
         owing: Some(&owing),
+        ready: None,
         again: false,
         rules,
     };
@@ -1394,6 +1454,7 @@ pub(super) fn ended(
             bound["proven_by"] = end_id.clone();
         }
     }
+    ways::decide_ready(&mut next, &turn, out);
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close). One that never prepared,
@@ -1416,6 +1477,9 @@ pub(super) fn ended(
             next["ended"] = json!({"seq":seq,"ended_at":utc_stamp(now)});
             next.as_object_mut().unwrap().remove("closing");
         }
+    }
+    if ways::over(&next) {
+        ways::refuse_ready(&mut next, ways::OVER);
     }
     Ok(next)
 }
@@ -1558,6 +1622,59 @@ mod tests {
 
     fn now() -> Time {
         kit::clock::parse_stamp("20261218T000000Z").unwrap()
+    }
+
+    /// The coordinator's request, to a topic by its parts or to its seat by name, is a
+    /// contract read that claims the tree. Whatever else reaches a topic is none.
+    #[test]
+    fn only_the_coordinators_request_to_the_designers_topic_is_a_contract_read() {
+        let step = "read-41-7-demo-12";
+        let topic = seat::parts("topic.designer.demo.12").unwrap();
+        let env = json!({"id":format!("note-{step}"),"kind":"note.assign","v":1,
+            "time":"20261218T000000Z","sender":"coordinator","to_parts":topic,
+            "about":{"repo":"demo","issue":12,"pr":40,"head":H1,"step":step}});
+        let note = |env: &Value| {
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":{"text":"Read."}})).unwrap();
+            Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap()
+        };
+        let mut about = env["about"].clone();
+        about["ask"] = env["id"].clone();
+        let mut named = env.clone();
+        named.as_object_mut().unwrap().remove("to_parts");
+        named["to"] = json!("designer");
+        for env in [&env, &named] {
+            let msg = note(env);
+            assert_eq!(
+                json!(contract_read(&msg, "designer", &topic).unwrap()),
+                about
+            );
+            assert!(claims(&msg, "designer", &topic));
+        }
+        let msg = note(&env);
+        let others = ["topic.other.demo.12", "topic.designer.demo.13", "designer"];
+        for other in others.map(|name| seat::parts(name).unwrap()) {
+            assert!(contract_read(&msg, "designer", &other).is_none());
+        }
+        assert!(!claims(&msg, "architect", &topic));
+        let elsewhere = json!({"kind":"topic","name":"other","repo":"demo","issue":12});
+        for (path, value) in [
+            ("/id", json!("note-read-40-7-demo-12")),
+            ("/kind", json!("note.said")),
+            ("/v", json!(2)),
+            ("/sender", json!("bridge.one")),
+            ("/to_parts", elsewhere),
+            ("/about/repo", json!("other")),
+            ("/about/issue", json!(13)),
+        ] {
+            let mut other = env.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!claims(&note(&other), "designer", &topic), "{path}");
+        }
+        for key in ["step", "pr", "head"] {
+            let mut other = env.clone();
+            other["about"].as_object_mut().unwrap().remove(key);
+            assert!(!claims(&note(&other), "designer", &topic), "{key}");
+        }
     }
 
     fn note(kind: &str, sender: &str, issue: Option<u64>) -> Message {
@@ -2164,6 +2281,7 @@ mod tests {
         let job = Job {
             delivered: false,
             ready: false,
+            read: None,
             id: "20261218T000000Z-one-impl-1".into(),
             turn: json!({"id":"20261218T000000Z-one-impl-1","binding":1,"started_at":"20261218T000000Z",
                 "notes":[],"end_id":"t1-end","task":{"repo":"demo","issue":12},

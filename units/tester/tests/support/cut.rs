@@ -33,6 +33,7 @@ pub(crate) struct Cut {
     competing: Mutex<Option<(String, usize, Change)>>,
     given_watch: Mutex<Option<Revisions>>,
     expired: Mutex<Option<(String, Revision)>>,
+    writer: Mutex<Option<(Arc<dyn Hub>, String)>>,
 }
 
 type Change = Box<dyn Fn(&mut Value) + Send + Sync>;
@@ -62,6 +63,7 @@ impl Cut {
             competing: Mutex::default(),
             given_watch: Mutex::default(),
             expired: Mutex::default(),
+            writer: Mutex::default(),
         })
     }
 
@@ -73,6 +75,11 @@ impl Cut {
     /// The hub no longer has this revision, as after more writes than its history keeps.
     pub fn expire(&self, name: &str, revision: Revision) {
         *self.expired.lock().unwrap() = Some((name.into(), revision));
+    }
+
+    /// `by` writes the document `name` before each read of a revision.
+    pub fn write_at_reads(&self, by: Arc<dyn Hub>, name: &str) {
+        *self.writer.lock().unwrap() = Some((by, name.into()));
     }
 
     pub fn fail_next_read(&self, name: &str) {
@@ -255,6 +262,13 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        let writer = self.writer.lock().unwrap().clone();
+        if let Some((by, other)) = writer {
+            match by.doc_get(&other).await? {
+                Some(d) => by.doc_update(&other, Value::Null, d.revision).await?,
+                None => by.doc_create(&other, Value::Null).await?,
+            };
+        }
         let expired = self.expired.lock().unwrap().clone();
         if expired.is_some_and(|(key, gone)| key == name && gone == revision) {
             return Ok(None);

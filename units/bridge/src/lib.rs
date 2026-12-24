@@ -11,7 +11,9 @@ mod command;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
+mod ending;
 mod events;
+mod feed;
 mod held;
 mod host;
 mod load;
@@ -22,13 +24,13 @@ mod passed;
 mod prepared;
 mod program;
 mod recovery;
-mod redact;
 mod replies;
 mod requests;
 mod role_service;
 mod routing;
 mod seat;
 mod service;
+mod status;
 mod topics;
 mod tuning;
 mod unreported;
@@ -42,7 +44,7 @@ use dispatch_hold::{Hold, SeatConfig};
 use futures::{StreamExt, stream::FuturesUnordered};
 use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
-    hub::new_id, testing::player::Contracts,
+    hub::new_id, redact, testing::player::Contracts,
 };
 use lock::FileLock;
 pub use program::Program;
@@ -440,7 +442,7 @@ type Turns = tokio::task::JoinSet<(String, Result<TurnOut>)>;
 pub struct Bridge {
     opts: Options,
     bus: Bus,
-    boot: String,
+    boot: service::Boot,
     seats: BTreeMap<String, SeatRt>,
     bound: BTreeMap<String, bound::Bound>,
     /// Seats that could not be followed, looked at again at each beat.
@@ -458,13 +460,17 @@ pub struct Bridge {
 
 impl Bridge {
     /// The caller supplies the boot as for kit Service::boot. A restart of
-    /// this process is not a new boot.
+    /// this process is not a new boot. `boot_id` is from `way::boot_id`: it tells the
+    /// boot also after the clock was set, which changes `boot`.
     pub async fn start(
         hub: Arc<dyn Hub>,
         opts: Options,
         boot: Time,
+        boot_id: Option<String>,
     ) -> kit::hub::Result<kit::Running> {
-        Ok(service::start(hub, opts, boot).await?.0)
+        Ok(service::start(hub, opts, service::Boot::new(boot, boot_id))
+            .await?
+            .0)
     }
 
     /// Serve until `stop`, or until the seat loop or the request service ends,
@@ -474,9 +480,10 @@ impl Bridge {
         hub: Arc<dyn Hub>,
         opts: Options,
         boot: Time,
+        boot_id: Option<String>,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        service::serve(hub, opts, boot, stop).await
+        service::serve(hub, opts, service::Boot::new(boot, boot_id), stop).await
     }
 
     async fn serve_inbox(
@@ -634,7 +641,6 @@ impl Bridge {
                     }
                 }
                 self.reconcile().await?;
-                self.trim();
                 Ok::<_, anyhow::Error>(true)
             };
             tokio::select! {
@@ -661,17 +667,6 @@ impl Bridge {
         self.binds.clear();
         let _ = done.send(());
         std::future::pending().await
-    }
-
-    /// Bound what the queued notes hold in memory.
-    fn trim(&mut self) {
-        let window = self.state.tuning.held_notes;
-        for seat in self.seats.values_mut() {
-            held::trim(&mut seat.pending, window);
-        }
-        for bound in self.bound.values_mut() {
-            bound.trim(window);
-        }
     }
 
     /// Return every note that is held, so that the next start is given each

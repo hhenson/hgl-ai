@@ -11,7 +11,6 @@ pub mod http;
 mod merge_event;
 mod private_text;
 pub mod receiver;
-mod redact;
 mod schema;
 mod text;
 pub mod way;

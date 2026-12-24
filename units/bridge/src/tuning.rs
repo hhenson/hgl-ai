@@ -43,9 +43,9 @@ pub struct Tuning {
     /// No model starts under a login that was last read longer ago than this,
     /// or than a guard of the rules takes.
     pub usage_age_s: u32,
-    /// How many waiting notes of one worker's inbox stay whole in memory,
-    /// replies apart. A later one is read again when a turn takes it.
-    pub held_notes: u32,
+    /// Without effect: every waiting note stays whole. It is still taken, so
+    /// that a bridge starts with a host file that sets it.
+    pub held_notes: serde::de::IgnoredAny,
     /// A note returned at a stop comes again after this, by when the stopping
     /// process no longer pulls it. At most the hub's wait for an acknowledgement:
     /// the next start keeps the notes' order for that long.
@@ -75,9 +75,14 @@ pub struct Tuning {
     /// How long `hgl-ai bridge override` waits for the answer. The command reads it
     /// from its own host's file, each time that it runs.
     pub override_wait_s: u32,
+    /// How many receipts of ended waits a seat's document keeps, the newest. A
+    /// repeat of a request whose receipt is gone is refused.
+    pub wait_receipts: u32,
 }
 
 const HOUR_S: u32 = 3600;
+/// The receipts share the seat's document, and its limit, with all else in it.
+const MOST_RECEIPTS: u32 = 64;
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -92,7 +97,7 @@ impl Default for Tuning {
             usage_min_s: 60,
             usage_limit_s: 300,
             usage_age_s: HOUR_S,
-            held_notes: 64,
+            held_notes: serde::de::IgnoredAny,
             return_after_s: 1,
             load_every_s: 30,
             load_history_every_s: 600,
@@ -104,6 +109,7 @@ impl Default for Tuning {
             helper_report_s: HOUR_S,
             tree_limit_s: 600,
             override_wait_s: 300,
+            wait_receipts: 32,
         }
     }
 }
@@ -121,7 +127,6 @@ impl Tuning {
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
             ("usage_age_s", self.usage_age_s),
-            ("held_notes", self.held_notes),
             ("return_after_s", self.return_after_s),
             ("load_every_s", self.load_every_s),
             ("load_history_every_s", self.load_history_every_s),
@@ -133,6 +138,7 @@ impl Tuning {
             ("helper_report_s", self.helper_report_s),
             ("tree_limit_s", self.tree_limit_s),
             ("override_wait_s", self.override_wait_s),
+            ("wait_receipts", self.wait_receipts),
         ]
     }
 
@@ -155,6 +161,8 @@ impl Tuning {
                 "load_history_s is over {} times load_history_every_s, the most rows",
                 load::MOST_ROWS
             )
+        } else if self.wait_receipts > MOST_RECEIPTS {
+            format!("wait_receipts is over {MOST_RECEIPTS}")
         } else {
             return Ok(self);
         };
@@ -333,9 +341,15 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: service::Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            drain: service::Drain::load(
+                &bus,
+                PLAYED_HOST,
+                &service::Boot::new(bus.hub.clock().now(), None),
+            )
+            .await
+            .unwrap(),
             opts,
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: service::Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: Default::default(),
             bound: BTreeMap::new(),
@@ -442,6 +456,11 @@ mod tests {
         assert_eq!(set.load_history_s, 288 * 60);
         let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
         assert_eq!(set.return_after_s, 300);
+        let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
+        assert_eq!(set.wait_receipts, 64);
+        // An older host file can set this one, which has no effect any more.
+        let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
+        assert_eq!(set, Tuning::default());
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
@@ -462,6 +481,8 @@ mod tests {
             "helper_report_s=0",
             "tree_limit_s=0",
             "override_wait_s=0",
+            "wait_receipts=0",
+            "wait_receipts=65",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

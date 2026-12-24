@@ -10,7 +10,6 @@ pub mod import;
 pub mod index;
 pub mod model;
 pub mod old;
-pub mod redact;
 pub mod release;
 pub mod schema;
 pub mod service;

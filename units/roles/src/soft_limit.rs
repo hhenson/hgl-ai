@@ -125,11 +125,8 @@ impl<'a> Control<'a> {
                 body["note"] = json!({"seq":item.seq,"kind":env["kind"].as_str().unwrap().trim_start_matches("note."),"from":from});
             }
         }
-        let mut warning = json!({"id":id,"kind":"evt.roles.limit","body":body});
-        if !self.job.has_lines() {
-            warning["about"] = self.job.about();
-        }
-        json!({ "warning": warning })
+        let warning = json!({"id":id,"kind":"evt.roles.limit","body":body});
+        json!({"warning":self.job.told(warning)})
     }
     fn apply(&mut self, answer: &Value) -> Option<String> {
         let now = Instant::now();
@@ -198,13 +195,32 @@ impl<'a> Control<'a> {
         };
         let answer = self.step(bridge.ask(prepared)).await;
         self.bridge = Some(bridge);
-        // An end that came before the answer applies before a launch.
-        while let Ok(line) = self.replies.try_recv() {
-            if let Some(reason) = self.apply(&line) {
-                self.ended.get_or_insert(reason);
+        self.heard().await;
+        answer
+    }
+
+    /// Take in the lines that are here, also those that the bridge wrote while this turn did
+    /// not wait: an end among them applies before a launch.
+    pub async fn heard(&mut self) {
+        loop {
+            // The reader of the bridge's lines shares this task. The first yield polls the
+            // input, and by the end of the next one the reader has run.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            let mut quiet = true;
+            while let Ok(line) = self.replies.try_recv() {
+                quiet = false;
+                if let Some(reason) = self.apply(&line) {
+                    self.ended.get_or_insert(reason);
+                }
+            }
+            // A full queue holds the reader up. So it is done only once it had room and
+            // brought nothing.
+            if quiet || self.ended.is_some() {
+                return;
             }
         }
-        answer
     }
 
     /// Wait for the model's run, and warn at its soft limits.
@@ -260,6 +276,25 @@ mod tests {
             .await;
         assert_eq!(result, (42, None));
         assert!(lines.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_waits_to_be_read_applies_before_a_launch() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let (send, replies) = mpsc::channel(2);
+        let mut control = Control::new(&j, replies);
+        let mut end = json!({"turn":"another","reason":"stop","decision":{"action":"end"}});
+        let reader = async {
+            tokio::task::yield_now().await;
+            // More lines of other turns than the queue takes, and then the end.
+            for _ in 0..5 {
+                send.send(end.clone()).await.unwrap();
+            }
+            end["turn"] = json!(j.turn_id);
+            send.send(end).await.unwrap();
+        };
+        tokio::join!(control.heard(), reader);
+        assert_eq!(control.ended().unwrap().0, "controller ended: stop");
     }
 
     #[tokio::test(start_paused = true)]

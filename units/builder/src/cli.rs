@@ -147,7 +147,12 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) -> Result<Done> {
+pub(crate) async fn administer(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
+    cmd: &str,
+    args: &[String],
+) -> Result<Done> {
     if cmd == "shell" {
         let id = args.first().context("shell BUILD")?;
         check_build_id(id)?;
@@ -164,14 +169,14 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         // The shell owns its own tree user. A restart can free a
         // crashed shell without releasing a still-live one.
         let user = new_build_id();
-        let marker = lane.shell_marker(&user)?;
-        let _held = crate::lock::FileLock::lock_file(&marker)?;
+        let (marker, _held) = lane.hold_shell_marker(&user)?;
         let mut record = d.value;
         record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
             let (ws, _) = lane.take(&record, &Default::default())?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
+        lane.follow_owner()?;
         // The builder frees what the marker still names.
         if lane.free_owned(&user)? {
             std::fs::remove_file(marker)?;

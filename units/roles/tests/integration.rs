@@ -28,6 +28,7 @@ mod platform;
 mod prepared;
 mod relay;
 mod review;
+mod said;
 mod stalled;
 mod triage;
 
@@ -88,6 +89,8 @@ struct Fixture {
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
+    /// The role that [`Fixture::asked`] waits for, to kill it from another thread.
+    asking: prepared::Shared,
 }
 
 impl Fixture {
@@ -208,6 +211,7 @@ esac"#
             cap,
             location,
             run,
+            asking: prepared::Shared::default(),
         };
         f.adaptor("exec run/program \"$@\"");
         f

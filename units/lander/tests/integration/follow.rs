@@ -379,10 +379,12 @@ async fn an_ask_and_an_override_for_a_followed_repository_move_nothing() -> Resu
     for name in ["attempt", "was", "receiver"] {
         aside[name] = json!("n-1");
     }
+    let renewal = json!({"repo":"demo","at":1,"receiver":"n-1"});
     for (way, item, v) in [
         ("merge", item, 1),
         ("drop", drop, 1),
         ("set-aside", aside, 2),
+        ("queue-renew", renewal, 3),
     ] {
         let body = json!({"way":way,"item":item,"reason":"stuck"});
         let request = Draft::new("req.lander.override", body);

@@ -13,6 +13,8 @@ pub struct Cmd {
     pub(crate) deadline: Option<Instant>,
     output_limit: u64,
     exit_poll: Duration,
+    /// Stay in the process group of this process, and end with it.
+    in_group: bool,
 }
 
 impl Cmd {
@@ -24,6 +26,7 @@ impl Cmd {
             deadline: None,
             output_limit: u64::MAX,
             exit_poll: crate::limits::Limits::default().exit_poll(),
+            in_group: false,
         }
     }
     pub fn arg(mut self, a: impl Into<String>) -> Self {
@@ -98,7 +101,7 @@ pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
     // For recovery the caller owns
     // the peer until return, even if the worker is stuck inside spawn or
     // reap. Its close cancels the privileged helper across the sudo boundary.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let (_cancel, input) = {
         let (cancel, socket) = std::os::unix::net::UnixStream::pair()?;
         (
@@ -106,10 +109,26 @@ pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
             Some(Stdio::from(std::os::fd::OwnedFd::from(socket))),
         )
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let input = None;
 
     run_until(cmd, input, deadline)
+}
+
+/// A tool of the system, which gets no input. It stays in the group of this process, so
+/// that the end of a supervised verb ends it too.
+pub(crate) fn run_alone(cmd: &Cmd) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing command deadline"))?;
+    let mut cmd = cmd.clone();
+    cmd.in_group = true;
+    run_until(&cmd, None, deadline)
+}
+
+#[cfg(feature = "integration")]
+pub fn run_alone_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
+    run_alone(&cmd.finish_by(deadline))
 }
 
 pub(crate) fn run_reserved(cmd: &Cmd, reservation: std::fs::File) -> io::Result<Output> {
@@ -128,6 +147,15 @@ pub fn run_reserved_fixture(
     deadline: Instant,
 ) -> io::Result<Output> {
     run_reserved(&cmd.finish_by(deadline), reservation)
+}
+
+/// With a file as its input, and nothing that outlives an expired caller: the whole
+/// process group is ended.
+pub(crate) fn run_with_input(cmd: &Cmd, input: std::fs::File) -> io::Result<Output> {
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing command deadline"))?;
+    run_until(cmd, Some(input.into()), deadline)
 }
 
 fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<Output> {
@@ -156,7 +184,7 @@ fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
     for (k, v) in &cmd.env {
         c.env(k, v);
     }
-    {
+    if !cmd.in_group {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
     }
@@ -195,7 +223,7 @@ fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
     // both pipes after that leader exits. The unreaped leader keeps the process group ID reserved until cancellation.
     let expire = |mut child: std::process::Child| {
         #[cfg(unix)]
-        {
+        if !cmd.in_group {
             // SAFETY: the child leads its own, still reserved group.
             unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         }

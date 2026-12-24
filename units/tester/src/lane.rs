@@ -20,7 +20,6 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -32,8 +31,6 @@ use followed::{Followed, InForce};
 pub struct Settings {
     pub host: String,
     pub root: PathBuf,
-    /// Only needed to release claims and locate output from pre-#2869 runs.
-    pub tree: Option<PathBuf>,
     #[serde(flatten)]
     pub figures: Figures,
     /// Where the figures are read again. Without it they stay as they are.
@@ -100,11 +97,7 @@ pub fn about(r: &Value) -> &Value {
 /// The task a run is for, by the issue it names. A pull request's number is no
 /// issue. Shared work is for no task ([`shared`]).
 pub fn task(r: &Value) -> Option<Value> {
-    // An older tester took a run without the copy as one of no task: it made no
-    // claim for it, and the output is not with the task's.
-    let taken_without = r["taking"] == true && r["tester_owned"] != true;
-    let about = if taken_without { &r["about"] } else { about(r) };
-    let issue = about["issue"].as_u64().filter(|_| !shared(r))?;
+    let issue = about(r)["issue"].as_u64().filter(|_| !shared(r))?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -140,6 +133,24 @@ fn artifact_host(build: &Value) -> Result<&str> {
         Some(host) => Ok(host),
         None => field(build, "host"),
     }
+}
+
+/// Why nothing may be stated of the build `b`, if its work is replaced.
+pub(crate) fn replaced(b: &Value) -> Option<String> {
+    let id = b["id"].as_str().unwrap_or_default();
+    (!b["replaced"].is_null()).then(|| match b["replaced"]["by"].as_str() {
+        Some(by) => format!("build replaced: {by} is in place of {id}"),
+        None => format!("build replaced: {id}"),
+    })
+}
+
+/// An artifact or a release build is of one version. An older tester did not save it.
+pub(crate) fn check_version(r: &Value, b: &Value) -> Result<()> {
+    ensure!(
+        r["version"].is_null() || r["version"] == b["version"],
+        "build is of another version than its event says"
+    );
+    Ok(())
 }
 
 /// Reads the artifacts of one build, one piece after the other.
@@ -501,6 +512,47 @@ impl Lane {
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
     }
+    /// Refuse a build whose work is replaced: its own, or that of the build it reuses. That
+    /// one must be of the same unit and platform too, as `b` alone says whose work it is.
+    pub(crate) async fn in_force(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        if let Some(why) = replaced(b) {
+            bail!(why);
+        }
+        let Some(from) = b["reused"]["from"].as_str() else {
+            return Ok(());
+        };
+        let maker = self.build(h, from).await?;
+        ensure!(
+            ["repo", "unit", "platform", "arch"]
+                .iter()
+                .all(|k| maker[k] == b[k]),
+            "build reuses the work of another unit or platform"
+        );
+        // A gate has no version, and an artifact can state its work.
+        ensure!(
+            maker["version"].is_null()
+                || b["version"].is_null()
+                || maker["version"] == b["version"],
+            "build reuses the work of another version"
+        );
+        match replaced(&maker) {
+            Some(why) => bail!(why),
+            None => Ok(()),
+        }
+    }
+    /// The build under test of the run `r`, where that is not the one with its tests.
+    async fn under_test(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(id) = r["for"].as_str() else {
+            return Ok(None);
+        };
+        let source = self.build(h, id).await?;
+        ensure!(
+            source["unit"] == r["unit"] && source["repo"] == r["repo"],
+            "wrong artifact under test"
+        );
+        self.in_force(h, &source).await?;
+        Ok(Some(source))
+    }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
         crate::build::check_repo(repo)?;
@@ -544,7 +596,7 @@ impl Lane {
             other => other?,
         };
         let dir: PathBuf = match serde_json::from_slice(&bytes) {
-            // Older owners created the destination before writing the path.
+            // A host that lost power can leave the name without its data.
             Err(e) if e.is_eof() => return Ok(None),
             Err(e) => bail!("unreadable run index: {}", place(&e)),
             Ok(dir) => dir,
@@ -598,111 +650,11 @@ impl Lane {
         let (host, step) = (&self.cfg.host, body["step"].as_str());
         crate::log::saved_redacted(&dir, id, host, step, body["bytes"].as_str())
     }
-    fn legacy_key(&self, t: &Value) -> Result<String> {
-        let repo = field(t, "repo")?;
-        crate::build::check_repo(repo)?;
-        let issue = t["issue"].as_u64().context("missing task")?;
-        Ok(format!("{}={repo}={issue}", self.cfg.host))
-    }
-
-    fn legacy_tree(&self, args: &[&str], request: Option<&Path>) -> Result<(Option<i32>, Value)> {
-        let tree = self.cfg.tree.as_ref().context("legacy run needs tree")?;
-        let invoke = |prefix: &[&str]| {
-            let mut cmd = Command::new(tree);
-            cmd.args(prefix)
-                .args(args)
-                .arg("--json")
-                .stdin(Stdio::null());
-            if let Some(path) = request {
-                cmd.arg("--request").arg(path);
-            }
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            crate::exec::launch::start_child(&mut cmd)?.wait_with_output()
-        };
-        // Legacy wrappers take the verb directly. The standalone v3
-        // program requires the unit name and returns usage before dispatch.
-        let mut out = invoke(&[])?;
-        if out.status.code() == Some(hgl_ai_kit::command::EXIT_USAGE) && out.stdout.is_empty() {
-            out = invoke(&["tree"])?;
-        }
-        let v = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
-        Ok((out.status.code(), v))
-    }
-
-    // An older worker may have died after tree make, before even the
-    // directory index existed. Release only that run's claim.
-    pub fn free_legacy(&self, t: &Value, id: &str) -> Result<()> {
-        let key = self.legacy_key(t)?;
-        let mut request = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
-        serde_json::to_writer(
-            &mut request,
-            &json!({"key":key,"user":{"kind":"run","run":id}}),
-        )?;
-        let (exit, v) = self.legacy_tree(&["free"], Some(request.path()))?;
-        // Both the place lock and a conflicting user report in-use.
-        // Only the latter identifies an owner (tree's JSON user and key,
-        // or the human-readable form in the free contract example).
-        let another_owner = exit == Some(1)
-            && v["code"] == "in-use"
-            && v["error"]
-                .as_str()
-                .and_then(|s| s.rsplit_once(" has "))
-                .is_some_and(|(owner, place)| {
-                    // Tree sanitizes the diagnostic, including the key.
-                    // Compare its rendering of this request's key only.
-                    !owner.is_empty()
-                        && (place == key
-                            || place == "the tree"
-                            || place == crate::redact::redact(&key))
-                });
-        ensure!(
-            (exit == Some(0) && v["key"] == key && v["freed"].is_boolean())
-                || another_owner
-                || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
-            "could not release task place"
-        );
-        Ok(())
-    }
-
-    fn remove_legacy(&self, t: &Value, legacy: &[String]) -> Result<()> {
-        let key = self.legacy_key(t)?;
-        let (exit, listing) = self.legacy_tree(&["list", "--local"], None)?;
-        ensure!(exit == Some(0), "could not locate legacy run output");
-        let mut rows = listing
-            .as_array()
-            .context("invalid tree listing")?
-            .iter()
-            .filter(|row| row["key"] == key);
-        if let Some(row) = rows.next() {
-            let primary = Path::new(field(row, "path")?);
-            ensure!(
-                rows.next().is_none()
-                    && row["host"] == self.cfg.host
-                    && row["kind"] == "task"
-                    && row["task"] == *t
-                    && primary.is_absolute(),
-                "invalid legacy task tree"
-            );
-            cleanup::legacy(primary, legacy)?;
-        }
-        // A missing place normally means another service already removed
-        // it. Refuse to forget evidence still present at an old location.
-        for id in legacy {
-            if let Some(dir) = self.indexed(id)? {
-                ensure!(!dir.try_exists()?, "legacy run output remains");
-            }
-        }
-        Ok(())
-    }
-
-    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+    pub fn remove(&self, t: &Value, ids: &[String]) -> Result<()> {
         // Derive deletion targets from the task and the run records,
-        // never the index. Both layouts can predate index publication.
-        for id in ids.iter().chain(legacy) {
+        // never the index. A stop can come before the index is written.
+        for id in ids {
             check_build_id(id)?;
-        }
-        if !legacy.is_empty() {
-            self.remove_legacy(t, legacy)?;
         }
         // The task can be open again by now, with output of new runs (hgl-ai#4642).
         let root = self.task_root(t)?;
@@ -752,9 +704,12 @@ impl Lane {
         );
         // The steps and the result follow this read, not the one before admission.
         // So what that one was held to holds for this one, before anything is fetched.
+        check_version(r, &b)?;
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
+        self.in_force(h, &b).await?;
+        let under_test = self.under_test(h, r).await?;
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;
@@ -763,12 +718,7 @@ impl Lane {
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(other) = r["for"].as_str() {
-            let source = self.build(h, other).await?;
-            ensure!(
-                source["unit"] == r["unit"] && source["repo"] == r["repo"],
-                "wrong artifact under test"
-            );
+        if let Some(source) = under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
             fetch(h, &source, &under, &mut inputs, cancel, self).await?;
@@ -971,8 +921,6 @@ fn only_an_issue_on_task_work_names_a_task() {
         "asked":{"request":{"env":{"about":both}}}});
     assert_eq!(task(&r), bound);
     r["taking"] = true.into();
-    assert_eq!(task(&r), None);
-    r["tester_owned"] = true.into();
     assert_eq!(task(&r), bound);
     r["kind"] = "release".into();
     r["purpose"] = "artifact".into();
@@ -1052,10 +1000,10 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     // A run that is not named keeps its output.
-    lane.remove(&task, &ids[..1], &[]).unwrap();
+    lane.remove(&task, &ids[..1]).unwrap();
     assert!(!dir.exists() && second.exists());
     for _ in 0..2 {
-        lane.remove(&task, &ids, &[]).unwrap();
+        lane.remove(&task, &ids).unwrap();
         assert!(!second.exists() && !second.parent().unwrap().exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());

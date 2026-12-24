@@ -4,9 +4,10 @@
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
-last turn of any of the first three control seats on a task. The bridge supplies
-the binding, deliveries and task context. It publishes the returned messages and
-merges the returned parts of the handoff. The role has no hub
+turn of any of the first three control seats for the owner's words, or its last
+turn on a task. The bridge supplies the binding, deliveries and task context. It
+publishes the returned messages and merges the returned parts of the handoff.
+The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
@@ -18,15 +19,18 @@ cannot release the active turn's claim. Beside it is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
-a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
-the commit and push facts and restores the previous waits.
+a new turn answers `in-use` and a round end stays owed. On macOS the
+process groups of such a run are kept beside the lock for the next try.
+If release fails, the role keeps the commit and push facts and restores
+the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
-`comment_bytes`, which a prompt shows where it cuts, and `clone_url`.
+`comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
+`git_busy_tries`, `diagnostic_bytes` and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -43,6 +47,9 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
+| `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
+| `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
@@ -54,8 +61,9 @@ If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
-the forge command, `tree make` or `tree free` that waits, with its whole
-process group, and the turn fails as `controller-ended`. A push stopped
+the forge command, `tree make`, `tree free` or the adaptor's `where` that
+waits, with its whole process group, and the turn fails as
+`controller-ended`. A push stopped
 that way stays owed, and the next round end asks the forge first.
 Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
@@ -109,10 +117,11 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | pin updater | true | the locked HEAD after any recovery | `none` |
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
-| escalation | false | null | `new` or `resume` |
+| escalation, the owner's words in a topic | false | null | `new` or `resume` |
 | last turn of a control seat | false | null | `new` or `resume`, or `none` where no model runs |
 
 A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
+The same holds for the owner's words that name none.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -173,8 +182,8 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
-makes the merge commit. It refuses while a conflict marker is left. A
-conflict without markers takes the file as it stands, or its deletion.
+makes the merge commit. It refuses while a conflict marker is left, also in a
+file that `.gitattributes` keeps out of the diff, under any name. A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
@@ -214,16 +223,23 @@ The role also brings the branch up to date with the tip of origin's `main`
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head. Only
-a clean merge stays. Otherwise the branch goes on without it, and at a
-start the prompt gives the reason and the conflicted files. `merge_main =
-false` turns this off, and the prompt says so. A conflict that was sent back
-is merged all the same.
+No other turn does it: a build or a review can be running at the head.
+A merge that conflicts at a start stays in the checkout, with its markers, and
+the worker settles it as one that was sent back (#4921). While a marker is left
+the round end is refused, and the next turn has both the merge and the other
+work. Before a Ready build only a clean merge stays, as no model comes after it:
+the head goes without `main`, the log names the files, and the next turn that
+takes `main`, or the send-back for the conflict, has the merge. Where `main` is
+not merged at a start, the prompt gives the reason. `merge_main = false` turns
+this off, and the prompt says so. A conflict that was sent back is merged all
+the same.
 
 No merge replaces an untracked local file. Git would overwrite an ignored
 one silently, so the role looks first and names what is in the way. Nor does
 a merge of its own stay where `main` stops ignoring a file that is there:
-the round end would commit it.
+the round end would commit it. Where the merge conflicts, the journal keeps
+what was ignored before it. The round end is refused, with the names, while
+the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Asking for a Ready build
 
@@ -275,7 +291,8 @@ they are.
 
 ## Asking the owner
 
-Inside an implementor's turn (#3860):
+Inside a turn of an implementor (#3860), or of an architect, a designer or a
+controller (#3867):
 
 ```
 hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
@@ -289,7 +306,7 @@ hgl-ai ask withdraw ID [--reason TEXT]
 Each is one `evt.roles.question`. It goes to the turn's endpoint, as `note
 send` does, and the bridge publishes it after the turn. The thread's ID is
 printed at once. Without `--issue` the question names the task. The answer
-starts a later turn.
+starts a later turn. From a control seat's inbox there is no task to name.
 
 A message that the bridge refuses fails the whole turn, so everything that
 can be known is checked before it is accepted: the title, the labels, and
@@ -297,7 +314,8 @@ that `--suggest` and `--consequence` name an option. `withdraw` takes only an
 open question of this worker: one that the handoff's `asked` holds and no
 `note.answer` of this turn answers, or one asked in this turn. `reply` also
 works after the answer, where `--outcome` marks what came of it. A thread's
-ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
+ID is a question's (`q-`). `reply` also takes a conversation's (`c-`), which only
+the owner begins. Secrets are masked
 in every text before the checks, since a mask can be longer than what it
 hides. The size is checked with 4 KiB of room for the bridge's envelope.
 
@@ -320,8 +338,14 @@ The handoff lists open questions by ID alone, so the journal keeps the issue
 of each question for another one, and the pull request that a note named. A
 question whose issue the journal does not have holds the Ready.
 
-A reviewer, an architect at a sign-off and a designer at a read are refused. Their turns never get
-the answer.
+A control seat has no handoff that lists its open questions. So `withdraw`
+takes any question's ID from it but one that this turn's note answers, and the
+owner unit refuses a withdrawal by a seat that did not ask. At a sign-off or a
+contract read a question is no answer to the request: the turn still needs one,
+and fails without it. The question goes out all the same.
+
+A reviewer is refused, and so are a triage pass, a turn for a layer's lines and a
+control seat's last turn on a task. Their turns never get the answer.
 
 ## Reaching the hub from a turn
 
@@ -337,15 +361,19 @@ back unchanged. The bridge checks the role again.
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
-| a worker | no | `req.forge.find`, `req.forge.write` |
+| a worker | no | `req.builder.log`, `req.tester.log`, `req.forge.find`, `req.forge.write` |
+
+The builder and the tester give a worker the logs of its own task alone (#4334).
+Its seat and task are on the request from the bridge.
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
 sign-off and its turn for a layer's lines, a designer's contract read, a
-controller's escalation, the last turn of each of them on a task, and a triage
-pass. The turn for a layer's lines and the triage pass have the relay without the
-flag.
+controller's escalation, the turn of each of them for the owner's words, the
+last turn of each on a task, and a triage pass. The turn for a layer's lines and
+the triage pass have the relay without the flag. The owner's words that name no
+task come without the flag too, and have no relay.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -384,8 +412,9 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this and `hgl-ai issues find` where the run has
-a relay. A reviewer names follow-ups in the receipt, and its prompt has neither.
+The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
+`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
+receipt, and its prompt has none of them.
 
 ## Instructions
 
@@ -439,7 +468,9 @@ platform and arch, and the kind of test. A mismatch refuses the request. A
 build or test note must also come from the builder or the tester, by the
 identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
 Where those are per host, the sender's host must be the one the note
-states. A note without a match is news and ends nothing.
+states. A note without a match is news and ends nothing. Two versions of
+`note.report` come from no helper and end the wait too: the bridge's word that
+no report came (v2) and the coordinator's that none starts (v3, #4338).
 
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names
@@ -544,7 +575,8 @@ round end runs.
 An architect's turn takes one `note.signoff.v1` from the coordinator, in the
 architect's topic of the task (#3383). The request has the control seat, its
 topic and an inbox target. The topic holds the tree, the binding and the
-session. Its other turn is for a layer's lines, below. Any other note is refused.
+session. Its turns for a layer's lines, for the owner's words and for the task's
+end are below. Any other note is refused.
 
 The checkout, its checks and the writable session are a review's, at the
 exact head of the note. The diff is always the whole change from the merge
@@ -565,8 +597,8 @@ leaves only after a successful run and a final checkout check.
 A designer's turn takes one `note.assign.v1` from the coordinator, its request
 for the read of a contract change, in the designer's topic of the task
 (#2692). Its `about` has the step, the pull request and the head, and the
-note's ID is `note-` and the step. Any other note to a designer is refused:
-no other turn of that role runs yet.
+note's ID is `note-` and the step. Any other note but the owner's words and the
+task's end is refused.
 
 The checkout, the diff, the sandbox and the session are a sign-off's. A change
 that touches no file of `contracts/`, or whose `main` is not on the forge, is
@@ -593,8 +625,9 @@ passes `about` on as it is and does not check the step yet (#2691).
 A controller's turn takes one `note.escalate.v1` from the coordinator, in the
 controller's topic of the task (#3642). `to` names the seat, and `about` the
 task and, as `step`, the coordinator's decision. A pull request and a head can
-be missing. Any other note, sender or seat is refused, as is a note without the
-decision or with a text over the contract's 8192 characters.
+be missing. Any other note but the owner's words and the task's end is refused,
+and any other sender or seat, as is a note without the decision or with a text over the
+contract's 8192 characters.
 
 It takes no tree, so a worker of the task can have its turn at the same time.
 There is no checkout, no round end and no handoff. The run starts in an empty
@@ -603,10 +636,37 @@ profile, and only the session directory is writable.
 
 The prompt has `skills/escalate.md`, the commands of the relay, the
 controller's text rules from the request's `rules`, the task's thread in a new
-session, and the note. The run acts through the relay. `note send` and `ask`
-are refused: state would show the word "blocked" in place of the escalation's
-reason. Its last words are the finding, which goes out as `summary` of the
-turn's record. The turn itself returns only the run's usage.
+session, and the note. The run acts through the relay. `note send` is refused:
+state would show the word "blocked" in place of the escalation's reason. Its
+last words are the finding, which goes out as `summary` of the turn's record.
+The turn itself returns the run's usage and what it asked the owner.
+
+## The owner's words to a control seat
+
+An architect's, a designer's or a controller's turn takes one `note.answer.v1`
+or `note.said.v1` from the owner (#3867, `src/said.rs`). Any other control seat
+is refused.
+
+| The note | The turn |
+| --- | --- |
+| names a task, or is addressed to the topic itself | in the seat's topic of it, with the topic's binding and session |
+| names none | from the seat's inbox: no topic, no number of a binding, no relay, and a new session each time |
+
+It runs as an escalation does: no tree, no round end, no handoff, an empty
+private directory and cap's `seat` profile. The adaptor wants a number, so an
+inbox turn gives it the note's `seq`, as the turn for a layer's lines does: each
+note has a session directory of its own. The bridge does not have it forgotten
+yet. The turn's record, usage and failure name no task and no binding.
+`note send` is refused.
+
+| The words | What the prompt asks for |
+| --- | --- |
+| an answer to the seat's question (`about.ask`) | `ask reply ID --outcome`. Without an outcome there the turn fails |
+| a message in a thread (`body.thread`, else `about.ask`) | `ask reply ID`. Without a reply there the turn fails |
+| a message in no thread | nothing: there is no thread to reply in |
+
+From the inbox the session has no earlier message of the conversation. The
+prompt says so, and that the seat can ask back.
 
 ## Lines for a layer
 

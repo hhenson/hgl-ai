@@ -35,8 +35,8 @@ pub enum Merge {
     Waits(String, Vec<Conflict>, Vec<String>),
     /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
-    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
-    Without(String, Vec<Conflict>),
+    /// Not the one that brings the branch up to date (hgl-ai#3793), and why.
+    Without(String),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -130,8 +130,10 @@ pub fn build(c: Context<'_>) -> String {
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
 fn skills(s: &mut String, ready: &Ask, relay: bool) {
-    let issues = if relay {
+    let hub = if relay {
         concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
             include_str!("../skills/issues.md")
         )
@@ -140,7 +142,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool) {
     };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{issues}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{hub}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
@@ -157,14 +159,10 @@ pub fn conflict_line(c: &Conflict) -> String {
 }
 
 fn merging(s: &mut String, merge: &Merge) {
-    const MAX: usize = 200;
     let (base, conflicts, both) = match merge {
         Merge::Waits(base, conflicts, both) => (base, conflicts, both),
-        Merge::Without(why, conflicts) => {
+        Merge::Without(why) => {
             let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
-            for c in conflicts {
-                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
-            }
             return;
         }
         Merge::Failed(base, why) => {
@@ -192,11 +190,9 @@ fn merging(s: &mut String, merge: &Merge) {
         return;
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
-    for c in conflicts.iter().take(MAX) {
+    // All of them: the author has no Git to find one that is left out.
+    for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
-    }
-    if conflicts.len() > MAX {
-        let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
     }
 }
 
@@ -365,12 +361,20 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
         s,
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
     context(j, limits, &mut s);
     s
 }
+
+/// How a control seat asks the owner (hgl-ai#3867).
+const ASK: &str = concat!("Ask the owner\n", include_str!("../skills/ask-control.md"));
+
+/// A question in a turn that owes the coordinator an answer.
+const BESIDE_AN_ANSWER: &str = "A question to the owner is not that answer. If yours rests on one, send the question and then the blocked note, which names its ID. The turn that brings the owner's answer takes no sign-off and no agreement.\n";
 
 /// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
 pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
@@ -391,6 +395,14 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     } else {
         s.push_str("No command reaches the hub from this turn.\n");
     }
+    s.push_str(ASK);
+    text_rules(j, &mut s);
+    context(j, limits, &mut s);
+    s
+}
+
+/// The controller's rules. No other role has any.
+fn text_rules(j: &Job, s: &mut String) {
     match &j.rules {
         Some(r) if !r.text.trim().is_empty() => {
             let _ = writeln!(
@@ -401,6 +413,50 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
             );
         }
         _ => s.push_str("There are no text rules for your role.\n"),
+    }
+}
+
+/// A control seat's turn for the owner's answer or message (hgl-ai#3867).
+pub fn said(j: &Job, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` ({}) on host `{}`, running {} with {} model `{}`.\nThe note below has the owner's words to you.",
+        j.serves(),
+        j.role,
+        b.host,
+        b.runtime,
+        b.family,
+        b.model
+    );
+    if j.inbox() {
+        s.push_str(" It names no task, and this is a new session: of the thread you have what the note says and nothing earlier. If you need more, ask the owner back in your reply.");
+    } else {
+        let _ = write!(s, " It is about task {}#{}.", j.repo(), j.issue());
+    }
+    s.push_str(" This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n");
+    let _ = match crate::said::thread(j) {
+        Some(id) if crate::said::answers(j) => writeln!(
+            s,
+            "It answers your question {id}. Act on it as far as this turn can. Then say what changed, or that nothing did, with `hgl-ai ask reply {id} --outcome --body-file -`, the body on stdin. Without that outcome the turn counts as failed."
+        ),
+        Some(id) => writeln!(
+            s,
+            "Reply in its thread with `hgl-ai ask reply {id} --body-file -`, the body on stdin. Without a reply there the turn counts as failed."
+        ),
+        None => writeln!(
+            s,
+            "It is in no thread, so there is none to reply in. If you need the owner's word, ask a question."
+        ),
+    };
+    s.push_str(include_str!("../skills/said.md"));
+    s.push_str(ASK);
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    } else {
+        s.push_str("No other command reaches the hub from this turn.\n");
+    }
+    if j.role == "controller" {
+        text_rules(j, &mut s);
     }
     context(j, limits, &mut s);
     s
@@ -532,6 +588,8 @@ pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) ->
     let answer = json!({"kind":"contract-read","repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.reviewer(),"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
     let _ = writeln!(s, "The JSON of an agreement\n{answer}");
+    s.push_str(BESIDE_AN_ANSWER);
+    s.push_str(ASK);
     if relay {
         s.push_str(&crate::relay::commands(&j.role, limits));
     }
@@ -578,7 +636,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             if !both.is_empty() {
                 s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
                 for path in both {
-                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                    let _ = writeln!(s, "- {}", single_line(path, usize::MAX));
                 }
             }
         }
@@ -617,8 +675,11 @@ fn context(j: &Job, limits: &Limits, s: &mut String) {
     if let Some(hold) = &j.hold {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
-    if j.resume().is_none() {
-        let mut text = j.thread.as_ref().unwrap()["text"].clone();
+    // A turn from the inbox has no task, and so no thread of one.
+    if j.resume().is_none()
+        && let Some(thread) = &j.thread
+    {
+        let mut text = thread["text"].clone();
         let said = text.as_object_mut().and_then(|t| t.remove("comments"));
         let _ = writeln!(s, "Task thread. {OTHERS}\n{text}");
         if let Some(said) = said.as_ref().and_then(Value::as_array)
@@ -843,7 +904,22 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_is_told_of_the_issue_commands_where_its_run_has_a_relay() {
+    fn every_conflicted_file_is_named() {
+        let conflict = |n| Conflict {
+            path: format!("file-{n}"),
+            kind: "both changed it",
+            marked: false,
+            pin: false,
+        };
+        let merge = Merge::Waits("main".into(), (0..300).map(conflict).collect(), vec![]);
+        let mut s = String::new();
+        merging(&mut s, &merge);
+        assert_eq!(s.matches("both changed it, no markers\n").count(), 300);
+        assert!(s.contains("- file-299: "), "{s}");
+    }
+
+    #[test]
+    fn a_worker_is_told_of_the_log_and_issue_commands_where_its_run_has_a_relay() {
         let told = |relay: bool| {
             build(Context {
                 job: &Job::parse(&example("assign")).unwrap(),
@@ -857,13 +933,23 @@ mod tests {
             })
         };
         let (with, without) = (told(true), told(false));
-        for command in ["hgl-ai issues find WORDS", "hgl-ai issue new --title"] {
+        for command in [
+            "hgl-ai build log BUILD",
+            "hgl-ai test log RUN",
+            "hgl-ai issues find WORDS",
+            "hgl-ai issue new --title",
+        ] {
             assert!(with.contains(command) && !without.contains(command));
         }
         // They come before the text that says that there are no others.
         let at = |part: &str| with.find(part).unwrap();
+        assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
+        // The help needs no hub, so it works without a relay too.
+        for command in ["hgl-ai build --help", "hgl-ai test --help"] {
+            assert!(with.contains(command) && without.contains(command));
+        }
     }
 
     #[test]

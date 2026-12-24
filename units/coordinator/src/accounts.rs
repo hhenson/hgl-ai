@@ -2,7 +2,7 @@
 //! work now, and if not why and until when (#3904). A watcher writes it beside
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
-use crate::{Dispatch, Live, Pool, again, allowance, dispatch, redact};
+use crate::{Live, Pool, again, allowance, dispatch, redact};
 use anyhow::{Error, Result, anyhow};
 use futures::{
     FutureExt, StreamExt,
@@ -105,7 +105,7 @@ async fn look(hub: &dyn Hub) -> Result<Option<Time>> {
     let mut snapshot = dispatch::places(hub).await?;
     // For any task, so also the hosts that one of the listed tasks waits for.
     snapshot.silent = again::silent_hosts(hub, None).await?;
-    let usage = Dispatch::usage(hub).await?;
+    let usage = dispatch::Reading::default().usage(hub).await?;
     let signed_out = allowance::signed_out(hub).await?;
     let pool = Pool {
         rules: &rules,

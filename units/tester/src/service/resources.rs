@@ -111,25 +111,30 @@ async fn took_away(h: &dyn Hub, at: &Doc) -> Result<bool> {
     if h.doc_get_at(RULES, at.revision).await?.is_some() {
         return Ok(false);
     }
-    let mut last = h.stream_state(RULES).await?.last;
-    loop {
-        // The bucket has other documents too, so its sequence alone does not tell.
-        let mut later = 0;
-        for revision in (at.revision.0.saturating_add(1)..=last).rev() {
+    let (mut later, mut seen) = (0, at.revision.0);
+    // Up to the newest one, as writes of other documents may never end. Each pass goes on
+    // after the last and counts at least one, so there are no more than `HISTORY`.
+    while let Some(newest) = h.doc_get(RULES).await? {
+        if newest.revision.0 <= seen {
+            return Ok(true);
+        }
+        // From the newest back: a write meanwhile moves the oldest one out.
+        later += 1;
+        for revision in (seen + 1..newest.revision.0).rev() {
+            if later >= HISTORY {
+                break;
+            }
             if h.doc_get_at(RULES, Revision(revision)).await?.is_some() {
                 later += 1;
             }
-            if later == HISTORY {
-                return Ok(false);
-            }
         }
-        // A write meanwhile may have moved one out before it was counted.
-        let now = h.stream_state(RULES).await?.last;
-        if now == last {
-            return Ok(true);
+        if later >= HISTORY {
+            return Ok(false);
         }
-        last = now;
+        seen = newest.revision.0;
     }
+    // It is deleted now, whatever came before.
+    Ok(true)
 }
 
 impl Following {
@@ -693,7 +698,8 @@ mod tests {
 
     /// The deletion, the good set and the bad ones are of one time. The good set was read,
     /// and then either so many bad ones came that the hub no longer has it, or it was deleted
-    /// and fewer came, also with other documents written to the bucket.
+    /// and fewer came, also with other documents written to the bucket, before and at each
+    /// read of a revision.
     #[tokio::test(start_paused = true)]
     async fn a_good_set_that_left_the_history_counts_and_a_deleted_one_does_not() {
         let cases = [
@@ -726,6 +732,10 @@ mod tests {
                     let name = format!("doc.rules.other-{other}");
                     site.rules.doc_create(&name, json!({})).await.unwrap();
                 }
+                if others > 0 {
+                    let rules = Arc::new(site.memory.connect("rules"));
+                    cut.write_at_reads(rules, "doc.rules.meanwhile");
+                }
                 let mut bad = 0;
                 for _ in 0..writes {
                     let set = json!({"step_peak_margin_percent":{"test-a":1001}});
@@ -749,6 +759,8 @@ mod tests {
             // The host file has 2.
             let jobs = if deleted { 2 } else { 5 };
             assert_eq!(*min_jobs(&row), jobs, "{writes} {others} {row}");
+            let meanwhile = site.rules.doc_get("doc.rules.meanwhile").await.unwrap();
+            assert_eq!(meanwhile.is_some(), others > 0);
             w.shutdown().await;
         }
     }

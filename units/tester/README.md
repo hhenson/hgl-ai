@@ -121,6 +121,26 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+Work known to be replaced gives no verdict and no note, pass or fail (hgl-ai#2694). That
+goes for the build of the run, the one whose work that build reuses, the build under test
+(`for`) with the one that it reuses, and for all of these of the run whose result a run
+reuses. A run looks at its own builds before it fetches anything, and at each of them
+again before its result is saved. It then ends as not run, with a reason that names the
+build. A saved outcome never changes, as its end can be told already. So if the work is
+replaced after that, the end is told, a verdict or a note still owed is withheld, also
+after a restart, and the record's `reason` starts with `withheld`. The same goes for a run
+that `fresh` replaces before all of it is told: the run that replaces it gives the
+verdict. The last look comes directly before each send. The hub cannot order a write of a
+record against a send, so work that is replaced between the two can still give that one
+message.
+
+A result is reused only if its own builds are still in force and the build has the same
+`test_plan`. A result of one version answers for no other version. An artifact's or a
+release's run that an older tester saved without its version neither gives nor takes a
+result. The build whose work is reused must be a pass of the same repository, unit,
+platform and processor, and of the same version where both name one. The version that an
+artifact's or a release's event names must be the one in the build's record.
+
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
 has its task and a place on this host, or another run's result. `reason` says
 in words which of these it waits for. `queue_position` counts from 1 among the
@@ -509,13 +529,6 @@ Of the runs outside a task the last 100 that passed keep their logs. One that ag
 is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
 stop cut short. A start removes the lock files that no process holds.
 
-On upgrade, keep the `tree` executable setting until all tasks with old
-runs have closed or landed. Recovery retries a busy place lock and
-leaves a subsequent owner's claim intact. At closure, the tester uses
-`tree list --local` to locate the old task and removes only its own run
-directories. An unavailable listing or failed cleanup keeps the indexes
-for replay. New runs need no tree command, even after a crash.
-
 Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
 It restores owner permissions on read-only directories and unlinks
 symlinks without following them.
@@ -525,8 +538,7 @@ Run `cargo test --locked` for unit and contract tests. With
 packed programs with the kit hub, a simulated builder and a cap double.
 On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
-Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
-cap command or its `hgl-ai` binary to exercise the real cap boundary,
-including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
+binary to exercise the real cap boundary, including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

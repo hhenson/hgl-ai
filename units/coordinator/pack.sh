@@ -19,8 +19,9 @@ build() {
 build build --release --bins
 cat "$work/built" > "$work/messages"
 # Without debug data: with it the tests are over 700 MB, and the builder keeps 256 MiB of a
-# step's artifacts. It leaves a larger file out, so the tester found no tests.
-CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false \
+# step's artifacts. It leaves a larger file out, so the tester found no tests. Without
+# symbols too: a panic still names its file and line, and only a backtrace lacks names.
+CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false CARGO_PROFILE_TEST_STRIP=symbols \
     build test --no-run --features integration
 # Cargo also builds the service in that profile. The builder packs each program that
 # is named here, so that one is left out.
