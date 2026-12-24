@@ -344,7 +344,8 @@ impl Bridge {
     /// Tell health which seats their documents hold.
     pub(super) fn list_unread(&self) {
         let mut rows: BTreeMap<&String, &seat::Unread> = self.state.unread.iter().collect();
-        for seat in self.seats.values() {
+        for (name, seat) in &self.seats {
+            rows.extend(seat.held.as_ref().map(|u| (name, u)));
             rows.extend(seat.unread.iter());
         }
         for (name, bound) in &self.bound {

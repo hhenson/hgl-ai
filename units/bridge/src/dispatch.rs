@@ -21,6 +21,7 @@ impl Bridge {
             }
             self.state.unread.remove(name);
             if let Err(error) = self.recover_seat(&bus, &key).await {
+                let error = seat::cause(&bus, name, error).await;
                 self.hold_unread(error)?;
                 self.state.retiring_docs.push(key);
             }
@@ -30,14 +31,9 @@ impl Bridge {
 
     async fn recover_seat(&mut self, bus: &Bus, key: &str) -> Result<()> {
         let name = &key[CONTROL.len()..];
-        let old = match bus.hub.doc_get(key).await {
-            // Nothing says whose it is. The host that has the seat now holds it.
-            Err(error @ kit::HubError::Invalid(_)) => {
-                tracing::warn!("{key} is not recovered here: {error}");
-                return Ok(());
-            }
-            old => old?,
-        };
+        // One that is no JSON does not say whose it is, so each host holds it.
+        let old = bus.hub.doc_get(key).await;
+        let old = old.map_err(|e| seat::Unread::undecoded(key, e))?;
         let Some(old) = old else {
             return Ok(());
         };
@@ -525,12 +521,16 @@ impl SeatRt {
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             topics: BTreeMap::new(),
             unread: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            held: None,
+            renewed: false,
             inbox,
             replays: requests::Replays::new(),
             owed,
             pending: VecDeque::new(),
             known: Default::default(),
             running: None,
+            done: None,
             retiring: false,
         };
         seat.open_topics(bus).await?;
@@ -539,21 +539,25 @@ impl SeatRt {
     }
 
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
-        let mut doc = bus.record(&self.doc).await?;
-        let next = doc.value.clone();
-        doc.save(bus, next).await?;
-        for d in &self.pending {
+        let held = self.held.is_some();
+        if !held {
+            let mut doc = bus.record(&self.doc).await?;
+            let next = doc.value.clone();
+            doc.save(bus, next).await?;
+        }
+        for d in self
+            .pending
+            .iter()
+            .chain(aside::kept(&self.running, &self.ends))
+        {
             d.in_progress().await?;
         }
-        let running = self.running.as_ref().and_then(|r| r.delivery.as_ref());
-        if let Some(d) = running {
-            d.in_progress().await?;
+        if held {
+            return Ok(());
         }
-        drop(doc);
+        let kept = aside::kept(&self.running, &self.ends);
         let name = &self.cfg.name;
-        let look = self
-            .known
-            .look(bus, name, &mut self.pending, running.into_iter());
+        let look = self.known.look(bus, name, &mut self.pending, kept);
         let gone = look.await?;
         // A note that was moved ends the wait that it answers here too.
         let away = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
@@ -599,7 +603,9 @@ impl SeatRt {
         let to = ways::addressee(&self.cfg.name, msg)?;
         // Redelivery replaces the handle, even while the command is out.
         let running = self.running.as_mut().and_then(|r| r.delivery.as_mut());
-        let held = running.into_iter().chain(&mut self.pending);
+        let ends = self.ends.values_mut();
+        let ends = ends.filter_map(|(run, _)| run.delivery.as_mut());
+        let held = running.into_iter().chain(&mut self.pending).chain(ends);
         if let Some(held) = held.into_iter().find(|p| p.place() == d.place()) {
             self.known.again(held, d, moved).await?;
         } else {

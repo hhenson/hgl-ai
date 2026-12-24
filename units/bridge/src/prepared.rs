@@ -255,7 +255,7 @@ impl Handler {
         }
         let mut doc = self.doc.lock().await;
         loop {
-            doc.reload(bus).await?;
+            seat::read(bus, &mut doc).await?;
             let turn = &doc.value["turn"];
             if turn["id"] != self.turn {
                 return self.gone(&doc.value, p, shaped).await;

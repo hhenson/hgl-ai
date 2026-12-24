@@ -479,7 +479,7 @@ impl Bound {
         }
         {
             let mut doc = self.doc.lock().await;
-            doc.reload(bus).await?;
+            seat::read(bus, &mut doc).await?;
             work::publish_ends(bus, &mut doc).await?;
         }
         self.look(bus).await?;
@@ -1323,6 +1323,17 @@ pub(super) async fn next(bound: &mut BTreeMap<String, Bound>) -> (String, Result
     }
 }
 
+/// The live document of the seat `name`, where it can be read.
+pub(super) async fn readable(bus: &Bus, name: &str) -> Result<Option<Doc>> {
+    let key = seat::document(name);
+    let live = bus.hub.doc_get(&key).await;
+    let live = live.map_err(|e| seat::Unread::undecoded(&key, e))?;
+    if let Some(doc) = &live {
+        seat::check(bus, name, Some(doc.revision), &doc.value)?;
+    }
+    Ok(live)
+}
+
 /// A note for a worker that this host cleared after the worker's own inbox
 /// closed is dropped. Every other note is its worker's own inbox's: this
 /// inbox ends it for itself alone. `again`: when to look once more at one
@@ -1333,7 +1344,16 @@ pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> 
     };
     if let Some(seat @ Seat::Worker { .. }) = msg.env.recipient() {
         let name = seat::key(&seat)?;
-        if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await?
+        let live = match readable(bus, &name).await {
+            Ok(live) => live,
+            // Only a document that can be read says that the worker is cleared.
+            Err(error) if seat::Unread::of(&error).is_some() => {
+                d.nak(again).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(doc) = live
             && bindings::host(&doc.value) == Some(bus.host()?)
             && doc.value["cleared"] == true
         {
@@ -1384,6 +1404,17 @@ impl Bridge {
         }
     }
 
+    /// Look at a seat that nobody follows here, where `error` says that its document
+    /// cannot be read: health then names it.
+    pub(super) async fn track_unread(&mut self, error: &anyhow::Error) {
+        if let Some(unread) = seat::Unread::of(error)
+            && !self.bound.contains_key(&unread.name)
+            && !self.astray.contains(&unread.name)
+        {
+            self.track(&unread.name).await;
+        }
+    }
+
     async fn try_track(&mut self, name: &str) -> Result<()> {
         self.astray.remove(name);
         self.state.unread.remove(name);
@@ -1396,11 +1427,13 @@ impl Bridge {
                 seat::check(&self.bus, name, Some(d.revision), &d.value)
             });
             let (seen, at) = doc.map_or((Value::Null, Revision(0)), |d| (d.value, d.revision));
-            // A worker whose document does not say whose it is may have run here. A
-            // topic is its control seat's.
-            let unknown = worker && read.is_err() && bindings::host(&seen).is_none();
+            // A worker whose document does not say whose it is may have run here, and
+            // one of this host is held whatever else it says. A topic is its control
+            // seat's.
+            let ours = bindings::host(&seen).is_none_or(|host| host == self.opts.host);
+            let held = worker && read.is_err() && ours;
             let bound = Bound::open(&self.bus, name, seen, at, &self.opts);
-            if !unknown && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
+            if !held && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
             }
             read?;
@@ -1504,7 +1537,11 @@ impl Bridge {
         }
         for (name, seat) in &self.seats {
             // A sign-off or a close of one of its topics runs there.
-            if let Some(tree) = seat.running.as_ref().and_then(|r| r.claims.clone()) {
+            let runs = seat
+                .running
+                .iter()
+                .chain(seat.ends.values().map(|(run, _)| run));
+            for tree in runs.filter_map(|run| run.claims.clone()) {
                 trees.add(tree, name, Tree::Busy);
             }
             match seat.doc.try_lock() {
@@ -1879,7 +1916,8 @@ mod tests {
         };
         let name = seat::key(&seat).unwrap();
         // Cleared, and stopped before it marked the clearing.
-        let value = json!({"seat":seat,"bindings":[{"number":1,"host":host}],"cleared":true});
+        let value = json!({"seat":seat,"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host}],"cleared":true});
         let at = bus
             .hub
             .doc_create(&seat::document(&name), value.clone())

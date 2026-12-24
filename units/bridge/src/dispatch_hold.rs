@@ -221,6 +221,7 @@ impl Bridge {
             let taken = match SeatRt::take_seat(&self.opts, &bus, cfg.clone()).await {
                 Ok(taken) => taken,
                 Err(error) => {
+                    let error = seat::cause(&bus, &cfg.name, error).await;
                     self.hold_unread(error)?;
                     None
                 }

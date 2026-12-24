@@ -3,6 +3,7 @@
 //! roles and adaptor commands run concurrently.
 mod accounts;
 mod activity;
+mod aside;
 mod bindings;
 mod bound;
 mod chores;
@@ -234,13 +235,23 @@ struct PendingWrite {
 }
 
 impl Record {
+    /// The document of the seat `name`, not read yet.
+    fn unknown(name: &str) -> Self {
+        Self {
+            name: seat::document(name),
+            revision: None,
+            value: Value::Null,
+            writing: None,
+        }
+    }
+
     // A cancelled save may still commit after the read. Fence its expected
     // revision before discarding the attempt, even for a read-only caller.
     async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
         let host = bus.host()?;
         if seat::is_bound(seat::name_of(&self.name)) {
             // A bind on another host can move the seat between any two writes.
-            self.reload(bus).await?;
+            seat::read(bus, self).await?;
             ensure!(bindings::host(&self.value) == Some(host), "seat not held");
             return Ok(());
         }
@@ -319,14 +330,14 @@ impl Record {
     }
 
     /// Change a bound seat's document at its live revision, again after each
-    /// lost comparison. `change` gives none where nothing is left to do.
+    /// lost comparison, and never where it cannot be read. `change` gives none where nothing is left to do.
     async fn amend(
         &mut self,
         bus: &Bus,
         change: &(dyn Fn(&Value) -> Result<Option<Value>> + Sync),
     ) -> Result<bool> {
         loop {
-            self.reload(bus).await?;
+            seat::read(bus, self).await?;
             let Some(next) = change(&self.value)? else {
                 return Ok(false);
             };
@@ -387,12 +398,20 @@ struct SeatRt {
     topics: BTreeMap<String, Document>,
     /// The topics whose documents cannot be read, opened again at each beat.
     unread: BTreeMap<String, seat::Unread>,
+    /// The ended turns of those topics, whose ends are written once they can be.
+    ends: BTreeMap<String, (RunningTurn, TurnOut)>,
+    /// Its own document cannot be read ([`aside`]).
+    held: Option<seat::Unread>,
+    /// It could be read again, and has no more the turn that runs here.
+    renewed: bool,
     inbox: kit::Deliveries,
     replays: requests::Replays,
     owed: held::Owed,
     pending: VecDeque<Delivery>,
     known: passed::Known,
     running: Option<RunningTurn>,
+    /// The result of the running turn, whose end is still to be written.
+    done: Option<TurnOut>,
     retiring: bool,
 }
 
@@ -532,11 +551,7 @@ impl Bridge {
                             &self.state.tuning,
                             &self.state.rules,
                         );
-                        for seat in self.seats.values_mut() {
-                            seat.activity.serving(clock.now());
-                            seat.refresh(&bus).await?;
-                            seat.resume_sends(&bus).await?;
-                        }
+                        self.beat_seats(&bus).await?;
                         self.beat_bound().await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
@@ -559,8 +574,10 @@ impl Bridge {
                             .turn_ended(&self.account_of(&name), spent.then(|| clock.now()));
                         if self.bound.contains_key(&name) {
                             self.finish_bound(&name, out).await;
-                        } else {
-                            self.seats.get_mut(&name).unwrap().finish(&bus, out).await?;
+                        } else if let Some(seat) = self.seats.get_mut(&name)
+                            && let Err(error) = seat.finish(&bus, out).await
+                        {
+                            seat.failed(&bus, error).await?;
                         }
                     }
                     // A login that was read may let a note that waits start.
@@ -601,11 +618,18 @@ impl Bridge {
                         let d = d.context("late inbox ended")??;
                         if let Err(error) = bound::late(&self.bus, d, self.state.tuning.late_note()).await {
                             tracing::warn!("a late note waits: {error:#}");
+                            self.track_unread(&error).await;
                         }
                     }
-                    (seat, d) = next_delivery(&mut self.seats) => {
-                        if let Some(d) = d? {
-                            self.seats.get_mut(&seat).unwrap().on_delivery(&bus, d).await?;
+                    (name, d) = next_delivery(&mut self.seats) => {
+                        let seat = self.seats.get_mut(&name).unwrap();
+                        let taken = match d {
+                            Ok(Some(d)) => seat.on_delivery(&bus, d).await,
+                            Ok(None) => Ok(()),
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = taken {
+                            seat.failed(&bus, error).await?;
                         }
                     }
                 }
@@ -658,9 +682,7 @@ impl Bridge {
     async fn give_back(&mut self) {
         let mut held = Vec::new();
         for seat in self.seats.values_mut() {
-            seat.inbox = futures::stream::pending().boxed();
-            held.extend(seat.pending.drain(..));
-            held.extend(seat.running.as_mut().and_then(|r| r.delivery.take()));
+            held.extend(seat.give_up());
         }
         for bound in self.bound.values_mut() {
             held.extend(bound.give_up());
@@ -716,7 +738,7 @@ impl Bridge {
 async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<Option<Delivery>>) {
     let mut next: FuturesUnordered<_> = seats
         .iter_mut()
-        .filter(|(_, s)| !s.retiring)
+        .filter(|(_, s)| !s.retiring && s.held.is_none())
         .map(|(name, s)| async move {
             let event = tokio::select! {
                 delivery = s.inbox.next() => delivery.context("inbox ended").and_then(|d| Ok(Some(d?))),

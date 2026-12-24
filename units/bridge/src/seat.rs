@@ -109,14 +109,23 @@ impl Unread {
 /// Whether the document `value` of the seat `name` can be read. The error is an
 /// [`Unread`].
 pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) -> Result<()> {
+    let stateable = || {
+        if is_bound(name) {
+            work::readable(bus, value)
+        } else {
+            completion::readable(bus, value)
+        }
+    };
     let why = if bus.check("doc.bridge.seat.v2", value).is_err() {
         "it is not by its contract"
     } else if !parts(name).is_ok_and(|seat| value["seat"] == json!(seat)) {
         "it is of another seat"
     } else if events::pending(value).is_err() {
         "one of its events is malformed"
-    } else if !is_bound(name) && !completion::readable(value) {
-        "one of its turns is not its own"
+    } else if !stateable() {
+        "one of its turns cannot be stated"
+    } else if !is_bound(name) && !requests::readable(bus, name, value) {
+        "one of its requests cannot be sent"
     } else {
         return Ok(());
     };
@@ -131,6 +140,19 @@ pub(super) async fn read(bus: &Bus, doc: &mut Record) -> Result<()> {
     match doc.revision {
         Some(at) => check(bus, name_of(&doc.name), Some(at), &doc.value),
         None => Ok(()),
+    }
+}
+
+/// The error of a step of the control seat `name`, or, where its live document cannot
+/// be read, that: a write on a document that somebody made unreadable is a lost
+/// comparison. A lease that another host has is in a document that can be read.
+pub(super) async fn cause(bus: &Bus, name: &str, error: anyhow::Error) -> anyhow::Error {
+    if Unread::of(&error).is_some() || outage::away(&error) {
+        return error;
+    }
+    match read(bus, &mut Record::unknown(name)).await {
+        Err(unread) if Unread::of(&unread).is_some() => unread,
+        _ => error,
     }
 }
 

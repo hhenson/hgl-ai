@@ -141,6 +141,15 @@ fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
     )
 }
 
+/// Whether each request that a control seat still has to send again can be: its replay
+/// would end the loop of every seat.
+pub(super) fn readable(bus: &Bus, seat: &str, value: &Value) -> bool {
+    bindings::list(value, "asks")
+        .iter()
+        .filter(|ask| ask.get("request").is_some() && dispatch::waiting(ask))
+        .all(|ask| ask["request"]["sender"].is_string() && draft_for(bus, seat, ask).is_ok())
+}
+
 fn mailbox(sender: &str) -> Result<String> {
     let host = sender
         .strip_prefix("bridge.")
@@ -358,7 +367,7 @@ impl SeatRt {
     // Drive recovery alongside the inbox. A silent builder must never
     // prevent a lease refresh, an answer note or a cancellation.
     pub(super) async fn resume_sends(&mut self, bus: &Bus) -> Result<()> {
-        if self.retiring || !self.replays.is_empty() {
+        if self.retiring || self.held.is_some() || !self.replays.is_empty() {
             return Ok(());
         }
         let running = self.running.as_ref().map(|r| r.id.clone());
@@ -376,7 +385,10 @@ impl SeatRt {
             let host = bus.host()?;
             if value.is_some_and(|value| bindings::host(&value) == Some(host)) {
                 let running = running.as_deref();
-                resume(bus, &name, &doc, running, &mut self.replays).await?;
+                let sent = resume(bus, &name, &doc, running, &mut self.replays).await;
+                if let Err(error) = sent {
+                    self.hold_topic(error)?;
+                }
             }
         }
         Ok(())

@@ -94,11 +94,12 @@ impl Unit for Inbox {
     }
 }
 
-/// Whether a bind's step is written in its document.
+/// Whether a bind's step is written in its document. An error: that is not known, as
+/// where the document cannot be read or is another seat's.
 pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     let worker: kit::hub::Seat = serde_json::from_value(msg.body["worker"].clone())?;
-    let key = seat::document(&seat::key(&worker)?);
-    let Some(doc) = bus.hub.doc_get(&key).await? else {
+    let name = seat::key(&worker)?;
+    let Some(doc) = bound::readable(bus, &name).await? else {
         return Ok(false);
     };
     let list = |field: &str| bindings::list(&doc.value, field).to_vec();
@@ -340,6 +341,10 @@ impl Bridge {
                         .values()
                         .all(|b| b.settled_for_drain(host, &self.state.rules))
                     && settled
+                    && self
+                        .seats
+                        .values()
+                        .all(|s| s.done.is_none() && s.ends.is_empty())
                     && self.state.retirements.is_empty()
                 {
                     row["body"]["boot"] = json!(self.boot);
@@ -353,6 +358,7 @@ impl Bridge {
                     row["body"]["seats"] = json!(
                         self.seats
                             .values()
+                            .filter(|s| s.held.is_none())
                             .map(|s| s.cfg.seat())
                             .chain(workers)
                             .collect::<Vec<_>>()
@@ -393,12 +399,16 @@ impl Bridge {
         let retiring: Vec<_> = self
             .seats
             .values()
-            .filter(|s| s.retiring && s.running.is_none())
+            .filter(|s| s.retiring && s.idle())
             .map(|s| s.cfg.name.clone())
             .collect();
         for name in retiring {
             let mut s = self.seats.remove(&name).unwrap();
-            s.beat(&bus, &self.state).await?;
+            if s.held.is_none()
+                && let Err(error) = s.beat(&bus, &self.state).await
+            {
+                s.failed(&bus, error).await?;
+            }
             self.finish_retirement(s).await?;
         }
         // Advertise the held seats before answering stopped.
@@ -409,8 +419,10 @@ impl Bridge {
             .any(|h| h.restart_for(&self.opts.host))
             && !self.state.stopped
         {
-            for s in self.seats.values_mut() {
-                s.beat(&bus, &self.state).await?;
+            for s in self.seats.values_mut().filter(|s| s.held.is_none()) {
+                if let Err(error) = s.beat(&bus, &self.state).await {
+                    s.failed(&bus, error).await?;
+                }
             }
             self.advertise_bound().await;
         }
@@ -422,11 +434,20 @@ impl Bridge {
             // Read for each seat: one before it can have taken a tree.
             let trees = self.trees();
             let seat = self.seats.get_mut(&name).unwrap();
-            if current && !self.state.stopped {
-                seat.start_next(&bus, &self.state, &self.opts, &mut self.turns, &trees)
-                    .await?;
+            if seat.held.is_some() {
+                continue;
             }
-            seat.beat(&bus, &self.state).await?;
+            let mut done = Ok(());
+            if current && !self.state.stopped {
+                let (state, opts, turns) = (&self.state, &self.opts, &mut self.turns);
+                done = seat.start_next(&bus, state, opts, turns, &trees).await;
+            }
+            if done.is_ok() {
+                done = seat.beat(&bus, &self.state).await;
+            }
+            if let Err(error) = done {
+                seat.failed(&bus, error).await?;
+            }
         }
         if self.state.stopped {
             for seat in self.seats.values_mut() {
@@ -447,7 +468,14 @@ impl Bridge {
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
         let mut doc = seat.doc.lock().await;
-        let Some(live) = bus.hub.doc_get(&doc.name).await? else {
+        let live = match bus.hub.doc_get(&doc.name).await {
+            Ok(live) => live,
+            Err(error) => {
+                self.state.retiring_docs.push(doc.name.clone());
+                return self.hold_unread(seat::Unread::undecoded(&doc.name, error));
+            }
+        };
+        let Some(live) = live else {
             return Ok(());
         };
         if live.value["serving"] != self.opts.host {
@@ -473,6 +501,9 @@ impl Bridge {
             Ok(reply) => reply,
             Err(error) => {
                 tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
+                if let Some(unread) = seat::Unread::of(&error) {
+                    return Reply::refused(unread.to_string());
+                }
                 Reply::refused("the seat changed while answering: ask again")
             }
         }
@@ -497,7 +528,7 @@ impl Bridge {
             };
             let mut doc = record.lock().await;
             if desk.is_some() {
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
             } else {
                 doc.reconcile(&self.bus).await?;
             }
@@ -558,7 +589,11 @@ impl Bridge {
     fn document_of(&self, seat: &Value) -> Result<Option<Document>> {
         let seat: kit::hub::Seat = serde_json::from_value(seat.clone())?;
         let key = seat::key(&seat)?;
-        let served = |name: &str| self.seats.get(name).filter(|s| !s.retiring);
+        let served = |name: &str| {
+            self.seats
+                .get(name)
+                .filter(|s| !s.retiring && s.held.is_none())
+        };
         Ok(match &seat {
             kit::hub::Seat::Control { name } => served(name).map(|s| s.doc.clone()),
             kit::hub::Seat::Topic { name, .. } => {
@@ -664,6 +699,12 @@ mod tests {
             body[key] = json!(other);
             assert!(!bind_written(&bus, &ask(body)).await.unwrap(), "{key}");
         }
+        // Another worker's document under the key confirms nothing.
+        let key = "doc.bridge.seat.worker.impl.demo.14";
+        bus.hub.doc_create(key, doc.clone()).await.unwrap();
+        let mut other = same.clone();
+        other["worker"]["issue"] = json!(14);
+        assert!(bind_written(&bus, &ask(other)).await.is_err());
         // The life counts as where the bind is decided: none is asked of any.
         let mut later = doc.clone();
         later["seat"]["issue"] = json!(13);

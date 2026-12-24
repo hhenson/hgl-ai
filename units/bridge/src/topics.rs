@@ -199,6 +199,28 @@ impl SeatRt {
 
     /// One whose document cannot be read stays listed, and starts nothing.
     async fn open_topic(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {
+        if let Err(error) = self.try_open(bus, topic, rules).await {
+            self.hold_topic(error)?;
+            let name = seat::key(topic)?;
+            let doc = bus.bound.open(&name);
+            self.topics.insert(name, doc);
+        }
+        Ok(())
+    }
+
+    /// Hold the topic whose document cannot be read, by the error of a step. Any other
+    /// error is the control seat's.
+    pub(super) fn hold_topic(&mut self, error: anyhow::Error) -> Result<()> {
+        let unread = error.downcast::<seat::Unread>()?;
+        if !seat::is_bound(&unread.name) {
+            return Err(unread.into());
+        }
+        tracing::warn!("{} is held: {unread}", unread.name);
+        self.unread.insert(unread.name.clone(), unread);
+        Ok(())
+    }
+
+    async fn try_open(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {
         let name = seat::key(topic)?;
         let doc = bus.bound.open(&name);
         let Some(value) = self.read_topic(bus, &name, &doc).await? else {
@@ -242,6 +264,11 @@ impl SeatRt {
             if runs.is_some_and(|doc| Arc::ptr_eq(doc, &bus.bound.open(&name))) {
                 continue;
             }
+            // The result of its last turn is not a restart's to replace.
+            self.end_topic(bus, &name).await?;
+            if self.ends.contains_key(&name) {
+                continue;
+            }
             let topic = seat::parts(&name)?;
             self.open_topic(bus, &topic, &mut rules).await?;
         }
@@ -258,9 +285,8 @@ impl SeatRt {
     ) -> Result<Option<Value>> {
         let mut doc = doc.lock().await;
         if let Err(error) = seat::read(bus, &mut doc).await {
-            let unread = error.downcast::<seat::Unread>()?;
-            tracing::warn!("{name} is held: {unread}");
-            self.unread.insert(name.into(), unread);
+            drop(doc);
+            self.hold_topic(error)?;
             return Ok(None);
         }
         self.unread.remove(name);
@@ -273,7 +299,7 @@ impl SeatRt {
     async fn settle_claim(&mut self, bus: &Bus, doc: &Document) -> Result<()> {
         let mut parent = bus.record(&self.doc).await?;
         let mut topic = doc.lock().await;
-        topic.reload(bus).await?;
+        seat::read(bus, &mut topic).await?;
         let claim = topic.value["turn"]["claim"].clone();
         if claim["source"] != parent.name.as_str() || !work::admitted(bus, &topic.value).await? {
             return Ok(());
@@ -315,7 +341,7 @@ impl SeatRt {
         loop {
             let value = {
                 let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
+                seat::read(bus, &mut doc).await?;
                 doc.value.clone()
             };
             let cut = work::cut(bus, &value, &rules.value).await?;
@@ -490,7 +516,7 @@ impl SeatRt {
             // held across the closing write: a replay marks under it.
             let mut doc = doc.lock().await;
             loop {
-                doc.reload(bus).await?;
+                seat::read(bus, &mut doc).await?;
                 let journal = dispatch::journal(bus, &seat::document(name), &doc.value).await?;
                 if dispatch::publishing(&bus.senders, &doc.value, &journal, &msg) {
                     return Ok(Taken::Waits);
@@ -517,7 +543,7 @@ impl SeatRt {
         }
         value = {
             let mut doc = doc.lock().await;
-            doc.reload(bus).await?;
+            seat::read(bus, &mut doc).await?;
             doc.value.clone()
         };
         let cfg = match work::config(name, &value, &state.rules, Some(&self.cfg)) {
@@ -713,16 +739,31 @@ impl SeatRt {
     pub(super) async fn finish_topic(
         &mut self,
         bus: &Bus,
-        doc: Document,
         run: RunningTurn,
-        out: Result<TurnOut>,
+        out: TurnOut,
     ) -> Result<()> {
-        let out = out.unwrap_or_else(|_| TurnOut::failed("crashed"));
-        ensure!(
-            work::finish(bus, &doc, &run.id, &out, true).await?,
-            "lost turn"
-        );
         self.activity.turn_ended(bus.hub.clock().now());
+        let doc = run.topic.clone().context("no topic")?;
+        let name = seat::name_of(&doc.lock().await.name).to_owned();
+        self.ends.insert(name.clone(), (run, out));
+        self.end_topic(bus, &name).await
+    }
+
+    /// Write the end of the topic's last turn. While the topic's document cannot be
+    /// read its result is kept, and the control seat goes on.
+    async fn end_topic(&mut self, bus: &Bus, name: &str) -> Result<()> {
+        let Some((run, out)) = self.ends.get(name) else {
+            return Ok(());
+        };
+        let doc = run.topic.clone().context("no topic")?;
+        match work::finish(bus, &doc, &run.id, out, true).await {
+            // Whoever made a held document readable again may have decided the end.
+            Ok(decided) => ensure!(decided || self.unread.contains_key(name), "lost turn"),
+            Err(error) => return self.hold_topic(error),
+        }
+        let Some((run, _)) = self.ends.remove(name) else {
+            return Ok(());
+        };
         // A close run again has no delivery of its own. A send of the seat's
         // own ask that admission found publishing settles before the note goes.
         if let Some(delivery) = run.delivery {

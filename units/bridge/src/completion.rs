@@ -161,7 +161,8 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
-pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
+/// The id of a turn that keeps its own start.
+fn own_start(turn: &Value) -> Result<&str> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let start = &turn["start"];
     ensure!(
@@ -172,16 +173,32 @@ pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
             && (turn["binding"].is_u64() || start["can_write"] == false),
         "invalid turn start"
     );
+    Ok(id)
+}
+
+/// Whether [`publish_start`] would take the turn, before anything is written.
+pub(super) fn startable(bus: &Bus, turn: &Value) -> bool {
+    let notice = ended_notice(turn).and_then(|end| match end {
+        Some(end) => bus.check("evt.bridge.note.v1", &end),
+        None => Ok(()),
+    });
+    notice.is_ok()
+        && own_start(turn).is_ok()
+        && bus.check("evt.bridge.turn.v2", &turn["start"]).is_ok()
+}
+
+pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
+    let id = own_start(turn)?;
     publish_notice(bus, turn).await?;
     bus.publish_once("evt.bridge.turn", 2, id, &turn["start"])
         .await
 }
 
-/// State that the turn's note is over: this turn has it.
-pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
+/// The statement that the turn's note is over, where the turn keeps a notice.
+fn ended_notice(turn: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let Some(body) = turn.get("notice") else {
-        return Ok(());
+        return Ok(None);
     };
     ensure!(
         body["note"] == turn["notes"][0]
@@ -193,6 +210,15 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     end["state"] = json!("ended");
     end["end"] = json!("turn");
     end["turn"] = json!(id);
+    Ok(Some(end))
+}
+
+/// State that the turn's note is over: this turn has it.
+pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
+    let Some(end) = ended_notice(turn)? else {
+        return Ok(());
+    };
+    let id = turn["id"].as_str().context("missing turn id")?;
     // The reply's ask stays on its note's admission, from the claim on.
     let note = turn["notes"][0].as_str().context("missing note")?;
     let found = turn["matched"].get(note).or_else(|| {
@@ -289,7 +315,7 @@ pub(super) async fn recover(
         let ids = dispatch::admitted_before(&next, &msg);
         dispatch::clear(&mut next, &ids);
     }
-    decide(bus, doc, next, TurnOut::failed("restart")).await?;
+    decide(bus, doc, next, &TurnOut::failed("restart")).await?;
     activity.turn_ended(bus.hub.clock().now());
     Ok(true)
 }
@@ -310,26 +336,45 @@ async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
 
 impl SeatRt {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
-        let run = self.running.take().context("no running turn")?;
-        if let Some(topic) = &run.topic {
-            return self.finish_topic(bus, topic.clone(), run, out).await;
-        }
-        let mut doc = bus.record(&self.doc).await?;
-        ensure!(doc.value["turn"]["id"] == run.id, "lost turn");
-        let next = doc.value.clone();
-        decide(
-            bus,
-            &mut doc,
-            next,
-            out.unwrap_or_else(|_| TurnOut::failed("crashed")),
-        )
-        .await?;
-        self.activity.turn_ended(bus.hub.clock().now());
-        run.delivery.context("no note")?.ack().await?;
-        if doc.value.get("events").is_none() {
+        self.done = Some(out.unwrap_or_else(|_| TurnOut::failed("crashed")));
+        self.end(bus).await
+    }
+
+    /// Write the end of the turn that finished. Its result is kept until that is
+    /// written, and while the seat's document cannot be read nothing is.
+    pub(super) async fn end(&mut self, bus: &Bus) -> Result<()> {
+        if self.held.is_some() || self.done.is_none() {
             return Ok(());
         }
+        if self.running.as_ref().is_some_and(|r| r.topic.is_some()) {
+            let (Some(run), Some(out)) = (self.running.take(), self.done.take()) else {
+                return Ok(());
+            };
+            return self.finish_topic(bus, run, out).await;
+        }
+        let mut doc = bus.record(&self.doc).await?;
+        let (Some(run), Some(out)) = (&self.running, &self.done) else {
+            anyhow::bail!("no running turn")
+        };
+        if doc.value["turn"]["id"] == run.id {
+            let next = doc.value.clone();
+            decide(bus, &mut doc, next, out).await?;
+        } else {
+            // Whoever made the document readable again took the turn out of it.
+            ensure!(self.renewed, "lost turn");
+            tracing::warn!("the end of {} was decided for it", run.id);
+            publish_owed(bus, &mut doc).await?;
+        }
+        let sends = doc.value.get("events").is_some();
         drop(doc);
+        self.done = None;
+        self.renewed = false;
+        let run = self.running.take().context("no running turn")?;
+        self.activity.turn_ended(bus.hub.clock().now());
+        run.delivery.context("no note")?.ack().await?;
+        if !sends {
+            return Ok(());
+        }
         self.resume_sends(bus).await
     }
 }
@@ -377,7 +422,7 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
     Ok(work::row(turn, body, false))
 }
 
-async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> Result<()> {
+async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> Result<()> {
     let turn = next
         .as_object_mut()
         .unwrap()
@@ -397,19 +442,23 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> R
     publish_owed(bus, doc).await
 }
 
-/// Whether `end` is one that a control seat's own turn left.
-fn own(value: &Value, end: &Value) -> bool {
-    end["body"]["seat"] == value["seat"]
-        && end["body"]["can_write"] == false
-        && end["body"].get("binding").is_none()
+/// Whether `body`, a start or an end, is of a control seat's own turn.
+fn own(value: &Value, body: &Value) -> bool {
+    body["seat"] == value["seat"] && body["can_write"] == false && body.get("binding").is_none()
 }
 
-/// Whether the turns in a control seat's document can be recovered from it.
-pub(super) fn readable(value: &Value) -> bool {
+/// Whether the turns in a control seat's document can be recovered from it: what
+/// [`recover`] would refuse is found before the claim is written.
+pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
     let turns = list(value, "turns").iter();
     let mut owed = turns.filter(|end| end["published"] == false);
-    owed.all(|end| own(value, end))
-        && (value.get("turn").is_none() || list(&value["turn"], "notes").len() == 1)
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    owed.all(|end| stated(&end["body"]))
+        && value.get("turn").is_none_or(|turn| {
+            let start = turn.get("start");
+            list(turn, "notes").len() == 1
+                && start.is_none_or(|start| own(value, start) && startable(bus, turn))
+        })
 }
 
 async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
@@ -423,7 +472,7 @@ async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         .filter(|(_, e)| e["published"] == false)
     {
         let id = end["id"].as_str().context("no end id")?;
-        ensure!(own(&doc.value, end), "foreign turn");
+        ensure!(own(&doc.value, &end["body"]), "foreign turn");
         bus.publish_once("evt.bridge.turn", 2, id, &end["body"])
             .await?;
         next["turns"][i]["published"] = json!(true);

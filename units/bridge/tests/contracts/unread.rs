@@ -203,3 +203,150 @@ async fn a_served_worker_is_held_while_its_document_cannot_be_read() {
     check_but(&mut w.h, DOC, bad);
     w.check_turns();
 }
+
+/// The document of a control seat that is served here goes bad under its bridge.
+#[tokio::test(start_paused = true)]
+async fn a_served_control_seat_is_held_alone_and_served_on() {
+    let mut h = H::new(json!([])).await;
+    h.change(with_other(json!([]))).await;
+    let hub = writer(&h);
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let live = hub.doc_get(SEAT).await.unwrap().unwrap();
+    let mut doc = live.value;
+    doc["asks"] = malformed();
+    let at = hub
+        .doc_update(SEAT, doc.clone(), live.revision)
+        .await
+        .unwrap();
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    let waits = h.send("waits").await;
+    let goes = send_other(&h, "goes").await;
+    h.ack(&goes).await;
+    assert_held(&held(&h).await, "control.desk", at);
+    assert!(!h.p.hub.events(&waits).contains(&Ev::Ack));
+    let live = hub.doc_get(SEAT).await.unwrap().unwrap();
+    assert_eq!(live.revision, at);
+    doc["asks"] = json!([]);
+    hub.doc_update(SEAT, doc, at).await.unwrap();
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.ack(&waits).await;
+    assert_none_held(&held(&h).await);
+    running.stop().await.unwrap();
+    check_but(&mut h, SEAT, at);
+}
+
+/// What the contract takes and a start could not send or state again is found before
+/// the seat is claimed.
+#[tokio::test(start_paused = true)]
+async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
+    let id = "20261219T120000Z-first-desk-1";
+    let start = json!({"id":"20261219T120000Z-first-desk-2","started_at":"20261219T120000Z",
+        "seat":desk(),"phase":"started","notes":[{"id":"gone"}],"can_write":false,
+        "host":"first","family":"claude"});
+    let end = example("evt.bridge.turn.v2.examples/ok/ended.json");
+    for (field, bad) in [
+        (
+            "asks",
+            json!([{"id":"req-0123abcd","kind":"build","request":{}}]),
+        ),
+        (
+            "turn",
+            json!({"id":id,"started_at":"20261219T120000Z","notes":["gone"],"end_id":"end",
+                "start":start}),
+        ),
+        (
+            "turns",
+            json!([{"id":"evt-0012-7c1e","body":end,"model_ran":true,"published":false}]),
+        ),
+    ] {
+        let mut h = H::new(json!([])).await;
+        h.change(with_other(json!([]))).await;
+        let hub = writer(&h);
+        let good = json!({"seat":desk(),"serving":PLAYED_HOST});
+        let mut doc = good.clone();
+        doc[field] = bad;
+        let at = hub.doc_create(SEAT, doc).await.unwrap();
+        let running = h.start().await;
+        let waits = h.send("waits").await;
+        let goes = send_other(&h, "goes").await;
+        h.ack(&goes).await;
+        assert_held(&held(&h).await, "control.desk", at);
+        let live = hub.doc_get(SEAT).await.unwrap().unwrap();
+        assert_eq!(live.revision, at, "{field}");
+        hub.doc_update(SEAT, good, at).await.unwrap();
+        h.p.clock.advance(chrono::Duration::seconds(31));
+        h.ack(&waits).await;
+        assert_none_held(&held(&h).await);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// A topic's document goes bad, and loses the turn, while that turn runs. Its result is
+/// written once the document has the turn again.
+#[tokio::test(start_paused = true)]
+async fn a_topics_result_waits_for_its_document_and_its_control_seat_does_not() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    w.roles.hold(1);
+    w.roles.pipes_reply(1);
+    let running = w.start().await;
+    let long = w.h.send_task("long").await;
+    // Its preparation is accepted, and it waits for a decision.
+    let reply = w.roles.replied(1).await;
+    assert!(reply["accepted"].is_object(), "{reply}");
+    let good = w.h.doc(TOPIC).await;
+    w.amend(PLAYED_HOST, TOPIC, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+        d["asks"] = malformed();
+    })
+    .await;
+    let bad = writer(&w.h).doc_get(TOPIC).await.unwrap().unwrap().revision;
+    w.end_turn(&good["turn"]["id"]).await;
+    let plain = w.h.send("plain").await;
+    w.h.ack(&plain).await;
+    assert_held(&held(&w.h).await, "topic.desk.demo.12", bad);
+    let live = writer(&w.h).doc_get(TOPIC).await.unwrap().unwrap();
+    assert_eq!(live.revision, bad);
+    assert!(!w.h.p.hub.events(&long).contains(&Ev::Ack));
+    w.amend(PLAYED_HOST, TOPIC, |d| *d = good).await;
+    w.beats(1).await;
+    w.h.ack(&long).await;
+    let doc = w.until(TOPIC, |d| d["turns"][0]["published"] == true).await;
+    assert_eq!(doc["turns"][0]["body"]["outcome"], "clean");
+    assert_eq!(w.roles.runs().len(), 2);
+    assert_none_held(&held(&w.h).await);
+    running.stop().await.unwrap();
+    check_but(&mut w.h, TOPIC, bad);
+    w.check_turns();
+}
+
+/// A document that cannot be read says nothing of a clearing: no note is dropped by it.
+#[tokio::test(start_paused = true)]
+async fn a_drained_worker_that_cannot_be_read_drops_no_note() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let hub = writer(&w.h);
+    let mut doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,"asks":malformed(),
+        "cleared":true,"cleared_by":{"revision":1,"drained":true},
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-impl-1","request":"r","released":true}]});
+    let at = hub.doc_create(DOC, doc.clone()).await.unwrap();
+    let running = w.start().await;
+    let late = w.assign("late").await;
+    w.beats(1).await;
+    let plain = w.h.send("plain").await;
+    w.h.ack(&plain).await;
+    assert_held(&held(&w.h).await, "worker.impl.demo.12", at);
+    let note = "doc.bridge.note.late";
+    assert!(hub.doc_get(note).await.unwrap().is_none());
+    doc["asks"] = json!([]);
+    hub.doc_update(DOC, doc, at).await.unwrap();
+    w.beats(3).await;
+    w.h.ack(&late).await;
+    assert_eq!(w.h.doc(note).await["end"]["kind"], "drop");
+    assert_none_held(&held(&w.h).await);
+    running.stop().await.unwrap();
+    check_but(&mut w.h, DOC, at);
+}

@@ -110,7 +110,7 @@ struct Task {
 impl Task {
     async fn value(&self) -> Result<Value> {
         let mut doc = self.doc.lock().await;
-        doc.reload(&self.bus).await?;
+        seat::read(&self.bus, &mut doc).await?;
         Ok(doc.value.clone())
     }
 
@@ -196,7 +196,7 @@ impl Task {
 
     async fn clear(&self) -> Result<()> {
         let mut doc = self.doc.lock().await;
-        doc.reload(&self.bus).await?;
+        seat::read(&self.bus, &mut doc).await?;
         let record = format!("doc.bridge.handoff.{}", self.name);
         // One that is marked cleared has lost its record. What is there now is
         // the next life's.

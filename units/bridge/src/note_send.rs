@@ -1905,6 +1905,10 @@ mod relay_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
             unread: Default::default(),
+            ends: Default::default(),
+            held: None,
+            renewed: false,
+            done: None,
             known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
@@ -2016,6 +2020,10 @@ mod relay_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut seat = SeatRt {
             unread: Default::default(),
+            ends: Default::default(),
+            held: None,
+            renewed: false,
+            done: None,
             known: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
@@ -2220,6 +2228,10 @@ mod relay_tests {
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat = SeatRt {
                     unread: Default::default(),
+                    ends: Default::default(),
+                    held: None,
+                    renewed: false,
+                    done: None,
                     known: Default::default(),
                     cfg: handler.cfg.clone(),
                     _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
