@@ -17,6 +17,8 @@ use hgl_ai_owner::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/acts.rs"]
+mod acts;
 #[path = "support/gate.rs"]
 mod gate;
 #[path = "support/inputs.rs"]

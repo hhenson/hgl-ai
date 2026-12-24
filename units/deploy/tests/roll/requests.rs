@@ -689,14 +689,17 @@ async fn ask_as(f: &Fleet, id: &str, unit: &str) {
     assert_eq!(reply.state, State::Accepted, "{:?}", reply.reason);
 }
 
+// It sorts before every other request, one with a new ID too.
+const HELD: &str = "0";
+
 fn held(p: &Plan) {
-    assert!(p.asks["ask"].set_at.is_some());
+    assert!(p.asks[HELD].set_at.is_some());
     assert_eq!(p.waiting[RUN], RUN);
     let why = &p.stalled["builder"];
     assert!(why.contains("waiting for fresh proof"), "{why}");
 }
 
-// "ask" wants builder@MAIN, whose tests were replaced and are not run again. The fleet
+// HELD wants builder@MAIN, whose tests were replaced and are not run again. The fleet
 // wants deploy@OLD, so only a request rolls deploy.
 async fn hold_builder(f: &Fleet) {
     f.seed().await;
@@ -711,7 +714,7 @@ async fn hold_builder(f: &Fleet) {
     .await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert_eq!(f.tick().await.retries[RUN], "tester");
-    ask_as(f, "ask", "builder").await;
+    ask_as(f, HELD, "builder").await;
     let refused = Reply::refused("run is still in force");
     let (p, _) = tokio::join!(f.tick(), f.reply("tester", "req.tester.again", refused));
     assert!(p.flight.is_none(), "{:?}", p.flight);
@@ -731,11 +734,22 @@ async fn a_held_request_lets_a_later_one_for_another_unit_go() {
             let order = request_signed_roll(&f, &key, "deploy", DEPLOY_BUILD).await;
             order.order.id
         } else {
-            ask_as(&f, "later", "deploy").await;
-            "later".into()
+            // The way back to MAIN from OLD, which is installed.
+            change(&f, HOST, |host| {
+                host["units"]["deploy"]["prior"] = json!(MAIN);
+            })
+            .await;
+            let args = ["deploy", "rollback", "deploy"].map(String::from);
+            let hub = f.hub("deploy");
+            hgl_ai_deploy::command(hub, &args).await.unwrap();
+            let (set, _) = Plan::load(hub).await.unwrap();
+            let mut others = set.asks.iter().filter(|(id, _)| *id != HELD);
+            let (id, roll) = others.next().expect("the rollback");
+            assert_eq!(roll.prior.as_deref(), Some(OLD));
+            assert_eq!(roll.version, MAIN);
+            id.clone()
         };
-        // It sorts after the one that is held.
-        assert!(later.as_str() > "ask");
+        assert!(later.as_str() > HELD);
         let p = f.tick().await;
         let flight = p.flight.as_ref().expect("an order");
         assert_eq!(flight.request.as_ref(), Some(&later));
@@ -743,13 +757,13 @@ async fn a_held_request_lets_a_later_one_for_another_unit_go() {
         held(&p);
         f.apply(&p, &Fake::new(false)).await.unwrap();
         let p = f.tick().await;
-        assert_eq!(p.asks.keys().collect::<Vec<_>>(), ["ask"]);
+        assert_eq!(p.asks.keys().collect::<Vec<_>>(), [HELD]);
         assert!(p.flight.is_none() && p.closed.is_empty(), "{:?}", p.closed);
         held(&p);
         let args = ["deploy", "status"].map(String::from);
         let status = hgl_ai_deploy::command(f.hub("deploy"), &args).await;
         let set = &status.unwrap()["set"];
-        assert_eq!(set["asks"]["ask"]["unit"], "builder");
+        assert_eq!(set["asks"][HELD]["unit"], "builder");
         assert_eq!(set["waiting"][RUN], RUN);
         assert_eq!(set["stalled"]["builder"], p.stalled["builder"]);
         running.stop().await.unwrap();
@@ -771,12 +785,40 @@ async fn a_newer_landing_of_a_held_unit_rolls_and_ends_the_request() {
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().expect("an order").op().build, build);
     assert!(p.asks.is_empty() && p.closed.len() == 1);
-    assert_eq!(p.closed[0].id, "ask");
+    assert_eq!(p.closed[0].id, HELD);
     let reason = &p.closed[0].reason;
     assert!(reason.contains("landed or was asked for later"), "{reason}");
     f.apply(&p, &Fake::new(false)).await.unwrap();
     let p = f.tick().await;
     assert_eq!(p.wanted["builder"], p.main_versions["builder"]);
     assert_eq!(f.report().await["units"]["builder"]["build"], build);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_before_a_request_takes_effect_ends_it() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["builder"]).await;
+    let first = f.tick().await;
+    assert_eq!(first.flight.as_ref().unwrap().op().unit, "deploy");
+    // builder@MAIN waits behind the order of deploy, and the next one lands.
+    ask_as(&f, "ask", "builder").await;
+    let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
+    limits::land_next(&f, "builder", build, run).await;
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().id(), first.flight.unwrap().id());
+    assert!(p.asks["ask"].set_at.is_none());
+    let next = p.wanted["builder"].clone();
+    assert_ne!(next, MAIN);
+
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.wanted["builder"], next);
+    assert_eq!(p.flight.as_ref().expect("an order").op().build, build);
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    let reason = &p.closed[0].reason;
+    assert!(reason.contains("landed or was asked for later"), "{reason}");
     running.stop().await.unwrap();
 }

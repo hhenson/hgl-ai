@@ -8,7 +8,7 @@ use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
 use hgl_ai_kit::settings::{ConfigError, load_from};
 use serde::de::IgnoredAny;
 use std::path::Path;
-use std::sync::RwLock;
+use tokio::sync::watch;
 
 // The longest entry of each kind: an ID has at most 160 characters.
 const REQUEST_BYTES: f64 = 192.0;
@@ -295,14 +295,27 @@ impl Limits {
 
 /// The figures in force in one process, for the parts of it that hold no document. Who
 /// reads the host file again sets them.
-#[derive(Clone, Default)]
-pub struct Live(Arc<RwLock<Limits>>);
+#[derive(Clone)]
+pub struct Live(Arc<watch::Sender<Limits>>);
+impl Default for Live {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(Limits::default())))
+    }
+}
 impl Live {
     pub fn get(&self) -> Limits {
-        *self.0.read().unwrap()
+        *self.0.borrow()
     }
     pub(crate) fn set(&self, limits: Limits) {
-        *self.0.write().unwrap() = limits;
+        self.0.send_if_modified(|now| {
+            let changed = *now != limits;
+            *now = limits;
+            changed
+        });
+    }
+    /// For a wait that a new figure must reach before it is over.
+    pub(crate) fn changes(&self) -> watch::Receiver<Limits> {
+        self.0.subscribe()
     }
 }
 

@@ -54,7 +54,7 @@ the key and never its value.
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
-| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
+| `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for, and of main of a pinned repository; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
 | `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
@@ -517,10 +517,11 @@ keys carry a policy version, so older passes answer no gate (#2913).
 ## The steps of a whole repository
 
 A gate or Ready build of the unit `repository` has one plan for the steps of
-both recipe files (#3548): the landed `recipe.toml` and the checkout's own
-`tests.toml`. It follows v2's rules for `on`, `paths` and `needs`. `inert` is
-read from `recipe.toml`, `[release]` from `tests.toml`, and each counts for
-both files. No other build has a plan, and no path leaves out a step of one.
+both recipe files (#3548): the landed `recipe.toml`, with the checkout's pins
+(The pins of a build), and the checkout's own `tests.toml`. It follows v2's
+rules for `on`, `paths` and `needs`. `inert` is read from `recipe.toml`,
+`[release]` from `tests.toml`, and each counts for both files. No other build
+has a plan, and no path leaves out a step of one.
 
 - A gate is compared with its base, Ready with the merge base of its head and
   the fetched main. The record and the event name that commit in `compared`,
@@ -541,6 +542,26 @@ both files. No other build has a plan, and no path leaves out a step of one.
   runs whole. `tests.toml` is packed even if every step is left out.
 - Placement does not read `tests.toml`. It chooses a host without counting the
   SDKs that only a night's build step needs.
+
+## The pins of a build
+
+A gate or Ready build uses main's `recipe.toml`, with one exception (#4140): the
+`rev` of a `[[git]]` entry is that of the commit that is built. So a change can
+raise a pin together with the cases that need it.
+
+- **Which entry:** one with the same `name` and `repo` on main and in the commit. Any
+  other difference waits for the landing: a new or removed entry, another `repo`,
+  `cargo`, `[[source]]`, `env` and the steps.
+- **Which commit:** for a gate the head merged onto main, for Ready the head. A gate of a
+  branch from before a raise has main's new pin.
+- **It has landed:** where the `rev` is not main's, the commit must be in the history of
+  `main` of the pinned repository, else the build ends as not run and names both. An
+  older commit is allowed, for a revert. `iterate` and `custom` builds do not check it.
+- **Log:** `@pins.txt` among the build's logs names each pin that is not main's, with both
+  commits. No step's log can have that name.
+- **SDK:** the installer pins stay those of the activated recipe (Grants).
+- A reviewed plan takes no pin from the commit. Ready keys from before this rule
+  (`ready.v3`) answer no gate.
 
 ## Commit stamp
 

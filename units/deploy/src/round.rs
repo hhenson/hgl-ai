@@ -814,16 +814,15 @@ impl Deployer<'_, '_> {
     }
 
     /// This order was rolled back as its build failed. The stages are those of the last
-    /// order that the journal took.
+    /// order that the journal took, which can have dropped its outcome to make room.
     fn fell_back(&self) -> bool {
-        let taken = &self.record.journal.results;
         let stage = |s: State| {
             self.record
                 .seconds
                 .contains_key(s.stage().unwrap_or_default())
         };
         !self.record.withdrawn
-            && taken.contains_key(self.flight.id())
+            && self.record.journal.taken(self.flight.id())
             && (stage(State::RollingBack) || stage(State::Restoring))
     }
 
@@ -1102,6 +1101,24 @@ impl Deployer<'_, '_> {
         })
     }
 
+    // A roll never passes after its deadline. A version already put back
+    // has no other to give way to, so an agent that was away still asks.
+    // Nor has a repaired one. The proof of an agent is that it starts, which
+    // can be later than that, as on a host that was off.
+    fn answer_budget(&self) -> Duration {
+        let own = self.marker.is_some();
+        let mut most = self.health_budget();
+        if own {
+            most = most.max(self.own_end());
+        }
+        let left = most.saturating_sub(self.in_stage());
+        if own || matches!(self.record.state, State::Restoring | State::Broken) {
+            let least = self.store.host.limits.health_restored_seconds;
+            return left.max(Duration::from_secs(least));
+        }
+        left
+    }
+
     // Two processes run until the drain, and either can take the request.
     // Ask until the one that published this `up` answers. A process that
     // restarts meanwhile publishes another.
@@ -1109,13 +1126,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let mut budget = self.health_budget().saturating_sub(self.in_stage());
-        // A roll never passes after its deadline. A version already put back
-        // has no other to give way to, so an agent that was away still asks.
-        // Nor has a repaired one.
-        if matches!(self.record.state, State::Restoring | State::Broken) {
-            budget = budget.max(Duration::from_secs(limits.health_restored_seconds));
-        }
+        let budget = self.answer_budget();
         if budget.is_zero() {
             return None;
         }
@@ -1181,7 +1192,11 @@ impl Deployer<'_, '_> {
                 v
             })
         } else {
-            self.local.command_health().await.ok()
+            let until = tokio::time::Instant::now() + self.answer_budget();
+            let answer = tokio::time::timeout_at(until, self.local.command_health()).await;
+            // One that is there only when the time is over is late too.
+            let answer = answer.ok().and_then(Result::ok);
+            answer.filter(|_| tokio::time::Instant::now() < until)
         };
         let healthy = result.is_some_and(|v| {
             self.proof.schemas.check("health.v1", &v).is_ok()

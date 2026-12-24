@@ -71,17 +71,26 @@ pub fn service_binary() -> Option<PathBuf> {
 }
 
 /// Resolves once `path` names a file other than `start`, the same one at two looks in a
-/// row, `every` apart, which is asked before each look: a file still being written, or a path missing for a moment during
-/// an upgrade, is not taken for the new binary. Never resolves otherwise.
+/// row, `binary_every_seconds` of `live` apart: a file still being written, or a path
+/// missing for a moment during an upgrade, is not taken for the new binary. A changed
+/// period counts at once, from the last look. Never resolves otherwise.
 pub async fn replaced(
     path: &Path,
     start: BinaryId,
-    every: impl Fn() -> Duration,
+    live: &Live,
     mut look: impl FnMut(&Path) -> io::Result<BinaryId>,
 ) {
     let mut seen: Option<BinaryId> = None;
+    let mut limits = live.changes();
     loop {
-        tokio::time::sleep(every()).await;
+        let last = tokio::time::Instant::now();
+        loop {
+            let every = limits.borrow_and_update().binary_every();
+            tokio::select! {
+                () = tokio::time::sleep_until(last + every) => break,
+                Ok(()) = limits.changed() => {}
+            }
+        }
         let now = look(path).ok().filter(|id| *id != start);
         if now.is_some() && now == seen {
             return;
@@ -107,7 +116,7 @@ pub fn watch_binary(live: Live) -> watch::Receiver<bool> {
         }
     };
     tokio::spawn(async move {
-        replaced(&path, start, || live.get().binary_every(), BinaryId::of).await;
+        replaced(&path, start, &live, BinaryId::of).await;
         tracing::info!(path = %path.display(), "the binary was replaced; finishing running work, then restarting");
         tx.send_replace(true);
         // Keep the sender: a dropped one would read as "never" to `fired`.
@@ -159,8 +168,9 @@ mod tests {
             }
         };
         let path = Path::new("service");
+        let live = Live::default();
         tokio::select! {
-            () = replaced(path, id(1), || EVERY, look) => Some(*taken.borrow()),
+            () = replaced(path, id(1), &live, look) => Some(*taken.borrow()),
             () = ran_out.notified() => None,
         }
     }
@@ -198,7 +208,7 @@ mod tests {
     async fn a_replacement_is_taken_two_looks_after_it_lands() {
         let start = tokio::time::Instant::now();
         let path = Path::new("x");
-        replaced(path, id(1), || EVERY, |_| Ok(id(2))).await;
+        replaced(path, id(1), &Live::default(), |_| Ok(id(2))).await;
         assert_eq!(start.elapsed(), EVERY * 2);
     }
 
@@ -206,7 +216,6 @@ mod tests {
     async fn a_changed_period_holds_from_the_next_look() {
         let live = Live::default();
         let start = tokio::time::Instant::now();
-        let every = || live.get().binary_every();
         let look = |_: &Path| {
             live.set(crate::limits::Limits {
                 binary_every_seconds: 7,
@@ -214,8 +223,29 @@ mod tests {
             });
             Ok(id(2))
         };
-        replaced(Path::new("x"), id(1), every, look).await;
+        replaced(Path::new("x"), id(1), &live, look).await;
         assert_eq!(start.elapsed(), Duration::from_secs(30 + 7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_period_that_changes_between_two_looks_counts_from_the_last_one() {
+        // Within the new period, and after it: then the look is due at once.
+        for (edit, end) in [(10, 30 + 30), (100, 100 + 30)] {
+            let live = Live::default();
+            live.set(crate::limits::Limits {
+                binary_every_seconds: 1800,
+                ..Default::default()
+            });
+            let start = tokio::time::Instant::now();
+            tokio::join!(
+                replaced(Path::new("x"), id(1), &live, |_| Ok(id(2))),
+                async {
+                    tokio::time::advance(Duration::from_secs(edit)).await;
+                    live.set(Default::default());
+                }
+            );
+            assert_eq!(start.elapsed(), Duration::from_secs(end));
+        }
     }
 
     #[test]

@@ -145,6 +145,8 @@ the order's ID in `flight` of deploy status. There are two such cases:
   install the ended order, and takes it back if it was installed but not handed
   over. Until then, or while the unit is still broken, the flight is in `ended`
   and that host gets no other order.
+  A broken unit whose version nobody can tell then holds another roll only by the
+  contracts of the two versions of that order and of the prior one in the report.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
@@ -186,17 +188,17 @@ is a setting in `[deploy.limits]` of the host file:
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 | `own_end_seconds` | 120 | The least time a roll of `deploy` waits for the old agent to see its new program and end. `health_seconds` if that is more. |
 | `authorisation_seconds` | 30 | How long the agent's last look at the set authorises the start of the incoming slot of a hand-over, counted from before its save. The agent looks again at its next pass, with no build marked failed, if the start has not reached its worker by then. An end decided after that look counts as an end after the hand-over: the slot is then judged by its health. |
-| `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
+| `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 | `helper_seconds` | 600 | One call of the helper, an install too. Keep it above `manager_seconds` of a user pair. |
 | `inspect_seconds` | 150 | For an inspection after an install or a roll-back, with its retries. |
 | `inspect_every_seconds`, `inspect_once_seconds` | 5, 15 | Between two of those retries, and the most for one inspection. |
 | `ready_seconds` | 120 | A daemon that started and is not ready for so long has failed. `health_seconds` if that is less. |
 | `ask_seconds` | 30 | One request to another unit, a health question too. A command takes the figure of the set. |
-| `command_health_seconds` | 30 | The health command of a unit that is no service. |
+| `command_health_seconds` | 30 | The health command of a unit that is no service. It also ends with what is left of `health_seconds`. |
 | `reboot_seconds` | 30 | The reboot helper. |
 | `behind_seconds` | 3600 | Health has `behind` for a host that lacks a wanted version for longer. |
-| `binary_every_seconds` | 30 | Between two looks of the service and the agent for their own new program. They end at the second look that shows it. |
+| `binary_every_seconds` | 30 | Between two looks of the service and the agent for their own new program. They end at the second look that shows it. A change counts at once, from the last look. |
 | `exit_poll_milliseconds` | 20 | Between two looks whether a helper has ended, once its output has. |
 
 Two sizes are no settings: an order needs 16 KiB of room below 1 MiB in the host report, which
@@ -277,9 +279,10 @@ order or an override names its builds, so only a host that took one of those
 counts. The unit then goes back to the version that was wanted before, or to
 one that landed since, unless a host has moved for this request or another one
 for that version. A request also ends when a later landing or roll of its unit
-replaces its version before every host has it. If that landing proves to be an
-earlier one, by `unskip`, the request is carried out and leaves the list. `closed` in deploy status lists
-the last of these with the reason. Ask again to try again.
+replaces its version before every host has it, also while the request waits
+behind another order. If that landing proves to be an earlier one, by `unskip`,
+a request that had set its target is carried out and leaves the list. `closed`
+in deploy status lists the last of these with the reason. Ask again to try again.
 
 `[deploy.requests]` in the service's host file has two more figures. The
 service reads them again on each tick:
@@ -314,8 +317,8 @@ host report. One that cannot connect or read a helper is never ready.
 The agent reads its units at its start. One that is no longer in
 `[deploy.agent.units]` loses its installed and prior version in the report. Its
 journal and its failed builds stay. Until it comes back, deploy treats it as a
-unit that this host never had: it gives no order for it, and does not count the
-contracts that it provides. When it comes back, the agent reads its version from
+unit that this host never had: it gives no order for it, does not count the
+contracts that it provides, and rolls the unit back on the other hosts alone. When it comes back, the agent reads its version from
 the helper, as at the first start, so any version can have been installed
 meanwhile. While the unit stays in the settings, a helper that reports another
 version than the record is an error.
@@ -340,7 +343,8 @@ order stays open until the new agent runs:
 2. The new program must answer `health`. The old agent then ends once it sees the
    new file, and the service manager starts the new one.
 3. The new agent ends the order. If the old one still runs after `health_seconds`,
-   at least `own_end_seconds`, it rolls back.
+   at least `own_end_seconds`, it rolls back. A new one that starts later than that
+   still has `health_restored_seconds` for its health.
 
 If the new agent fails, systemd runs the way back before it starts the agent
 again: `ExecStopPost` of the agent's own service (hgl-ai#4069). It rolls the
@@ -383,7 +387,8 @@ start is recorded still gets `health_restored_seconds` then. A version whose
 kit does not give the `id` cannot be verified as a service: it is rolled back.
 It can still be the version put back, as it then runs alone. That version can
 also be from before the commit stamp, with no `running_commit` in its up
-event. A version that is rolled out must name its commit. Command checks
+event. A version that is rolled out must name its commit. The answer of a health
+command counts only within the same times. Command checks
 receive the agent's selected host file and only the lookup variables `HOME`,
 `XDG_CONFIG_HOME` and `PATH`.
 
@@ -455,9 +460,13 @@ beside the new one, for hours if need be:
   new version. `abandon` ends it too and starts it from the version put back.
 
 `abandon` ends a process with SIGKILL to its whole service, so the work of the
-version that is taken back is lost. It knows that version by the start of the
-process: `from` and `until` beside the journal hold the boot and the uptime
-when the new file came and went. A repeated `abandon` therefore does nothing.
+version that is taken back is lost. It knows that version by the SHA-256 of the
+program that the service's main process runs, so an old process that started again
+at any moment of an install or roll-back, with the right version, works on. It ends
+only the invocation that it looked at, and fails if the process runs neither of the
+two versions. A repeated `abandon` therefore does nothing. The program must be an ELF
+file, not a script, as a script runs as its interpreter: `verify` and the install
+refuse another, also as the version to go back to.
 
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else

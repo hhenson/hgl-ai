@@ -257,7 +257,10 @@ impl FleetHealth {
             *first = at;
         }
         let silent = u64::try_from(at.1 - first.1).unwrap_or_default();
-        if units.is_none_or(|u| u.is_empty()) || silent > limits.missing_round_seconds {
+        // Its agent can wait for longer than the service's own file would let it.
+        let own = host.map_or(0, |h| h.limits.missing_round_seconds);
+        let most = limits.missing_round_seconds.max(own);
+        if units.is_none_or(|u| u.is_empty()) || silent > most {
             issues.insert(format!("missing-round-{main}"));
             self.missing.insert(name.into());
         } else {
@@ -503,6 +506,33 @@ mod tests {
             health.observe("demo", Some(&host), "main", &wanted, now, &limits);
             let active = &health.active["demo"];
             assert_eq!(active.contains("behind-main"), behind, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn a_host_is_missing_after_the_longer_of_its_time_and_the_services() {
+        let mut host = Host::default();
+        host.units.insert("unit".into(), Record::default());
+        host.limits.values.helper_seconds = 1200;
+        host.limits.values.missing_round_seconds = 1500;
+        let mut health = FleetHealth::default();
+        let start = parse_stamp(A).unwrap();
+        // The service's file changes while the host is silent.
+        for (seconds, service, missing) in [
+            (0, 900, false),
+            (1000, 900, false),
+            (1500, 2000, false),
+            (1501, 2000, false),
+            (1501, 900, true),
+            (2001, 2000, true),
+        ] {
+            let limits = limits::Limits {
+                missing_round_seconds: service,
+                ..Default::default()
+            };
+            let now = start + chrono::Duration::seconds(seconds);
+            health.observe("demo", Some(&host), "main", &Map::new(), now, &limits);
+            assert_eq!(health.missing("demo"), missing, "{seconds} {service}");
         }
     }
 

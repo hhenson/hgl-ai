@@ -221,3 +221,73 @@ async fn a_failed_roll_takes_its_contracts_with_it() {
     assert!(set(&f).await["unprovided"].is_null());
     running.stop().await.unwrap();
 }
+
+/// The install broke with nobody able to say which version is there, the host went, and
+/// the operator ended the flight. Another unit rolls on another host, unless a version
+/// that can be there still consumes what the roll takes away.
+#[tokio::test(start_paused = true)]
+async fn a_broken_unit_of_unknown_version_holds_no_other_unit_once_its_flight_ended() {
+    // The order goes from OLD to MAIN, and OLDER was kept beside OLD.
+    for consumer in [None, Some(MAIN), Some(OLD), Some(OLDER)] {
+        let (f, mut running) = memory().await;
+        f.seed().await;
+        let dir = f.dir.path().join(OLDER).join("builder");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(
+            f.dir.path().join(OLD).join("builder/unit.toml"),
+            dir.join("unit.toml"),
+        )
+        .unwrap();
+        change(&f, |host| {
+            host["units"]["builder"]["prior"] = json!(OLDER);
+        })
+        .await;
+        match consumer {
+            None => declare(&f, &[(MAIN, "deploy", "consumes")]),
+            Some(version) => declare(
+                &f,
+                &[
+                    (version, "builder", "consumes"),
+                    (OLD, "deploy", "provides"),
+                ],
+            ),
+        }
+        let mut other = f.report().await;
+        other["units"].as_object_mut().unwrap().remove("builder");
+        f.hub("deploy")
+            .doc_create("doc.deploy.host.other", other)
+            .await
+            .unwrap();
+        let p = f.tick().await;
+        let flight = p.flight.as_ref().unwrap();
+        assert_eq!(
+            (&*flight.op().unit, &*flight.op().host),
+            ("builder", "demo")
+        );
+        let flight = flight.id().to_owned();
+        let local = Fake::new(false);
+        // The helper never says how the install ended.
+        *local.unavailable.lock().unwrap() = (usize::MAX, false);
+        f.apply(&p, &local).await.unwrap();
+        let broken = f.report().await["units"]["builder"].clone();
+        assert_eq!(
+            (&broken["state"], &broken["installed"]),
+            (&json!("broken"), &Value::Null)
+        );
+        assert_eq!(broken["prior"], OLDER);
+        ends::demo_goes(&f).await;
+        ends::asked(&f, &mut running, "e1", &flight).await;
+        let p = f.tick().await;
+        assert_eq!(p.ended["demo"].id(), flight);
+        if consumer.is_some() {
+            assert!(p.flight.is_none());
+            let why = &p.stalled["deploy"];
+            assert!(why.contains("builder still consumes"), "{why}");
+        } else {
+            let next = p.flight.as_ref();
+            let next = next.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+            assert_eq!((&*next.unit, &*next.host), ("deploy", "other"));
+        }
+        running.stop().await.unwrap();
+    }
+}

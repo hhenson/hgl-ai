@@ -523,7 +523,9 @@ impl Plan {
             (_, Some((version, at))) => (Some(version.clone()), Some(*at)),
             _ => (wanted.cloned(), None),
         };
-        let at = self.seq;
+        // It stands where it was taken, so a landing or a roll since then wins.
+        let last = self.roll_of(&unit).map_or(0, |(_, at)| *at);
+        let at = ask.taken_at.unwrap_or(self.seq).max(last);
         if let Some(ask) = self.asks.get_mut(id) {
             ask.set_at = Some(at);
             (ask.instead_of, ask.instead_at) = (instead_of, instead_at);
@@ -712,6 +714,25 @@ impl Plan {
         }
         for (id, reason) in ended {
             self.close(&id, &reason, &at);
+        }
+        // One that has yet to set the target is too late if what is wanted now
+        // landed or was asked for since it was taken.
+        let places = self.places.as_ref().map(|p| &p.wanted);
+        let late: Vec<_> = self
+            .asks
+            .iter()
+            .filter(|(_, r)| r.signed.is_none() && r.force.is_none() && r.set_at.is_none())
+            .filter_map(|(id, r)| {
+                let wanted = self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
+                let place = places.and_then(|places| places.get(&r.unit))?;
+                (*place > r.taken_at?).then(|| {
+                    let reason = format!("{wanted} landed or was asked for later");
+                    (id.clone(), reason)
+                })
+            })
+            .collect();
+        for (id, reason) in late {
+            self.end(&id, &reason, &at);
         }
         // The roll of a request stands until a later landing or roll. Its
         // place stays, as that landing can turn out to be an earlier one.

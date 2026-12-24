@@ -556,6 +556,8 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The health command of MAIN: it was asked, and it answers.
+    answer: Option<[tokio::sync::Notify; 2]>,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -584,6 +586,7 @@ impl Fake {
             unsynced: Mutex::new(vec![]),
             halfway: false,
             unsettled: Mutex::new(0),
+            answer: None,
         }
     }
     fn log(&self, what: &'static str) {
@@ -721,6 +724,10 @@ impl Helper for Fake {
         let Inspection::Complete { installed, .. } = self.inspect().await? else {
             unreachable!()
         };
+        if let Some([asked, answers]) = self.answer.as_ref().filter(|_| installed.version == MAIN) {
+            asked.notify_one();
+            answers.notified().await;
+        }
         let name = if self.fail && installed.version == MAIN {
             "a-failed-check"
         } else {
