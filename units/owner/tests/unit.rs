@@ -989,6 +989,54 @@ async fn every_word_is_kept() {
     assert_eq!(fleet.thread(Q).await["older"], 11);
 }
 
+/// The note clips a long option, and the thread keeps it whole: an answer that would not fit
+/// there is refused before anything is written, and a shorter one is taken.
+#[tokio::test]
+async fn an_answer_fits_where_it_is_kept() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut asked = ask();
+    asked["options"][1]["line"] = json!("o".repeat(700 << 10));
+    fleet.seat_says(worker(), Q, "ask-1", asked).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    let mut long = accept(Q);
+    long["note"] = json!("n".repeat(400 << 10));
+    let refused = fleet.owner_says("console", "r-1", long).await;
+    assert!(refusal(&refused).contains("too long to keep"));
+    assert!(fleet.pending().await.is_empty() && fleet.events().is_empty());
+    assert_eq!(fleet.thread(Q).await["state"], "open");
+    fleet.said("r-2", accept(Q)).await;
+    fleet.notes(1).await;
+}
+
+/// What the hub takes for no repository names no task: the conversation goes on without one,
+/// also where it was opened with it before that was checked.
+#[tokio::test]
+async fn a_bad_repository_strands_no_conversation() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let mut ids = Vec::new();
+    for issue in [".demo#1".to_owned(), format!("{}#1", "r".repeat(101))] {
+        let mut body = start("Cadence");
+        body["issue"] = json!(issue);
+        let id = fleet.said(&format!("r-{}", ids.len()), body).await;
+        assert_eq!(fleet.thread(&id).await["issue"], json!(issue));
+        ids.push(id);
+    }
+    fleet.notes(2).await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.opened.{}", ids[0]);
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut old = doc.value;
+    assert!(old["about"].is_null());
+    old["about"] = json!({ "repo": ".demo", "issue": 1 });
+    hub.doc_update(&name, old, doc.revision).await.unwrap();
+    let _up = fleet.start().await;
+    fleet.said("r-9", say(&ids[0], "And now?")).await;
+    fleet.notes(3).await;
+}
+
 /// The words of a card: what each option leads to, why one is suggested and an example, as
 /// the seat gave them; then who took the owner's answer, and what came of it.
 #[tokio::test]

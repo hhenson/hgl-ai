@@ -1791,11 +1791,35 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let ran = run("echo lost", Path::new("/dev/full"));
-            assert_eq!(ran.exit, Some(0));
+            // The log is a FIFO that loses its reader once the step runs: a build step may
+            // not open `/dev/full` (hgl-ai#3894). The output is more than a pipe holds, so
+            // a write fails even if a child that just forked has a copy of the reader.
+            let ((full, reader), (up, told), (go, release)) = (
+                fifo(dir.path(), "full"),
+                fifo(dir.path(), "up"),
+                fifo(dir.path(), "go"),
+            );
+            let script = format!(
+                "echo up > '{up}'; read -r _ < '{go}'; head -c {} /dev/zero",
+                2 * PIPE_BYTES
+            );
+            let ended = told.try_clone().unwrap();
+            let ran = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut line = String::new();
+                    io::BufRead::read_line(&mut io::BufReader::new(told), &mut line).unwrap();
+                    drop(reader);
+                    io::Write::write_all(&mut &release, b"go\n").unwrap();
+                });
+                let ran = run(&script, Path::new(&full));
+                // The thread ends also if the step never started.
+                io::Write::write_all(&mut &ended, b"ended\n").unwrap();
+                ran
+            });
+            assert_eq!(ran.exit, Some(0), "{:?}", ran.error);
             let why = ran.error.unwrap();
             assert!(
-                why.starts_with("the log is not whole: /dev/full: "),
+                why.starts_with(&format!("the log is not whole: {full}: ")),
                 "{why}"
             );
         }
