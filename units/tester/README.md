@@ -366,13 +366,13 @@ On Linux less than the pool may be free also when no step runs. A step that is a
 the pool therefore waits for no more than comes free (hgl-ai#4604):
 
 - What comes free is the whole pool, until a waiting step has seen the pool without steps
-  for 30 minutes. Then it is the most that was free in that time. More that is free later
-  counts at once.
+  for 30 minutes. Then it is the most that was free in that time, where that is at least
+  half of the pool. More that is free later counts at once.
 - The step waits for its measured peak if that comes free, and else for seven eighths of
-  what does. It then reserves what is free, with the jobs for that, and no other step
-  starts beside it.
-- If less than half of the pool was free in those 30 minutes, and too little for the step,
-  it does not run, and its reason says so. The steps behind it go on.
+  what does, but at least half of the pool. If it asked for more than is free, it gets
+  what is free, with the jobs for that, and no other step starts beside it.
+- If less than half of the pool was free in those 30 minutes, and never enough for the
+  step, it does not run, and its reason says so. The steps behind it go on.
 
 ## Running
 

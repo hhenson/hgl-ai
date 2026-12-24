@@ -148,9 +148,10 @@ struct Need {
 
 impl Need {
     /// What it waits for when it is alone in the pool, where `reach` comes free: its peak
-    /// if that comes free, and else an eighth less than `reach`, as the samples vary.
-    fn alone(&self, reach: u64) -> u64 {
-        let near = reach - reach / 8;
+    /// if that comes free, and else an eighth less than `reach`, as the samples vary, but
+    /// no less than `half` of the pool.
+    fn alone(&self, reach: u64, half: u64) -> u64 {
+        let near = (reach - reach / 8).max(half);
         let enough = match self.peak <= reach {
             true => near.max(self.peak),
             false => near,
@@ -167,7 +168,6 @@ struct Protection {
     earlier: Vec<Deadline>,
 }
 
-#[cfg(target_os = "macos")]
 const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
 
 impl State {
@@ -181,6 +181,10 @@ impl State {
         }
         #[cfg(target_os = "macos")]
         if self.running.values().any(|r| r.profile.is_some()) {
+            return MAX_POOL_BYTES;
+        }
+        // A peer's pool may be larger than ours.
+        if self.running.values().any(|r| r.exclusive) {
             return MAX_POOL_BYTES;
         }
         self.reserved
@@ -213,11 +217,14 @@ impl State {
             let most = most.max(free);
             w.watch = Some((since, most));
             if now.saturating_sub(since) >= REACH_WATCH {
-                // With less than half of the pool, the host's memory is in use, and the
-                // step does not run in what is left. Nor does it hold up the line for ever.
-                reach = most.max(total / 2);
                 w.watch = Some((now, free));
-                w.starved = (w.need.alone(reach) > free && most < total / 2).then_some(most);
+                if most >= total / 2 {
+                    reach = most;
+                } else if w.need.alone(reach, total / 2) > most {
+                    // The host's memory is in use, which says nothing of what comes free.
+                    // The step does not run in what is left, nor hold up the line for ever.
+                    w.starved = Some(most);
+                }
             }
         }
         self.reach = Some(reach);
@@ -306,6 +313,9 @@ struct Running {
     profile: Option<String>,
     #[serde(default)]
     launched: Option<Duration>,
+    /// It got less than it asked for, and no other step starts beside it in any pool.
+    #[serde(skip)]
+    exclusive: bool,
 }
 
 impl Running {
@@ -1366,7 +1376,9 @@ impl Client {
             }
             None
         };
-        let fits = |n: &Need| reach.map_or(n.minimum, |reach| n.alone(reach)) <= free.bytes;
+        let fits = |n: &Need| {
+            reach.map_or(n.minimum, |reach| n.alone(reach, self.host.total / 2)) <= free.bytes
+        };
         if !fits(&need)
             || state
                 .eligible()
@@ -1379,7 +1391,8 @@ impl Client {
         // more. It may still use more than that, so it holds the whole pool: what comes
         // free while it runs is for no other step, here or in a peer.
         let (jobs, granted) = size(free);
-        let (granted, bytes) = match need.minimum > free.bytes {
+        let exclusive = need.minimum > free.bytes;
+        let (granted, bytes) = match exclusive {
             true => (granted.min(free.bytes), self.host.total),
             false => (granted, granted),
         };
@@ -1397,6 +1410,7 @@ impl Client {
                 slice: None,
                 profile: None,
                 launched: None,
+                exclusive,
             },
         );
         state.reserved += bytes;
@@ -1866,6 +1880,7 @@ impl Ledger {
                 slice: None,
                 profile: None,
                 launched: None,
+                exclusive: false,
             };
             entries.push(&remainder);
         }
@@ -1998,6 +2013,7 @@ impl Ledger {
                     slice: None,
                     profile: None,
                     launched: None,
+                    exclusive: false,
                 });
             }
         }
@@ -2182,6 +2198,7 @@ mod tests {
             slice: None,
             profile: None,
             launched: None,
+            exclusive: false,
         };
         host.state.lock().unwrap().running.insert(99, peer);
         assert_eq!(ask(), None);
@@ -2240,8 +2257,10 @@ mod tests {
         let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
         let step = step("memory_per_job_mib=1024");
         let watch = REACH_WATCH.as_secs();
-        free(13);
-        for round in 0..3 {
+        // 15 GiB are more than seven eighths of half of the pool. The last round shows
+        // that the one before left nothing behind that lets the next request start.
+        for (round, gib) in (0..).zip([13, 15, 15]) {
+            free(gib);
             at(round * watch);
             for _ in 0..2 {
                 assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
@@ -2259,29 +2278,62 @@ mod tests {
         }
     }
 
+    /// A step that had room, and only waited for its turn, is not refused.
+    #[test]
+    fn a_step_that_fits_but_waits_in_line_is_not_refused() {
+        let (host, at, free) = sampled(32);
+        measured(&host, 30, 1);
+        let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
+        let large = step("memory_per_job_mib=1024");
+        let mut small = step("");
+        small.memcap_gb = Some(12);
+        let next = || b.admit(0, "other", &small, 1).unwrap();
+        free(13);
+        assert!(a.admit(0, "demo", &large, 1).unwrap().is_none());
+        // The large one is past the backfill bound, so the small one stands behind it.
+        at(120);
+        assert!(next().is_none());
+        assert!(next().is_none());
+        free(10);
+        at(120 + REACH_WATCH.as_secs());
+        assert!(next().is_none());
+        // Once the large one has left the line, it has its turn.
+        drop(a);
+        free(13);
+        assert_eq!(next().unwrap().reserved, 12 << 30);
+        // Without room in a whole watch it is refused too.
+        free(10);
+        assert!(next().is_none());
+        assert!(next().is_none());
+        at(120 + 2 * REACH_WATCH.as_secs());
+        assert!(b.admit(0, "other", &small, 1).is_err());
+    }
+
     /// What comes free beside a step that got less than it asked for is still its own.
     #[test]
     fn a_reduced_grant_keeps_the_pool_when_more_comes_free() {
         let dir = tempfile::tempdir().unwrap();
         let (mut host, _at, free) = sampled(32);
+        // The next builder may have a larger pool.
         let mut peer = Host::new(32 << 30, 32, true);
-        for pool in [&mut host, &mut peer] {
+        let mut larger = Host::new(64 << 30, 32, true);
+        for pool in [&mut host, &mut peer, &mut larger] {
             let ledger = Ledger::open(dir.path()).unwrap();
             Arc::get_mut(pool).unwrap().ledger = Some(ledger);
         }
         measured(&host, 40, 16);
         let (a, b) = (host.build().client(|| {}), host.build().client(|| {}));
-        let other = peer.build().client(|| {});
+        let others = [&peer, &larger].map(|p| p.build().client(|| {}));
         free(28);
         let step = step("memory_per_job_mib=1024");
         let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
         assert_eq!(held.reserved, 28 << 30);
         free(32);
         assert!(b.take(1, false).is_none());
-        assert!(other.take(1, false).is_none());
+        assert!(others.iter().all(|o| o.take(1, false).is_none()));
         drop(held);
         assert!(b.take(1, false).is_some());
-        assert!(other.take(1, false).is_some());
+        assert!(others.iter().all(|o| o.take(1, false).is_some()));
     }
 
     #[test]
