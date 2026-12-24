@@ -362,6 +362,7 @@ impl Trees {
         }
         let url = self.remote.clone_url_for(repo);
         self.fetch_commits(clone, &url, &[base.to_owned()])
+            .map_err(|_| TreeError::BranchBlocked("could not fetch the requested base".into()))
     }
 
     /// With a task record, a merge must also join the commits it names, in

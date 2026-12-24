@@ -1778,6 +1778,76 @@ fn an_unrecorded_checkout_on_a_served_base_recovers() {
     }
 }
 
+/// The forge lists its branches, and the question for one commit by its id gets no answer.
+#[test]
+fn a_failed_lookup_of_a_served_base_can_be_retried() {
+    for state in ["recorded", "merged", "at the base"] {
+        let f = Fixture::new();
+        let base = staged(&f);
+        let tree = dir(&f.ok(&["make"], onto(&f, "make", &base)));
+        f.free(KEY, build());
+        fs::remove_file(tree.join("pushed-head.json")).unwrap();
+        if state != "recorded" {
+            fs::remove_file(tree.join("task.json")).unwrap();
+        }
+        if state == "at the base" {
+            f.git
+                .run(&tree.join("src"), ["checkout", "--detach", &base])
+                .unwrap();
+        }
+        // Only the empty repository in the tree's scratch is sent to a forge that is gone.
+        let config = f.root.join("gitconfig");
+        let before = fs::read_to_string(&config).unwrap();
+        let lost = f.root.join("lost");
+        let root = f.root.display();
+        fs::write(
+            &lost,
+            format!("[url \"{root}/gone.git\"]\ninsteadOf = \"{root}/demo.git\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            &config,
+            format!(
+                "{before}\n[includeIf \"gitdir:{}/tmp/\"]\npath = \"{}\"\n",
+                tree.display(),
+                lost.display()
+            ),
+        )
+        .unwrap();
+        f.err(&["remove", KEY], Value::Null, "not-clean");
+        f.err(&["make"], onto(&f, "make", &f.base), "not-clean");
+        assert!(tree.join("src/ahead").exists(), "{state}");
+        fs::write(&config, before).unwrap();
+        f.ok(&["remove", KEY], Value::Null);
+        assert!(!tree.exists(), "{state}");
+    }
+}
+
+/// Git words the refusal by its protocol and by what the server allows.
+#[test]
+fn a_refused_id_is_work_not_on_the_forge() {
+    for (protocol, any) in [("0", "true"), ("0", "false"), ("2", "true")] {
+        let f = Fixture::new();
+        let tree = dir(&f.ok(&["make"], onto(&f, "make", &f.base)));
+        commit(&f.git, &tree.join("src"), "private", "keep", "private");
+        f.free(KEY, build());
+        fs::remove_file(tree.join("task.json")).unwrap();
+        f.git
+            .run(
+                &f.root.join("demo.git"),
+                ["config", "uploadpack.allowAnySHA1InWant", any],
+            )
+            .unwrap();
+        fs::write(
+            f.root.join("gitconfig"),
+            format!("[protocol]\nversion = {protocol}\n"),
+        )
+        .unwrap();
+        f.err(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(tree.join("src/private").exists(), "{protocol} {any}");
+    }
+}
+
 #[test]
 fn a_base_that_only_the_clone_has_is_refused() {
     let f = Fixture::new();

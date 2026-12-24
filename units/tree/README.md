@@ -70,8 +70,8 @@ first, or clean the tree, and ask again.
 
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
-when its recorded head is pushed and its base is pushed or served by its id. An unchanged clean head needs no
-forge lookup unless the local branch points elsewhere. Edits or a failed
+when its recorded head is pushed and its base is pushed or served by its id.
+An unchanged clean head needs no forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
 loses its branch during a review, test or debug turn can still go. The
@@ -82,7 +82,8 @@ follows a rebased branch. A build still needs its commit on the forge.
 in each worker tree as `not-on-forge`. It accepts the exact head kept by
 `free` even after branch deletion. It still checks for edits and verifies
 any separate local branch tip against the forge. A failed forge lookup
-returns `not-clean` so the caller can retry. For an override,
+returns `not-clean` so the caller can retry, also one for a commit by its id:
+only the forge's refusal of that id counts as work not on the forge. For an override,
 `remove KEY --salvage` saves work missing from the forge now, outside the
 place, even for a kept head. The result's `salvage` is null,
 a patch path, or a JSON file mapping each affected key to its patch.

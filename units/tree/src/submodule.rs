@@ -561,7 +561,8 @@ impl Trees {
     /// Whether the forge at `address` hands over every one of `commits` by its id: it can
     /// have one that no branch has now. The question comes from a new, empty repository in
     /// the scratch of the tree `task`: where the commit is, Git can find it itself and
-    /// report success.
+    /// report success. Only the refusal of one of these ids is a no: a lookup that failed
+    /// is an error, which the caller can retry.
     pub(crate) fn served(&self, task: &Path, address: &str, commits: &[String]) -> Result<bool> {
         let tmp = clean::scratch_dir(task)?;
         let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
@@ -580,7 +581,13 @@ impl Trees {
             address,
         ];
         let ids = commits.iter().map(String::as_str);
-        Ok(git.output_env(at, fetch.into_iter().chain(ids), &env)?.ok)
+        let out = git.output_env(at, fetch.into_iter().chain(ids), &env)?;
+        if out.ok || refused(&out.stderr, commits) {
+            return Ok(out.ok);
+        }
+        Err(TreeError::BranchBlocked(
+            "could not ask the forge for a commit by its id".into(),
+        ))
     }
 
     /// The refs of `dir` below `within`, without the names that only stand for another ref.
@@ -1091,6 +1098,16 @@ impl Trees {
             }),
         }
     }
+}
+
+/// Whether Git's `stderr` says that the forge does not hand over one of `commits`: the
+/// server's own words, or the client's where the server takes no such request.
+fn refused(stderr: &str, commits: &[String]) -> bool {
+    commits.iter().any(|oid| {
+        ["not our ref", "request for unadvertised object"]
+            .iter()
+            .any(|why| stderr.contains(&format!("{why} {oid}")))
+    })
 }
 
 /// The pathspec of `path` and nothing else, whatever characters it has.
