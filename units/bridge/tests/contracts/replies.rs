@@ -943,9 +943,9 @@ async fn two_finished_retries_of_a_stopped_build_leave_neither_current() {
     h.ack(&after).await;
     assert!(!taken(&h, &notes[0].0) && !taken(&h, &notes[1].0));
     assert_eq!(ids(&h.record().await), json!(["ask-a", "ask-held"]));
-    // One of the two is replaced: the other is the current attempt.
+    // One of the two is replaced by the other, which is the current attempt.
     amend(&h, "builder", &build_doc(two), |b| {
-        b["replaced"] = json!({"by":"20261217-000000-ffffff","override":"override-1"})
+        b["replaced"] = json!({"by":one,"override":"override-1"})
     })
     .await;
     let again = reply(&h, "builder", "wake", "note.build", "ask-a", &notes[0].1).await;

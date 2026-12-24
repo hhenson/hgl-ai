@@ -719,7 +719,8 @@ proven. A release pass of a Ready build needs `about.head` too, as roles does.
 The saved request has to be the seat's own: its kind, a bridge as sender, the worker's
 role, the task and any `notify`. A reply that states another task than the request does
 ends no wait, also where the ask's row names none, and a worker's or a topic's result
-states the whole task. The work is of the task's repository throughout. The role of a
+states the whole task. The work is of the task's repository throughout, and a build that
+the seat asked for of its issue; a direct test can run the build of another. The role of a
 control seat or a topic is in the ask's row, or for an older row in the start of the turn
 that asked. Where the hub has neither, the request has only to state one.
 
@@ -740,14 +741,18 @@ revisions, so one text is written once: a try again takes the record that is the
 
 A retry or a `fresh` answers for the ask only where it is the one finished
 attempt in force at the same request: two finished retries are both held, and so are
-two runs of one event. Where the work was replaced, the attempt has to be the one that
-`replaced.by` leads to, or one made after that. Where that is another asker's `fresh`, it
-has to be the one made again from the replaced work for this ask. An ask's `ref` can be a later attempt
-than its request names, where the records lead from the one to the other.
+two runs of one event. Where the work, or a retry of it, was replaced, the attempt has to
+be the one that `replaced.by` leads to, or one made after that. Where that is another
+asker's `fresh`, it has to be the one made again from the replaced work for this ask. An
+ask's `ref` can be a later attempt than its request names, where the records lead from the
+one to the other.
 To find the attempts, a task beside the seat loop follows the build and run records and
 keeps in memory what each was asked for, whatever its id says of its age. A look reads
-again only the records of its ask. Until the index has the whole history and the newest
-write of the work, the reply waits, and the loop looks again once it has.
+again only the records of its ask, and lists none. It asks that task whether they are all
+there: the task lists what the hub has, waits until the index holds each, and wakes the
+loop. Until then the reply waits. Such a list stands until the bucket moves on, and for the
+looks that asked before it was begun for 10 s more. In that time only a record that the
+watch has not given yet is missed. A bucket that was made again is read anew.
 The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.
@@ -755,8 +760,8 @@ and the claim is not seen.
 Work that was stopped or not run gives no reply. Once every try at it has ended so,
 and none is under way, an `assign` to the worker ends the wait and starts its turn
 (hgl-ai#4213), whether it came before that end or after. Until then the note waits
-as any other. That none is under way is concluded only once the index holds every record
-that the hub lists. The records are read again just before the note is claimed.
+as any other. That none is under way is concluded only from records that are known to be
+all, as above. The records are read again just before the note is claimed.
 A result that a `fresh` replaced, or whose reused source it replaced, counts as no
 result (hgl-ai#4635). The note then waits until the attempt that takes over for this
 ask is written: the `fresh` itself, or after another asker's `fresh` the attempt that
