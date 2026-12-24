@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     diff::{self, Diff},
-    source::{Replay, nul_fields},
+    source::{COUNT_PINS, Replay, nul_fields},
 };
 
 /// One reading of a member's change.
@@ -310,7 +310,7 @@ pub fn read(root: &Path, base: &str) -> Result<Batch> {
         heads.push((pr, head.clone()));
         merges.push((format!("member #{pr}"), commit));
     }
-    let dirty = repo.git(&["diff", "--name-only", "-z", "HEAD", "--"])?;
+    let dirty = repo.git(&["diff", COUNT_PINS, "--name-only", "-z", "HEAD", "--"])?;
     if let Some(path) = nul_fields(&dirty).next() {
         return Ok(Batch::Unproven(format!(
             "the checkout changes {path}, which is in no commit"

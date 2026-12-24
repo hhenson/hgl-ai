@@ -115,6 +115,24 @@ impl Fixture {
         self.git(&["merge", "-q", "--no-ff", "-m", &subject, &branch]);
     }
 
+    /// Stage a submodule's pin at `path`. Nothing is checked out there.
+    pub fn pin(&self, path: &str, commit: &str) {
+        fs::create_dir_all(self.root().join(path)).unwrap();
+        let entry = format!("160000,{commit},{path}");
+        self.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    /// Commit a submodule at `path` whose changes `.gitmodules` tells git not to show.
+    pub fn ignored_submodule(&self, path: &str) {
+        self.write(
+            ".gitmodules",
+            &format!("[submodule \"vendor\"]\n\tpath = {path}\n\turl = ./vendor\n\tignore = all\n"),
+        );
+        self.stage();
+        self.pin(path, &self.rev("HEAD"));
+        self.git(&["commit", "-qm", "submodule"]);
+    }
+
     pub fn init(&self) {
         self.git(&["init", "-q", "-b", "main"]);
     }

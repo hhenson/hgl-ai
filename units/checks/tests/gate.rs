@@ -402,6 +402,20 @@ fn a_refused_change_runs_no_other_check() {
     }
 }
 
+/// `.gitmodules` cannot hide the kit from the change rule.
+#[test]
+fn a_pin_of_an_ignored_submodule_is_a_change_of_its_area() {
+    let gate = Gate::new();
+    let repo = &gate.repo;
+    repo.ignored_submodule("kit/vendor");
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.write(LIB, "// change\n");
+    repo.stage();
+    repo.pin("kit/vendor", &repo.rev("HEAD"));
+    repo.git(&["commit", "-qm", "both"]);
+    gate.rejects("one-area", LIB);
+}
+
 #[test]
 fn a_consumed_contract_that_no_unit_provides_is_reported_and_does_not_fail_the_gate() {
     let gate = Gate::new();

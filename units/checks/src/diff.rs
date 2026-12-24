@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::source::{Replay, Source, git, git_output, nul_fields};
+use crate::source::{COUNT_PINS, Replay, Source, git, git_output, nul_fields};
 
 /// The merge base of `HEAD` and `reference`, or of `origin/main` and then `main`; and the
 /// reference that gave it.
@@ -60,16 +60,32 @@ impl Diff {
 
 /// The checkout against a commit, with git's renames.
 pub fn renames(root: &Path, commit: &str) -> Result<Diff> {
-    let output = git(
-        root,
-        &["diff", "--find-renames", "--raw", "-z", commit, "--"],
-    )?;
+    let args = [
+        "diff",
+        COUNT_PINS,
+        "--find-renames",
+        "--raw",
+        "-z",
+        commit,
+        "--",
+    ];
+    let output = git(root, &args)?;
     parse_raw(&output)
 }
 
 /// One commit or tree against another, with git's renames. A replay may have written either.
 pub fn commits(repo: &Replay, from: &str, to: &str) -> Result<Diff> {
-    let output = repo.git(&["diff", "--find-renames", "--raw", "-z", from, to, "--"])?;
+    let args = [
+        "diff",
+        COUNT_PINS,
+        "--find-renames",
+        "--raw",
+        "-z",
+        from,
+        to,
+        "--",
+    ];
+    let output = repo.git(&args)?;
     parse_raw(&output)
 }
 

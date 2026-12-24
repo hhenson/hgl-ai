@@ -196,21 +196,94 @@ fn a_reserved_unit_may_be_removed_whole() {
 
 #[test]
 fn a_submodule_that_stays_keeps_a_reserved_unit() {
+    let vendor = "units/kit/vendor";
+    for ignored in [false, true] {
+        let repo = repo();
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("units/kit/a.rs", "a\n");
+        if ignored {
+            repo.ignored_submodule(vendor);
+        } else {
+            repo.stage();
+            repo.pin(vendor, &repo.rev("HEAD"));
+            repo.git(&["commit", "-qm", "submodule"]);
+        }
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.git(&["rm", "-q", "units/kit/a.rs"]);
+        let run = || repo.check("change", &["--base", "main"]);
+        assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
+        std::fs::remove_dir(repo.root().join(vendor)).unwrap();
+        assert_output(run(), 0, &["change: pass"]);
+    }
+}
+
+/// `repo`, with a submodule in the kit whose changes git is told not to show.
+fn vendored() -> Fixture {
     let repo = repo();
     repo.git(&["checkout", "-q", "main"]);
-    repo.write("units/kit/a.rs", "a\n");
-    repo.stage();
-    let vendor = repo.root().join("units/kit/vendor");
-    std::fs::create_dir(&vendor).unwrap();
-    let entry = format!("160000,{},units/kit/vendor", repo.rev("HEAD"));
-    repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
-    repo.git(&["commit", "-qm", "submodule"]);
+    repo.ignored_submodule("kit/vendor");
     repo.git(&["checkout", "-q", "-B", "change", "main"]);
-    repo.git(&["rm", "-q", "units/kit/a.rs"]);
-    let run = || repo.check("change", &["--base", "main"]);
-    assert_output(run(), 3, &["unit-name", "units/kit/a.rs"]);
-    std::fs::remove_dir(&vendor).unwrap();
-    assert_output(run(), 0, &["change: pass"]);
+    repo
+}
+
+#[test]
+fn a_pin_of_an_ignored_submodule_is_a_change_of_its_area() {
+    let repo = vendored();
+    let run = || repo.check("change", &["--base", "main", "--json"]);
+    repo.pin("kit/vendor", &repo.rev("main"));
+    // Staged, then committed.
+    assert_output(run(), 0, &["\"areas\":[\"kit\"]"]);
+    repo.git(&["commit", "-qm", "pin"]);
+    assert_output(run(), 0, &["\"areas\":[\"kit\"]"]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.commit();
+    assert_output(
+        run(),
+        3,
+        &[
+            "one-area",
+            "units/tree/src/lib.rs",
+            "touches kit units/tree",
+        ],
+    );
+}
+
+#[test]
+fn a_batch_counts_the_pin_of_an_ignored_submodule() {
+    let refused = |repo: &Fixture, why: &str| {
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &["one-area", why],
+        );
+    };
+    // In a member.
+    let repo = vendored();
+    repo.git(&["checkout", "-q", "-b", "pr-11"]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.stage();
+    repo.pin("kit/vendor", &repo.rev("main"));
+    repo.git(&["commit", "-qm", "both"]);
+    repo.git(&["checkout", "-q", "change"]);
+    repo.merge_member(11);
+    let named = format!(
+        "batch member #11 at {} alone touches kit units/tree",
+        repo.rev("pr-11")
+    );
+    refused(&repo, &named);
+    // In no member: staged over the batch, then in the tree that a merge records.
+    let repo = vendored();
+    repo.pull_request(11, "main", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    repo.pin("kit/vendor", &repo.rev("main"));
+    refused(&repo, "the checkout changes kit/vendor");
+    repo.git(&["commit", "-q", "--amend", "--no-edit"]);
+    refused(&repo, "the merge of member #11 has tree");
 }
 
 /// Two names that are no UTF-8 and read the same as text. Linux alone takes such a name on
@@ -884,11 +957,17 @@ fn a_member_is_judged_where_its_files_are_on_the_base() {
 }
 
 /// A builder's sandbox does not let a step write into the checkout's object store, and the
-/// replayed merges are objects that the checkout does not have.
+/// replayed merges are objects that the checkout does not have. A privileged runner writes
+/// there whatever the modes say, so the store must also hold what it held.
 #[cfg(unix)]
 #[test]
 fn a_batch_is_read_where_the_object_store_is_read_only() {
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::{
+        collections::BTreeSet,
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
 
     fn set_dirs(dir: &Path, mode: u32) {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -899,6 +978,18 @@ fn a_batch_is_read_where_the_object_store_is_read_only() {
             }
         }
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn held(dir: &Path) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                paths.extend(held(&entry.path()));
+            }
+            paths.insert(entry.path());
+        }
+        paths
     }
 
     let repo = repo();
@@ -914,12 +1005,12 @@ fn a_batch_is_read_where_the_object_store_is_read_only() {
     repo.git(&["checkout", "-q", "--detach", "main"]);
     repo.git(&["merge", "-q", "-m", "Build merge of a onto b", "change"]);
     let objects = repo.root().join(".git/objects");
+    let before = held(&objects);
     set_dirs(&objects, 0o555);
-    let probe = fs::write(objects.join("probe"), "");
     let out = repo.check("change", &["--base", "main"]);
     set_dirs(&objects, 0o755);
-    assert!(probe.is_err(), "the object store is writable; not as root");
     assert_output(out, 0, &["change: pass"]);
+    assert_eq!(held(&objects), before);
 }
 
 /// A later member's merge attribute does not make a conflict of an earlier merge.

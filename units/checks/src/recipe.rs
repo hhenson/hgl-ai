@@ -475,6 +475,10 @@ pub struct Step {
     /// `hgl-ai cap --sockets`). Without it a step has none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sockets: bool,
+    /// The step may open a pseudo-terminal (Linux, `hgl-ai cap --terminal`).
+    /// Without it a step there has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -943,6 +947,10 @@ time = "40m"
         assert!(!r.steps[1].sockets);
         let asks = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nsockets = true\n";
         assert!(Recipe::parse(asks).unwrap().steps[0].sockets);
+        assert!(!r.steps[1].terminal);
+        let asks = asks.replace("sockets", "terminal");
+        let asks = Recipe::parse(&asks).unwrap();
+        assert!(asks.steps[0].terminal && !asks.steps[0].sockets);
         assert_eq!(
             r.steps[1].needs(),
             [

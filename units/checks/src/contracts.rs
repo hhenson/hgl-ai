@@ -13,7 +13,10 @@
 //! new entry needs an origin: here, a new property needs an `ok` example that carries it).
 //! Comparing two schemas has no v2 source (`schema.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::Result;
 use hgl_ai_kit::command::{Ctx, Done};
@@ -70,6 +73,24 @@ fn base_has_links(input: &Input) -> Result<bool> {
     };
     let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
     Ok(nul_fields(&entries).any(|entry| entry.starts_with("120000 ")))
+}
+
+/// The same for the head, whose links can redirect a base reference: a link in the index
+/// or on the disk, also one in the place of a directory. None is followed.
+fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
+    let Some((root, _)) = &input.git else {
+        return Ok(false);
+    };
+    let entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
+    if nul_fields(&entries).any(|entry| entry.starts_with("120000 ")) {
+        return Ok(true);
+    }
+    let places: BTreeSet<&Path> = paths
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .filter(|place| !place.as_os_str().is_empty())
+        .collect();
+    Ok(places.iter().any(|place| root.join(place).is_symlink()))
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -249,7 +270,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .collect();
     // Follow references through files of any suffix when the base tree's
     // paths are sufficient to resolve them.
-    let mut unresolved = base_has_links(input)?;
+    let mut unresolved = base_has_links(input)? || head_has_links(input, &head_paths)?;
     let mut pending = Vec::new();
     if !unresolved {
         for (path, schema) in &old_schemas {
@@ -276,6 +297,14 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         schema::referenced_files(&path, &value, &mut pending);
         aliases.push((path, value));
     }
+    // No comparison reads an alias. One that changed can lead an old caller to another
+    // target, which knows less than the caller did of its fields.
+    for (path, was) in &aliases {
+        let now = head
+            .read(path)?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        unresolved |= now.as_ref() != Some(was);
+    }
     old_schemas.extend(aliases.iter().map(|(path, value)| (path.as_str(), value)));
     let shared = schema::shared_targets(&old_schemas);
     for path in touched {
@@ -291,7 +320,7 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
                 && old != new
             {
-                // An unresolved edge could lead to any target in the base.
+                // An unresolved or redirected edge could lead to any target.
                 let found =
                     schema::compare_in_context(old, new, unresolved || shared.contains(path));
                 changed_schema(&mut report, found, path, &id, &new_examples);
@@ -740,6 +769,40 @@ mod tests {
             let caller = "contracts/demo/caller.v1.schema.json";
             let bare = json!({"$ref": name}).to_string();
             assert!(rules(with(head, caller, &bare), Some(with(base, caller, &bare))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_changed_alias_can_lead_an_old_caller_to_the_new_one_of() {
+        let old = r#"{"type":"object","properties":{"a":{}}}"#;
+        let grown = r#"{"type":"object","properties":{"a":{},"b":{}}}"#;
+        let exclusion =
+            r#"{"type":"object","properties":{"a":{},"b":{}},"oneOf":[{},{"required":["a","b"]}]}"#;
+        let redirect = r#"{"$ref":"evt.demo.done.v1.schema.json"}"#;
+        let spaced = old.replace(':', ": ");
+        let constrained = r#"{"$ref":"../demo/alias","required":["b"]}"#;
+        let bare = r#"{"$ref":"../demo/alias"}"#;
+        for (caller, was, now, target, expected) in [
+            (constrained, old, redirect, exclusion, vec!["stricter"]),
+            (constrained, old, redirect, grown, vec![]),
+            // The alias itself knew the field.
+            (bare, grown, redirect, exclusion, vec!["stricter"]),
+            // An alias that says the same leads nowhere else.
+            (constrained, old, old, exclusion, vec![]),
+            (constrained, old, spaced.as_str(), exclusion, vec![]),
+        ] {
+            let alias = "contracts/demo/alias";
+            let mut base = contract(old);
+            base.extend(
+                contract(caller)
+                    .into_iter()
+                    .map(|(path, text)| (path.replace(ID, "contracts/other/caller.v1"), text)),
+            );
+            base.push((alias.into(), was.into()));
+            let head = with(base.clone(), &format!("{ID}.schema.json"), target);
+            let head = with(head, alias, now);
+            let head = with(head, &format!("{ID}.examples/ok/two.json"), r#"{"b":"y"}"#);
+            assert_eq!(rules(head, Some(base)), expected, "{caller} {now} {target}");
         }
     }
 
