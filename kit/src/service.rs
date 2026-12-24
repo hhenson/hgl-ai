@@ -108,8 +108,10 @@ pub async fn until_stopped<T>(
         gate.0.write().await
     };
     tokio::select! {
-        out = work => Some(out),
+        // The stop first: work that is ready too would begin its next unit.
+        biased;
         _idle = idle => None,
+        out = work => Some(out),
     }
 }
 
@@ -448,9 +450,9 @@ impl Service {
             let work = async {
                 tokio::select! {
                     biased;
-                    ended = until_stopped(&gate, work, sent(stopped)) => ended,
                     // Dropped where it is, the running unit's message with it.
                     () = sent(cut_short) => None,
+                    ended = until_stopped(&gate, work, sent(stopped)) => ended,
                 }
             };
             let ended = returns.of(work).await;
@@ -554,15 +556,15 @@ impl Running {
             ended = self.ended() => return ended,
             () = asked => {}
         }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         let (secs, refused) = self.stop_for.now();
         if let Some(why) = refused {
             tracing::warn!(%why, "stopping");
         }
         tracing::info!("asked to stop: [kit] stop_for gives the running work {secs}s");
         let end = self.clock.now() + std::time::Duration::from_secs(secs);
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
         let clock = self.clock.clone();
         tokio::select! {
             biased;
@@ -2118,57 +2120,121 @@ mod tests {
         }
     }
 
+    /// The hub in memory with `worker`, and an empty host file of the test's own.
+    struct Bench {
+        hub: Arc<dyn Hub>,
+        clock: crate::clock::ScriptedClock,
+        dir: crate::testing::hub_process::OwnedDir,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+            let dir = crate::testing::hub_process::OwnedDir::new("kit-stop").unwrap();
+            std::fs::write(dir.path().join("host.toml"), "").unwrap();
+            let hub = Arc::new(hub.connect("worker"));
+            Self { hub, clock, dir }
+        }
+
+        async fn start(&self, unit: &Slow) -> Running {
+            Service::new("worker", "v1", self.hub.clone())
+                .boot(self.clock.now(), None)
+                .host_file(&self.dir.path().join("host.toml"))
+                .consume(&["evt.worker.x"])
+                .start(unit.clone())
+                .await
+                .unwrap()
+        }
+
+        async fn publish(&self) -> Place {
+            let draft = Draft::new("evt.worker.x", serde_json::json!({}));
+            self.hub.publish(draft).await.unwrap().place
+        }
+    }
+
+    fn done(s: &Status) -> Vec<Place> {
+        s.handled.iter().map(|h| h.0.clone()).collect()
+    }
+
     /// A service asked to stop in the middle of a message, by what stands for SIGTERM. In
     /// time it finishes the message; else the next process has it with no wait: the clock
-    /// stands still from then on.
+    /// stands still from then on. The message after it is begun in neither case, though it
+    /// is there as the first one ends.
     #[tokio::test]
     async fn asked_to_stop_it_finishes_its_message_in_time_or_gives_it_back() {
         for in_time in [true, false] {
-            let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
-            let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
-            let start = async |unit: &Slow| {
-                let service = Service::new("worker", "v1", hub.clone());
-                let service = service.boot(clock.now(), None).consume(&["evt.worker.x"]);
-                service.start(unit.clone()).await.unwrap()
-            };
+            let bench = Bench::new();
             let slow = Slow::default();
-            let running = start(&slow).await;
+            let running = bench.start(&slow).await;
             let status = running.status.clone();
-            let draft = Draft::new("evt.worker.x", serde_json::json!({}));
-            let place = hub.publish(draft).await.unwrap().place;
+            let first = bench.publish().await;
             slow.began.notified().await;
+            let second = bench.publish().await;
             let mut stopped = Box::pin(running.join_or(std::future::ready(())));
             assert!(futures::poll!(&mut stopped).is_pending());
             // Up to the end of its time nothing cuts it short.
-            clock.advance(chrono::Duration::seconds(stopping::DEFAULT as i64 - 1));
+            let most = stopping::DEFAULT as i64;
+            bench.clock.advance(chrono::Duration::seconds(most - 1));
             assert!(futures::poll!(&mut stopped).is_pending());
-            match in_time {
-                true => slow.go.notify_one(),
-                false => clock.advance(chrono::Duration::seconds(1)),
-            }
-            stopped.await.unwrap();
-            let done = |s: &Status| s.handled.iter().map(|h| h.0.clone()).collect::<Vec<_>>();
-            let settled = hub.settled("worker", "worker", &place).await.unwrap();
-            assert_eq!(settled, in_time);
-            assert_eq!(done(&status.borrow()).len(), usize::from(in_time));
             if !in_time {
-                let next = Slow::default();
-                next.go.notify_one();
-                let mut running = start(&next).await;
-                let status = running.wait(|s| !s.handled.is_empty()).await;
-                assert_eq!(done(&status), [place]);
-                running.stop().await.unwrap();
+                bench.clock.advance(chrono::Duration::seconds(1));
+                assert!(futures::poll!(&mut stopped).is_pending());
             }
+            // Out of time, the unit could go on in the same poll as it is cut short.
+            slow.go.notify_one();
+            stopped.await.unwrap();
+            let all = [first, second];
+            let ours = usize::from(in_time);
+            assert_eq!(done(&status.borrow()), all[..ours]);
+            for (n, place) in all.iter().enumerate() {
+                let settled = bench.hub.settled("worker", "worker", place).await;
+                assert_eq!(settled.unwrap(), n < ours);
+            }
+            let quick = Slow::default();
+            let mut next = bench.start(&quick).await;
+            for _ in ours..all.len() {
+                quick.began.notified().await;
+                quick.go.notify_one();
+            }
+            let status = next.wait(|s| s.handled.len() == all.len() - ours).await;
+            assert_eq!(done(&status), all[ours..]);
+            next.stop().await.unwrap();
+        }
+    }
+
+    /// An idle service that finds the stop and a message in one poll begins no work. Many
+    /// times, as a choice between the two at random would often be right.
+    #[tokio::test]
+    async fn a_stop_comes_before_a_message_that_is_there_as_soon() {
+        for _ in 0..32 {
+            let bench = Bench::new();
+            let slow = Slow::default();
+            slow.go.notify_one();
+            let mut running = bench.start(&slow).await;
+            let first = bench.publish().await;
+            running.wait(|s| done(s) == [first.clone()]).await;
+            let status = running.status.clone();
+            let second = {
+                // Neither lets the service run.
+                let mut publish = Box::pin(bench.publish());
+                let std::task::Poll::Ready(place) = futures::poll!(&mut publish) else {
+                    panic!("the hub in memory waits")
+                };
+                place
+            };
+            slow.go.notify_one();
+            running.join_or(std::future::ready(())).await.unwrap();
+            assert_eq!(done(&status.borrow()), [first]);
+            let settled = bench.hub.settled("worker", "worker", &second).await;
+            assert!(!settled.unwrap());
         }
     }
 
     /// A service that has ended by itself does not listen: its program may go on for long.
     #[tokio::test]
     async fn one_that_has_ended_waits_for_no_signal() {
-        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
-        let service = Service::new("worker", "v1", Arc::new(hub.connect("worker")));
-        let service = service.boot(clock.now(), None);
-        let mut running = service.start(Slow::default()).await.unwrap();
+        let bench = Bench::new();
+        let mut running = bench.start(&Slow::default()).await;
         let _ = running.stop.take().unwrap().send(());
         running.wait(|_| false).await;
         let asked = async { panic!("it listens") };

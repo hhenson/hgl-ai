@@ -1,6 +1,7 @@
 //! A message that a former process of the unit was given and neither settled nor gave back,
-//! as where it was killed. The unit's consumer gives nothing until the hub's wait for it is
-//! over, so the service's health says so (hgl-ai#4869). Like [`super::returns`] of the task
+//! as where it was killed, also one that the hub gave to its last pull after its end. The
+//! unit's consumer gives nothing until the hub's wait for it is over, so the service's
+//! health says so (hgl-ai#4869). Like [`super::returns`] of the task
 //! and not of a hub: a unit may give its service a hub of its own around the kit's.
 
 use std::future::Future;
@@ -15,11 +16,20 @@ tokio::task_local! {
     static OF_OPEN: Former;
 }
 
-/// One message that was held as the service opened its reader.
+/// What a former process may hold of one consumer, as the hub has it now.
+pub(super) enum Held {
+    /// Nothing, and nothing can come to it any more.
+    Over,
+    /// Nothing that a pull is known to wait for.
+    NotNow,
+    /// The consumer gives nothing before this.
+    Until(Time),
+}
+
+/// One consumer that a former process had a delivery or a pull of as the service opened it.
 #[async_trait]
 pub(super) trait Hold: Send + Sync {
-    /// When the hub gives it again, as the hub has it now; `None`, it is held no more.
-    async fn until(&self) -> Result<Option<Time>>;
+    async fn now(&self) -> Result<Held>;
 }
 
 /// Those that are not known to be over.
@@ -32,15 +42,18 @@ impl Former {
         OF_OPEN.scope(self.clone(), open).await
     }
 
-    /// When the last of them comes again. The hub is asked only while one is left.
+    /// When the last message held comes again. The hub is asked only while a consumer is
+    /// left here.
     pub(crate) async fn until(&self) -> Result<Option<Time>> {
         let holds = self.lock().clone();
         let (mut left, mut last) = (Vec::new(), None);
         for hold in holds {
-            if let Some(until) = hold.until().await? {
-                last = last.max(Some(until));
-                left.push(hold);
+            match hold.now().await? {
+                Held::Over => continue,
+                Held::NotNow => {}
+                Held::Until(until) => last = last.max(Some(until)),
             }
+            left.push(hold);
         }
         *self.lock() = left;
         Ok(last)

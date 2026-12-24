@@ -271,11 +271,12 @@ stop_for = "60s"   # the default; from 1s to 3600s
 - What the program runs beside `join` goes on until `join` returns.
 - A program that stops its service by itself calls `stop` or `stop_unless`, which do not
   listen. One that only awaits `Running::wait` is ended by the signal at once.
-- Where a former process still holds a message, as where it was killed, the check `messages`
-  of health warns: `waits for a message that the former process holds, until TIME`. That is
-  for what the service consumes; a held request holds up no other. `TIME` counts from the
-  delivery. If the former process extended it, the message comes later, and health then
-  gives a later `TIME`.
+- Where a former process still holds a message, as where it was killed, or the hub gave one
+  to its last pull after its end, the check `messages` of health warns: `waits for a message
+  that the former process holds, until TIME`. That is for what the service consumes, once a
+  pull waits behind it; a held request holds up no other. `TIME` counts from the delivery. If
+  the former process extended it, the message comes later, and health then gives a later
+  `TIME`.
 
 ## Tests from a pack
 

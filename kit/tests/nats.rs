@@ -1869,36 +1869,76 @@ impl hgl_ai_kit::Unit for Quick {
     }
 }
 
+/// `sample` on JetStream, whose service has a host file of its own. It pulls for longer than
+/// a test runs, so that its pull is out whenever health looks.
+struct Sample {
+    laid: LaidOut,
+    clock: Arc<dyn Clock>,
+    hub: Arc<dyn Hub>,
+    operator: NatsHub,
+    dir: OwnedDir,
+}
+
+const SAMPLE_WORK: &str = "evt.sample.work";
+
+impl Sample {
+    async fn new() -> Self {
+        let laid = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
+        let clock: Arc<dyn Clock> = Arc::new(hgl_ai_kit::UtcClock);
+        let hub = laid.connect("sample", clock.clone()).await.unwrap();
+        let operator = laid.connect("operator", clock.clone()).await.unwrap();
+        let dir = OwnedDir::new("kit-sample").unwrap();
+        std::fs::write(dir.path().join("host.toml"), "[kit]\npull_for = \"30s\"\n").unwrap();
+        Self {
+            laid,
+            clock,
+            hub: Arc::new(hub),
+            operator,
+            dir,
+        }
+    }
+
+    async fn start(&self) -> hgl_ai_kit::Running {
+        hgl_ai_kit::Service::new("sample", "v1", self.hub.clone())
+            .boot(self.clock.now(), None)
+            .host_file(&self.dir.path().join("host.toml"))
+            .consume(&[SAMPLE_WORK])
+            .start(Quick)
+            .await
+            .unwrap()
+    }
+
+    async fn publish(&self) -> Place {
+        let work = Draft::new(SAMPLE_WORK, json!({}));
+        self.hub.publish(work).await.unwrap().place
+    }
+
+    async fn health(&self) -> serde_json::Value {
+        sample_health(&self.operator, self.clock.now()).await
+    }
+}
+
 /// While a former process has a message, health names the wait and its end; once the hub
 /// has it back, the service goes on and health no longer says so (hgl-ai#4869).
 #[tokio::test]
 async fn health_names_a_message_that_a_former_process_holds_until_it_is_back() {
-    let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
-    let clock: Arc<dyn Clock> = Arc::new(hgl_ai_kit::UtcClock);
-    let sample: Arc<dyn Hub> = Arc::new(hub.connect("sample", clock.clone()).await.unwrap());
-    let operator = hub.connect("operator", clock.clone()).await.unwrap();
-    let filters = ["evt.sample.work".to_owned()];
-    let mut former = sample.consume("sample", &filters).await.unwrap();
-    let work = Draft::new(filters[0].clone(), json!({}));
-    let place = sample.publish(work).await.unwrap().place;
+    let sample = Sample::new().await;
+    let filters = [SAMPLE_WORK.to_owned()];
+    let mut former = sample.hub.consume("sample", &filters).await.unwrap();
+    let place = sample.publish().await;
     let held = former.next().await.unwrap().unwrap();
     drop(former);
-    let mut service = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
-        .boot(clock.now(), None)
-        .consume(&[&filters[0]])
-        .start(Quick)
-        .await
-        .unwrap();
-    let health = sample_health(&operator, clock.now()).await;
+    let mut service = sample.start().await;
+    let health = sample.health().await;
     assert_eq!(health["level"], "warn", "{health}");
-    assert_eq!(health["detail"], waits_until(&hub).await);
+    assert_eq!(health["detail"], waits_until(&sample.laid).await);
     drop(held);
     service
         .wait(|s| s.handled.iter().any(|h| h.0 == place))
         .await;
-    let health = sample_health(&operator, clock.now()).await;
+    let health = sample.health().await;
     assert_eq!(health["detail"], "none stuck", "{health}");
-    service.stop().await.unwrap();
+    service.stop_unless(std::future::ready(())).await;
 }
 
 /// A service as a program of its own that gets a signal in the middle of a message
@@ -1991,7 +2031,13 @@ mod stopped {
             How::Cut => "1s",
             _ => "1h",
         };
-        std::fs::write(&host, format!("[kit]\nstop_for = \"{stop_for}\"\n")).unwrap();
+        // A pull of the next process is out whenever health looks.
+        let pull_for = match how {
+            How::Killed => "30s",
+            _ => "2s",
+        };
+        let table = format!("[kit]\nstop_for = \"{stop_for}\"\npull_for = \"{pull_for}\"\n");
+        std::fs::write(&host, table).unwrap();
         let mut began = operator
             .consume("began", &["evt.sample.began".into()])
             .await
@@ -2042,13 +2088,15 @@ mod stopped {
         if matches!(how, How::Killed) {
             let next = hgl_ai_kit::Service::new("sample", "v1", sample.clone())
                 .boot(clock.now(), None)
+                .host_file(&host)
                 .consume(&[WORK])
                 .start(Quick)
                 .await
                 .unwrap();
             let health = sample_health(&operator, clock.now()).await;
             assert_eq!(health["detail"], waits_until(&hub).await);
-            return next.stop().await.unwrap();
+            next.stop_unless(std::future::ready(())).await;
+            return;
         }
         let after = sample.publish(Draft::new(WORK, json!({}))).await;
         let next = match how {
