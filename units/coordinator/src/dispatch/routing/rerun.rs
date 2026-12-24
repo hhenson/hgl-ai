@@ -4,7 +4,9 @@
 //! tries, and then tells the controller once, as `report` does.
 //!
 //! A Ready that the builder refuses for the change itself goes back to its
-//! implementor (#4507), kept and sent as a repeated request is (quota.rs).
+//! implementor (#4507), kept and sent as a repeated request is (quota.rs). The
+//! builder gives the same cause where its own check of a change is broken, so
+//! after `BACK` in a row the controller is told.
 //!
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
@@ -18,6 +20,17 @@ use crate::{
     redact::quoted,
 };
 use hgl_ai_kit::Time;
+
+/// How many refused Readies in a row go back to the implementor.
+const BACK: usize = 2;
+
+/// The implementor's refused Readies since the last one that passed.
+#[derive(Default, Serialize, Deserialize)]
+pub(in crate::dispatch) struct RefusedBuilds {
+    /// The EVT place of the last refusal.
+    at: u64,
+    times: usize,
+}
 
 /// The work of one ask of a worker, for as long as the task lasts.
 #[derive(Serialize, Deserialize)]
@@ -111,6 +124,16 @@ impl Rerun {
     }
 }
 
+/// What becomes of a Ready that the builder refused for its change.
+enum Back {
+    /// Its implementor is told.
+    Kept,
+    /// No implementor is bound.
+    Unbound,
+    /// So many in a row: the worker does not mend it.
+    Again(usize),
+}
+
 /// What the records say of a wait that is due.
 enum Wait {
     Stands,
@@ -163,11 +186,22 @@ impl Dispatch {
             ask: work.ask,
         };
         let invalid = work.cause.as_deref() == Some("invalid-request");
-        if invalid && work.ready && self.ready_back(hub, row, &rerun).await? {
-            row.reruns.push(rerun);
-            return Ok(());
+        let mut in_a_row = None;
+        if invalid && work.ready {
+            match self.ready_back(hub, row, &rerun).await? {
+                Back::Kept => {
+                    row.reruns.push(rerun);
+                    return Ok(());
+                }
+                Back::Unbound => (),
+                Back::Again(times) => in_a_row = Some(times),
+            }
         }
-        let why = if invalid {
+        let why = if let Some(times) = in_a_row {
+            Err(format!(
+                "since the builder refused the change of its Ready, {times} times in a row"
+            ))
+        } else if invalid {
             // The same request would be refused again.
             Err("since its request is invalid".to_owned())
         } else if rerun.ask.is_none() {
@@ -189,24 +223,35 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Keep the builder's refusal of this Ready for its implementor. False if
-    /// none is bound to put the change right. The caller saves the row.
-    async fn ready_back(&self, hub: &dyn Hub, row: &mut Row, r: &Rerun) -> Result<bool> {
+    /// Keep the builder's refusal of this Ready for its implementor, if one is
+    /// bound that can still put it right. The caller saves the row.
+    async fn ready_back(&self, hub: &dyn Hub, row: &mut Row, r: &Rerun) -> Result<Back> {
         if r.worker != row.task.worker("impl") {
-            return Ok(false);
+            return Ok(Back::Unbound);
         }
         let Some(doc) = closing::worker_doc(hub, &r.worker).await? else {
-            return Ok(false);
+            return Ok(Back::Unbound);
         };
         if doc.get("ended").is_some() {
-            return Ok(false);
+            return Ok(Back::Unbound);
         }
         let mut seats = Snapshot::default();
         seats.seat(doc)?;
         seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(&r.worker);
         if history.is_none_or(|h| h.cleared || h.current.is_none()) {
-            return Ok(false);
+            return Ok(Back::Unbound);
+        }
+        let passed = row.review.newest_ready().map(|(at, _)| at);
+        let last = row.refused_builds.get_or_insert_default();
+        if passed.is_some_and(|at| at > last.at) {
+            last.times = 0;
+        }
+        last.at = r.trigger;
+        last.times += 1;
+        let times = last.times;
+        if times > BACK {
+            return Ok(Back::Again(times));
         }
         // A cut repeat before it still owes its decision.
         self.finish_repeat(hub, row).await?;
@@ -250,7 +295,7 @@ impl Dispatch {
                 short: None,
             }));
         }
-        Ok(true)
+        Ok(Back::Kept)
     }
 
     /// Ask again for each work whose time has come, and list the next time.

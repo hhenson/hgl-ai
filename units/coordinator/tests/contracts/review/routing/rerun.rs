@@ -411,6 +411,84 @@ async fn a_refused_ready_waits_for_the_end_of_the_turn_that_asked() {
     back(&p, 1);
 }
 
+/// The bridge shows the implementor in this turn, or in none.
+async fn in_turn(p: &Player, id: Option<&str>) {
+    revise(p, "bridge.host-a", IMPL, |d| match id {
+        Some(id) => {
+            d["turn"] = json!({"id":format!("20261220T100000Z-host-a-{id}"),"binding":1,
+                "started_at":"20261220T100000Z","notes":[],"end_id":format!("{id}-end")});
+        }
+        None => {
+            d.as_object_mut().unwrap().remove("turn");
+        }
+    })
+    .await;
+}
+
+/// An assign that waited behind the build starts its turn at the refusal.
+#[tokio::test]
+async fn a_refused_ready_outlasts_a_turn_that_another_note_started() {
+    let work = Work { test: false };
+    for newer in [false, true] {
+        let (p, _, ctx) = coding().await;
+        in_turn(&p, Some("other")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        let started = turn(&p, "started", "other", |_| ());
+        assert!(!started.body["notes"].as_array().unwrap().is_empty());
+        play(&ctx, &started).await;
+        back(&p, 0);
+        in_turn(&p, None).await;
+        if newer {
+            // That turn asked for a Ready of its own.
+            let asked = json!([{"id":"ask-2","kind":"build","ref":work.id(1),
+                "purpose":"ready","expected":"release"}]);
+            revise(&p, "bridge.host-a", IMPL, |d| d["asks"] = asked).await;
+        }
+        let end = turn(&p, "ended", "other-end", |m| {
+            m.body["id"] = started.body["id"].clone();
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            back(&p, usize::from(!newer));
+        }
+    }
+}
+
+/// The builder's own check can be broken, which no worker mends.
+#[tokio::test]
+async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
+    let work = Work { test: false };
+    for passes in [false, true] {
+        let (mut p, unit, ctx) = coding().await;
+        for n in 0..3 {
+            if passes && n == 2 {
+                let mut m = ready(0, HEAD, None);
+                inject(&p, &mut m);
+                play(&ctx, &m).await;
+            }
+            let edit = |m: &mut Message| {
+                m.env.about.as_mut().unwrap().ask = Some(format!("ask-{n}"));
+                unfit(m);
+            };
+            let m = work.ends(&p, n, edit).await;
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+        }
+        if passes {
+            back(&p, 3);
+            continue;
+        }
+        assert_eq!(all(&p, "note.assign").len(), 2);
+        let said = told(&p);
+        assert_eq!(said.len(), 1);
+        for part in ["3 times in a row", REFUSAL, &work.id(2)] {
+            assert!(reason(&said[0]).contains(part), "{}", reason(&said[0]));
+        }
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
 #[tokio::test]
 async fn a_cut_at_any_write_tells_of_a_refused_ready_once() {
     let work = Work { test: false };

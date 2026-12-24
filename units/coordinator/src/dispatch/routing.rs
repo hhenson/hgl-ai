@@ -34,7 +34,7 @@ pub(super) use failed::Failures;
 pub(super) use one_more::{GONE, OneMore};
 pub(super) use quota::Spent;
 pub(super) use report::Report;
-pub(super) use rerun::Rerun;
+pub(super) use rerun::{RefusedBuilds, Rerun};
 pub(super) use unserved::{HandBack, RefusedReady};
 
 enum Delivery {

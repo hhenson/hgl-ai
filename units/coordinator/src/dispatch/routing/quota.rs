@@ -123,7 +123,11 @@ impl Dispatch {
             // Its session goes on by itself.
             // The round end that runs alone takes up no send-back.
             let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
-            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.tells() && alone);
+            // Nor does another note say why the builder refused a Ready: that
+            // stands until its own note is out (`finish_repeat`).
+            let over = |s: &Spent| {
+                s.request.at < m.place.seq && !s.refused_build() && !(s.request.refused && alone)
+            };
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
             }
@@ -279,6 +283,21 @@ impl Dispatch {
         // The end of a turn that runs is an event of its own.
         if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
             return Ok(());
+        }
+        if let Some(build) = &spent.request.build {
+            // A newer Ready was asked for since, and has its own answer.
+            let mut asks = doc["asks"].as_array().into_iter().flatten();
+            let newer = asks.any(|a| {
+                a["kind"] == "build"
+                    && a["purpose"] == "ready"
+                    && a["ref"].as_str().is_some_and(|id| id > build.as_str())
+            });
+            let ready = j.row.review.newest_ready();
+            if newer || ready.is_some_and(|(at, _)| at > spent.request.at) {
+                j.row.spent = None;
+                *rev = j.save(hub, Some(*rev)).await?;
+                return Ok(());
+            }
         }
         // Another note does not say why the builder refused the Ready.
         if !spent.refused_build()
