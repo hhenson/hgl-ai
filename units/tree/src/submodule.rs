@@ -15,6 +15,8 @@ const PLACED: &str = "refs/hgl-ai/placed";
 const FORGE: &str = "refs/hgl-ai/forge/";
 /// Beside `modules`: the submodule whose first fill has not ended. Nobody had the tree since.
 const FILLING: &str = "hgl-ai-filling.json";
+/// Beside `modules`: the directories that a move of the checkout replaces, until it ends.
+const ASIDE: &str = "hgl-ai-aside";
 
 /// What to do with a submodule that its user changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,9 @@ pub(crate) enum Fill {
     /// Discard it: a gate tree is the builder's scratch.
     Gate,
 }
+
+const NO_ENTRY: &str = "no entry in .gitmodules";
+const NO_ADDRESS: &str = "no address in .gitmodules";
 
 struct Link {
     path: String,
@@ -107,6 +112,10 @@ impl Trees {
         for link in self.gitlinks(src)? {
             let at = src.join(&link.path);
             if self.found(src, &link.path)? == Found::Own && self.rev(&at, "HEAD")? == link.pin {
+                if self.unnamed(src, &link)?.is_some() {
+                    // Nor can the addresses of those in it be resolved.
+                    continue;
+                }
                 self.sync_address(src, &link)?;
                 self.note_placed(&at, &link.pin)?;
                 self.note_submodules(&at)?;
@@ -129,18 +138,29 @@ impl Trees {
             Found::Own => {}
         }
         clear_stale_index_lock(&at);
-        self.sync_address(src, link)?;
+        let unnamed = self.unnamed(src, link)?;
+        if unnamed.is_none() {
+            self.sync_address(src, link)?;
+        }
         if how == Fill::Gate {
             self.git.run(&at, ["reset", "--quiet", "--hard", "HEAD"])?;
             self.git.run(&at, ["clean", "--quiet", "-ffdx"])?;
         }
         let head = self.rev(&at, "HEAD")?;
         if head == link.pin {
-            self.note_placed(&at, &head)?;
-            return Ok(true);
+            return match unnamed {
+                None => self.note_placed(&at, &head).map(|()| true),
+                // The worker can have to repair .gitmodules. Nothing is fetched or proved,
+                // here or in those below, whose addresses can be relative to this one.
+                Some(why) if how == Fill::Worker => left(link, how, why),
+                Some(why) => Err(invalid(why)),
+            };
         }
         if how != Fill::Gate && self.placed(&at)?.as_deref() != Some(&head) {
             return left(link, how, "stands at another commit");
+        }
+        if let Some(why) = unnamed {
+            return Err(invalid(why));
         }
         // Its own paths are still those of a stopped fill in it.
         self.drop_unfinished(&at)?;
@@ -153,7 +173,6 @@ impl Trees {
                     .run(&at, fetch.into_iter().chain([link.pin.as_str()]))?;
             }
         }
-        self.vacate_submodules(&at, &link.pin, how)?;
         let args = [
             "checkout",
             "--quiet",
@@ -161,7 +180,8 @@ impl Trees {
             "--detach",
             &link.pin,
         ];
-        if let Err(e) = self.git.run(&at, args) {
+        let moved = self.vacating(&at, &[&link.pin], how, || self.git.run(&at, args));
+        if let Err(e) = moved {
             // Git moves nothing when an edit is in the way.
             let status = ["status", "--porcelain", "-z", "--ignored", "-uall"];
             if how == Fill::Worker && !self.git.run_bytes_env(&at, status, &[])?.is_empty() {
@@ -178,7 +198,7 @@ impl Trees {
         let at = src.join(&link.path);
         let name = self
             .module_name(src, &link.path)?
-            .ok_or_else(|| invalid("no entry in .gitmodules"))?;
+            .ok_or_else(|| invalid(NO_ENTRY))?;
         let module = self.modules(src)?.join(&name);
         let marker = self.filling_file(src)?;
         let fresh = !real_dir(&module)?;
@@ -228,15 +248,58 @@ impl Trees {
         Ok(true)
     }
 
-    /// The checkout moves to `next`. Git would write that commit's files among those of a
-    /// submodule whose path they take. Its repository stays.
-    pub(crate) fn vacate_submodules(&self, src: &Path, next: &str, how: Fill) -> Result<()> {
+    /// Run `go`, which moves the checkout to each of `nexts` in turn. Git would write their
+    /// files among those of a submodule whose path they take, also of one that the present
+    /// commit does not have: such a directory stands aside, and comes back as it was if `go`
+    /// fails. Its repository stays.
+    pub(crate) fn vacating<T>(
+        &self,
+        src: &Path,
+        nexts: &[&str],
+        how: Fill,
+        go: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         if !self.has_modules(src)? {
-            return Ok(());
+            return go();
         }
+        self.drop_unfinished(src)?;
+        let aside = self.home(src)?.join(ASIDE);
+        self.remove_dir(&aside)?;
+        let mut moved = Vec::new();
+        let done = self
+            .vacate(src, nexts, how, &aside, &mut moved)
+            .and_then(|()| go());
+        let mut settled = true;
+        if done.is_err() {
+            for (path, kept) in &moved {
+                if let Err(e) = put_back(src, path, kept) {
+                    settled = false;
+                    tracing::warn!(%path, kept = %kept.display(), "putting a submodule back: {e}");
+                }
+            }
+        }
+        if settled && let Err(e) = self.remove_dir(&aside) {
+            // The next move clears it.
+            tracing::warn!(aside = %aside.display(), "clearing replaced submodules: {e}");
+        }
+        done
+    }
+
+    /// Move each directory that must go to `aside`, and name it in `moved`.
+    fn vacate(
+        &self,
+        src: &Path,
+        nexts: &[&str],
+        how: Fill,
+        aside: &Path,
+        moved: &mut Vec<(String, PathBuf)>,
+    ) -> Result<()> {
+        let mut paths = self.leftovers(src, how)?;
         for link in self.gitlinks(src)? {
-            let args = ["ls-tree", "-z", next, "--", &link.path];
-            let there = self.git.run_bytes_env(src, args, &[])?;
+            let mut stays = true;
+            for next in nexts {
+                stays = stays && self.has_link(src, next, &link.path)?;
+            }
             let clean = || {
                 self.found(src, &link.path)
                     .is_ok_and(|found| found == Found::Own)
@@ -244,11 +307,34 @@ impl Trees {
                         .submodule_clean(src, &link.path, Some(&link.pin))
                         .is_ok()
             };
-            if !there.starts_with(b"160000 ") && (how == Fill::Gate || clean()) {
-                self.clear(src, &link.path)?;
+            if !stays && (how == Fill::Gate || clean()) {
+                paths.push(link.path);
             }
         }
+        for path in paths {
+            let at = src.join(&path);
+            match at.symlink_metadata() {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(TreeError::io(&at, e)),
+            }
+            mkdir(aside)?;
+            let kept = aside.join(moved.len().to_string());
+            std::fs::rename(&at, &kept).map_err(|e| TreeError::io(&at, e))?;
+            moved.push((path, kept));
+        }
         Ok(())
+    }
+
+    /// Whether `commit` has a submodule at exactly `path`.
+    fn has_link(&self, src: &Path, commit: &str, path: &str) -> Result<bool> {
+        let only = literal(path);
+        let args = ["ls-tree", "-z", commit, "--", &only];
+        let there = self.git.run_bytes_env(src, args, &[])?;
+        Ok(nul_paths(&there).any(|entry| {
+            entry.starts_with(b"160000 ")
+                && entry.splitn(2, |&b| b == b'\t').nth(1) == Some(path.as_bytes())
+        }))
     }
 
     /// The directory of a submodule was deleted, its repository not: name a commit that only
@@ -301,8 +387,17 @@ impl Trees {
 
     /// Git leaves the directory of a submodule that the new commit no longer has.
     fn drop_leftovers(&self, src: &Path, how: Fill) -> Result<()> {
-        if !real_dir(&self.modules(src)?)? {
-            return Ok(());
+        for path in self.leftovers(src, how)? {
+            self.clear(src, &path)?;
+        }
+        Ok(())
+    }
+
+    /// The directories of such submodules that nobody works in.
+    fn leftovers(&self, src: &Path, how: Fill) -> Result<Vec<String>> {
+        let mut paths = Vec::new();
+        if !self.has_modules(src)? {
+            return Ok(paths);
         }
         let args = [
             "status",
@@ -325,14 +420,14 @@ impl Trees {
                 continue;
             }
             if how == Fill::Gate || self.untouched(src, path) {
-                self.clear(src, path)?;
+                paths.push(path.to_owned());
             } else if how == Fill::Copy {
                 return Err(TreeError::BranchBlocked(format!(
                     "submodule {path}: the commit does not have it, and it has changes"
                 )));
             }
         }
-        Ok(())
+        Ok(paths)
     }
 
     /// Why a submodule of `src` is not clean. One that has not followed the pin yet is.
@@ -418,7 +513,14 @@ impl Trees {
             return Ok(true);
         }
         let asked = self.beyond(dir, own, &tips)?;
-        Ok(!asked.is_empty() && !self.served(src, dir, &asked)?)
+        if asked.is_empty() {
+            return Ok(false);
+        }
+        let address = self
+            .git
+            .run(dir, ["config", "-z", "--get", "remote.origin.url"])?;
+        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        Ok(!self.served(task, address.trim_end_matches('\0'), &asked)?)
     }
 
     /// The commits that a reflog of `dir` names, among others that a ref names.
@@ -456,14 +558,12 @@ impl Trees {
         Ok(left)
     }
 
-    /// Whether the forge of `dir` hands over every one of `commits` by its id: it can have
-    /// one that no branch has now. The question comes from a new, empty repository: in
-    /// `dir` Git can find the commit itself and report success.
-    fn served(&self, src: &Path, dir: &Path, commits: &[String]) -> Result<bool> {
-        let address = self
-            .git
-            .run(dir, ["config", "-z", "--get", "remote.origin.url"])?;
-        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+    /// Whether the forge at `address` hands over every one of `commits` by its id: it can
+    /// have one that no branch has now. The question comes from a new, empty repository in
+    /// the scratch of the tree `task`: where the commit is, Git can find it itself and
+    /// report success. Only the refusal of one of these ids is a no: a lookup that failed
+    /// is an error, which the caller can retry.
+    pub(crate) fn served(&self, task: &Path, address: &str, commits: &[String]) -> Result<bool> {
         let tmp = clean::scratch_dir(task)?;
         let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
         let at = empty.path();
@@ -478,10 +578,16 @@ impl Trees {
             "--no-tags",
             "--no-write-fetch-head",
             "--",
-            address.trim_end_matches('\0'),
+            address,
         ];
         let ids = commits.iter().map(String::as_str);
-        Ok(git.output_env(at, fetch.into_iter().chain(ids), &env)?.ok)
+        let out = git.output_env(at, fetch.into_iter().chain(ids), &env)?;
+        if out.ok || refused(&out.stderr, commits) {
+            return Ok(out.ok);
+        }
+        Err(TreeError::BranchBlocked(
+            "could not ask the forge for a commit by its id".into(),
+        ))
     }
 
     /// The refs of `dir` below `within`, without the names that only stand for another ref.
@@ -532,7 +638,8 @@ impl Trees {
     /// are for `check_changes` to judge.
     pub(crate) fn submodule_work(&self, src: &Path) -> Result<Vec<String>> {
         let mut work = std::collections::BTreeSet::new();
-        self.foreign_files(src, "", &mut work)?;
+        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        self.foreign_files(src, task, "", &mut work)?;
         for (label, dir) in self.module_dirs(src)? {
             if self.retained(&dir).map_err(|e| named(&label, e))? {
                 work.insert(format!("edit in submodule {label}"));
@@ -558,31 +665,71 @@ impl Trees {
         )))
     }
 
-    /// What stands where a submodule belongs, and is no checkout of it.
+    /// What stands where a submodule belongs, and is no checkout of it. Each repository gets
+    /// the address that .gitmodules names, whatever was set since: that forge is asked.
     fn foreign_files(
         &self,
         src: &Path,
+        task: &Path,
         within: &str,
         work: &mut std::collections::BTreeSet<String>,
     ) -> Result<()> {
+        let stopped = filling(&self.home(src)?)?;
         for link in self.gitlinks(src)? {
+            if stopped.as_ref().is_some_and(|f| f.path == link.path) {
+                continue;
+            }
             let label = format!("{within}{}", link.path);
-            match self.found(src, &link.path)? {
-                Found::Empty => {}
-                Found::Foreign => {
-                    let stopped = filling(&self.home(src)?)?;
-                    if stopped.is_none_or(|f| f.path != link.path) {
-                        work.insert(format!("files in the place of submodule {label}"));
-                    }
-                }
-                Found::Own => {
-                    // Its forge is the one that .gitmodules names, whatever was set since.
-                    self.sync_address(src, &link)?;
-                    self.foreign_files(&src.join(&link.path), &format!("{label}/"), work)?;
-                }
+            let inner = format!("{label}/");
+            let found = self.found(src, &link.path)?;
+            if found == Found::Foreign {
+                work.insert(format!("files in the place of submodule {label}"));
+                continue;
+            }
+            let entry = self.module_name(src, &link.path);
+            if entry.map_err(|e| named(&label, e))?.is_none()
+                && (found == Found::Own || !self.module_dirs(src)?.is_empty())
+            {
+                // One of the repositories can be its own, and nothing names its forge.
+                return Err(named(&label, invalid(NO_ENTRY)));
+            }
+            let Some(module) = self.repository(src, &link)? else {
+                continue;
+            };
+            self.sync_address(src, &link)
+                .map_err(|e| named(&label, e))?;
+            if found == Found::Own {
+                self.foreign_files(&module, task, &inner, work)?;
+            } else if real_dir(&module.join("modules"))? {
+                // Those in it are retained too. Their addresses can be relative to its own.
+                let stand = self.stand_in(task, &module).map_err(|e| named(&label, e))?;
+                self.foreign_files(stand.path(), task, &inner, work)?;
             }
         }
         Ok(())
+    }
+
+    /// A checkout of the repository `module` with no file but the `.gitmodules` of its
+    /// `HEAD`: Git reads the addresses of its submodules only in a checkout.
+    fn stand_in(&self, task: &Path, module: &Path) -> Result<tempfile::TempDir> {
+        let tmp = clean::scratch_dir(task)?;
+        let stand = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+        let write = |name: &str, bytes: &[u8]| {
+            let path = stand.path().join(name);
+            std::fs::write(&path, bytes).map_err(|e| TreeError::io(&path, e))
+        };
+        let mut link = b"gitdir: ".to_vec();
+        link.extend(module.as_os_str().as_encoded_bytes());
+        link.push(b'\n');
+        write(".git", &link)?;
+        if self.commit_at(module, "HEAD")?.is_some() {
+            let args = ["ls-tree", "-z", "HEAD", "--", ".gitmodules"];
+            if !self.git.run_bytes_env(module, args, &[])?.is_empty() {
+                let args = ["cat-file", "blob", "HEAD:.gitmodules"];
+                write(".gitmodules", &self.git.run_bytes_env(module, args, &[])?)?;
+            }
+        }
+        Ok(stand)
     }
 
     /// An index that differs from `HEAD`, or an operation that has not ended. Neither needs
@@ -721,7 +868,14 @@ impl Trees {
             .collect()
     }
 
+    /// `None`: `.gitmodules` has no entry for `path`. One that Git cannot read is an error.
     fn module_name(&self, src: &Path, path: &str) -> Result<Option<String>> {
+        let file = src.join(".gitmodules");
+        match file.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(TreeError::io(&file, e)),
+        }
         let args = [
             "config",
             "--file",
@@ -731,6 +885,13 @@ impl Trees {
             r"^submodule\..*\.path$",
         ];
         let out = self.git.output(src, args)?;
+        if !matches!(out.code, Some(0 | 1)) {
+            return Err(TreeError::Git {
+                args: "config --file .gitmodules".into(),
+                code: out.code,
+                stderr: out.stderr.trim().to_owned(),
+            });
+        }
         out.stdout
             .split('\0')
             .filter_map(|entry| entry.split_once('\n'))
@@ -740,14 +901,79 @@ impl Trees {
             .transpose()
     }
 
-    /// Follow the address in `.gitmodules`. Git does nothing for one not yet known.
+    /// Where Git runs in the repository of `link`: its checkout, or the repository itself
+    /// where the directory is gone. `None`: there is none yet.
+    fn repository(&self, src: &Path, link: &Link) -> Result<Option<PathBuf>> {
+        if self.found(src, &link.path)? == Found::Own {
+            return Ok(Some(src.join(&link.path)));
+        }
+        let Some(name) = self.module_name(src, &link.path)? else {
+            return Ok(None);
+        };
+        let module = self.modules(src)?.join(name);
+        Ok(module.join("HEAD").is_file().then_some(module))
+    }
+
+    /// Why `.gitmodules` names no address for `link`, a fault that its user can repair.
+    fn unnamed(&self, src: &Path, link: &Link) -> Result<Option<&'static str>> {
+        let name = match self.module_name(src, &link.path) {
+            Ok(Some(name)) => name,
+            Ok(None) => return Ok(Some(NO_ENTRY)),
+            // As in a merge with conflicts.
+            Err(TreeError::Git { .. }) => return Ok(Some("Git cannot read .gitmodules")),
+            Err(e) => return Err(e),
+        };
+        let key = format!("submodule.{name}.url");
+        let url = self.value(src, &["--file", ".gitmodules"], &key)?;
+        Ok(url.is_none().then_some(NO_ADDRESS))
+    }
+
+    /// Follow the address in `.gitmodules`; an error where it names none. Git does nothing
+    /// for a submodule not yet known, and passes over the repository of one whose directory
+    /// is gone.
     fn sync_address(&self, src: &Path, link: &Link) -> Result<()> {
-        if self.module_name(src, &link.path)?.is_some() {
-            let path = literal(&link.path);
+        let name = self
+            .module_name(src, &link.path)?
+            .ok_or_else(|| invalid(NO_ENTRY))?;
+        let key = format!("submodule.{name}.url");
+        if self.value(src, &["--file", ".gitmodules"], &key)?.is_none() {
+            return Err(invalid(NO_ADDRESS));
+        }
+        let path = literal(&link.path);
+        let repository = self.repository(src, link)?;
+        if repository.is_some() {
+            // After a `deinit` Git knows it no more, and `sync` would pass over it.
             self.git
-                .run(src, ["submodule", "--quiet", "sync", "--", &path])?;
+                .run(src, ["submodule", "--quiet", "init", "--", &path])?;
+        }
+        self.git
+            .run(src, ["submodule", "--quiet", "sync", "--", &path])?;
+        if let Some(at) = repository {
+            let url = self
+                .value(src, &[], &key)?
+                .ok_or_else(|| invalid("Git did not take its address"))?;
+            let set = ["config", "--replace-all", "remote.origin.url", &url];
+            self.git.run(&at, set)?;
         }
         Ok(())
+    }
+
+    /// The value of `key` in Git's configuration. `None` where it is absent or empty.
+    fn value(&self, src: &Path, from: &[&str], key: &str) -> Result<Option<String>> {
+        let args = ["config"].into_iter().chain(from.iter().copied());
+        let out = self.git.output(src, args.chain(["-z", "--get", key]))?;
+        match out.code {
+            Some(0) => {
+                let value = out.stdout.trim_end_matches('\0');
+                Ok((!value.is_empty()).then(|| value.to_owned()))
+            }
+            Some(1) => Ok(None),
+            code => Err(TreeError::Git {
+                args: format!("config --get {key}"),
+                code,
+                stderr: out.stderr.trim().to_owned(),
+            }),
+        }
     }
 
     /// What is at `path` in `src`, before any Git command runs in it.
@@ -874,9 +1100,33 @@ impl Trees {
     }
 }
 
+/// Whether Git's `stderr` says that the forge does not hand over one of `commits`: the
+/// server's own words, or the client's where the server takes no such request.
+fn refused(stderr: &str, commits: &[String]) -> bool {
+    commits.iter().any(|oid| {
+        ["not our ref", "request for unadvertised object"]
+            .iter()
+            .any(|why| stderr.contains(&format!("{why} {oid}")))
+    })
+}
+
 /// The pathspec of `path` and nothing else, whatever characters it has.
 fn literal(path: &str) -> String {
     format!(":(literal){path}")
+}
+
+/// Bring a directory back from `kept`. What stands at `path` since, unless empty, stays.
+fn put_back(src: &Path, path: &str, kept: &Path) -> Result<()> {
+    let at = src.join(path);
+    match std::fs::remove_dir(&at) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(TreeError::io(&at, e)),
+    }
+    if let Some(parent) = at.parent() {
+        mkdir(parent)?;
+    }
+    std::fs::rename(kept, &at).map_err(|e| TreeError::io(&at, e))
 }
 
 fn left(link: &Link, how: Fill, why: &str) -> Result<bool> {

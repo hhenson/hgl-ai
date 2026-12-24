@@ -44,6 +44,8 @@ struct Schedule<'a> {
     started: Instant,
     stop_rest: Option<String>,
     unreachable: bool,
+    /// How many rows had ended at the last progress.
+    stated: usize,
 }
 
 impl<'a> Schedule<'a> {
@@ -110,6 +112,7 @@ impl<'a> Schedule<'a> {
             started,
             stop_rest: None,
             unreachable: false,
+            stated: 0,
         }
     }
 
@@ -125,6 +128,23 @@ impl<'a> Schedule<'a> {
                         .as_ref()
                         .is_some_and(|st| st.status != StepStatus::Running)
                 }))
+    }
+
+    /// The steps of this run that step `index` builds on, directly or through another, in
+    /// recipe order. One that the plan does not name is no dependency, and neither is what
+    /// only it needs: whether that ran first is chance.
+    fn after(&self, index: usize) -> Vec<String> {
+        let mut after = std::collections::BTreeSet::new();
+        let mut next = self.slots[index].deps.clone();
+        while let Some(dep) = next.pop() {
+            if after.insert(dep) {
+                next.extend(&self.slots[dep].deps);
+            }
+        }
+        after
+            .into_iter()
+            .map(|dep| self.slots[dep].step.name.clone())
+            .collect()
     }
 
     /// Record an immediate outcome or prepare a command. A missing static
@@ -175,7 +195,7 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            let spec = ctx.prepare(index, step);
+            let spec = ctx.prepare(index, step, self.after(index));
             if child.is_cancelled() && !external.is_cancelled() {
                 return false;
             }
@@ -369,8 +389,21 @@ impl<'a> Schedule<'a> {
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
+        self.stated = self.ended();
         self.snapshot();
         progress(&self.summary);
+    }
+
+    fn ended(&self) -> usize {
+        let rows = self.slots.iter().filter_map(|slot| slot.summary.as_ref());
+        rows.filter(|st| st.status != StepStatus::Running).count()
+    }
+
+    /// No start or end of a program states a row that ended without one.
+    fn publish_unstarted(&mut self, progress: &mut dyn FnMut(&Summary)) {
+        if !self.unreachable && self.ended() != self.stated {
+            self.publish(progress);
+        }
     }
 
     fn snapshot(&mut self) {
@@ -483,6 +516,7 @@ pub(super) fn run(
             state.prepare(index, ctx, external, &child);
         }
     }
+    state.stated = state.ended();
     // Serialize the launch decision with delivery of a stopping completion.
     // Neither preparation nor a potentially blocking progress callback holds this lock.
     let closing = &Mutex::new(false);
@@ -506,33 +540,40 @@ pub(super) fn run(
             let width = admission.map_or(width, |(policy, _)| policy.width());
             let (work, event) = match rx.try_recv() {
                 Ok(event) => (None, event),
-                Err(_) => match state.choose(ctx, external, child, admission, running, width) {
-                    Ok(work) => (Some(work), None),
-                    Err(Idle::Retry) => continue,
-                    Err(Idle::Done) => break,
-                    // Another builder process's release wakes nobody here: a shared
-                    // pool looks again each second (hgl-ai#1530).
-                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
-                        Ok(event) => (None, event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some((policy, _)) = admission {
-                                policy.host.retry_waiter();
-                                if running > 0 {
-                                    policy.host.refresh_capacity();
+                Err(_) => {
+                    let chosen = state.choose(ctx, external, child, admission, running, width);
+                    // Once for all the rows since the last start, before a wait or the end.
+                    if matches!(chosen, Err(Idle::Wait | Idle::Done)) {
+                        state.publish_unstarted(progress);
+                    }
+                    match chosen {
+                        Ok(work) => (Some(work), None),
+                        Err(Idle::Retry) => continue,
+                        Err(Idle::Done) => break,
+                        // Another builder process's release wakes nobody here: a shared
+                        // pool looks again each second (hgl-ai#1530).
+                        Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
+                            Ok(event) => (None, event),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if let Some((policy, _)) = admission {
+                                    policy.host.retry_waiter();
+                                    if running > 0 {
+                                        policy.host.refresh_capacity();
+                                    }
                                 }
+                                (None, None)
                             }
-                            (None, None)
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            unreachable!("this thread holds a sender")
-                        }
-                    },
-                    Err(Idle::Wait) => (
-                        None,
-                        rx.recv()
-                            .expect("a worker, pool or cancellation wakes the build"),
-                    ),
-                },
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                unreachable!("this thread holds a sender")
+                            }
+                        },
+                        Err(Idle::Wait) => (
+                            None,
+                            rx.recv()
+                                .expect("a worker, pool or cancellation wakes the build"),
+                        ),
+                    }
+                }
             };
             if let Some(event) = event {
                 // A retry publishes progress while retaining its slot and permit.

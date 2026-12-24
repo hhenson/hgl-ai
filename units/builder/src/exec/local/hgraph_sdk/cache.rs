@@ -327,7 +327,18 @@ impl Cache {
                 .path()
                 .join(path.file_name().ok_or("missing prefix name")?),
         )
-        .map_err(|e| format!("setting incomplete prefix aside: {e}"))?;
+        .map_err(|e| {
+            use std::os::unix::fs::MetadataExt as _;
+            let owner = path.symlink_metadata();
+            let owner = owner.map_or("an unknown owner".into(), |m| format!("uid {}", m.uid()));
+            // The name too: a path in a home is masked in a published reason.
+            let name = path.file_name().unwrap_or_default().display();
+            format!(
+                "cannot set the incomplete prefix {name} aside: {e}. It belongs to {owner}: \
+                 move it away, or give the builder's account the right to move it ({})",
+                path.display()
+            )
+        })?;
         let _ = backup.keep();
         Ok(())
     }
@@ -633,6 +644,28 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_that_cannot_be_set_aside_is_told_with_its_owner_and_the_way_out() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_tmp, c) = fixture();
+        c.startup().unwrap();
+        let sdk = c.sdk(TAG);
+        write(&c, &sdk); // stamp without the builder marker
+        // A move to another directory writes the moved one, which another login's refuses.
+        let set = |mode| fs::set_permissions(&sdk, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o555);
+        let result = c.install(TAG, &Cancel::default(), |_, _, _| panic!("in the way"));
+        set(0o755);
+        let why = result.unwrap_err();
+        let uid = sdk.metadata().unwrap().uid();
+        let name = format!("the incomplete prefix {PREFIX}{TAG} aside: Permission denied");
+        let owner = format!("It belongs to uid {uid}: move it away, or give the builder's");
+        for part in [name, owner, sdk.display().to_string()] {
+            assert!(why.contains(&part), "{part}: {why}");
+        }
+        assert!(sdk.join("hgl-sdk.txt").is_file());
+    }
+
+    #[test]
     fn read_only_startup_adopts_only_whole_legacy_stamps_and_rechecks_them() {
         let (tmp, c) = fixture();
         tools(&c);
@@ -661,7 +694,8 @@ mod tests {
             crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
         let select = |tag| {
             fs::write(tmp.path().join("HGRAPH_TAG"), tag).unwrap();
-            local.provision_hgraph_sdk(&ws, &recipe, &Default::default(), None, &Cancel::default())
+            let (opts, cancel) = (Default::default(), Cancel::default());
+            local.provision_hgraph_sdk(&ws, &recipe, &opts, None, &cancel, &mut |_| ())
         };
         assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
         assert!(select("2.3.4").unwrap_err().contains("read-only"));

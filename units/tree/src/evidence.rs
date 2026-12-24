@@ -1,0 +1,134 @@
+//! Files that a task left beside its checkouts. Git has none of them, so a removal copies
+//! them out of a place whose work did not land (hgl-ai#1671).
+use super::*;
+use crate::place::{Place, real_dir};
+use serde_json::{Value, json};
+use std::io::{Read as _, Write as _};
+
+/// The most that is copied of one file, and of one place.
+const FILE_BYTES: u64 = 10 << 20;
+const PLACE_BYTES: u64 = 50 << 20;
+
+/// The farm's own files directly in a tree.
+const TREE_RECORDS: [&str; 8] = [
+    TASK_FILE,
+    REMOVING_FILE,
+    clean::CLEANING_FILE,
+    "user.json",
+    "pushed-head.json",
+    "turn.lock",
+    "work.json",
+    "work.lock",
+];
+/// Those beside the trees. The second is of a removal that stopped.
+const PLACE_RECORDS: [&str; 2] = ["life.json", ".removal.json"];
+
+impl Trees {
+    /// Copy the files directly in the place and in its `trees` to the salvage directory.
+    /// The result names the copies, and the files that were `left` and go with the place.
+    /// `None` where there is no such file, or where all of `work` landed: the
+    /// commit that the task's tree stands at, and its local branch.
+    pub(crate) fn keep_evidence(
+        &self,
+        p: &Place,
+        trees: &[PathBuf],
+        clone: &Path,
+        work: &[String],
+    ) -> Result<Option<Value>> {
+        let mut found = Vec::new();
+        let places = std::iter::once((&p.root, &PLACE_RECORDS[..]));
+        for (dir, records) in places.chain(trees.iter().map(|dir| (dir, &TREE_RECORDS[..]))) {
+            for entry in std::fs::read_dir(dir).map_err(|e| TreeError::io(dir, e))? {
+                let entry = entry.map_err(|e| TreeError::io(dir, e))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(|e| TreeError::io(&path, e))?;
+                let own = records.iter().any(|name| entry.file_name() == *name);
+                if !kind.is_dir() && !(own && kind.is_file()) {
+                    found.push(path);
+                }
+            }
+        }
+        // The forge is asked only where something is at stake. Without its answer, keep.
+        if found.is_empty() || self.landed(clone, &p.repo, work).unwrap_or(false) {
+            return Ok(None);
+        }
+        found.sort();
+        let salvage = self.layout.salvage_dir();
+        real_dir(&salvage)?;
+        mkdir(&salvage)?;
+        let to = tempfile::Builder::new()
+            .prefix(&format!(
+                "files-{}-",
+                p.root.file_name().unwrap().to_string_lossy()
+            ))
+            .tempdir_in(&salvage)
+            .map_err(|e| TreeError::io(&salvage, e))?;
+        let (mut files, mut left) = (Vec::new(), Vec::new());
+        let mut room = PLACE_BYTES;
+        for from in found {
+            let name = from.strip_prefix(&p.root).expect("a file of the place");
+            let copied = copy(&from, &to.path().join(name), room.min(FILE_BYTES))?;
+            let shown = name.to_string_lossy().into_owned();
+            match copied {
+                Some(bytes) => {
+                    room -= bytes;
+                    files.push(shown);
+                }
+                None => left.push(shown),
+            }
+        }
+        // With no copy the directory goes again, and `dir` is null.
+        let dir = (!files.is_empty()).then(|| to.keep());
+        Ok(Some(json!({"dir":dir,"files":files,"left":left})))
+    }
+
+    /// Whether `main` on the forge has all of `work` as merged work. A commit of main's own
+    /// line is where a tree without a commit stands, and no landing.
+    fn landed(&self, clone: &Path, repo: &str, work: &[String]) -> Result<bool> {
+        if work.is_empty() {
+            return Ok(false);
+        }
+        let (main, _) = self.pushed_heads(clone, repo, "main")?;
+        for commit in work {
+            if !self.is_pushed(clone, commit, std::slice::from_ref(&main))? {
+                return Ok(false);
+            }
+        }
+        let line = self
+            .git
+            .run(clone, ["rev-list", "--first-parent", &main, "--"])?;
+        Ok(!line.lines().any(|own| work.iter().any(|w| w == own)))
+    }
+}
+
+/// Copy a regular file of at most `limit` bytes. `None` when it is another kind of file,
+/// is larger or cannot be read. A copy that cannot be written is an error.
+fn copy(from: &Path, to: &Path, limit: u64) -> Result<Option<u64>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(from);
+    let Ok(source) = opened else {
+        return Ok(None);
+    };
+    if !source
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= limit)
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    // One byte more shows a file that grew.
+    if source.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    mkdir(to.parent().expect("a file in the salvage"))?;
+    std::fs::File::create_new(to)
+        .and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })
+        .map_err(|e| TreeError::io(to, e))?;
+    Ok(Some(bytes.len() as u64))
+}

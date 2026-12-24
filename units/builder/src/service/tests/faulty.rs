@@ -1,0 +1,136 @@
+//! A hub that goes away, or loses its answer, at the calls that a test picks. The scripted
+//! hub's own `cut` fails a write before it is made, and no read.
+use super::*;
+use hgl_ai_kit::{
+    Answer, Clock, Deliveries, Place, Revision, Revisions, SendReceipt, clock::Time, hub::Result,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Fault {
+    No,
+    /// The hub does not get the call.
+    Away,
+    /// The hub does it, and the caller is not told.
+    Lost,
+}
+
+type Pick = dyn Fn(&str, &str, &Value) -> Fault + Send + Sync;
+
+pub(super) struct Faulty {
+    hub: Bus,
+    pick: Box<Pick>,
+}
+
+impl Faulty {
+    /// `pick` gets each call of `get`, `create`, `put` or `publish`, with the name of the
+    /// document or event and the value that a document is to have.
+    pub(super) fn picked(
+        hub: &Bus,
+        pick: impl Fn(&str, &str, &Value) -> Fault + Send + Sync + 'static,
+    ) -> Bus {
+        Arc::new(Self {
+            hub: hub.clone(),
+            pick: Box::new(pick),
+        })
+    }
+
+    /// The first `times` calls `call` of `name` have `fault`.
+    pub(super) fn at(hub: &Bus, call: &str, name: &str, fault: Fault, times: usize) -> Bus {
+        let at = (call.to_owned(), name.to_owned());
+        let left = Mutex::new(times);
+        Self::picked(hub, move |call, name, _| {
+            let mut left = left.lock().unwrap();
+            if (call, name) != (at.0.as_str(), at.1.as_str()) || *left == 0 {
+                return Fault::No;
+            }
+            *left -= 1;
+            fault
+        })
+    }
+
+    async fn call<T: Send>(
+        &self,
+        call: &str,
+        name: &str,
+        value: &Value,
+        done: impl Future<Output = Result<T>> + Send,
+    ) -> Result<T> {
+        let fault = (self.pick)(call, name, value);
+        if matches!(fault, Fault::No) {
+            return done.await;
+        }
+        if matches!(fault, Fault::Lost) {
+            done.await?;
+        }
+        Err(HubError::Unreachable {
+            url: "faulty".into(),
+            reason: format!("{call} {name}"),
+        })
+    }
+}
+
+#[async_trait]
+impl Hub for Faulty {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        let kind = event.kind.clone();
+        self.call("publish", &kind, &Value::Null, self.hub.publish(event))
+            .await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.call("get", name, &Value::Null, self.hub.doc_get(name))
+            .await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        let done = self.hub.doc_create(name, value.clone());
+        self.call("create", name, &value, done).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        let done = self.hub.doc_update(name, value.clone(), revision);
+        self.call("put", name, &value, done).await
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}

@@ -416,6 +416,7 @@ mod progress;
 mod publish;
 #[cfg(all(test, feature = "integration"))]
 mod recovery_tests;
+mod replaced;
 mod request;
 mod standby;
 
@@ -612,6 +613,11 @@ impl Worker {
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
             survey.kept.join(" ")
         );
+        // This tester has the root alone and no run has begun, so a lock file that nobody
+        // holds is what a stop left, also of a run whose directory is gone.
+        if let Err(e) = self.lane.live.others() {
+            tracing::warn!(%e, "could not remove the lock files of ended runs");
+        }
         let rows = records(h.as_ref()).await?;
         for r in &rows {
             let Ok(id) = field(r, "id") else { continue };
@@ -792,16 +798,15 @@ impl Worker {
     }
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
-        let cfg = &self.lane.cfg;
-        let known = [(cfg.root.as_path(), "[root]")];
+        let roots = self.lane.roots();
+        let known: Vec<_> = roots.into_iter().map(|root| (root, "[root]")).collect();
         let line = |e: &(dyn std::error::Error + 'static)| {
             crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
         };
         (line(e.as_ref()), line(e.root_cause()))
     }
     fn shared(&self, text: &str, max: usize) -> String {
-        let cfg = &self.lane.cfg;
-        crate::redact::shared(text, &[&cfg.root], max)
+        crate::redact::shared(text, &self.lane.roots(), max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -925,6 +930,21 @@ impl Worker {
             tx.send_replace(true);
         });
     }
+    /// The builder's record of the build of `r`: a pass still in force, of what `r` tests.
+    async fn build_of(&self, h: &dyn Hub, r: &Value) -> Result<Value> {
+        let b = self.lane.build(h, field(r, "build")?).await?;
+        ensure!(
+            b["unit"] == r["unit"]
+                && b["repo"] == r["repo"]
+                && b["head"] == r["head"]
+                && b["base_sha"] == r["base_sha"]
+                && self.lane.here.runs(&b),
+            "different build"
+        );
+        crate::asker::check_build(r, &b)?;
+        ensure!(b["replaced"].is_null(), "build replaced");
+        Ok(b)
+    }
     /// `begun` is set before the record says that the run runs.
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
@@ -938,17 +958,9 @@ impl Worker {
         if let Some(t) = task(r) {
             ensure!(!closing::is_closed(h.as_ref(), &t).await?, "ended")
         }
-        let b = self.lane.build(h.as_ref(), field(r, "build")?).await?;
-        ensure!(
-            b["unit"] == r["unit"]
-                && b["repo"] == r["repo"]
-                && b["head"] == r["head"]
-                && b["base_sha"] == r["base_sha"]
-                && self.lane.here.runs(&b),
-            "different build"
-        );
-        crate::asker::check_build(r, &b)?;
-        ensure!(b["replaced"].is_null(), "build replaced");
+        let b = self.build_of(h.as_ref(), r).await?;
+        // Here, so that it does not wait, and again after each wait.
+        replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
         plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
@@ -962,6 +974,7 @@ impl Worker {
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
+                replaced::check(h.as_ref(), &d.value, &b).await?;
                 // Only the answer starts it: until then it waited for the leader.
                 begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id).await? else {
@@ -985,6 +998,8 @@ impl Worker {
             turn.step(line::At::Place);
         }
         let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
+        // The newer build can be known before its event has ended this run.
+        replaced::check(h.as_ref(), r, &b).await?;
         turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
         begun.store(true, Ordering::Relaxed);
@@ -1102,7 +1117,7 @@ impl Worker {
         let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
             if let Ok(summary) = result {
-                let bounded = crate::summary::bounded(summary);
+                let bounded = crate::summary::shared(summary, &self.lane.roots());
                 r["tests"] = json!(bounded.tests);
                 r["steps"] = json!(bounded.steps);
                 r["errors"] = json!(bounded.errors);
@@ -1114,7 +1129,7 @@ impl Worker {
         };
         match result {
             Ok(s) => {
-                let bounded = crate::summary::bounded(s);
+                let bounded = crate::summary::shared(s, &self.lane.roots());
                 let mut summary = serde_json::to_value(&bounded)?;
                 summary["tests"] = json!(bounded.tests);
                 for k in [
@@ -1389,7 +1404,10 @@ impl Worker {
                 if crate::asker::of(&r).map_err(refusal)?.is_some() {
                     self.check_asked(h, &r).await?;
                 }
-                self.submit(h, r).await?;
+                // `unskip` gives the event once, so a lost answer is no refusal.
+                retry_unreachable(h, &id, || self.note_gate(h, &r)).await?;
+                self.submit(h, r.clone()).await?;
+                retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;

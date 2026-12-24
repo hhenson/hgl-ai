@@ -125,7 +125,11 @@ impl<'a> Control<'a> {
                 body["note"] = json!({"seq":item.seq,"kind":env["kind"].as_str().unwrap().trim_start_matches("note."),"from":from});
             }
         }
-        json!({"warning":{"id":id,"kind":"evt.roles.limit","body":body,"about":self.job.task()}})
+        let mut warning = json!({"id":id,"kind":"evt.roles.limit","body":body});
+        if !self.job.has_lines() {
+            warning["about"] = self.job.about();
+        }
+        json!({ "warning": warning })
     }
     fn apply(&mut self, answer: &Value) -> Option<String> {
         let now = Instant::now();

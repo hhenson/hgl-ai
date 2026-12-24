@@ -127,6 +127,41 @@ async fn a_landed_rule_judges_the_next_build_with_an_old_program_installed() {
     }
 }
 
+/// A landed program that judges nothing would hold up its own repair too. The operator sets
+/// that version aside, and the one before it judges.
+#[tokio::test]
+async fn the_operator_can_go_past_a_landed_program_that_cannot_judge() {
+    let mut home = Home::with_old_rules().await;
+    let own = "units/demo/list.toml";
+    home.land(&[(PROGRAM, "allows the list\n")]);
+    home.built_checks(&id(0), own).await;
+    let version = home.land(&[(PROGRAM, "broken\n")]);
+    home.built_checks(&id(1), "-").await;
+    let artifacts = home.site.worker.lane.cfg.root.join("artifacts");
+    let packed = artifacts.join(id(1)).join("pack/bin/hgl-ai-checks");
+    install(&packed, "#!/bin/sh\nexit 1\n");
+    let head = home.change(&[(own, Some("name\n"))]);
+    let built = home.build("ready", "demo", &id(2), &head).await;
+    assert_eq!(built["status"], "not-run", "{built}");
+    let why = built["reason"].as_str().unwrap();
+    assert!(
+        why.contains(&format!("(by checks {version:.12} of")),
+        "{why}"
+    );
+
+    let mut cfg = home.site.worker.lane.cfg.clone();
+    cfg.checks_skip = vec!["short".into()];
+    assert!(Lane::for_shell(cfg.clone()).await.is_err());
+    cfg.checks_skip = vec![version[..12].into()];
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.exec = home.site.worker.lane.exec.clone();
+    lane.arch = home.site.worker.lane.arch.clone();
+    home.site.worker = Worker::new(lane);
+    let (built, step) = home.rows("ready", &id(3), &head).await;
+    assert_eq!(built["status"], "pass", "{built}");
+    assert_eq!((&step["exit"], &step["reason"]), (&json!(0), &Value::Null));
+}
+
 /// Later rules than those of its own main do not judge a tree.
 #[tokio::test]
 async fn a_program_that_main_does_not_hold_judges_nothing() {

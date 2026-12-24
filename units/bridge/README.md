@@ -36,7 +36,8 @@ the hub cannot be reached (exit 10).
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
 `req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host`, `notes` (the
-notes that are kept back) and one check for each login. A missing `roles`
+notes that are kept back), `seat-documents` (the seats that their documents hold) and
+one check for each login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
@@ -205,7 +206,8 @@ of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a te
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
 force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
-(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600) and `override_wait_s` (300). The file is
+(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600), `override_wait_s` (300) and
+`wait_receipts` (32, at most 64). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -274,7 +276,7 @@ without its group is one of these.
 | The rules cannot be read | `held`, `notes` | Correct them: `hgl-ai rules`. No note passes them |
 | A note whose turn can never start, or would be a wrong one | `notes`, or its refusal | `drop`, or `move` |
 | A note's document cannot be read | `notes` | `drop`. The document is kept with the note |
-| The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; its notes are listed nowhere yet (hgl-ai#4379) | `drop` or `move`, by any bridge |
+| The seat's bridge is away, or no bridge serves the seat | the host's last `evt.bridge.host`; its notes are listed nowhere yet (hgl-ai#4379) | `drop` or `move`, by any bridge. A closure whose close has begun: serve the seat again |
 | A worker with no binding that can run | `notes` | The coordinator binds it again, or `move` |
 | The task's text or the handoff is missing or wrong | `notes` | `hgl-ai state override rebuild` |
 | A wait for a build or a test run | `evt.bridge.seat` `waiting` | Its reply; an `assign` once no try can give a result; else `req.bridge.run`, which no command sends yet (hgl-ai#4388) |
@@ -284,7 +286,8 @@ without its group is one of these.
 | A Ready that a faulty release test keeps back | the task's status | `ready` is refused until roles can run it (hgl-ai#4378). Ask the test again |
 | A tree outlived its task, or stands at the wrong branch | `hgl-ai tree list` | `tree remove` (its work is saved first), `tree set-branch`. Neither goes under a turn |
 | A reader's chain of a task's turns has a gap | the lander's status | `turns` |
-| A seat's document or the drain record cannot be read | the bridge ends with the error | **None yet**: it needs a contract (hgl-ai#4387) |
+| A seat's document cannot be read | `seat-documents`, with its revision and the command | `seat renew`, which no bridge serves yet (hgl-ai#4397) |
+| The drain record cannot be read | the bridge ends with the error | **None yet** (hgl-ai#4387) |
 | A message cannot be taken | the kit's check `messages` | `skip`, then `unskip` |
 | The hub cannot be reached | exit 10, `health` | None here: each way needs the hub |
 
@@ -293,7 +296,9 @@ without its group is one of these.
   The turn claims the revision that has the row, so one that a move or a drop refused starts
   nothing.
 - `drop` keeps the whole note in `doc.bridge.aside.<id>` and writes the note's end. A
-  dropped reply ends no wait, and a dropped closure ends no topic.
+  dropped reply ends no wait, and a dropped closure ends no topic. Once a control seat has
+  begun a topic's close, its closure's document says so (`closes`) and `drop` is refused,
+  also while no bridge serves the seat: the next one that does ends the note.
 - `move` takes a control seat of the rules or a worker of the note's task. It sends that
   seat a `note.moved`, whose bridge fetches the first note itself. The first seat's copy is
   acknowledged once the note has its end. The ask that it answers leaves that seat's
@@ -454,17 +459,32 @@ A bridge ends its run whose turn a bind took over or back. A bind after a
 note's write settles its answers, and the note does not run. A handoff record
 that neither the live document nor a running turn names is removed at take.
 A run alone or a close run again starts only for the document's own turn. A worker
-whose document cannot be read holds its task's tree. A bind whose
+whose document cannot be read holds its task's tree. A document that the contract or
+the bridge's own reader refuses holds its own seat alone, a control seat, a worker or a
+topic (hgl-ai#4393): it starts no turn, its notes wait, the document stays as it is, and
+each beat looks at it again. The reader also refuses what a start could not state or send
+again: a turn's start, date, notice or end, and a control seat's request. A seat served here
+whose document goes bad is held the same way, and the result of its turn is kept until the
+end can be written. A held control seat that another host has since taken, or whose
+document has another turn, is taken anew as at a start. One that is served on first states
+the ends and follows the topics that its document has now. The end that a repair wrote for a
+kept result is out before the note is acknowledged. No asker of a held seat is told that no
+report came, nor, for a control seat or a worker, for one acknowledgement wait after: its
+inbox was not read. A held topic's notes come by its control seat's inbox, which is read on.
+A control seat's document lists topics of its own only. A document that is no JSON does not
+say whose it is, so each host that looks at it names it. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
 naks a cleared worker's note until it drains, then drops it, and terminates
-the rest; a clearing not yet marked is naked too. A note delivered again
+the rest; a clearing not yet marked is naked too. A moved note whose drop at a clearing
+was written and not stated is stated when its `note.moved`
+comes again, with no kind or sender where the hub holds the note no longer. A note delivered again
 whose turn's end is not yet published is acknowledged after it is, as is
 the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
-run nothing, or has stated held.
+run nothing, or has stated held. A seat that its document holds can run nothing.
 
 A bind with `again` for a cleared worker starts its next life, after its issue was
 opened again (#3785). A clearing not yet stated is stated first, and the notes
@@ -536,9 +556,14 @@ uses the recovery journal. The lease ages across retries, and settlement
 can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
-The seat keeps only the receipt of its last ended wait: before the next one
-is written, the earlier ones move to `doc.bridge.wait-end.<request>`, where a
-replay under the original ID still finds them.
+These receipts are the private field `wait_ends`. A seat of any kind keeps the
+newest `wait_receipts` of them (`[bridge.tuning]`): the write that adds one
+drops the oldest beyond that number. A repeat of a request is answered done
+while its receipt is there, and is refused after that.
+
+The document of a control seat keeps its newest end and any that is not marked
+published (#2539): the write that adds an end drops the marked ones. A worker's
+and a topic's keep every end, which the lander reads.
 
 The shared request consumer locates a turn or wait by the serving seat
 document. A remote owner receives the request by revision through
@@ -615,8 +640,8 @@ manifest names the note kinds and role events read by ID. The kit
 player only recognizes static filters (#2540). The tests check its
 diagnostics and exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
-bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
-tracked in #2538 and #2539.
+bridges with a scripted `roles` and seat adaptor. Live delivery order is
+tracked in #2538.
 
 The `integration` feature adds the contract tests that start the player's program, a
 shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.

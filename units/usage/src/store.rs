@@ -3,15 +3,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Doc, Hub, HubError, Revision, clock::utc_stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::record::{
-    Runtime, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
+    Runtime, UsageBucket, UsageLabel, UsageRecord, check_account, check_label, forgotten_doc_name,
     label_doc_name, usage_doc_name,
 };
+use crate::way;
 
 const ACCOUNT_PREFIX: &str = "doc.usage.account.";
 const LABEL_PREFIX: &str = "doc.usage.label.";
@@ -68,20 +69,26 @@ where
     }
 }
 
-/// The label currently in force for `account`, if any.
+/// The label currently in force for `account`, if any. One that cannot be read is none, as
+/// in [`read_labels`]: it does not hold up the account's figures.
 pub async fn read_label(hub: &dyn Hub, account: &str) -> Result<Option<String>> {
     check_account(account)?;
     let key = label_doc_name(account);
-    match hub.doc_get(&key).await? {
-        Some(doc) => {
-            let label: UsageLabel =
-                serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
-            if let Some(l) = &label.label {
-                check_label(l)?;
-            }
-            Ok(label.label)
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<UsageLabel>(doc.value) {
+        Ok(UsageLabel { label, .. }) if label.as_deref().is_none_or(|l| check_label(l).is_ok()) => {
+            Ok(label)
         }
-        None => Ok(None),
+        _ => {
+            tracing::warn!(
+                key,
+                "an unreadable usage label is passed over: `hgl-ai usage label {account} LABEL` \
+                 sets it again"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -196,12 +203,20 @@ pub async fn read_forgotten(hub: &dyn Hub) -> Result<BTreeMap<String, Forgotten>
     Ok(out)
 }
 
-/// The forgotten-key marker for one account, failing on hub errors or unreadable data.
+/// The forgotten-key marker for one account. One that cannot be read is none, as in
+/// [`read_forgotten`]: it does not hold up the account's figures.
 pub async fn read_forgotten_for(hub: &dyn Hub, account: &str) -> Result<Forgotten> {
     check_account(account)?;
     let key = forgotten_doc_name(account);
     match hub.doc_get(&key).await? {
-        Some(doc) => serde_json::from_value(doc.value).with_context(|| format!("reading {key}")),
+        Some(doc) => Ok(serde_json::from_value(doc.value).unwrap_or_else(|_| {
+            tracing::warn!(
+                key,
+                "an unreadable forgotten marker is passed over: `hgl-ai usage forget {account}` \
+                 sets it again"
+            );
+            Forgotten::default()
+        })),
         None => Ok(Forgotten::default()),
     }
 }
@@ -307,13 +322,76 @@ pub async fn load_record(hub: &dyn Hub, name: &str) -> Result<Option<(UsageRecor
     let Some(doc) = hub.doc_get(name).await? else {
         return Ok(None);
     };
-    let record: UsageRecord =
-        serde_json::from_value(doc.value).with_context(|| format!("reading {name}"))?;
-    record.validate()?;
-    if record.doc_name() != name {
-        anyhow::bail!("{name} holds record for {}", record.doc_name());
+    Ok(Some((parse_record(name, doc.value)?, doc.revision)))
+}
+
+/// `value` as the record that the document `name` has to hold. The error names the way past
+/// one that is not.
+pub(crate) fn parse_record(name: &str, value: Value) -> Result<UsageRecord> {
+    let read = || -> Result<UsageRecord> {
+        let record: UsageRecord = serde_json::from_value(value)?;
+        record.validate()?;
+        ensure!(
+            record.doc_name() == name,
+            "it holds the record of {}",
+            record.key()
+        );
+        Ok(record)
+    };
+    read().with_context(|| {
+        let key = name.strip_prefix(ACCOUNT_PREFIX).unwrap_or(name);
+        format!("{name} cannot be read: {}", way::past_unreadable(key))
+    })
+}
+
+/// Fields that hold no work off an account by themselves: a rewrite goes on without one that
+/// cannot be read. It sets a reached limit aside in any case.
+const DROPPABLE: [&str; 5] = ["label", "plan", "unparsed", "forecast", "limit_reached"];
+
+/// The record of the document `name` without what cannot be read of it, where that is in the
+/// windows `named`, which the operator gives anew, or in a field of [`DROPPABLE`]. Every other
+/// hold and spent window is as it was. `Err`: more than that cannot be read.
+fn mend(name: &str, mut value: Value, named: &[UsageBucket]) -> Result<UsageRecord> {
+    let kept = |entry: &Value| {
+        !named
+            .iter()
+            .any(|b| entry["scope"] == b.scope.as_str() && entry["window"] == b.window.as_str())
+    };
+    for list in ["/buckets", "/exhaustion", "/operator/windows"] {
+        if let Some(Value::Array(entries)) = value.pointer_mut(list) {
+            entries.retain(kept);
+        }
     }
-    Ok(Some((record, doc.revision)))
+    let mut dropped = Vec::new();
+    if let Some(fields) = value.as_object_mut() {
+        for field in DROPPABLE {
+            dropped.extend(fields.remove(field).map(|held| (field, held)));
+        }
+    }
+    let mut record = parse_record(name, value.clone())?;
+    for (field, held) in dropped {
+        let mut with = value.clone();
+        with[field] = held;
+        if let Ok(read) = parse_record(name, with.clone()) {
+            (value, record) = (with, read);
+        }
+    }
+    Ok(record)
+}
+
+/// What a `rewrite` of the windows `named` starts from, where the document `name` holds
+/// `value`. The inner `Err` refuses the rewrite: what else holds the account is not known.
+pub(crate) async fn rewrite_start(
+    hub: &dyn Hub,
+    name: &str,
+    value: &Value,
+    named: &[UsageBucket],
+) -> Result<Result<UsageRecord, String>> {
+    let read = parse_record(name, value.clone()).or_else(|_| mend(name, value.clone(), named));
+    match read {
+        Ok(record) => rewrite_base(hub, &record).await.map(Ok),
+        Err(why) => Ok(Err(format!("{why:#}"))),
+    }
 }
 
 /// Read one `doc.usage.account.*` document, propagating hub errors and skipping only
@@ -335,21 +413,22 @@ async fn load_winning_record(hub: &dyn Hub, name: &str) -> Result<Option<UsageRe
 
 /// Every non-forgotten usage record ordered by `<runtime>.<account>`, with live labels applied.
 pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
+    Ok(read_all(hub).await?.0)
+}
+
+/// [`read_records`], and the `<runtime>.<account>` of each document that cannot be read.
+pub(crate) async fn read_all(hub: &dyn Hub) -> Result<(Vec<UsageRecord>, Vec<String>)> {
     let labels = read_labels(hub).await?;
     let forgotten = read_forgotten(hub).await?;
-    let mut records = Vec::new();
+    let (mut records, mut unreadable) = (Vec::new(), Vec::new());
     for name in hub.doc_keys(ACCOUNT_PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
-        let Ok(mut record) = serde_json::from_value::<UsageRecord>(doc.value) else {
-            tracing::warn!(name, "skipping an unreadable usage record");
+        let Ok(mut record) = parse_record(&name, doc.value) else {
+            unreadable.extend(name.strip_prefix(ACCOUNT_PREFIX).map(str::to_owned));
             continue;
         };
-        if record.validate().is_err() || record.doc_name() != name {
-            tracing::warn!(name, "skipping an invalid or mis-keyed usage record");
-            continue;
-        }
         if is_forgotten(&record, &forgotten) {
             continue;
         }
@@ -357,7 +436,7 @@ pub async fn read_records(hub: &dyn Hub) -> Result<Vec<UsageRecord>> {
         records.push(record);
     }
     records.sort_by_key(UsageRecord::key);
-    Ok(records)
+    Ok((records, unreadable))
 }
 
 fn same_login(a: &UsageRecord, b: &UsageRecord) -> bool {

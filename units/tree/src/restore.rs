@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::submodule::Fill;
 use crate::{check_branch, check_head};
 
 use crate::{Result, TaskFile, TreeError, Trees};
@@ -81,8 +82,15 @@ impl Trees {
         };
         tips.sort_unstable();
         tips.dedup();
-        // Fetch objects only, without applying any configured fetch refspec or pruning
-        // the shared clone. The proof and checkout use this same snapshot of origin.
+        // The proof and checkout use this same snapshot of origin.
+        self.fetch_commits(src, url, &tips)
+            .map_err(|_| blocked("could not fetch the advertised origin commits"))?;
+        Ok((target, tips))
+    }
+
+    /// Fetch objects only, without applying any configured fetch refspec or pruning the
+    /// shared clone.
+    pub(crate) fn fetch_commits(&self, src: &Path, url: &str, commits: &[String]) -> Result<()> {
         let fetch = [
             "fetch",
             "--quiet",
@@ -94,15 +102,13 @@ impl Trees {
             "--",
             url,
         ];
-        for batch in tips.chunks(TIPS_PER_COMMAND) {
-            self.git
-                .run(
-                    src,
-                    fetch.into_iter().chain(batch.iter().map(String::as_str)),
-                )
-                .map_err(|_| blocked("could not fetch the advertised origin commits"))?;
+        for batch in commits.chunks(TIPS_PER_COMMAND) {
+            self.git.run(
+                src,
+                fetch.into_iter().chain(batch.iter().map(String::as_str)),
+            )?;
         }
-        Ok((target, tips))
+        Ok(())
     }
 
     pub(crate) fn prove_pushed(
@@ -234,13 +240,19 @@ impl Trees {
                 ["--no-replace-objects", "read-tree", "-m", "-u", from, to],
             )
         };
-        checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))?;
-        if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
-            checkout(target, head)
-                .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
-            return Err(e);
-        }
-        Ok(())
+        self.vacating(src, &[target], Fill::Worker, || {
+            checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))?;
+            if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
+                checkout(target, head)
+                    .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
+                return Err(e);
+            }
+            Ok(())
+        })
+        .map_err(|e| match e {
+            e @ TreeError::BranchBlocked(_) => e,
+            _ => blocked("could not clear the directories of replaced submodules"),
+        })
     }
 
     fn attach_restored_branch(

@@ -40,6 +40,8 @@ impl Unit for Inbox {
             self.load.check(),
             self.room.check(),
             self.waiting.check(),
+            self.waiting
+                .check_seats(self.bus.host().unwrap_or_default()),
         ];
         checks.extend(self.accounts.checks());
         checks
@@ -92,11 +94,12 @@ impl Unit for Inbox {
     }
 }
 
-/// Whether a bind's step is written in its document.
+/// Whether a bind's step is written in its document. An error: that is not known, as
+/// where the document cannot be read or is another seat's.
 pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     let worker: kit::hub::Seat = serde_json::from_value(msg.body["worker"].clone())?;
-    let key = seat::document(&seat::key(&worker)?);
-    let Some(doc) = bus.hub.doc_get(&key).await? else {
+    let name = seat::key(&worker)?;
+    let Some(doc) = bound::readable(bus, &name).await? else {
         return Ok(false);
     };
     let list = |field: &str| bindings::list(&doc.value, field).to_vec();
@@ -262,7 +265,7 @@ pub(super) struct Drain {
 }
 
 impl Drain {
-    async fn load(bus: &Bus, host: &str) -> kit::hub::Result<Self> {
+    pub(super) async fn load(bus: &Bus, host: &str) -> kit::hub::Result<Self> {
         let name = format!("doc.bridge.drains.{host}");
         let doc = bus.hub.doc_get(&name).await?;
         let rows = match &doc {
@@ -300,10 +303,26 @@ impl Bridge {
         }
         Ok(())
     }
+
+    /// Whether no seat is still to be taken or retired, but for those that their
+    /// documents hold. Such a seat runs nothing, and keeps no host from its restart:
+    /// the document is there after it.
+    fn settled_but_unread(&self) -> bool {
+        let unread = |name: &str| {
+            self.state.unread.contains_key(name)
+                || self.bound.get(name).is_some_and(|b| b.unread.is_some())
+        };
+        let mut retiring = self.state.retiring_docs.iter();
+        self.astray.iter().all(|name| unread(name))
+            && self.state.unavailable.iter().all(|s| unread(&s.name))
+            && retiring.all(|key| unread(seat::name_of(key)))
+    }
+
     async fn drain(&mut self, current: bool) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
         let mut changed = false;
+        let settled = self.settled_but_unread();
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
                 if !self
@@ -321,9 +340,11 @@ impl Bridge {
                         .bound
                         .values()
                         .all(|b| b.settled_for_drain(host, &self.state.rules))
-                    && self.astray.is_empty()
-                    && self.state.unavailable.is_empty()
-                    && self.state.retiring_docs.is_empty()
+                    && settled
+                    && self
+                        .seats
+                        .values()
+                        .all(|s| s.done.is_none() && s.ends.is_empty())
                     && self.state.retirements.is_empty()
                 {
                     row["body"]["boot"] = json!(self.boot);
@@ -337,6 +358,7 @@ impl Bridge {
                     row["body"]["seats"] = json!(
                         self.seats
                             .values()
+                            .filter(|s| s.held.is_none())
                             .map(|s| s.cfg.seat())
                             .chain(workers)
                             .collect::<Vec<_>>()
@@ -377,12 +399,16 @@ impl Bridge {
         let retiring: Vec<_> = self
             .seats
             .values()
-            .filter(|s| s.retiring && s.running.is_none())
+            .filter(|s| s.retiring && s.idle())
             .map(|s| s.cfg.name.clone())
             .collect();
         for name in retiring {
             let mut s = self.seats.remove(&name).unwrap();
-            s.beat(&bus, &self.state).await?;
+            if s.held.is_none()
+                && let Err(error) = s.beat(&bus, &self.state).await
+            {
+                s.failed(&bus, error).await?;
+            }
             self.finish_retirement(s).await?;
         }
         // Advertise the held seats before answering stopped.
@@ -393,8 +419,10 @@ impl Bridge {
             .any(|h| h.restart_for(&self.opts.host))
             && !self.state.stopped
         {
-            for s in self.seats.values_mut() {
-                s.beat(&bus, &self.state).await?;
+            for s in self.seats.values_mut().filter(|s| s.held.is_none()) {
+                if let Err(error) = s.beat(&bus, &self.state).await {
+                    s.failed(&bus, error).await?;
+                }
             }
             self.advertise_bound().await;
         }
@@ -406,11 +434,20 @@ impl Bridge {
             // Read for each seat: one before it can have taken a tree.
             let trees = self.trees();
             let seat = self.seats.get_mut(&name).unwrap();
-            if current && !self.state.stopped {
-                seat.start_next(&bus, &self.state, &self.opts, &mut self.turns, &trees)
-                    .await?;
+            if seat.held.is_some() {
+                continue;
             }
-            seat.beat(&bus, &self.state).await?;
+            let mut done = Ok(());
+            if current && !self.state.stopped {
+                let (state, opts, turns) = (&self.state, &self.opts, &mut self.turns);
+                done = seat.start_next(&bus, state, opts, turns, &trees).await;
+            }
+            if done.is_ok() {
+                done = seat.beat(&bus, &self.state).await;
+            }
+            if let Err(error) = done {
+                seat.failed(&bus, error).await?;
+            }
         }
         if self.state.stopped {
             for seat in self.seats.values_mut() {
@@ -421,6 +458,7 @@ impl Bridge {
             }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
+        self.list_unread();
         Ok(())
     }
 
@@ -430,14 +468,32 @@ impl Bridge {
         // Cancellation can drop a save between the commit and its reply.
         // Keep the local lock and use the hub's matching value and revision.
         let mut doc = seat.doc.lock().await;
-        let Some(live) = bus.hub.doc_get(&doc.name).await? else {
+        let live = match bus.hub.doc_get(&doc.name).await {
+            Ok(live) => live,
+            Err(error) => {
+                self.state.retiring_docs.push(doc.name.clone());
+                return self.hold_unread(seat::Unread::undecoded(&doc.name, error));
+            }
+        };
+        let Some(live) = live else {
             return Ok(());
         };
         if live.value["serving"] != self.opts.host {
             return Ok(());
         }
-        bus.check("doc.bridge.seat.v2", &live.value)?;
-        ensure!(live.value["seat"] == seat.cfg.seat(), "wrong retired seat");
+        let name = &seat.cfg.name;
+        if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {
+            self.state.retiring_docs.push(doc.name.clone());
+            return self.hold_unread(error);
+        }
+        // Whoever made a held document readable again left a turn or an end in it. That is
+        // settled as for a seat that a bridge before this one left.
+        let ends = bindings::list(&live.value, "turns");
+        let owed = ends.iter().any(|end| end["published"] == false);
+        if owed || live.value.get("turn").is_some() {
+            self.state.retiring_docs.push(doc.name.clone());
+            return Ok(());
+        }
         doc.value = live.value;
         doc.revision = Some(live.revision);
         doc.writing = None;
@@ -453,6 +509,9 @@ impl Bridge {
             Ok(reply) => reply,
             Err(error) => {
                 tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
+                if let Some(unread) = seat::Unread::of(&error) {
+                    return Reply::refused(unread.to_string());
+                }
                 Reply::refused("the seat changed while answering: ask again")
             }
         }
@@ -477,14 +536,13 @@ impl Bridge {
             };
             let mut doc = record.lock().await;
             if desk.is_some() {
-                doc.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut doc).await?;
             } else {
                 doc.reconcile(&self.bus).await?;
             }
-            if let Some(reply) = replay_wait(&self.bus, &doc.value, msg).await? {
+            if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
-            file_receipts(&self.bus, &mut doc).await?;
             let mut next = doc.value.clone();
             let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
                 return Ok(Reply::refused("seat is not waiting"));
@@ -506,17 +564,8 @@ impl Bridge {
                 }));
             };
             asks.remove(i);
-            let receipts = next
-                .as_object_mut()
-                .unwrap()
-                .entry("wait_ends")
-                .or_insert(json!({}))
-                .as_object_mut()
-                .context("invalid wait receipts")?;
-            receipts.insert(
-                msg.env.id.clone(),
-                json!({"env":msg.env.fixed(),"body":body,"reply":Reply::done()}),
-            );
+            let most = self.state.tuning.wait_receipts;
+            keep_receipt(&mut next, msg, self.bus.hub.clock().now(), most)?;
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
@@ -539,7 +588,11 @@ impl Bridge {
     fn document_of(&self, seat: &Value) -> Result<Option<Document>> {
         let seat: kit::hub::Seat = serde_json::from_value(seat.clone())?;
         let key = seat::key(&seat)?;
-        let served = |name: &str| self.seats.get(name).filter(|s| !s.retiring);
+        let served = |name: &str| {
+            self.seats
+                .get(name)
+                .filter(|s| !s.retiring && s.held.is_none())
+        };
         Ok(match &seat {
             kit::hub::Seat::Control { name } => served(name).map(|s| s.doc.clone()),
             kit::hub::Seat::Topic { name, .. } => {
@@ -566,65 +619,46 @@ async fn desk(bus: &Bus, doc: Document) -> Result<tokio::sync::OwnedMutexGuard<R
     Ok(desk)
 }
 
-/// The document of one wait's receipt, once it has left the seat's.
-fn receipt_key(request: &str) -> String {
-    format!("doc.bridge.wait-end.{request}")
+/// Keep the receipt of the wait that `msg` ends, among the `most` newest. The
+/// request IDs give no order, so each has its time, later than any before it
+/// also where the clock is not. One without a time is the oldest.
+fn keep_receipt(value: &mut Value, msg: &Message, now: Time, most: u32) -> Result<()> {
+    let receipts = value
+        .as_object_mut()
+        .context("invalid seat")?
+        .entry("wait_ends")
+        .or_insert(json!({}))
+        .as_object_mut()
+        .context("invalid wait receipts")?;
+    let mut held: Vec<_> = receipts
+        .iter()
+        .map(|(id, receipt)| (receipt["at_us"].as_i64(), id.clone()))
+        .collect();
+    held.sort();
+    let after = held.last().and_then(|(at, _)| *at);
+    let now = now.timestamp_micros();
+    let at = after.map_or(now, |last| now.max(last.saturating_add(1)));
+    let beyond = (held.len() + 1).saturating_sub(most as usize);
+    for (_, id) in held.into_iter().take(beyond) {
+        receipts.remove(&id);
+    }
+    receipts.insert(
+        msg.env.id.clone(),
+        json!({"env":msg.env.fixed(),"body":msg.body,"reply":Reply::done(),"at_us":at}),
+    );
+    Ok(())
 }
 
-/// Give each receipt in the seat's document one of its own, so that the seat
-/// holds only that of its last ended wait. A receipt leaves the seat after its
-/// own document is there, so a cut between the two writes loses none.
-async fn file_receipts(bus: &Bus, doc: &mut Record) -> Result<()> {
-    let Some(receipts) = doc.value["wait_ends"].as_object() else {
-        return Ok(());
-    };
-    let mut kept = receipts.clone();
-    for (id, receipt) in receipts {
-        let key = receipt_key(id);
-        match bus.put(&key, receipt.clone(), None).await {
-            Ok(_) => {}
-            // Filed before a cut. Another one under this ID stays in the seat.
-            Err(kit::HubError::Conflict { .. }) => {
-                let filed = bus.hub.doc_get(&key).await?;
-                if filed.is_none_or(|filed| filed.value != *receipt) {
-                    continue;
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        kept.remove(id);
-    }
-    let mut next = doc.value.clone();
-    if kept.is_empty() {
-        next.as_object_mut().unwrap().remove("wait_ends");
-    } else {
-        next["wait_ends"] = json!(kept);
-    }
-    if next == doc.value {
-        return Ok(());
-    }
-    doc.save(bus, next).await
-}
-
-/// The answer to a request that already ended a wait. `value` is read before
-/// this looks for a filed receipt, so one that is being filed is found.
-pub(super) async fn replay_wait(bus: &Bus, value: &Value, msg: &Message) -> Result<Option<Reply>> {
-    let id = &msg.env.id;
-    let saved = match value["wait_ends"].get(id) {
-        Some(saved) => saved.clone(),
-        None => match bus.hub.doc_get(&receipt_key(id)).await? {
-            Some(filed) => filed.value,
-            None => return Ok(None),
-        },
-    };
-    let same = saved["env"] == msg.env.fixed()
+pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
+    let saved = value.get("wait_ends")?.get(&msg.env.id)?;
+    if saved["env"] == msg.env.fixed()
         && saved["body"] == msg.body
-        && saved["reply"]["state"] == "done";
-    Ok(Some(if same {
-        Reply::done().repeated()
+        && saved["reply"]["state"] == "done"
+    {
+        Some(Reply::done().repeated())
     } else {
-        Reply::refused("request ID already used")
-    }))
+        Some(Reply::refused("request ID already used"))
+    }
 }
 
 impl RunningTurn {
@@ -657,75 +691,33 @@ impl RunningTurn {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn filed_wait_receipts_leave_the_seat_and_still_answer_a_replay() {
-        let contracts = PathBuf::from("../../contracts");
-        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
-        let bus = Bus {
-            hub: p.connect(&p.identity("bridge")),
-            contracts: Arc::new(Mutex::new(p.contracts)),
-            publications: Default::default(),
-            bound: Default::default(),
-            senders: Default::default(),
-            link: None,
-        };
-        let request = |id: &str, ask: &str| {
+    #[test]
+    fn the_oldest_receipts_go_first_whatever_the_clock_says() {
+        let request = |id: &str| {
             let message = json!({"env":{"id":id,"kind":"req.bridge.run","v":1,
-                    "time":"20261219T120000Z","sender":"operator"},
-                "body":{"wait":{"seat":{"kind":"control","name":"desk"},
-                        "task":{"repo":"demo","issue":12},"ask":ask},
-                    "decision":{"action":"end"},"reason":"cancel"}});
+                "time":"20261219T120000Z","sender":"operator"},"body":{"reason":"cancel"}});
             let bytes = serde_json::to_vec(&message).unwrap();
             Message::decode(&bytes, kit::Place::new("requests", 0)).unwrap()
         };
-        let receipt =
-            |msg: &Message| json!({"env":msg.env.fixed(),"body":msg.body,"reply":Reply::done()});
-        let sent = ["r1", "r2", "r3"].map(|id| request(id, &format!("ask-{id}")));
-        let mut receipts = json!({});
-        for msg in &sent {
-            receipts[&msg.env.id] = receipt(msg);
-        }
-        let key = "doc.bridge.seat.control.desk";
-        let value = json!({"seat":{"kind":"control","name":"desk"},"asks":[],
-            "wait_ends":receipts});
-        let revision = bus.put(key, value.clone(), None).await.unwrap();
-        // A cut came after the first was filed. The third's ID has another receipt.
-        bus.put(&receipt_key("r1"), receipt(&sent[0]), None)
-            .await
-            .unwrap();
-        let other = receipt(&request("r3", "another"));
-        bus.put(&receipt_key("r3"), other.clone(), None)
-            .await
-            .unwrap();
-        let mut doc = Record {
-            name: key.into(),
-            revision: Some(revision),
-            value,
-            writing: None,
+        let now = kit::clock::parse_stamp("20261219T120000Z").unwrap();
+        // One of a bridge before this one has no time.
+        let mut value = json!({"wait_ends":{"z":{"reply":{"state":"done"}}}});
+        let held = |value: &Value| {
+            let rows = value["wait_ends"].as_object().unwrap();
+            let mut ids: Vec<_> = rows.keys().cloned().collect();
+            ids.sort();
+            ids
         };
-        file_receipts(&bus, &mut doc).await.unwrap();
-        let live = bus.hub.doc_get(key).await.unwrap().unwrap();
-        assert_eq!(live.value, doc.value);
-        assert_eq!(live.value["wait_ends"], json!({"r3":receipt(&sent[2])}));
-        for msg in &sent {
-            let reply = replay_wait(&bus, &live.value, msg).await.unwrap().unwrap();
-            let reply = json!(reply);
-            assert_eq!(reply["state"], "done", "{reply}");
-            assert_eq!(reply["repeated"], true, "{reply}");
-        }
-        let foreign = request("r1", "another");
-        let reply = replay_wait(&bus, &live.value, &foreign).await.unwrap();
-        assert_eq!(json!(reply.unwrap())["state"], "refused");
-        let new = request("r4", "ask-r4");
-        assert!(
-            replay_wait(&bus, &live.value, &new)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        // Nothing is left to file, so nothing is written.
-        file_receipts(&bus, &mut doc).await.unwrap();
-        assert_eq!(doc.revision, Some(live.revision));
+        keep_receipt(&mut value, &request("y"), now, 3).unwrap();
+        // The clock stands still, then goes back.
+        keep_receipt(&mut value, &request("x"), now, 3).unwrap();
+        assert_eq!(held(&value), ["x", "y", "z"]);
+        let back = now - chrono::Duration::seconds(5);
+        keep_receipt(&mut value, &request("w"), back, 3).unwrap();
+        assert_eq!(held(&value), ["w", "x", "y"]);
+        // A lowered number takes as many as it has to.
+        keep_receipt(&mut value, &request("v"), back, 2).unwrap();
+        assert_eq!(held(&value), ["v", "w"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -765,6 +757,12 @@ mod tests {
             body[key] = json!(other);
             assert!(!bind_written(&bus, &ask(body)).await.unwrap(), "{key}");
         }
+        // Another worker's document under the key confirms nothing.
+        let key = "doc.bridge.seat.worker.impl.demo.14";
+        bus.hub.doc_create(key, doc.clone()).await.unwrap();
+        let mut other = same.clone();
+        other["worker"]["issue"] = json!(14);
+        assert!(bind_written(&bus, &ask(other)).await.is_err());
         // The life counts as where the bind is decided: none is asked of any.
         let mut later = doc.clone();
         later["seat"]["issue"] = json!(13);
@@ -1458,6 +1456,40 @@ mod tests {
             .unwrap();
         assert_eq!(other.pending.len(), 1);
         bridge.reconcile().await.unwrap();
+
+        // Someone wrote a turn into the document of a seat that is over: it is recovered
+        // as one that a stopped bridge left, and only then released.
+        let other = bridge.seats.remove("other").unwrap();
+        let key = "doc.bridge.seat.control.other";
+        let live = hub.doc_get(key).await.unwrap().unwrap();
+        let mut value = live.value;
+        value["turn"] = json!({"id":"20261219T120000Z-other-1","started_at":"20261219T120000Z",
+            "notes":["gone"],"end_id":"end"});
+        hub.doc_update(key, value, live.revision).await.unwrap();
+        bridge.finish_retirement(other).await.unwrap();
+        assert_eq!(bridge.state.retiring_docs, [key]);
+        bridge.recover_retired().await.unwrap();
+        assert!(bridge.state.retiring_docs.is_empty());
+        let released = hub.doc_get(key).await.unwrap().unwrap().value;
+        assert!(released.get("serving").is_none() && released.get("turn").is_none());
+
+        // A worker whose document was held, and whose next look failed at the hub, is only
+        // astray. Notes can have come since, so its asks wait once its inbox opens.
+        let name = "worker.impl.demo.12";
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a"});
+        let worker = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]});
+        hub.doc_create(&seat::document(name), worker).await.unwrap();
+        bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
+            "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
+        bridge.astray.insert(name.into());
+        bridge.beat_bound().await;
+        assert!(bridge.astray.is_empty());
+        let now = hub.clock().now();
+        let worker = &bridge.bound[name];
+        assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
+        let later = now + kit::hub::nats::ACK_WAIT;
+        assert!(worker.asks_here(PLAYED_HOST, later).is_some());
     }
 
     #[tokio::test(start_paused = true)]

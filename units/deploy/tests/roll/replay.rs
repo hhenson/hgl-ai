@@ -241,7 +241,6 @@ fn a_changed_result_is_replaced_only_by_a_later_event() {
 async fn give_again(f: &Fleet, m: &Message) {
     let key = Credential::generate("signer").unwrap();
     let opts = Options {
-        contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),
         host: f.opts.host.clone(),
         keys: HostKeys {
@@ -249,6 +248,7 @@ async fn give_again(f: &Fleet, m: &Message) {
             restart: vec![],
         },
         manifests: f.opts.manifests.clone(),
+        taken: f.opts.taken.clone(),
         hub: String::new(),
         credential: PathBuf::new(),
         agent: None,
