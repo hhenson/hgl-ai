@@ -26,7 +26,9 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs:: --skip forge_systemd_verify_launch_syntax"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && tests/integration --skip kept:: --skip pairs:: --skip forge_systemd_verify_launch_syntax"
+# Not in `run`: the tester starts each program itself, without a shell.
+env = { HGL_INSTALL_TEST_BINARY = "./hgl-ai-install" }
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
 
