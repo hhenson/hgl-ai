@@ -149,6 +149,7 @@ impl Local {
         if step.sockets {
             launch.sockets = step.scratch.as_ref().map(PathBuf::from);
         }
+        launch.terminal = step.terminal;
         let cmd = cmd(&mut launch)?;
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
