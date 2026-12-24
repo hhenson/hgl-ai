@@ -78,10 +78,15 @@ async fn main() -> Result<()> {
             let installer = Program(env::current_exe()?);
             let limits = Limits::default();
             // More than a pipe holds, as the files of a few versions are.
-            let files = "x".repeat(1 << 20);
-            let request = |version: &str| json!({"in_use":{"probe":[version]},"files":files});
-            let left = installer.give(&request("wanted"), &limits).await?;
+            let text = "x".repeat(1 << 20);
+            let request = |version: &str| {
+                json!({"in_use":{"probe":[version, "unknown"]},
+                    "files":{"probe":{version:{"a file":text}}}})
+            };
+            let given = installer.give(&request("wanted"), &limits).await?;
+            let left = given.left_out;
             assert_eq!((left.len(), left[0].version.as_str()), (1, "wanted"));
+            assert!(given.read.iter().eq(["wanted"]));
             let refused = installer.give(&request("refused"), &limits).await;
             assert_eq!(refused.unwrap_err().to_string(), "no such version");
         }

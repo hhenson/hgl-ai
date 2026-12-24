@@ -8,6 +8,9 @@ use rights::{Installer, Program};
 
 pub(crate) type Hosts = Map<String, Host>;
 
+/// Where install stages its own command, in the home of a login (units/install).
+const INSTALLER: &str = ".local/bin/v3/units/install/bin/hgl-ai-install";
+
 #[derive(Deserialize)]
 pub struct Options {
     pub repo: String,
@@ -24,8 +27,9 @@ pub struct Options {
     pub hub: String,
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
-    /// The staged `hgl-ai-install` of the hub's login, for the service. Without it the
-    /// rights on the hub do not follow the rolls.
+    /// The staged `hgl-ai-install` of the hub's login, for the service. Where the host file
+    /// does not name it, `load` takes the place where install stages it. `None`: only an
+    /// override rolls.
     #[serde(default)]
     pub installer: Option<PathBuf>,
     pub agent: Option<local::Config>,
@@ -51,6 +55,10 @@ impl Options {
                 archive
             };
             options.taken = Some(beside.with_file_name("manifests-taken"));
+        }
+        if options.installer.is_none() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            options.installer = home.map(|home| home.join(INSTALLER));
         }
         options.file = Some(path.to_owned());
         Ok(options)
@@ -719,11 +727,13 @@ impl Deploy {
                     proof.check_together(&builds).await?;
                 }
                 // Last of all, so that only an order that is due changes the hub.
-                if let Some(installer) = &self.installer
-                    && let Err(e) = proof
-                        .give_rights(installer.as_ref(), p, &hosts, &unit, &version)
-                        .await
-                {
+                let given = match &self.installer {
+                    Some(installer) => proof.give_rights(installer.as_ref(), p, &hosts, &op).await,
+                    None => Err(anyhow::anyhow!(
+                        "no `installer` in [deploy], so nobody can give {unit} its rights on the hub"
+                    )),
+                };
+                if let Err(e) = given {
                     p.stalled.insert(unit.clone(), e.to_string());
                     if !forced {
                         if started {
@@ -1164,10 +1174,11 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
-        if self.installer.is_none() {
+        let installer = self.options.installer.as_deref();
+        if !installer.is_some_and(std::path::Path::is_file) {
             checks.push(Check::warn(
                 "rights",
-                "rolls do not wait for the rights of a version on the hub",
+                "no installer is there, so only an override rolls",
                 "set `installer` in [deploy] of the service, see units/deploy/README.md",
             ));
         }

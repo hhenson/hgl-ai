@@ -1,9 +1,6 @@
 //! The hub has the rights of a version before that is ordered (hgl-ai#4088).
 use super::*;
-use hgl_ai_deploy::{
-    limits::Limits,
-    rights::{Installer, Left},
-};
+use hgl_ai_deploy::{limits::Limits, rights::Left};
 
 const KEPT: &str = "3333333333333333333333333333333333333333";
 const OTHER: &str = "doc.deploy.host.other";
@@ -12,6 +9,8 @@ const OTHER: &str = "doc.deploy.host.other";
 struct Played {
     asked: Mutex<Vec<Value>>,
     says: Mutex<Result<Vec<Left>, &'static str>>,
+    // It has the files of no version.
+    blind: Mutex<bool>,
 }
 impl Played {
     fn says(&self, says: Result<Vec<Left>, &'static str>) {
@@ -23,13 +22,15 @@ impl Played {
 }
 #[async_trait::async_trait]
 impl Installer for Played {
-    async fn give(&self, request: &Value, _: &Limits) -> Result<Vec<Left>> {
+    async fn give(&self, request: &Value, limits: &Limits) -> Result<Given> {
         self.asked.lock().unwrap().push(request.clone());
-        self.says
-            .lock()
-            .unwrap()
-            .clone()
-            .map_err(anyhow::Error::msg)
+        let says = self.says.lock().unwrap().clone();
+        let mut given = Generous.give(request, limits).await?;
+        given.left_out = says.map_err(anyhow::Error::msg)?;
+        if *self.blind.lock().unwrap() {
+            given.read.clear();
+        }
+        Ok(given)
     }
 }
 
@@ -50,6 +51,7 @@ async fn fleet() -> (Fleet, hgl_ai_kit::Running, Arc<Played>) {
     let hub = Arc::new(Played {
         asked: Mutex::default(),
         says: Mutex::new(Ok(vec![])),
+        blind: Mutex::default(),
     });
     let running = Deploy::new(f.opts(), key.keypair())
         .unwrap()
@@ -66,7 +68,7 @@ async fn fleet() -> (Fleet, hgl_ai_kit::Running, Arc<Played>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_hub_is_given_every_version_in_use_once_before_the_first_order() {
+async fn the_hub_is_given_every_version_in_use_before_each_order() {
     let (mut f, running, hub) = fleet().await;
     let text = json!({"contracts/builder/hub.toml":"unit = 'builder'\n",
         "units/builder/unit.toml":files::manifest()});
@@ -84,15 +86,15 @@ async fn the_hub_is_given_every_version_in_use_once_before_the_first_order() {
         "in_use": {"builder": [OLD, MAIN, KEPT]},
         "files": {"builder": {MAIN: text}},
     });
-    assert_eq!(*hub.asked.lock().unwrap(), [request]);
+    assert_eq!(*hub.asked.lock().unwrap(), [request.clone()]);
     f.apply(&p, &Fake::new(false)).await.unwrap();
-    // The same version on the next host needs nothing more.
+    // No answer is kept: a right can have gone since.
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
     f.opts.host = "other".into();
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert!(f.tick().await.flight.is_none());
-    assert_eq!(hub.asked(), 1);
+    assert_eq!(*hub.asked.lock().unwrap(), [request.clone(), request]);
     running.stop().await.unwrap();
 }
 
@@ -107,7 +109,6 @@ async fn a_unit_waits_only_for_a_right_of_its_own_that_the_version_needs() {
         let p = f.tick().await;
         assert!(p.flight.is_none());
         assert!(p.stalled["builder"].contains(way), "{:?}", p.stalled);
-        assert!(!p.rights["builder"].contains(MAIN));
     }
     // The operator's, the hub's own, and one of the version that this one replaces.
     hub.says(Ok(vec![
@@ -117,7 +118,6 @@ async fn a_unit_waits_only_for_a_right_of_its_own_that_the_version_needs() {
     ]));
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().version, MAIN);
-    assert!(p.rights["builder"].contains(MAIN) && !p.rights["builder"].contains(OLD));
     assert_eq!(hub.asked(), 3);
     running.stop().await.unwrap();
 }
@@ -152,5 +152,47 @@ async fn an_override_asks_for_the_rights_and_does_not_wait() {
     // Deploy status still says what the version may lack.
     let why = &p.stalled["builder"];
     assert!(why.contains("the hub is busy"), "{why}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_version_without_files_rolls_only_where_the_host_kept_it() {
+    let (f, running, hub) = fleet().await;
+    *hub.blind.lock().unwrap() = true;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    let why = &p.stalled["builder"];
+    assert!(why.contains("nobody knows its rights"), "{why}");
+    // The hub took nothing from what this host can go back to.
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    doc.value["units"]["builder"]["prior"] = json!(MAIN);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().version, MAIN);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_an_installer_only_an_override_rolls() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    running.stop().await.unwrap();
+    let running = Deploy::new(f.opts(), key.keypair())
+        .unwrap()
+        .start(
+            f.clients["deploy"].clone(),
+            parse_stamp(BOOT).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    f.seed_builder().await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    let why = &p.stalled["builder"];
+    assert!(why.contains("no `installer`"), "{why}");
+    override_builder(&f, MAIN).await.unwrap();
+    assert!(f.tick().await.flight.unwrap().force.is_some());
     running.stop().await.unwrap();
 }

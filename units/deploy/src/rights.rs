@@ -24,10 +24,19 @@ pub struct Left {
     pub by_apply: bool,
 }
 
+/// What an installer did with a request.
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    pub left_out: Vec<Left>,
+    /// The versions whose files it certainly went by. Of another one `left_out` can lack
+    /// rights, as the installer names none without the files.
+    pub read: Set<String>,
+}
+
 #[async_trait::async_trait]
 pub trait Installer: Send + Sync {
     /// `install rights` with this request. Once it returns the hub has what was given.
-    async fn give(&self, request: &Value, limits: &Limits) -> Result<Vec<Left>>;
+    async fn give(&self, request: &Value, limits: &Limits) -> Result<Given>;
 }
 
 /// The staged `hgl-ai-install`, run as this login. It has the hub's administrator key, and
@@ -36,7 +45,7 @@ pub struct Program(pub PathBuf);
 
 #[async_trait::async_trait]
 impl Installer for Program {
-    async fn give(&self, request: &Value, limits: &Limits) -> Result<Vec<Left>> {
+    async fn give(&self, request: &Value, limits: &Limits) -> Result<Given> {
         ensure!(
             self.0.is_absolute(),
             "`installer` of [deploy] is no absolute path"
@@ -54,7 +63,15 @@ impl Installer for Program {
         let out = tokio::task::spawn_blocking(move || sys::run_with_input(&cmd, input))
             .await?
             .context("cannot run `installer` of [deploy]")?;
-        answer(&out)
+        let given = request["files"]
+            .as_object()
+            .into_iter()
+            .flat_map(|f| f.values());
+        let given = given.filter_map(Value::as_object).flat_map(|f| f.keys());
+        Ok(Given {
+            left_out: answer(&out)?,
+            read: given.cloned().collect(),
+        })
     }
 }
 
@@ -90,18 +107,16 @@ fn in_use(p: &Plan, hosts: &Hosts, unit: &str, version: &str) -> Set<String> {
 
 impl Proof<'_> {
     /// Have the hub know the unit's versions in use. An error holds the order: the hub was
-    /// not asked, or it lacks a right of the unit's own that this version needs.
+    /// not asked, it lacks a right of the unit's own that this version needs, or nobody can
+    /// tell. Asked for each order: an answer kept from before could outlive a right.
     pub(crate) async fn give_rights(
         &self,
         installer: &dyn Installer,
-        p: &mut Plan,
+        p: &Plan,
         hosts: &Hosts,
-        unit: &str,
-        version: &str,
+        op: &Operation,
     ) -> Result<()> {
-        if p.rights.get(unit).is_some_and(|had| had.contains(version)) {
-            return Ok(());
-        }
+        let (unit, version) = (op.unit.as_str(), op.version.as_str());
         let versions = in_use(p, hosts, unit, version);
         // Without its files the installer goes by those that it holds, or else takes no
         // right of the unit away.
@@ -112,30 +127,37 @@ impl Proof<'_> {
             }
         }
         let request = json!({"in_use": {unit: versions}, "files": {unit: files}});
-        // A call that is cut off can have changed the hub.
-        p.rights.remove(unit);
-        let mut left = installer
+        let mut given = installer
             .give(&request, &p.limits.values)
             .await
             .map_err(|e| shown(format!("cannot give {unit} its rights on the hub: {e:#}")))?;
         // One of the operator's or of the hub's own settings holds nothing.
-        left.retain(|l| l.unit == unit && l.of == unit);
-        let lacks = |version: &String| left.iter().any(|l| l.version == *version);
-        let whole = versions.iter().filter(|v| !lacks(v)).cloned().collect();
-        p.rights.insert(unit.into(), whole);
-        left.retain(|l| l.version == version);
-        if left.is_empty() {
-            return Ok(());
+        let left = &mut given.left_out;
+        left.retain(|l| l.unit == unit && l.of == unit && l.version == version);
+        if !left.is_empty() {
+            let way = match left.iter().all(|l| l.by_apply) {
+                true => "run install apply",
+                false => "run install apply of an installer that knows them",
+            };
+            let rights: Vec<_> = left.iter().map(|l| l.right.as_str()).collect();
+            return Err(shown(format!(
+                "the hub lacks rights of {unit}, {way}: {}",
+                rights.join(", ")
+            )));
         }
-        let way = match left.iter().all(|l| l.by_apply) {
-            true => "run install apply",
-            false => "run install apply of an installer that knows them",
-        };
-        let rights: Vec<_> = left.iter().map(|l| l.right.as_str()).collect();
-        Err(shown(format!(
-            "the hub lacks rights of {unit}, {way}: {}",
-            rights.join(", ")
-        )))
+        // What this host has or goes back to was named in each call, so nothing of it went.
+        let record = hosts.get(&op.host).and_then(|host| host.units.get(unit));
+        let kept = record.is_some_and(|r| {
+            [&r.installed, &r.prior]
+                .into_iter()
+                .flatten()
+                .any(|v| v == version)
+        });
+        ensure!(
+            kept || given.read.contains(version),
+            "no build record has the files of {unit} {version}, so nobody knows its rights on the hub"
+        );
+        Ok(())
     }
 }
 

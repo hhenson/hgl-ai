@@ -104,10 +104,6 @@ pub struct Plan {
     // holds no roll: its provider can still be to come.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub unprovided: Map<String, Unprovided>,
-    // Unit to its versions that have all their rights on the hub, as the installer said
-    // last. Another version is ordered once it says so of that one. See `give_rights`.
-    #[serde(skip_serializing_if = "Map::is_empty")]
-    pub rights: Map<String, Set<String>>,
     // The newest event taken. An older one can still come: `unskip` gives it
     // at its first place. `places` decides what such an event may change.
     pub seq: u64,

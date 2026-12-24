@@ -132,7 +132,7 @@ async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
-        installer: Some("unused".into()),
+        installer: std::env::current_exe().ok(),
         file: None,
     };
     let ctx = Ctx {
@@ -617,8 +617,7 @@ pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
         installer: None,
         file: f.opts.file.clone(),
     };
-    Deploy::new(opts, key.keypair())
-        .unwrap()
+    deploy(opts, key)
         .start(
             f.clients["deploy"].clone(),
             parse_stamp(BOOT).unwrap(),

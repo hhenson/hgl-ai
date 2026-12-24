@@ -166,6 +166,22 @@ async fn a_package_is_checked_by_the_release_list_of_its_record() {
 }
 
 #[test]
+fn the_installer_is_where_install_stages_it_unless_the_host_file_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let load = |more: &str| {
+        let text =
+            format!("[deploy]\nrepo = 'hgl-ai'\nhost = 'demo'\nhub = ''\ncredential = ''\n{more}");
+        std::fs::write(&file, text).unwrap();
+        Options::load(&file).unwrap().installer
+    };
+    let staged = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/v3/units/install/bin/hgl-ai-install"));
+    assert_eq!(load(""), staged);
+    assert_eq!(load("installer = '/other'\n"), Some("/other".into()));
+}
+
+#[test]
 fn the_copies_are_beside_the_archive_unless_the_host_file_names_them() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("host.toml");
