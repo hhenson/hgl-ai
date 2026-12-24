@@ -36,8 +36,10 @@ case $* in
     fi
     if [ -e "$state/kill-hangs" ]; then read -r _ < "$state/never"; fi ;;
 esac
-# The copy of the helper, or a PowerShell command, does not end.
+# The copy of the helper, a PowerShell command, or the question whether the remote
+# answers, does not end.
 case $* in
+  'exit 0'|true) hangs=answer-hangs ;;
   *hgl-ai-helper-*.part.*) hangs=upload-hangs ;;
   *powershell*) hangs=powershell-hangs ;;
   *) hangs= ;;

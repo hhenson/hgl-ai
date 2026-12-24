@@ -490,7 +490,7 @@ enum Usage {
     Start(SliceRegistration, Option<String>, Duration),
     #[cfg(target_os = "macos")]
     CensusLost(SliceRegistration, String),
-    #[cfg(all(target_os = "macos", test))]
+    #[cfg(all(test, any(target_os = "macos", feature = "integration")))]
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -544,9 +544,6 @@ pub struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
-    /// The launches that a permit was told of.
-    #[cfg(test)]
-    pub(crate) launches: AtomicUsize,
     #[cfg(feature = "integration")]
     pub(crate) blocked: tokio::sync::Notify,
 }
@@ -808,7 +805,7 @@ impl Host {
                         Usage::CensusLost(registration, reason) => {
                             registration.publish_loss(reason)
                         }
-                        #[cfg(all(target_os = "macos", test))]
+                        #[cfg(all(test, any(target_os = "macos", feature = "integration")))]
                         Usage::Flush(done) => done.send(()).unwrap(),
                     }
                 }
@@ -852,8 +849,6 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
-            #[cfg(test)]
-            launches: Default::default(),
             #[cfg(feature = "integration")]
             blocked: Default::default(),
         })
@@ -1399,11 +1394,32 @@ impl Host {
         state.notify();
     }
 
-    #[cfg(all(target_os = "macos", test))]
+    #[cfg(all(test, any(target_os = "macos", feature = "integration")))]
     pub(crate) fn flush_usage(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.usage.send(Usage::Flush(tx)).unwrap();
         rx.recv().unwrap();
+    }
+
+    /// A pool that reads `held` bytes for each step whose launch it knows, and expects no
+    /// growth.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn reading(total: u64, held: u64) -> Arc<Self> {
+        let mut host = Self::new(total, 8, true);
+        let own = Arc::get_mut(&mut host).unwrap();
+        own.rss = Box::new(move |steps| vec![Some(held); steps.len()]);
+        let rules = own.rules.get_mut().unwrap();
+        (rules.growth_percent, rules.largest_percent) = (0, 0);
+        host
+    }
+
+    /// What the running steps are charged, once each launch so far is known.
+    #[cfg(all(test, target_os = "linux", feature = "integration"))]
+    pub(crate) fn charged(&self) -> u64 {
+        self.flush_usage();
+        let mut state = self.state.lock().unwrap();
+        let (_, view, _) = self.free(&mut state, None, monotonic()).unwrap();
+        view.charged
     }
 
     #[cfg(test)]
@@ -2159,8 +2175,6 @@ impl SliceRegistration {
 
     pub fn started(&self, slice: Option<String>) {
         if let Some(host) = self.host.upgrade() {
-            #[cfg(test)]
-            host.launches.fetch_add(1, Ordering::SeqCst);
             let _ = host
                 .usage
                 .send(Usage::Start(self.clone(), slice, monotonic()));

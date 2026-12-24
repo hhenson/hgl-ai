@@ -32,6 +32,43 @@ pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
+
+pub(crate) fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+/// Do `work`, whose command writes a line to the new pipe `path` and then waits: `then`
+/// must let it end, and checks nothing before that. The line, and what `work` gave.
+pub(crate) fn during<T: std::fmt::Debug + Send>(
+    path: &Path,
+    work: impl FnOnce() -> T + Send,
+    then: impl FnOnce(),
+) -> (String, T) {
+    use std::io::{BufRead as _, Write as _};
+    mkfifo(path);
+    // Both ends are open before the work starts. If it ends without its command, also by a
+    // panic, the reader gets its result or the end of the file.
+    let hold = fs::File::options().read(true).write(true).open(path);
+    let hold = hold.unwrap();
+    let events = fs::File::open(path).unwrap();
+    let mut end = fs::File::options().write(true).open(path).unwrap();
+    drop(hold);
+    std::thread::scope(|s| {
+        let work = s.spawn(move || {
+            let done = work();
+            let _ = writeln!(end, "no command: {:.4000}", format!("{done:?}"));
+            done
+        });
+        let mut line = String::new();
+        std::io::BufReader::new(&events)
+            .read_line(&mut line)
+            .unwrap();
+        then();
+        (line.trim_end().to_owned(), work.join().unwrap())
+    })
+}
+
 async fn ask(player: &mut Player, example: &Value) -> Value {
     let (id, _) = player.give(example, false).unwrap();
     player.hub.until(|_| player.reply(&id).is_some()).await;

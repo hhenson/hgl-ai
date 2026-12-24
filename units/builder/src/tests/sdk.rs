@@ -103,15 +103,95 @@ pub fn keys(sdk: &Path) -> BTreeMap<String, String> {
     .into()
 }
 
+/// A checkout in `root`, and the options of its build.
+#[cfg(target_os = "linux")]
+fn job(
+    root: &Path,
+    upstream: &Upstream,
+    admission: Option<crate::driver::BuildAdmission>,
+) -> (crate::exec::Workspace, crate::driver::Options) {
+    let dir = |name: &str| {
+        let dir = root.join("job").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let ws = crate::exec::Workspace {
+        src: dir("src").display().to_string(),
+        build: dir("build").display().to_string(),
+        tmp: dir("tmp").display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let opts = crate::driver::Options {
+        admission,
+        sdk_authority: crate::driver::SdkAuthority::Current,
+        git_urls: upstream.urls.clone(),
+        log_dir: dir("logs"),
+        ..Default::default()
+    };
+    (ws, opts)
+}
+
+/// hgl-ai#3146: the installer reserves 32 GiB, and holds 4 of them here.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
+    use crate::{
+        cap::Method,
+        driver::admission::Host,
+        exec::{Executor, local::Local},
+    };
+    use std::io::Write as _;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let service = root.join("service");
+    let upstream = Upstream::new(&root.join("upstream"), &service);
+    let sdk = root.join("sdk");
+    let local = Local::new(service, keys(&sdk), Default::default());
+    let local = local.recorded_with(Method::Rlimit).unwrap();
+    let pool = Host::reading(64 << 30, 4 << 30);
+    let (ws, opts) = job(&root, &upstream, Some(pool.build()));
+    let (started, release) = (root.join("started"), root.join("release"));
+    super::mkfifo(&release);
+    // Open to the end, so that the installer finds the line when it comes to read it.
+    let both = fs::File::options().read(true).write(true).open(&release);
+    let mut both = both.unwrap();
+    let installer = format!(
+        "$(echo installer > {}; read -r name < {}; echo \"$name\")",
+        started.display(),
+        release.display()
+    );
+    let recipe = format!(
+        "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
+        upstream.release(TAG, &installer)
+    );
+    let recipe = crate::Recipe::parse(&recipe).unwrap();
+    let compiler = Some(upstream.urls["hgl-compiler"].as_str());
+    let cancel = Default::default();
+    let mut charged = 0;
+    let (line, made) = super::during(
+        &started,
+        || local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ()),
+        || {
+            charged = pool.charged();
+            both.write_all(b"first\n").unwrap();
+        },
+    );
+    assert_eq!(line, "installer", "{made:?}");
+    assert_eq!(made.unwrap().unwrap().0, TAG);
+    assert_eq!((charged, pool.charged()), (4 << 30, 0));
+    let name = fs::read_to_string(sdk.join(format!("hgraph-sdk-{TAG}/installer")));
+    assert_eq!(name.unwrap(), "first\n");
+}
+
 /// hgl-ai#3810: cap grants no directory that is absent, and gives a fetch no program of
 /// the account's home.
 #[cfg(target_os = "linux")]
 #[test]
 fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
-    use crate::{
-        driver::{Options, SdkAuthority, admission::Host},
-        exec::{Executor, Workspace, local::Local},
-    };
+    use crate::exec::{Executor, local::Local};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let service = root.join("service");
@@ -121,31 +201,9 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
     let sdk = root.join("sdk");
     fs::create_dir(&sdk).unwrap();
     let local = Local::new(service, keys(&sdk), Default::default());
-    let dir = |name: &str| {
-        let dir = root.join("job").join(name);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    };
-    let ws = Workspace {
-        src: dir("src").display().to_string(),
-        build: dir("build").display().to_string(),
-        tmp: dir("tmp").display().to_string(),
-        job: None,
-        clone: None,
-        base_sha: None,
-        slot: false,
-    };
-    let pool = Host::new(64 << 30, 8, true);
-    let opts = Options {
-        admission: Some(pool.build()),
-        sdk_authority: SdkAuthority::Current,
-        git_urls: upstream.urls.clone(),
-        log_dir: dir("logs"),
-        ..Default::default()
-    };
+    let (ws, opts) = job(&root, &upstream, None);
     // The second release finds the dependencies of the first, whose own run came before.
-    // The pool is told of each run, and so charges what it holds (hgl-ai#3146).
-    for (tag, installer, runs) in [(TAG, "first", 2), ("2.3.4", "second", 3)] {
+    for (tag, installer) in [(TAG, "first"), ("2.3.4", "second")] {
         let recipe = format!(
             "repo='demo'\n{}[[step]]\nname='sdk'\nrun='true'\n",
             upstream.release(tag, installer)
@@ -160,8 +218,6 @@ fn real_cap_lets_the_first_sdk_of_an_empty_folder_make_its_dependencies() {
         });
         let (found, commit) = made.unwrap_or_else(|e| panic!("{e}: {logs:?}")).unwrap();
         assert_eq!(found, tag);
-        let told = pool.launches.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(told, runs, "{tag}");
         assert_eq!(local.hgraph_inventory().unwrap()[tag], commit);
         let read = |path: String| fs::read_to_string(sdk.join(path)).unwrap();
         assert_eq!(

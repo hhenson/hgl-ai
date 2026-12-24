@@ -106,13 +106,16 @@ struct Until<'a> {
     cancel: Option<&'a Cancel>,
     /// When the step that it prepares has used its time.
     deadline: Option<Instant>,
+    /// A test's own word that the time has run out.
+    #[cfg(test)]
+    run_out: Option<&'a AtomicBool>,
 }
 
 impl<'a> Until<'a> {
     fn stop(cancel: &'a Cancel) -> Self {
         Self {
             cancel: Some(cancel),
-            deadline: None,
+            ..Self::default()
         }
     }
 
@@ -121,6 +124,10 @@ impl<'a> Until<'a> {
     }
 
     fn expired(self) -> bool {
+        #[cfg(test)]
+        if self.run_out.is_some_and(|out| out.load(Ordering::SeqCst)) {
+            return true;
+        }
         self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
@@ -597,8 +604,8 @@ fn bootstrap_failure(status: Option<i32>) -> String {
 }
 
 /// Run a program with a timeout, collecting stdout and stderr; `None` status when it
-/// was killed for the timeout, or once `ended`. A PowerShell stdin envelope also has a
-/// startup deadline.
+/// was killed for the timeout, or `ended` came before its end or that of its output. A
+/// PowerShell stdin envelope also has a startup deadline.
 fn run_with_timeout(
     mut cmd: Command,
     stdin: Option<&[u8]>,
@@ -653,13 +660,24 @@ fn run_with_timeout(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // Nobody reads the output of a killed command, and what it started can hold the pipes.
-    let collect = |h: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
-        h.filter(|_| status.is_some())
-            .and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok())
-            .unwrap_or_default()
+    // Nobody reads the output of a killed command. What the program started can hold the
+    // pipes after its end: `ended` ends that wait too.
+    let mut cut = status.is_none();
+    let mut collect = |h: Option<std::sync::mpsc::Receiver<Vec<u8>>>| {
+        let most = Instant::now() + Duration::from_secs(5);
+        while let Some(rx) = h.as_ref().filter(|_| !cut) {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(read) => return read,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < most => {
+                    cut = ended();
+                }
+                Err(_) => break,
+            }
+        }
+        Vec::new()
     };
     let (out, err) = (collect(out), collect(err));
+    let status = status.filter(|_| !cut);
     if out.len() as u64 > output_limit || err.len() as u64 > output_limit {
         return Err(std::io::Error::other("executor output exceeds limit"));
     }
@@ -976,13 +994,18 @@ impl Conn {
     }
 
     fn control(&self, op: &str) -> bool {
+        self.control_until(op, Until::default())
+    }
+
+    fn control_until(&self, op: &str, until: Until<'_>) -> bool {
+        let ended = || until.check().is_err();
         let mut c = Command::new(&self.program);
         c.arg("-o")
             .arg(format!("ControlPath={}", self.socket.display()))
             .args(["-O", op])
             .arg(&self.alias);
         matches!(
-            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false, || false),
+            run_with_timeout(c, None, Duration::from_secs(10), u64::MAX, false, ended),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -992,8 +1015,14 @@ impl Conn {
 
     /// The remote answers a no-op through the master.
     pub fn answers(&self) -> bool {
+        self.answers_until(Until::default())
+    }
+
+    /// Also `false` once `until` ends the question: that says nothing of the remote.
+    fn answers_until(&self, until: Until<'_>) -> bool {
+        let ended = || until.check().is_err();
         matches!(
-            self.run(self.dialect.noop(), None, Duration::from_secs(20), || false),
+            self.run(self.dialect.noop(), None, Duration::from_secs(20), ended),
             Ok(Captured {
                 status: Some(0),
                 ..
@@ -1070,9 +1099,14 @@ impl Conn {
     /// connection if the master changed since (a reconnect may already answer), the owned
     /// master or its control socket is gone, or the remote does not answer now.
     pub fn lost_since(&self, g: u64) -> bool {
+        self.lost_until(g, Until::default())
+    }
+
+    /// Also `true` once `until` ends the question: that says nothing of the connection.
+    fn lost_until(&self, g: u64, until: Until<'_>) -> bool {
         self.generation() != g
-            || (self.owned && (!self.master_alive() || !self.control("check")))
-            || !self.answers()
+            || (self.owned && (!self.master_alive() || !self.control_until("check", until)))
+            || !self.answers_until(until)
     }
 
     fn master_alive(&self) -> bool {
@@ -1643,6 +1677,9 @@ struct StartsState {
     /// Each stays here until it is proven gone.
     pending: Vec<(OwnerMarker, String)>,
     fencing: bool,
+    /// Told `true` at each wait for the turn, under the lock that the wait gives up.
+    #[cfg(test)]
+    waits: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 impl Starts {
@@ -1663,6 +1700,10 @@ impl Starts {
         let mut state = self.lock();
         while state.fencing {
             until.check()?;
+            #[cfg(test)]
+            if let Some(waits) = &state.waits {
+                let _ = waits.send(true);
+            }
             state = match until.deadline {
                 None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
                 Some(_) => {
@@ -2207,7 +2248,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     ) -> Result<Out, HostError> {
         until.check()?;
         let timeout = until.left(timeout);
-        let ended = || until.stopped() || self.expired.load(Ordering::SeqCst);
+        let ended = || until.check().is_err() || self.expired.load(Ordering::SeqCst);
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
@@ -2239,9 +2280,9 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         } = conn
             .run(cmdline, stdin, timeout, ended)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
-        // After a stop the fence below only notes the start.
-        let stopped = status.is_none() && until.stopped();
-        if startup_missing && !stopped {
+        // Once `until` has ended the command, the fence below only notes the start.
+        let over = status.is_none().then(|| until.check().err()).flatten();
+        if startup_missing && over.is_none() {
             return Err(HostError::Failed(self.fence_windows_failure(
                 start,
                 bootstrap_failure(status),
@@ -2255,24 +2296,26 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         {
             self.fence_windows_starts(Some(start), until)?;
         }
-        match status {
-            None if stopped => Err(HostError::Failed("stopped".into())),
+        if let Some(e) = over {
+            return Err(e);
+        }
+        let lost = match status {
             // A command that never ended: the connection, unless the remote answers.
-            None if !conn.answers() => {
-                let why = format!("no answer within {timeout:?}");
-                conn.mark_down(why.clone());
-                self.kick.notify_one();
-                Err(HostError::Unreachable(why))
-            }
+            None => (!conn.answers_until(until)).then(|| format!("no answer within {timeout:?}")),
+            Some(SSH_FAILED) => conn.lost_until(g, until).then(|| last_line(&err)),
+            Some(_) => None,
+        };
+        if let Some(why) = lost {
+            // Not where `until` ended the question.
+            until.check()?;
+            conn.mark_down(why.clone());
+            self.kick.notify_one();
+            return Err(HostError::Unreachable(why));
+        }
+        match status {
             None => Err(HostError::Failed(format!(
                 "a remote command took longer than {timeout:?}"
             ))),
-            Some(SSH_FAILED) if conn.lost_since(g) => {
-                let why = last_line(&err);
-                conn.mark_down(why.clone());
-                self.kick.notify_one();
-                Err(HostError::Unreachable(why))
-            }
             Some(code) => Ok(Out {
                 ok: code == 0,
                 code: Some(code),
@@ -2685,15 +2728,16 @@ impl Executor for Ssh {
             r.error = Some("remote cap needs a POSIX shell".into());
             return r;
         }
-        let payload = self.capped_step(ws, step);
         // The step's own stop and time limit hold from here, also for the copy of the helper.
         let until = Until {
-            cancel: Some(cancel),
             deadline: started.checked_add(step.time),
+            ..Until::stop(cancel)
         };
         if let Err(e) = self.fence_windows_starts(None, until) {
             return not_set_up(e, until);
         }
+        // Cap gets what the setup leaves of the step's time.
+        let payload = || self.capped_step(ws, step, until.left(step.time));
         let mut step_roots = Vec::new();
         let (recorded, cmdline, stdin_bytes) = if self.recorded.is_some() {
             let owner = match self.require_owner() {
@@ -2730,7 +2774,7 @@ impl Executor for Ssh {
                 &nonce,
                 "step",
                 &roots,
-                &payload,
+                &payload(),
                 self.grace_secs(),
             ) {
                 Ok(cmd) => {
@@ -2745,7 +2789,7 @@ impl Executor for Ssh {
         } else {
             match self
                 .dialect
-                .command(&format!("echo \"hgl-ai-pid $$\"\n{payload}"))
+                .command(&format!("echo \"hgl-ai-pid $$\"\n{}", payload()))
             {
                 Ok(c) => (None, c, None),
                 Err(e) => {
@@ -2754,6 +2798,10 @@ impl Executor for Ssh {
                 }
             }
         };
+        // Also where the helper was there already, which asks nothing.
+        if let Err(e) = until.check() {
+            return not_set_up(e, until);
+        }
         let file = match std::fs::File::create(log) {
             Ok(f) => Arc::new(Mutex::new(f)),
             Err(e) => {
@@ -4173,36 +4221,120 @@ mod tests {
         let ssh = windows("ssh".into(), tmp.path());
         let starts = ssh.recorded.as_ref().unwrap().cancelled_starts.clone();
         let _other = starts.turn(Until::default()).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        starts.lock().waits = Some(tell.clone());
         let cancel = Cancel::default();
-        let out = std::thread::scope(|s| {
-            let command = s.spawn(|| ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel));
+        let command = || ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel);
+        let (waited, out) = std::thread::scope(|s| {
+            let command = s.spawn(move || {
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(command));
+                // The first word if it ends without a wait, also by a panic.
+                let _ = tell.send(false);
+                out.unwrap()
+            });
+            let waited = told.recv().unwrap();
+            // The waiter gives the lock up only as it begins to wait.
+            drop(starts.lock());
             cancel.cancel();
-            command.join().unwrap()
+            (waited, command.join().unwrap())
         });
+        assert!(waited, "{out:?}");
         assert_stopped_with_its_fence_pending(&ssh, out);
+    }
+
+    /// The commands that `hangs` names say so in the pipe `started`, and do not end.
+    #[cfg(feature = "integration")]
+    fn hanging(state: &Path, hangs: &str) -> Ssh {
+        std::fs::write(state.join(hangs), "").unwrap();
+        crate::integration::mkfifo(&state.join("never"));
+        let program = Path::new("tests/support/session-ssh");
+        windows(program.canonicalize().unwrap(), state)
     }
 
     #[cfg(feature = "integration")]
     #[test]
     fn a_stop_ends_a_windows_fence_that_does_not_answer() {
         let tmp = tempfile::tempdir().unwrap();
-        let program = Path::new("tests/support/session-ssh");
-        let ssh = windows(program.canonicalize().unwrap(), tmp.path());
-        std::fs::write(tmp.path().join("powershell-hangs"), "").unwrap();
-        for name in ["started", "never"] {
-            let made = Command::new("mkfifo").arg(tmp.path().join(name)).status();
-            assert!(made.unwrap().success());
-        }
+        let ssh = hanging(tmp.path(), "powershell-hangs");
         let cancel = Cancel::default();
-        let out = std::thread::scope(|s| {
-            let command = s.spawn(|| ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel));
-            // It opens once the fence is asked for.
-            let started = std::fs::read_to_string(tmp.path().join("started")).unwrap();
-            cancel.cancel();
-            assert!(started.starts_with("powershell-hangs "), "{started}");
-            command.join().unwrap()
-        });
+        let (started, out) = crate::integration::during(
+            &tmp.path().join("started"),
+            || ssh.exec_until("git", &[], "exit 0", GIT_TIMEOUT, &cancel),
+            || cancel.cancel(),
+        );
+        assert!(started.starts_with("powershell-hangs "), "{started}");
         assert_stopped_with_its_fence_pending(&ssh, out);
+    }
+
+    /// The step's time runs out in a command of its setup: that is no word on the remote.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn the_end_of_a_steps_time_ends_a_setup_command_and_names_the_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = hanging(tmp.path(), "powershell-hangs");
+        let generation = ssh.conn().generation();
+        let run_out = AtomicBool::new(false);
+        let until = Until {
+            run_out: Some(&run_out),
+            ..Until::default()
+        };
+        let (started, out) = crate::integration::during(
+            &tmp.path().join("started"),
+            || ssh.exec_raw("powershell", None, GIT_TIMEOUT, None, until),
+            || run_out.store(true, Ordering::SeqCst),
+        );
+        assert!(started.starts_with("powershell-hangs "), "{started}");
+        let run = not_set_up(out.unwrap_err(), until);
+        assert!(run.limit == Some("time") && !run.unreachable, "{run:?}");
+        assert_eq!(ssh.conn().generation(), generation);
+    }
+
+    /// ssh failed, and the question whether the remote still answers hangs.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_stop_ends_the_question_whether_the_remote_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh = hanging(tmp.path(), "answer-hangs");
+        let generation = ssh.conn().generation();
+        let cancel = Cancel::default();
+        let until = Until::stop(&cancel);
+        let (started, out) = crate::integration::during(
+            &tmp.path().join("started"),
+            || ssh.exec_raw("exit 255", None, GIT_TIMEOUT, None, until),
+            || cancel.cancel(),
+        );
+        assert!(started.starts_with("answer-hangs "), "{started}");
+        assert!(
+            matches!(&out, Err(HostError::Failed(why)) if why == "stopped"),
+            "{out:?}"
+        );
+        assert_eq!(ssh.conn().generation(), generation);
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_stop_ends_the_wait_for_output_that_a_descendant_holds_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["gone", "never"] {
+            crate::integration::mkfifo(&tmp.path().join(name));
+        }
+        // The program alone writes to `gone`, so `cat` ends when it does.
+        let script = "sh -c 'cat gone; echo $$ > started; read -r _ < never' & exec 3> gone";
+        let mut program = Command::new("sh");
+        program.args(["-c", script]).current_dir(tmp.path());
+        let stop = AtomicBool::new(false);
+        let (holder, status) = crate::integration::during(
+            &tmp.path().join("started"),
+            || {
+                let ended = || stop.load(Ordering::SeqCst);
+                let run = run_with_timeout(program, None, GIT_TIMEOUT, 4096, false, ended);
+                run.unwrap().status
+            },
+            || stop.store(true, Ordering::SeqCst),
+        );
+        let killed = Command::new("kill").args(["-KILL", &holder]).status();
+        assert!(killed.unwrap().success(), "{holder}");
+        assert_eq!(status, None);
     }
 
     /// BUILD-19: every mutating remote operation (`mkdirs`, `remove`, `git`) runs through
@@ -4210,7 +4342,7 @@ mod tests {
     #[test]
     fn every_mutating_remote_operation_uses_the_recorded_launcher() {
         let src = include_str!("ssh.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let prod = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
         for forbidden in [
             "self.exec(&self.dialect.mkdirs(",
             "self.exec(&self.dialect.remove(",

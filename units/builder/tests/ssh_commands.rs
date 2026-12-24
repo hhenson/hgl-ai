@@ -391,6 +391,10 @@ fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
     // The connection still serves.
     remote.unset("upload-hangs");
     ssh.take_over(&Cancel::default()).unwrap();
+    // The helper is there now, so the setup asks nothing: the step does not start either.
+    let run = ssh.run_step(&remote.workspace(), &step, &log, &Cancel::default());
+    assert_eq!((run.limit, run.stopped), (Some("time"), false), "{run:?}");
+    assert!(run.launched.is_none() && run.error.is_none());
     let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
     assert!(run.stopped && run.launched.is_some() && !runs(&nonce));
 }
