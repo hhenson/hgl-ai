@@ -1186,6 +1186,36 @@ fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
     f.err(&["make"], make(), "removed");
 }
 
+/// The answer of a removal was lost: asked again, tree says what the removal answered.
+#[test]
+fn a_salvage_asked_again_gives_the_receipt_of_the_removal() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(saved["salvage"].is_string(), "{saved}");
+    let (code, again) = f.call(&["remove", KEY, "--salvage"], Value::Null);
+    assert_eq!((code, &again["code"]), (1, &json!("gone")));
+    assert_eq!(again["removed"], saved);
+    // Only the way out is told where the work is.
+    let (_, plain) = f.call(&["remove", KEY], Value::Null);
+    assert_eq!(plain["code"], "gone");
+    assert!(plain.get("removed").is_none(), "{plain}");
+}
+
+/// A removal by the way out finds no place: it leaves no mark, which would refuse the
+/// task's trees from then on.
+#[test]
+fn a_salvage_of_a_place_that_never_was_changes_nothing() {
+    let f = Fixture::new();
+    let (code, gone) = f.call(&["remove", KEY, "--salvage"], Value::Null);
+    assert_eq!((code, &gone["code"]), (1, &json!("gone")));
+    assert_eq!(gone.get("removed"), Some(&Value::Null));
+    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    f.ok(&["make"], make());
+}
+
 #[test]
 fn removal_after_rename_keeps_the_mark_and_retries_cleanup() {
     let f = Fixture::new();

@@ -92,16 +92,17 @@ impl Command for Tree {
             Err(e) => {
                 let code = match &e {
                     TreeError::Refused(c, _) => *c,
+                    TreeError::Gone { .. } => "gone",
                     TreeError::BranchBlocked(_) => "not-clean",
                     TreeError::Invalid(_) => "bad-request",
                     _ => "tree",
                 };
                 let message = single_line(&e.to_string(), 1024);
-                Err(WithValue::new(
-                    anyhow::anyhow!("{message}"),
-                    json!({"code":code,"error":message}),
-                )
-                .into())
+                let mut value = json!({"code":code,"error":message});
+                if let TreeError::Gone { removed, .. } = e {
+                    value["removed"] = removed;
+                }
+                Err(WithValue::new(anyhow::anyhow!("{message}"), value).into())
             }
         }
     }

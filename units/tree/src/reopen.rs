@@ -26,7 +26,7 @@ pub(crate) struct Life {
     pub opened: Vec<Value>,
 }
 
-fn read(path: &Path) -> Result<Option<Value>> {
+pub(crate) fn read(path: &Path) -> Result<Option<Value>> {
     match read_regular(path) {
         Ok(text) => serde_json::from_str(&text)
             .map(Some)
