@@ -21,7 +21,9 @@ struct Following {
     /// The document that is applied. The hub's revisions start again when it is built anew,
     /// so they only compare within one watch.
     taken: Option<Doc>,
-    /// Whether the watch has come as far as that.
+    /// When the hub made the bucket that is watched.
+    bucket: Option<hgl_ai_kit::Time>,
+    /// Whether the watch has come as far as the document taken.
     reached: bool,
     /// A change that the watch gave, until it is known whether it counts.
     held: Option<Doc>,
@@ -71,6 +73,7 @@ impl Following {
             unknown: Vec::new(),
             written: None,
             taken: None,
+            bucket: None,
             reached: false,
             held: None,
             unsure: false,
@@ -92,12 +95,19 @@ impl Following {
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Revisions> {
+        // Not needed to begin. Without it a change held does not outlast this watch.
+        let bucket = h.stream_state(RULES).await.ok().map(|s| s.created);
         let changes = h.doc_watch(RULES).await;
         let now = h.doc_get(RULES).await?;
+        // Read after the document: then that is of the same bucket as the change held.
+        let same = match self.bucket {
+            Some(made) if self.held.is_some() => h.stream_state(RULES).await?.created == made,
+            _ => false,
+        };
         self.take(h, now.as_ref()).await?;
         // What the former watch gave last still counts before a bad set. Whether it was
         // deleted in between, that watch can no longer tell.
-        let held = self.held.take().filter(|d| !d.is_deleted());
+        let held = self.held.take().filter(|d| same && !d.is_deleted());
         if let (Some(held), Some(now)) = (held, &now)
             && !self.refused.is_null()
             && now.revision > held.revision
@@ -106,6 +116,7 @@ impl Following {
             self.take(h, Some(now)).await?;
         }
         (self.taken, self.reached, self.unsure) = (now, false, false);
+        self.bucket = bucket;
         changes.map_err(Into::into)
     }
 
@@ -163,8 +174,10 @@ impl Following {
                 self.reached |= at == Some(doc.revision);
                 return Ok(());
             }
-            // The one held was not deleted, so a good set before a bad one is the last good.
-            if let Some(held) = self.held.take() {
+            // A value held was not deleted, so a good set before a bad one is the last good.
+            // A deletion held is dropped: the hub may have dropped the document taken before
+            // the watch came to it, and the figures must not change for a moment.
+            if let Some(held) = self.held.take().filter(|d| !d.is_deleted()) {
                 self.count(h, held).await?;
             }
         }
@@ -571,7 +584,7 @@ mod tests {
     /// hub's times need not tell them apart, and it no longer keeps the value taken.
     #[tokio::test(start_paused = true)]
     async fn a_deletion_older_than_the_value_taken_changes_nothing() {
-        for apart in [0, 1] {
+        for (apart, dropped) in [(0, false), (1, false), (0, true), (1, true)] {
             let site = Site::new();
             site.set(json!({"step_min_jobs":{"test-a":4}})).await;
             let w = site.start();
@@ -587,6 +600,13 @@ mod tests {
             let mut following = Following::new(w.lane.clone());
             // The older watch goes on in place of its own.
             drop(following.open(h).await.unwrap());
+            // With too many later writes the watch does not come to the value taken.
+            let at = following.taken.as_ref().unwrap().revision;
+            let given = move |d: &hgl_ai_kit::hub::Result<Doc>| {
+                let is_it = d.as_ref().is_ok_and(|d| d.revision == at);
+                futures::future::ready(!(dropped && is_it))
+            };
+            let changes = changes.filter(given).boxed();
             let mut rows = h.doc_watch(ROW).await.unwrap();
             assert_eq!(*min_jobs(&rows.next().await.unwrap().unwrap().value), 5);
             for _ in 0..5 {
@@ -741,6 +761,47 @@ mod tests {
             assert_eq!(row["in_force"]["rules_revision"], good);
             w.shutdown().await;
         }
+    }
+
+    /// The revisions of a bucket that was made again say nothing of a set of the former one.
+    #[tokio::test(start_paused = true)]
+    async fn a_set_that_is_held_does_not_outlast_its_bucket() {
+        let mut site = Site::new();
+        let w = site.start();
+        let cut = crate::cut::Cut::new(site.h.clone());
+        let mut following = Following::new(w.lane.clone());
+        let watch = following.open(cut.as_ref()).await.unwrap();
+        let mut rows = site.h.doc_watch(ROW).await.unwrap();
+        cut.fail_next_read(RULES);
+        site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+        let run = following.run(cut.clone(), Ok(watch));
+        tokio::pin!(run);
+        tokio::select! {
+            () = &mut run => unreachable!("it runs on"),
+            _ = site.waits.recv() => {}
+        }
+        site.memory.remake_stream("KV_doc_rules");
+        let bad = json!({"step_peak_margin_percent":{"test-a":1001}});
+        site.set(bad.clone()).await;
+        let newest = site.set(bad).await;
+        loop {
+            let row = tokio::select! {
+                () = &mut run => unreachable!("it runs on"),
+                wait = site.waits.recv() => {
+                    site.clock.advance(wait.unwrap());
+                    continue;
+                }
+                row = rows.next() => row.unwrap().unwrap().value,
+            };
+            assert_ne!(*min_jobs(&row), 4, "{row}");
+            if *min_jobs(&row) == 6 {
+                break;
+            }
+            if row["refused"]["rules_revision"] == newest {
+                site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+            }
+        }
+        w.shutdown().await;
     }
 
     /// Otherwise a run that looks again each minute goes on so to the end of that minute.

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    Seat, SendReceipt, Time, hub::Result,
+    Seat, SendReceipt, StreamState, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{
@@ -255,6 +255,9 @@ impl Hub for Cut {
             return Ok(None);
         }
         self.hub.doc_get_at(name, revision).await
+    }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
         if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
