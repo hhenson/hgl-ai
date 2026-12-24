@@ -547,10 +547,20 @@ have none, and the builder does not add it to them.
 
 ## Compiler cache
 
-Rust steps have no compiler cache. Run no sccache server for them: it would
-start the compiler that a step names outside the step sandbox and its limits
-(#3101). The builder ignores a former `sccache` setting and passes no
-`RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to a step.
+Rust steps have no compiler cache. The builder ignores a former `sccache`
+setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
+a step.
+
+Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
+reach, run no server that starts programs for a client it does not
+authenticate. An sccache server is the example: it starts the compiler that a
+step names, outside the step's sandbox, grants and limits. The rule holds for
+every transport: a Unix socket, a TCP port on loopback (sccache's default is
+4226) or a TCP port on another address. The sandbox does not stop a step from
+reaching such a server over TCP.
+
+A server that the step starts itself is fine: it runs inside the step's sandbox
+and limits.
 
 ## Commands
 
