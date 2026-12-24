@@ -969,10 +969,13 @@ impl Handling<'_> {
         }
         let due = reviews && !sent && self.still_due(hub, j, rev).await?;
         let done = if due {
+            if self.held_now(hub, j, rev, at).await? {
+                return Ok(true);
+            }
             self.send_landed(hub, j, rev, true).await?
         } else {
             let mut plan = Box::pin(self.plan_landed(hub, j)).await?;
-            if plan.pick.as_ref().is_ok_and(|(_, bind)| *bind) && !j.fresh() {
+            if plan.pick.is_ok() && !j.fresh() {
                 // The owner can have been asked since, too.
                 self.reading.end();
                 self.see_held(hub, j, rev, at).await?;

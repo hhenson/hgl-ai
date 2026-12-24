@@ -4,7 +4,8 @@ use std::sync::Mutex;
 
 pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 
-/// What this unit reads (a name and null) or has written (with its value).
+/// What this unit reads (a name, or a prefix, and null) or has written (with its
+/// value).
 pub(crate) type Call = fn(&str, &Value) -> bool;
 
 pub(super) struct Altered {
@@ -12,7 +13,7 @@ pub(super) struct Altered {
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
     pub race: Mutex<Option<Event>>,
-    // This happens once, before the first such read or after such a write.
+    // This happens once, before the first such read or after such a list or write.
     pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
@@ -305,6 +306,8 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
         self.call("doc_keys", prefix);
-        self.hub.doc_keys(prefix).await
+        let keys = self.hub.doc_keys(prefix).await?;
+        self.meet(prefix, &Value::Null).await;
+        Ok(keys)
     }
 }

@@ -153,6 +153,9 @@ struct Journal {
     loaded: u64,
     #[serde(skip)]
     judged: Option<u64>,
+    /// The same of the reading that says whether a question holds the task.
+    #[serde(skip)]
+    held_by: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -537,6 +540,7 @@ impl Journal {
                         reading: Reading::default(),
                         loaded: 0,
                         judged: None,
+                        held_by: None,
                     },
                     None,
                 )
@@ -571,12 +575,22 @@ impl Journal {
         }
     }
 
-    /// Whether the places that this step goes by, if any, were read after its
-    /// journal, and nothing has ended that reading. Only then can a pick be saved,
-    /// since the save shows that the pool has not moved in between.
+    /// Whether what this step goes by was read after its journal. Only then can
+    /// new work go out: a note that starts a turn is never taken back (#4854). The
+    /// places are also of the reading in hand, since what ended it can have moved
+    /// them, and the save of a pick shows that the pool has not moved since.
     fn fresh(&self) -> bool {
-        self.judged
-            .is_none_or(|began| began > self.loaded && began == self.reading.began())
+        self.held_fresh()
+            && self
+                .judged
+                .is_none_or(|began| began > self.loaded && began == self.reading.began())
+    }
+
+    /// Whether the questions that can hold the task were read after its journal.
+    /// The reading can have ended since: a new try that gets no answer ends it each
+    /// time, and the task would be judged again for ever.
+    fn held_fresh(&self) -> bool {
+        self.held_by.is_none_or(|began| began > self.loaded)
     }
 
     /// Hold the place of a pick until the bridge shows its bind.

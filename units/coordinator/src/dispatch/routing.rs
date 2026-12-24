@@ -300,6 +300,10 @@ impl Intent {
             base: None,
         }
     }
+    /// Whether its note starts a turn. A refusal and a park start none.
+    fn starts(&self) -> bool {
+        !matches!(self.action.as_str(), "escalate" | "park")
+    }
     /// As it was planned, before the author's words were read for it.
     fn planned(&self) -> Self {
         Self {
@@ -770,10 +774,27 @@ impl Handling<'_> {
     ) -> Result<()> {
         let told = j.row.questions.clone();
         j.row.held = Box::pin(self.hold(hub, &mut j.row, trigger, false)).await?;
+        j.held_by = Some(self.reading.began());
         if j.row.questions != told {
             *rev = j.save(hub, Some(*rev)).await?;
         }
         Ok(())
+    }
+
+    /// The same, for a step whose next write is new work: an older reading does not
+    /// say that nothing holds the task.
+    pub(super) async fn held_now(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<bool> {
+        if !j.row.held && !j.held_fresh() {
+            self.reading.end();
+            self.see_held(hub, j, rev, trigger).await?;
+        }
+        Ok(j.row.held)
     }
 
     /// Gives when to try the land ask again, if it waits for the lander, or that
@@ -829,10 +850,10 @@ impl Handling<'_> {
         }
         self.settle(hub, &mut j, &mut rev).await?;
         Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
-        self.hand_back(hub, &mut j, &mut rev).await?;
+        self.hand_back(hub, &mut j, &mut rev, trigger).await?;
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
-        Box::pin(self.tell_unbuilt(hub, &mut j, &mut rev)).await?;
+        Box::pin(self.tell_unbuilt(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         if self.landing.followed(&task.repo) {
             // What went out is settled above. Nothing new does, and nothing
@@ -954,6 +975,9 @@ impl Handling<'_> {
             let at = (sendback.is_none() && !held).then_some(trigger);
             let by = (&rules, rules_doc.revision);
             let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
+            let ControlFlow::Break(read) = read else {
+                return Ok(ControlFlow::Continue(()));
+            };
             let read = read.as_ref();
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
@@ -1202,18 +1226,6 @@ impl Handling<'_> {
             }
             allowance::set(hub, task, j.row.waits_for_usage()).await?;
         }
-        // A pick by an old reading is made again. Nothing of it is saved, and the
-        // journal is loaded before the next reading begins.
-        let binds = |i: &Intent| {
-            i.reviewer.as_ref().is_some_and(|(w, b)| {
-                snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
-            })
-        };
-        let picks = [&signoff, &sendback, &review];
-        if !j.fresh() && picks.into_iter().flatten().any(binds) {
-            self.reading.end();
-            return Ok(ControlFlow::Continue(()));
-        }
         let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
             change: c,
             evidence,
@@ -1301,6 +1313,13 @@ impl Handling<'_> {
             {
                 continue;
             }
+            // By an old reading it is judged again. Nothing of it is saved, and the
+            // journal is loaded before the next reading begins.
+            let starts = want.as_ref().is_some_and(Intent::starts);
+            if starts && !j.fresh() {
+                self.reading.end();
+                return Ok(ControlFlow::Continue(()));
+            }
             if reviewing && !same {
                 j.row.routing.waiting = None;
                 j.row.routing.blocked = None;
@@ -1352,7 +1371,8 @@ impl Handling<'_> {
                         bail!("binding settled during routing");
                     }
                     // The void was waited for. The next round finds it settled.
-                    if !j.fresh() && want.as_ref().is_some_and(binds) {
+                    if starts && !j.fresh() {
+                        self.reading.end();
                         return Ok(ControlFlow::Continue(()));
                     }
                 }

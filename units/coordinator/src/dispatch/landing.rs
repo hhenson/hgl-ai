@@ -838,6 +838,10 @@ impl Handling<'_> {
             return Box::pin(self.unrun(hub, j, land, rev, ask)).await;
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
+            if !j.fresh() {
+                self.reading.end();
+                return Ok(Asked::Changed);
+            }
             // An unpublished step can stand under the new rules.
             if land.revision != ask.rules {
                 land.revision = ask.rules;
@@ -865,6 +869,10 @@ impl Handling<'_> {
         }
         if let Some(at) = crate::again::quiet(&crate::again::LAND, hub).await? {
             return Ok(Asked::Later(Later::Held(at)));
+        }
+        if !j.fresh() {
+            self.reading.end();
+            return Ok(Asked::Changed);
         }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
         unchanged(hub, ask.rules, rev).await?;

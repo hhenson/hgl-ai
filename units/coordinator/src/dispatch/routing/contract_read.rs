@@ -273,7 +273,8 @@ impl Handling<'_> {
 
     /// Ask the designer once for this visit of a contract change, and say how
     /// that stands. None for any other change. Without a trigger nothing new
-    /// goes out.
+    /// goes out. It goes on if the task has to be judged again first, by a new
+    /// reading.
     pub(super) async fn contract_read(
         &self,
         hub: &dyn Hub,
@@ -282,21 +283,25 @@ impl Handling<'_> {
         c: &Candidate,
         (rules, at): (&Rules, Revision),
         trigger: Option<u64>,
-    ) -> Result<Option<Gate>> {
+    ) -> Result<ControlFlow<Option<Gate>>> {
         if !c.area.contracts {
-            return Ok(None);
+            return Ok(ControlFlow::Break(None));
         }
         let to = match reader(&j.row, rules) {
             Ok(to) => to,
-            Err(why) => return Ok(Some(Gate::Refused(why))),
+            Err(why) => return Ok(ControlFlow::Break(Some(Gate::Refused(why)))),
         };
         let old = j.row.routing.read.as_ref().map(|r| &r.order);
         let stands =
             old.is_some_and(|o| o.intent.recipient.as_ref() == Some(&to) && j.row.visits(o));
         if !stands || old.is_some_and(|o| !o.sent) {
             let Some(trigger) = trigger else {
-                return Ok(Some(Gate::Waits));
+                return Ok(ControlFlow::Break(Some(Gate::Waits)));
             };
+            if !j.held_fresh() {
+                self.reading.end();
+                return Ok(ControlFlow::Continue(()));
+            }
             // The note of an order that is not sent is not out: `settle_read`
             // has just looked. Keep its ID, and name the rules in force.
             let order = match old.filter(|_| stands) {
@@ -330,7 +335,7 @@ impl Handling<'_> {
         if read.through != before {
             *rev = j.save(hub, Some(*rev)).await?;
         }
-        Ok(Some(gate))
+        Ok(ControlFlow::Break(Some(gate)))
     }
 }
 

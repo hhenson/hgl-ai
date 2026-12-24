@@ -37,7 +37,7 @@ pub(super) async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
 }
 
 /// A reading from after the turn shows room on this account.
-async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
+pub(super) async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
     let (key, _) = reading(ctx, login).await;
     revise(p, "usage", &key, |r| {
         r["observed_at"] = json!(LATER);
@@ -80,7 +80,7 @@ fn review_ran_out(p: &Player, ask: &Message) -> Message {
 
 /// A change that lands on one clean receipt, under review on codex-b. With
 /// `next`, codex-c has the same model.
-async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_route(14, true, false).await;
     if next {
         another_reviewer(&p, &ctx).await;
@@ -295,14 +295,19 @@ async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
 /// An implementor at work on claude-a. The mix offers these accounts.
 pub(super) async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = coding().await;
-    revise(&p, "rules", "doc.rules.rules", |r| {
+    offered(&p, accounts).await;
+    (p, unit, ctx)
+}
+
+/// The mix offers these accounts to an implementor.
+pub(super) async fn offered(p: &Player, accounts: &[&str]) {
+    revise(p, "rules", "doc.rules.rules", |r| {
         r["dispatch_hold"]["holds"] = json!([]);
         let offer = json!({"model":"model-a","accounts":accounts});
         let row = json!({"role":"impl","class":"complex","models":[offer]});
         r["mix"].as_array_mut().unwrap().push(row);
     })
     .await;
-    (p, unit, ctx)
 }
 
 pub(super) fn author_ran_out(p: &Player) -> Message {

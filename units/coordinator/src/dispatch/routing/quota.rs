@@ -295,6 +295,9 @@ impl Handling<'_> {
         // turn or commit was not the account's fault, and binds no other.
         let direct = spent.request.again.is_some() || spent.request.refused;
         if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
+            if !j.fresh() {
+                return self.fail_over_anew(hub, j, rev, trigger).await;
+            }
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
             self.repeated(hub, &mut j.row, seq).await?;
@@ -316,12 +319,7 @@ impl Handling<'_> {
         // Also for a pick: the bridge can refuse its bind.
         spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
         match pool.recommend(&worker, class, Request::Failover, None) {
-            Ok(_) if !j.fresh() => {
-                // The owner can have been asked since, too.
-                self.reading.end();
-                self.see_held(hub, j, rev, trigger).await?;
-                Box::pin(self.fail_over(hub, j, rev, trigger)).await
-            }
+            Ok(_) if !j.fresh() => self.fail_over_anew(hub, j, rev, trigger).await,
             Ok(pick) => {
                 j.reserve(&worker, &pick.binding)?;
                 j.row.pending = Some(Step {
@@ -353,6 +351,19 @@ impl Handling<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// The same by a new reading. The owner can have been asked since, too.
+    async fn fail_over_anew(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        self.reading.end();
+        self.see_held(hub, j, rev, trigger).await?;
+        Box::pin(self.fail_over(hub, j, rev, trigger)).await
     }
 
     /// The bind, its decision, then the note. A refusal leaves the request for

@@ -119,18 +119,21 @@ that names it. A question that nothing will answer is closed with
 A message reads the seats, state's tasks and pull requests, the issues' texts, the
 questions and the accounts' readings once for all the tasks that it judges, each at its
 first use (#4854, `src/dispatch/reading.rs`). The rules, the pool and what else must be
-newest are read from the hub each time. Two rules keep a pick from an old reading:
+newest are read from the hub each time. Two rules keep new work from an old reading:
 
 - The reading ends, and the next use reads anew: where the pool is at a revision that
   this message did not save, after each request to a bridge or the lander, answered or
   not, and where a seat's document is seen to differ.
-- A place is given only by a reading that began after the task's journal was loaded, and
-  that has not ended since. Else the task is judged again before anything is saved. A
-  refusal stands.
+- New work goes out only by a reading that began after the task's journal was loaded,
+  whether or not it takes a place: a note that starts a turn, an ask to the lander, a new
+  try of a build or a test run. By an older one the task is judged again before anything is
+  saved or sent, and the second result counts. A place is also given only while its reading
+  has not ended. A refusal, a park, a word to the controller and a request that is out
+  stand.
 
-So a message that gives no place reads each prefix once, and each place given adds at most
-two readings, however many tasks wait. A question to the owner that opens between the last
-reading and the bind request can still be missed.
+So a message that sends no new work reads each prefix once, and each piece of new work
+adds at most two readings, however many tasks wait or have a request out. A question to
+the owner that opens between the last reading and the send can still be missed.
 
 The tasks' rows stay in memory between messages. They are good for one revision of
 `doc.coordinator.pool`, which each save moves on. If the pool is at another revision,

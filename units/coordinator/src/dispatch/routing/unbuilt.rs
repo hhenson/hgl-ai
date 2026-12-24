@@ -192,6 +192,7 @@ impl Handling<'_> {
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
+        trigger: u64,
     ) -> Result<()> {
         if j.row.work.ended || j.row.closing.replay.is_some() {
             return Ok(());
@@ -236,6 +237,9 @@ impl Handling<'_> {
             if assigns || !holds_notes(&doc) {
                 return Ok(());
             }
+        }
+        if self.held_now(hub, j, rev, trigger).await? {
+            return Ok(());
         }
         let note = unbuilt.note(&j.row.task);
         self.notes.send(hub, &worker.seat(), note).await?;

@@ -4,13 +4,13 @@
 //! itself.
 //!
 //! A refusal by an old reading does no harm, since what changed since comes with a
-//! message of its own. Nothing takes an assignment back, so:
+//! message of its own. Nothing takes new work back, so:
 //!
 //! - A reading ends, and the next use reads anew, where the pool moved by another
 //!   hand, after each request that waits for an answer, and where a seat's
 //!   document is seen to differ.
-//! - A pick is saved only by a reading that began after its journal was loaded.
-//!   Else the task is judged again.
+//! - New work goes out only by a reading that began after its task's journal was
+//!   loaded, whether or not it takes a place. Else the task is judged again.
 use super::*;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
