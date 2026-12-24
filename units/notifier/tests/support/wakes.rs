@@ -4,9 +4,9 @@ use super::*;
 use hgl_ai_kit::{Message, hub::nats::MAX_MESSAGE_BYTES};
 use hgl_ai_notifier::{schema, wake};
 
-const BACK: &str = "evt.deploy.rolled_back";
+pub(super) const BACK: &str = "evt.deploy.rolled_back";
 
-fn notes_of(bus: &MemoryHub) -> Vec<Message> {
+pub(super) fn notes_of(bus: &MemoryHub) -> Vec<Message> {
     let stored = bus.stored().into_iter();
     let notes = stored.filter(|s| s.subject.starts_with("note."));
     notes.map(|s| s.decode().unwrap()).collect()
@@ -14,7 +14,7 @@ fn notes_of(bus: &MemoryHub) -> Vec<Message> {
 
 impl Fleet {
     /// The rules get a deputy and these `wakes`.
-    async fn waking(rows: Value, gather: u64) -> Self {
+    pub(super) async fn waking(rows: Value, gather: u64) -> Self {
         let fleet = Fleet::new(&[]).await;
         fleet.bus.grant("notifier", "note.>");
         fleet
@@ -25,7 +25,7 @@ impl Fleet {
         fleet
     }
 
-    async fn rule(&self, section: &str, value: Value) {
+    pub(super) async fn rule(&self, section: &str, value: Value) {
         let rules = self.bus.connect("rules");
         let mut now = rules.doc_get(RULES).await.unwrap().unwrap();
         now.value[section] = value;
@@ -33,7 +33,7 @@ impl Fleet {
         written.unwrap();
     }
 
-    async fn rolled_back(&self, id: &str, unit: &str) {
+    pub(super) async fn rolled_back(&self, id: &str, unit: &str) {
         self.rolled_back_on("host-a", id, unit).await;
     }
 
@@ -47,13 +47,13 @@ impl Fleet {
     }
 
     /// The notes, once there are `n`.
-    async fn noted(&self, n: usize) -> Vec<Message> {
+    pub(super) async fn noted(&self, n: usize) -> Vec<Message> {
         self.bus.until(|bus| notes_of(bus).len() >= n).await;
         notes_of(&self.bus)
     }
 
     /// The document `name`, once `ready` holds of it.
-    async fn once(&self, name: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    pub(super) async fn once(&self, name: &str, ready: impl Fn(&Value) -> bool) -> Value {
         use futures::StreamExt;
         let mut writes = self.notifier().doc_watch(name).await.unwrap();
         loop {
@@ -65,7 +65,7 @@ impl Fleet {
     }
 
     /// The wakes, events and notes of the only row on `day`, once `notes` are recorded.
-    async fn counted(&self, day: &str, notes: u64) -> [u64; 3] {
+    pub(super) async fn counted(&self, day: &str, notes: u64) -> [u64; 3] {
         let ready = |v: &Value| v["days"][day][0]["notes"] == notes;
         let record = self.once(wake::RECORD, ready).await;
         ["wakes", "events", "notes"].map(|n| record["days"][day][0][n].as_u64().unwrap())
@@ -510,9 +510,9 @@ async fn what_the_deputy_sends_does_not_wake_it() {
     assert_eq!(fleet.counted("20261218", 1).await, [1, 1, 1]);
 }
 
-/// What this version does not carry out it counts, says so, and holds nothing back.
+/// What cannot wake the deputy is counted, health says why, and nothing is held back.
 #[tokio::test]
-async fn without_a_deputy_or_at_the_stage_instead_the_owner_has_the_event_as_ever() {
+async fn without_a_deputy_or_with_a_bad_row_the_owner_has_the_event_as_ever() {
     for (row, why) in [
         (
             json!({ "event": BACK, "stage": "beside", "per_day": 10 }),
@@ -520,12 +520,12 @@ async fn without_a_deputy_or_at_the_stage_instead_the_owner_has_the_event_as_eve
         ),
         (
             json!({ "event": BACK, "stage": "instead", "minutes": 10, "per_day": 10 }),
-            "evt.deploy.rolled_back (instead) is only counted by this version",
+            "the rules have no deputy, so no note is sent",
         ),
         (json!({ "event": BACK }), "the rules' wakes: "),
     ] {
         let mut fleet = Fleet::waking(json!([row]), 0).await;
-        if row["stage"] == "beside" {
+        if row.get("stage").is_some() {
             let rules = fleet.bus.connect("rules");
             let mut now = rules.doc_get(RULES).await.unwrap().unwrap();
             now.value.as_object_mut().unwrap().remove("deputy");

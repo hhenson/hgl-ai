@@ -250,7 +250,8 @@ those of the builder's plans, `linux-x86_64` and `macos-arm64`, chosen as for
 a unit. Without the directory, or with a link in its place, the ask is refused.
 The builder works the target out from the change and refuses another one, so
 roles does not run `checks`. The prompt offers `kit` also where the kit's
-dependencies change with the locks of units. For a change of two areas it
+dependencies change with the locks of units, where each of these files was
+there before and still is (#4523). For any other change of two areas it
 offers none. A first unit is asked for by its name, as any unit is.
 
 It looks twice: in the checkout when the model asks, so that a wrong choice
@@ -358,12 +359,15 @@ once for each head.
 
 A new session gets the task's text, then its comments, each as JSON with its
 author and time, the oldest first, and marked as text from others. A saved
-session of the author gets the comments made or edited since the last turn of
-its model, or all of them where the handoff has no model part, and the prompt
-says so (#3796). That is `model.turn` and not `role.turn`: a Ready pass is a
-turn that shows no model a comment. Over `comment_bytes` the newest that fit
+session of the author gets the comments that it was not given yet, or that
+were edited since (#3796). No time decides, since state can fold a comment
+late (#4523): `given` in the place's `work.json` has the ID and a hash of each
+comment that a prompt showed the session. It is written after a run that ended well
+and removed before a new session. Where it has nothing of the session, all the
+comments are shown, and the prompt says so. Over `comment_bytes` the newest that fit
 are kept (#4107). The prompt then says how many are left out, names the
-newest ten of those, and says that no command of the turn reads them.
+newest ten of those, and says that no command of the turn reads them. The next
+turn of the session has them again, as far as they fit then.
 
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
@@ -418,9 +422,9 @@ of the change that `main` changed too, and says if the delta is empty. If
 either merge conflicts, the review is a full one.
 A round at the head that was already reviewed is a dispute (#3082): the
 reviewer answers each disputed finding and does not review the rest again.
-With a saved session a later round also gets each comment on the task that
-was made or edited since the note of that reviewer's round before, or all of
-them where `history` has no such note. `comment_bytes` holds here too. The
+With a saved session a later round also gets the comments on the task that
+the session was not given yet, chosen as for the author, from the same
+`given`. `comment_bytes` holds here too. The
 prompt says that the author's text
 is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
@@ -481,6 +485,7 @@ The turn sends one answer:
 | `--kind done` with the JSON of the prompt, clean and with evidence | one `evt.roles.done.v2` with text alone |
 | `--kind blocked` with the discrepancies | one `evt.roles.blocked.v1` |
 | a plain text with `done`, another head, or a step of the model's own | refused in the turn |
+| `--kind done` with `findings` or `disputes` that are not empty | refused in the turn, which points to `--kind blocked` |
 | none | the turn fails |
 
 The role puts the task, the pull request, the head, the step and, as `ask`,

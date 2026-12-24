@@ -161,6 +161,8 @@ the order's ID in `flight` of deploy status. There are two such cases:
   install the ended order, and takes it back if it was installed but not handed
   over. Until then, or while the unit is still broken, the flight is in `ended`
   and that host gets no other order.
+  A broken unit whose version nobody can tell then holds another roll only by the
+  contracts of the two versions of that order and of the prior one in the report.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
@@ -313,8 +315,8 @@ host report. One that cannot connect or read a helper is never ready.
 The agent reads its units at its start. One that is no longer in
 `[deploy.agent.units]` loses its installed and prior version in the report. Its
 journal and its failed builds stay. Until it comes back, deploy treats it as a
-unit that this host never had: it gives no order for it, and does not count the
-contracts that it provides. When it comes back, the agent reads its version from
+unit that this host never had: it gives no order for it, does not count the
+contracts that it provides, and rolls the unit back on the other hosts alone. When it comes back, the agent reads its version from
 the helper, as at the first start, so any version can have been installed
 meanwhile. While the unit stays in the settings, a helper that reports another
 version than the record is an error.
@@ -454,9 +456,13 @@ beside the new one, for hours if need be:
   new version. `abandon` ends it too and starts it from the version put back.
 
 `abandon` ends a process with SIGKILL to its whole service, so the work of the
-version that is taken back is lost. It knows that version by the start of the
-process: `from` and `until` beside the journal hold the boot and the uptime
-when the new file came and went. A repeated `abandon` therefore does nothing.
+version that is taken back is lost. It knows that version by the SHA-256 of the
+program that the service's main process runs, so an old process that started again
+at any moment of an install or roll-back, with the right version, works on. It ends
+only the invocation that it looked at, and fails if the process runs neither of the
+two versions. A repeated `abandon` therefore does nothing. The program must be an ELF
+file, not a script, as a script runs as its interpreter: `verify` and the install
+refuse another, also as the version to go back to.
 
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
