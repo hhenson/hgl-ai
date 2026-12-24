@@ -103,8 +103,8 @@ Each state in which the lander refuses, waits or stops, against the card in
 `hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names, always
 whole, while a line is unmet and `merge` could land that head. Where line 1 has the command
 of another way, line 8 names none. `drop` stands for
-`hgl-ai land override drop`, and `skip-merge` for
-`hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`.
+`hgl-ai land override drop`, `set-aside` for `hgl-ai land override set-aside`, and
+`skip-merge` for `hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`.
 
 | State | Shown | Way past it |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ of another way, line 8 names none. `drop` stands for
 | An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
 | An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
 | A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
-| The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`drop --attempt`](#an-attempt-that-holds-up-the-others) |
+| The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`set-aside`](#an-attempt-that-holds-up-the-others) |
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself |
@@ -178,7 +178,7 @@ attempt aside. An error of the network passes by itself, so wait for the next lo
 The command is always whole, and the reason is cut to what it leaves. It needs no change of the code or of the lander's documents:
 
 ```
-hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
   --attempt NONCE --was OLD_ID --receiver NEW_ID [--outcome landed|missed] --reason TEXT
 ```
 
@@ -201,9 +201,11 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
   every question, as before `renew`, the lander cannot know the [visit](#attempt). A review,
   sign-off or build from that time does not count for such a head, and line 2, 3 or 5
   says that it is from before the branch's present visit: ask for it again.
-- `evt.lander.override` keeps who asked, when and why, the ask, the attempt with its merge,
-  both identities, what `main` showed and the outcome. A refused one is recorded too.
-- A `drop` without these options leaves the attempt as it is.
+- `evt.lander.override` has the way `set-aside` (`override.lander.v2`, #4321). It keeps
+  who asked, when and why, the ask, the attempt with its merge, both identities, what `main`
+  showed and the outcome. A refused one is recorded too.
+- A `drop` leaves the attempt as it is. One that has `attempt`, `was`, `receiver` or
+  `outcome` is refused, by v1 of the contract too, and not taken for a plain one.
 
 ### A merge event that holds up the others
 
@@ -226,7 +228,7 @@ hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT
 - **Refused**, and not named by the health check, for any other fault: the forge or the hub
   cannot be read, a right on the hub is missing, or git fails on the lander's host. Mend that,
   and the merge is recorded. So too for the lander's own push that is not settled:
-  [`drop --attempt`](#an-attempt-that-holds-up-the-others) is for that.
+  [`set-aside`](#an-attempt-that-holds-up-the-others) is for that.
 - It states no landing. The task of that pull request does not end by it, and deploy is told
   of no unit.
 - `doc.lander.skipped.<repo>` keeps the event by its ID, so it stays aside where EVT is made
@@ -241,7 +243,7 @@ lander lands there. This one has no right on its `main`. The line is read at eac
 each ask and override, and at both checks of an attempt.
 
 - It only fetches from the forge. It sends no push: no mark, no question to the receiver and
-  no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+  no staged merge. A land ask and an override (`merge`, `drop`, `set-aside`) are refused.
   [`skip-merge`](#a-merge-event-that-holds-up-the-others) is not.
 - Each merge into `main` that `evt.forge.pr` tells of is recorded once as
   `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
@@ -524,7 +526,7 @@ document shows its removal by the owner of the pull request's repository.
   asks for no refresh then: a document left old waits for the adaptor's next
   read.
 
-`override drop` needs a sender that `landing.overriders` names. Its answer waits
+`override drop` or `set-aside` needs a sender that `landing.overriders` names. Its answer waits
 until the journal shows what was saved. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
@@ -628,8 +630,9 @@ A status line has at most 512 characters, whatever these allow.
 passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
-from `pending`. With `--attempt` it
-[sets the last attempt aside](#an-attempt-that-holds-up-the-others). Use
+from `pending`. `override set-aside`
+[sets the last attempt aside](#an-attempt-that-holds-up-the-others): line 1 of a status has
+its command. Use
 `override skip-merge REPO#PR EVENT` with the values from the health check `landing`. The kit
 also supports `skip ID` and `unskip ID`. Each request takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
@@ -856,8 +859,8 @@ both refs before the next holder reconciles the missed push.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`.
-- The way `set-aside` of `override.lander.v2` is not served yet (#4322): `drop --attempt` of v1
-  is.
+- The coordinator does not read the record of `set-aside` yet (#4324): it does not learn by it
+  that the attempt's ask left the queue.
 - A merge by another lander or by hand whose event is gone from EVT before the lander read it
   is not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
