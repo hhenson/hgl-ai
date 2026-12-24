@@ -38,8 +38,26 @@ const WRITES: [&str; 5] = [
     "close_issue",
 ];
 
-/// Why an operation does not pass, if it does not.
-fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<String> {
+/// Why a write of the pass over `repo` does not pass, if it does not.
+fn write_refusal(repo: &str, body: &Value) -> Option<String> {
+    let op = body["op"].as_str().unwrap_or("a write without op");
+    if !WRITES.contains(&op) {
+        let may = WRITES.join(", ");
+        return Some(format!("the role triage may not {op}: it may {may}"));
+    }
+    (body["repo"].as_str() != Some(repo))
+        .then(|| format!("the role triage may not {op} there: this pass writes to {repo} alone"))
+}
+
+/// Why an operation does not pass, if it does not. What a write asks for is
+/// [`write_refusal`]'s.
+fn refusal(
+    control: bool,
+    role: &str,
+    repo: &str,
+    operation: &str,
+    value: &Value,
+) -> Option<String> {
     if !control {
         return Some(format!(
             "the role {role} may not {operation}: only a control seat reaches the hub from its turn"
@@ -56,9 +74,7 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
         return None;
     }
     if role == "triage" && kind == WRITE {
-        let op = value["body"]["op"].as_str().unwrap_or("a write without op");
-        return (!WRITES.contains(&op))
-            .then(|| format!("the role {role} may not {op}: it may {}", WRITES.join(", ")));
+        return write_refusal(repo, &value["body"]);
     }
     let why = match kind.split('.').next() {
         Some("evt") if role == "controller" => ": its turn sends no event",
@@ -108,7 +124,7 @@ pub async fn pass(
     operation: &str,
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
-    if let Some(why) = refusal(job.control(), &job.role, operation, value) {
+    if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
         return Err(why);
     }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
@@ -167,7 +183,13 @@ mod tests {
     const LOG: &str = "req.builder.log";
 
     fn refused(control: bool, role: &str, kind: &str) -> Option<String> {
-        refusal(control, role, "send", &json!({"kind":kind,"body":{}}))
+        refusal(
+            control,
+            role,
+            "demo",
+            "send",
+            &json!({"kind":kind,"body":{}}),
+        )
     }
 
     #[test]
@@ -180,14 +202,14 @@ mod tests {
         ];
         for role in ["controller", "architect", "designer", "triage"] {
             for operation in ["read", "list"] {
-                assert_eq!(refusal(true, role, operation, &json!({})), None);
+                assert_eq!(refusal(true, role, "demo", operation, &json!({})), None);
             }
             for kind in [LOG, "req.tester.log"] {
                 assert_eq!(refused(true, role, kind), None);
             }
             for kind in [FIND, WRITE] {
-                let send = json!({"kind":kind,"body":{"op":"close_issue"}});
-                let passes = refusal(true, role, "send", &send).is_none();
+                let send = json!({"kind":kind,"body":{"op":"close_issue","repo":"demo"}});
+                let passes = refusal(true, role, "demo", "send", &send).is_none();
                 assert_eq!(passes, role == "triage", "{role} {kind}");
             }
             for kind in only_controller {
@@ -211,12 +233,12 @@ mod tests {
                 let got = refused(true, role, kind).unwrap();
                 assert!(got.contains(why) && got.contains(role), "{kind}: {got}");
             }
-            assert!(refusal(true, role, "send", &json!({"kind":[LOG]})).is_some());
+            assert!(refusal(true, role, "demo", "send", &json!({"kind":[LOG]})).is_some());
         }
         // A worker passes nothing, whatever its role is called.
         for role in ["implementor", "reviewer", "pin-updater", "controller"] {
             for operation in ["read", "list"] {
-                let got = refusal(false, role, operation, &json!({})).unwrap();
+                let got = refusal(false, role, "demo", operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
             for kind in only_controller.into_iter().chain(ANY).chain([FIND, WRITE]) {
@@ -227,10 +249,16 @@ mod tests {
 
     #[test]
     fn triage_asks_for_its_own_writes_alone() {
-        let asked =
-            |body: Value| refusal(true, "triage", "send", &json!({"kind":WRITE,"body":body}));
+        let asked = |body: Value| {
+            let send = json!({"kind":WRITE,"body":body});
+            refusal(true, "triage", "demo", "send", &send)
+        };
         for op in WRITES {
-            assert_eq!(asked(json!({"op":op})), None);
+            assert_eq!(asked(json!({"op":op,"repo":"demo"})), None);
+            for other in [json!("example-repo"), json!(["demo"]), Value::Null] {
+                let why = asked(json!({"op":op,"repo":other})).unwrap();
+                assert!(why.contains("writes to demo alone"), "{why}");
+            }
         }
         for op in [
             "rename_label",

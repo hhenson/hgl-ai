@@ -1,5 +1,6 @@
 //! hgl-ai#4555: a triage pass over one repository's issues, with the bridge played. Its
 //! turn has no topic, so the bridge gives no `--prepared-v1`.
+use super::ended::HOLD;
 use super::relay::{answer, error};
 use super::*;
 use std::net::TcpListener;
@@ -7,19 +8,19 @@ use std::net::TcpListener;
 const PLAIN: [&str; 3] = ["--request", "request", "--json"];
 const COUNT: &str = "1 bundle, 4 members, 2 closed, 3 left alone.\n";
 
-impl Fixture {
-    /// The host's clone is older than the forge's `main`.
-    fn triage() -> Self {
-        let f = Self::new();
-        script(
-            &f.root.join("bin/seat-claude"),
-            r#"
+/// The played adaptor. Its run is the seat's: it reads its directory and gives its count.
+const SEAT: &str = r#"
 case "$1" in
 where)
     mkdir -p sessions/impl-demo-12.2
     exec location/program "$@" ;;
 forget)
     cp "$3" forgotten
+    # From a run on, where the test says so.
+    if [ -f stuck ] && [ -f prompt ]; then
+        echo '{"error":"the session is stuck"}'
+        exit 1
+    fi
     echo '{"forgotten":true}'
     exit ;;
 esac
@@ -34,7 +35,15 @@ cat >prompt
 if [ -f before ]; then sh before; fi
 if [ -f count ]; then hgl-ai note send --kind done --body-file count --json >sent; fi
 exec run/program "$@"
-"#,
+"#;
+
+impl Fixture {
+    /// The host's clone is older than the forge's `main`.
+    fn triage() -> Self {
+        let f = Self::new();
+        script(
+            &f.root.join("bin/seat-claude"),
+            &format!("root='{}'{HOLD}\n{SEAT}", f.root.display()),
         );
         fs::write(f.root.join("count"), COUNT).unwrap();
         let (forge, clone) = (f.forge.to_str().unwrap(), f.root.join("clones/demo"));
@@ -163,10 +172,13 @@ fn a_pass_finds_and_writes_through_its_bridge() {
                 json!({"op":op,"key":"k-1","repo":"demo","number":31}),
             )
         };
+        let mut foreign = write("close_issue");
+        foreign["send"]["body"]["repo"] = json!("example-repo");
         // Refused here: the bridge next takes the requests below.
         for (asked, why) in [
             (write("set_dependency"), "may not set_dependency"),
             (write("rename_label"), "may not rename_label"),
+            (foreign, "writes to demo alone"),
             (
                 send("req.rules.set", json!({})),
                 "may not send req.rules.set",
@@ -176,20 +188,72 @@ fn a_pass_finds_and_writes_through_its_bridge() {
             let refused = error(held.ask(asked));
             assert!(refused.contains(why), "{refused}");
         }
-        let find = send("req.forge.find", json!({"repos":["demo"],"state":"open"}));
-        for asked in [
-            find,
-            write("create_issue"),
-            write("post_comment"),
-            write("add_label"),
-            write("remove_label"),
-            write("close_issue"),
+        // Each request and result is one of the version that the pass needs. That the bridge
+        // sends these versions is its own to test: here it is played.
+        let example =
+            |id: &str, name: &str| contract(&format!("forge/{id}.examples/ok/{name}.json"));
+        let (find, write) = ("req.forge.find.v2", "req.forge.write.v3");
+        let (found, written) = ("forge-find-result.v2", "forge-write-result.v2");
+        let mut label_gone = example(written, "label-added");
+        label_gone["op"] = json!("remove_label");
+        for (id, name, op, result, value) in [
+            (find, "list", None, found, example(found, "list")),
+            (find, "issue", None, found, example(found, "issue")),
+            (
+                write,
+                "create-issue",
+                None,
+                written,
+                example(written, "issue-created"),
+            ),
+            (
+                write,
+                "comment",
+                None,
+                written,
+                example(written, "comment-posted"),
+            ),
+            (
+                write,
+                "add-label",
+                None,
+                written,
+                example(written, "label-added"),
+            ),
+            (
+                write,
+                "add-label",
+                Some("remove_label"),
+                written,
+                label_gone,
+            ),
+            (
+                write,
+                "close-issue",
+                None,
+                written,
+                example(written, "issue-closed"),
+            ),
         ] {
-            let stream = held.ask(asked.clone());
+            let mut whole = example(id, name);
+            if id == write {
+                whole["body"]["repo"] = json!("demo");
+            }
+            if let Some(op) = op {
+                whole["body"]["op"] = json!(op);
+            }
+            let body = whole["body"].take();
+            let stream = held.ask(send(whole["env"]["kind"].as_str().unwrap(), body));
             let taken = held.taken();
-            assert_eq!(taken.1["send"], asked["send"]);
-            let reply = r#"{"ok":{"id":"req-0101-7c1e","state":"accepted"}}"#;
-            taken.answer(reply);
+            whole["body"] = taken.1["send"]["body"].clone();
+            assert_eq!(whole["env"]["kind"], taken.1["send"]["kind"]);
+            for (id, value) in [(id, &whole), (result, &value)] {
+                let errors = check(id, value);
+                assert!(errors.is_empty(), "{id} {name}: {errors:?}");
+            }
+            let ok = json!({"id":"req-0101-7c1e","state":"accepted","value":value});
+            let reply = json!({ "ok": ok }).to_string();
+            taken.answer(&reply);
             assert_eq!(answer(stream), format!("{reply}\n"));
         }
     });
@@ -245,4 +309,45 @@ fn a_pass_needs_its_bridge() {
     let output = f.command(&f.pass("daily")).output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(f.cap.runs().is_empty());
+}
+
+#[test]
+fn a_pass_whose_session_is_not_forgotten_is_not_clean() {
+    let f = Fixture::triage();
+    let req = f.pass("daily");
+    fs::write(f.root.join("stuck"), "").unwrap();
+    let r = f.passed(&req);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    let why = r["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("the session is stuck"), "{why}");
+    f.no_task(&r, &["evt.roles.run"]);
+
+    // The next pass has the same binding, so it does not run over what is left.
+    let r = f.passed(&req);
+    assert_eq!(r["outcome"], "prep-failed", "{r}");
+    let why = r["why"].as_str().unwrap();
+    assert!(why.contains("the session is stuck"), "{why}");
+    f.no_task(&r, &[]);
+    assert_eq!(f.run.runs().len(), 1);
+
+    fs::remove_file(f.root.join("stuck")).unwrap();
+    assert_eq!(f.passed(&req)["outcome"], "clean");
+}
+
+#[test]
+fn an_end_while_the_session_is_forgotten_gives_no_count() {
+    let f = Fixture::triage();
+    let req = f.pass("daily");
+    for name in ["hold", "started"] {
+        f.fifo(name);
+    }
+    // From the run on, so that the wait is that of the `forget` after it.
+    fs::write(f.root.join("before"), "echo forget >hold-on\n").unwrap();
+    let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = f.end_command(&req, f.bridged(&req, &bridge, &PLAIN));
+    f.no_task(&r, &["evt.roles.run"]);
+    assert_eq!(f.run.runs().len(), 1);
+
+    fs::remove_file(f.root.join("before")).unwrap();
+    assert_eq!(f.passed(&req)["outcome"], "clean");
 }

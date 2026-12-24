@@ -120,7 +120,14 @@ pub async fn turn(
 
     let git = Git::default();
     let main = control
-        .step(files_of_main(env, &git, &stop, j.repo(), &cwd))
+        .step(async {
+            let files = files_of_main(env, &git, &stop, j.repo(), &cwd).await;
+            let commit = files.with_context(|| format!("the files of {} main", j.repo()))?;
+            // A pass that was killed left its session, and this one has the same binding.
+            let forgotten = forget(env, j, &stop).await;
+            forgotten.context("the session of an earlier pass is not forgotten")?;
+            anyhow::Ok(commit)
+        })
         .await;
     if let Some((why, ending)) = control.ended() {
         let mut result = json!({"messages":[]});
@@ -131,9 +138,8 @@ pub async fn turn(
     let commit = match main {
         Ok(commit) => commit,
         Err(e) => {
-            let why = format!("the files of {} main: {e:#}", j.repo());
             let mut result = json!({"outcome":"prep-failed","messages":[]});
-            result["why"] = json!(single_line(&why, 512));
+            result["why"] = json!(single_line(&format!("{e:#}"), 512));
             result["record"] = draft.finish(j, &result, "", &cwd, None);
             return Ok(result);
         }
@@ -141,23 +147,33 @@ pub async fn turn(
 
     let prompt = prompt::triage(j, &Limits::read(env), &commit);
     let (mut result, run, sent) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
+    let forgotten = control.step(forget(env, j, &stop)).await;
     if result["outcome"] == "clean" {
-        if sent.is_empty() {
+        if let Some((why, ending)) = control.ended() {
+            fail(j, &mut result, &why, Some(ending));
+        } else if let Err(e) = forgotten {
+            let why = format!("the session of the pass is not forgotten: {e:#}");
+            fail(j, &mut result, &why, None);
+        } else if sent.is_empty() {
             fail(j, &mut result, NO_COUNT, None);
         } else if let Some(messages) = result["messages"].as_array_mut() {
             messages.extend(sent);
         }
-    }
-    // The next pass starts afresh. What is left does it no harm, so a failure is a warning.
-    let adaptor = format!("seat-{}", j.binding.runtime);
-    let ask = json!({"account":j.binding.account,"binding":j.copy()});
-    let forget = launch::request(env, &adaptor, &["forget"], &ask, &stop);
-    if let Err(e) = control.step(forget).await {
+    } else if let Err(e) = forgotten {
+        // The result says already why the pass is not clean.
         tracing::warn!("the session of the pass is not forgotten: {e:#}");
     }
     let ran = run.launched.then_some(&run);
     result["record"] = draft.finish(j, &result, "", &cwd, ran);
     Ok(result)
+}
+
+/// Have the seat adaptor forget the session of the pass's binding, if there is one.
+async fn forget(env: &Env, j: &Job, stop: &Stop) -> Result<()> {
+    let adaptor = format!("seat-{}", j.binding.runtime);
+    let ask = json!({"account":j.binding.account,"binding":j.copy()});
+    launch::request(env, &adaptor, &["forget"], &ask, stop).await?;
+    Ok(())
 }
 
 /// The host's shared clone of `repo`, which tree makes and keeps: `clones/<repo>` under the

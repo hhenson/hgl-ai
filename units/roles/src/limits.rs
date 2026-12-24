@@ -137,6 +137,10 @@ pub const COMMENT_BYTES: Count = Count {
 };
 const COUNTS: [&Count; 3] = [&BUNDLE_LEAST, &BUNDLE_MOST, &COMMENT_BYTES];
 
+/// Counts that a kept file of an earlier version may have. The coordinator acts on them now
+/// (hgl-ai#4555), and the rest of the file still holds.
+const GONE: [&str; 2] = ["bundle_passes", "bundle_new_issues"];
+
 /// Something that is done unless the host file says no.
 pub struct Switch {
     name: &'static str,
@@ -327,7 +331,8 @@ impl Kept {
         Ok(Self { dir, _lock: lock })
     }
     fn last(&self) -> Option<Set> {
-        let set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
+        let mut set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
+        set.retain(|key, _| !GONE.contains(&key.as_str()));
         let fits = |(key, value): (&String, &Value)| match value.as_u64() {
             Some(n) => {
                 let waits = ALL.iter().map(|w| (w.name, w.least..=w.most));
@@ -407,6 +412,37 @@ mod tests {
         assert!(why.ends_with("merge_main is not true or false"), "{why}");
         std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
         assert_eq!(off(), None);
+    }
+
+    #[test]
+    fn a_kept_file_with_the_counts_that_are_gone_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        let env: Env = [
+            ("HGL_AI_HOST_FILE".into(), file.clone().into()),
+            ("XDG_STATE_HOME".into(), dir.path().into()),
+        ]
+        .into();
+        let good = "[roles]\nmerge_main = false\nbundle_least = 3\nbundle_most = 6\n";
+        std::fs::write(&file, good).unwrap();
+        Limits::read(&env);
+        // As the version before kept it, whose host file still has the two.
+        let kept = crate::turn::state_dir(&env).unwrap().join(KEPT);
+        let text = std::fs::read_to_string(&kept).unwrap();
+        let mut set: Set = serde_json::from_str(&text).unwrap();
+        for (key, n) in GONE.into_iter().zip([2, 20]) {
+            set.insert(key.into(), n.into());
+        }
+        std::fs::write(&kept, serde_json::to_vec(&set).unwrap()).unwrap();
+        std::fs::write(&file, format!("{good}bundle_passes = 2\n")).unwrap();
+        let limits = Limits::read(&env);
+        let off = limits.off(&MERGE_MAIN).unwrap();
+        assert!(off.starts_with("[roles] merge_main is false, the last good value"));
+        assert!(
+            limits
+                .counts()
+                .contains("bundle_least is 3, bundle_most is 6")
+        );
     }
 
     #[test]

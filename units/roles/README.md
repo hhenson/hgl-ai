@@ -321,7 +321,7 @@ back unchanged. The bridge checks the role again.
 | Role | `read`, `list` | `send` |
 | --- | --- | --- |
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log` |
-| triage | yes | `req.forge.find`, `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue`, `req.builder.log`, `req.tester.log` |
+| triage | yes | `req.forge.find`, `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass, `req.builder.log`, `req.tester.log` |
 | any other control seat | yes | `req.builder.log`, `req.tester.log` |
 | a worker | no | nothing |
 
@@ -531,12 +531,17 @@ directory is writable.
 
 It finds and writes issues through the relay while it runs. `note send --kind
 done` gives its count, one `evt.roles.done.v2` whose `about` has the repository
-alone. Without it the turn fails. Any other note and `ask` are refused. After the
-run the role has the seat adaptor forget the session.
+alone. Without it the turn fails. Any other note and `ask` are refused. A write to
+another repository than the pass's is refused too.
+
+Every pass has the same binding, so the role has the seat adaptor forget the
+session before the run and after it. If the first fails, the turn is
+`prep-failed`; if the second fails or an end stops it, a clean pass becomes
+`failed` and gives no count.
 
 The adaptors are asked for the binding `{"kind":"control"}` with number 1. **They
 refuse it today** (`kit/src/adaptor/binding.rs`: "a control seat alone serves no
-session"), so until they take it each pass ends `failed` before the model runs.
+session"), so until they take it each pass is `prep-failed` and no model runs.
 The bridge also sends `req.forge.find` and `req.forge.write` as version 1, which
 has neither a list nor `close_issue`.
 
