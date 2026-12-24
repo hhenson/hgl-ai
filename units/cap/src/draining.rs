@@ -34,9 +34,10 @@ impl Pace for Polling {
 
 /// The lists of a run whose members are known by an id that the system can give to others
 /// once no member is left, such as a session's. `list` takes whether every process with
-/// the id is the run's; `ours` says so for the first list. After a failed list that
-/// holds only while `held` finds the leader or a member of the last list still there;
-/// otherwise the id may be another's, and the list is an error.
+/// the id is the run's; `ours` says so for the first list. After a failed list the id can
+/// have passed to others, so the next list counts only if `held` then finds the leader or
+/// a member of the last good list still there: the id was the run's for the whole of it.
+/// Otherwise it is an error. An empty list needs no such proof: nobody has the id.
 pub(crate) fn while_held<P, W>(
     ours: bool,
     mut list: impl FnMut(bool) -> io::Result<Vec<P>>,
@@ -46,17 +47,18 @@ pub(crate) fn while_held<P, W>(
     let mut last = Vec::new();
     let mut failed = false;
     move || {
-        if ours && failed && !held(&last) {
+        let unsure = ours && failed;
+        failed = true;
+        let members = list(ours)?;
+        // Only now, with the members pinned: before the list it would prove nothing of them.
+        if unsure && !members.is_empty() && !held(&last) {
             return Err(io::Error::other(
                 "the process list failed, and the run's id may now be another's",
             ));
         }
-        let members = list(ours);
-        failed = members.is_err();
-        if let Ok(members) = &members {
-            last = members.iter().filter_map(&witness).collect();
-        }
-        members
+        failed = false;
+        last = members.iter().filter_map(&witness).collect();
+        Ok(members)
     }
 }
 
@@ -268,8 +270,33 @@ mod tests {
             guarded(true, &[LIVE, FAILED, LIVE], &[false]),
             [live.clone(), None, None]
         );
+        // Nobody has the id: the run is gone, whoever led it.
+        assert_eq!(
+            guarded(true, &[LIVE, FAILED, ABSENT], &[]),
+            [live.clone(), None, Some(vec![])]
+        );
         // Without the id as proof, each process proves itself.
         assert_eq!(guarded(false, &[FAILED, LIVE], &[]), [None, live]);
+    }
+
+    #[test]
+    fn an_id_reused_while_the_list_is_read_reaches_no_process() {
+        // The last witness is there when the list begins and gone when it ends.
+        let there = Cell::new(true);
+        let mut lists = [FAILED, LIVE].into_iter();
+        let mut next = while_held(
+            true,
+            |_| {
+                let list = lists.next().unwrap();
+                there.set(list.is_none());
+                list.map(<[u32]>::to_vec)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))
+            },
+            |p| Some(*p),
+            |_| there.get(),
+        );
+        assert!(next().is_err());
+        assert!(next().is_err(), "the replacement was taken for the run");
     }
 
     #[test]

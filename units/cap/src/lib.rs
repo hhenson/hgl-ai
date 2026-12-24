@@ -1936,10 +1936,12 @@ fn cgroup_procs(dir: &Path) -> Vec<u32> {
 }
 
 /// [`cgroup_procs`], and whether that is all of them. A cgroup below `dir` that is removed
-/// meanwhile held none; `dir` itself must be there.
+/// meanwhile held none, but one that is there must be readable; `dir` itself must be there.
 fn cgroup_walk(dir: &Path) -> (Vec<u32>, bool) {
-    let gone = |d: &Path, e: &io::Error| {
-        d != dir && (e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV))
+    let gone = |d: &Path| {
+        d != dir
+            && d.symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     };
     let mut whole = true;
     let mut out = Vec::new();
@@ -1956,7 +1958,7 @@ fn cgroup_walk(dir: &Path) -> (Vec<u32>, bool) {
                 whole &= (text.len() as u64) < LIST_READ;
                 out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
             }
-            Err(e) => whole &= gone(&d, &e),
+            Err(_) => whole &= gone(&d),
         }
         match std::fs::read_dir(&d) {
             Ok(entries) => {
@@ -1964,11 +1966,11 @@ fn cgroup_walk(dir: &Path) -> (Vec<u32>, bool) {
                     match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
                         Ok((kind, path)) if kind.is_dir() => stack.push(path),
                         Ok(_) => {}
-                        Err(e) => whole &= gone(&d, &e),
+                        Err(_) => whole &= gone(&d),
                     }
                 }
             }
-            Err(e) => whole &= gone(&d, &e),
+            Err(_) => whole &= gone(&d),
         }
     }
     (out, whole)
@@ -2949,15 +2951,17 @@ mod tests {
         std::fs::write(scope.path().join("cgroup.procs"), "8\n").unwrap();
         let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
         assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
-        // A cgroup that cannot be read whole accounts for nothing: it is missing, or its
-        // process list cannot be read.
+        // A cgroup that cannot be read whole accounts for nothing: it is missing, or one
+        // that is there has no process list, or an unreadable one.
         let (pids, missed) =
             signal_targets(failed(), 7, false, Some(&scope.path().join("gone.scope")));
         assert_eq!((pids, missed.is_some()), (HashSet::from([7]), true));
         let nested = scope.path().join("nested.scope");
-        std::fs::create_dir_all(nested.join("cgroup.procs")).unwrap();
-        let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
-        assert_eq!((pids, missed.is_some()), (HashSet::from([7, 8]), true));
+        for dir in [nested.clone(), nested.join("cgroup.procs")] {
+            std::fs::create_dir(dir).unwrap();
+            let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
+            assert_eq!((pids, missed.is_some()), (HashSet::from([7, 8]), true));
+        }
         let table = HashMap::from([(7, (1, 0)), (8, (7, 0)), (9, (1, 0))]);
         let (pids, missed) = signal_targets(Ok(table), 7, false, None);
         assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
