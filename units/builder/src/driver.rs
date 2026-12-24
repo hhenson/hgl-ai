@@ -236,7 +236,7 @@ pub struct Driven {
 }
 
 /// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
-/// for an artifact, and drops it from a recipe's `env`. A script can still set it, so
+/// for an artifact, drops it from a recipe's `env` and refuses a script that names it.
 /// `pack` looks for the commit in the program of a service.
 pub const STAMP_ENV: &str = "HGL_AI_BUILD_COMMIT";
 

@@ -39,6 +39,10 @@ fn unit_of(path: &str) -> Option<String> {
     owner(path).strip_prefix("units/").map(str::to_owned)
 }
 
+/// For each `git diff`: a submodule's pin counts, also where `.gitmodules` or the
+/// configuration says to ignore the submodule. Edits inside it are not this repository's.
+pub const COUNT_PINS: &str = "--ignore-submodules=dirty";
+
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(root).args(args);
@@ -202,6 +206,7 @@ impl Source for Checkout {
         let tracked = list(&["ls-files", "-z", "--", "units/"])?;
         let gone = list(&[
             "diff",
+            COUNT_PINS,
             "--no-renames",
             "--diff-filter=D",
             "--name-only",

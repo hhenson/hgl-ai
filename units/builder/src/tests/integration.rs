@@ -1458,7 +1458,8 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
 #[tokio::test]
 async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
     use crate::build::{BuildStatus, StepStatus};
-    let other = format!("export HGL_AI_BUILD_COMMIT={}", "f".repeat(40));
+    // A script that has the name whole is refused before it runs.
+    let other = format!("export HGL_AI_BUILD_\"\"COMMIT={}", "f".repeat(40));
     let other = other.as_str();
     let service = "unit = 'demo'\nidentity = 'demo'\n";
     // As Cargo's messages name the program, and as the step declares it.
@@ -1467,7 +1468,7 @@ async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
     for (made, script, hub, passes) in [
         (cargo, "", service, true),
         (cargo, other, service, false),
-        (cargo, "unset HGL_AI_BUILD_COMMIT", service, false),
+        (cargo, "unset HGL_AI_BUILD_\"\"COMMIT", service, false),
         (cargo, other, "unit = 'demo'\n", true),
         (declared, "", service, true),
         (declared, other, service, false),
@@ -1481,7 +1482,7 @@ MADE
 run='''
 SCRIPT
 program="$HGL_AI_BUILD_DIR/hgl-ai-demo"
-echo "program ${HGL_AI_BUILD_COMMIT-} end" > "$program"
+echo "program $(printenv HGL_AI_BUILD_""COMMIT) end" > "$program"
 printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$program"
 '''
 "#
@@ -1520,6 +1521,51 @@ printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bi
         let why = pack.reason.as_deref().unwrap();
         let start = "hgl-ai-demo was not compiled with HGL_AI_BUILD_COMMIT=";
         assert!(why.starts_with(start), "{why}");
+    }
+}
+
+/// hgl-ai#3522: whatever the program is called and whatever else is in it.
+#[tokio::test]
+async fn a_unit_whose_scripts_name_the_stamp_is_refused_before_it_runs() {
+    let named = "HGL_AI_BUILD_COMMIT=1 cargo build";
+    let head = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compile'\n";
+    let one = format!("{head}run='{named}'\n");
+    let other = format!("{head}run={{default='true',windows='{named}'}}\n");
+    let file = format!("{head}run='sh tools/pack.sh'\n");
+    for (recipe, by) in [
+        (&one, "the script of step compile"),
+        (&other, "the script of step compile"),
+        (&file, "units/demo/tools/pack.sh"),
+    ] {
+        for purpose in ["artifact", "ready"] {
+            let mut fixture = LinkedFixture::with_recipe(recipe).await;
+            let origin = fixture.root.join("origin");
+            if recipe == &file {
+                fs::create_dir_all(origin.join("units/demo/tools")).unwrap();
+                fs::write(origin.join("units/demo/tools/pack.sh"), named).unwrap();
+                git(&origin, &["add", "."]);
+                git(&origin, &["commit", "-m", "script"]);
+            }
+            // The change is a branch from main, and an artifact is of main itself.
+            let main = git(&origin, &["rev-parse", "HEAD"]);
+            fixture.change();
+            let (at, dir, key) = match purpose {
+                "ready" => (&fixture.head, ".tasks/hgl-ai#12", "host-a=hgl-ai=12"),
+                _ => (&main, ".main/hgl-ai", "host-a=hgl-ai"),
+            };
+            let src = fixture.linked("work", dir, at);
+            fixture.play("make", key, &src);
+            let id = "20261218-163500-4c2a43";
+            let record = json!({"id":id,"repo":"hgl-ai","issue":12,"head":at,"unit":"demo",
+                "purpose":purpose,"asked":{"request":{"body":{"id":id,"issue":12,
+                "repo":"hgl-ai","head":at,"unit":"demo","purpose":purpose}}}});
+            let job = fixture.lane.prepare(&record, &[], &Default::default());
+            let error = job.err().expect("the unit is refused");
+            assert!(error.is::<crate::lane::InvalidSteps>(), "{error}");
+            let why = error.to_string();
+            let says = format!("{by} names HGL_AI_BUILD_COMMIT");
+            assert!(why.contains(&says), "{purpose}: {why}");
+        }
     }
 }
 

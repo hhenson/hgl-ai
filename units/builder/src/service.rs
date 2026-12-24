@@ -24,6 +24,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+pub(crate) use alive::stand_in;
 mod fault;
 mod gone;
 mod inventory;
@@ -122,6 +123,47 @@ fn next_id(m: &Message, part: &str) -> String {
         m.env.time.format("%Y%m%d-%H%M%S"),
         hash & 0xffffff
     )
+}
+
+/// `m` with the time of its first delivery, from which [`next_id`] makes the IDs of its
+/// builds. Sent again outside the hub's deduplication, it has a later time. `made`: the
+/// build that a builder from before this record made for it, whose ID has the time.
+async fn as_first_asked(h: &dyn Hub, m: &Message, made: Option<&str>) -> Result<Message> {
+    let name = format!("doc.builder.first-asked.{}", m.env.id);
+    loop {
+        if let Some(first) = h.doc_get(&name).await? {
+            let mut m = m.clone();
+            m.env.time = hgl_ai_kit::clock::parse_stamp(field(&first.value, "time")?)
+                .context("bad time of the first request")?;
+            return Ok(m);
+        }
+        let time = match made {
+            Some(made) => {
+                crate::build::check_build_id(made)?;
+                format!("{}T{}Z", &made[..8], &made[9..15])
+            }
+            None => utc_stamp(m.env.time),
+        };
+        match h.doc_create(&name, json!({"time":time})).await {
+            Ok(_) | Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+/// The replacement of the work of `old` that the `fresh` `m` itself has made.
+async fn replacement_by(h: &dyn Hub, m: &Message, old: &Value) -> Result<Option<String>> {
+    let leader = get(h, work(old)).await?.value;
+    let replaced = &leader["replaced"];
+    let own = replaced["override"] == m.env.id.as_str();
+    let by = replaced["by"].as_str().filter(|_| own);
+    Ok(by.map(str::to_owned))
+}
+fn check_unjudged(id: &str, r: &Value) -> Result<()> {
+    ensure!(
+        !judged(r),
+        "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1033,15 +1075,15 @@ impl Worker {
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let d = get(h, id).await?;
-        let d = if d.value["host"] == self.lane.cfg.host {
+        let d = if unplaced(&d.value) {
+            // Maybe the end of an earlier delivery, by any builder that stopped after it.
+            self.publish_ended(h, id).await?
+        } else if d.value["host"] == self.lane.cfg.host {
             self.stop(h, id).await?
         } else {
-            self.end_of_gone(h, d).await?
+            self.end_of_gone(h, id).await?
         };
-        ensure!(
-            !judged(&d.value),
-            "already built; `hgl-ai build override fresh {id} --reason TEXT` builds it again"
-        );
+        check_unjudged(id, &d.value)?;
         Ok(d)
     }
     // Cleanup needs a terminal record even if the build won the race with cancellation.
@@ -1898,6 +1940,8 @@ impl Worker {
                     && let Some(ended) = self.end_claim(&h, id).await?
                     && !pending(&ended.value)
                 {
+                    // Its builder may have built it meanwhile.
+                    check_unjudged(id, &ended.value)?;
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                     return Ok(change);
@@ -1909,6 +1953,11 @@ impl Worker {
                     change.revision = Some(ended.revision.0);
                     change.after = Some(ended.value);
                 } else {
+                    let made = match way {
+                        "fresh" => replacement_by(h.as_ref(), m, &d.value).await?,
+                        _ => None,
+                    };
+                    let m = &as_first_asked(h.as_ref(), m, made.as_deref()).await?;
                     change.after = self.again(h.clone(), m, &d.value, way).await?.value;
                     if way == "fresh"
                         && let Some(after) = &mut change.after
