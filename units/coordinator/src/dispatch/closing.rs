@@ -181,19 +181,21 @@ impl End {
 
 /// Whether the document shows this worker or topic of the task in force. One
 /// whose key or task is not its seat's shows nothing.
-fn in_force(key: &str, doc: &Value, task: &Task) -> Result<Option<Seat>> {
-    if !matches!(doc["seat"]["kind"].as_str(), Some("worker" | "topic")) || doc["cleared"] == true {
-        return Ok(None);
+fn in_force(key: &str, doc: &Value, task: &Task) -> Option<Seat> {
+    let seat = Seat::from_key(key.strip_prefix(SEATS)?).ok()?;
+    if !owns(&seat, task) || !names(doc, task) || doc["cleared"] == true {
+        return None;
     }
-    let bound = doc["bindings"]
-        .as_array()
-        .is_some_and(|b| b.iter().any(|entry| entry["void"] != true));
-    if doc["seat"]["kind"] == "worker" && !bound {
-        return Ok(None);
+    // Parts that cannot be read leave the key, and stop no other task's end.
+    if Seat::deserialize(&doc["seat"]).is_ok_and(|parts| parts != seat) {
+        return None;
     }
-    let seat: Seat = serde_json::from_value(doc["seat"].clone())?;
-    let own = owns(&seat, task) && names(doc, task) && key == doc_key(&seat)?;
-    Ok(own.then_some(seat))
+    let bound = match &doc["bindings"] {
+        Value::Array(all) => all.iter().any(|entry| entry["void"] != true),
+        // In doubt, its worker is told.
+        other => !other.is_null(),
+    };
+    (bound || matches!(seat, Seat::Topic { .. })).then_some(seat)
 }
 
 /// The worker's own document. One that names another task or other parts
@@ -210,7 +212,7 @@ fn names(doc: &Value, task: &Task) -> bool {
     json!({"repo":doc["repo"],"issue":doc["issue"]}) == json!(task)
 }
 
-fn doc_key(seat: &Seat) -> Result<String> {
+pub(super) fn doc_key(seat: &Seat) -> Result<String> {
     let key = seat.key().map_err(anyhow::Error::msg)?;
     Ok(format!("{SEATS}{key}"))
 }
@@ -305,9 +307,10 @@ impl Row {
     }
 
     pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
-        let mut seats = Snapshot::default();
-        for doc in documents(hub, SEATS).await? {
-            seats.seat(doc)?;
+        let mut seats = seats(hub).await?;
+        // Without its last number the earlier worker could pass for a new one.
+        if let Some(why) = seats.unread.remove(&self.task) {
+            return Err(Unreadable(why).into());
         }
         let mut next = Self::new(&self.task);
         next.work.prior = std::mem::take(&mut self.work.prior);
@@ -422,7 +425,7 @@ impl Journal {
             read: row.routing.untold_read().cloned().map(Box::new),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
-            if let Some(seat) = in_force(&key, &doc, &task)? {
+            if let Some(seat) = in_force(&key, &doc, &task) {
                 end.add(seat);
             }
         }
@@ -458,6 +461,7 @@ impl Journal {
         row.awaits = None;
         row.short = None;
         row.spent = None;
+        row.unjudged.clear();
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),
@@ -624,7 +628,7 @@ impl Dispatch {
         let Some(doc) = hub.doc_get(&key).await? else {
             return Ok(());
         };
-        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)?
+        if let Some(seat) = in_force(&key, &doc.value, &j.row.task)
             && let Some(end) = &mut j.row.closing.end
         {
             end.add(seat);
@@ -641,14 +645,28 @@ impl Dispatch {
         rev: &mut Revision,
         trigger: u64,
     ) -> Result<()> {
+        let next = Box::pin(self.next_lifetime(hub, j, rev)).await;
+        let unread = next.as_ref().is_err_and(|e| e.is::<Unreadable>());
+        if next.is_ok() || unread {
+            // Also when it has to wait: the row then keeps that the issue is open.
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        next?;
+        self.replay(hub, &j.row.task, trigger).await
+    }
+
+    async fn next_lifetime(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+    ) -> Result<()> {
         // The row keeps that the issue is open, and `bind_again` comes back here.
         if let Some(silent) = self.close_out(hub, j, rev).await? {
             return Err(silent.into());
         }
         self.settled(j)?;
-        j.row.next(hub).await?;
-        *rev = j.save(hub, Some(*rev)).await?;
-        self.replay(hub, &j.row.task, trigger).await
+        j.row.next(hub).await
     }
 
     /// Fold again what EVT holds of the task from after the opening. The row

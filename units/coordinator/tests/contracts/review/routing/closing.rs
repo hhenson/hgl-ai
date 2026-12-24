@@ -705,3 +705,55 @@ mod order;
 
 #[path = "closing_replay.rs"]
 mod replay;
+
+/// Its last number is not known, so the next lifetime waits (#4394).
+#[tokio::test]
+async fn a_reopening_waits_until_the_seat_document_can_be_read() {
+    let (p, _, ctx, _) = setup_route(19, true, false).await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    let key = "doc.bridge.seat.worker.impl.demo.12";
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!("none")).await;
+    let opened = issue(30, "issue-opened");
+    for _ in 0..2 {
+        play(&ctx, &opened).await;
+        assert!(ended(&ctx).await);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+    revise(&p, "bridge.host-a", key, |d| d["voided"] = json!([])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert!(!ended(&ctx).await);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+/// The end is done. What came of the open bind is read once that can be.
+#[tokio::test]
+async fn an_ended_task_settles_its_open_bind_once_the_document_can_be_read() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let bound = request.body["worker"].clone();
+    let doc = format!("doc.bridge.seat.{}", key(&bound));
+    seat(&p, bound, |d| {
+        d["bindings"] = json!([]);
+        d["voided"] = json!("none");
+    })
+    .await;
+    play(&ctx, &landed(20, Some(12), Some(40))).await;
+    assert!(ended(&ctx).await);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, hgl_ai_kit::Level::Warn);
+    assert!(detail.contains(&doc), "{detail}");
+
+    let number = &request.body["number"];
+    revise(&p, "bridge.host-b", &doc, |d| d["voided"] = json!([number])).await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+    let end = &pool.unwrap().value["row"]["closing"]["end"];
+    assert!(end["binds"].as_array().is_none_or(Vec::is_empty), "{end}");
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}

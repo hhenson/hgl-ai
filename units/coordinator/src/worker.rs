@@ -710,6 +710,7 @@ impl Pool<'_> {
             aside.extend(full.map(String::from));
             active.insert(w.task.clone());
         }
+        let active = s.readable(active);
         let counts = self.counts(Some(w), &BTreeSet::new());
         let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
@@ -880,6 +881,7 @@ impl Pool<'_> {
             }
             active.insert(w.task.clone());
         }
+        let active = s.readable(active);
         let choice = self.choose(w, class, request, host, &active, filter);
         let Some(full) = admission else {
             return choice;

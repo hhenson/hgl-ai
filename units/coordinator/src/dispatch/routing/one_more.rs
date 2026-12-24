@@ -328,7 +328,10 @@ impl Dispatch {
             return refused(GONE.into());
         };
         let worker = &stall.worker;
-        let s = j.snapshot(hub).await?;
+        let s = j.taken(hub).await?;
+        if let Some(unread) = j.unread(&s) {
+            return refused(unread.to_string());
+        }
         if s.pending.contains_key(worker) {
             return refused("a bind of its worker is still open".into());
         }

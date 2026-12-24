@@ -92,6 +92,11 @@ pub struct Snapshot {
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
     /// Hosts whose bridge gave no answer to a bind of another task.
     pub(crate) silent: BTreeSet<String>,
+    /// The tasks with a seat document that cannot be read, and why. Each goes
+    /// no further until it can. No other task waits for it.
+    pub(crate) unread: BTreeMap<Task, String>,
+    /// Every seat document that cannot be read, also one of no task.
+    pub(crate) faults: Vec<String>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
@@ -106,8 +111,59 @@ pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
 
 impl Snapshot {
     pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
-        let parts = doc["seat"].clone();
-        let seat: Seat = serde_json::from_value(doc)?;
+        self.read(&doc)
+    }
+
+    /// Take in the document with this key. One that cannot be read holds its
+    /// own task alone, and its worker still counts as far as it shows a place.
+    pub fn take(&mut self, key: &str, doc: &serde_json::Value) {
+        use hgl_ai_kit::Seat;
+        let named = key.strip_prefix("doc.bridge.seat.");
+        let named = named.and_then(|key| Seat::from_key(key).ok());
+        let parts = Seat::deserialize(&doc["seat"]).ok();
+        // The key says whose place it is. Other parts would hide that worker.
+        let read = match (&named, &parts) {
+            (Some(_), _) if parts != named => Err(anyhow::anyhow!(
+                "its seat is not the one that its key names"
+            )),
+            (None, None) => Err(anyhow::anyhow!("it names no seat")),
+            _ => self.read(doc),
+        };
+        if let Err(why) = read {
+            self.hold(key, doc, named.or(parts), &why);
+        }
+    }
+
+    fn hold(
+        &mut self,
+        key: &str,
+        doc: &serde_json::Value,
+        seat: Option<hgl_ai_kit::Seat>,
+        why: &anyhow::Error,
+    ) {
+        use hgl_ai_kit::Seat;
+        let why = format!("{key} cannot be read: {why}");
+        self.faults.push(why.clone());
+        // Its turns can name writers of any task. One bad turn hides no other.
+        for turn in doc["turns"].as_array().into_iter().flatten() {
+            let _ = self.record_turn(&turn["body"]);
+        }
+        let (task, role) = match seat {
+            Some(Seat::Worker { role, repo, issue }) => (Task { repo, issue }, Some(role)),
+            Some(Seat::Topic { repo, issue, .. }) => (Task { repo, issue }, None),
+            // It is of no task, and the rules count the control seats. The
+            // health check names it.
+            Some(Seat::Control { .. }) | None => return,
+        };
+        if let Some(role) = role {
+            self.workers.insert(task.worker(&role), shown(doc));
+        }
+        self.unread.entry(task).or_insert(why);
+    }
+
+    fn read(&mut self, doc: &serde_json::Value) -> anyhow::Result<()> {
+        let parts = &doc["seat"];
+        let seat = Seat::deserialize(doc)?;
         let mut history = History {
             cleared: seat.cleared,
             last_number: seat.voided.iter().copied().max().unwrap_or_default(),
@@ -146,7 +202,7 @@ impl Snapshot {
         if parts["kind"] != "worker" {
             return Ok(());
         }
-        let worker: Worker = serde_json::from_value(parts)?;
+        let worker: Worker = serde_json::from_value(parts.clone())?;
         for entry in bindings {
             let b = entry.binding;
             history.last_number = history.last_number.max(b.number);
@@ -247,8 +303,57 @@ impl Snapshot {
             .collect()
     }
 
+    /// Those of these tasks that can go on to land. A pick keeps no room for
+    /// the reviews of the others, which still hold the places they have.
+    pub(crate) fn readable(&self, mut tasks: BTreeSet<Task>) -> BTreeSet<Task> {
+        tasks.retain(|t| !self.unread.contains_key(t));
+        tasks
+    }
+
     pub(crate) fn ended(&self, task: &Task) -> bool {
         self.tasks.get(task).is_some_and(|w| w.ended)
+    }
+}
+
+/// What a document that cannot be read still shows of its worker's place. What
+/// is in doubt counts as taken.
+fn shown(doc: &serde_json::Value) -> History {
+    let list = |name: &str| doc[name].as_array().into_iter().flatten();
+    let number = |entry: &serde_json::Value| entry["number"].as_u64();
+    let garbled = !doc["bindings"].is_null() && !doc["bindings"].is_array();
+    let last = list("bindings")
+        .filter(|entry| entry["void"] != true)
+        .max_by_key(|entry| number(entry).unwrap_or(u64::MAX));
+    // The binding's own turns name its account as well.
+    let bound = last.and_then(number);
+    let turn = list("turns")
+        .map(|turn| &turn["body"])
+        .rfind(|body| bound.is_some() && body["binding"].as_u64() == bound);
+    let text = |field: &str| {
+        let own = last.and_then(|entry| entry[field].as_str());
+        let own = own.or_else(|| turn.and_then(|body| body[field].as_str()));
+        own.map(str::to_owned)
+    };
+    let current = (garbled || last.is_some()).then(|| Binding {
+        // Below any that is reserved, whose place then counts too.
+        number: bound.unwrap_or_default(),
+        host: text("host").unwrap_or_default(),
+        account: text("account"),
+        model: text("model"),
+    });
+    let numbers = list("bindings").map(|entry| number(entry).unwrap_or(u64::MAX));
+    let numbers = numbers.chain(list("voided").filter_map(serde_json::Value::as_u64));
+    let released = last.is_some_and(|entry| entry["released"] == true);
+    History {
+        last_number: numbers
+            .chain(garbled.then_some(u64::MAX))
+            .max()
+            .unwrap_or_default(),
+        observed: bound.filter(|_| !released),
+        hosts: current.iter().map(|b| b.host.clone()).collect(),
+        cleared: doc["cleared"] == true,
+        current,
+        ..History::default()
     }
 }
 
@@ -269,8 +374,11 @@ impl Counts {
     }
     pub(crate) fn bind(&mut self, b: &Binding) {
         *self.hosts.entry(b.host.clone()).or_default() += 1;
-        if let (Some(login), Some(model)) = (&b.account, &b.model) {
-            self.add(login, model);
+        match (&b.account, &b.model) {
+            (Some(login), Some(model)) => self.add(login, model),
+            // Of a document that cannot be read.
+            (Some(login), None) => *self.accounts.entry(login.clone()).or_default() += 1,
+            (None, _) => (),
         }
     }
     pub(crate) fn account(&self, login: &str) -> usize {

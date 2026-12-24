@@ -687,6 +687,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
         // The NOTE write can have succeeded just before a lost reply or

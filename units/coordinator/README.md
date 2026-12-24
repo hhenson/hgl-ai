@@ -82,6 +82,17 @@ Once the host answers, all of them are due, and the room is offered again.
 The health check `open-binds` names each such task and the host that gave no
 answer, and `why` shows each new try.
 
+A seat document that cannot be read holds its own task alone (#4394). Its worker
+still counts in `tasks_in_hand` and, as far as the document or its binding's
+turns name them, on its host, account and model. Other picks keep no room for the
+reviews of that task. The coordinator never writes the document. Once a step of
+the task needs it, the task is listed in `doc.coordinator.binds` and tried again
+as above until it can be read, and `open-binds` names the document and the fault.
+A document whose seat is not the one that its key names is such a fault too.
+An event that is judged by the worker's document, as the end of a turn that ran
+out, is kept in the task's row and judged then, in order. The health check
+`seat-documents` names every such document at once, also one of no task.
+
 The `park` of a refusal states what the task waits for in `for` (#3886):
 
 | `for` | Cause |

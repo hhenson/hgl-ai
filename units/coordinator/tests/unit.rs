@@ -642,6 +642,56 @@ fn load_and_holders_follow_the_effective_handoff() {
     );
 }
 
+/// Each of these documents is refused as a whole (#4394).
+#[test]
+fn a_seat_document_that_cannot_be_read_still_takes_its_place() {
+    let bound = json!({"number":1,"host":"a","account":"a","model":"balanced"});
+    let turn = json!({"body":{"binding":1,"host":"a","account":"a","model":"balanced"}});
+    let other = task(9).worker("impl").parts();
+    let mut with_text = bound.clone();
+    with_text["number"] = json!("1");
+    for (bad, places) in [
+        (json!({"bindings":[bound],"voided":[1]}), 1),
+        (json!({"bindings":[bound],"turns":"none"}), 1),
+        (json!({"bindings":[with_text]}), 1),
+        (
+            json!({"bindings":[{"number":1,"host":"a"}],"turns":[turn]}),
+            1,
+        ),
+        (
+            json!({"bindings":[{"number":1,"host":"a","account":"a"}]}),
+            1,
+        ),
+        (
+            json!({"bindings":[bound],"voided":"none","cleared":true}),
+            0,
+        ),
+        (json!({"bindings":[],"voided":"none"}), 0),
+        // The key alone still names the worker.
+        (json!({"bindings":[bound],"seat":"none"}), 1),
+        (json!({"bindings":[bound],"seat":{"kind":"work"}}), 1),
+        (json!({"bindings":[bound],"seat":other}), 1),
+    ] {
+        let mut f = fixtures();
+        f.rules.mix.truncate(1);
+        f.limit("a", 1);
+        let w = task(1).worker("impl");
+        let mut doc = bad.clone();
+        if bad.get("seat").is_none() {
+            doc["seat"] = w.parts();
+            assert!(f.snapshot.clone().seat(doc.clone()).is_err(), "{bad}");
+        }
+        let key = format!("doc.bridge.seat.{}", w.seat().key().unwrap());
+        f.snapshot.take(&key, &doc);
+        assert_eq!(f.snapshot.in_hand().len(), places, "{bad}");
+        let host = if places == 1 { "b" } else { "a" };
+        assert_eq!(f.select(2, "impl").unwrap().host, host, "{bad}");
+        // The place in N is taken as well.
+        f.rules.tasks_in_hand = Some(1);
+        assert_eq!(f.select(2, "impl").is_err(), places == 1, "{bad}");
+    }
+}
+
 #[test]
 fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
     let mut f = fixtures();

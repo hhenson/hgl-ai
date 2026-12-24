@@ -460,7 +460,10 @@ impl Dispatch {
         {
             return refused(format!("the control seat {seat} works this task"));
         }
-        let mut s = j.snapshot(hub).await?;
+        let mut s = j.taken(hub).await?;
+        if let Some(unread) = j.unread(&s) {
+            return refused(unread.to_string());
+        }
         let tasks = Self::slots(hub, &mut s).await?;
         let Some((_, state)) = tasks.into_iter().find(|(t, _)| t == task) else {
             return refused("state has no such task".into());

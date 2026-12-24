@@ -195,7 +195,7 @@ impl Dispatch {
         }
         let worker = task.worker("impl");
         let bound = r.worker
-            && j.snapshot(hub)
+            && j.taken(hub)
                 .await?
                 .workers
                 .get(&worker)
