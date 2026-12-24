@@ -1055,9 +1055,9 @@ async fn the_service_starts_runs_and_takes_them_on() {
     );
     assert_eq!(bench.run("hgraph").await["id"], "tick-b");
 
-    // What this version does not do is refused by its name.
-    for (action, why) in [("withdraw", "hgl-ai#4357"), ("again", "hgl-ai#4357")] {
-        let body = json!({ "action": action, "repo": "hgraph" });
+    // What the run is not in the state for is refused by its reason.
+    for (action, why) in [("abandon", "is for 0.9.42"), ("again", "has not stopped")] {
+        let body = json!({ "action": action, "repo": "hgraph", "version": "0.9.1" });
         let asked = Draft::new("req.release.run", body);
         let answer = operator.request(asked, bench.now() + wait).await.unwrap();
         let Answer::Reply(m) = answer else {

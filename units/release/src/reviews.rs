@@ -17,7 +17,13 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{redact::redact, revoked::Revoked, run::Change, sources::Landing, waits};
+use crate::{
+    redact::redact,
+    revoked::Revoked,
+    run::Change,
+    sources::{Landing, wrong},
+    waits,
+};
 
 mod request;
 
@@ -232,7 +238,8 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
-    let row = serde_json::from_value(doc.value).with_context(|| format!("{key} is no row"))?;
+    let row = serde_json::from_value(doc.value)
+        .map_err(|_| wrong(format!("{key}, what is known of a landing, cannot be read")))?;
     Ok(Some((row, doc.revision)))
 }
 
@@ -579,6 +586,20 @@ pub async fn closed(
         Some(l) if l.ours => Closed::No,
         Some(_) => Closed::Unknown,
     })
+}
+
+/// Take away the rows that cannot be read, before a new run. A landing without its row counts as
+/// one without a review, so nothing passes by this: it is asked for again.
+pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
+    for key in hub.doc_keys(&prefix(repo)?).await? {
+        if let Some(doc) = hub.doc_get(&key).await?
+            && serde_json::from_value::<Row>(doc.value).is_err()
+        {
+            tracing::warn!(%key, "it cannot be read, and is taken away");
+            hub.doc_delete(&key, doc.revision).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Take away the rows that no later release needs: of the landings that are `out`, and of

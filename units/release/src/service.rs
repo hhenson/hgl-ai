@@ -1,5 +1,5 @@
 //! The `release` service: the kit's `health`, `up` and `override` with `skip` and
-//! `unskip`; `req.release.run` with `prepare` and `sync`; and the events that start a run or
+//! `unskip`; `req.release.run`; and the events that start a run or
 //! move one on, or start the sync. An event of a landing or a review is kept, and one of a
 //! build, a test run or an issue makes the runs be looked at. The runs themselves are
 //! [`Preparer`]'s and the sync is [`Syncer`]'s, and both go on beside the messages.
@@ -17,11 +17,12 @@ use crate::{
     ask::is_unit,
     installed::Installed,
     list::{self, List},
-    prepare::{Preparer, Started},
+    prepare::{Act, Asked, Preparer, Started},
     proof,
     redact::line,
     schema,
     sync::Syncer,
+    way,
 };
 
 /// The tick that prepares what is due.
@@ -173,6 +174,29 @@ impl Unit for Release {
         }
         let word = |key: &str| msg.body[key].as_str();
         let repo = word("repo").unwrap_or_default();
+        let act = match (word("action"), word("version")) {
+            (Some("again"), _) => Some(Act::Again),
+            (Some("withdraw"), _) => Some(Act::Withdraw),
+            (Some("abandon"), Some(version)) => Some(Act::Abandon(version)),
+            _ => None,
+        };
+        if let Some(act) = act {
+            let asked = Asked {
+                id: &msg.env.id,
+                repo,
+                run: word("run"),
+                reason: word("reason"),
+                act,
+            };
+            return match self.preparer.act(&asked).await {
+                Ok(Started::Yes) => Reply::accepted(),
+                Ok(Started::No(why)) => Reply::refused(line(&why)),
+                Err(e) => Reply::refused(format!(
+                    "{}. Ask again, unless `hgl-ai release status` shows that it is done.",
+                    line(&format!("{e:#}"))
+                )),
+            };
+        }
         match word("action") {
             Some("prepare") => {
                 let started = self.preparer.start(repo, &msg.env.id, word("version"));
@@ -191,7 +215,7 @@ impl Unit for Release {
                 Ok(()) => Reply::accepted(),
                 Err(why) => Reply::refused(line(&why)),
             },
-            _ => Reply::refused("this version has `prepare` and `sync` (the rest: hgl-ai#4357)"),
+            _ => Reply::refused("the action is not known here"),
         }
     }
 }
@@ -228,6 +252,7 @@ pub async fn start(
             "evt.tester.verdict",
             "evt.tester.not_run",
         ])
+        .override_versions(&[way::VERSION])
         .start(unit)
         .await
 }

@@ -5,7 +5,10 @@ use std::cell::Cell;
 
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Handled, Hub, Running, clock::utc_stamp, hub::HubError};
-use hgl_ai_release::{prepare::Started, service, status};
+use hgl_ai_release::{
+    prepare::{Act, Asked, Started},
+    service, status,
+};
 use serde_json::{Value, json};
 
 #[path = "support/fleet.rs"]
@@ -912,6 +915,8 @@ async fn a_comment_that_is_not_answered_is_asked_for_again_and_holds_nothing() {
     case.bench.board.lock().unwrap().no_comments = true;
     case.receipt(receipt(4, 800, "clean")).await;
     assert_eq!(states(&case.look().await), DONE);
+    // Until then the operator is to be told that the unit does not publish.
+    case.unheard().await;
     let next = case.bench.preparer().advance_all().await;
     assert_eq!(next, case.bench.now() + Duration::hours(1));
     assert!(case.bench.issues.comments().is_empty());
@@ -2880,6 +2885,90 @@ async fn a_second_attempt_that_is_cut_off_anywhere_is_one_attempt() {
     for key in KEYS {
         assert_eq!(whole(Some((key, 0))).await.0, expected, "{key}");
     }
+}
+
+/// Every check holds, and the unit does not publish yet: the operator is told with the way, the
+/// owner releases it by hand, and the run ends for the next one.
+#[tokio::test]
+async fn a_run_that_is_proven_names_the_way_to_its_release() {
+    let case = Case::new().await;
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let text = case.status().await;
+    let shown = "stop at rehearsal: Every check holds";
+    let command = "    hgl-ai release withdraw hgraph\n";
+    assert!(text.contains(shown) && text.contains(command), "{text}");
+    case.unheard().await;
+    assert_eq!(case.bench.causes(), ["not_served rehearsal"]);
+    let at = case.bench.now();
+    let world = &case.bench.world;
+    world.publish("hgraph", "0.9.42", &case.first, at);
+    end(&case).await;
+    let fix = case.fix(4, None).await;
+    let next = case.bench.prepare("hgraph", "ask-2").await;
+    assert_eq!(
+        (&next["version"], &next["commit"]),
+        (&json!("0.9.43"), &json!(fix))
+    );
+}
+
+async fn end(case: &Case) {
+    let asked = Asked {
+        id: "end-1",
+        repo: "hgraph",
+        run: Some("ask-1"),
+        reason: None,
+        act: Act::Withdraw,
+    };
+    let went = case.bench.preparer().act(&asked).await.unwrap();
+    assert_eq!(went, Started::Yes);
+}
+
+/// What the run waits for, or what is known of a landing, cannot be read. The run stops with
+/// the command that ends it, and the next one takes the document away and goes on.
+#[tokio::test]
+async fn a_document_that_cannot_be_read_stops_only_its_run() {
+    for key in ["doc.release.waits.hgraph", "doc.release.landing.hgraph.3"] {
+        let case = Case::new().await;
+        case.prepare().await;
+        let unit = case.bench.unit();
+        let old = unit.doc_get(key).await.unwrap().unwrap();
+        let bad = json!({ "run": 1, "landed": 1 });
+        unit.doc_update(key, bad, old.revision).await.unwrap();
+        let stop = case.look().await["stop"].take();
+        let command = "hgl-ai release withdraw hgraph";
+        assert_eq!(stop["command"], command, "{key}: {stop}");
+        assert!(stop["reason"].as_str().unwrap().contains(key), "{stop}");
+        end(&case).await;
+        let next = case.bench.prepare("hgraph", "ask-2").await;
+        assert!(next["stop"].is_null(), "{key}: {next}");
+        assert_eq!(next["proofs"].as_array().unwrap().len(), 3, "{key}: {next}");
+    }
+}
+
+/// What is known of a landing that passed cannot be read once all three steps held. The run
+/// stops with its way, and does not wait in silence.
+#[tokio::test]
+async fn a_proven_run_stops_where_a_review_cannot_be_read() {
+    let case = Case::new().await;
+    case.prepare().await;
+    assert_eq!(states(&case.all_pass().await), DONE);
+    let key = "doc.release.landing.hgraph.3";
+    let unit = case.bench.unit();
+    let old = unit.doc_get(key).await.unwrap().unwrap();
+    let bad = json!({ "landed": 1 });
+    unit.doc_update(key, bad, old.revision).await.unwrap();
+    let run = case.look().await;
+    let command = "hgl-ai release withdraw hgraph";
+    assert_eq!(
+        (&run["stop"]["step"], &run["stop"]["command"]),
+        (&json!("reviews"), &json!(command))
+    );
+    end(&case).await;
+    // The landing counts as one without a review, and is asked for.
+    case.bench.prepare("hgraph", "ask-2").await;
+    case.unheard().await;
+    assert_eq!(case.reviews().len(), 1);
 }
 
 /// A run that is over leaves rows behind. The next one takes away what is out, and what never

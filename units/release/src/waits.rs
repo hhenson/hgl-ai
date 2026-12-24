@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use hgl_ai_kit::{Hub, hub::Revision, key_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::run::Run;
+use crate::{run::Run, sources::wrong};
 
 const PREFIX: &str = "doc.release.waits.";
 
@@ -138,8 +138,9 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
     let saved = match hub.doc_get(&key).await? {
         None => None,
         Some(doc) => {
+            // Without it the unit could take a cut that lacks a mend. A new run begins anew.
             let waits: Waits = serde_json::from_value(doc.value)
-                .with_context(|| format!("{key} cannot be read"))?;
+                .map_err(|_| wrong(format!("{key}, what the run waits for, cannot be read")))?;
             Some((waits, doc.revision))
         }
     };
@@ -151,6 +152,18 @@ pub async fn of(hub: &dyn Hub, run: &Run) -> Result<Held> {
             ..Waits::default()
         });
     Ok(Held { waits, saved, key })
+}
+
+/// Take away a document that cannot be read, before a new run. It is of one that is over.
+pub async fn clear(hub: &dyn Hub, repo: &str) -> Result<()> {
+    let key = key(repo)?;
+    if let Some(doc) = hub.doc_get(&key).await?
+        && serde_json::from_value::<Waits>(doc.value).is_err()
+    {
+        tracing::warn!(%key, "it cannot be read, and is taken away");
+        hub.doc_delete(&key, doc.revision).await?;
+    }
+    Ok(())
 }
 
 impl Held {

@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{Hub, hub::Revision, key_token, read_key_token};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{list::Names, schema};
 
@@ -187,6 +187,33 @@ impl Run {
         self.step(name)
             .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
     }
+}
+
+/// Whether the tag of the run can be there, by its document as it is, also where that cannot be
+/// read. Such a run is abandoned and not withdrawn.
+pub fn may_have_tag(value: &Value) -> bool {
+    let mut steps = value["steps"].as_array().into_iter().flatten();
+    value["state"] == "publishing" || steps.any(|step| step["name"] == "tag")
+}
+
+/// The command that ends a run whose document cannot be read, or that cannot be withdrawn.
+pub fn way_past(repo: &str, value: &Value) -> String {
+    if !may_have_tag(value) {
+        return format!("hgl-ai release withdraw {repo}");
+    }
+    let version = value["version"].as_str();
+    let version = version.filter(|v| {
+        schema::accepts(
+            "req.release.run.v1",
+            &json!({
+                "action": "abandon", "repo": repo, "version": v,
+            }),
+        )
+    });
+    format!(
+        "hgl-ai release abandon {repo} {}",
+        version.unwrap_or("VERSION")
+    )
 }
 
 /// The name of the run's document.
