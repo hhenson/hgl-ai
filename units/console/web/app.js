@@ -1,6 +1,6 @@
 import * as model from "./model.js";
 import { change, holding, pace, released } from "./smooth.js";
-import { canSignIn, onSession, send, signedIn } from "./session.js";
+import { canSignIn, onSession, onSignOut, send, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -193,7 +193,8 @@ function statusView({ active, queue }, day, open) {
         list([...silent.slice(0, 3).map((s) => `${s.unit} on ${s.host} since ${clock(s.silent)}`), ...(silent.length > 3 ? [`${silent.length - 3} more`] : [])]), ".") : null));
 }
 
-/** What the reader has chosen and written, by question. It outlives a sign-in in this tab. */
+/** What the reader has chosen and written, by question. It outlives a sign-in in this
+ *  tab, and ends with a sign-out: the next one to sign in here can be somebody else. */
 const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
 function drafted(id, change) {
   if (change) drafts[id] = { ...drafts[id], ...change };
@@ -241,7 +242,9 @@ async function reply(id) {
   if (!signedIn()) return ended(out);
   ended({ busy: true });
   try {
-    await send(`api/threads/${id}/answer`, said);
+    const { error } = await send(`api/threads/${id}/answer`, said);
+    // Taken and not recorded yet: it can still be refused, so what was written stays.
+    if (error) return ended({ why: error });
     // The button stays off until the question's own record says that it is answered.
     drafted(id);
     state.answered = { id, asks: q.asks };
@@ -710,6 +713,10 @@ document.addEventListener("click", (e) => {
   if (id) reply(id);
 });
 onSession(() => draw(true));
+onSignOut(() => {
+  for (const id of Object.keys(drafts)) drafted(id);
+  tries.clear();
+});
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
 }
