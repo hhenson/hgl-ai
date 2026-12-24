@@ -17,11 +17,15 @@ use hgl_ai_owner::{
 };
 use serde_json::{Value, json};
 
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
 #[path = "support/import.rs"]
 mod import;
+#[path = "support/release.rs"]
+mod release;
 #[path = "support/search.rs"]
 mod search;
 
@@ -95,7 +99,9 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules", "state"] {
+        for unit in [
+            "common", "owner", "bridge", "release", "rules", "state", "forge",
+        ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {
@@ -131,6 +137,15 @@ impl Fleet {
         let hub = self.bus.connect("rules");
         let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
         rules["deputy"] = deputy;
+        self.set_rules(rules).await;
+    }
+
+    /// The rules get this table of powers, and a day of 20 tasks.
+    async fn table(&self, powers: Value) {
+        let hub = self.bus.connect("rules");
+        let mut rules = hub.doc_get(RULES).await.unwrap().unwrap().value;
+        rules["powers"] = powers;
+        rules["deputy"]["limits"] = json!({ "task": 20 });
         self.set_rules(rules).await;
     }
 
@@ -195,9 +210,13 @@ impl Fleet {
     }
 
     async fn request(&self, who: &str, kind: &str, id: &str, body: Value) -> Reply {
+        self.ask(who, Draft::new(kind, body).id(id)).await
+    }
+
+    async fn ask(&self, who: &str, draft: Draft) -> Reply {
         let hub = self.bus.connect(who);
         let until = hub.clock().now() + Duration::hours(1);
-        let answer = hub.request(Draft::new(kind, body).id(id), until).await;
+        let answer = hub.request(draft, until).await;
         let Answer::Reply(m) = answer.unwrap() else {
             panic!("no answer")
         };

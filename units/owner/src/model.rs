@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use hgl_ai_kit::clock::parse_stamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const OWNER: &str = "owner";
 pub const OPERATOR: &str = "operator";
@@ -76,6 +77,146 @@ pub enum ChangeKind {
     Deploy,
     Again,
     EndRun,
+}
+
+/// What the deputy proposes, as a row of `powers` in the rules names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Act {
+    Task,
+    Pass,
+    Decision,
+    Priority,
+    Rule,
+    Way,
+    Again,
+    EndRun,
+    Land,
+    Deploy,
+}
+
+impl Act {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Act::Task => "task",
+            Act::Pass => "pass",
+            Act::Decision => "decision",
+            Act::Priority => "priority",
+            Act::Rule => "rule",
+            Act::Way => "way",
+            Act::Again => "again",
+            Act::EndRun => "end_run",
+            Act::Land => "land",
+            Act::Deploy => "deploy",
+        }
+    }
+}
+
+word_enum!(
+    /// `waiting` for the owner's tap; `doing`: recorded and on its way. Every other one is
+    /// an end.
+    ProposalState, "proposal state", {
+    Waiting => "waiting", Doing => "doing", Done => "done", Declined => "declined",
+    Refused => "refused", Replaced => "replaced", Closed => "closed" });
+
+impl ProposalState {
+    pub fn ended(self) -> bool {
+        !matches!(self, ProposalState::Waiting | ProposalState::Doing)
+    }
+}
+
+/// An act that the deputy wants done ([`crate::gate`]). Only its state and what follows
+/// from that change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub at: String,
+    pub act: Act,
+    /// The deputy's words.
+    pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Value>,
+    /// `pass`: the seat's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// `pass`, `decision`: the owner's message that it rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<DecisionRef>,
+    /// The note that started the deputy's turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub state: ProposalState,
+    /// What the unit read itself, for the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shows: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Leave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Its row in the thread's `changes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// `pass`: what became of its note.
+    #[serde(flatten)]
+    pub fate: Fate,
+}
+
+impl Proposal {
+    /// Shorten its texts to `max` bytes each; a request that is still long for its other
+    /// parts becomes one text. Whether something was cut.
+    fn shorten(&mut self, max: usize) -> bool {
+        let mut cut = false;
+        let mut texts = |fields: Option<&mut Value>| {
+            let fields = fields.and_then(Value::as_object_mut);
+            for value in fields.into_iter().flat_map(|m| m.values_mut()) {
+                if let Value::String(text) = value {
+                    cut |= shorten(text, max);
+                }
+            }
+        };
+        texts(self.shows.as_mut());
+        let mut body = self.request.as_mut().and_then(|r| r.get_mut("body"));
+        texts(body.as_deref_mut());
+        if let Some(body) = body {
+            let mut text = body.to_string();
+            if text.len() > 4 * max {
+                shorten(&mut text, max);
+                *body = serde_json::json!({ "shortened": text });
+                cut = true;
+            }
+        }
+        cut
+    }
+
+    /// `prop-1, 27 Nov 14:05, task done by tap: <sentence> (<reason>)`
+    fn shown(&self) -> String {
+        let by = self.by.map(|by| format!(" by {by}")).unwrap_or_default();
+        let mut s = format!(
+            "{}, {}, {} {}{by}: {}",
+            self.id,
+            short(&self.at),
+            self.act.as_str(),
+            self.state,
+            self.sentence
+        );
+        if let Some(why) = &self.reason {
+            s.push_str(&format!(" ({why})"));
+        }
+        if let Some(fate) = self.fate.line() {
+            s.push_str(&format!(" ({fate})"));
+        }
+        s
+    }
 }
 
 /// One option of a question: a short label and its line.
@@ -424,12 +565,16 @@ pub struct Thread {
     /// The changes recorded last; more can be in documents of their own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
+    /// What the deputy proposed, the oldest first; more that have ended can be in documents
+    /// of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<Proposal>,
     /// The place in the events' stream of the last event folded in.
     pub seq: u64,
     /// Messages left out of this record (the oldest), each in `doc.owner.whole.<id>.`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub older: u64,
-    /// Some text of this record is shortened, or decisions or changes are left out of it;
+    /// Some text of this record is shortened, or decisions, changes or proposals are left out;
     /// documents of their own have them whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -447,6 +592,8 @@ pub struct Limits {
     /// The decisions and the changes a record keeps, of each those written last.
     pub decisions: usize,
     pub changes: usize,
+    /// The proposals a record keeps, and how many can be open in one thread.
+    pub proposals: usize,
     /// A message body, a message's links, the context or the question in a record, each at
     /// most (bytes).
     pub text: usize,
@@ -472,6 +619,8 @@ pub struct Left {
     /// Decisions and changes that the record no longer holds.
     pub decisions: Vec<Decision>,
     pub changes: Vec<Change>,
+    /// Proposals that have ended and that the record no longer holds.
+    pub proposals: Vec<Proposal>,
 }
 
 const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
@@ -550,6 +699,14 @@ impl Thread {
                 left.cut.push(whole);
             }
         }
+        for p in &mut self.proposals {
+            cut |= p.shorten(limits.text);
+        }
+        while self.proposals.len() > limits.proposals
+            && let Some(p) = self.oldest_ended()
+        {
+            left.proposals.push(p);
+        }
         while self.decisions.len() > limits.decisions.max(1) {
             left.decisions.push(self.decisions.remove(0));
         }
@@ -562,18 +719,46 @@ impl Thread {
             left.dropped.push((self.older, self.messages.remove(0)));
             self.older += 1;
         }
+        let mut texts = limits.text;
         while self.encoded_len() > limits.record {
             if self.changes.len() > 1 {
                 left.changes.push(self.changes.remove(0));
             } else if self.decisions.len() > 1 {
                 left.decisions.push(self.decisions.remove(0));
+            } else if let Some(p) = self.oldest_ended() {
+                left.proposals.push(p);
+            } else if texts > LINE_MAX && !self.proposals.is_empty() {
+                texts = LINE_MAX;
+                for p in &mut self.proposals {
+                    cut |= p.shorten(texts);
+                }
             } else {
                 break;
             }
         }
-        cut |= !left.decisions.is_empty() || !left.changes.is_empty();
+        cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
         left
+    }
+
+    /// Take out the oldest proposal that has ended.
+    fn oldest_ended(&mut self) -> Option<Proposal> {
+        let at = self.proposals.iter().position(|p| p.state.ended())?;
+        Some(self.proposals.remove(at))
+    }
+
+    /// Close the proposals that wait for a tap. One on its way comes to its own end.
+    pub fn close_proposals(&mut self, at: &str) {
+        for p in &mut self.proposals {
+            if p.state == ProposalState::Waiting {
+                p.state = ProposalState::Closed;
+                p.ended_at = Some(at.to_owned());
+            }
+        }
+    }
+
+    pub fn proposal(&self, id: &str) -> Option<&Proposal> {
+        self.proposals.iter().find(|p| p.id == id)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -717,10 +902,16 @@ impl Thread {
         for c in &self.changes {
             s.push_str(&format!("  {}\n", c.shown()));
         }
+        if !self.proposals.is_empty() {
+            s.push_str("\nProposals:\n");
+        }
+        for p in &self.proposals {
+            s.push_str(&format!("  {}\n", p.shown()));
+        }
         if self.partial() {
             s.push_str(&format!(
                 "\nNot all of it: {} older messages are left out, long texts are shortened, and \
-                 older decisions and changes can be missing.\n",
+                 older decisions, changes and proposals can be missing.\n",
                 self.older
             ));
         }

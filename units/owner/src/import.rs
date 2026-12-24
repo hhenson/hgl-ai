@@ -291,6 +291,7 @@ fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
         about,
         ask,
         import: Some(digest),
+        release: None,
     })
 }
 
@@ -317,6 +318,7 @@ async fn decision(
                 about: None,
                 ask: None,
                 import: None,
+                release: None,
             };
             (id, (!there).then_some((how, None)))
         }
@@ -346,6 +348,7 @@ async fn decision(
             day: Some(day.to_owned()),
             decisions: vec![],
             changes: vec![],
+            proposals: vec![],
             seq: 0,
             older: 0,
             cut: false,

@@ -194,11 +194,93 @@ async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
         match end.as_mut().now_or_never() {
             Some(ended) => {
                 assert!(ends);
-                assert_eq!(ended.unwrap_err().to_string(), "builder unavailable");
+                assert_eq!(ended.unwrap().value["not_run_cause"], "ended");
             }
             None => assert!(!ends),
         }
     }
+}
+
+/// hgl-ai#4310: one build of a former start whose checkout cannot be given back, or whose
+/// result cannot be stated, keeps no other build waiting.
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_on_past_a_build_that_it_cannot_settle() {
+    for (field, bad) in [("taking_tree", json!(true)), ("notify_parts", json!(5))] {
+        let (_hub, h) = hub();
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        let mut stuck = record(FIRST, "running");
+        stuck[field] = bad;
+        h.doc_create(&key(FIRST), stuck).await.unwrap();
+        let mut next = record(SECOND, "queued");
+        next["head"] = "1".repeat(40).into();
+        h.doc_create(&key(SECOND), next).await.unwrap();
+        worker.reconcile_runs(h.clone()).await.unwrap();
+        worker.drained().await;
+        let row = get(h.as_ref(), FIRST).await.unwrap().value;
+        assert_eq!(row["not_run_cause"], "ended", "{field}: {row}");
+        // The checkout is tried again.
+        assert_eq!(worker.kept.has(FIRST), field == "taking_tree");
+        let row = get(h.as_ref(), SECOND).await.unwrap().value;
+        assert_eq!(row["status"], "not-run", "{field}: {row}");
+    }
+}
+
+/// hgl-ai#4310: a pending record that no job of its builder has.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_its_builder_lost_is_ended_and_asked_again() {
+    for status in ["queued", "running"] {
+        let (memory, clock) = MemoryHub::scripted();
+        let (memory, h) = on(memory);
+        let root = tempfile::tempdir().unwrap();
+        let worker = worker(root.path()).await;
+        let control = "doc.builder.control.host-a";
+        h.doc_create(control, json!({"state":"draining"}))
+            .await
+            .unwrap();
+        let mut lost = record(FIRST, status);
+        lost["asked"] = json!({"event":{"kind":"evt.lander.landed","id":"landing","body":{
+            "id":FIRST,"repo":"demo","unit":"demo","purpose":"artifact","head":"1".repeat(40)}}});
+        h.doc_create(&key(FIRST), lost).await.unwrap();
+        // The hub is away as the end is stated.
+        memory.cut("evt.builder.not_run", 0);
+        let ended = full_hub::with_time(&clock, worker.end(h.as_ref(), FIRST))
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+        assert_eq!(ended["published"], true);
+        let mut ask = message(&json!({"id":FIRST}));
+        ask.env.kind = "req.builder.again".into();
+        worker.request(h.clone(), &ask).await.unwrap();
+        let next = get(h.as_ref(), &next_id(&ask, "again")).await.unwrap();
+        assert_eq!(next.value["status"], "queued");
+        worker.quiesce();
+        worker.drained().await;
+    }
+}
+
+/// hgl-ai#4310: an adoption while such a build is ended starts no job for it.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_is_being_ended_is_not_dispatched() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "queued"))
+        .await
+        .unwrap();
+    let ending = memory.gate(&format!("put:{}", key(FIRST)));
+    let end = worker.end(h.as_ref(), FIRST);
+    let adopt = async {
+        ending.reached().await;
+        assert!(worker.active.lock().unwrap().contains_key(FIRST));
+        worker.adopt(&h).await.unwrap();
+        ending.open();
+    };
+    let (ended, ()) = tokio::join!(end, adopt);
+    let ended = ended.unwrap().value;
+    assert_eq!(ended["not_run_cause"], "ended", "{ended}");
+    assert!(worker.active.lock().unwrap().is_empty());
 }
 
 struct Activation;
@@ -800,7 +882,8 @@ async fn queued_records_say_what_they_wait_for() {
     let mut three = Box::pin(worker.claim_tree(h.as_ref(), third, &ends[2], &trees[2]));
     assert!(one.as_mut().now_or_never().is_none());
     assert!(two.as_mut().now_or_never().is_none());
-    let tree = "waits for the checkout of demo#12, which an earlier build has";
+    let tree = "waits for the checkout of demo#12, which an earlier build has: \
+                `hgl-ai build list` shows it";
     assert_eq!(says(SECOND).await, (Some(2), tree.into()));
     // THIRD came last, but has its checkout. The hub loses the reply to nothing here: it
     // refuses one write, which the next try makes good.
@@ -1282,10 +1365,8 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
         assert!(!root.join("artifacts").join(FIRST).exists());
         assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
-        assert_eq!(
-            worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string(),
-            "already built"
-        );
+        let why = worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string();
+        assert!(why.starts_with("already built"), "{why}");
     }
 }
 

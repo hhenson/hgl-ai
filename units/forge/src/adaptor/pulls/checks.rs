@@ -8,13 +8,36 @@ use std::collections::BTreeSet;
 
 const WHAT: &str = "commit statuses";
 
+/// What the latest statuses at `head` make together.
+pub(super) async fn read(repo: &ForgejoForge, head: &str) -> Result<(Checks, Option<CheckCounts>)> {
+    let (mut passed, mut failed) = (0, false);
+    let rows = rows(repo, head).await?;
+    for row in &rows {
+        let state = row.get("status").or_else(|| row.get("state"));
+        match state.and_then(Value::as_str) {
+            Some("success") => passed += 1,
+            Some("failure" | "error") => failed = true,
+            Some(_) => (),
+            None => return Err(resp(WHAT, "a status without its state")),
+        }
+    }
+    let total = rows.len() as u64;
+    let state = match total {
+        0 => return Ok((Checks::None, None)),
+        _ if failed => Checks::Fail,
+        _ if passed == total => Checks::Pass,
+        _ => Checks::Pending,
+    };
+    Ok((state, Some(CheckCounts { passed, total })))
+}
+
 /// The latest status of each context at `head`, complete. The forge counts them
 /// all in `X-Total-Count`: `total_count` is the page's length. A commit with
 /// none answers `{}` without the header.
-pub(super) async fn read(repo: &ForgejoForge, head: &str) -> Result<(Checks, Option<CheckCounts>)> {
+pub(in crate::adaptor) async fn rows(repo: &ForgejoForge, head: &str) -> Result<Vec<Value>> {
     let api = repo.repo_api(&repo.repo)?;
     let mut contexts = BTreeSet::new();
-    let (mut passed, mut failed) = (0, false);
+    let mut rows = Vec::new();
     let mut total: Option<u64> = None;
     for page in 1..=http::MAX_PAGES {
         let url = repo.url(&format!(
@@ -42,7 +65,7 @@ pub(super) async fn read(repo: &ForgejoForge, head: &str) -> Result<(Checks, Opt
             let none = matches!(body.get("total_count"), None | Some(Value::Null))
                 || body["total_count"] == 0;
             if page == 1 && body.is_object() && header.unwrap_or(0) == 0 && none {
-                return Ok((Checks::None, None));
+                return Ok(rows);
             }
             return Err(resp(WHAT, "empty page before the statuses were complete"));
         }
@@ -54,34 +77,20 @@ pub(super) async fn read(repo: &ForgejoForge, head: &str) -> Result<(Checks, Opt
             return Err(resp(WHAT, "a page names another commit or none"));
         }
         for row in statuses {
-            let state = row.get("status").or_else(|| row.get("state"));
-            match state.and_then(Value::as_str) {
-                Some("success") => passed += 1,
-                Some("failure" | "error") => failed = true,
-                Some(_) => (),
-                None => return Err(resp(WHAT, "a status without its state")),
-            }
             let context = row["context"]
                 .as_str()
                 .ok_or_else(|| resp(WHAT, "a status without its context"))?;
             if !contexts.insert(context.to_owned()) {
                 return Err(resp(WHAT, "a context repeats"));
             }
+            rows.push(row.clone());
         }
         let read = contexts.len() as u64;
         if read > count {
             return Err(resp(WHAT, "more statuses than X-Total-Count"));
         }
         if read == count {
-            let state = if failed {
-                Checks::Fail
-            } else if passed == count {
-                Checks::Pass
-            } else {
-                Checks::Pending
-            };
-            let total = count;
-            return Ok((state, Some(CheckCounts { passed, total })));
+            return Ok(rows);
         }
     }
     Err(resp(WHAT, "too many pages"))

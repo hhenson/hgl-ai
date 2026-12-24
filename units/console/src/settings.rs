@@ -15,7 +15,7 @@ use toml::{Table, Value};
 
 use crate::{
     redact::single_line,
-    signin::{guarded, settings::SignIn},
+    signin::{Unguarded, guarded, settings::SignIn},
 };
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
@@ -271,6 +271,8 @@ impl Settings {
 #[derive(Default)]
 pub struct Live {
     path: Option<PathBuf>,
+    /// Where the look at who can change the file begins: the root, but for a test.
+    top: PathBuf,
     state: Mutex<InForce>,
 }
 
@@ -283,10 +285,19 @@ struct InForce {
 }
 
 impl Live {
+    /// Each directory on the way to the file counts, from the root on.
     pub fn at(path: PathBuf) -> Self {
+        Self::below(Path::new("/"), path)
+    }
+
+    /// For a test alone, whose temporary directory can lie below one that others can write:
+    /// what is above `top`, a path without links, is not judged.
+    #[doc(hidden)]
+    pub fn below(top: &Path, path: PathBuf) -> Self {
         let live = Self {
             path: Some(path),
-            ..Self::default()
+            top: top.to_owned(),
+            state: Mutex::default(),
         };
         live.refresh();
         live
@@ -299,8 +310,8 @@ impl Live {
             ..InForce::default()
         };
         Self {
-            path: None,
             state: Mutex::new(state),
+            ..Self::default()
         }
     }
 
@@ -308,9 +319,9 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The host file, but for a test without one.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// Whether nobody else can change the host file. A test without one has nothing to guard.
+    pub(crate) fn guarded(&self) -> Result<(), Unguarded> {
+        (self.path.as_ref()).map_or(Ok(()), |path| guarded(&self.top, path))
     }
 
     /// The values in force, as the file was last read.
@@ -323,7 +334,7 @@ impl Live {
     pub fn refresh(&self) -> Settings {
         // Looked at first: a file that is closed between the two is not taken yet.
         let read = self.path.as_ref().map(|path| {
-            let unguarded = guarded(path).err();
+            let unguarded = self.guarded().err();
             settings::load_from::<Table>(path, "console").map(|table| (table, unguarded))
         });
         let mut state = self.state();
@@ -396,6 +407,26 @@ mod tests {
         // A key that is gone has its default again.
         assert_eq!(s.apply(&Table::new(), None), ["port is not set"]);
         assert_eq!(s, Settings::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_console_judges_each_directory_above_the_host_file_too() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+        let (open, own) = crate::signin::below_open();
+        let file = own.join("host.toml");
+        fs::write(&file, "[console]\nport = 0\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        Live::below(&own, file.clone()).guarded().unwrap();
+
+        let live = Live::at(file);
+        let e = live.guarded().unwrap_err();
+        assert!(e.open, "{e}");
+        // It names the first such directory from the root on: this one, or one above it.
+        let open = open.path().canonicalize().unwrap();
+        let named = |dir: &Path| e.to_string().starts_with(&format!("{}: ", dir.display()));
+        assert!(open.ancestors().any(named), "{e}");
+        assert!(live.check().detail.contains("sign_in is not read"));
     }
 
     #[test]

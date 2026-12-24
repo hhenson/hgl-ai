@@ -66,7 +66,7 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way
+/// `answer`, `owner_message`, `start`, `close`, `accept`, `decline`, `decide`, `correct`, `strike`. The operator's way
 /// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -123,6 +123,13 @@ pub enum Body {
         model: Option<String>,
     },
     Close,
+    /// The owner's tap on a proposal ([`crate::gate`]): no message of the thread.
+    Accept {
+        proposal: String,
+    },
+    Decline {
+        proposal: String,
+    },
     /// A decision of the owner in one line.
     Decide {
         line: String,
@@ -223,6 +230,10 @@ pub struct Signed {
     /// Never read from a body: the hub's sender says it.
     #[serde(skip)]
     pub via: Option<Via>,
+    /// The page's session, which a passkey opened. Never read with the rest of a body: the
+    /// unit takes it from the page alone.
+    #[serde(skip)]
+    pub session: Option<String>,
 }
 
 impl Signed {
@@ -400,6 +411,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         day: None,
         decisions: Vec::new(),
         changes: Vec::new(),
+        proposals: Vec::new(),
         seq: ev.seq.unwrap_or(0),
         older: 0,
         cut: false,
@@ -596,7 +608,11 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 return Err(refuse("only an open conversation is closed"));
             }
             t.state = ThreadState::Closed;
+            t.close_proposals(&ev.at);
             t.messages.push(message("closed".into()));
+        }
+        Body::Accept { .. } | Body::Decline { .. } => {
+            return Err(refuse("a tap is no message of the thread"));
         }
         Body::Decide {
             line,
@@ -671,6 +687,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                 return Err(refuse(format!("{} is not open: it is {}", t.id, t.state)));
             }
             t.state = ThreadState::Closed;
+            t.close_proposals(&ev.at);
             t.messages
                 .push(message(format!("closed by the operator: {reason}")));
         }
@@ -708,8 +725,8 @@ pub fn note_text(
     );
     match body {
         Body::Answer { .. } => Some(format!(
-            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nPost the ruling once \
-             on the owning issue. {cite}\n\nWhen you have acted on it, say what changed with \
+            "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nThe answer is recorded \
+             on its issue without you. When you have acted on it, say what changed with \
              `hgl-ai ask reply {} --outcome --body-file FILE`.",
             t.id,
             t.title,
@@ -736,6 +753,26 @@ pub fn note_text(
         )),
         _ => None,
     }
+}
+
+/// The text of the note that passes the owner's message `m` of `t` on to another seat. The
+/// deputy's `sentence` stands apart from it and says whose it is.
+pub fn passed_text(t: &Thread, m: &Message, sentence: &str) -> String {
+    let relayed = if m.relayed {
+        ", relayed by the operator"
+    } else {
+        ""
+    };
+    format!(
+        "[owner] Message from {}{relayed} in {} {}, passed on to you:\n\n{}\n\n---\nWhy it comes to \
+         you, in the words of the deputy, not the owner's: {sentence}\n\nAnswer in the thread with \
+         `hgl-ai ask reply {}`.",
+        m.author(),
+        t.id,
+        t.title,
+        m.body.trim_end(),
+        t.id,
+    )
 }
 
 #[cfg(test)]
@@ -787,6 +824,7 @@ mod tests {
             handle: Some("HPH".into()),
             relayed: false,
             via: None,
+            session: None,
         }
     }
 
@@ -850,7 +888,8 @@ mod tests {
             ),
             "{n}"
         );
-        assert!(n.contains("`HPH, 2026-11-27: \"...\"`"), "{n}");
+        // The forge adaptor records it on its issue, so the seat is not asked to.
+        assert!(!n.contains("owning issue"), "{n}");
         assert_eq!(t2.messages.last().unwrap().signature(), "HPH, 27 Nov 11:00");
 
         // A second answer is refused, and the record has the first.

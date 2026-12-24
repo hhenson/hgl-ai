@@ -118,6 +118,10 @@ impl Order {
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
+        // The owner's tap is of the second version alone.
+        if matches!(self.body["type"].as_str(), Some("accept" | "decline")) {
+            draft = draft.v(2);
+        }
         match hub.request(draft, hub.clock().now() + wait).await? {
             Answer::Reply(m) => {
                 let (id, reply) = Reply::of(&m.body).context("invalid reply")?;

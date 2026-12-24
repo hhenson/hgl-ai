@@ -19,10 +19,25 @@ use axum::{
 pub use auth::{Auth, Session};
 pub(crate) use pages::only_own_cookies;
 pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
-pub(crate) use store::guarded;
 pub use store::{Known, passkeys, remove_passkey};
+pub(crate) use store::{Unguarded, guarded};
 
 use crate::web::App;
+
+/// A test's own directory, by a path without links, in one that others can write: a farm
+/// builder has its temporary directories below such a one. It goes with the first value.
+#[cfg(test)]
+pub(crate) fn below_open() -> (tempfile::TempDir, std::path::PathBuf) {
+    let open = tempfile::tempdir().unwrap();
+    let own = open.path().canonicalize().unwrap().join("test");
+    std::fs::create_dir(&own).unwrap();
+    #[cfg(unix)]
+    for (dir, mode) in [(open.path(), 0o775), (own.as_path(), 0o755)] {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    (open, own)
+}
 
 pub fn routes() -> Router<Arc<App>> {
     let file = |kind: &'static str, text: &'static str| {

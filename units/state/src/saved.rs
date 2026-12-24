@@ -40,70 +40,69 @@ struct Section {
     parts: Vec<String>,
 }
 
-/// The saved picture with the entries after it, up to `before`. `None`: read
-/// the whole index. Only the ordered path of a live event is taken here; what
-/// that one reads the whole index for is left to it here too.
+/// The saved picture with the entries after it, up to `before`, or why the
+/// whole index must be read.
 pub(super) async fn resume(
     hub: &dyn Hub,
     delivering: Option<u64>,
     before: Option<u64>,
     reading: &Reading,
-) -> Result<Option<Picture>> {
+) -> Result<Result<Picture, String>> {
+    let no = |why: &str| Ok(Err(why.to_owned()));
     let Some(doc) = hub.doc_get(HEAD).await? else {
-        return Ok(None);
+        return no("no picture is saved");
     };
     let Ok(head) = serde_json::from_value::<Head>(doc.value) else {
-        return Ok(None);
+        return no("the saved picture was set aside");
     };
     let covered = |seq: Option<u64>| seq.is_some_and(|seq| seq <= head.through);
-    if head.fold != FOLD || covered(delivering) || covered(before) {
-        return Ok(None);
+    if head.fold != FOLD {
+        return no("the saved picture is of a build that folds otherwise");
+    }
+    if covered(delivering) || covered(before) {
+        return no("the event comes before the end of the saved picture");
     }
     let mut later = places(hub).await?;
     let count = later.len();
     later.retain(|&seq| seq > head.through);
     // Another writer can have added an earlier entry since.
     if (count - later.len()) as u64 != head.entries {
-        return Ok(None);
+        return no("the index has another event before the end of the saved picture");
     }
     later.retain(|&seq| before.is_none_or(|limit| seq < limit));
     // After a late event some written parts can be obsolete, which only the
     // whole read finds.
     if delivering.is_some() && later.last().copied() != delivering {
-        return Ok(None);
+        return no("the event comes before others that are folded");
     }
     let Some(mut picture) = load(hub, &head, reading).await? else {
-        return Ok(None);
+        return no("the saved picture cannot be read");
     };
     let total = later.len();
     reading.began(format!(
         " from the picture saved at place {} and {total} later events",
         head.through
     ));
+    let mut entries = Vec::with_capacity(total);
     for (n, seq) in later.into_iter().enumerate() {
-        reading.step("later events folded", n, total).await;
-        let entry = Entry::read(hub, seq).await?;
-        let mut event = Event::new(&entry.msg, entry.at);
-        // These change what an earlier event means.
-        let whole = entry.retried.is_some()
-            || disposition(&entry.msg).is_some()
-            || picture.table.needs_discovery(&event)
-            || !event.valid();
-        if whole {
-            reading.began(String::new());
-            return Ok(None);
-        }
-        picture.entries += 1;
-        if entry.pending && delivering != Some(seq) {
-            picture.pass_over(&entry.msg);
-            picture.unsettled = picture.unsettled.or(Some(seq));
-        } else if !picture.fold(hub, &mut event).await? {
-            reading.began(String::new());
-            return Ok(None);
-        }
+        reading.step("later events read", n, total).await;
+        entries.push(Entry::read(hub, seq).await?);
     }
-    picture.publish_summaries()?;
-    Ok(Some(picture))
+    let mut why = picture
+        .fold_later(hub, &entries, delivering, reading)
+        .await?;
+    // The task that had the event before can have documents that only the
+    // whole read finds.
+    if why.is_none() && picture.table.moved {
+        why = Some("a later link moves an event from one task to another".into());
+    }
+    Ok(match why {
+        Some(why) => {
+            reading.began(String::new());
+            Err(why)
+        }
+        None => Ok(picture),
+    })
 }
 
 async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Picture>> {
@@ -238,13 +237,13 @@ fn split(picture: &Picture) -> Result<Vec<(String, String)>> {
 }
 fn groups<T: Serialize>(
     kind: &str,
-    of: &BTreeMap<Task, T>,
+    of: &BTreeMap<Task, Arc<T>>,
     out: &mut Vec<(String, String)>,
 ) -> Result<()> {
     let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (task, v) in of {
         let group = (&task.repo, task.issue / GROUP);
-        groups.entry(group).or_default().push((task, v));
+        groups.entry(group).or_default().push((task, v.as_ref()));
     }
     for ((repo, n), rows) in groups {
         out.push((format!("{kind}/{repo}/{n}"), serde_json::to_string(&rows)?));
@@ -265,16 +264,19 @@ fn join(sections: &[(&str, String)]) -> Result<Picture> {
             "days" => picture.days = serde_json::from_str(text)?,
             "work" => {
                 let rows: Vec<(Task, tasks::Work)> = serde_json::from_str(text)?;
+                let rows = rows.into_iter().map(|(t, v)| (t, Arc::new(v)));
                 picture.work.extend(rows);
             }
             "threads" => {
                 let rows: Vec<(Task, thread::Thread)> = serde_json::from_str(text)?;
+                let rows = rows.into_iter().map(|(t, v)| (t, Arc::new(v)));
                 picture.threads.extend(rows);
             }
             other => anyhow::bail!("unknown section {other}"),
         }
     }
     picture.saved = picture.entries;
+    picture.saved_through = picture.through;
     Ok(picture)
 }
 

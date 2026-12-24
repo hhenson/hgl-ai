@@ -190,6 +190,7 @@ async fn contracts_for_signed_facts_and_read() {
         service.rows = binding::rows(&["demo", "hgl-ai"]);
         let copied = service.repos.values().cloned().collect();
         service.find = find::Texts::new(copied, Some(copy), FindFigures::default(), None).public();
+        service.repos.insert("owner/hgraph".into(), reads::hgraph());
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
@@ -400,6 +401,7 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 
 mod binding;
 mod issues;
+mod reads;
 mod recovery;
 mod risk_document;
 mod words;

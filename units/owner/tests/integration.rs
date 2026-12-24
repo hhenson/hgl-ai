@@ -154,7 +154,9 @@ fn command(dir: &OwnedDir, settings: &Path, args: &[&str]) -> Command {
 #[tokio::test]
 async fn a_question_is_answered_once_and_its_seat_is_told() {
     let bridge_id = "bridge.host-a";
-    let who = ["owner", bridge_id, "rules", "console", "slack", "operator"];
+    let who = [
+        "owner", bridge_id, "rules", "release", "console", "slack", "operator",
+    ];
     let live = LaidOut::start(&layout(), &who).await;
     let dir = OwnedDir::new("owner").unwrap();
     let settings = host_file(&live, &dir);
@@ -255,6 +257,27 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
         .unwrap();
     bridge.publish(reply).await.unwrap();
     until(&mut record, |t| t["messages"][1]["sender"] == "seat-ctl").await;
+
+    // A release's question: the operator's yes leaves it open, and the page's is taken.
+    let path = "release/evt.release.question.v1.examples/ok/ask.json";
+    let mut asked = example(path, "release-1");
+    let r = "q-43460001";
+    asked.about.as_mut().unwrap().ask = Some(r.into());
+    let mut card = operator
+        .doc_watch(&format!("doc.owner.thread.{r}"))
+        .await
+        .unwrap();
+    let release = connect("release").await.unwrap();
+    release.publish(asked).await.unwrap();
+    until(&mut card, |t| t["state"] == "open").await;
+    let relayed = ["thread", "answer", r, "option", "yes"];
+    let refused = command(&relayed).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let yes = json!({ "id": r, "type": "answer", "choice": "option", "option": "yes",
+        "user": "github:o", "session": "ses-1" });
+    let yes = Draft::new("req.owner.answer", yes).v(2).id("yes-1");
+    assert_eq!(thread_of(&ask(&console, yes).await), r);
+    until(&mut card, |t| t["answer"]["option"] == "yes").await;
 
     // The operator's commands.
     let list = text(&command(&["thread", "list"]).output().unwrap());
@@ -370,6 +393,73 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let checks = checks.as_array().unwrap().iter();
     let bad: Vec<_> = checks.filter(|c| c["level"] != "ok").collect();
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// With the reads and the rights of the real layout: the deputy's proposal becomes a write of
+/// the forge once the owner has tapped it, and its reply a change of the thread. A reply that
+/// leaves the outcome open brings the same write again, which this hub lets through.
+#[tokio::test]
+async fn a_proposal_is_tapped_and_done() {
+    let bridge_id = "bridge.host-a";
+    let who = ["owner", bridge_id, "rules", "console", "forge", "operator"];
+    let live = LaidOut::start(&layout(), &who).await;
+    let dir = OwnedDir::new("owner-gate").unwrap();
+    let settings = host_file(&live, &dir);
+    let host = fs::read_to_string(&settings).unwrap();
+    let host = host + "[owner.tuning]\nact_wait_seconds = 5\n";
+    fs::write(&settings, host).unwrap();
+    let connect = async |who: &str| live.connect(who, Arc::new(UtcClock)).await.unwrap();
+    let (bridge, console) = (connect(bridge_id).await, connect("console").await);
+    let (forge, operator) = (connect("forge").await, connect("operator").await);
+    let rules = json!({
+        "deputy": { "host": "host-a", "default": "quick",
+            "models": { "quick": { "model": "model-a", "accounts": ["claude-a"] } } },
+        "powers": { "task": { "asked": "tap", "alone": "tap" } },
+    });
+    let writer = connect("rules").await;
+    writer.doc_create("doc.rules.rules", rules).await.unwrap();
+    let mut asked = forge.requests("forge").await.unwrap();
+    let _daemon = Daemon(command(&dir, &settings, &["serve"]).spawn().unwrap());
+
+    let c = thread_of(&ask(&console, words("start-slack", "start-1")).await);
+    let name = format!("doc.owner.thread.{c}");
+    let mut record = operator.doc_watch(&name).await.unwrap();
+    let path = "roles/evt.roles.proposed.v1.examples/ok/task.json";
+    let mut proposed = example(path, "proposed-1");
+    proposed.about = Some(hgl_ai_kit::About {
+        ask: Some(c.clone()),
+        ..Default::default()
+    });
+    bridge.publish(proposed).await.unwrap();
+    until(&mut record, |t| t["proposals"][0]["state"] == "waiting").await;
+    let tap = json!({ "type": "accept", "id": c, "proposal": "prop-3964-task",
+        "session": "ses-1", "user": "github:owner-login" });
+    let tap = Draft::new("req.owner.answer", tap).v(2).id("tap-1");
+    assert_eq!(ask(&console, tap).await.state, State::Done);
+
+    let write = asked.next().await.unwrap().unwrap();
+    let m = write.message.clone().unwrap();
+    assert_eq!((m.env.sender.as_str(), m.env.v), ("owner", 2));
+    let open = "not confirmed in time: the forge could not be reached. Ask again under the \
+                same key: it is not made twice";
+    let open = Reply::refused(open).body(&m.env.id);
+    forge.answer(&m, open).await.unwrap();
+    write.ack().await.unwrap();
+    let first = m;
+    let write = asked.next().await.unwrap().unwrap();
+    let m = write.message.clone().unwrap();
+    assert_ne!(m.env.id, first.env.id);
+    assert_eq!(m.body, first.body);
+    let filed = json!({ "op": "create_issue", "key": m.body["key"], "number": 40,
+        "created": true });
+    let filed = Reply::value(filed).body(&m.env.id);
+    forge.answer(&m, filed).await.unwrap();
+    write.ack().await.unwrap();
+    let t = until(&mut record, |t| t["proposals"][0]["state"] == "done").await;
+    assert_eq!(
+        (&t["changes"][0]["issue"], &t["changes"][0]["by"]),
+        (&json!(40), &json!("tap"))
+    );
 }
 
 /// As many threads as v2 has, and more text: found by the real program, right after a write
