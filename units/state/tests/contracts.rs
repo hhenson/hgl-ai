@@ -26,6 +26,19 @@ async fn service() {
     let staged = Staged::new(|name| !name.starts_with(turns));
     let roots = [staged.contracts()];
     fs::create_dir_all(roots[0].join(turns)).unwrap();
+    // The requests to rebuild a thread and a timeline name a task that no
+    // example event is about. Open it.
+    let events = "forge/evt.forge.issue.v1.examples/ok";
+    let opened = &inputs::CONTRACTS[&format!("{events}/opened-with-text.json")];
+    let mut opened: serde_json::Value = serde_json::from_str(opened).unwrap();
+    opened["env"]["id"] = "issue-2449".into();
+    opened["env"]["about"]["repo"] = "hgl-ai".into();
+    opened["body"]["number"] = 2449.into();
+    fs::write(
+        roots[0].join(events).join("opened-2449.json"),
+        opened.to_string(),
+    )
+    .unwrap();
     let mut count = 0;
     for (name, text) in inputs::CONTRACTS
         .iter()

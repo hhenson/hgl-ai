@@ -120,7 +120,7 @@ fn main() {
             id.split('.').nth(1).unwrap()
         } else if matches!(id, "up.v1" | "override-record.v1") {
             "common"
-        } else if id.starts_with("doc.state.") || id == "override.state.v1" {
+        } else if id.starts_with("doc.state.") || id.starts_with("override.state.v") {
             "state"
         } else if id == "doc.rules.v2" {
             "rules"

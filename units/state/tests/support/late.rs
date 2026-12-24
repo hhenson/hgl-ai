@@ -215,15 +215,20 @@ async fn health_answers_during_a_full_fold_and_says_why_it_runs() {
     let bad = "state/override.state.v1.examples/bad/key-of-another-unit.json";
     let mut bad: Value = serde_json::from_str(&inputs::CONTRACTS[bad]).unwrap();
     let mut rebuild = example("override.state.v1", "rebuild");
-    for (request, id) in [(&mut bad, "a-bad-one"), (&mut rebuild, "a-rebuild")] {
+    let mut whole = example("override.state.v2", "rebuild-thread");
+    for (request, id) in [
+        (&mut bad, "a-bad-one"),
+        (&mut rebuild, "a-rebuild"),
+        (&mut whole, "a-whole-thread"),
+    ] {
         request["env"]["id"] = json!(id);
         bus.inject("req.state.override", serde_json::to_vec(request).unwrap());
     }
     let told = service
-        .wait(|s| s.deferred.iter().any(|id| id == "a-rebuild"))
+        .wait(|s| s.deferred.iter().any(|id| id == "a-whole-thread"))
         .await;
     assert!(told.answered.iter().any(|id| id == "a-bad-one"));
-    assert_eq!(told.deferred, ["a-rebuild"]);
+    assert_eq!(told.deferred, ["a-rebuild", "a-whole-thread"]);
     reading.open();
     let done = service
         .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))

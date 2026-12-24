@@ -140,13 +140,16 @@ the three times in milliseconds, which are never off.
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 
 With a step pool a step reserves what it was measured to use (hgl-ai#4399): the highest
-`peak_bytes` of its recent runs and the margin, but no more than its limit, and no margin
-beyond the pool. The runs that count are those of the same repository, unit, step and
+`peak_bytes` of its recent runs and the margin, but no more than its limit or the pool.
+The runs that count are those of the same repository, unit, step and
 purpose on this host, passed or failed. A step that was stopped does not count.
 
 - Before its first measured run a step reserves its recipe's `memcap_gb`, and without
   one `step_unmeasured_gib`. If the recipe has `memory_per_job_mib`, that times the
   jobs is reserved instead.
+- A peak counts with the jobs of its run: with that estimate, each job that a step gets
+  beyond those of a measured run adds it to that run's figure (hgl-ai#4461). It gets no
+  more jobs than fit in what is free.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it). A step that uses
   more than it reserved goes on, and its new peak counts from the next run.
 - On macOS a step still reserves its limit: the record of its profile holds the two

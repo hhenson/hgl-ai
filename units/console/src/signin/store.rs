@@ -161,8 +161,11 @@ impl From<Unguarded> for AuthError {
 /// Who can change the host file can name himself in `users`, or give a provider's address
 /// of his own. So it, and each directory and link on the way to it, belong to root or to
 /// this login, and nobody else may write there. Root, who removes a passkey, may read any.
+///
+/// Only `top` and what lies below it are judged; `top` is a path without links. The console
+/// always gives the root ([`crate::settings::Live::at`]), a test its own directory.
 #[cfg(unix)]
-pub(crate) fn guarded(host_file: &Path) -> Result<(), Unguarded> {
+pub(crate) fn guarded(top: &Path, host_file: &Path) -> Result<(), Unguarded> {
     use std::{ffi::OsString, os::unix::fs::MetadataExt as _, path::Component};
     /// As many links as Linux follows.
     const LINKS: u32 = 40;
@@ -183,6 +186,7 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), Unguarded> {
         let why = format!("mode {mode:o} lets group or others change who may sign in");
         open(path, &why)
     };
+    let judged = |path: &Path| path.starts_with(top);
     let own = own_login()?;
     let named = std::path::absolute(host_file).map_err(|e| setup(host_file, e))?;
     let (mut at, mut left, mut links) = (PathBuf::from("/"), parts(&named), 0);
@@ -196,10 +200,10 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), Unguarded> {
         let m = std::fs::symlink_metadata(&next).map_err(|e| setup(&next, e))?;
         // In a directory such as /tmp nobody can replace another's directory.
         let kept = dir.mode() & 0o1000 != 0 && m.is_dir();
-        if dir.mode() & 0o022 != 0 && !kept {
+        if judged(&at) && dir.mode() & 0o022 != 0 && !kept {
             return Err(by_mode(&at, dir.mode()));
         }
-        if ![0, own].contains(&m.uid()) && own != 0 {
+        if judged(&next) && ![0, own].contains(&m.uid()) && own != 0 {
             return Err(open(
                 &next,
                 "its owner, neither root nor the console's login, can change who may sign in",
@@ -220,14 +224,14 @@ pub(crate) fn guarded(host_file: &Path) -> Result<(), Unguarded> {
         }
     }
     let m = std::fs::metadata(&at).map_err(|e| setup(&at, e))?;
-    if m.mode() & 0o022 != 0 {
+    if judged(&at) && m.mode() & 0o022 != 0 {
         return Err(by_mode(&at, m.mode()));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn guarded(_: &Path) -> Result<(), Unguarded> {
+pub(crate) fn guarded(_: &Path, _: &Path) -> Result<(), Unguarded> {
     Ok(())
 }
 
@@ -404,6 +408,7 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
     use super::*;
+    use crate::signin::below_open;
 
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -422,8 +427,8 @@ mod tests {
 
     #[test]
     fn a_host_file_that_others_can_change_is_refused() {
-        let d = tempfile::tempdir().unwrap();
-        let (etc, far) = (d.path().join("etc"), d.path().join("far"));
+        let (_open, top) = below_open();
+        let (etc, far) = (top.join("etc"), top.join("far"));
         for dir in [&etc, &far] {
             fs::create_dir(dir).unwrap();
             chmod(dir, 0o755);
@@ -433,22 +438,22 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         // Others may read it.
         chmod(&file, 0o644);
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
         for (path, mode) in [(&file, 0o664), (&file, 0o646), (&far, 0o775), (&etc, 0o757)] {
             let before = fs::metadata(path).unwrap().permissions();
             chmod(path, mode);
-            let e = guarded(&link).unwrap_err().to_string();
+            let e = guarded(&top, &link).unwrap_err().to_string();
             assert!(e.contains("change who may sign in"), "{e}");
             fs::set_permissions(path, before).unwrap();
         }
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
     }
 
     #[test]
     fn each_link_and_directory_on_the_way_to_the_host_file_counts() {
         use std::os::unix::fs::symlink;
-        let d = tempfile::tempdir().unwrap();
-        let at = |name: &str| d.path().join(name);
+        let (_open, top) = below_open();
+        let at = |name: &str| top.join(name);
         for dir in ["etc", "mid", "mid/deep", "top", "top/far"] {
             fs::create_dir(at(dir)).unwrap();
             chmod(&at(dir), 0o755);
@@ -460,23 +465,23 @@ mod tests {
         symlink("../way/host.toml", at("mid/deep/host.toml")).unwrap();
         symlink("../top/far", at("mid/way")).unwrap();
         let link = at("etc/host.toml");
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
         for open in ["etc", "mid", "mid/deep", "top", "top/far"] {
             chmod(&at(open), 0o775);
-            let e = guarded(&link).unwrap_err().to_string();
+            let e = guarded(&top, &link).unwrap_err().to_string();
             let named = format!("{}: mode 775", at(open).canonicalize().unwrap().display());
             assert!(e.starts_with(&named), "{open}: {e}");
             chmod(&at(open), 0o755);
         }
         // Like /tmp: a directory in it stays another's, but a link or a file does not count.
         chmod(&at("top"), 0o1777);
-        guarded(&link).unwrap();
+        guarded(&top, &link).unwrap();
         chmod(&at("etc"), 0o1777);
-        assert!(guarded(&link).is_err());
+        assert!(guarded(&top, &link).is_err());
         chmod(&at("etc"), 0o755);
 
         symlink("round", at("etc/round")).unwrap();
-        let e = guarded(&at("etc/round")).unwrap_err();
+        let e = guarded(&top, &at("etc/round")).unwrap_err();
         assert!(!e.open && e.to_string().contains("too many links"), "{e}");
     }
 

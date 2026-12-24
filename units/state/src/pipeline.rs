@@ -4,6 +4,19 @@ use super::*;
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 
+// Each test run that a retry took the place of, with that retry.
+pub(super) type Retries = BTreeMap<String, String>;
+// The last retry in the chain from `id`, which stands in its place.
+pub(super) fn heir<'a>(retries: &'a Retries, id: &'a str) -> &'a str {
+    let mut last = id;
+    // Bounded, as links that contradict each other could form a ring.
+    for _ in 0..retries.len() {
+        let Some(next) = retries.get(last) else { break };
+        last = next;
+    }
+    last
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Table {
     #[serde(with = "saved::pairs")]
@@ -30,6 +43,8 @@ pub struct Table {
     #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
+    // They are no replaced work, so `gate_replaced` does not list them.
+    retried: Retries,
     unresolved_heads: BTreeSet<((String, u64), String)>,
     // Every PR that an event named.
     seen: BTreeSet<(String, u64)>,
@@ -74,11 +89,35 @@ enum Lifecycle {
     Reopening(u64),
     Closed,
 }
+// A result of a gate's test, in the order of EVT.
+#[derive(Clone, Serialize, Deserialize)]
+struct GateTest {
+    // As in `Row.items`. A verdict has no reason.
+    item: Value,
+    replaces: Value,
+    not_run: bool,
+    // False for a verdict, and for an item that was dropped for good.
+    stands: bool,
+}
+impl GateTest {
+    fn same_slot(&self, other: &Self) -> bool {
+        ["main", "platform"]
+            .iter()
+            .all(|k| self.item[k] == other.item[k])
+    }
+    // A stop takes the slot. A verdict settles the stops of its own build.
+    fn takes(&self, old: &Self) -> bool {
+        self.same_slot(old) && (self.not_run || self.item["build"] == old.item["build"])
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Row {
     doc: Value,
     authoritative: bool,
     items: Vec<Value>,
+    // They tell which item stands once a retry takes the place of a run that
+    // had displaced another.
+    tests: Vec<GateTest>,
     #[serde(with = "saved::one")]
     active: Option<Value>,
     #[serde(with = "saved::one")]
@@ -294,6 +333,9 @@ impl Table {
             .get(repo)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+    pub(super) fn retried(&self, result: &ResultWork) -> bool {
+        self.retried.contains_key(&result.id)
     }
     pub fn heads(&self) -> Heads {
         self.heads.clone()
@@ -532,10 +574,28 @@ impl Table {
         if let Some(replaced) = self.heads.record_replacement(e) {
             for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
                 if r == repo {
-                    row.items.retain(|i| {
-                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
-                    });
+                    let live =
+                        |i: &Value| !replaced.contains(&i["id"]) && !replaced.contains(&i["build"]);
+                    row.keep(live);
                     row.publish(e, replaced, out);
+                }
+            }
+        }
+        if e.unit == "tester"
+            && is_result(e.kind)
+            && let Some(old) = e.b["retry_of"].as_str()
+        {
+            let work = ResultWork::read(e);
+            self.retried.insert(old.into(), work.id.clone());
+            // This one can be out of force itself, and is then not folded
+            // below. The attempt that it names is out of force all the same.
+            if self.retried.contains_key(&work.id) || self.heads.obsolete(e, repo) {
+                let replaced = self.heads.replaced.get(repo);
+                let replaced = replaced.map(Vec::as_slice).unwrap_or_default();
+                for ((r, _), row) in &mut self.rows {
+                    if r == repo && row.retire(old, &self.retried) {
+                        row.publish(e, replaced, out);
+                    }
                 }
             }
         }
@@ -708,7 +768,7 @@ impl Table {
         }
         if closes {
             row.doc["closed"] = json!(true);
-            row.items.clear();
+            row.keep(|_| false);
             row.wait = None;
         }
         match e.kind {
@@ -727,7 +787,7 @@ impl Table {
                 row.doc["updated"] = json!(e.stamp);
             }
             "evt.lander.landed" => {
-                row.items.clear();
+                row.keep(|_| false);
                 row.wait = None;
                 row.doc["landed"] = json!({"merge":b["merge"]["merge_commit"],"main":b["merge"]["resulting_main"],"at":e.at});
             }
@@ -736,9 +796,14 @@ impl Table {
             | "evt.tester.not_run"
             | "evt.builder.built"
             | "evt.tester.verdict"
-                if head.is_some() =>
+                if head.is_some() && !self.retried.contains_key(&ResultWork::read(e).id) =>
             {
-                row.result(e)
+                row.result(e);
+                if e.unit == "tester"
+                    && let Some(old) = b["retry_of"].as_str()
+                {
+                    row.items.retain(|i| i["id"] != old);
+                }
             }
             _ => {}
         }
@@ -795,13 +860,13 @@ impl Row {
         let b = e.b;
         if b["main"].is_string() {
             self.doc["gate_main"] = b["main"].clone();
-            self.items.retain(|v| v["main"] == b["main"]);
+            self.keep(|v| v["main"] == b["main"]);
             self.active = Some(b["main"].clone());
         }
         if matches!(text(&b["outcome"]), "ready" | "fails")
             || (e.kind == "evt.lander.refused" && b["failure"] != "build_not_run")
         {
-            self.items.clear();
+            self.keep(|_| false);
         }
         self.wait = None;
         let hold = landing_hold(b);
@@ -830,6 +895,55 @@ impl Row {
         }
         self.wait = Some(wait);
     }
+    // Drop each item that is not live. Its run still displaced what it did.
+    fn keep(&mut self, live: impl Fn(&Value) -> bool) {
+        self.items.retain(|i| live(i));
+        for test in &mut self.tests {
+            test.stands &= live(&test.item);
+        }
+    }
+    // A retry took the place of the run `old`. False: nothing changed.
+    fn retire(&mut self, old: &str, retries: &Retries) -> bool {
+        let Some(gone) = self.tests.iter().find(|t| t.item["id"] == old) else {
+            return false;
+        };
+        // What a run displaced stays displaced once the run is retried, but
+        // not what came after the last retry of its chain, or after the fresh
+        // run for that one: then the retried run was only delivered late.
+        let displaces = |by: &GateTest, n: usize| {
+            let id = text(&by.item["id"]);
+            if !retries.contains_key(id) {
+                return true;
+            }
+            let last = heir(retries, id);
+            let place = |t: &GateTest| t.item["id"] == last || t.replaces == last;
+            self.tests.iter().position(place).is_none_or(|at| at > n)
+        };
+        let back = self.tests.iter().enumerate().find(|(n, t)| {
+            t.stands
+                && t.same_slot(gone)
+                && !retries.contains_key(text(&t.item["id"]))
+                && !self.tests[n + 1..]
+                    .iter()
+                    .any(|by| by.takes(t) && displaces(by, *n))
+        });
+        let back = back.map(|(_, t)| t.item.clone());
+        let slot = self.items.iter().position(|i| {
+            ["work", "main", "platform"]
+                .iter()
+                .all(|k| i[k] == gone.item[k])
+        });
+        match (slot, back) {
+            (Some(n), Some(item)) if self.items[n] == item => return false,
+            (Some(n), Some(item)) => self.items[n] = item,
+            (Some(n), None) => {
+                self.items.remove(n);
+            }
+            (None, Some(item)) => self.items.push(item),
+            (None, None) => return false,
+        }
+        true
+    }
     fn result(&mut self, e: &Event) {
         let b = e.b;
         let test = e.unit == "tester";
@@ -848,9 +962,17 @@ impl Row {
         );
         let work = if test { "test" } else { "build" };
         let same = |i: &Value| i["work"] == work && i["main"] == *main && i["platform"] == platform;
+        let settled = |i: &Value| same(i) && (!test || i["build"] == b["build"]);
         if !e.kind.ends_with("not_run") {
-            self.items
-                .retain(|i| !same(i) || (test && i["build"] != b["build"]));
+            if test {
+                self.tests.push(GateTest {
+                    item: json!({"id":id,"work":work,"main":main,"platform":platform,"build":b["build"]}),
+                    replaces: b["replaces"].clone(),
+                    not_run: false,
+                    stands: false,
+                });
+            }
+            self.items.retain(|i| !settled(i));
             return;
         }
         let since = self
@@ -865,6 +987,14 @@ impl Row {
         }
         if let Some(cause) = b.get("not_run_cause") {
             item["cause"] = cause.clone();
+        }
+        if test {
+            self.tests.push(GateTest {
+                item: item.clone(),
+                replaces: b["replaces"].clone(),
+                not_run: true,
+                stands: true,
+            });
         }
         if let Some(old) = self.items.iter_mut().find(|i| same(i)) {
             *old = item;
