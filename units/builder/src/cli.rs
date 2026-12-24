@@ -598,7 +598,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             let mut control = None;
             let mut row = match h.doc_get(&format!("doc.builder.build.{id}")).await? {
                 Some(d) => {
-                    if let Some(host) = d.value["host"].as_str() {
+                    // Only a queued build's way out depends on it, and a turn's relay
+                    // refuses it: the row's reason names a drain there.
+                    if d.value["status"] == "queued"
+                        && h.identity() != hgl_ai_kit::hub::relay::IDENTITY
+                        && let Some(host) = d.value["host"].as_str()
+                    {
                         control = h.doc_get(&format!("doc.builder.control.{host}")).await?;
                     }
                     d.value
@@ -854,6 +859,29 @@ mod tests {
             assert_eq!(second.env.v, first.env.v);
             assert_eq!(second.env.seat.as_deref(), Some("desk"));
         }
+    }
+
+    /// hgl-ai#4390: the bridge refuses a turn the builder's control record.
+    #[tokio::test]
+    async fn a_status_in_a_turn_reads_the_build_alone() {
+        let (hub, _, relay) = turn().await;
+        hub.reads("bridge", &["doc.builder.build.>".to_owned()]);
+        let builder = hub.connect("builder");
+        let control = "doc.builder.control.host-a";
+        let drained = json!({"state":"draining"});
+        builder.doc_create(control, drained).await.unwrap();
+        let name = format!("doc.builder.build.{BUILT}");
+        for (status, way) in [("queued", "end"), ("pass", "fresh")] {
+            let row = json!({"id":BUILT,"host":"host-a","status":status});
+            crate::service::replace(&builder, &name, row).await.unwrap();
+            let shown = command(relay.env(), &["status", BUILT]).await.unwrap();
+            assert_eq!(shown.value["status"], status);
+            let want = format!("hgl-ai build override {way} {BUILT} --reason TEXT");
+            assert_eq!(shown.value["way_out"], want);
+        }
+        assert!(hub.refused_reads().is_empty());
+        // The control: the relay's bridge has no right to it.
+        assert!(hub.connect("bridge.host-a").doc_get(control).await.is_err());
     }
 
     /// hgl-ai#3674
