@@ -1413,7 +1413,7 @@ impl Owner<'_> {
         let running = ask(&["readers", "running"], String::new())?;
         let stopped = open.iter().flat_map(|change| &change.readers);
         let stopped: Vec<_> = stopped.chain(&running).collect();
-        let readers: Vec<String> = crate::doctor::POLICY_READERS
+        let readers: Vec<String> = crate::doctor::POLICY_JUDGES
             .into_iter()
             .filter(|name| stopped.iter().any(|s| s == name))
             .map(str::to_owned)

@@ -506,8 +506,12 @@ agent)
     next bad
     next bad
     [ ! -e home/cut ]
+    # What systemd runs after that failure asks the helper too, and one of two that ask at
+    # once is refused. The stop returns once that has ended, and nothing starts it again.
+    ctl stop $a
     has bad 4
     cp rules $rules
+    ctl --no-block start $a
     while read -r ran <&5 && [ "$ran" = bad ]; do :; done
     [ "$ran" = two ]
     ctl start $a

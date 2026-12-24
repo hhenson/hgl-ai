@@ -604,7 +604,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                         .landing
                         .as_ref()
                         .context("missing reviewed landing policy")?;
-                    set("landing", policy.path.display().to_string().into())?;
+                    let key = crate::doctor::policy_key(name);
+                    set(key, policy.path.display().to_string().into())?;
                 }
             }
         }
