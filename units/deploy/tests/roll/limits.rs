@@ -147,7 +147,7 @@ async fn set(f: &Fleet) -> Value {
 }
 
 // Land one version with the documents that its proof needs.
-async fn land_next(f: &Fleet, unit: &str, build: &str, run: &str) {
+pub(super) async fn land_next(f: &Fleet, unit: &str, build: &str, run: &str) {
     let dir = f.dir.path().join(NEXT).join(unit);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(
@@ -836,6 +836,73 @@ async fn a_start_keeps_changed_limits_also_when_it_cannot_prune() {
         write_limits(&f, "attempts = 5");
         let running = start(&f, &key).await;
         assert_eq!(set(&f).await["limits"]["attempts"], 5, "{readable}");
+        running.stop().await.unwrap();
+    }
+}
+
+// The host file changes while the start waits for a report that it then cannot read.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_cannot_prune_keeps_the_limits_that_it_read_first() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    assert_eq!(ask_roll(&f).await.state, hgl_ai_kit::State::Accepted);
+    running.stop().await.unwrap();
+    let before = set(&f).await;
+    assert_eq!(before["limits"]["asks"], 64);
+    let hub = f.hub("deploy");
+    let report = hub.doc_get(HOST).await.unwrap().unwrap();
+    hub.doc_update(HOST, json!({"units":1}), report.revision)
+        .await
+        .unwrap();
+    write_limits(&f, "asks = 1");
+    let gate = f.memory.as_ref().unwrap().0.gate(&format!("get:{HOST}"));
+    let (running, ()) = tokio::join!(start(&f, &key), async {
+        gate.reached().await;
+        write_limits(&f, "asks = 0");
+        gate.open();
+    });
+    let now = set(&f).await;
+    assert_eq!(now["limits"]["asks"], 1);
+    // Nothing else of the failed prune is saved.
+    assert_eq!(now["asks"], before["asks"]);
+    let why = ask_roll(&f).await.reason.unwrap();
+    assert!(why.contains("limit asks is 1"), "{why}");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_time_for_an_inspection_is_a_setting_of_a_running_agent() {
+    let seconds = std::time::Duration::from_secs;
+    for (refused, expected, most) in [(false, 20, 3), (true, 150, 31)] {
+        let (f, running) = memory().await;
+        f.seed_builder().await;
+        let p = f.tick().await;
+        // The second file is refused, and the defaults stay.
+        write_limits(
+            &f,
+            match refused {
+                false => "inspect_seconds = 20\ninspect_every_seconds = 10",
+                true => "inspect_seconds = 20\ninspect_every_seconds = 21",
+            },
+        );
+        let local = Fake::new(false);
+        *local.unavailable.lock().unwrap() = (1000, false);
+        let start = tokio::time::Instant::now();
+        f.apply(&p, &local).await.unwrap();
+        let spent = start.elapsed();
+        assert!(
+            (seconds(expected)..seconds(expected + 1)).contains(&spent),
+            "{spent:?}"
+        );
+        let asked = 1000 - local.unavailable.lock().unwrap().0;
+        assert!((2..=most).contains(&asked), "{asked}");
+        let report = f.report().await;
+        assert_eq!(report["units"]["builder"]["state"], "broken");
+        assert_eq!(report["limits"]["inspect_seconds"], expected);
+        assert_eq!(!report["limits"]["refused"].is_null(), refused);
         running.stop().await.unwrap();
     }
 }

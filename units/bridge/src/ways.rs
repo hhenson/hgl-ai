@@ -659,7 +659,7 @@ impl Ways {
             let record = self.bus.bound.open(name);
             let mut record = record.lock().await;
             loop {
-                record.reload(&self.bus).await?;
+                seat::read(&self.bus, &mut record).await?;
                 match release(&self.bus, &key, &record.value, msg).await? {
                     Release::Nothing => return Ok(true),
                     Release::Later => return Ok(false),
@@ -679,6 +679,7 @@ impl Ways {
         let Some(doc) = self.bus.hub.doc_get(&key).await? else {
             return Ok(true);
         };
+        seat::check(&self.bus, name, Some(doc.revision), &doc.value)?;
         let (next, found) = match release(&self.bus, &key, &doc.value, msg).await? {
             Release::Nothing => return Ok(true),
             Release::Later => return Ok(false),
