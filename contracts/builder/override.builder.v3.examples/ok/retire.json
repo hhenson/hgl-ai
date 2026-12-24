@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000503",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261224T070000Z",
+    "sender": "operator",
+    "until": "20261224T070500Z",
+    "reply": "_INBOX.operator.503"
+  },
+  "body": {
+    "way": "retire",
+    "item": {
+      "id": "host-b"
+    },
+    "reason": "the host is gone for good and holds a pending build",
+    "thread": "owner-131"
+  }
+}

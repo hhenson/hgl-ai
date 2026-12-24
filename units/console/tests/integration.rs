@@ -30,6 +30,8 @@ mod answer;
 mod signin;
 
 const GUARD: Duration = Duration::from_secs(60);
+/// A hang guard too: so many beats, one each second, in one wait for a change.
+const MOST_BEATS: u32 = 120;
 
 struct Daemon(Child);
 impl Drop for Daemon {
@@ -140,7 +142,9 @@ impl Page {
 
     /// Take updates until `done`. Each is waited for, and a beat comes in between.
     fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        let mut beats = 0;
         while !done(self) {
+            assert!(beats < MOST_BEATS, "it does not come: {}", self.status);
             let mut line = String::new();
             assert!(self.lines.read_line(&mut line).unwrap() > 0, "it ended");
             let Some(data) = line.strip_prefix("data: ") else {
@@ -153,6 +157,8 @@ impl Page {
             if let Value::Object(docs) = update["docs"].take() {
                 self.docs.extend(docs);
                 self.docs.retain(|_, doc| !doc.is_null());
+            } else {
+                beats += 1;
             }
         }
     }
@@ -371,9 +377,29 @@ fn the_pages_own_tests() {
     assert!(run.status.success(), "{text}");
 }
 
+/// A browser that ends or hangs is reported with the step where it did, and node ends.
+#[test]
+fn a_browser_that_stops_is_reported() {
+    let dir = OwnedDir::new("console-browser").unwrap();
+    for (name, text) in [
+        ("browser.mjs", include_str!("browser.mjs")),
+        ("browser.test.mjs", include_str!("browser.test.mjs")),
+        ("package.json", r#"{ "type": "module" }"#),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let run = Command::new("node")
+        .args(["--test", "browser.test.mjs"])
+        .current_dir(dir.path())
+        .output()
+        .expect("node");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+}
+
 /// How the page changes, in a real browser with the page's files as they are embedded. A
-/// host without one runs the rest and says so: a need of the step in `tests.toml` would leave
-/// the whole verdict open there.
+/// host without one, or whose sandbox does not let it start, runs the rest and says so: a
+/// need of the step in `tests.toml` would leave the whole verdict open there.
 #[test]
 fn a_change_moves_the_page_smoothly() {
     let dir = OwnedDir::new("console-smooth").unwrap();
@@ -402,6 +428,6 @@ fn a_change_moves_the_page_smoothly() {
     let text = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "{text}");
     if text.contains("# SKIP") {
-        eprintln!("not run: no Chrome on PATH and no HGL_AI_TEST_BROWSER");
+        eprintln!("not run: no Chrome on PATH that may be started, and no HGL_AI_TEST_BROWSER");
     }
 }

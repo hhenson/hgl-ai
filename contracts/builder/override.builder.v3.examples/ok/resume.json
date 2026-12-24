@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000502",
+    "kind": "req.builder.override",
+    "v": 3,
+    "time": "20261224T070000Z",
+    "sender": "operator",
+    "until": "20261224T070500Z",
+    "reply": "_INBOX.operator.502"
+  },
+  "body": {
+    "way": "resume",
+    "item": {
+      "id": "host-b"
+    },
+    "reason": "the host's disk is replaced"
+  }
+}
