@@ -110,7 +110,7 @@ async fn a_worker_gets_no_turn_while_a_question_to_the_owner_is_open() {
     ask(&p, "q-0123abcd", Some("demo#12")).await;
     let turn = again("ask-1", &last(&p));
     let why = refused(&service(), &ctx, &turn).await;
-    assert!(why.contains("the owner's answer to q-0123abcd"), "{why}");
+    assert!(why.contains("the owner to answer q-0123abcd"), "{why}");
     assert!(assigns(&p).is_empty());
     answer(&p, "q-0123abcd", "withdrawn").await;
     given(&ctx, &turn).await;

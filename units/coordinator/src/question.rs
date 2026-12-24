@@ -120,7 +120,7 @@ pub(crate) async fn open(hub: &dyn Hub, task: &Task, pulls: &[u64]) -> Result<Ve
 /// What a task with these questions waits for, for a person.
 pub(crate) fn waits(questions: &[Question]) -> String {
     let ids: Vec<_> = questions.iter().map(|q| q.id.as_str()).collect();
-    format!("waits for the owner's answer to {}", ids.join(", "))
+    format!("waits for the owner to answer {}", ids.join(", "))
 }
 
 /// Say once what the task waits for. Only a task that has yet to `start` waits

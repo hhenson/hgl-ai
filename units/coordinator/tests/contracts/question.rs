@@ -215,7 +215,7 @@ async fn why_names_each_question_that_holds_the_task() {
     assert!(beside.is_empty(), "{beside:?}");
     let said = done.value["decisions"][0]["reason"].as_str().unwrap();
     assert!(
-        said.starts_with("waits for the owner's answer to q-0123abcd, q-89abcdef"),
+        said.starts_with("waits for the owner to answer q-0123abcd, q-89abcdef"),
         "{said}"
     );
 }
