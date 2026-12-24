@@ -43,10 +43,16 @@ fn some_events() -> Vec<Value> {
     ]
 }
 
-/// Without the record of the service itself, which each start changes.
+/// Without the two documents that the service's own `up` changes: its unit's and that
+/// of the host it runs on. A service can stop before or after it folds that event.
 async fn projections(c: &Ctx) -> BTreeMap<String, Value> {
     let mut all = picture(c).await;
     all.remove("doc.state.unit.state");
+    all.retain(|key, doc| {
+        let mut units = doc["units"].as_array().into_iter().flatten();
+        !(key.starts_with("doc.state.host.") && units.any(|u| u["unit"] == "state"))
+    });
+    assert!(all.contains_key("doc.state.host.host-a"));
     all
 }
 
