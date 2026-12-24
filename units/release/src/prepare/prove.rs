@@ -4,13 +4,15 @@
 //!
 //! What is missing is asked of the agents, by one issue for each cause, and the run waits.
 //! It goes on at the same cut once that is there. A landing after the cut that closed such
-//! an issue is a change: the cut moves there, and is proven from the start.
+//! an issue is a change: the cut moves there, and is proven from the start. So is a blocker
+//! that was closed by hand after something landed, since nothing records whose task mended it:
+//! the cut is then the newest landing.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
 use hgl_ai_kit::{
-    Hub, Message, Time,
+    Hub, HubError, Message, Time,
     clock::{parse_stamp, utc_stamp},
 };
 use serde_json::json;
@@ -27,7 +29,7 @@ use crate::{
     reviews::{self, Closed, Review},
     run::{Proof, ProofState, Run, State, StepState},
     sources::{Landing, wrong},
-    waits::{self, Asked, Cause, Ended, How, Note, Waits},
+    waits::{self, Asked, Cause, Ended, Holds, How, Note, Waits},
 };
 
 pub(super) const STEPS: [&str; 3] = ["proof", "reviews", "blockers"];
@@ -56,11 +58,13 @@ struct Missing {
     body: String,
     /// Nothing that an agent does brings it.
     never: bool,
+    /// Of a blocker.
+    holds: Option<Holds>,
 }
 
 /// What became of an ended issue.
 enum Closer {
-    /// The place on `main` of the landing that closed it.
+    /// The place on `main` of the landing that counts as its mend.
     At(usize),
     Nothing,
     /// The lander, or the forge, has until then to say.
@@ -73,6 +77,12 @@ fn is_p1(title: &str) -> bool {
     let word = title.strip_prefix("P1");
     title.starts_with("[P1]")
         || word.is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric()))
+}
+
+impl Holds {
+    fn yes(&self) -> bool {
+        self.blocker || self.bug && is_p1(&self.title)
+    }
 }
 
 fn short(commit: &str) -> &str {
@@ -127,7 +137,7 @@ impl Preparer {
             }
         }
 
-        // Before `main` is read: the landing that closed one that is gone here is there then.
+        // Before `main` is read: the change that mended one that is gone here is there then.
         *step = "blockers";
         let blockers = self.blockers(repo, figures, &mut notes).await?;
         *step = "proof";
@@ -161,15 +171,16 @@ impl Preparer {
             &mut (&mut missing, &mut open, &mut notes, &mut next),
         )
         .await?;
-        for (number, title) in blockers.iter().flatten() {
+        for (number, holds) in blockers.iter().flatten() {
             missing.push(Missing {
                 key: format!("issue:{number}"),
                 step: "blockers",
-                what: format!("\"{}\" is open", line(title)),
+                what: format!("\"{}\" is open", line(&holds.title)),
                 issue: Some(*number),
                 title: String::new(),
                 body: String::new(),
                 never: false,
+                holds: Some(holds.clone()),
             });
         }
 
@@ -183,13 +194,19 @@ impl Preparer {
                 false => open.contains(&cause.key),
             };
             if let Some(here) = here {
-                cause.what.clone_from(&missing[here].what);
+                let m = &missing[here];
+                cause.what.clone_from(&m.what);
                 if blocks {
-                    cause.ended = None;
+                    (cause.ended, cause.holds) = (None, m.holds.clone());
+                }
+                if cause.issue.is_none() && cause.asked.is_none() {
+                    // One that names it has come since.
+                    cause.issue = m.issue;
                 }
             } else if !undecided {
                 if !blocks {
                     // It is there now, at the same commit.
+                    self.over(repo, &cause, figures).await?;
                     continue;
                 }
                 cause.ended.get_or_insert_with(|| self.ended(How::Gone));
@@ -198,7 +215,7 @@ impl Preparer {
                 w.waits.causes.push(cause);
                 continue;
             };
-            let found = self.closer(repo, &main[at + 1..], issue, &ended, figures);
+            let found = self.closer(repo, &main[at + 1..], issue, &ended, blocks, figures);
             let found = found.await?;
             if cause.step == "reviews" && !matches!(found, Closer::Until(_)) {
                 // The landing has this one issue, so its cause stays until it is reviewed.
@@ -212,6 +229,15 @@ impl Preparer {
                 Closer::At(n) => closer = closer.max(Some(at + 1 + n)),
                 Closer::Until(until) => {
                     earlier(&mut next, until);
+                    if let Some(holds) = cause.holds.as_ref().filter(|_| blocks) {
+                        cause.what = format!(
+                            "\"{}\" is no open blocker any more, and the forge has not said \
+                             why. The unit waits for its word until {}, and then takes it as \
+                             closed",
+                            line(&holds.title),
+                            utc_stamp(until)
+                        );
+                    }
                     w.waits.causes.push(cause);
                 }
                 Closer::Nothing if cause.step != "proof" => {}
@@ -257,6 +283,7 @@ impl Preparer {
                     // One of a review that is known was closed, for all that is known here.
                     ended: (m.step == "reviews" && m.issue.is_some())
                         .then(|| self.ended(How::Settled)),
+                    holds: m.holds.clone(),
                 });
             }
         }
@@ -307,16 +334,23 @@ impl Preparer {
         repo: &str,
         figures: &Figures,
         notes: &mut Vec<Note>,
-    ) -> Result<Option<BTreeMap<u64, String>>> {
+    ) -> Result<Option<BTreeMap<u64, Holds>>> {
         let mut found = Some(BTreeMap::new());
         for label in [BLOCKER, BUG] {
             let asked = ask::open_issues(self.hub.as_ref(), repo, label, figures.ask_wait).await;
             match asked {
                 Ok(issues) => {
-                    let holds = |i: &ask::OpenIssue| label == BLOCKER || is_p1(&i.title);
-                    let issues = issues.into_iter().filter(holds);
-                    if let Some(found) = &mut found {
-                        found.extend(issues.map(|i| (i.issue, i.title)));
+                    for i in issues {
+                        let Some(found) = &mut found else { break };
+                        let holds = found.entry(i.issue).or_insert_with(|| Holds {
+                            title: i.title,
+                            blocker: false,
+                            bug: false,
+                        });
+                        match label {
+                            BLOCKER => holds.blocker = true,
+                            _ => holds.bug = true,
+                        }
                     }
                 }
                 Err(e) => {
@@ -330,6 +364,9 @@ impl Preparer {
                     found = None;
                 }
             }
+        }
+        if let Some(found) = &mut found {
+            found.retain(|_, holds| holds.yes());
         }
         Ok(found)
     }
@@ -367,11 +404,11 @@ impl Preparer {
                     let title = format!("review #{pr}, which landed without one");
                     let body = format!(
                         "Wanted: a reviewer's clean receipt for the head of #{pr} that landed, \
-                         {head}. It counts also after this issue is closed.\n\nWhere the review \
-                         finds something, send the receipt with the findings first. Then land \
-                         the change that mends them, reviewed as any other, with this issue as \
-                         its task: the two together stand for the clean receipt.\n\nNo other \
-                         issue is filed for this landing."
+                         {head}, sent after the landing. It counts also after this issue is \
+                         closed.\n\nWhere the review finds something, send the receipt with the \
+                         findings first. Then land the change that mends them, reviewed as any \
+                         other, with this issue as its task: the two together stand for the \
+                         clean receipt.\n\nNo other issue is filed for this landing."
                     );
                     (title, body)
                 }
@@ -391,6 +428,7 @@ impl Preparer {
             };
             missing.push(Missing {
                 never: !matches!(review, Review::Findings(..) | Review::Missing(_)),
+                holds: None,
                 key,
                 step: "reviews",
                 what,
@@ -408,7 +446,7 @@ impl Preparer {
         run: &Run,
         waits: &Waits,
         proofs: &mut [Proof],
-        blockers: Option<&BTreeMap<u64, String>>,
+        blockers: Option<&BTreeMap<u64, Holds>>,
         figures: &Figures,
         (missing, open, notes, next): &mut (
             &mut Vec<Missing>,
@@ -435,7 +473,7 @@ impl Preparer {
             let key = format!("proof:{}", row.platform);
             let on = row.platform.clone();
             let Some(context) = row.status.clone() else {
-                let mut judged = proof::judge(hub, repo, cut, row).await?;
+                let mut judged = proof::judge(hub, &self.records, repo, cut, row).await?;
                 if let Judged::AskAnew(why) = &judged {
                     tracing::info!(%repo, platform = %on, %why, "built again");
                     self.anew(repo, cut, row);
@@ -456,6 +494,7 @@ impl Preparer {
                             logs(row)
                         ),
                         never: false,
+                        holds: None,
                     }),
                     _ => open.push(key),
                 }
@@ -479,7 +518,7 @@ impl Preparer {
                         open.push(key);
                         continue;
                     };
-                    let known = blockers.iter().find(|(_, t)| names(t, &context));
+                    let known = blockers.iter().find(|(_, h)| names(&h.title, &context));
                     missing.push(Missing {
                         key,
                         step: "proof",
@@ -491,6 +530,7 @@ impl Preparer {
                              Where a change is needed, land it with this issue as its task."
                         ),
                         never: false,
+                        holds: None,
                     });
                 }
                 _ => {
@@ -513,15 +553,39 @@ impl Preparer {
         (row.state, row.build, row.run) = (ProofState::Open, Some(id), None);
     }
 
+    /// Say on an issue that the unit filed that nothing waits for it now. The unit has no
+    /// right to close one. A word that cannot be said holds no release.
+    async fn over(&self, repo: &str, cause: &Cause, figures: &Figures) -> Result<()> {
+        let (Some(issue), Some(_), None) = (cause.issue, &cause.asked, &cause.ended) else {
+            return Ok(());
+        };
+        let key = format!("over:{repo}:{issue}");
+        let body = "The release does not wait for this issue any more: what it asks for is \
+                    there, or is not asked for now. It can be closed.";
+        let hub = self.hub.as_ref();
+        match issue::comment(hub, repo, issue, &key, body, figures.ask_wait).await {
+            Err(e) if e.is::<HubError>() => Err(e),
+            Err(e) => {
+                tracing::warn!(%repo, issue, why = %line(&format!("{e:#}")), "no comment on it");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
     /// Which of the landings after the cut closed the issue. The last one that did, since
     /// an issue can be opened again. One of which that is not known counts, once nothing
     /// more can be heard of it: a new cut too many is only slower.
+    ///
+    /// `blocks`: a blocker. No landing is known to have mended one that was closed by hand,
+    /// so the newest counts, whatever the lander says of it (hgl-ai#4341).
     async fn closer(
         &self,
         repo: &str,
         after: &[Landing],
         issue: u64,
         ended: &Ended,
+        blocks: bool,
         figures: &Figures,
     ) -> Result<Closer> {
         let hub = self.hub.as_ref();
@@ -537,6 +601,9 @@ impl Preparer {
         }
         if let Some(at) = closed {
             return Ok(Closer::At(at));
+        }
+        if blocks {
+            (maybe, unheard) = (after.len().checked_sub(1), false);
         }
         let known = matches!(ended.how, How::Unlabelled | How::Settled);
         let Some(maybe) = maybe.filter(|_| !known) else {
@@ -628,7 +695,7 @@ impl Preparer {
         }
         let open = json!({ "state": "open", "at": utc_stamp(self.now()) });
         set_step(&mut held.value, "version", open);
-        tracing::info!(repo = %r.repo, "a landing mended what was missing: a new cut");
+        tracing::info!(repo = %r.repo, "a landing may mend what was missing: a new cut");
         self.save(held).await
     }
 
@@ -680,28 +747,18 @@ impl Preparer {
         repo.is_some_and(|repo| self.list.release(repo).is_some())
     }
 
-    /// Take what the forge says of an issue: one that a run waits for has ended, or another
-    /// may hold the run.
+    /// Take what the forge says of an issue: one that a run waits for has ended, or was
+    /// opened again, or another may hold the run.
     pub async fn issue(&self, repo: &str, body: &serde_json::Value) -> Result<()> {
         let Some(r) = self.list.release(repo) else {
             return Ok(());
         };
         let names = body["names"].as_array();
         let labelled = |label: &str| names.is_some_and(|n| n.iter().any(|n| n == label));
-        let how = match body["kind"].as_str() {
-            Some("issue-closed") => How::Closed,
-            Some("issue-labelled") if !labelled(BLOCKER) && !labelled(BUG) => How::Unlabelled,
-            Some("issue-labelled") => {
-                self.wake();
-                return Ok(());
-            }
-            _ => {
-                if body["title"].as_str().is_some_and(is_p1) {
-                    self.wake();
-                }
-                return Ok(());
-            }
-        };
+        let title = body["title"].as_str();
+        if title.is_some_and(is_p1) || labelled(BLOCKER) || labelled(BUG) {
+            self.wake();
+        }
         let _busy = self.busy.lock().await;
         let Some(run) = self.run(&r.repo).await? else {
             return Ok(());
@@ -710,23 +767,45 @@ impl Preparer {
             return Ok(());
         }
         let mut w = waits::of(self.hub.as_ref(), &run).await?;
-        let mut told = false;
-        for cause in &mut w.waits.causes {
-            // An issue that the unit filed has no label that counts.
-            let counts = how == How::Closed || cause.step == "blockers";
-            if cause.issue.is_some() && cause.issue == body["number"].as_u64() && counts {
-                told = true;
-                match &mut cause.ended {
+        let number = body["number"].as_u64();
+        let its = |c: &&mut Cause| c.issue.is_some() && c.issue == number;
+        for cause in w.waits.causes.iter_mut().filter(its) {
+            match body["kind"].as_str().unwrap_or_default() {
+                "issue-closed" => match &mut cause.ended {
                     // It was opened again since.
-                    Some(ended) if ended.how == How::Settled => *ended = self.ended(how),
-                    Some(ended) if ended.how != How::Closed => ended.how = how,
-                    Some(_) => {}
-                    None => cause.ended = Some(self.ended(how)),
+                    Some(ended) if ended.how == How::Settled => *ended = self.ended(How::Closed),
+                    Some(ended) => ended.how = How::Closed,
+                    None => cause.ended = Some(self.ended(How::Closed)),
+                },
+                // Also one that was opened again.
+                "issue-opened" => cause.ended = None,
+                // An issue that the unit filed has no label or title that counts.
+                kind if cause.step == "blockers" => {
+                    // Without a word of what made it one, it is one until all that is off.
+                    let holds = cause.holds.get_or_insert_with(|| Holds {
+                        title: "P1".into(),
+                        blocker: true,
+                        bug: true,
+                    });
+                    if kind == "issue-labelled" {
+                        (holds.blocker, holds.bug) = (labelled(BLOCKER), labelled(BUG));
+                    } else if let Some(title) = title {
+                        holds.title = title.into();
+                    }
+                    let holds = holds.yes();
+                    match &mut cause.ended {
+                        Some(ended) if ended.how == How::Closed => {}
+                        Some(ended) if !holds => ended.how = How::Unlabelled,
+                        Some(ended) if ended.how == How::Unlabelled => cause.ended = None,
+                        Some(_) => {}
+                        None if !holds => cause.ended = Some(self.ended(How::Unlabelled)),
+                        None => {}
+                    }
                 }
+                _ => {}
             }
         }
-        if told {
-            w.save(self.hub.as_ref()).await?;
+        if w.save(self.hub.as_ref()).await? {
             self.wake();
         }
         Ok(())

@@ -52,7 +52,7 @@ struct Receipt {
 }
 
 /// The review of a landing: the one that it landed on, or else the newest receipt for the
-/// head that landed.
+/// head that landed, which passes it only if it came since (hgl-ai#4352).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Review {
     Clean,
@@ -77,9 +77,12 @@ impl Row {
         let Some(head) = head else {
             return Review::Never;
         };
+        // A clean one from before is what the landing went past, as by an override.
+        let since = |receipt: &Receipt| landed.is_none_or(|l| receipt.seq > l.seq);
         match self.receipts.get(head) {
             None => Review::Missing(head.clone()),
-            Some(receipt) if receipt.clean => Review::Clean,
+            Some(receipt) if receipt.clean && since(receipt) => Review::Clean,
+            Some(receipt) if receipt.clean => Review::Missing(head.clone()),
             Some(receipt) => Review::Findings(head.clone(), receipt.seq),
         }
     }
