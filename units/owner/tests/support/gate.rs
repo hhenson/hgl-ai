@@ -828,6 +828,42 @@ async fn an_act_goes_out_after_a_health_check() {
     assert_eq!(gate.fleet.sent(WRITE).len(), 1);
 }
 
+/// Proposals from before the thread was known to be v2's: none is accepted, a tap that was
+/// taken is still known, and one can be declined.
+#[tokio::test]
+async fn no_proposal_of_v2s_thread_is_accepted() {
+    let mut gate = Gate::new().await;
+    gate.forge(filed);
+    for id in ["p-1", "p-2"] {
+        gate.proposes(task(id)).await;
+    }
+    assert_eq!(gate.accepts("t-1", "p-1").await.state, State::Done);
+    gate.becomes("p-1", "done").await;
+    gate.fleet.check("h-1", "inputs").await;
+    // An open import whose record has dropped the mark.
+    let hub = gate.fleet.owner();
+    for (doc, field, value) in [
+        ("opened", "import", json!("import-1")),
+        ("thread", "older", json!(1)),
+    ] {
+        let name = format!("doc.owner.{doc}.{}", gate.thread);
+        let there = hub.doc_get(&name).await.unwrap().unwrap();
+        let mut new = there.value;
+        new[field] = value;
+        hub.doc_update(&name, new, there.revision).await.unwrap();
+    }
+    assert!(refusal(&gate.accepts("t-2", "p-2").await).contains("v2's until v2 is retired"));
+    let Handled::Refused(why) = gate.proposes(task("p-3")).await else {
+        panic!("proposed")
+    };
+    assert!(why.contains("v2's until v2 is retired"), "{why}");
+    assert_ne!(gate.accepts("t-1", "p-1").await.state, State::Refused);
+    let no = json!({ "session": "ses-1" });
+    let done = gate.taps("console", "t-3", "decline", "p-2", no).await;
+    assert_eq!(done.state, State::Done);
+    assert_eq!(gate.fleet.sent(WRITE).len(), 1);
+}
+
 /// A refusal that says only that the outcome is not known is no end: the same write goes out
 /// again under its key, so the forge makes it once. Each time it is a new request, since the
 /// real hub drops an id that it has seen and gives the old reply again.
@@ -1387,6 +1423,24 @@ async fn a_roll_shows_what_each_host_has() {
     order["request"]["body"]["host"] = json!("host-a");
     gate.proposes(order).await;
     assert!(why(&gate.proposal("p-2").await).contains("one host"));
+}
+
+/// The lander reads every thread by its contract, so a refused roll must hold to it too.
+#[tokio::test]
+async fn a_refused_roll_of_no_unit_leaves_a_valid_thread() {
+    let mut gate = Gate::acts("tap").await;
+    let new = commit('b');
+    let mut roll = deploy("p-1", &new);
+    roll["request"]["body"]["unit"] = json!("");
+    gate.proposes(roll).await;
+    let p = gate.proposal("p-1").await;
+    assert!(why(&p).contains("no host"), "{p}");
+    assert_eq!(p["shows"], json!({ "then": new }));
+    let t = gate.fleet.thread(&gate.thread).await;
+    assert!(
+        hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t),
+        "{t}"
+    );
 }
 
 /// These have no event, so the reply is their end.

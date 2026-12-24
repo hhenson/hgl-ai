@@ -195,7 +195,7 @@ since. It follows the days that unit state writes. A plain scan, no search engin
   quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
   options, the issue, the id, every message (also those that the record left out), the decisions and
   the answer. Hits show messages and decisions; words found elsewhere give a row with no hit. A row
-  has no more hits than one answer holds, and fewer of its projects where they alone would fill it.
+  has no more hits than one answer holds, and fewer of its projects where they do not fit beside them.
 - **Time:** a thread is found by each time at which something was said, decided or changed in it, and
   stands at the newest of them inside `from` and `to`. With `around` the rows nearest to that time
   are chosen, and go by time too.
@@ -309,7 +309,8 @@ thread in which something was said. The newest come first. It prints nothing whe
 `hgl-ai thread import FILE`, the operator's, brings in v2's threads and the old decisions
 (`src/import.rs`, `src/old.rs`). One request for each row, no note and no event, since each is on its
 issue already. `--dry-run` runs the same import over a hub that keeps the writes to itself
-(`src/dry.rs`), so it says of each row what the import would, and writes nothing.
+(`src/dry.rs`), so it says of each row what the import would, and writes nothing. A thread whose id
+is not of its kind (`q-` a question, `c-` a conversation) is refused: one such stops every landing.
 
 ```
 hgl-ai thread list --json > FILE        in v2
@@ -326,7 +327,8 @@ hgl-ai thread import FILE
   A record that v2 has shortened is refused: `thread show ID --json` has it whole.
 - **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
   answer, a new file brings it in, as it does the later words of an answered thread. What was put into
-  a thread here stays, its proposals too, and an older file takes no answer back. An open thread is v2's
+  a thread here stays, its proposals too, and an older file takes no answer back. v2's new words go
+  behind what is there, so a stopped import changes nothing that a reader sees. An open thread is v2's
   also once its record has dropped that message. After v2 is retired, `override close` ends one that is
   left.
 - **A decision** goes into its thread, or into the conversation of its day, with a message that has the
@@ -341,7 +343,7 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in |
+| `doc.owner.opened.<thread>` | The seat by its parts, whether it is the deputy, the task, the version and commit of a release, and the question whole; of a thread of v2 the digest of what came in, and whether it has its end there |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |

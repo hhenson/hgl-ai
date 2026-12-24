@@ -16,7 +16,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{run::Change, sources::Landing};
+use crate::{run::Change, sources::Landing, waits};
 
 const PREFIX: &str = "doc.release.landing.";
 
@@ -30,6 +30,19 @@ struct Row {
     /// The landing has no second issue, whatever becomes of this one and of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<Asked>,
+    /// The issue is being filed, and no number of it is known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filing: Option<Filing>,
+}
+
+/// The issue of a landing as it was first asked of the forge adaptor. Its reply can be lost
+/// and the run withdrawn: another run then has to make the same write, not a second issue.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Filing {
+    pub commit: String,
+    pub issue: waits::Asked,
+    /// When the run that asked first had started.
+    pub first: String,
 }
 
 /// The issue of this unit that asks for the review of a landing.
@@ -188,6 +201,18 @@ pub async fn landed(hub: &dyn Hub, msg: &Message) -> Result<()> {
     change(hub, key(repo, pr)?, |row| row.landed = Some(landed)).await
 }
 
+/// Keep what is to be filed for a landing, before it is asked. What an earlier try kept stays:
+/// that one is to be asked.
+pub async fn filing(hub: &dyn Hub, repo: &str, pr: Option<u64>, new: Filing) -> Result<Filing> {
+    let key = key_of(repo, pr, &new.commit)?;
+    let kept = read(hub, &key).await?.and_then(|(row, _)| row.filing);
+    if let Some(kept) = kept.filter(|kept| kept.commit == new.commit) {
+        return Ok(kept);
+    }
+    change(hub, key, |row| row.filing = Some(new.clone())).await?;
+    Ok(new)
+}
+
 /// Keep the issue that asks for the review of a landing.
 pub async fn asked(
     hub: &dyn Hub,
@@ -198,7 +223,10 @@ pub async fn asked(
 ) -> Result<()> {
     let commit = commit.to_owned();
     let key = key_of(repo, pr, &commit)?;
-    change(hub, key, |row| row.asked = Some(Asked { commit, issue })).await
+    change(hub, key, |row| {
+        (row.asked, row.filing) = (Some(Asked { commit, issue }), None);
+    })
+    .await
 }
 
 /// Keep a receipt that a bridge took from a reviewer, for a task. Any other says nothing.
@@ -321,7 +349,9 @@ pub async fn prune(hub: &dyn Hub, repo: &str, out: &BTreeSet<&str>, before: Time
         };
         let old = |r: &Receipt| parse_stamp(&r.at).is_none_or(|at| at < before);
         let landed = row.landed.as_ref().map(|landed| &landed.commit);
-        let gone = match landed.or(row.asked.as_ref().map(|asked| &asked.commit)) {
+        let asked = row.asked.as_ref().map(|asked| &asked.commit);
+        let filing = row.filing.as_ref().map(|filing| &filing.commit);
+        let gone = match landed.or(asked).or(filing) {
             Some(commit) => out.contains(commit.as_str()),
             None => row.receipts.values().all(old),
         };

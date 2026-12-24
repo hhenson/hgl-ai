@@ -93,6 +93,9 @@ pub struct Opened {
     /// A thread of v2: the digest of what came in ([`crate::import`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<String>,
+    /// It has its end in v2, so it is v2's no more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
     /// Unit release asked, about this version and commit. `seat` is then its name, and no
     /// note goes there: it reads the event of the answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,13 +334,13 @@ pub(crate) async fn is_v2s(hub: &dyn Hub, t: &Thread, how: Option<&Opened>) -> R
     if t.is_v2s() {
         return Ok(true);
     }
-    if t.older == 0 || how.is_none_or(|how| how.import.is_none()) {
+    if t.older == 0 || how.is_none_or(|how| how.import.is_none() || how.ended) {
         return Ok(false);
     }
     Ok(match t.state {
         // One that has its end in v2 came in with it, and no thread opens again.
         ThreadState::Open => true,
-        // Closed here, or in v2.
+        // Closed here, or in v2 before the opening said so.
         ThreadState::Closed => whole(hub, t.clone()).await?.is_v2s(),
         _ => false,
     })
@@ -759,6 +762,7 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             about: task(about),
             ask: Some(ask.clone()),
             import: None,
+            ended: false,
             release,
         };
         if !create(hub, &format!("{OPENED}{}", ev.thread), &how).await?
@@ -918,6 +922,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                     }),
                     ask: None,
                     import: None,
+                    ended: false,
                     release: None,
                 };
                 (thread, Some(how))
@@ -946,6 +951,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                     about: None,
                     ask: None,
                     import: None,
+                    ended: false,
                     release: None,
                 };
                 (thread, Some(how))
@@ -970,6 +976,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                 about: None,
                 ask: None,
                 import: None,
+                ended: false,
                 release: None,
             };
             (thread, (!there).then_some(how))
@@ -1654,7 +1661,8 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
 
 async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     let id = t.id.clone();
-    let mut t = with_question(t, opened(hub, &id).await?.as_ref());
+    let how = opened(hub, &id).await?;
+    let mut t = with_question(t, how.as_ref());
     let mut dropped = Vec::new();
     for name in hub.doc_keys(&format!("{WHOLE}{id}.")).await? {
         let Some(whole) = read::<Whole>(hub, &name).await? else {
@@ -1692,14 +1700,17 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         t.changes.extend(there);
     }
     gate::whole(hub, &mut t).await?;
-    // The mark of a thread that is no longer v2's stays beside the record, under a number that
-    // another message has by now.
-    if dropped.len() as u64 > t.older {
+    // An import once gave the messages new numbers, and left the mark of a thread that was no
+    // longer v2's under one that another message had then. One that was stopped can have left
+    // more.
+    let more = dropped.len() as u64 > t.older;
+    t.older = t.older.saturating_sub(dropped.len() as u64);
+    // The mark keeps its number, and is shown while it holds.
+    if more || how.is_some_and(|how| how.ended) {
         let mark = mark_id(&t.id);
         dropped.retain(|(_, m)| m.id.as_ref() != Some(&mark));
     }
     dropped.sort_by_key(|(n, _)| *n);
-    t.older -= dropped.len() as u64;
     let kept = std::mem::take(&mut t.messages);
     t.messages = dropped.into_iter().map(|(_, m)| m).chain(kept).collect();
     t.cut = t.older > 0;

@@ -601,6 +601,28 @@ async fn a_row_larger_than_an_answer_is_cut() {
     );
 }
 
+/// A decision is whole where its row fits in an answer, however much of it that takes.
+#[tokio::test]
+async fn a_large_decision_is_whole() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let c = fleet.begins("r-0", "One", "word").await;
+    up.stop().await.unwrap();
+    let hub = fleet.owner();
+    let name = format!("doc.owner.thread.{c}");
+    let doc = hub.doc_get(&name).await.unwrap().unwrap();
+    let mut t = doc.value;
+    let by = "s".repeat(600 << 10);
+    t["decisions"] = json!([{ "id": "dec-1", "at": t["created_at"], "line": "So.", "by": by }]);
+    hub.doc_update(&name, t, doc.revision).await.unwrap();
+    let index = Index::new(fleet.clock.now());
+    index.load(hub.as_ref()).await.unwrap();
+    let bounds = Tuning::default().found();
+    let body = json!({ "decided": true });
+    let v = find(&index.held(), &index.boot, &body, &bounds).unwrap();
+    assert!(v["threads"][0]["hits"][0]["decision"]["by"] == json!(by));
+}
+
 /// A thread that was written and cannot be read again is not left out in silence.
 #[tokio::test]
 async fn a_written_thread_waits_until_it_is_read() {

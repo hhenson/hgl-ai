@@ -191,6 +191,32 @@ async fn an_old_thread_comes_in_once() {
     assert!(why[2].contains("another thread"), "{why:?}");
 }
 
+/// The lander refuses every landing while there is a thread whose id says another kind.
+#[tokio::test]
+async fn an_id_of_another_kind_is_refused_and_not_claimed() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let talk = |id: &str| {
+        json!({ "id": id, "kind": "conversation", "title": "Rules", "state": "closed",
+            "seat": "w7", "created_at": "20261201T080000Z",
+            "updated_at": "20261201T080000Z", "seq": 1 })
+    };
+    let (q, c) = ("q-00000002", "c-00000003");
+    let bad = text(&[talk(q), answered(c)]);
+    for dry in [true, false] {
+        let (v, ok) = fleet.brings(&bad, dry).await;
+        assert!(!ok && counts(&v, "threads") == [0, 0, 2], "{v}");
+        for row in v["rows"].as_array().unwrap() {
+            let why = row["reason"].as_str().unwrap();
+            assert!(why.contains("not the id of its kind"), "{why}");
+        }
+        assert_eq!(fleet.written(), 0);
+    }
+    // Both ids are free for the threads that they fit.
+    let (v, ok) = fleet.brings(&text(&[answered(q), talk(c)]), false).await;
+    assert!(ok && counts(&v, "threads") == [2, 0, 0], "{v}");
+}
+
 #[tokio::test]
 async fn an_open_question_stays_v2s() {
     let fleet = Fleet::new().await;
@@ -563,17 +589,42 @@ async fn the_dry_run_says_what_the_import_does() {
     }
 }
 
-/// More messages than a record keeps do not take the mark away: v3 still takes no answer.
-#[tokio::test]
-async fn a_long_open_thread_stays_v2s() {
-    let fleet = Fleet::new().await;
-    let _up = fleet.start().await;
+/// An open thread with 60 decisions, more than a record keeps: the mark is dropped too.
+fn long_open() -> String {
     let mut rows = vec![open(Q)];
     rows.extend((0..60).map(|n| {
         let at = format!("20261202T0800{n:02}Z");
         row(&format!("dec-{n}"), Q, &format!("Line {n}."), &at)
     }));
-    let (v, ok) = fleet.brings(&text(&rows), false).await;
+    text(&rows)
+}
+
+/// The messages of its decisions, in their order.
+fn long_lines() -> Vec<String> {
+    let line = |n| format!("Decision dec-{n}: Line {n}.");
+    (0..60).map(line).collect()
+}
+
+/// The messages of [`long_open`] once v2's answer is in.
+fn long_answered() -> Vec<String> {
+    let mut all = vec!["Why two?".to_owned()];
+    all.extend(long_lines());
+    all.extend(["Answer: accept a: The first", "Done in demo#13."].map(String::from));
+    all
+}
+
+fn bodies(t: &Value) -> Vec<String> {
+    let all = t["messages"].as_array().unwrap().iter();
+    all.map(|m| m["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// More messages than a record keeps do not take the mark away: v3 still takes no answer.
+#[tokio::test]
+async fn a_long_open_thread_stays_v2s() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let (v, ok) = fleet.brings(&long_open(), false).await;
     assert!(ok, "{v}");
     let t = fleet.thread(Q).await;
     assert_eq!(
@@ -594,22 +645,17 @@ async fn a_long_open_thread_stays_v2s() {
     let refused = fleet.owner_says("console", "r-2", say(Q, "Well.")).await;
     assert!(refusal(&refused).contains("v2's until v2 is retired"));
     // Each message is there once, in its order.
-    let lines = |t: &Value, from: usize| {
-        let all = t["messages"].as_array().unwrap()[from..].iter();
-        let all = all.map(|m| m["body"].as_str().unwrap().to_owned());
-        all.collect::<Vec<_>>()
-    };
-    let want: Vec<_> = (0..60)
-        .map(|n| format!("Decision dec-{n}: Line {n}."))
-        .collect();
     let full = fleet.show(&["show", Q]).await.unwrap().value;
-    assert_eq!((marked(&full), lines(&full, 2)), (Some(1), want.clone()));
+    assert_eq!(
+        (marked(&full), &bodies(&full)[2..]),
+        (Some(1), &long_lines()[..])
+    );
     // v2's answer comes in as ever, and the mark is gone, also from what is read whole.
     fleet.brings(&text(&[answered(Q)]), false).await;
     let t = fleet.thread(Q).await;
-    assert_eq!((&t["state"], &t["older"]), (&json!("answered"), &json!(13)));
+    assert_eq!((&t["state"], &t["older"]), (&json!("answered"), &json!(14)));
     let full = fleet.show(&["show", Q]).await.unwrap().value;
-    assert_eq!((marked(&full), lines(&full, 3)), (None, want));
+    assert_eq!(bodies(&full), long_answered());
     assert!(full["older"].is_null());
     let find = json!({ "words": "\"line 0\"" });
     let found = fleet
@@ -624,12 +670,7 @@ async fn a_long_open_thread_stays_v2s() {
 async fn a_long_thread_closed_here_stays_v2s() {
     let fleet = Fleet::new().await;
     let _up = fleet.start().await;
-    let mut rows = vec![open(Q)];
-    rows.extend((0..60).map(|n| {
-        let at = format!("20261202T0800{n:02}Z");
-        row(&format!("dec-{n}"), Q, &format!("Line {n}."), &at)
-    }));
-    fleet.brings(&text(&rows), false).await;
+    fleet.brings(&long_open(), false).await;
     let close = json!({ "way": "close", "item": { "id": Q }, "reason": "over" });
     fleet
         .request("operator", "req.owner.override", "o-1", close)
@@ -637,6 +678,56 @@ async fn a_long_thread_closed_here_stays_v2s() {
     assert_eq!(fleet.thread(Q).await["state"], "closed");
     let refused = fleet.owner_says("console", "r-1", say(Q, "Well.")).await;
     assert!(refusal(&refused).contains("v2's until v2 is retired"));
+}
+
+/// One that v2 closed is v2's no more, though the mark is still beside its record.
+#[tokio::test]
+async fn a_long_thread_closed_in_v2_is_v3s() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.brings(&long_open(), false).await;
+    let mut closed = open(Q);
+    closed["state"] = json!("closed");
+    fleet.brings(&text(&[closed]), false).await;
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
+    fleet.said("r-1", say(Q, "Thanks.")).await;
+    // Also after an older file.
+    fleet.brings(&text(&[open(Q)]), false).await;
+    fleet.said("r-2", say(Q, "Again.")).await;
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    let said = bodies(&full);
+    assert_eq!((said.len(), &said[1..61]), (63, &long_lines()[..]));
+}
+
+/// The hub is lost while v2's answer comes into a long thread: until the record is written
+/// each message is where it was, and the same file again finishes it.
+#[tokio::test]
+async fn a_stopped_answer_loses_no_message() {
+    let second = hgl_ai_owner::model::derived("decision-message", "dec-11");
+    for doc in [
+        format!("doc.owner.whole.{Q}.{second}"),
+        format!("doc.owner.thread.{Q}"),
+        format!("doc.owner.opened.{Q}"),
+    ] {
+        let fleet = Fleet::new().await;
+        let up = fleet.start().await;
+        fleet.brings(&long_open(), false).await;
+        let before = fleet.show(&["show", Q]).await.unwrap().value;
+        fleet.bus.cut(&doc, 0);
+        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        assert!(!ok, "{doc}: {v}");
+        up.stop().await.unwrap();
+        let _up = fleet.start().await;
+        if !doc.contains("opened") {
+            let now = fleet.show(&["show", Q]).await.unwrap().value;
+            assert_eq!(now, before, "{doc}");
+        }
+        let (v, ok) = fleet.brings(&text(&[answered(Q)]), false).await;
+        assert!(ok && counts(&v, "threads") == [1, 0, 0], "{doc}: {v}");
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        assert_eq!(bodies(&full), long_answered(), "{doc}");
+        assert!(full["older"].is_null(), "{doc}");
+    }
 }
 
 /// A file from before the answer, after one that had it.

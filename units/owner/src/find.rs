@@ -178,25 +178,24 @@ fn search(held: &Held, boot: &str, body: &Value, bounds: &Bounds) -> Result<Valu
     });
     let found = rows.len();
     let (mut size, mut page) = (0, Vec::new());
-    // Of a row, what stands around its hits takes half of an answer at most.
-    let half = bounds.size / 2;
     for row in rows.into_iter().take(limit) {
         let value = match row.what {
             What::Thread(e) => {
-                let bare = shown(e, half);
-                let room = bounds.size.saturating_sub(bare.to_string().len() + HITS);
-                with_hits(bare, hits(e, &q, &words, bounds, room))
+                // What stands around the hits leaves them half of an answer.
+                let around = len(&shown(e, bounds.size / 2)) + HITS;
+                let room = bounds.size.saturating_sub(around);
+                with_hits(e, hits(e, &q, &words, bounds, room), bounds.size)
             }
             What::Decision(e, d) => {
+                // Whole, where it fits with the least that a row has.
+                let around = len(&shown(e, 0)) + HITS + 1;
                 let hit = decision(d, &words, bounds).1;
-                with_hits(
-                    shown(e, half),
-                    vec![fitted(hit, half.saturating_sub(HITS + 1))],
-                )
+                let hit = fitted(hit, bounds.size.saturating_sub(around));
+                with_hits(e, vec![hit], bounds.size)
             }
             What::Line(line) => fitted(line.value.clone(), bounds.size.saturating_sub(1)),
         };
-        size += value.to_string().len() + 1;
+        size += len(&value) + 1;
         // One row is always given, so that a search goes on.
         if size > bounds.size && !page.is_empty() {
             break;
@@ -306,21 +305,25 @@ const CLIP: usize = 1024;
 /// `row` in `max` bytes, encoded: where it is larger its texts are shortened, and then its
 /// lists.
 fn fitted(mut row: Value, max: usize) -> Value {
-    if row.to_string().len() <= max {
+    if len(&row) <= max {
         return row;
     }
     clip(&mut row);
     for field in ["projects", "hosts"] {
-        let mut over = row.to_string().len().saturating_sub(max);
+        let mut over = len(&row).saturating_sub(max);
         if let Some(all) = row.get_mut(field).and_then(Value::as_array_mut) {
             while over > 0
                 && let Some(last) = all.pop()
             {
-                over = over.saturating_sub(last.to_string().len() + 1);
+                over = over.saturating_sub(len(&last) + 1);
             }
         }
     }
     row
+}
+
+fn len(v: &Value) -> usize {
+    v.to_string().len()
 }
 
 fn clip(v: &mut Value) {
@@ -345,7 +348,10 @@ fn shown(e: &Entry, max: usize) -> Value {
     fitted(v, max)
 }
 
-fn with_hits(mut row: Value, hits: Vec<Value>) -> Value {
+/// A thread's row with `hits`, in `max` bytes with the comma after it.
+fn with_hits(e: &Entry, hits: Vec<Value>, max: usize) -> Value {
+    let size: usize = hits.iter().map(|hit| len(hit) + 1).sum();
+    let mut row = shown(e, max.saturating_sub(size + HITS));
     if !hits.is_empty() {
         row["hits"] = json!(hits);
     }
@@ -402,7 +408,7 @@ fn hits(e: &Entry, q: &Query, words: &[String], bounds: &Bounds, mut room: usize
     best.sort_by_key(|n| Reverse((q.within(all[*n].0), all[*n].1, all[*n].0, *n)));
     best.truncate(bounds.hits);
     best.retain(|n| {
-        let size = all[*n].2.to_string().len() + 1;
+        let size = len(&all[*n].2) + 1;
         let fits = size <= room;
         if fits {
             room -= size;

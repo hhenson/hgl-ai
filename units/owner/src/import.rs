@@ -118,6 +118,11 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
         return Err(refuse(whole).into());
     }
+    // The lander takes no thread whose id says another kind, and one such holds every landing.
+    if id.starts_with("q-") != (old.kind == ThreadKind::Question) {
+        let why = format!("{id} is not the id of its kind: a question has q-, a conversation c-");
+        return Err(refuse(why).into());
+    }
     let digest = derived(
         "import",
         &to_value(&old).expect("a thread is JSON").to_string(),
@@ -143,6 +148,7 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
         .as_ref()
         .is_some_and(|(o, _)| o.import.as_ref() == Some(&digest));
     let mut new = whole(old)?;
+    let mut ended = !new.is_open();
     let (record, revision) = match record {
         None => (new, None),
         Some(_) if same => return Ok(nothing(true)),
@@ -153,17 +159,20 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
                     refuse(format!("{id} came in before, and is another thread now")).into(),
                 );
             }
+            let how = there.as_ref().map(|(how, _)| how);
+            let v2s = store::is_v2s(hub, &t, how).await?;
+            ended |= !v2s;
             // The whole of it, with the messages that the record has dropped.
             let there = store::show_full(hub, &id)
                 .await?
                 .unwrap_or_else(|| t.clone());
-            stays(&mut new, there);
+            stays(&mut new, &t, there, v2s);
             (new, Some(revision))
         }
     };
     let opening = match there {
         Some(_) if same => None,
-        there => Some((opening(&record, by, digest)?, there.map(|(_, r)| r))),
+        there => Some((opening(&record, by, digest, ended)?, there.map(|(_, r)| r))),
     };
     Ok(Plan {
         opening,
@@ -173,28 +182,40 @@ async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
 }
 
 /// Keep in `new`, as v2 has the thread now, what was put into it here since it came in.
-fn stays(new: &mut Thread, there: Thread) {
+/// `there` is the whole of `record`, and `v2s` says whether it is still v2's.
+///
+/// What the record has dropped stays dropped, under the number that it has, and v2's new
+/// words go behind what is there: so nothing beside the record changes for a reader before
+/// the record is written, wherever an import is stopped.
+fn stays(new: &mut Thread, record: &Thread, there: Thread, v2s: bool) {
     let mark = mark_id(&there.id);
-    let (v2s, there_open) = (there.is_v2s(), there.is_open());
-    let added = there.messages.into_iter().filter(|m| {
-        let id = m.id.as_deref().unwrap_or_default();
-        !new.has(id) && id != mark
-    });
-    let added: Vec<_> = added.collect();
-    new.messages.extend(added);
-    // A decision as it was corrected, struck or replaced here.
-    new.decisions
-        .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
-    new.decisions.extend(there.decisions);
-    new.changes = there.changes;
-    if new.is_open() && !there_open {
-        // The operator closed it here, or `new` is of an older file than its answer.
+    // The operator closed it here, or `new` is of an older file than its end.
+    if new.is_open() && !there.is_open() {
         new.state = there.state;
         new.answer = there.answer;
         if !v2s {
             new.messages.retain(|m| m.id.as_deref() != Some(&mark));
         }
     }
+    let (mut kept, dropped): (Vec<_>, Vec<_>) = there
+        .messages
+        .into_iter()
+        .partition(|m| m.id.as_deref().is_none_or(|id| record.has(id)));
+    kept.retain(|m| m.id.as_deref() != Some(&mark) || new.has(&mark));
+    for m in std::mem::take(&mut new.messages) {
+        if let Some(old) = kept.iter_mut().find(|old| old.id == m.id) {
+            *old = m;
+        } else if dropped.iter().all(|old| old.id != m.id) {
+            kept.push(m);
+        }
+    }
+    new.messages = kept;
+    new.older = record.older;
+    // A decision as it was corrected, struck or replaced here.
+    new.decisions
+        .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
+    new.decisions.extend(there.decisions);
+    new.changes = there.changes;
     // v2 has none.
     new.proposals = there.proposals;
     new.projects.extend(there.projects);
@@ -272,7 +293,7 @@ fn said(id: String, sender: &str, at: &str, body: &str) -> model::Message {
     }
 }
 
-fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
+fn opening(t: &Thread, by: String, digest: String, ended: bool) -> Result<Opened, Refused> {
     let seat = Seat::from_key(&format!("control.{}", t.seat));
     let seat = seat.map_err(|e| refuse(format!("its seat {:?}: {e}", t.seat)))?;
     let about = t.repo_issue().map(|(repo, issue)| About {
@@ -298,6 +319,7 @@ fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
         about,
         ask,
         import: Some(digest),
+        ended,
         release: None,
     })
 }
@@ -325,6 +347,7 @@ async fn decision(
                 about: None,
                 ask: None,
                 import: None,
+                ended: false,
                 release: None,
             };
             (id, (!there).then_some((how, None)))

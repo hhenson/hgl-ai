@@ -14,7 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Duration;
 use hgl_ai_kit::{Clock, ScriptedClock, Time};
 use hgl_ai_release::{
-    git::{Git, Remote},
+    git::{Git, Refused, Remote},
     github::{
         app::Rights,
         http::{Method, Reply, Request, Transport},
@@ -36,6 +36,9 @@ pub trait Store: Send {
     /// Merge `head` into `main`, and give the new commit.
     fn merge(&mut self, head: &str) -> String;
     fn tree(&self, commit: &str) -> String;
+    fn parents(&self, _commit: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Commits as a graph alone.
@@ -104,6 +107,10 @@ impl Store for Memory {
     fn tree(&self, commit: &str) -> String {
         let own = || format!("ee{}", &commit[2..]);
         self.trees.get(commit).cloned().unwrap_or_else(own)
+    }
+
+    fn parents(&self, commit: &str) -> Vec<String> {
+        self.parents.get(commit).cloned().unwrap_or_default()
     }
 }
 
@@ -414,6 +421,27 @@ impl<S: Store> GitHub<S> {
         tags.chain(started).enumerate().map(run).collect()
     }
 
+    /// One page of a list, and where the next one is.
+    fn part(
+        &self,
+        repo: &str,
+        what: &str,
+        all: &[Value],
+        asked: &dyn Fn(&str) -> Option<String>,
+    ) -> Reply {
+        let size: usize = asked("per_page").unwrap().parse().unwrap();
+        let page: usize = asked("page").map_or(1, |p| p.parse().unwrap());
+        let from = (page - 1) * size;
+        let part: Vec<_> = all.iter().skip(from).take(size).cloned().collect();
+        let mut reply = answer(200, json!(part));
+        if from + size < all.len() {
+            let url = format!("{}/repos/{OWNER}/{repo}/{what}?per_page={size}", self.api);
+            let next = format!("<{url}&page={}>; rel=\"next\"", page + 1);
+            reply.links.push(Some(next));
+        }
+        reply
+    }
+
     fn route(
         &self,
         method: &Method,
@@ -448,9 +476,15 @@ impl<S: Store> GitHub<S> {
                 None => none(),
             },
             ("GET", ["git", "commits", id]) => {
-                let tree = self.state().store.tree(id);
+                let state = self.state();
+                let tree = json!({ "sha": state.store.tree(id) });
+                let parents = state.store.parents(id).into_iter();
+                let parents: Vec<_> = parents.map(|p| json!({ "sha": p })).collect();
                 let at = json!({ "date": "2026-12-01T10:00:00Z" });
-                answer(200, json!({ "tree": { "sha": tree }, "committer": at }))
+                answer(
+                    200,
+                    json!({ "tree": tree, "parents": parents, "committer": at }),
+                )
             }
             ("POST", ["git", "refs"]) => {
                 self.state().store.set(&word("ref"), Some(&word("sha")));
@@ -473,17 +507,7 @@ impl<S: Store> GitHub<S> {
                     .keys()
                     .filter_map(|name| name.strip_prefix("refs/tags/"));
                 let tags: Vec<_> = tags.map(|name| json!({ "name": name })).collect();
-                let size: usize = asked("per_page").unwrap().parse().unwrap();
-                let page: usize = asked("page").map_or(1, |p| p.parse().unwrap());
-                let from = (page - 1) * size;
-                let part: Vec<_> = tags.iter().skip(from).take(size).cloned().collect();
-                let mut reply = answer(200, json!(part));
-                if from + size < tags.len() {
-                    let url = format!("{}/repos/{OWNER}/{repo}/tags?per_page={size}", self.api);
-                    let next = format!("<{url}&page={}>; rel=\"next\"", page + 1);
-                    reply.links.push(Some(next));
-                }
-                reply
+                self.part(repo, "tags", &tags, &asked)
             }
             ("GET", ["compare", range]) => {
                 let (main, commit) = range.split_once("...").unwrap();
@@ -532,8 +556,8 @@ impl<S: Store> GitHub<S> {
                 _ => none(),
             },
             ("GET", ["releases"]) => {
-                let pages = self.state().pages.clone();
-                answer(200, pages.into_values().collect())
+                let pages: Vec<_> = self.state().pages.clone().into_values().collect();
+                self.part(repo, "releases", &pages, &asked)
             }
             ("POST", ["releases"]) => {
                 let mut state = self.state();
@@ -681,11 +705,11 @@ impl Git for GitHub {
         };
         let may = self.may(who, repo, "contents", "write")
             && (!workflow || self.may(who, repo, "workflows", "write"));
-        ensure!(
-            may,
-            "git push failed: [remote rejected] (refusing to allow a GitHub App to create or \
-             update workflow `.github/workflows/a.yml` without `workflows` permission)"
-        );
+        if !may {
+            let why = "[remote rejected] (refusing to allow a GitHub App to create or update \
+                       workflow `.github/workflows/a.yml` without `workflows` permission)";
+            return Err(Refused(why.into()).into());
+        }
         {
             let mut state = self.state();
             let closed = name == "refs/heads/main" && !state.rules.is_empty() && !state.bypass;
