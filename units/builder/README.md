@@ -139,7 +139,6 @@ the three times in milliseconds, which are never off.
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. One longer than `step_poll_ms` makes a reading count for longer, until the next one. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
-| `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 | `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
 | `step_wait_report_cores` | 16 | The same for the idle cores. |
