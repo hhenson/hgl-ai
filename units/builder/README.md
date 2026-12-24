@@ -95,10 +95,14 @@ After a normal end the builder also ends each process that left its
 command's session, by the record's nonce in its environment. It finds
 none that has started with another environment or whose environment
 cannot be read, and on macOS none at all.
-A `build shell` records its commands under the marker of the builder that
-owns the remote. The proxy notes each command in `remote-commands` until
-its end is proven, so the builder and the shells end what any of them has
-lost. A shell needs a builder that has started on the remote.
+The commands that take, prepare and free the checkout of a `build shell`
+are recorded under the marker of the builder that owns the remote. The
+interactive session itself is not: nothing ends or waits for what it
+leaves running. The proxy notes these commands, and those of the builder
+except its steps, in `remote-commands` until their end is proven. So the
+builder and the shells end what any of them has lost. A shell needs a
+builder that has started on the remote, and is refused while one is still
+ending the commands of its predecessor.
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result

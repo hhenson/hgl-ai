@@ -600,6 +600,42 @@ fn a_fetch_that_the_builder_or_a_shell_lost_ends_before_the_other_fetches() {
     assert!(!next.unsettled());
 }
 
+/// hgl-ai#3209: a new owner has its marker, and has not yet ended what the former one left.
+#[test]
+fn a_lost_fetch_stays_noted_until_a_takeover_has_ended_it() {
+    let remote = Remote::new();
+    remote.repo();
+    let src = remote.place.join("src");
+    let at = src.to_str().unwrap();
+    let noted = || {
+        let journal = remote.root.join("proxy/remote-commands");
+        remote.unowned().with_journal(journal)
+    };
+    let old = Remote::owned(noted(), 1);
+    let shell = noted().following().unwrap();
+    let cancel = Cancel::default();
+    remote.block_fetch(&src);
+    let (nonce, _) = remote.during(
+        || old.fetch_main(at, "demo", &cancel),
+        |_, pid| kill_waiting_helper(pid),
+    );
+    git(&src, &["config", "--unset", "remote.origin.uploadpack"]);
+    remote.set("owner/2.1", "a start that stalls\n");
+    for former in [&old, &shell] {
+        assert!(former.settle(None).is_err() && former.superseded());
+        assert!(former.unsettled() && runs(&nonce));
+    }
+    assert!(noted().following().is_err());
+
+    let _next = Remote::owned(noted(), 3);
+    assert!(!runs(&nonce));
+    let late = noted().following().unwrap();
+    assert!(late.unsettled());
+    late.fetch_main(at, "demo", &cancel).unwrap();
+    assert!(!late.unsettled());
+    old.settle(None).unwrap();
+}
+
 /// hgl-ai#3209: a command that ends by itself leaves nothing in another session.
 #[test]
 fn a_process_that_left_the_session_ends_with_its_command() {

@@ -673,6 +673,22 @@ pub fn highest_owner(dialect: Dialect, work_dir: &str) -> Result<RemoteCmd, Stri
     }
 }
 
+/// Print `gone HIGHEST` if the record of the POSIX command `nonce` of `owner` is not there,
+/// else `kept HIGHEST`. The marker is read first: a command that records after a higher one
+/// is there runs nothing.
+pub(super) fn former_record(work_dir: &str, owner: OwnerMarker, nonce: &str) -> String {
+    let q = |s: &str| Dialect::Posix.quote(s);
+    let own = owner.file_name();
+    format!(
+        "{POSIX_HIGHEST_FN}\
+hi=$(hgl_hi {odir})\n\
+rec={rec}\n\
+if [ -e \"$rec\" ] || [ -L \"$rec\" ]; then echo \"kept $hi\"; else echo \"gone $hi\"; fi\n",
+        odir = q(&format!("{work_dir}/owner")),
+        rec = q(&format!("{work_dir}/records/{own}/{nonce}.json")),
+    )
+}
+
 /// Guard a control or cleanup script with the highest-owner check: exits [`FENCED_EXIT`]
 /// ([`FENCED_MARK`]) without running `body` unless `owner` is the highest marker in
 /// `work_dir/owner`.

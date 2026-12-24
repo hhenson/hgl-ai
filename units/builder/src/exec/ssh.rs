@@ -1697,7 +1697,7 @@ impl ShellExecutor {
 
     /// Share the lost commands with each process that names the same `dir`.
     pub fn with_journal(mut self, dir: PathBuf) -> Self {
-        self.journal = journal::Journal(Some(dir));
+        self.journal = journal::Journal::at(dir);
         self
     }
 
@@ -1705,7 +1705,10 @@ impl ShellExecutor {
     /// taking it over: `build shell`. The next owner's takeover ends them too.
     pub fn following(self) -> Result<Self, HostError> {
         match self.highest_marker()? {
-            Some(marker) => Ok(self.with_owner(marker)),
+            Some(marker) => {
+                self.taken_over(marker)?;
+                Ok(self.with_owner(marker))
+            }
             None => Err(HostError::Failed(
                 "no builder has taken this remote yet: start it first".into(),
             )),
@@ -1718,10 +1721,31 @@ impl ShellExecutor {
             return Ok(());
         };
         let highest = self.highest_marker()?;
-        let mut owner = rec.owner.lock().unwrap_or_else(|e| e.into_inner());
-        if highest > *owner {
-            *owner = highest;
+        if let Some(marker) = highest.filter(|_| highest > self.owner()) {
+            self.taken_over(marker)?;
+            *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = highest;
             rec.superseded.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Whether the takeover of `owner` has ended every recorded command of the former
+    /// owners. Until then nobody but that owner may use the remote.
+    fn taken_over(&self, owner: OwnerMarker) -> Result<(), HostError> {
+        let cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
+        let out = self.exec_guarded(&cmd.map_err(HostError::Failed)?, SHORT)?;
+        if !out.ok {
+            let why = format!("listing remote records: {}", failure(&out));
+            return Err(HostError::Failed(why));
+        }
+        let former = |line: &str| {
+            let (marker, file) = line.strip_prefix("FILE ")?.trim().split_once(' ')?;
+            Some(OwnerMarker::parse(marker)? < owner && file.ends_with(".json"))
+        };
+        if out.stdout.lines().any(|line| former(line) == Some(true)) {
+            return Err(HostError::Failed(
+                "a builder is still taking this remote over: try again once it has started".into(),
+            ));
         }
         Ok(())
     }
@@ -2087,7 +2111,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
 
     /// Guarded kill of our own recorded command identified by `nonce`. `Ok` is proof that
     /// it does not run: its container is empty, it has no record and can no longer start,
-    /// or a higher owner fenced it, whose takeover empties the container.
+    /// or a higher owner fenced it, and its record is gone ([`Self::former_ended`]).
     fn kill_recorded_nonce(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
         let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
@@ -2107,7 +2131,12 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             &Cancel::default(),
         )?;
         if remote_owner::superseded(owner, out.code, &out.stderr) {
-            return Ok(());
+            if let Some(rec) = &self.recorded
+                && self.owner() == Some(owner)
+            {
+                rec.superseded.store(true, Ordering::SeqCst);
+            }
+            return self.former_ended(owner, nonce);
         }
         let says = |key| remote_owner::parse_kv_usize(&out.stdout, key);
         if out.ok && (says("missing") == Some(1) || says("empty") == Some(1)) {
@@ -2327,8 +2356,8 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
             match self.kill_orphan(&orphan) {
                 Ok(()) => {
                     self.orphans().retain(|o| *o != orphan);
-                    if let Orphan::Recorded { nonce, .. } = &orphan
-                        && let Err(error) = self.journal.forget(nonce)
+                    if let Orphan::Recorded { owner, nonce, .. } = &orphan
+                        && let Err(error) = self.journal.forget(*owner, nonce)
                     {
                         tracing::warn!(%nonce, %error, "an ended command stays noted as lost");
                     }
@@ -2351,19 +2380,19 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         lost.map_err(|e| HostError::Failed(format!("reading the lost remote commands: {e}")))
     }
 
-    /// End a command of a former owner. It cannot start any more, but the takeover of
-    /// `mine` can still be at work when a `build shell` follows that marker.
-    fn kill_former(&self, mine: OwnerMarker, nonce: &str) -> Result<(), HostError> {
-        let helper = self.helper()?.unwrap_or_default();
-        let cmd = remote_owner::guarded_kill_nonce(&self.work_dir, mine, &helper, nonce)
-            .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&cmd, SHORT)?;
-        if out.ok && remote_owner::parse_kv_usize(&out.stdout, "left") == Some(0) {
+    /// Whether a command of a former owner has ended. Once a higher marker is there it can
+    /// no longer start, and its record goes only when its session is proven empty: by its
+    /// own wrapper, its owner's kill or the takeover. A takeover still at work proves
+    /// nothing.
+    fn former_ended(&self, owner: OwnerMarker, nonce: &str) -> Result<(), HostError> {
+        let script = remote_owner::former_record(&self.work_dir, owner, nonce);
+        let out = self.exec(&script, SHORT)?;
+        let highest = out.stdout.trim().strip_prefix("gone ");
+        if out.ok && highest.and_then(OwnerMarker::parse) > Some(owner) {
             return Ok(());
         }
         Err(HostError::Failed(format!(
-            "killing the former remote command {nonce}: {}",
-            failure(&out)
+            "the remote's next owner has not ended command {nonce} yet"
         )))
     }
 
@@ -2374,7 +2403,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 .exec_line(&self.dialect.kill_tree(*pid), SHORT)
                 .map(|_| ()),
             Orphan::Recorded { owner, nonce, .. } => match self.owner() {
-                Some(mine) if mine > *owner => self.kill_former(mine, nonce),
+                Some(mine) if mine > *owner => self.former_ended(*owner, nonce),
                 _ => self.kill_recorded_nonce(*owner, nonce),
             },
         }
