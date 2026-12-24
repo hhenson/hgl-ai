@@ -444,7 +444,7 @@ pub(crate) mod tests {
                     stderr: String::new(),
                 });
             }
-            if args.contains(&"merge-base") {
+            if args.contains(&"merge-base") || args[0] == "init" {
                 return Ok(Out {
                     ok: true,
                     code: Some(0),
