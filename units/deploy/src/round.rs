@@ -32,6 +32,9 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
 const CUT_OFF: &str = "interrupted install";
+/// Twice what one call of a helper can take. Nothing waits any longer for an install that
+/// is still under way then.
+const INSTALL_LIMIT: Duration = Duration::from_secs(1200);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -184,6 +187,8 @@ fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &rest
         .map(str::to_ascii_lowercase);
     host.started_at = started.into();
     host.pid = std::process::id();
+    // Only v2 set it. Nothing here would ever clear it, and it stops each roll of the host.
+    host.blocked = None;
     // Together: the ID of an earlier boot must not stay.
     host.boot.clone_from(&boot.at);
     host.boot_id.clone_from(&boot.id);
@@ -572,9 +577,12 @@ impl Deployer<'_, '_> {
         let f = self.flight;
         let op = f.op();
         let id = f.id();
-        f.signed
-            .verify(&op.host, keys)
-            .map_err(anyhow::Error::msg)?;
+        if let Err(why) = f.signed.verify(&op.host, keys) {
+            // Nothing of it is on this host, and it never will be. An error alone would
+            // leave the order open, and it holds the rolls of all hosts.
+            ensure!(self.untouched(), "{why}");
+            return self.cancel(why, false).await;
+        }
         ensure!(self.store.name == host_key(&op.host), "wrong host");
         if self.record.completed.as_deref() == Some(id) {
             return Ok(());
@@ -617,7 +625,16 @@ impl Deployer<'_, '_> {
         let known = self.record.build == base.build
             && self.record.installed.as_ref() == Some(&base.version);
         self.before_wait().await?;
-        let interrupted = match self.local.inspect().await? {
+        // An error here ends the agent, and its next start would come to the same one.
+        let local = self.local;
+        let look = || async { local.inspect().await.ok() };
+        let Some(found) = wait_for_evidence(INSPECT_WAIT, Duration::from_secs(5), look).await
+        else {
+            return self
+                .cancel("no install status before the install", true)
+                .await;
+        };
+        let interrupted = match found {
             Inspection::Complete { installed, .. } if known && installed == base => false,
             Inspection::Incomplete { candidate, prior }
                 if known && candidate == main && prior == base =>
@@ -639,7 +656,15 @@ impl Deployer<'_, '_> {
         body["signer"] = json!(f.signed.signer);
         body["signature"] = json!(f.signed.signature);
         self.before_wait().await?;
-        ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
+        let confirm = Draft::new("req.deploy.roll", body).id(id);
+        if let Err(e) = ask(self.proof.hub, confirm).await {
+            // The hub gives a refusal again under this ID for a day, also one that only
+            // came late. So the order ends here, and the unit gets another one.
+            if e.is::<Refusal>() && !self.ended_meanwhile().await? {
+                return self.cancel(&format!("not confirmed: {e}"), true).await;
+            }
+            return Err(e);
+        }
         let status = Status {
             installed: base.version.clone(),
             previous: self.record.prior.clone(),
@@ -698,6 +723,15 @@ impl Deployer<'_, '_> {
         }
         let _ = self.local.install().await;
         self.reconcile(true).await
+    }
+
+    /// The agent has done nothing for this order, and has nothing else under way.
+    fn untouched(&self) -> bool {
+        let (r, id) = (&self.record, self.flight.id());
+        r.at_rest()
+            && r.cancelling.is_none()
+            && r.completed.as_deref() != Some(id)
+            && !r.journal.taken(id)
     }
 
     /// Before an order for deploy itself ends. If the marker cannot go, the order stays
@@ -863,7 +897,11 @@ impl Deployer<'_, '_> {
     async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
         let (main, base) = self.change();
         if self.record.state == State::Installing && self.local.install_in_flight()? {
-            return Ok(());
+            if self.in_stage() < INSTALL_LIMIT {
+                return Ok(());
+            }
+            // Broken, the operator can end the order once the helper is done or gone.
+            return self.halt("the install does not end").await;
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
         let Some(status) = self.inspect().await? else {

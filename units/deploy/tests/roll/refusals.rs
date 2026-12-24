@@ -153,3 +153,18 @@ async fn a_refused_clear_of_a_restart_hold_is_asked_again() {
     }
     running.stop().await.unwrap();
 }
+
+/// Deploy status names the command that sets the pin, and the agent goes on with it.
+#[tokio::test(start_paused = true)]
+async fn the_pin_that_deploy_status_names_ends_the_roll_back() {
+    let (f, running, p, local, _) = refused().await;
+    let shown = f.tick().await;
+    let way = &shown.ways["builder"];
+    assert!(shown.blocked.unwrap().contains(way.as_str()));
+    let value = way.strip_prefix("hgl-ai rules set pins.builder '").unwrap();
+    let (pin, _) = value.split_once('\'').unwrap();
+    set_pin(&f, serde_json::from_str(pin).unwrap()).await;
+    f.apply(&p, &local).await.unwrap();
+    ended(&f, &p).await;
+    running.stop().await.unwrap();
+}

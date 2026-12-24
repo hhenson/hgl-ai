@@ -103,7 +103,8 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
         }
         ensure!(
             state != "Refused",
-            "bridge did not stop under hold {id}, restart refused"
+            "bridge did not stop under hold {id}, restart refused: \
+             `hgl-ai restart {host}` asks again"
         );
         return Ok(json!({"host":host,"hold":id,"restart":state}));
     }

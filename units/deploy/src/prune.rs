@@ -445,7 +445,8 @@ impl Plan {
         if roll.signed.is_some() {
             ensure!(
                 self.seen.len() < limits.signed + fences.legacy,
-                "signed order history is full, limit signed is {}, use deploy override roll",
+                "signed order history is full, limit signed is {}, \
+                 use `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`",
                 limits.signed
             );
             self.seen.insert(id.into());

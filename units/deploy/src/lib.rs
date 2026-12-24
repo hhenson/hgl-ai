@@ -14,6 +14,7 @@ pub mod round;
 mod service;
 pub mod slots;
 pub mod upgrade;
+mod ways;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
@@ -192,6 +193,20 @@ impl Host {
             at: self.boot.clone(),
             id: self.boot_id.clone(),
         }
+    }
+    /// Why this host can take no order while none is under way: a set that was lost or
+    /// restored can leave a unit in the middle of one.
+    pub(crate) fn busy(&self, name: &str) -> Option<String> {
+        if let Some(why) = &self.blocked {
+            return Some(format!("host {name} not idle: {why}"));
+        }
+        let (unit, r) = self.units.iter().find(|(_, r)| !r.at_rest())?;
+        let state = json!(r.state);
+        Some(format!(
+            "host {name} not idle: {unit} is {} and has not ended an order that is no longer \
+             under way",
+            string(&state)
+        ))
     }
 }
 

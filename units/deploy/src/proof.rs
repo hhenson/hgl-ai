@@ -100,6 +100,14 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // Unit to the command that gets it past what `blocked` or `stalled` says.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ways: Map<String, String>,
+    // Of this round: the units that wait for a host, and the override that it tries.
+    #[serde(skip)]
+    pub no_way: Set<String>,
+    #[serde(skip)]
+    pub turn: Option<String>,
     // What each unit that rolls consumes and no version in use provides. It
     // holds no roll: its provider can still be to come.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -244,6 +252,9 @@ pub struct Roll {
     // Orders in a row for it that were interrupted on their host.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub interrupted: usize,
+    // The newest event when an override last had its turn and could not go.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub put_back: u64,
 }
 pub(crate) fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
     *n == T::default()

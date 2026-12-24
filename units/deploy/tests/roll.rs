@@ -65,6 +65,8 @@ mod retries;
 mod units;
 #[path = "roll/versions.rs"]
 mod versions;
+#[path = "roll/ways.rs"]
+mod ways;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -556,6 +558,8 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
+    // The helper gives no status before an install.
+    mute: bool,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -584,6 +588,7 @@ impl Fake {
             unsynced: Mutex::new(vec![]),
             halfway: false,
             unsettled: Mutex::new(0),
+            mute: false,
         }
     }
     fn log(&self, what: &'static str) {
@@ -602,6 +607,7 @@ impl Helper for Fake {
         Ok(self.image.lock().unwrap().clone())
     }
     async fn inspect(&self) -> Result<Inspection> {
+        anyhow::ensure!(!self.mute, "no status");
         Ok(self.image.lock().unwrap().clone())
     }
     async fn check(
@@ -1335,6 +1341,8 @@ async fn provider_waits_for_both_installed_and_kept_consumers() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains("still consumes"));
+    let way = format!("hgl-ai deploy override roll builder@{MAIN} --reason TEXT");
+    assert_eq!(p.ways["builder"], way);
     running.stop().await.unwrap();
 }
 
@@ -2765,7 +2773,9 @@ async fn still_in_force_retires_only_the_refused_attempt() {
         f.reply(
             "tester",
             "req.tester.again",
-            Reply::refused("run is still in force"),
+            Reply::refused(format!(
+                "run is still in force: `hgl-ai test override fresh {RUN} --reason TEXT`"
+            )),
         )
     };
     let (p, retry) = tokio::join!(f.tick(), refuse());
@@ -3432,6 +3442,11 @@ async fn packed_maker_requires_a_gate_with_base_or_ready_without_base() {
 #[tokio::test(start_paused = true)]
 async fn replaced_packed_maker_retries_the_landed_ask_and_waits_for_repacking() {
     check_signed_repack(Reply::refused("build is still in force")).await;
+    // As the builder says it now.
+    let why = format!(
+        "build is still in force; `hgl-ai build override fresh {PACKAGE} --reason TEXT` replaces it"
+    );
+    check_signed_repack(Reply::refused(why)).await;
     check_signed_repack(Reply::value(json!({"id":"20261218-191002-abcdef"}))).await;
 }
 

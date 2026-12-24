@@ -25,7 +25,8 @@ rolls independently. A unit needs a complete artifact and full release-test
 pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
-in `stalled` while other units roll. A unit whose order ended before the
+in `stalled` while other units roll, and `ways` has the command that gets a unit past
+what holds it, where there is one. A unit whose order ended before the
 install, such as one whose builder is offline, is there too. It gets its next
 order after every other unit that can roll. A new build of it does not wait.
 
@@ -82,7 +83,8 @@ before it can use dependent evidence. A new input cannot repair an old
 package or verdict. When the parent is still in force, deploy waits for a
 new package or release verdict. In deploy status, `waiting` maps the held
 build or run to the retry that caused the wait. An ID mapped to itself
-records a permanent still-in-force refusal. Other units can roll meanwhile.
+records a refusal because the work is still in force, whatever command the producer
+adds to it. Other units can roll meanwhile.
 
 After the dependency passes, the operator can run
 `hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
@@ -110,14 +112,16 @@ the bridge publishes it. To move a contract to another unit, use
 `hgl-ai deploy override roll`.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. Restart waits for the agent's decision, which
+`hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
+restart that is not done. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
-host has the build. It ends when a host joins on a platform that it has no
+host has the build. One that cannot go, such as one whose build was replaced, lets the
+other overrides go first. It ends when a host joins on a platform that it has no
 build for, when only hosts that get no order now are left, and when no host runs
 the unit any longer. `closed` then has the reason.
 
@@ -144,6 +148,21 @@ the order's ID in `flight` of deploy status. There are two such cases:
   install the ended order, and takes it back if it was installed but not handed
   over. Until then, or while the unit is still broken, the flight is in `ended`
   and that host gets no other order.
+
+An install that is still under way after 20 minutes makes its unit `broken`, too: that
+is twice what one call of the helper can take. Once the helper is done or gone, the flight can
+be ended.
+
+An order that the agent cannot begin ends by itself, with nothing installed, and the
+other units go first: its signer is not in the host's `keys.install`, its confirmation
+through `req.deploy.roll` was refused, or the helper gave no status for 150 seconds.
+
+Where rules refuse the pin of a roll-back, the flight stays open and the agent asks
+again. `ways` has the `hgl-ai rules set pins.UNIT` that sets the pin by hand. The agent
+then goes on with that one.
+
+A host with a unit in the middle of an order that is no longer under way, as after the
+set was restored, gets no order. The other hosts do. `stalled` names the host and unit.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
