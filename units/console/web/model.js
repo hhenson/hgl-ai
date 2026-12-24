@@ -12,6 +12,8 @@ const ACCOUNT = "doc.usage.account.";
 const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
+const CARDS = "doc.owner.acts";
+const SEAT = "doc.usage.seat.control.";
 
 /** The documents under a prefix, each with the rest of its name. */
 export const under = (docs, prefix) =>
@@ -521,6 +523,120 @@ export function sending(draft, stands, full) {
   }
   if (!stands && full) return { why: `All ${MOST_WAYS} lines are in use. Take one out first.` };
   return way(draft);
+}
+
+// ---- The deputy -----------------------------------------------------------------------
+
+/** Each act of the table of powers in words, in the order of design/v3/9-chat.md.
+ *  tests/contracts.rs compares them with `doc.owner.acts.v1`. */
+export const POWERS = {
+  task: "File a task, or add words to one",
+  pass: "Pass a question to the architect or a designer",
+  decision: "Record a decision of yours in one line",
+  priority: "Set a priority",
+  rule: "Change a rule or a hold",
+  way: "Keep a way of working, or change one",
+  again: "Build or test again",
+  end_run: "End a run or a wait",
+  land: "Land a change",
+  deploy: "Deploy a version",
+};
+
+/** One column of a row of `powers`. `most`: how many a day may be done at once. */
+function leave(act, said, most) {
+  if (said !== "at_once" && said !== "tap") return "never";
+  // It waits for a tap whatever the row says.
+  if (act === "way") return "on your tap, always";
+  if (said === "tap" || most === 0) return "on your tap";
+  return most === undefined ? "at once" : `at once, up to ${most} a day`;
+}
+
+/** How the last cards of an act did, as unit owner counted them. */
+function did(row) {
+  if (!row?.cards) return "no card yet";
+  const undone = row.undone ? ` (${row.undone} undone within a week)` : "";
+  const parts = [row.unchanged && `${row.unchanged} taken unchanged${undone}`, row.declined && `${row.declined} declined`, row.replaced && `${row.replaced} replaced by a better one`].filter(Boolean);
+  return `${some(row.cards, "card")}${parts.length ? `: ${parts.join(", ")}` : ""}`;
+}
+
+/** What some rows of `days` cost. A row without a model ran none, so it lacks nothing. */
+function cost(rows, locale) {
+  const ran = rows.filter((r) => r.model);
+  const known = ran.map((r) => r.cost).filter(Boolean);
+  const sums = {};
+  for (const c of known) if (c.currency) sums[c.currency] = (sums[c.currency] ?? 0) + c.cost;
+  const money = Object.entries(sums).map(([currency, n]) => `${n.toFixed(2)} ${currency}`);
+  const part = ran.some((r) => r.unknown || r.cost?.cost === undefined);
+  const sum = (field) => known.reduce((n, c) => n + c[field], 0).toLocaleString(locale);
+  const unread = ran.reduce((n, r) => n + (r.unknown ?? 0), 0);
+  return {
+    says: money.length ? `${part ? "at least " : ""}${money.join(" and ")}` : ran.length ? "not stated" : "none",
+    tokens: [known.length && `${sum("input_tokens")} tokens in, ${sum("output_tokens")} out`, unread && `${some(unread, "turn")} without a full figure`].filter(Boolean).join(", "),
+  };
+}
+
+/** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
+const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+
+/** The longest that notifier gathers events or has one wait, whatever the rules say
+ *  (units/notifier/src/wake.rs). */
+const MOST_MINUTES = 24 * 60;
+
+/** Another row can have the note of a wake, so none is promised for each. */
+const notes = (r) => `Can send the deputy a note for a wake, at most ${some(r.per_day, "note")} a day.`;
+
+/** What a row of `wakes` does with its event. */
+const WAKES = {
+  count: () => "Counts its wakes only: it starts nothing.",
+  beside: (r) => `${notes(r)} You get the event as without this row.`,
+  instead: (r) => `${notes(r)} Where it sends the note, an event that goes to you waits up to ${Math.min(r.minutes, MOST_MINUTES)} min for the deputy's message, but one of priority P1 never waits.`,
+};
+
+/**
+ * What the deputy may do, act by act, with how its cards did; its turns of each day, the newest
+ * first; and what wakes it. `powers`: whether there is a table at all. `there`: whether the rules
+ * have a deputy. `asks`: whether it can propose a change of the table when the owner asks.
+ */
+export function deputy(docs, locale = []) {
+  const { powers, wakes, deputy: section } = docs[RULES] ?? {};
+  const { name = "deputy", limits = {} } = section ?? {};
+  const counted = docs[CARDS]?.rows;
+  const acts = [...new Set([...Object.keys(POWERS), ...Object.keys(powers ?? {})])].map((act) => {
+    const [row, cards] = [powers?.[act], counted?.find((r) => r.act === act)];
+    const columns = [row?.asked, row?.alone];
+    const [asked, alone] = columns.map((said) => leave(act, said, limits[act]));
+    return {
+      act, asked, alone,
+      says: POWERS[act] ?? act,
+      cards: counted ? did(cards) : "not counted yet",
+      // Unit owner does not look at the table. The offer is of what the deputy does unasked: not
+      // where that is at once already or never, nor where the limit of a day lets none through.
+      ready: Boolean(cards?.offer) && row?.alone === "tap" && limits[act] !== 0,
+      sample: cards?.cards ?? 0,
+      // Unit rules knows which.
+      note: act === "rule" && columns.includes("at_once") ? "Some rules always wait for your tap." : "",
+    };
+  });
+  const rows = docs[SEAT + token(name)]?.days ?? [];
+  const turns = (some) => some.reduce((n, r) => n + r.turns, 0);
+  return {
+    acts,
+    powers: Boolean(powers),
+    there: Boolean(section),
+    asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
+    gather: Math.min(wakes?.gather_minutes ?? 5, MOST_MINUTES),
+    days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
+      const its = rows.filter((r) => r.day === day);
+      const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];
+      return { day, said, woken, other: all - said - woken, turns: all, cost: cost(its, locale) };
+    }),
+    wakes: (wakes?.rows ?? []).map((r, i) => ({
+      key: `${i} ${r.event}`,
+      event: r.event,
+      when: Object.entries(r.when ?? {}).map(([field, values]) => `${field} is ${values.join(" or ")}`).join(", and "),
+      does: WAKES[r.stage]?.(r) ?? r.stage,
+    })),
+  };
 }
 
 // ---- Proposals ------------------------------------------------------------------------
