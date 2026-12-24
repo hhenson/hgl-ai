@@ -818,7 +818,12 @@ async fn what_a_part_made_before_it_failed_is_taken_away_too() {
 #[tokio::test]
 async fn what_cannot_be_taken_away_is_named_also_without_a_token() {
     let w = World::scratch();
-    w.hub.state().installed.as_mut().unwrap().remove("workflows");
+    w.hub
+        .state()
+        .installed
+        .as_mut()
+        .unwrap()
+        .remove("workflows");
     let done = prove(&w.client, SCRATCH).await;
     let line = text(&done).lines().find(|l| l.contains("may be left"));
     let line = line.unwrap_or_else(|| panic!("{}", text(&done)));

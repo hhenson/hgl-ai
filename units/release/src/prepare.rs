@@ -372,7 +372,14 @@ impl Preparer {
             return None;
         }
         let again = || Some(self.now() + figures.retry_every);
-        match self.go_on(r, &figures).await {
+        let went = match self.go_on(r, &figures).await {
+            Ok(next) => match self.say(&r.repo, &figures).await {
+                Ok(again) => Ok([next, again].into_iter().flatten().min()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match went {
             Ok(next) => next,
             // The hub's: nothing can be written about it either.
             Err(e) => {

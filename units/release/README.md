@@ -98,7 +98,7 @@ Once the needs are there, all three are looked at together, at each event and ev
   bug names the commit status in its title, that is the issue, also when it comes later and
   none was filed yet. A build or a run that was *not run* gets none, but its command in
   `status`. Once what an issue asks for is there, the unit says so on it, once, and closes
-  nothing: the forge adaptor closes none for it.
+  nothing: the forge adaptor closes none for it. The run does not wait for that comment.
 - **The same cut goes on** when what was missing is there, when an issue is no blocker any
   more though it is open (its label is off, or its title is no P1 now), when a blocker is
   closed and nothing has landed since the cut, or when an issue of the unit's own is closed
@@ -119,7 +119,8 @@ Once the needs are there, all three are looked at together, at each event and ev
   If it is not known what a landing closed, because another than the lander merged it or the
   lander has not said within `landed_wait`, it counts as the change.
 - **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once:
-  its fix may have landed as the task of another issue, and nothing records that. One that is
+  its fix may have landed as the task of another issue, and nothing records that. So does one
+  that a landing closed, that was then seen open again, and that is closed by hand. One that is
   gone from the forge's answer with no event that says why within `landed_wait` counts as
   closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the label off (of a P1 bug: `bug`, or the P1 in its title), and
   close the issue once `status` names it no more. If the unit sees both at once, it counts as

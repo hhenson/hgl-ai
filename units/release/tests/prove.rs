@@ -645,6 +645,45 @@ async fn a_p1_that_names_the_commit_status_later_is_taken_for_a_cause_without_an
     assert!(text.contains("Issue hgraph#900 asks for it"), "{text}");
 }
 
+/// The unit's own issue is closed, and a P1 for the same status comes while the unit waits for
+/// what comes of that: no other is filed beside it.
+#[tokio::test]
+async fn a_p1_that_comes_after_the_issue_was_closed_is_the_next_one() {
+    let case = Case::new().await;
+    case.windows(&case.first, "failure", "windows-check");
+    case.prepare().await;
+    case.close(800).await;
+    case.look().await;
+    case.open(900, "[P1] windows fails on main", &["bug"]);
+    case.look().await;
+    case.bench.clock.advance(Duration::hours(3));
+    case.look().await;
+    assert_eq!(case.filed().len(), 1);
+    let text = case.status().await;
+    assert!(text.contains("Issue hgraph#900 asks for it"), "{text}");
+}
+
+/// The forge adaptor does not say what came of the comment. The run goes on, and the comment
+/// is asked for again until there is an answer.
+#[tokio::test]
+async fn a_comment_that_is_not_answered_is_asked_for_again_and_holds_nothing() {
+    let case = unreviewed().await;
+    case.all_pass().await;
+    case.bench.board.lock().unwrap().no_comments = true;
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await), DONE);
+    let next = case.bench.preparer().advance_all().await;
+    assert_eq!(next, case.bench.now() + Duration::hours(1));
+    assert!(case.bench.issues.comments().is_empty());
+    case.bench.board.lock().unwrap().no_comments = false;
+    for _ in 0..2 {
+        case.look().await;
+    }
+    let comments = case.bench.issues.comments();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["number"], 800);
+}
+
 // --- What failed -------------------------------------------------------------------------
 
 async fn fails(case: &Case, id: &str) {
@@ -1324,6 +1363,59 @@ async fn a_blocker_that_is_gone_without_a_word_counts_as_closed_after_a_while() 
     let newest = case.fix(6, Some(7)).await;
     case.bench.clock.advance(Duration::minutes(15));
     assert_eq!(case.look().await["commit"], json!(newest));
+}
+
+/// A landing can come before the word does, so the disappearance is not forgotten where nothing
+/// has landed yet.
+#[tokio::test]
+async fn a_blocker_that_is_gone_before_anything_landed_is_waited_for_too() {
+    let case = blocked().await;
+    case.bench.board.lock().unwrap().open.clear();
+    assert_eq!(states(&case.look().await)[2], "open");
+    let newest = case.fix(4, Some(5)).await;
+    case.bench.clock.advance(Duration::minutes(15));
+    assert_eq!(case.look().await["commit"], json!(newest));
+    // And where nothing lands, the cut stays.
+    let case = blocked().await;
+    case.bench.board.lock().unwrap().open.clear();
+    case.look().await;
+    let run = case.unheard().await;
+    assert_eq!((states(&run), &run["commit"]), (DONE, &json!(case.first)));
+}
+
+/// #4 closed it, and it was opened again and held the run. What mended it then is another
+/// issue's task, so #4 does not answer for the closing by hand.
+#[tokio::test]
+async fn a_landing_that_closed_it_before_it_was_opened_again_does_not_answer_for_it() {
+    let case = blocked().await;
+    case.fix(4, Some(700)).await;
+    case.close(700).await;
+    case.open(700, "A key is lost", &["release-blocker"]);
+    case.says(json!({ "kind": "issue-opened", "number": 700, "title": "A key is lost" }))
+        .await;
+    let run = case.look().await;
+    assert_eq!(
+        (states(&run)[2], &run["commit"]),
+        ("open", &json!(case.first))
+    );
+    let bundle = case.fix(6, Some(5)).await;
+    case.close(700).await;
+    assert_eq!(case.look().await["commit"], json!(bundle));
+}
+
+/// The look that chooses a new cut sees another blocker for the first time. The unit stops
+/// there, and by its next look that one was mended and closed: the cut has that mend too.
+#[tokio::test]
+async fn a_blocker_that_is_first_seen_with_a_new_cut_is_not_forgotten_over_a_stop() {
+    let case = blocked().await;
+    case.fix(4, Some(700)).await;
+    case.close(700).await;
+    case.open(701, "A map is lost", &["release-blocker"]);
+    case.bench.bus.cut("doc.release.run.hgraph", 0);
+    assert_eq!(case.look().await["commit"], json!(case.first));
+    let second = case.fix(5, Some(701)).await;
+    case.close(701).await;
+    assert_eq!(case.look().await["commit"], json!(second));
 }
 
 #[tokio::test]

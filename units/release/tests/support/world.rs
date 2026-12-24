@@ -383,6 +383,8 @@ pub struct Board {
     pub statuses: BTreeMap<String, Vec<Value>>,
     /// The statuses cannot be read, while this holds.
     pub no_statuses: bool,
+    /// No comment is answered with what came of it, while this holds.
+    pub no_comments: bool,
     /// The labels that the repository does not have.
     pub no_label: Vec<String>,
 }
@@ -430,6 +432,9 @@ impl Unit for Adaptor {
             return self.read(&msg.body);
         }
         if msg.body["op"] == "post_comment" {
+            if self.2.lock().unwrap().no_comments {
+                return Reply::accepted();
+            }
             self.0.1.lock().unwrap().push(msg.body.clone());
             return Reply::value(json!({
                 "op": "post_comment", "key": msg.body["key"], "outcome": "posted",
