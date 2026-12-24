@@ -8,16 +8,28 @@ The unit links the kit and has its own Cargo workspace.
 ## Operation
 
 Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
-The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
-`hub`, `credential` and `keys.install` (public NKeys). Only the service needs
-a separate signing credential at `signer`. Both service and agents read
-`manifests/<commit>/<unit>/unit.toml` for installation permissions and
-`manifests/<commit>/release/release.toml` to check package inputs against
+The kit host file's `[deploy]` section supplies `host`, `repo`, `hub`,
+`credential` and `keys.install` (public NKeys). Only the service needs
+a separate signing credential at `signer`. The contracts are those that the
+program was built with. A `contracts` setting has no effect.
+
+Both service and agents read a unit's `unit.toml` for installation permissions
+and the release's `release.toml` to check package inputs against
 the versions at that landing. A unit's version is the commit that last
 changed it, which can be earlier than the landing. The first build of a
 landing names the version. From then on the set, a roll and an override go by
 that version, and `heads` in the set maps it to its landing. A build that names
 a second version for a landing, or the version of another one, is ignored.
+
+Both files come from `files` in the record of an artifact build of that landing
+(`doc.builder.build.v2`), so nobody stages them. The first read keeps a copy at
+`<landing>/<unit>/` in `taken`, which then stands in for the record. Without that
+setting it is `manifests-taken` beside `manifests`. With neither setting there is no
+copy, and a version can be judged only while its record is there. `manifests` is the
+archive that install stages, with the same layout. Deploy never writes to it, and
+judges by it a version whose record has no `files`. Where the archive also has a file
+that the record or the copy has, both must be equal, else the roll waits with that
+reason.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary
@@ -86,7 +98,8 @@ records a permanent still-in-force refusal. Other units can roll meanwhile.
 
 After the dependency passes, the operator can run
 `hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
-Use an operator host file with the archived manifests. This requests the
+Use an operator host file with the same `manifests` and `taken`. The command writes
+no copy. This requests the
 builder's or tester's audited `fresh` override for that ID. It invalidates
 the producer's prior result, including other uses of that work. Deploy
 cannot invoke this override under its service identity. Deploy asks for a

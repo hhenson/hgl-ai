@@ -258,7 +258,7 @@ fn changes(events: &[E], most: usize) -> Vec<Vec<Change>> {
 async fn any_change(events: &[E], changed: Vec<Change>, expected: &Says) {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let hub = hub.connect("deploy");
-    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let schemas = Schemas::built().unwrap();
     let case = Case {
         events,
         changed,
@@ -274,14 +274,18 @@ fn proof<'a>(hub: &'a dyn Hub, schemas: &'a Schemas) -> Proof<'a> {
         hub,
         schemas,
         repo: REPO,
-        manifests: std::path::Path::new(""),
+        files: files::Files {
+            archive: std::path::Path::new(""),
+            taken: None,
+            keep: false,
+        },
     }
 }
 
 async fn any_order(events: &[E], most: usize) {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let hub = hub.connect("deploy");
-    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let schemas = Schemas::built().unwrap();
     let proof = proof(&hub, &schemas);
     let straight = Case {
         events,
@@ -534,7 +538,7 @@ async fn a_roll_keeps_its_results_behind_a_later_landing() {
 async fn a_release_that_was_found_does_not_hold_an_older_landing() {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let hub = hub.connect("deploy");
-    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let schemas = Schemas::built().unwrap();
     let proof = proof(&hub, &schemas);
     let events = [A, B, R, C, D];
     let mut p = Plan::default();
@@ -553,7 +557,7 @@ async fn a_release_that_was_found_does_not_hold_an_older_landing() {
 async fn a_landing_that_was_found_is_not_wanted_yet() {
     let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
     let hub = hub.connect("deploy");
-    let schemas = Schemas::open("../../contracts".into()).unwrap();
+    let schemas = Schemas::built().unwrap();
     let mut p = Plan::default();
     p.ingest(&A.at(10), REPO);
     let package = artifact(&mut p, "builder", "b", Some(1));

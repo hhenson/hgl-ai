@@ -624,8 +624,8 @@ impl Plan {
         a
     }
 
-    /// The landing at which this version of the unit was built. The archive
-    /// has its manifests there.
+    /// The landing at which this version of the unit was built. Its
+    /// manifests are of that commit.
     pub(crate) fn head<'a>(&'a self, unit: &str, version: &'a str) -> &'a str {
         let heads = self.heads.get(unit);
         heads
@@ -1232,7 +1232,7 @@ pub struct Proof<'a> {
     pub hub: &'a dyn Hub,
     pub schemas: &'a Schemas,
     pub repo: &'a str,
-    pub manifests: &'a std::path::Path,
+    pub files: files::Files<'a>,
 }
 
 pub(crate) struct Checked {
@@ -1790,12 +1790,10 @@ impl Proof<'_> {
         build: &Value,
     ) -> Result<Vec<Work>> {
         ensure!(hgl_ai_kit::hub::is_head(&op.version), "bad release commit");
-        let path = self
-            .manifests
-            .join(plan.head("release", &op.version))
-            .join("release/release.toml");
-        let list: toml::Value =
-            toml::from_str(&std::fs::read_to_string(path).context("missing release list")?)?;
+        let list = self
+            .landed_file(plan, "release", &op.version, "release.toml")
+            .await?;
+        let list: toml::Value = toml::from_str(&list)?;
         let list = json!(list);
         self.schemas.check("file.release.release.v1", &list)?;
         // The packager itself is not its own input.

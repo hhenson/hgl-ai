@@ -1864,12 +1864,16 @@ mod tests {
     async fn a_long_retry_chain_keeps_only_its_end() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("deploy");
-        let schemas = Schemas::open(PathBuf::from("../../contracts")).unwrap();
+        let schemas = Schemas::built().unwrap();
         let proof = Proof {
             hub: &hub,
             schemas: &schemas,
             repo: "hgl-ai",
-            manifests: std::path::Path::new(""),
+            files: files::Files {
+                archive: std::path::Path::new(""),
+                taken: None,
+                keep: false,
+            },
         };
         let version = "2".repeat(40);
         let id = |n: u64| format!("20261218-{n:06}-abcdef");
