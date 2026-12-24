@@ -111,6 +111,25 @@ impl Site {
             }
         }
     }
+
+    /// [`Self::ended`], where each next try to save the result is due at once.
+    async fn ended_after_tries(&mut self, id: &str) -> Value {
+        let retry = crate::waits::Waits::default().result_retry;
+        let retry = chrono::Duration::from_std(retry).unwrap();
+        let none = tokio::sync::mpsc::unbounded_channel().1;
+        let mut armed = std::mem::replace(&mut self.armed, none);
+        let retries = async {
+            while let Some(wait) = armed.recv().await {
+                if wait == retry {
+                    self.clock.advance(retry);
+                }
+            }
+        };
+        tokio::select! {
+            row = self.ended(id) => row,
+            () = retries => unreachable!("the site has the clock"),
+        }
+    }
 }
 
 /// hgl-ai#3024
@@ -430,20 +449,7 @@ async fn a_pass_outlives_a_hub_that_is_away_as_it_ends() {
     });
     let ask = site.ask(FIRST);
     site.worker.submit(away, ask).await.unwrap();
-    let retry = crate::waits::Waits::default().result_retry;
-    let retry = chrono::Duration::from_std(retry).unwrap();
-    let mut armed = std::mem::replace(&mut site.armed, tokio::sync::mpsc::unbounded_channel().1);
-    let retries = async {
-        while let Some(wait) = armed.recv().await {
-            if wait == retry {
-                site.clock.advance(retry);
-            }
-        }
-    };
-    let row = tokio::select! {
-        row = site.ended(FIRST) => row,
-        () = retries => unreachable!("the site has the clock"),
-    };
+    let row = site.ended_after_tries(FIRST).await;
     assert_eq!(row["status"], "pass", "{row}");
     assert!(*missed.lock().unwrap() >= 3);
     site.worker.drained().await;
@@ -723,28 +729,51 @@ impl Executor for Dropping {
     }
 }
 
-/// hgl-ai#3217: the build has no verdict, and its record still says what failed.
+/// hgl-ai#3217: the build has no verdict, and its record still says what failed, also where
+/// the hub is away for the last progress and for the first write of the end.
 #[tokio::test(start_paused = true)]
 async fn a_record_keeps_the_failure_whose_retry_lost_the_host() {
-    let mut site = Site::new("[[step]]\nname='lint'\nrun='exit 7'\n").await;
-    let mut lane = Lane::new(site.fixture.lane.cfg.clone()).await.unwrap();
-    lane.exec = Arc::new(Dropping(lane.exec.clone(), Default::default()));
-    site.worker = Worker::new(lane);
-    site.worker.shows.send_replace(Some(1));
-    site.submit(FIRST).await;
-    let row = site.ended(FIRST).await;
-    assert_eq!(row["status"], "not-run", "{row}");
-    assert_eq!(row["reason"], "executor lost supervision", "{row}");
-    let steps = row["steps"].as_array().unwrap();
-    let lint = steps.iter().find(|s| s["name"] == "lint").unwrap();
-    assert_eq!(
-        (&lint["status"], &lint["exit"]),
-        (&json!("fail"), &json!(7)),
-        "{lint}"
-    );
-    let why = "the retry could not start: the remote dropped";
-    assert_eq!(lint["reason"], why, "{lint}");
-    site.worker.drained().await;
+    for away in [false, true] {
+        let mut site = Site::new("[[step]]\nname='lint'\nrun='exit 7'\n").await;
+        let mut lane = Lane::new(site.fixture.lane.cfg.clone()).await.unwrap();
+        lane.exec = Arc::new(Dropping(lane.exec.clone(), Default::default()));
+        site.worker = Worker::new(lane);
+        site.worker.shows.send_replace(Some(1));
+        let missed = Arc::new(Mutex::new(Vec::new()));
+        let (name, lost) = (key(FIRST), missed.clone());
+        let h = Faulty::picked(&site.h, move |call, doc, value| {
+            let steps = value["steps"].as_array();
+            let failed = steps.is_some_and(|steps| {
+                let mut steps = steps.iter();
+                steps.any(|s| s["name"] == "lint" && s["status"] == "fail")
+            });
+            let ends = value["status"] == "not-run";
+            let mut lost = lost.lock().unwrap();
+            // Once each.
+            if away && doc == name && call == "put" && (failed || ends) && !lost.contains(&ends) {
+                lost.push(ends);
+                return Fault::Away;
+            }
+            Fault::No
+        });
+        let ask = site.ask(FIRST);
+        site.worker.submit(h, ask).await.unwrap();
+        let row = site.ended_after_tries(FIRST).await;
+        let expected: &[bool] = if away { &[false, true] } else { &[] };
+        assert_eq!(*missed.lock().unwrap(), expected);
+        assert_eq!(row["status"], "not-run", "{row}");
+        assert_eq!(row["reason"], "executor lost supervision", "{row}");
+        let steps = row["steps"].as_array().unwrap();
+        let lint = steps.iter().find(|s| s["name"] == "lint").unwrap();
+        assert_eq!(
+            (&lint["status"], &lint["exit"]),
+            (&json!("fail"), &json!(7)),
+            "{lint}"
+        );
+        let why = "the retry could not start: the remote dropped";
+        assert_eq!(lint["reason"], why, "{lint}");
+        site.worker.drained().await;
+    }
 }
 
 /// hgl-ai#3009: an unchanged file does not replace a new one of its name, and both

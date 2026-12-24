@@ -240,6 +240,12 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
 #[error("{0}")]
 pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 
+/// The build has no verdict. The summary has what is known of its steps, such as a failure
+/// whose retry could not start.
+#[derive(Debug, thiserror::Error)]
+#[error("executor lost supervision")]
+pub(crate) struct Unsupervised(pub Box<Summary>);
+
 pub struct Prepared {
     pub checked_base: String,
     pub work_key: String,
@@ -1260,10 +1266,10 @@ impl Lane {
         let mut summary = driven.summary;
         let runs = counted(&summary).total_steps;
         if driven.unreachable {
-            // The record keeps what is known of the steps, such as a failure whose retry
-            // could not start.
-            progress(&counted(&summary));
-            bail!("executor lost supervision")
+            let last = counted(&summary);
+            // For the readers of its logs. The record can miss this one: the error has it too.
+            progress(&last);
+            return Err(Unsupervised(Box::new(last)).into());
         }
         summary.total_steps = Some(total);
         let running = |s: &Summary| Summary {

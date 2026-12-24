@@ -1768,6 +1768,33 @@ fn a_build_shows_what_its_step_reserved_and_used() {
     assert_eq!(run(3, "other", "artifact").0, 4096);
 }
 
+/// hgl-ai#3068: the next build reserves by what the step was sampled to hold. A step that
+/// its memory limit ended had no cache left, so its whole peak counts.
+#[test]
+fn a_build_reserves_what_its_step_held_without_the_page_cache() {
+    const MIB: u64 = 1 << 20;
+    for (limit, then) in [(None, 600 + 256), (Some("memory"), 3000 + 300)] {
+        let host = super::admission::Host::new(12 << 30, 32, true);
+        let mut build = pooled_build(&host, &[("test", 4, None)]);
+        build.recipe.steps[0].memory_per_job_mib = None;
+        let run = |n: i64| {
+            let exec = Script(move |_: &StepSpec, _: &Path, _: &Cancel| StepRun {
+                peak: Some(3000 * MIB),
+                held: Some(600 * MIB),
+                limit,
+                ended: chrono::DateTime::from_timestamp_micros(n),
+                ..pass()
+            });
+            let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+            // The record keeps the kernel's own peak.
+            assert_eq!(summary.steps[0].peak_bytes, Some(3000 * MIB));
+            summary.steps[0].reserved_bytes.unwrap() / MIB
+        };
+        assert_eq!(run(1), 4096);
+        assert_eq!(run(2), then, "{limit:?}");
+    }
+}
+
 /// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
 /// the pool's charged and resident bytes, and drops the wait once it starts.
 #[test]

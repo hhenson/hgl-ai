@@ -493,6 +493,11 @@ impl StepContext<'_> {
             .cpu_ms
             .zip(failed.cpu_ms)
             .map(|(a, b)| a.saturating_add(b));
+        // An attempt that was not sampled held no more than its peak.
+        if result.held_bytes.is_some() || failed.held_bytes.is_some() {
+            let first = failed.held_bytes.or(failed.peak_bytes);
+            result.held_bytes = result.held_bytes.or(result.peak_bytes).max(first);
+        }
         result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
         result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
         // The step's place on the build timeline is its first launch.
@@ -537,6 +542,9 @@ impl StepContext<'_> {
         st.wall_ms = r.wall.as_millis() as u64;
         st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
         st.peak_bytes = r.peak;
+        // At its limit the kernel had taken all the cache back, and the last growth can
+        // have come between two samples.
+        st.held_bytes = r.held.filter(|_| r.limit != Some("memory"));
         if self.opts.admission.is_some() {
             st.peak_at_us = r.peak.and(r.ended).map(|at| at.timestamp_micros());
         }

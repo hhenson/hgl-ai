@@ -109,6 +109,11 @@ pub(super) async fn turn(
                     .diagnostics
                     .insert("error".into(), json!(unknown.to_string()));
             }
+            if let Some(unfit) = error.downcast_ref::<ways::Unfit>() {
+                failed
+                    .diagnostics
+                    .insert("error".into(), json!(unfit.to_string()));
+            }
             out = failed;
             break;
         }

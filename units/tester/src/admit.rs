@@ -5,18 +5,28 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub fn identity(r: &Value, b: &Value) -> anyhow::Result<String> {
-    let key = json!([
-        b["repo"],
-        b["unit"],
-        b["platform"],
-        b["arch"],
-        b["reused"].get("from").unwrap_or(&b["id"]),
-        r["worktree_trigger"],
-        crate::plan::times(&r["times"])?
-    ]);
+    let mut key = vec![
+        b["repo"].clone(),
+        b["unit"].clone(),
+        b["platform"].clone(),
+        b["arch"].clone(),
+        b["reused"].get("from").unwrap_or(&b["id"]).clone(),
+        r["worktree_trigger"].clone(),
+        json!(crate::plan::times(&r["times"])?),
+    ];
+    // Builds of the same work can leave out other steps, and a result answers for its own.
+    // Without a plan the key stays the one of older testers.
+    if let Some(plan) = crate::plan::test_plan(r, b) {
+        let mut rows = plan.as_array().cloned().unwrap_or_default();
+        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        key.push(json!(rows));
+    }
+    if !crate::plan::full(r, b) {
+        key.push(json!({"full":false}));
+    }
     Ok(format!(
         "doc.tester.admit.{}",
-        hex::encode(Sha256::digest(key.to_string()))
+        hex::encode(Sha256::digest(json!(key).to_string()))
     ))
 }
 pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<Utc>) -> Summary {

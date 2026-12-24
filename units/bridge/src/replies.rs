@@ -166,9 +166,19 @@ fn tested(ask: &Value, body: &Value) -> bool {
 /// The bridge's own word that no report came in time (note.report.v2): no
 /// helper speaks in it.
 fn unreported(ask: &Value, msg: &Message) -> bool {
+    from_bridge(&msg.env.sender) && no_helper(ask, msg)
+}
+
+/// The coordinator's own word that it refuses the ask (note.report.v3): no
+/// helper starts.
+fn refused(by: &Senders, ask: &Value, msg: &Message) -> bool {
+    by.host("coordinator", &msg.env.sender).is_some() && no_helper(ask, msg)
+}
+
+/// A word on `ask` itself, in which no helper speaks.
+fn no_helper(ask: &Value, msg: &Message) -> bool {
     let env = &msg.env;
-    from_bridge(&env.sender)
-        && env.role.is_none()
+    env.role.is_none()
         && env.from_seat().is_none()
         && msg.body["of"] == ask["kind"]
         && msg.body["ask"] == ask["id"]
@@ -227,6 +237,7 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
     }
     match (kind, env.kind.as_str()) {
         ("debug" | "tests", "note.report") if env.v == 2 => unreported(ask, msg),
+        ("debug" | "tests", "note.report") if env.v == 3 => refused(by, ask, msg),
         ("debug" | "tests", "note.report") => helper(ask, msg),
         ("build", "note.build") => {
             by.host("builder", &env.sender).is_some() && built(ask, &msg.body)
@@ -287,9 +298,14 @@ fn same_task(env: &kit::hub::Envelope, ask: &Value) -> bool {
 /// The helper's report against the event that asked for it. An older row has
 /// its reference there only.
 async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
-    if msg.env.v == 2 {
-        // It says nothing of the work, so the row that it ends needs no proof.
-        let taken = bus.check("note.report.v2", &msg.body).is_ok();
+    // These say nothing of the work, so the row that they end needs no proof.
+    let word = match msg.env.v {
+        2 => Some("note.report.v2"),
+        3 => Some("note.report.v3"),
+        _ => None,
+    };
+    if let Some(contract) = word {
+        let taken = bus.check(contract, &msg.body).is_ok();
         return Ok(taken.then(|| ask.clone()));
     }
     if msg.env.v != 1 || bus.check("note.report.v1", &msg.body).is_err() {
@@ -1156,6 +1172,44 @@ mod tests {
         assert!(!takes(
             json!({"of":"tests","ask":"ask-a","build":"b-1","run":"r-1"})
         ));
+    }
+
+    /// The refusal is the coordinator's alone, of the one ask, and no helper's.
+    #[test]
+    fn only_the_coordinators_own_word_refuses_an_ask() {
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let value = json!({"seat":seat});
+        let env = json!({"id":"n-1","kind":"note.report","v":3,"time":"20261218T000000Z",
+            "sender":"coordinator","about":{"ask":"ask-a"},"to_parts":seat});
+        let takes = |kind: &str, env: &Value, body: Value| {
+            let ask = json!({"id":"ask-a","kind":kind,"ref":"b-1","ref_kind":"build"});
+            let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+            let msg = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+            candidate(&Senders::default(), &value, &ask, &msg)
+        };
+        for kind in ["debug", "tests"] {
+            let body = json!({"of":kind,"ask":"ask-a","build":"b-1","text":"None starts."});
+            assert!(takes(kind, &env, body.clone()), "{kind}");
+            for (key, other) in [
+                ("sender", json!("bridge.host-a")),
+                ("sender", json!("builder")),
+                ("role", json!("debugger")),
+                ("v", json!(1)),
+                ("v", json!(2)),
+                ("v", json!(4)),
+            ] {
+                let mut env = env.clone();
+                env[key] = other;
+                assert!(!takes(kind, &env, body.clone()), "{kind} {key}");
+            }
+            for (key, other) in [("of", "review"), ("ask", "ask-b")] {
+                let mut body = body.clone();
+                body[key] = json!(other);
+                assert!(!takes(kind, &env, body), "{kind} {key}");
+            }
+        }
+        let body = json!({"of":"debug","ask":"ask-a","text":"None starts."});
+        assert!(!takes("build", &env, body));
     }
 
     /// A dot in a configured identity is not the one before a host.
