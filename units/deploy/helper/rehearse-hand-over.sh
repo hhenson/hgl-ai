@@ -235,6 +235,16 @@ is a "$old" active
 echo other > look
 refuse 'runs neither' "$helper" abandon
 is a "$old" active
+# The same where the two releases have the same bytes. A process with those is left alone.
+echo go > look
+stage one 2
+"$helper" rollback
+cmp private/live/new/program private/live/old/program
+"$helper" abandon
+is a "$old" active
+echo other > look
+refuse 'runs neither' "$helper" abandon
+is a "$old" active
 umount /usr/bin/sha256sum
 "$helper" abandon
 is a "$old" active

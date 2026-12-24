@@ -102,7 +102,8 @@ unused() {
 }
 
 # End the unit's process if it runs the program with the SHA-256 REJECTED, and leave
-# it alone if it runs GOOD. Any other is an error: nobody knows then what serves. The
+# it alone if it runs GOOD, also where both are the same bytes. Any other is an error:
+# nobody knows then what serves. The
 # kernel's link leads to the file that a process was started from, also once another
 # has its name.
 # The process can crash meanwhile, and systemd then starts the unit with the program

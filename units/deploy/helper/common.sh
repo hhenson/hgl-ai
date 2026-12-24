@@ -154,8 +154,6 @@ put_back() {
     if [ "$action" = rollback ]; then
         rejected=$(digest "$live/new/${binary##*/}")
         good=$(digest "$live/old/${binary##*/}")
-        # A build with the same bytes is no other version.
-        [ "$rejected" != "$good" ] || rejected= good=
     fi
     "$manager" keep "$1" "$rejected" "$good"
 }
