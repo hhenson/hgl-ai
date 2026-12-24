@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000001",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "sync",
+    "reason": "GitHub's main holds 0123456789abcdef0123456789abcdef01234567, which the forge's lacks. Issue hgraph#4120 says how to put it right",
+    "command": "hgl-ai release sync hgraph",
+    "at": "20261224T103000Z",
+    "cause": "foreign_commit",
+    "commit": "main"
+  }
+}

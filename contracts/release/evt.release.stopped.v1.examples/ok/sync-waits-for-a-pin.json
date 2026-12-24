@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000004",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "sync",
+    "reason": "it pins 0123456789abcdef0123456789abcdef01234567 of hgraph_spec, which is not on GitHub's main (tried until the limit)",
+    "command": "hgl-ai release sync hgraph_spec",
+    "at": "20261224T103000Z",
+    "cause": "pin",
+    "waits_for": "hgraph_spec"
+  }
+}

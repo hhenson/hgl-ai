@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000001",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph"
+    }
+  },
+  "body": {
+    "what": "run",
+    "reason": "PyPI did not answer until the limit.",
+    "command": "",
+    "at": "20261224T103000Z",
+    "run": "tick-release-prepare-1766500000000000000-g3-12",
+    "step": "check-pypi",
+    "version": "0.9.42"
+  }
+}

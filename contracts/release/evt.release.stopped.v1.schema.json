@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.release.stopped: a release run or a sync has stopped, and someone has to act (hgl-ai#4564; the design on hgl-ai#4341, section 5). New: v2 has no such event. It is for the operator, who is no seat and gets no note, so it goes the way of evt.builder.fault: the notifier sends it, at once where a row of `urgent` in the rules names it, to the channel that the owner and the operator both read. `env.about` names the repository alone. The unit sends one event for a stop: not at each tick, and not again after a restart. An event sent again, such as after a lost answer, keeps its id. A run's stop is known by the repository, `run` and `at`: it is the `stop` of doc.release.run. A run goes on only when someone acts, so when it stops once more that is a new stop, also at the same step. A sync's stop is known by the repository, `cause`, and `commit` or `waits_for` where the cause names one. It stays the same stop, whatever `reason` says by then, until a sync of that repository passes, also when another cause came in between or `hgl-ai release sync` was asked for. What stops it after that is new. What is still tried again, or waits for something that the unit looks for by itself, has not stopped and sends nothing.",
+  "type": "object",
+  "required": [
+    "what",
+    "reason",
+    "at"
+  ],
+  "properties": {
+    "what": {
+      "description": "`run`: the release run of the repository. `sync`: its sync with GitHub.",
+      "type": "string",
+      "enum": [
+        "run",
+        "sync"
+      ]
+    },
+    "reason": {
+      "description": "Why, in one line for a person, as `hgl-ai release status` shows it. It never holds a secret.",
+      "type": "string",
+      "minLength": 1
+    },
+    "command": {
+      "description": "The way on, as `hgl-ai release status` shows it. Absent where a person has to put something right first and `reason` says what.",
+      "type": "string",
+      "minLength": 1
+    },
+    "at": {
+      "description": "When it stopped. An event can be sent later than that, such as after a restart. sync: when this stop was first met.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "run": {
+      "description": "run: the `id` of doc.release.run.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "step": {
+      "description": "run: the `name` of the step, as doc.release.run has it.",
+      "type": "string",
+      "pattern": "^[a-z][A-Za-z0-9._-]{0,99}$"
+    },
+    "version": {
+      "description": "run: the version to release. Absent where it is not known yet.",
+      "type": "string",
+      "pattern": "^[0-9][0-9A-Za-z.+-]{0,63}$"
+    },
+    "cause": {
+      "description": "sync: what stops it. Open list: `foreign_commit`, `pin`, `wrong`, `limit`; a reader takes any other as \"other\". `foreign_commit`: the side that is brought up holds a commit of its own, `commit`. `pin`: it pins a commit of `waits_for` that is not on GitHub's `main`. `wrong`: anything else that trying again does not mend. `limit`: anything else that was tried until the limit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "commit": {
+      "description": "sync, `foreign_commit`: that commit.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "waits_for": {
+      "description": "sync, `pin`: the repository whose commit it pins.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "what": {
+          "const": "run"
+        }
+      },
+      "required": [
+        "run",
+        "step"
+      ]
+    },
+    {
+      "properties": {
+        "what": {
+          "const": "sync"
+        }
+      },
+      "required": [
+        "cause"
+      ]
+    }
+  ]
+}

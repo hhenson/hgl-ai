@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFX456400000000000000002",
+    "kind": "evt.release.stopped",
+    "v": 1,
+    "time": "20261224T103001Z",
+    "sender": "release",
+    "about": {
+      "repo": "hgraph_spec"
+    }
+  },
+  "body": {
+    "what": "run",
+    "reason": "main has no version that can be read in VERSION",
+    "at": "20261224T103000Z",
+    "run": "tick-release-prepare-1766500000000000000-g3-12",
+    "step": "version"
+  }
+}
