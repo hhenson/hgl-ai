@@ -72,6 +72,10 @@ Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
+`serve` holds `builder.lock` in its `root` until its last build has ended. Another
+`serve` with that `root` ends at once with `already serving` and changes nothing. The
+builds that a handover left queued start under the next `serve` after that (#3229).
+
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
 cannot write the record. A build that the former builder still accepts goes
@@ -226,7 +230,7 @@ peaks and the figures at the time of each check.
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
 (`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
-or a cleanup), what it asks for and the pool's figures. A figure that was
+or after a failed check), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
 `step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
