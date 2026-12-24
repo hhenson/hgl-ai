@@ -117,11 +117,12 @@ impl Worker {
         match self.lane.log(id, &m.body) {
             Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
             Err(e) => {
-                // Closure removes the output first and marks the run after. Its tombstone
-                // is older than both. A task can be open again: then only the runs that
+                // Closure removes the output first, one file after another, and marks the run
+                // after. Its tombstone is older than both. What the files that are left show
+                // to be a wrong request is still told. A task can be open again: then only the runs that
                 // the closure found are gone with it.
                 if let Some(t) = task(&leader)
-                    && !self.lane.has_output(id)?
+                    && (e.is::<crate::log::Gone>() || !self.lane.has_output(id)?)
                     && (leader["closed"] == true || closing::is_closed(h, &t).await?)
                 {
                     return Ok(gone());

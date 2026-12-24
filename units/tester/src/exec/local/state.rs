@@ -317,7 +317,15 @@ fn discard(root: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each path whose mode this thread set.
+    static CHMODS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn chmod(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(test)]
+    CHMODS.with_borrow_mut(|set| set.push(path.to_owned()));
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
@@ -583,18 +591,33 @@ mod tests {
     fn the_unpacked_files_are_only_read() {
         let run = Run::new();
         let data = Path::new(&run.ws.src).join("data");
-        chmod(&data, 0o555).unwrap();
-        let state = || {
-            let meta = data.metadata().unwrap();
-            (meta.mode(), meta.ctime(), meta.ctime_nsec())
-        };
-        let before = state();
+        // Its owner can list this one and not enter it. Empty, it needs no more.
+        let shut = Path::new(&run.ws.src).join("shut");
+        fs::create_dir(&shut).unwrap();
+        let modes = [(&data, 0o555), (&shut, 0o600)];
+        for (dir, mode) in modes {
+            chmod(dir, mode).unwrap();
+        }
         for index in [0, 1] {
+            CHMODS.take();
             let ws = run.attempt(index, "a", &[]);
-            let copy = Path::new(&ws.src).join("data").metadata().unwrap();
-            assert_eq!(copy.mode() & 0o777, 0o555);
-            // A chmod and back would show in the change time.
-            assert_eq!(state(), before);
+            let set = CHMODS.take();
+            // The copy got its mode, so the record would show a change of the pack too.
+            assert!(set.contains(&Path::new(&ws.src).join("shut")));
+            let packed = |p: &&PathBuf| p.starts_with(&run.ws.src) || p.starts_with(&run.ws.build);
+            assert_eq!(set.iter().find(packed), None);
+            for (dir, mode) in modes {
+                let copy = Path::new(&ws.src).join(dir.file_name().unwrap());
+                for dir in [dir, &copy] {
+                    assert_eq!(dir.metadata().unwrap().mode() & 0o777, mode);
+                }
+            }
+            // A directory without write permission keeps its files from the fixture's end.
+            run.states.settle("a", false);
+            assert!(run.left().is_empty());
+        }
+        for (dir, _) in modes {
+            chmod(dir, 0o700).unwrap();
         }
     }
 
