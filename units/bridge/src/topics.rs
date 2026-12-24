@@ -14,6 +14,25 @@ pub(super) enum Taken {
     Over,
 }
 
+/// Why the notes of a topic wait, as one admission pass found it: the notes behind the
+/// first are judged by it, with no read of the topic, the rules or the seat of their
+/// own. A note that it does not hold is looked at in full, as the first was.
+pub(super) struct Stays {
+    value: Value,
+    /// Held, or its login barred: only a note that a `deliver` names passes.
+    kept: bool,
+}
+
+impl Stays {
+    /// Whether `msg` waits as well. A reply or a closure can end a wait, so neither
+    /// is judged here.
+    pub fn holds(&self, by: &Senders, own: &Value, msg: &Message, passes: bool) -> bool {
+        !held::reply(msg)
+            && ((self.kept && !passes)
+                || (dispatch::waits(by, &self.value, msg) && !dispatch::replies_to(by, own, msg)))
+    }
+}
+
 /// The topic that a note opens or continues. None: it names no task.
 pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     let topic = match msg.env.recipient() {
@@ -309,7 +328,8 @@ impl SeatRt {
         )
     }
 
-    /// Take the pending note `i`, which names a task, to its topic.
+    /// Take the pending note `i`, which names a task, to its topic. Where the topic's
+    /// own state holds the note, `stays` keeps that for the rest of the pass.
     pub(super) async fn on_topic(
         &mut self,
         bus: &Bus,
@@ -317,8 +337,10 @@ impl SeatRt {
         opts: &Options,
         turns: &mut Turns,
         trees: &bound::Trees,
-        (i, name): (usize, &str),
+        (i, name, stays): (usize, &str, &mut BTreeMap<String, Stays>),
     ) -> Result<Taken> {
+        // What this look finds or writes can end what an earlier note waited for.
+        stays.remove(name);
         let topic = seat::parts(name)?;
         let delivery = &self.pending[i];
         let msg = delivery.message.as_ref().unwrap().clone();
@@ -431,6 +453,7 @@ impl SeatRt {
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
         {
+            stays.insert(name.into(), Stays { value, kept });
             return Ok(Taken::Waits);
         }
         // A sign-off waits, unspent, until nobody else has the task's tree. A

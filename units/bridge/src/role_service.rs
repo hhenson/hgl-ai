@@ -16,6 +16,9 @@ pub(super) struct Job {
     /// The seat is held or its login barred: only a `deliver` of the note, in
     /// the revision of its document that the turn claims, lets it start.
     pub delivered: bool,
+    /// The login is barred: only as the pass that makes Ready, which runs no model,
+    /// does the note start it.
+    pub ready: bool,
 }
 
 pub(super) struct TurnOut {

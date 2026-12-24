@@ -327,6 +327,9 @@ fn ids(value: &Value, of: impl Fn(&Value) -> bool) -> Value {
 /// `control`. Such a wait and an older one of the seat's own, for one task,
 /// would each hold the other's reply.
 async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
+    if !held::reply(msg) {
+        return Ok(false);
+    }
     let Some(name) = topics::name(control, msg)? else {
         return Ok(false);
     };
@@ -713,6 +716,7 @@ impl SeatRt {
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
         let mut i = 0;
+        let mut stays = BTreeMap::new();
         let (key, old, mut note, found) = loop {
             let Some(d) = self.pending.get(i) else {
                 return Ok(());
@@ -734,10 +738,16 @@ impl SeatRt {
                 continue;
             }
             if let Some(topic) = topic {
+                let passes = self.known.delivers(msg);
+                let stay = stays.get(&topic);
+                if stay.is_some_and(|s: &topics::Stays| s.holds(&bus.senders, &own, msg, passes)) {
+                    i += 1;
+                    continue;
+                }
                 // The topic's writes take this record in their turn.
                 drop(doc);
                 match self
-                    .on_topic(bus, state, opts, turns, trees, (i, &topic))
+                    .on_topic(bus, state, opts, turns, trees, (i, &topic, &mut stays))
                     .await?
                 {
                     topics::Taken::Started => return Ok(()),

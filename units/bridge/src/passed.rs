@@ -148,7 +148,8 @@ impl Known {
         let id = id_of(held).context("no note")?.to_owned();
         let was = self.moved.get(&id).cloned();
         if was == moved {
-            *held = d;
+            // Dropped, the old handle would have the hub give the note again at once.
+            std::mem::replace(held, d).into_acker().superseded();
         } else if was.is_none() {
             d.ack().await?;
         } else {

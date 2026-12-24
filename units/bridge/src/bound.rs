@@ -957,8 +957,14 @@ impl Bound {
                 continue;
             }
             let last = work::ends_task(msg, &self.seat);
-            // Only a note that ends the task runs no model.
-            if (last && owes) || (!last && barred && !passes) {
+            // Only a note that ends the task, and the pass that makes Ready, run no
+            // model.
+            let ready = !last && barred && !passes && {
+                let of = (self.name.as_str(), &self.seen);
+                let found = replies::admit(bus, of, None, msg).await?;
+                replies::makes_ready(msg, found.flatten().as_ref())
+            };
+            if (last && owes) || (!last && barred && !passes && !ready) {
                 i += 1;
                 continue;
             }
@@ -984,7 +990,8 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
-            job.delivered = held || (barred && !last);
+            job.delivered = held || (barred && !last && !ready);
+            job.ready = ready;
             // Decided with the waits' records held: a topic's ask written
             // after the scan is seen here.
             let Some(held) = admission.hold(bus).await else {
