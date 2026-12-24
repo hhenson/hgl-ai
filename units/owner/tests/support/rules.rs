@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use futures::StreamExt as _;
-use hgl_ai_kit::{Message, clock::utc_stamp};
+use hgl_ai_kit::{Message, clock::utc_stamp, hub::memory::Stored};
 
 use super::{
     gate::{Gate, leftovers, of, why},
@@ -63,13 +63,14 @@ async fn answer(hub: &dyn Hub, m: &Message) -> Reply {
         reply.value = Some(json!({ "needs": "tap" }));
         return reply;
     }
-    if b["if_revision"] != rules.revision.0 {
+    let before = rules.value.clone();
+    put(&mut rules.value, key, b["value"].clone());
+    let there = rules.value == before;
+    if b["if_revision"] != rules.revision.0 && !there {
         let stale = json!({ "expected": b["if_revision"], "current": rules.revision });
         return Reply::value(json!({ "state": "stale", "stale": stale }));
     }
-    let before = rules.value.clone();
-    put(&mut rules.value, key, b["value"].clone());
-    if rules.value == before {
+    if there {
         return Reply::value(json!({ "state": "unchanged", "revision": rules.revision }));
     }
     let done = hub.doc_update(RULES, rules.value, rules.revision).await;
@@ -110,12 +111,21 @@ impl Gate {
     /// Unit rules answers from here on, also what waits. It answers an id once: the hub gives a
     /// request that is settled to it again, and then its receipt says what was done.
     pub(super) fn rules(&self) {
+        self.rules_to(|_| true);
+    }
+
+    /// The same, and the requests that `hears` does not take get no reply.
+    pub(super) fn rules_to(&self, hears: impl Fn(&Message) -> bool + Send + 'static) {
         let hub = self.fleet.bus.connect("rules");
         tokio::spawn(async move {
             let mut asked = hub.requests("rules").await.unwrap();
             let mut receipts = HashMap::<String, Reply>::new();
             while let Some(Ok(d)) = asked.next().await {
                 let m = d.message.clone().unwrap();
+                if !hears(&m) {
+                    d.ack().await.unwrap();
+                    continue;
+                }
                 let reply = match receipts.get(&m.env.id) {
                     Some(reply) => reply.clone().repeated(),
                     None => answer(&hub, &m).await,
@@ -136,14 +146,19 @@ impl Gate {
         self.taps("console", id, "accept", proposal, with).await
     }
 
+    /// Once `n` requests that can change the rules are out.
     async fn asks(&self, n: usize) -> Vec<(String, Value, Value)> {
-        let count = |h: &MemoryHub| h.stored().iter().filter(|m| m.subject == SET).count();
+        let sets = |m: &&Stored| {
+            let own = |m: Message| !m.env.id.ends_with("-untapped");
+            m.subject == SET && m.decode().is_ok_and(own)
+        };
+        let count = |h: &MemoryHub| h.stored().iter().filter(sets).count();
         self.fleet.bus.until(|h| count(h) >= n).await;
         self.sets()
     }
 
     /// The requests that can change the rules: not those that only ask whether a tap is needed.
-    fn sets(&self) -> Vec<(String, Value, Value)> {
+    pub(super) fn sets(&self) -> Vec<(String, Value, Value)> {
         let mut all = self.fleet.sent(SET);
         all.retain(|(_, env, _)| !env["id"].as_str().unwrap().ends_with("-untapped"));
         all
@@ -165,7 +180,7 @@ impl Gate {
     }
 
     /// The proposal waits, and its card shows `now`.
-    async fn waits(&self, id: &str, now: Value) {
+    pub(super) async fn waits(&self, id: &str, now: Value) {
         let p = self.proposal(id).await;
         assert_eq!((&p["state"], &p["shows"]["now"]), (&json!("waiting"), &now));
         assert!(p["ended_at"].is_null() && p["by"].is_null(), "{p}");

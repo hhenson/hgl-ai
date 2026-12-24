@@ -198,7 +198,8 @@ nothing: the page may offer a row, and the owner taps.
 - **`unchanged`:** accepted, whatever came of the request then. **`replaced`:** by a better proposal
   of the deputy; the unit's own new card for a moved head does not count.
 - **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after the
-  change. What the events say is written on the proposal, also while its act is on its way.
+  change. What the events say is written on the proposal, also while its act is on its way. The first
+  event of a roll on a host counts only while the act waits for it.
 
   | Act | Taken back by |
   | --- | --- |
@@ -210,12 +211,14 @@ nothing: the page may offer a row, and the owner taps.
 
 - **`offer`:** the last `acts_cards` were all taken and none was undone. Never for `way`, nor where
   one of those cards has something that is not known: a revision of the rules that the hub no longer
-  has, or whether a rule needed its tap.
+  has (a later one can still show that it was taken back), whether a rule needed its tap, or whether
+  an accepted roll came to each host.
 - **A change that always needs a tap** does not count for `rule`: `powers`, and each one of which
-  unit rules says so, change by change. It says so only of a request without a tap. So before a
-  tapped rule goes out, unit rules is asked for the same change without `tapped`, at a revision that
-  is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`, so
-  nothing is written. With no such answer the rule goes out all the same.
+  unit rules says so, change by change. It says so only of a request without a tap. So with
+  each tapped rule, unit rules is also asked for the same change without `tapped`, at a revision that
+  is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`: no rule
+  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. A
+  card shown again with another value is asked for anew. A key that had the value already needed none.
 - The document does not say whether the row is at once already: that is in `powers`.
 
 ## Search

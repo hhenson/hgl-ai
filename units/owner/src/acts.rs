@@ -98,6 +98,32 @@ impl Since {
             self.hosts = hosts.collect();
         }
     }
+
+    /// The first event of this act's own roll on a host, as the gate finds it while the act is on
+    /// its way ([`gate::came`]): a later roll of the same version is another's.
+    pub(crate) fn rolls(&mut self, msg: &Message) {
+        let b = &msg.body;
+        let host = b["host"].as_str().unwrap_or_default();
+        let Some(h) = self.hosts.get_mut(host).filter(|h| h.rolled.is_none()) else {
+            return;
+        };
+        let at = utc_stamp(msg.env.time);
+        if msg.env.kind == ROLLED_BACK {
+            self.undone.get_or_insert(at);
+            return;
+        }
+        // It can have changed since the request went out.
+        if let Some(prior) = b["prior"].as_str().filter(|prior| b["version"] != **prior) {
+            h.before = prior.to_owned();
+        }
+        let n = msg.place.seq;
+        h.rolled = Some(Mark { n, at });
+    }
+
+    /// Whether each host of the roll is known to have got it.
+    fn all_rolled(&self) -> bool {
+        !self.hosts.is_empty() && self.hosts.values().all(|h| h.rolled.is_some())
+    }
 }
 
 /// Whether `later` is at most a week after `at`.
@@ -123,7 +149,6 @@ enum News<'a> {
         unit: &'a str,
         host: &'a str,
         version: &'a str,
-        prior: Option<&'a str>,
         place: u64,
     },
     RolledBack {
@@ -150,7 +175,7 @@ impl News<'_> {
         let Proposed {
             proposal, since, ..
         } = s;
-        if since.undone.is_some() || since.over || since.unsure {
+        if since.undone.is_some() || since.over {
             return;
         }
         let null = Value::Null;
@@ -160,31 +185,14 @@ impl News<'_> {
                 unit,
                 host,
                 version,
-                prior,
                 place,
             } if body["unit"] == **unit => {
-                let Some(h) = since.hosts.get_mut(*host) else {
-                    return;
-                };
-                match &h.rolled {
-                    None if body["version"] == **version => {
-                        // It can have changed since the request went out.
-                        if let Some(prior) = prior.filter(|prior| prior != version) {
-                            h.before = prior.to_owned();
-                        }
-                        h.rolled = Some(Mark {
-                            n: *place,
-                            at: at.to_owned(),
-                        });
-                    }
-                    Some(rolled)
-                        if *place > rolled.n
-                            && h.before == *version
-                            && within_a_week(&rolled.at, at) =>
-                    {
-                        since.undone = Some(at.to_owned());
-                    }
-                    _ => {}
+                let back = since.hosts.get(*host).is_some_and(|h| {
+                    let rolled = h.rolled.as_ref().filter(|rolled| *place > rolled.n);
+                    h.before == *version && rolled.is_some_and(|r| within_a_week(&r.at, at))
+                });
+                if back {
+                    since.undone = Some(at.to_owned());
                 }
             }
             News::RolledBack {
@@ -193,9 +201,9 @@ impl News<'_> {
                 version,
                 prior,
             } if body["unit"] == **unit && body["version"] == **version => {
-                let back = since.hosts.get(*host).is_some_and(|h| match &h.rolled {
-                    None => true,
-                    Some(rolled) => h.before == *prior && within_a_week(&rolled.at, at),
+                let back = since.hosts.get(*host).is_some_and(|h| {
+                    let rolled = h.rolled.as_ref();
+                    h.before == *prior && rolled.is_some_and(|r| within_a_week(&r.at, at))
                 });
                 if back {
                     since.undone = Some(at.to_owned());
@@ -227,11 +235,13 @@ impl News<'_> {
                     return;
                 }
                 if *by_rules && store::is_hold(key) && keys.contains(&key) {
-                    since.over = true;
+                    // It was there until now, whatever was not known.
+                    (since.over, since.unsure) = (true, false);
                     return;
                 }
                 let before = proposal.shows.as_ref().map_or(&null, |shows| &shows["now"]);
                 match rules {
+                    // A later one can still tell.
                     None => since.unsure = true,
                     Some(rules) if schema::same(&gate::value_of(rules, key), before) => {
                         since.undone = Some(at.to_owned());
@@ -356,6 +366,11 @@ impl Cards {
             let undone = s.since.undone.is_some() || (first.act == Act::Decision && struck());
             let unasked =
                 first.act == Act::Rule && word == Word::Taken && s.since.free != Some(true);
+            // Accepted, and not each host is known to have got it: it can still come.
+            let unseen = first.act == Act::Deploy
+                && word == Word::Taken
+                && p.state != ProposalState::Refused
+                && !s.since.all_rolled();
             let issue = moved.and_then(|(issue, on)| {
                 let shows = first.shows.as_ref();
                 let before = shows.and_then(|shows| shows["now"].as_bool());
@@ -368,7 +383,7 @@ impl Cards {
                 end,
                 issue,
                 undone,
-                unsure: s.since.unsure || unasked,
+                unsure: s.since.unsure || unasked || unseen,
             });
         }
         found
@@ -502,7 +517,6 @@ impl Acts {
                 unit,
                 host,
                 version,
-                prior: b["prior"].as_str(),
                 place: msg.place.seq,
             },
             ROLLED_BACK => News::RolledBack {

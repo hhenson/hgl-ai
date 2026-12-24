@@ -1,5 +1,7 @@
 //! What the cards of each act say of it: `doc.owner.acts`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use hgl_ai_kit::clock::utc_stamp;
 
 use super::{
@@ -13,6 +15,14 @@ const ACTS: &str = "doc.owner.acts";
 fn row_of(doc: &Value, act: &str) -> Option<Value> {
     let mut rows = doc["rows"].as_array()?.iter();
     rows.find(|row| row["act"] == act).cloned()
+}
+
+/// One card is enough.
+fn one() -> Tuning {
+    Tuning {
+        acts_cards: 1,
+        ..Tuning::default()
+    }
 }
 
 impl Gate {
@@ -42,6 +52,25 @@ impl Gate {
     /// What is known of the act beyond its proposal.
     async fn since(&self, id: &str) -> Value {
         self.proposed(id).await["since"].clone()
+    }
+
+    /// Wait until it is written down whether unit rules takes the change of `id` without a tap.
+    async fn free(&self, id: &str, free: bool) {
+        let name = format!("doc.owner.proposed.{}.{id}", self.thread);
+        let is = |h: &MemoryHub| {
+            let last = h.writes().into_iter().rfind(|w| w.name == name);
+            last.is_some_and(|w| w.value["since"]["free"] == free)
+        };
+        self.fleet.bus.until(is).await;
+    }
+
+    /// Wait until the row of `act` is offered or not.
+    async fn offers(&self, act: &str, offer: bool) {
+        let is = |h: &MemoryHub| {
+            let last = h.writes().into_iter().rfind(|w| w.name == ACTS);
+            last.is_some_and(|w| row_of(&w.value, act).is_some_and(|row| row["offer"] == offer))
+        };
+        self.fleet.bus.until(is).await;
     }
 
     /// The owner lets the change of `key` from `now` to `then` through, and it is done.
@@ -165,7 +194,7 @@ async fn a_key_that_needs_a_tap_does_not_count() {
     let relayed = json!({ "relayed": true });
     gate.taps("operator", "t-1", "accept", "p-1", relayed).await;
     gate.becomes("p-1", "done").await;
-    assert_eq!(gate.since("p-1").await["free"], false);
+    gate.free("p-1", false).await;
 
     let way = json!({ "text": "Say it in one line.", "roles": ["all"] });
     gate.proposes(set("p-2", "ways.short", way)).await;
@@ -269,6 +298,50 @@ async fn a_roll_that_is_rolled_back_is_undone() {
     gate.row("deploy", [1, 1, 0, 0, 1]).await;
 }
 
+/// Unit deploy refused the roll, so nothing that comes later is of it: neither a roll of the same
+/// version by another, nor that one's end.
+#[tokio::test]
+async fn a_later_roll_is_not_of_a_refused_one() {
+    let mut gate = Gate::acts("tap").await;
+    let (old, new) = (commit('a'), commit('b'));
+    gate.runs("host-a", &old).await;
+    gate.answers("deploy", |_| Some(Reply::refused("the host is held")));
+    gate.proposes(deploy("p-1", &new)).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.becomes("p-1", "refused").await;
+    gate.tells("deploy", "evt.deploy.rolled", None, rolled("host-a", &new))
+        .await;
+    gate.tells("deploy", "evt.deploy.rolled", None, rolled("host-a", &old))
+        .await;
+    let mut back = rolled("host-a", &new);
+    back["prior"] = json!(old);
+    back["prior_build"] = json!("20261218-021509-7f3a09");
+    back["reason"] = json!("health: hub check failed");
+    gate.tells("deploy", "evt.deploy.rolled_back", None, back)
+        .await;
+    let since = gate.since("p-1").await;
+    assert!(since["undone"].is_null(), "{since}");
+    assert!(since["hosts"]["host-a"]["rolled"].is_null(), "{since}");
+    gate.row("deploy", [1, 1, 0, 0, 0]).await;
+}
+
+/// The owner ended the wait for a roll that can still come: what became of it is not known.
+#[tokio::test]
+async fn a_roll_that_is_not_waited_for_is_not_offered() {
+    let mut gate = Gate::with(Live::fixed(one())).await;
+    let tap = json!({ "asked": "tap", "alone": "tap" });
+    gate.fleet.table(json!({ "deploy": tap })).await;
+    gate.runs("host-a", &commit('a')).await;
+    gate.answers("deploy", |m| Some(queued(&m.env.id)));
+    gate.proposes(deploy("p-1", &commit('b'))).await;
+    gate.accepts("t-1", "p-1").await;
+    gate.taken("p-1").await;
+    let page = json!({ "session": "ses-1" });
+    gate.taps("console", "t-2", "decline", "p-1", page).await;
+    let row = gate.row("deploy", [1, 1, 0, 0, 0]).await;
+    assert_eq!(row["offer"], false);
+}
+
 /// The owner ends the wait for a landing that the table let through: that is no word on a card.
 #[tokio::test]
 async fn the_end_of_a_wait_is_no_card() {
@@ -309,9 +382,81 @@ async fn each_change_says_whether_it_needs_a_tap() {
     let review = json!({ "rows": [] });
     gate.sets_rule("p-3", "review", Value::Null, review).await;
     for (id, free) in [("p-1", false), ("p-2", true), ("p-3", false)] {
-        assert_eq!(gate.since(id).await["free"], free, "{id}");
+        gate.free(id, free).await;
     }
     gate.row("rule", [1, 1, 0, 0, 0]).await;
+}
+
+/// What is asked for the count holds up no change: it can get no reply, and what it says can fail
+/// to be written down. Then the row is not offered.
+#[tokio::test]
+async fn the_question_of_the_tap_holds_up_no_change() {
+    for answered in [false, true] {
+        let mut gate = Gate::with(Live::fixed(one())).await;
+        let tap = json!({ "asked": "tap", "alone": "tap" });
+        gate.fleet.table(json!({ "rule": tap })).await;
+        gate.changes("tasks_in_hand", json!(6)).await;
+        gate.rules_to(move |m| answered || !m.env.id.ends_with("-untapped"));
+        gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
+        if answered {
+            // The write after the tap's own.
+            let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+            gate.fleet.bus.cut(&name, 1);
+        }
+        gate.taps_on("t-1", "p-1", json!(6)).await;
+        gate.becomes("p-1", "done").await;
+        assert_eq!(gate.sets().len(), 1);
+        if !answered {
+            assert!(gate.since("p-1").await["free"].is_null());
+            assert_eq!(gate.row("rule", [1, 1, 0, 0, 0]).await["offer"], false);
+        }
+        gate.up.stop().await.unwrap();
+    }
+}
+
+/// The host of an account was to change, which needs a tap. Another moves it before the request
+/// comes, so the card is shown again and changes only the workers, which needs none.
+#[tokio::test]
+async fn a_card_shown_again_is_judged_anew() {
+    let mut gate = Gate::ruled("tap").await;
+    let first = json!({ "host": "host-a", "workers": 1 });
+    let moved = json!({ "host": "host-b", "workers": 1 });
+    let then = json!({ "host": "host-b", "workers": 2 });
+    gate.changes("accounts", json!({ "a": first })).await;
+    gate.proposes(set("p-1", "accounts.a", then)).await;
+    // Only the question is answered at first.
+    let all = Arc::new(AtomicBool::new(false));
+    let hears = all.clone();
+    gate.rules_to(move |m| m.env.id.ends_with("-untapped") || hears.load(Ordering::Relaxed));
+    gate.taps_on("t-1", "p-1", first).await;
+    gate.free("p-1", false).await;
+    gate.up.stop().await.unwrap();
+    gate.changes("accounts.a", moved.clone()).await;
+
+    // The change is asked for again at the start.
+    all.store(true, Ordering::Relaxed);
+    gate.up = gate.fleet.start().await;
+    gate.becomes("p-1", "waiting").await;
+    gate.waits("p-1", moved.clone()).await;
+    assert!(gate.since("p-1").await["free"].is_null());
+    gate.taps_on("t-2", "p-1", moved).await;
+    gate.becomes("p-1", "done").await;
+    gate.free("p-1", true).await;
+    gate.row("rule", [1, 1, 0, 0, 0]).await;
+}
+
+/// The key has the value already: nothing is changed, and that needs no tap.
+#[tokio::test]
+async fn a_value_that_is_there_needs_no_tap() {
+    let mut gate = Gate::with(Live::fixed(one())).await;
+    let tap = json!({ "asked": "tap", "alone": "tap" });
+    gate.fleet.table(json!({ "rule": tap })).await;
+    gate.changes("tasks_in_hand", json!(6)).await;
+    gate.rules();
+    gate.sets_rule("p-1", "tasks_in_hand", json!(6), json!(6))
+        .await;
+    gate.free("p-1", true).await;
+    gate.offers("rule", true).await;
 }
 
 /// A hold that ends in its time was not taken back, whatever changes of the holds follow.
@@ -342,29 +487,24 @@ async fn a_hold_that_ends_in_its_time_is_not_undone() {
 /// offered then.
 #[tokio::test]
 async fn a_revision_that_is_gone_says_nothing() {
-    let tuning = Tuning {
-        acts_cards: 1,
-        ..Tuning::default()
-    };
-    let mut gate = Gate::with(Live::fixed(tuning)).await;
+    let mut gate = Gate::with(Live::fixed(one())).await;
     let tap = json!({ "asked": "tap", "alone": "tap" });
     gate.fleet.table(json!({ "rule": tap })).await;
     gate.changes("tasks_in_hand", json!(6)).await;
     gate.rules();
     gate.sets_rule("p-1", "tasks_in_hand", json!(6), json!(8))
         .await;
-    assert_eq!(gate.row("rule", [1, 1, 0, 0, 0]).await["offer"], true);
+    gate.offers("rule", true).await;
     gate.changes("tasks_in_hand", json!(6)).await;
     let gone = Some(1_000_000);
     gate.hears(json!(["tasks_in_hand"]), "operator", gone).await;
     let since = gate.since("p-1").await;
     assert_eq!(since["unsure"], true);
     assert!(since["undone"].is_null());
-    let withdrawn = |h: &MemoryHub| {
-        let last = h.writes().into_iter().rfind(|w| w.name == ACTS);
-        last.is_some_and(|w| w.value["rows"][0]["offer"] == false)
-    };
-    gate.fleet.bus.until(withdrawn).await;
+    gate.offers("rule", false).await;
+    // A later one that is there still tells.
+    gate.hears(json!(["tasks_in_hand"]), "operator", None).await;
+    gate.row("rule", [1, 1, 0, 0, 1]).await;
 }
 
 /// The key gets its earlier value before the unit has recorded that its change is done.
