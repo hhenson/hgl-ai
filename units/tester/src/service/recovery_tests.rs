@@ -790,7 +790,7 @@ async fn shared_runs_start_on_no_issue() {
         (1, "artifact", None),
         (2, "release", None),
         (3, "nightly", None),
-        (4, "ready", Some(12)),
+        (4, "gate", Some(12)),
     ] {
         let mut run = own.clone();
         let id = format!("20261218-111111-00000{n}");
