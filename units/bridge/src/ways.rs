@@ -175,6 +175,12 @@ async fn newest_handoff(bus: &Bus, record: &mut Record) -> Result<bool> {
         // Of a try that did not get to name it.
         live.revision
     } else {
+        // Read after the handoff that the write replaces: a seat that has moved since
+        // `record` was read can name a newer one, which stays.
+        let now = bus.hub.doc_get(&record.name).await?.map(|d| d.revision);
+        if now != record.revision {
+            return Ok(false);
+        }
         match bus.put(&key, named.value, Some(live.revision)).await {
             Err(HubError::Conflict { .. }) => return Ok(false),
             other => other?,
@@ -1019,113 +1025,171 @@ mod tests {
         assert_eq!(list(&last, "overrides").len(), 2);
     }
 
-    /// Five bridges move a reply each of one worker, and each has read the handoff that
-    /// the seat names as the newest before any writes one. No last look holds. The hub
-    /// keeps few revisions, and the named one has to stay among them.
-    #[tokio::test(start_paused = true)]
-    async fn bridges_that_move_replies_of_one_worker_keep_the_handoff_that_it_names() {
-        const NAME: &str = "worker.impl.demo.12";
-        const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
-        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
-        let contracts = Arc::new(Mutex::new(p.contracts));
-        let connect = |unit: &str| p.hub.connect(unit);
-        let (bridge, builder) = (connect("bridge.first"), connect("builder.build-a"));
-        let key = seat::document(NAME);
-        let to = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
-        let seat: Seat = serde_json::from_value(to.clone()).unwrap();
-        let build_of = |n: usize| format!("20261217-000000-00000{n}");
-        let record_of = |n: usize| format!("doc.builder.build.{}", build_of(n));
-        let (mut asks, mut ids, mut replies) = (Vec::new(), Vec::new(), Vec::new());
-        for n in 0..5 {
-            let (ask, id) = (format!("ask-{n}"), build_of(n));
-            let head = "1111111111111111111111111111111111111111";
-            let summary = json!({"v":1,"id":id,"repo":"demo","head":head,"host":"build-a",
+    const NAME: &str = "worker.impl.demo.12";
+    const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
+
+    fn build_of(n: usize) -> String {
+        format!("20261217-000000-00000{n}")
+    }
+
+    fn record_of(n: usize) -> String {
+        format!("doc.builder.build.{}", build_of(n))
+    }
+
+    /// A worker that waits for five builds, the reply to each, and a bridge to move each.
+    struct Moves {
+        hub: kit::hub::memory::MemoryHub,
+        bridge: kit::hub::memory::MemoryClient,
+        builder: kit::hub::memory::MemoryClient,
+        replies: Vec<Message>,
+        ways: Vec<Arc<Ways>>,
+    }
+
+    impl Moves {
+        async fn new() -> Self {
+            let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+            let contracts = Arc::new(Mutex::new(p.contracts));
+            let connect = |unit: &str| p.hub.connect(unit);
+            let (bridge, builder) = (connect("bridge.first"), connect("builder.build-a"));
+            let key = seat::document(NAME);
+            let to = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+            let seat: Seat = serde_json::from_value(to.clone()).unwrap();
+            let (mut asks, mut ids, mut replies) = (Vec::new(), Vec::new(), Vec::new());
+            for n in 0..5 {
+                let (ask, id) = (format!("ask-{n}"), build_of(n));
+                let head = "1111111111111111111111111111111111111111";
+                let summary = json!({"v":1,"id":id,"repo":"demo","head":head,"host":"build-a",
                 "platform":"linux","arch":"x86_64","executor":"local","status":"pass",
                 "steps":[{"name":"compile","status":"pass"}],
                 "started_at":"20261217T000000Z","log_dir":""});
-            let mut record = summary.clone();
-            for (field, value) in [
-                ("purpose", json!("iterate")),
-                ("unit", json!("demo")),
-                ("notify_parts", to.clone()),
-                (
-                    "asked",
-                    json!({"request":{
+                let mut record = summary.clone();
+                for (field, value) in [
+                    ("purpose", json!("iterate")),
+                    ("unit", json!("demo")),
+                    ("notify_parts", to.clone()),
+                    (
+                        "asked",
+                        json!({"request":{
                     "env":{"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
                         "sender":"bridge.first","about":{"repo":"demo","issue":12},
                         "role":"implementor","seat_parts":to,
                         "reply":"_INBOX.bridge.first.ask","until":"20261217T000500Z"},
                     "body":{"id":id,"repo":"demo","issue":12,"head":head,
                         "purpose":"iterate","unit":"demo"}}}),
-                ),
-            ] {
-                record[field] = value;
-            }
-            builder.doc_create(&record_of(n), record).await.unwrap();
-            asks.push(json!({"kind":"build","id":ask,"ref":id,"purpose":"iterate",
+                    ),
+                ] {
+                    record[field] = value;
+                }
+                builder.doc_create(&record_of(n), record).await.unwrap();
+                asks.push(json!({"kind":"build","id":ask,"ref":id,"purpose":"iterate",
                 "expected":"build","turn":"20261217T000000Z-gone"}));
-            ids.push(json!(ask));
-            let about = json!({"repo":"demo","issue":12,"ask":ask});
-            let reply = Draft::new("note.build", summary)
-                .id(format!("built-{n}"))
-                .about(serde_json::from_value(about).unwrap());
-            builder.send_note_to(&seat, reply).await.unwrap();
-            replies.push(bridge.fetch(&format!("built-{n}")).await.unwrap().unwrap());
-        }
-        let mut handed: Value = serde_json::from_str(include_str!(
-            "../../../contracts/bridge/doc.bridge.handoff.v1.examples/ok/record.json"
-        ))
-        .unwrap();
-        handed["role"]["asked"] = json!(ids);
-        let turn = handed["role"]["turn"].clone();
-        let first = bridge.doc_create(HANDOFF, handed).await.unwrap();
-        let away = json!({"seat":to,"repo":"demo","issue":12,"asks":asks,"bindings":[],
+                ids.push(json!(ask));
+                let about = json!({"repo":"demo","issue":12,"ask":ask});
+                let reply = Draft::new("note.build", summary)
+                    .id(format!("built-{n}"))
+                    .about(serde_json::from_value(about).unwrap());
+                builder.send_note_to(&seat, reply).await.unwrap();
+                replies.push(bridge.fetch(&format!("built-{n}")).await.unwrap().unwrap());
+            }
+            let mut handed: Value = serde_json::from_str(include_str!(
+                "../../../contracts/bridge/doc.bridge.handoff.v1.examples/ok/record.json"
+            ))
+            .unwrap();
+            handed["role"]["asked"] = json!(ids);
+            let turn = handed["role"]["turn"].clone();
+            let first = bridge.doc_create(HANDOFF, handed).await.unwrap();
+            let away = json!({"seat":to,"repo":"demo","issue":12,"asks":asks,"bindings":[],
             "turns":[],"handoff":{"revision":first.0,"turn":turn}});
-        bridge.doc_create(&key, away).await.unwrap();
-        // What `fresh` does to every build, or as it was before.
-        let replace = async |by: Option<Value>| {
+            bridge.doc_create(&key, away).await.unwrap();
+            let senders = replies::Senders::built().unwrap();
+            // Each bridge is a process of its own: it shares no lock with another.
+            let ways: Vec<_> = ["first", "second", "third", "fourth", "fifth"]
+                .map(|host| {
+                    Arc::new(Ways {
+                        bus: Bus {
+                            hub: Arc::new(connect(&format!("bridge.{host}"))),
+                            contracts: contracts.clone(),
+                            publications: Default::default(),
+                            bound: Default::default(),
+                            senders: senders.clone(),
+                            link: None,
+                        },
+                        tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                        shown: Default::default(),
+                    })
+                })
+                .into();
+            Self {
+                hub: p.hub.clone(),
+                bridge,
+                builder,
+                replies,
+                ways,
+            }
+        }
+
+        async fn seat(&self) -> Doc {
+            let key = seat::document(NAME);
+            self.bridge.doc_get(&key).await.unwrap().unwrap()
+        }
+
+        async fn moves(&self, n: usize) -> bool {
+            let mark = format!("doc.bridge.move-way.r{n}");
+            self.ways[n]
+                .release_at(&mark, NAME, &self.replies[n])
+                .await
+                .unwrap()
+        }
+
+        /// What `fresh` does to every build, or as it was before.
+        async fn replace(&self, by: Option<Value>) {
             for n in 0..5 {
-                let doc = builder.doc_get(&record_of(n)).await.unwrap().unwrap();
+                let doc = self.builder.doc_get(&record_of(n)).await.unwrap().unwrap();
                 let mut next = doc.value;
                 match &by {
                     Some(by) => next["replaced"] = by.clone(),
                     None => drop(next.as_object_mut().unwrap().remove("replaced")),
                 }
                 let at = doc.revision;
-                builder.doc_update(&record_of(n), next, at).await.unwrap();
+                self.builder
+                    .doc_update(&record_of(n), next, at)
+                    .await
+                    .unwrap();
             }
-        };
-        // The revisions of the handoff after the one that the seat names.
-        let since = async || {
-            let doc = bridge.doc_get(&key).await.unwrap().unwrap();
+        }
+
+        /// The revisions of the handoff after the one that the seat names.
+        async fn since(&self) -> usize {
+            let doc = self.seat().await;
             let named = doc.value["handoff"]["revision"].as_u64().unwrap();
-            let writes = p.hub.writes();
+            let writes = self.hub.writes();
             let of = writes.iter().filter(|w| w.name == HANDOFF);
             of.filter(|w| w.revision.0 > named).count()
-        };
-        let senders = replies::Senders::built().unwrap();
-        // Each bridge is a process of its own: it shares no lock with another.
-        let ways: Vec<_> = ["first", "second", "third", "fourth", "fifth"]
-            .map(|host| {
-                Arc::new(Ways {
-                    bus: Bus {
-                        hub: Arc::new(connect(&format!("bridge.{host}"))),
-                        contracts: contracts.clone(),
-                        publications: Default::default(),
-                        bound: Default::default(),
-                        senders: senders.clone(),
-                        link: None,
-                    },
-                    tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
-                    shown: Default::default(),
-                })
-            })
-            .into();
+        }
+
+        /// Every move that is left ends its wait, and nothing is left over.
+        async fn end(&self, left: std::ops::Range<usize>) {
+            for n in left {
+                assert!(self.moves(n).await);
+            }
+            assert_eq!(self.since().await, 0);
+            assert_eq!(self.seat().await.value["asks"], json!([]));
+            let handoff = self.bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+            assert_eq!(handoff.value["role"]["asked"], json!([]));
+        }
+    }
+
+    /// Five bridges move a reply each of one worker, and each has read the handoff that
+    /// the seat names as the newest before any writes one. No last look holds. The hub
+    /// keeps few revisions, and the named one has to stay among them.
+    #[tokio::test(start_paused = true)]
+    async fn bridges_that_move_replies_of_one_worker_keep_the_handoff_that_it_names() {
+        let m = Moves::new().await;
         for at_the_write in [false, true] {
             let mut tries = Vec::new();
-            for (n, (ways, msg)) in ways.iter().zip(&replies).enumerate() {
+            for (n, (ways, msg)) in m.ways.iter().zip(&m.replies).enumerate() {
                 let mark = format!("doc.bridge.move-way.r{n}");
-                let gate = p.hub.gate(&match at_the_write {
+                let gate = m.hub.gate(&match at_the_write {
                     true => format!("put:{HANDOFF}"),
                     false => format!("create:{mark}"),
                 });
@@ -1135,27 +1199,50 @@ mod tests {
                 tries.push((gate, run));
             }
             let by = json!({"by":"20261217-030000-bbbbbb","override":"override-1"});
-            replace(Some(by)).await;
+            m.replace(Some(by)).await;
             for (gate, _) in &tries {
                 gate.open();
             }
             for (_, run) in tries {
                 run.await.unwrap().unwrap();
             }
-            let since = since().await;
+            let since = m.since().await;
             assert!(since <= 2, "{since} {at_the_write}");
-            replace(None).await;
+            m.replace(None).await;
         }
-        // The looks hold again, and each move ends its wait.
-        for (n, (ways, msg)) in ways.iter().zip(&replies).enumerate() {
-            let mark = format!("doc.bridge.move-way.r{n}");
-            assert!(ways.release_at(&mark, NAME, msg).await.unwrap());
+        m.end(0..5).await;
+    }
+
+    /// Bridges that read the seat before, between and after two moves go on once a bind
+    /// has written it again. What they read names older handoffs, which they leave.
+    #[tokio::test(start_paused = true)]
+    async fn bridges_that_read_the_worker_before_other_moves_restore_no_handoff() {
+        let m = Moves::new().await;
+        let mut read = vec![m.seat().await];
+        for n in 0..2 {
+            assert!(m.moves(n).await);
+            read.push(m.seat().await);
         }
-        assert_eq!(since().await, 0);
-        let doc = bridge.doc_get(&key).await.unwrap().unwrap();
-        assert_eq!(doc.value["asks"], json!([]));
-        let handoff = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
-        assert_eq!(handoff.value["role"]["asked"], json!([]));
+        let doc = m.seat().await;
+        let mut bound = doc.value;
+        bound["bindings"] = json!([{"number":1,"host":"first","account":"login",
+            "model":"model-a","level":"task-only","proven":false,"step":"seeded"}]);
+        let key = seat::document(NAME);
+        m.bridge
+            .doc_update(&key, bound, doc.revision)
+            .await
+            .unwrap();
+        for (ways, of) in m.ways.iter().zip([0, 1, 0, 1, 2]) {
+            let mut record = Record {
+                name: key.clone(),
+                revision: Some(read[of].revision),
+                value: read[of].value.clone(),
+                writing: None,
+            };
+            newest_handoff(&ways.bus, &mut record).await.unwrap();
+        }
+        assert_eq!(m.since().await, 0);
+        m.end(2..5).await;
     }
 
     #[test]
