@@ -66,6 +66,7 @@ the key and never its value.
 | `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
+| `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -422,11 +423,25 @@ A step runs the program as `$HGL_AI_CHECKS`, which no recipe can set, and cannot
 something, the builder runs the same program on the commit that the change starts from. If
 each finding is there too, and none is in a file that the change touches, the step passes.
 Its `reason` says that it is a fault of main or of the rules, names the files and the
-program, and its `exit` stays 3. The log of the comparison is `<step>@main`. The builder
+program, and its `exit` stays 3. The log of the comparison is `<step>@main`, which
+`req.builder.log` serves by that name. The builder
 passes such a step and does not end the build as not run: main has the fault with or without
 the change, and the repair of a wrong rule must pass too. A build of main itself has no file
 of a change, so its findings never fail an artifact. Any other finding fails the step as
 before, and so does a program that could not judge.
+
+**One alert:** the builder sends `evt.builder.fault` for such a fault, once.
+
+- A fault is known by its repository, its step and the finding's rule, file and message, and
+  not by its line, the commit, the build or the program. `doc.builder.fault.<repo>.<step>`
+  holds what was told, so that holds for every build, builder and start.
+- An event names only the findings that were not told before. A fault that no build met for
+  `waits.fault_known` is forgotten.
+- A change can start from an older main. So the program also runs on the newest main that
+  the checkout knows, and what that no longer has is not told. `main` is that commit.
+- The document has the event before it is sent and until the hub has it. After a stop the
+  next start, or the next build that meets a fault of that step, sends it under its old id.
+- An alert that cannot be sent fails no build.
 
 **Reuse:** the program is an input of the work, by its version and build, or the installed
 one by its content. A Ready pass answers a gate only while the same programs are there.

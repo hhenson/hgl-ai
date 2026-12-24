@@ -17,6 +17,7 @@ fn step(name: &str) -> String {
 
 pub(super) struct Home {
     _place: tempfile::TempDir,
+    pub(super) memory: MemoryHub,
     pub(super) site: Site,
     pub(super) origin: std::path::PathBuf,
 }
@@ -73,6 +74,7 @@ impl Home {
         commit(&origin, "first");
         Self {
             _place: place,
+            memory,
             site,
             origin,
         }

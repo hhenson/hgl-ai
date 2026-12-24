@@ -1082,9 +1082,9 @@ impl Lane {
         }
         let mut known = None;
         if let Some(judge) = judge {
-            env.push((driver::known::CHECKS_ENV.into(), judge.path));
+            env.push((driver::known::CHECKS_ENV.into(), judge.path.clone()));
             add_checks(&mut recipe, purpose, main)?;
-            known = self.known_main(&ws, main, &tree, judge.name)?.map(Arc::new);
+            known = self.known_main(&ws, main, &tree, judge)?.map(Arc::new);
         }
         let mut only = planning.only.clone();
         if let Some(only) = &mut only {

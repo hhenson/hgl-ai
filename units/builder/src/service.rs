@@ -24,6 +24,7 @@ use std::{
 mod admin;
 mod alive;
 pub use admin::Admin;
+mod fault;
 mod gone;
 mod inventory;
 mod landing;
@@ -717,9 +718,13 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
+            let main = job.opts.main.clone();
             let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
             freed = self.free(&tree_key, id).await?;
             released = true;
+            if let Some(main) = main {
+                self.tell_faults(h.as_ref(), &d.value, &main).await;
+            }
             result
         };
         if !released {
@@ -863,6 +868,7 @@ impl Worker {
             self.submit(h.clone(), r).await?;
         }
         self.free_kept(h.as_ref(), None).await;
+        self.resume_faults(h.as_ref()).await?;
         if h.host().is_some() {
             self.resume_artifacts(h.clone(), true).await?;
             // Recovery may have finished a build without waking its peers.
