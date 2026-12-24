@@ -1998,6 +1998,97 @@ impl Trees {
         Ok(())
     }
 
+    /// Put `file` back as the role's waiting merge left it, or undo that merge and begin it
+    /// again (hgl-ai#4572). A model asks for it, so the merge stays shown. Returns the
+    /// conflicts of the merge.
+    pub(crate) fn merge_again(&self, dir: &Path, file: Option<&str>) -> Result<Vec<Conflict>> {
+        let src = &self.checkout;
+        let base = {
+            let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+            let mut rec = read_work(dir)?;
+            let Some(git_dir) = self.git.checkout_git_dir(src)? else {
+                return Err(TreeError::Invalid("the tree has no checkout".into()));
+            };
+            let heads = merge_heads(&git_dir)?;
+            let waits = rec.merging.as_ref().filter(|m| {
+                rec.committing.is_none() && heads.as_deref() == Some(std::slice::from_ref(&m.base))
+            });
+            let Some((base, tree)) = waits.and_then(|m| Some((m.base.clone(), m.tree.clone()?)))
+            else {
+                return Err(TreeError::Invalid(
+                    "no merge of the role waits in this checkout".into(),
+                ));
+            };
+            // Git keeps the objects for a while: a person can still get at what goes here.
+            let before = self
+                .work_tree(src, &git_dir)
+                .unwrap_or_else(|e| format!("not kept ({e})"));
+            tracing::warn!(?file, %base, "merge-again: the files before it are tree {before}");
+            if let Some(file) = file {
+                self.put_back(src, &tree, file)?;
+                return self.conflicts(src);
+            }
+            self.undo_merge(dir, &mut rec)?;
+            base
+        };
+        let not = match self.merge_main(dir, &base, false) {
+            Ok(Merged::Yes) => None,
+            Ok(Merged::No(why)) => Some(why),
+            Ok(Merged::Conflicts(_)) => Some("it conflicts".into()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = not {
+            return Err(TreeError::Invalid(format!(
+                "the merge of {base} was undone and did not begin again: {why}"
+            )));
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        if let Some(merging) = &mut rec.merging {
+            merging.shown = true;
+        }
+        write_work(dir, &rec)?;
+        self.conflicts(src)
+    }
+
+    /// Write `file` as `tree` has it. The index keeps its unmerged entries.
+    fn put_back(&self, src: &Path, tree: &str, file: &str) -> Result<()> {
+        let file = file.strip_prefix("./").unwrap_or(file);
+        let listed = self.git.run_bytes_env(
+            src,
+            args(&["--literal-pathspecs", "ls-tree", "-z", tree, "--", file]),
+            &[],
+        )?;
+        // `<mode> <type> <object>\t<path>`: this very path, and no directory or submodule.
+        let there = crate::nul_paths(&listed).any(|entry| {
+            let tab = entry.iter().position(|b| *b == b'\t');
+            tab.is_some_and(|tab| {
+                entry[tab + 1..] == *file.as_bytes()
+                    && entry[..tab].split(|b| *b == b' ').nth(1) == Some(&b"blob"[..])
+            })
+        });
+        if !there {
+            return Err(TreeError::Invalid(format!(
+                "the merge left no file {}: name one by its path from the root of the checkout",
+                single_line(file, MAX_LABEL)
+            )));
+        }
+        let source = format!("--source={tree}");
+        self.git.run(
+            src,
+            args(&[
+                "--literal-pathspecs",
+                "restore",
+                "--quiet",
+                &source,
+                "--worktree",
+                "--",
+                file,
+            ]),
+        )?;
+        Ok(())
+    }
+
     fn undo_merge(&self, dir: &Path, rec: &mut WorkRecord) -> Result<()> {
         // The checkout was clean before the merge, so all of this is the merge's.
         let src = &self.checkout;

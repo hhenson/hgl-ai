@@ -3,6 +3,7 @@
 //! A control seat's reads and requests go to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
+    merge_again::Again,
     note_send::{Draft, TurnHandler},
     prepared::Bridge,
     relay,
@@ -28,10 +29,12 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s. The others are the bridge's.
-const OPERATIONS: [&str; 9] = [
+/// `draft` is `note send`'s, `ask` is `ask`'s and `merge_again` is `roles merge-again`'s.
+/// The others are the bridge's.
+const OPERATIONS: [&str; 10] = [
     "draft",
     "ask",
+    "merge_again",
     "read",
     "list",
     "send",
@@ -154,6 +157,7 @@ impl Endpoint {
         let sent = match name.as_str() {
             "draft" => handler.send(given::<Draft>(value)?)?,
             "ask" => handler.ask(given::<Words>(value)?)?,
+            "merge_again" => handler.merge_again(given::<Again>(value)?)?,
             "read" | "list" | "send" => {
                 return relay::pass(bridge, handler.job, &name, &value).await;
             }

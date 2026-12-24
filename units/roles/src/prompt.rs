@@ -137,6 +137,12 @@ fn skills(s: &mut String, ready: &Ask) {
     );
 }
 
+/// A conflicted file of the merge that waits, as the worker is told of it.
+pub fn conflict_line(c: &Conflict) -> String {
+    let markers = if c.marked { "" } else { ", no markers" };
+    format!("- {}: {}{markers}", c.path, c.kind)
+}
+
 fn merging(s: &mut String, merge: &Merge) {
     const MAX: usize = 200;
     let (base, conflicts, both) = match merge {
@@ -160,6 +166,7 @@ fn merging(s: &mut String, merge: &Merge) {
         s,
         "The role merged main at {base} into the checkout. It makes the merge commit at turn end, from the files as you leave them."
     );
+    s.push_str("If you spoil a file of the merge, `hgl-ai roles merge-again --file FILE` puts it back as the merge left it, also in a later turn. FILE is its path from the root of the checkout. Without `--file` the whole merge begins again, and every change since the last commit is lost.\n");
     if conflicts.is_empty() {
         if both.is_empty() {
             s.push_str("No conflict is left, and no file was changed on both sides.\n");
@@ -173,8 +180,7 @@ fn merging(s: &mut String, merge: &Merge) {
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
     for c in conflicts.iter().take(MAX) {
-        let markers = if c.marked { "" } else { ", no markers" };
-        let _ = writeln!(s, "- {}: {}{markers}", c.path, c.kind);
+        let _ = writeln!(s, "{}", conflict_line(c));
     }
     if conflicts.len() > MAX {
         let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
