@@ -417,7 +417,9 @@ pub(crate) fn npm_missing(
 
 /// Where a fetch reads and writes.
 pub(crate) struct Paths {
-    /// The checkout.
+    /// The checkout, which a fetch may read.
+    pub checkout: PathBuf,
+    /// What the fetch is for: the checkout, or its one unit's directory.
     pub src: PathBuf,
     /// The fetch cache: `cargo/` and `npm/` fetch-writable, the rest the supervisor's.
     pub layout: crate::cache::FetchLayout,
@@ -764,7 +766,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
 /// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
 /// `package-lock.json`. Each checks offline before it fetches.
 pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
-    if p.layout.root.starts_with(&p.src) {
+    if p.layout.root.starts_with(&p.checkout) {
         return Err("the fetch cache is inside the checkout".into());
     }
     let survey = survey(&p.src)?;
@@ -1263,6 +1265,7 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         let layout = crate::cache::fetch_layout(&home).unwrap();
         let paths = Paths {
+            checkout: src.clone(),
             src,
             layout,
             rust: Default::default(),

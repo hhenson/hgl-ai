@@ -772,9 +772,10 @@ impl Local {
     /// a child under the fetch profile in a fresh run directory, the directories steps
     /// link to made the same way, then the steps' Cargo home linked to them. Other modes
     /// have the network they need.
-    fn profiled_fetch(
+    pub(crate) fn profiled_fetch(
         &self,
         ws: &Workspace,
+        dir: &str,
         cargo: Option<&CargoPaths>,
         sources: &[crate::recipe::Source],
         log_dir: &Path,
@@ -785,9 +786,15 @@ impl Local {
         let layout = self.fetch_layout()?;
         // The fetch profile grants the resolved checkout. Cargo's manifest path
         // must name the same tree without traversing an alias such as /tmp.
-        let src = Path::new(&ws.src)
-            .canonicalize()
-            .map_err(|e| format!("resolving the fetch checkout: {e}"))?;
+        let resolve = |path: &Path| {
+            path.canonicalize()
+                .map_err(|e| format!("resolving the fetch checkout: {e}"))
+        };
+        let checkout = resolve(Path::new(&ws.src))?;
+        let src = resolve(&checkout.join(dir))?;
+        if !src.starts_with(&checkout) {
+            return Err("the unit is outside the checkout".into());
+        }
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
@@ -834,6 +841,7 @@ impl Local {
             },
         };
         let paths = super::fetch::Paths {
+            checkout: checkout.clone(),
             src: src.clone(),
             layout: layout.clone(),
             rust,
@@ -844,7 +852,7 @@ impl Local {
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
             let fetch = FetchChild {
                 home: &home,
-                src: &src,
+                checkout: &checkout,
                 layout: &layout,
                 run,
                 rustup_home: paths.rust.rustup_home.as_deref(),
@@ -917,23 +925,8 @@ impl Local {
         cancel: &Cancel,
     ) -> StepRun {
         let roots = [f.layout.cargo.as_path(), f.layout.npm.as_path(), f.run];
-        // The checkout, npm's configuration, and rustup with its toolchains, or the plain
-        // Rust that Cargo is of (hgl-ai#4539).
-        let bin = f.home.join(".cargo/bin");
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let rust = f
-            .cargo
-            .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, &path).is_none())
-            .and_then(|cargo| super::toolchain::distribution(cargo, f.home));
-        let config = f.layout.npm_globalconfig.parent();
-        let mut readable = vec![f.src];
-        readable.extend(
-            [config, f.rustup_home, Some(&bin), rust.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|p| p.is_dir()),
-        );
-        match self.launcher.start("fetch", &roots, &readable) {
+        let readable = f.readable(&std::env::var_os("PATH").unwrap_or_default());
+        match self.launcher.start("fetch", &roots, &paths(&readable)) {
             Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
             Err(e) => StepRun {
                 error: Some(format!("Seatbelt fetch: {e}")),
@@ -1015,11 +1008,32 @@ fn paths(roots: &[PathBuf]) -> Vec<&Path> {
 /// layout, the child's run directory, the rustup home it names, and the builder's `cargo`.
 pub struct FetchChild<'a> {
     pub home: &'a Path,
-    pub src: &'a Path,
+    pub checkout: &'a Path,
     pub layout: &'a crate::cache::FetchLayout,
     pub run: &'a Path,
     pub rustup_home: Option<&'a Path>,
     pub cargo: Option<&'a Path>,
+}
+
+impl FetchChild<'_> {
+    /// The whole checkout, as a unit's manifest names packages beside the unit (cap hides
+    /// every `.git` in it), npm's configuration, and rustup with its toolchains, or the
+    /// plain Rust that Cargo is of (hgl-ai#4539). `path` is the builder's `PATH`.
+    fn readable(&self, path: &std::ffi::OsStr) -> Vec<PathBuf> {
+        let rust = self
+            .cargo
+            .filter(|cargo| crate::cache::fetch_env::rustup_proxy(cargo, path).is_none())
+            .and_then(|cargo| super::toolchain::distribution(cargo, self.home));
+        let more = [
+            self.layout.npm_globalconfig.parent().map(Path::to_owned),
+            self.rustup_home.map(Path::to_owned),
+            Some(self.home.join(".cargo/bin")),
+            rust,
+        ];
+        std::iter::once(self.checkout.to_owned())
+            .chain(more.into_iter().flatten().filter(|p| p.is_dir()))
+            .collect()
+    }
 }
 
 /// The Cargo home a profiled step uses: the task's, else the builder cache's.
@@ -1655,12 +1669,19 @@ impl Executor for Local {
         let mut dependency = ws.clone();
         dependency.src = src.to_string_lossy().into_owned();
         std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
-        self.profiled_fetch(&dependency, cargo, &[], log_dir, cancel)
+        self.profiled_fetch(&dependency, ".", cargo, &[], log_dir, cancel)
             .map(|_| ())
     }
 
-    fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
-        if self.platform != Platform::Macos || !Path::new(&ws.src).join("Cargo.lock").is_file() {
+    fn gate_preflight(
+        &self,
+        ws: &Workspace,
+        dir: &str,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> Option<String> {
+        let lock = Path::new(&ws.src).join(dir).join("Cargo.lock");
+        if self.platform != Platform::Macos || !lock.is_file() {
             return None;
         }
         match crate::cache::needs_profile(self.require_seatbelt) {
@@ -1678,7 +1699,7 @@ cargo fetch --offline --locked --target "$host""#;
             slice: Default::default(),
             scratch: None,
             name: "cargo-preflight".into(),
-            cwd: ".".into(),
+            cwd: dir.into(),
             cargo: None,
             script: script.into(),
             env: Vec::new(),
@@ -1701,6 +1722,7 @@ cargo fetch --offline --locked --target "$host""#;
     fn fetch_dependencies(
         &self,
         ws: &Workspace,
+        dir: &str,
         cargo: Option<&CargoPaths>,
         sources: &[crate::recipe::Source],
         log_dir: &Path,
@@ -1709,7 +1731,7 @@ cargo fetch --offline --locked --target "$host""#;
         if self.platform == Platform::Macos {
             match self.mac_mode(ws) {
                 Ok(MacStepMode::MultiUser) => {
-                    return self.profiled_fetch(ws, cargo, sources, log_dir, cancel);
+                    return self.profiled_fetch(ws, dir, cargo, sources, log_dir, cancel);
                 }
                 Ok(_) => {}
                 Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
@@ -3108,6 +3130,26 @@ touch "$TMPDIR/proof""#
                 );
             }
         }
+    }
+
+    /// hgl-ai#4609: a unit's packages can be anywhere in its checkout.
+    #[test]
+    fn a_fetch_reads_the_whole_checkout_and_nothing_beside_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let checkout = root.join("tree/src");
+        std::fs::create_dir_all(checkout.join("units/demo")).unwrap();
+        let layout = crate::cache::fetch_layout_at(&root.join("fetch")).unwrap();
+        let child = FetchChild {
+            home: &root.join("home"),
+            checkout: &checkout,
+            layout: &layout,
+            run: &layout.runs.join("one"),
+            rustup_home: None,
+            cargo: None,
+        };
+        let reads = child.readable("".as_ref());
+        assert_eq!(reads, [checkout.clone(), root.join("fetch/control")]);
     }
 
     #[test]
