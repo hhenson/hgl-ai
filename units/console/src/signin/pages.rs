@@ -6,12 +6,14 @@ use axum::Json;
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
+use webauthn_rs::prelude::{
+    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse,
+};
 
 use super::auth::{
-    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
+    AuthError, FLOW_COOKIE, LOGIN_COOKIE, Login, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
 };
 use super::settings::Identity;
 use super::store::Known;
@@ -404,31 +406,49 @@ pub async fn register_finish(
     }
 }
 
+/// The challenge, and what the page sends back with the passkey's answer.
+#[derive(Serialize)]
+struct Asked {
+    #[serde(flatten)]
+    ask: RequestChallengeResponse,
+    started: String,
+}
+
+#[derive(Deserialize)]
+pub struct Answered {
+    started: String,
+    credential: PublicKeyCredential,
+}
+
 pub async fn login_start(State(app): AppState, h: HeaderMap) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
     match app.auth.login_start() {
-        Ok((rcr, login)) => with_cookies(
-            Json(rcr).into_response(),
-            [app.auth.pending_cookie(LOGIN_COOKIE, &login)],
+        Ok((ask, login)) => with_cookies(
+            Json(Asked {
+                ask,
+                started: login.sealed,
+            })
+            .into_response(),
+            [app.auth.pending_cookie(LOGIN_COOKIE, &login.id)],
         ),
         Err(e) => json_auth_error(e),
     }
 }
 
-pub async fn login_finish(
-    State(app): AppState,
-    h: HeaderMap,
-    Json(cred): Json<PublicKeyCredential>,
-) -> Response {
+pub async fn login_finish(State(app): AppState, h: HeaderMap, Json(r): Json<Answered>) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
-    let Some(l) = app.auth.cookie(cookies(&h), LOGIN_COOKIE) else {
+    let Some(id) = app.auth.cookie(cookies(&h), LOGIN_COOKIE) else {
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
     };
-    match app.auth.login_finish(&l, &cred) {
+    let login = Login {
+        id,
+        sealed: r.started,
+    };
+    match app.auth.login_finish(&login, &r.credential) {
         Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }

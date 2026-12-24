@@ -103,7 +103,8 @@ Each state in which the lander refuses, waits or stops, against the card in
 `hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names, always
 whole, while a line is unmet and `merge` could land that head. Where line 1 has the command
 of another way, line 8 names none. `drop` stands for
-`hgl-ai land override drop`.
+`hgl-ai land override drop`, and `skip-merge` for
+`hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT`.
 
 | State | Shown | Way past it |
 | --- | --- | --- |
@@ -116,6 +117,7 @@ of another way, line 8 names none. `drop` stands for
 | An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
 | A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
 | The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`drop --attempt`](#an-attempt-that-holds-up-the-others) |
+| A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
 | A lease of a lander that stopped | none | it ends by itself |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
@@ -203,6 +205,35 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
   both identities, what `main` showed and the outcome. A refused one is recorded too.
 - A `drop` without these options leaves the attempt as it is.
 
+### A merge event that holds up the others
+
+A merge in a [followed repository](#a-followed-repository) or [by hand](#a-merge-by-hand)
+that can never be recorded stops the record of each merge after it: git does not show it on
+`main`, as after a rewrite of `main`, or another event has its ID. It holds up no landing, but
+the tasks of the later merges do not end. The health check `landing` has the reason and the
+whole command (#4375):
+
+```
+hgl-ai land override skip-merge REPO#PR EVENT --reason TEXT
+```
+
+- `EVENT` is the ID of the `evt.forge.pr` that the lander stands at. The lander tries once
+  more to record it, and sets it aside only if that fails.
+- It is for good, so only a fault of the merge itself is a reason: it or its commit is not on
+  `main`, another event has its ID, it has no parent, or its record would not be valid.
+- **Refused** if the merge is recorded now, and if the lander stands at another event or the
+  event is of another pull request.
+- **Refused**, and not named by the health check, for any other fault: the forge or the hub
+  cannot be read, a right on the hub is missing, or git fails on the lander's host. Mend that,
+  and the merge is recorded. So too for the lander's own push that is not settled:
+  [`drop --attempt`](#an-attempt-that-holds-up-the-others) is for that.
+- It states no landing. The task of that pull request does not end by it, and deploy is told
+  of no unit.
+- `doc.lander.skipped.<repo>` keeps the event by its ID, so it stays aside where EVT is made
+  again, and where the repository changes between served and followed. If Forge tells of the
+  merge again under another ID, that is another event.
+- It is for a followed repository too, as nothing moves on the forge.
+
 ### A followed repository
 
 `followed = true` of a repository in the landing settings (#3109, #3111) says that another
@@ -211,6 +242,7 @@ each ask and override, and at both checks of an attempt.
 
 - It only fetches from the forge. It sends no push: no mark, no question to the receiver and
   no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+  [`skip-merge`](#a-merge-event-that-holds-up-the-others) is not.
 - Each merge into `main` that `evt.forge.pr` tells of is recorded once as
   `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
   to which that is done. It is saved after the event, whose ID is of the merge.
@@ -231,7 +263,7 @@ each ask and override, and at both checks of an attempt.
   unit. A unit whose `unit.toml` is a directory, not UTF-8 or invalid is left out, and
   the log names an unreadable or invalid one.
 - A merge that git does not show on `main` waits, with those after it, and the health check
-  `landing` names it.
+  `landing` names it, with the [way past it](#a-merge-event-that-holds-up-the-others).
 - **The line is set on a served repository.** Merges count from the first look that finds
   it. Open asks stay, and nothing judges them until the line is out again. A push of this
   lander that is not settled then has to be settled first: take the line out until it is.
@@ -272,7 +304,8 @@ that is done. The first look begins at the start of EVT, so older merges are rec
   starts no new lifetime. If work is to go on, open the issue again after the record; if it
   is still open, close it first.
 - A merge that git does not show on `main` waits, with those after it, and the health check
-  `landing` names it, after the trouble of an ask or of an unsettled push. It holds up no ask.
+  `landing` names it, after the trouble of an ask or of an unsettled push, with the
+  [way past it](#a-merge-event-that-holds-up-the-others). It holds up no ask.
 - **The event of the merge is gone from EVT.** Have the forge adaptor read the pull request
   again: its override `read` with `{"repo": REPO, "number": PR}` states the merge anew.
 
@@ -596,8 +629,9 @@ passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
 from `pending`. With `--attempt` it
-[sets the last attempt aside](#an-attempt-that-holds-up-the-others). The kit also supports `skip ID` and `unskip ID`. Each request
-takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
+[sets the last attempt aside](#an-attempt-that-holds-up-the-others). Use
+`override skip-merge REPO#PR EVENT` with the values from the health check `landing`. The kit
+also supports `skip ID` and `unskip ID`. Each request takes `--reason TEXT` and optionally `--thread ID`. Alternatively supply the
 whole body with `override --request FILE`. If the outcome is unknown, repeat
 the same request with `--id ID` using the override ID in the diagnostic.
 The service checks authority and applies the request.
@@ -755,7 +789,8 @@ the next ask lands.
 `follow.rs` has a followed repository: a merge recorded once, over a restart and each write
 that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
 `byhand.rs` has merges by hand on a served one, a stack among them, and the lander's own
-landing beside them, with others that Forge names the same merge for.
+landing beside them, with others that Forge names the same merge for. `skip.rs` has a merge
+that cannot be recorded, on either: the way past it, its refusals and an EVT made again.
 
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
@@ -821,6 +856,8 @@ both refs before the next holder reconciles the missed push.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`.
+- The way `set-aside` of `override.lander.v2` is not served yet (#4322): `drop --attempt` of v1
+  is.
 - A merge by another lander or by hand whose event is gone from EVT before the lander read it
   is not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
