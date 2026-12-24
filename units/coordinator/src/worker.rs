@@ -712,6 +712,8 @@ impl Pool<'_> {
         if current.is_none() {
             let full = self.check_admission(&w.task, &active).err();
             aside.extend(full.map(String::from));
+        }
+        if current.is_none() || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
         let active = s.readable(active);
@@ -883,6 +885,8 @@ impl Pool<'_> {
             if let Some(why) = admission.take_if(|why| why.cause.is_none()) {
                 return Err(why);
             }
+        }
+        if start || s.worked(&w.task) {
             active.insert(w.task.clone());
         }
         let active = s.readable(active);
@@ -1130,7 +1134,7 @@ impl Pool<'_> {
                 .and_then(|options| {
                     room.reserve(self.rules, counts, stage, &options)
                         .then_some(())
-                        .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
+                        .ok_or_else(|| Refusal::new(Cause::Full, self.shared(counts, &options)))
                 })
                 .err()
                 .map(|why| {
@@ -1143,6 +1147,30 @@ impl Pool<'_> {
                 })
         });
         cause::all(refused).map_or(Ok(()), Err)
+    }
+
+    /// Each of these accounts has a place, and other reviews need them all.
+    fn shared(&self, counts: &Counts, options: &[Binding]) -> String {
+        let mut limits = BTreeSet::new();
+        for b in options {
+            let (Some(login), Some(model)) = (&b.account, &b.model) else {
+                continue;
+            };
+            let row = &self.rules.accounts[login];
+            if let Some(limit) = row.workers {
+                let taken = counts.account(login);
+                limits.insert(format!("{login} has {taken} of {limit} workers"));
+            }
+            if let Some(limit) = row.models.get(model).map(|l| l.workers) {
+                let taken = counts.model(login, model);
+                limits.insert(format!("{login} has {taken} of {limit} workers of {model}"));
+            }
+        }
+        let limits: Vec<_> = limits.into_iter().collect();
+        format!(
+            "no room in limits beside the other reviews: {}",
+            limits.join(", ")
+        )
     }
 
     /// The places of the control seats and of this task's own workers, with

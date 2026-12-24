@@ -150,7 +150,7 @@ fn each_refusal_of_an_account_has_its_word() {
         ),
         // Two causes on one account: both must end.
         (
-            "account limit and account spent",
+            "account limit: 1 of 1 workers and account spent",
             |f| {
                 f.full("a");
                 f.spend("a");
@@ -205,7 +205,7 @@ fn a_full_count_is_a_wait_for_room_and_never_hides_what_is_wrong() {
     let mut f = alone(&["a"]);
     f.bound(2, "impl", "b", "balanced");
     f.rules.tasks_in_hand = Some(1);
-    assert_eq!(refused(&f).why, "tasks in hand: 1 of 1");
+    assert_eq!(refused(&f).why, "tasks in hand: 1 of 1 (demo#2)");
     says(&f, For::Room);
     f.rules.mix.clear();
     let refusal = refused(&f);

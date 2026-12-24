@@ -715,6 +715,19 @@ fn moved(m: &Message) -> bool {
         && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
 }
 
+/// Whether the end of this turn leaves its task waiting for the owner, which
+/// frees the task's place in `tasks_in_hand`.
+async fn left_to_owner(hub: &dyn Hub, m: &Message) -> Result<bool> {
+    let b = &m.body;
+    if m.env.kind != "evt.bridge.turn" || b["phase"] == "started" || b["seat"]["kind"] != "worker" {
+        return Ok(false);
+    }
+    let Ok(w) = Worker::deserialize(&b["seat"]) else {
+        return Ok(false);
+    };
+    Ok(seats(hub).await?.waits_for_owner(&w.task))
+}
+
 /// A concurrent rotation invalidates a read of all rows.
 async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
     let now = hub.doc_get(KEY).await?;
@@ -1049,13 +1062,16 @@ impl Dispatch {
 
     /// Offer the place that a worker left on its old account to what waits for
     /// one: first the reviews of work in hand, then new tasks.
-    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+    ///
+    /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
+    /// can have another word, as where its account is spent too.
+    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
         let Some((mut all, _)) = rows(hub).await? else {
             return Ok(());
         };
         all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
-        let room = |r: &Row| r.wants_room && r.parked == Some(For::Room);
+        let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
         let starts = all.iter().any(room);
         if reviews {
             self.route_reviews(hub, trigger, None, None, None).await?;
@@ -1654,7 +1670,7 @@ impl Dispatch {
         row.short = None;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
-        if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
+        if row.work.control.is_some() || snapshot.staffed().contains(&row.task) {
             row.work.class = row.work.class.or(previous_class);
         } else if let Some(unread) = unread {
             // The event is folded all the same. The next try offers the room.
@@ -2492,8 +2508,12 @@ impl Unit for Dispatch {
             // the stack of a test's thread.
             match Box::pin(self.handle_fact(hub, &m, fact)).await {
                 Ok(Handled::Done) => {
-                    if moved(&m)
-                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq)).await
+                    let left = match Box::pin(left_to_owner(hub, &m)).await {
+                        Ok(left) => left,
+                        Err(e) => return Handled::Stuck(e.to_string()),
+                    };
+                    if (left || moved(&m))
+                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
                     {
                         return Handled::Stuck(e.to_string());
                     }

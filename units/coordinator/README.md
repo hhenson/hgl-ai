@@ -45,6 +45,32 @@ The watcher follows the document and publishes a `task-caught-up` decision
 once state has folded that far. The coordinator then picks the worker. The
 health check `task-documents` names the tasks that wait, and does not fail.
 
+A task takes a place of `tasks_in_hand` while its implementor is bound or about
+to be bound, with a turn running or not, until the task ends or the worker is
+cleared. So a blocked task with a bound implementor holds its place, but for
+one that waits for the owner (below). A task that a control seat works holds
+one only while it has a worker other than the pin updater's. No control holds a
+place without a worker, also not during a push. The refusal, which `why` shows,
+names the tasks that it counted.
+
+A task that waits for the owner's answer gives up its place until a turn takes
+the answer (the owner, 2026-12-24, hgl-ai#4401). For this case that replaces the
+rule of 2026-12-19 (hgl-ai#2452), by which a started task holds its place until
+it ends. It waits if the seat document of one of its workers has an open
+`question` while no worker of the task runs a turn, waits for a build, a test
+run or a helper, or is about to be bound. The end of the turn that leaves it so
+offers the room to the tasks that wait. The task keeps its worker, that worker's
+place on the account and its pull request's place in the repository cap. The
+bridge starts the turn of the answer at once, without asking the coordinator. The
+task then counts again, so more tasks than N can be in hand for a time, and no
+new one starts until the count is below N.
+
+A pick keeps room for the reviews of the tasks that hold a place, and of the
+task that it is for, but for a pin update. Another task without a worker, or that
+waits for the owner, has none kept. A refusal for a limit says which limit, how
+many are in use and of what: workers of an account or of one model on it, tasks
+in hand, or open pull requests.
+
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
