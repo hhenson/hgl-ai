@@ -42,6 +42,7 @@
 #[cfg(target_os = "linux")]
 pub mod admission;
 pub mod container;
+mod draining;
 mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
@@ -1560,6 +1561,8 @@ impl CapChild {
         // The scope's cgroup, or the turn slice's that holds it and the tree's own caps.
         let mut scope_cg: Option<PathBuf> = None;
         let mut running = self.method == Method::Rlimit;
+        // The failed process list that leaves open whether the tree is gone.
+        let mut unproven: Option<io::Error> = None;
         let status = loop {
             if self.method == Method::Scope && scope_cg.is_none() {
                 let slice = self
@@ -1582,9 +1585,11 @@ impl CapChild {
                         Phase::Term(since) => self.spec.kill_after.saturating_sub(since.elapsed()),
                         Phase::Kill(_) => Duration::ZERO,
                     };
-                    if drain_session(me, remaining, self.subreaper, scope_cg.as_deref()) {
+                    let drained = drain_session(me, remaining, self.subreaper, scope_cg.as_deref());
+                    if matches!(drained, Ok(true)) {
                         phase = Phase::Kill(Instant::now());
                     }
+                    unproven = drained.err();
                     break self.child.wait()?;
                 }
             } else if let Some(status) = self.child.try_wait()? {
@@ -1595,15 +1600,16 @@ impl CapChild {
                 reap_adopted(me)?;
             }
             let now = Instant::now();
-            let signal = |sig, spare| {
-                signal_tree(
+            let mut signal = |sig, spare| {
+                unproven = signal_tree(
                     me,
                     scope_cg.as_deref(),
                     sig,
                     spare,
                     self.pgid,
                     self.subreaper,
-                );
+                )
+                .err();
             };
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
@@ -1645,7 +1651,8 @@ impl CapChild {
                         phase = term_phase(|| signal(libc::SIGTERM, None), Instant::now);
                     } else if self.method == Method::Rlimit && now >= next_sample {
                         next_sample = now + SAMPLE;
-                        let (members, rss) = tree_rss(me, self.subreaper);
+                        // A failed list measures nothing: the next sample decides.
+                        let (members, rss) = tree_rss(me, self.subreaper).unwrap_or_default();
                         if rss > 0 {
                             peak = Some(peak.unwrap_or(0).max(rss));
                         }
@@ -1733,6 +1740,12 @@ impl CapChild {
         // Cleanup time is not command time.
         if outcome.started {
             self.soft.observe_peak(outcome.peak_bytes);
+        }
+        if let Some(e) = unproven {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot prove that the command's processes are gone: {e}"),
+            ));
         }
         outcome.status = final_status(&outcome);
         Ok(outcome)
@@ -2010,10 +2023,16 @@ fn reap(pid: u32) {
 }
 
 /// Drain the session and detached members of the supervised tree. The
-/// unreaped leader reserves its session ID until cleanup finishes.
-fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path>) -> bool {
-    let members = || -> Vec<procs::Process> {
-        let processes = procs::list();
+/// unreaped leader reserves its session ID until cleanup finishes. Whether KILL was sent;
+/// an error when the process list still failed at the end, so nothing shows it drained.
+fn drain_session(
+    sid: u32,
+    grace: Duration,
+    subreaper: bool,
+    scope: Option<&Path>,
+) -> io::Result<bool> {
+    let members = || -> io::Result<Vec<procs::Process>> {
+        let processes = procs::list()?;
         if subreaper {
             // The unreaped leader would hide these from [`reap_adopted`].
             for p in processes.iter().filter(|p| p.zombie && p.pid != sid) {
@@ -2038,36 +2057,19 @@ fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path
         }
         if !detached.is_empty() {
             // Recheck membership after pinning, in case a PID was reused.
-            let current = tree_pids(&process_table(), sid, subreaper, scope);
+            let current = tree_pids(&process_table()?, sid, subreaper, scope);
             session.extend(detached.into_iter().filter(|h| current.contains(&h.pid())));
         }
-        session
+        Ok(session)
     };
-    let first = members();
-    if first.is_empty() {
-        return false;
-    }
-    for p in &first {
-        let _ = p.signal(libc::SIGTERM);
-    }
-    let started = Instant::now();
-    while started.elapsed() < grace && !members().is_empty() {
-        std::thread::sleep(POLL);
-    }
-    let end = Instant::now() + SHELL_GRACE;
-    let mut killed = false;
-    loop {
-        let left = members();
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        killed = true;
-        for p in &left {
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(POLL);
-    }
-    killed
+    draining::term_then_kill(
+        members,
+        |p: &procs::Process, sig| {
+            let _ = p.signal(sig);
+        },
+        grace,
+        &draining::Polling::start(),
+    )
 }
 
 fn send(pid: u32, sig: libc::c_int) {
@@ -2081,7 +2083,8 @@ fn send(pid: u32, sig: libc::c_int) {
 
 /// Signal every process of the tree: the cgroup's members (the scope, or the turn slice
 /// with every scope in it), the child's descendants, and its process group. `spare` is
-/// left alone (and with it the group, which it leads).
+/// left alone (and with it the group, which it leads). An error when the process list
+/// failed and descendants may have been missed: the others have had the signal.
 fn signal_tree(
     root: u32,
     cgroup: Option<&Path>,
@@ -2089,8 +2092,8 @@ fn signal_tree(
     spare: Option<u32>,
     pgid: Option<u32>,
     subreaper: bool,
-) {
-    let mut pids = tree_pids(&process_table(), root, subreaper, cgroup);
+) -> io::Result<()> {
+    let (mut pids, missed) = signal_targets(process_table(), root, subreaper, cgroup);
     // Signal the root before its children so a parent that traps SIGTERM receives it
     // before a child's death can race the trap (hgl-ai#1961).
     if Some(root) != spare && pids.remove(&root) {
@@ -2109,6 +2112,26 @@ fn signal_tree(
             libc::killpg(g, sig);
         }
     }
+    missed.map_or(Ok(()), Err)
+}
+
+/// The processes a signal to the tree goes to. Without a process list these are the root,
+/// which is this process's unreaped child, and the cgroup's members; the list's error comes
+/// with them unless a cgroup accounts for the whole tree.
+fn signal_targets(
+    table: io::Result<HashMap<u32, (u32, u64)>>,
+    root: u32,
+    subreaper: bool,
+    cgroup: Option<&Path>,
+) -> (HashSet<u32>, Option<io::Error>) {
+    match table {
+        Ok(table) => (tree_pids(&table, root, subreaper, cgroup), None),
+        Err(e) => {
+            let mut pids = HashSet::from([root]);
+            pids.extend(cgroup.into_iter().flat_map(cgroup_procs));
+            (pids, cgroup.is_none().then_some(e))
+        }
+    }
 }
 
 fn tree_pids(
@@ -2125,11 +2148,11 @@ fn tree_pids(
 }
 
 /// `pid -> (ppid, resident bytes)` for every process visible here.
-fn process_table() -> HashMap<u32, (u32, u64)> {
-    procs::list()
+fn process_table() -> io::Result<HashMap<u32, (u32, u64)>> {
+    Ok(procs::list()?
         .into_iter()
         .map(|p| (p.pid, (p.ppid, p.rss)))
-        .collect()
+        .collect())
 }
 
 fn descendants_in(table: &HashMap<u32, (u32, u64)>, root: u32) -> Vec<u32> {
@@ -2162,15 +2185,15 @@ fn members_in(table: &HashMap<u32, (u32, u64)>, root: u32, subreaper: bool) -> V
 }
 
 /// The tree's members and their summed resident memory.
-fn tree_rss(root: u32, subreaper: bool) -> (Vec<u32>, u64) {
-    let table = process_table();
+fn tree_rss(root: u32, subreaper: bool) -> io::Result<(Vec<u32>, u64)> {
+    let table = process_table()?;
     let members = members_in(&table, root, subreaper);
     let rss = members
         .iter()
         .filter_map(|p| table.get(p))
         .map(|(_, r)| r)
         .sum();
-    (members, rss)
+    Ok((members, rss))
 }
 
 /// Signals received by [`run`] while the command runs, as a bit per signal number.
@@ -2889,6 +2912,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_signal_without_a_process_list_reaches_what_is_known_and_reports_the_gap() {
+        let failed = || Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        for subreaper in [false, true] {
+            let (pids, missed) = signal_targets(failed(), 7, subreaper, None);
+            assert_eq!(pids, HashSet::from([7]));
+            assert!(missed.is_some());
+        }
+        // The scope's cgroup lists every descendant.
+        let scope = tempfile::tempdir().unwrap();
+        std::fs::write(scope.path().join("cgroup.procs"), "8\n").unwrap();
+        let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
+        assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
+        let table = HashMap::from([(7, (1, 0)), (8, (7, 0)), (9, (1, 0))]);
+        let (pids, missed) = signal_targets(Ok(table), 7, false, None);
+        assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
+    }
+
     /// The cases behind the integration feature: the release build's integration step.
     #[cfg(feature = "integration")]
     mod integration {
@@ -3045,12 +3086,13 @@ mod tests {
 
         #[test]
         fn this_process_is_measured() {
-            let (members, rss) = tree_rss(std::process::id(), false);
+            let (members, rss) = tree_rss(std::process::id(), false).unwrap();
             assert!(members.contains(&std::process::id()));
             assert!(rss > 0);
             let me = std::process::id();
             let ppid = std::os::unix::process::parent_id();
-            assert_eq!(process_table().get(&me).map(|e| e.0), Some(ppid));
+            let table = process_table().unwrap();
+            assert_eq!(table.get(&me).map(|e| e.0), Some(ppid));
         }
     }
 }
