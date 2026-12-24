@@ -73,6 +73,10 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
+    /// A kept tree's branch could not be brought to the pushed one. `files` is a sample of
+    /// what stands in the way.
+    #[error("{why}")]
+    RefreshBlocked { why: String, files: Vec<String> },
     /// An earlier removal took the place. With the receipt of that removal, for the operator.
     #[error("{0}")]
     Gone(String, Box<serde_json::Value>),
@@ -578,14 +582,14 @@ impl Trees {
             ));
         }
         let unchanged = file.branch.as_deref() == Some(branch) && file.local() == Some(local);
-        if matches!(
-            self.refresh_to(&src, local, branch, pushed)
-                .map_err(failed)?,
-            Refresh::Blocked { .. }
-        ) {
-            return Err(TreeError::BranchBlocked(
-                "local work prevents a safe fast-forward to the PR head".into(),
-            ));
+        if let Refresh::Blocked { why, files, .. } = self
+            .refresh_to(&src, local, branch, pushed)
+            .map_err(failed)?
+        {
+            return Err(TreeError::RefreshBlocked {
+                why: format!("local work prevents a safe fast-forward to the PR head: {why}"),
+                files,
+            });
         }
         if !unchanged {
             // Keep HEAD and the local branch. If interrupted before task.json is written,
