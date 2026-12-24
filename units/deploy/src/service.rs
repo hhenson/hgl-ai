@@ -3,8 +3,8 @@ use end::EndState;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use limits::Limits;
 use nkeys::KeyPair;
-use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
-use ways::Fit;
+use proof::{Cancelled, Flight, Proof, Replaced, Roll, Spoilt, Unprovided};
+use ways::{Fit, Refused};
 
 pub(crate) type Hosts = Map<String, Host>;
 
@@ -388,15 +388,20 @@ impl Deploy {
         }
         proof.prune(p, &hosts).await?;
         let newest = prune::newest_order(&hosts);
-        let restored = newest > p.orders;
-        if restored {
+        if newest > p.orders {
             p.drop_old_overrides(newest, &stamp(h));
+        }
+        let flight = p.flight.as_ref().map(|f| f.id());
+        let restored = flight.is_some() && flight == p.old_flight.as_deref();
+        if !restored {
+            p.old_flight = None;
         }
         if let Some(f) = &p.flight {
             let op = f.op();
             let end = ways::end(f.id());
-            let r = hosts.get(&op.host).and_then(|v| v.units.get(&op.unit));
-            let Some(r) = r else {
+            let host = hosts.get(&op.host);
+            let r = host.and_then(|v| v.units.get(&op.unit));
+            let (Some(host), Some(r)) = (host, r) else {
                 p.ways.insert(op.unit.clone(), end.clone());
                 bail!(
                     "missing host: {} has no report of {}, `{end}` ends its order",
@@ -404,16 +409,17 @@ impl Deploy {
                     op.unit
                 );
             };
-            // The set is older than the report, as after it was restored.
-            let past = r.past(f.id());
+            // The set is older than the report, as after it was restored. Where the order
+            // never began there, the hosts have had later orders all the same.
+            let past = host.past(&op.unit, f.id()) || restored && !r.open(f.id());
             // Also where it is the last one of this host: a later one of another host shows
             // that its request went on from here.
             let later = restored || r.completed.as_deref() != Some(f.id());
             let spent = (past && later).then(|| {
                 format!(
-                    "{} had finished order {} before the set was restored",
-                    op.host,
-                    f.id()
+                    "order {} for {} is from before the set was restored",
+                    f.id(),
+                    op.host
                 )
             });
             if let Some(why) = &spent
@@ -1076,11 +1082,7 @@ impl Proof<'_> {
                 self.find_origins(plan, &passed).await;
             }
             let plan = &*plan;
-            let mut fit = Fit {
-                marked: Set::new(),
-                refused: Map::new(),
-                together: true,
-            };
+            let (mut marked, mut refused) = (Set::new(), Map::new());
             for id in &passed {
                 let a = &plan.builds[id];
                 let op = Operation {
@@ -1093,51 +1095,65 @@ impl Proof<'_> {
                 match self.build(plan, &op, &a.platform, &a.without).await {
                     Ok(_) if a.without.is_empty() => {}
                     Ok(_) => {
-                        fit.marked.insert(id.clone());
+                        marked.insert(id.clone());
                     }
                     Err(e) => {
                         let replaced = e.downcast_ref::<Replaced>().filter(|r| r.retry());
-                        fit.refused
-                            .insert(id.clone(), replaced.map(|r| r.id.clone()));
+                        let why = if let Some(r) = replaced {
+                            Refused::Replaced(r.id.clone())
+                        } else if let Some(r) = e.downcast_ref::<Spoilt>() {
+                            Refused::Spoilt(r.id.clone())
+                        } else {
+                            Refused::Other
+                        };
+                        refused.insert(id.clone(), why);
                     }
                 }
             }
-            if unit == "release" {
-                self.together(plan, version, platforms, &mut fit).await;
-            }
-            fits.insert(unit.clone(), fit);
+            let of = (unit.as_str(), version.as_str());
+            let fit = self.select(plan, of, platforms, &marked, refused);
+            fits.insert(unit.clone(), fit.await);
         }
         fits
     }
 
-    /// The packages that an override selects must come from one tree. Of the marked ones
-    /// leave those that go together, the newest first.
-    async fn together(&self, plan: &Plan, version: &str, platforms: &Set<String>, fit: &mut Fit) {
+    /// The build of each platform that an override can select now: the complete one before the
+    /// marked ones, and of these the newest first. Packages must come from one tree.
+    async fn select(
+        &self,
+        plan: &Plan,
+        (unit, version): (&str, &str),
+        platforms: &Set<String>,
+        marked: &Set<String>,
+        refused: Map<String, Refused>,
+    ) -> Fit {
+        let mut together = true;
         // Each tree that the packages so far can come from, with the first ones from it.
-        let mut trees = vec![(Map::<String, String>::new(), Set::<String>::new())];
+        let mut trees = vec![(Map::<String, String>::new(), Map::<String, String>::new())];
         for platform in platforms {
-            let last = plan.latest_attempt("release", version, platform, None);
-            let mut ids: Vec<_> = match last.filter(|(_, a)| a.passed) {
-                Some((id, a)) => vec![(a.seq, id)],
-                None => {
-                    let marked = fit.marked.iter().map(|id| (&plan.builds[id], id));
-                    let marked = marked.filter(|(a, _)| a.platform == *platform);
-                    marked.map(|(a, id)| (a.seq, id)).collect()
-                }
-            };
-            if ids.is_empty() {
-                // The way of this platform is the builder's.
-                fit.together = false;
-                return;
-            }
+            let last = plan.latest_attempt(unit, version, platform, None);
+            let complete = last.filter(|(_, a)| a.passed).map(|(id, _)| id);
+            let mut ids: Vec<_> = marked
+                .iter()
+                .map(|id| (&plan.builds[id], id))
+                .filter(|(a, _)| a.platform == *platform)
+                .map(|(a, id)| (a.seq, id))
+                .collect();
             ids.sort_unstable();
+            let ids = ids.into_iter().rev().map(|(_, id)| id);
+            let ids: Vec<_> = complete.into_iter().chain(ids).collect();
+            // Builder has the way of this platform, or makes its complete build again.
+            if ids.is_empty() || complete.is_some_and(|id| refused.contains_key(id)) {
+                together = false;
+                continue;
+            }
             let mut packages = Vec::new();
-            for (_, id) in ids.into_iter().rev() {
+            for id in ids {
                 if let Ok(package) = self.packed_versions(id).await {
-                    packages.push((id.clone(), package));
+                    packages.push((id, package));
                 }
             }
-            let mut longer: Vec<(Map<String, String>, Set<String>)> = Vec::new();
+            let mut longer: Vec<(Map<String, String>, Map<String, String>)> = Vec::new();
             for (tree, chosen) in &trees {
                 for (id, package) in &packages {
                     let mut held = package.iter();
@@ -1148,16 +1164,19 @@ impl Proof<'_> {
                     tree.extend(package.clone());
                     if longer.iter().all(|(known, _)| *known != tree) {
                         let mut chosen = chosen.clone();
-                        chosen.insert(id.clone());
+                        chosen.insert(platform.clone(), (*id).clone());
                         longer.push((tree, chosen));
                     }
                 }
             }
             trees = longer;
         }
-        fit.together = !trees.is_empty();
-        let chosen = trees.into_iter().next().unwrap_or_default().1;
-        fit.marked.retain(|id| chosen.contains(id));
+        together &= !trees.is_empty();
+        Fit {
+            chosen: trees.into_iter().next().unwrap_or_default().1,
+            refused,
+            together,
+        }
     }
 
     /// The contracts that the target consumes and no other unit is known to

@@ -194,7 +194,9 @@ That host gets none, and `stalled` names the host and unit.
 
 An order in a host's report that is newer than each order of the set also shows that the set
 was restored. Its overrides can have been carried out since, and rolled back, so they end
-with that reason in `closed`. Ask again for one that was not.
+with that reason in `closed`. Ask again for one that was not. Its flight ends in the same
+way, unless the host is in the middle of it. An agent begins no order that is older than
+one that its host has had.
 
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the

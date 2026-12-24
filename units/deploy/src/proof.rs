@@ -86,6 +86,9 @@ pub struct Plan {
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,
+    // The flight of a restored set, where the hosts have had later orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_flight: Option<String>,
     // Requests to end a flight, by ID.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ends: Map<String, end::End>,
@@ -1486,10 +1489,10 @@ impl Proof<'_> {
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
             // An artifact needs all of its own steps in the work it reuses.
             let artifact = first.as_ref().unwrap_or(&d)["purpose"] == "artifact";
-            ensure!(
-                d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
-                "incomplete work at {current}"
-            );
+            if d["dirty"] == true || d["worktree"] == true || !complete(kind, artifact, &d) {
+                let why = format!("incomplete work at {current}");
+                return Err(Spoilt { id: id.into(), why }.into());
+            }
             check_asker(&d)?;
             if kind == "tester" {
                 let ask = &d["asked"]["event"];
@@ -1521,10 +1524,10 @@ impl Proof<'_> {
             let from = d["reused"]["from"].as_str().map(str::to_owned);
             // The builder also marks a restatement whose task ended. Only
             // the maker's record says that the files themselves are gone.
-            ensure!(
-                from.is_some() || d["removed"] != true,
-                "removed {kind} {current}"
-            );
+            if from.is_none() && d["removed"] == true {
+                let why = format!("removed {kind} {current}");
+                return Err(Spoilt { id: id.into(), why }.into());
+            }
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -2226,6 +2229,14 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
         string(&run["id"])
     );
     Ok(())
+}
+
+/// The record was read, and its work proves nothing. Only new work helps.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub(crate) struct Spoilt {
+    pub id: String,
+    why: String,
 }
 
 #[derive(Debug, thiserror::Error)]

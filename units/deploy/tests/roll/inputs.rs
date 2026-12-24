@@ -569,6 +569,28 @@ async fn a_package_for_no_host_does_not_stop_an_override() {
     }
 }
 
+// The release also runs on a Mac, and nothing but its proof holds it.
+async fn release_on_a_mac(f: &Fleet) {
+    let text = format!("name = 'release'\njob = 'demo'\nplatforms = ['linux-x86_64', '{MAC}']\n");
+    std::fs::write(f.dir.path().join(MAIN).join("release/unit.toml"), text).unwrap();
+    let mut mac = f.report().await;
+    mac["platform"] = json!(MAC);
+    let units = mac["units"].as_object_mut().unwrap();
+    units.retain(|unit, _| unit == "release");
+    let h = f.hub("deploy");
+    h.doc_create("doc.deploy.host.mac", mac).await.unwrap();
+    f.pin(&["builder", "deploy"]).await;
+}
+
+// The same package, made without a step.
+fn marked_package(mut package: Value, id: &str) -> Value {
+    to_mac(&mut package, id);
+    package["steps"][1] = json!({"name":"clippy","status":"skipped",
+        "reason":"left out by the override (without)"});
+    package["without"] = json!("clippy");
+    package
+}
+
 /// The Mac package failed, and builder made one without a step. It is named only where it
 /// holds the versions of the Linux package, also behind newer ones that do not.
 #[tokio::test(start_paused = true)]
@@ -577,16 +599,7 @@ async fn deploy_status_names_only_packages_from_one_tree() {
     const MARKED: &str = "20261218-180009-123456";
     for version in [OLD, NEXT] {
         let (f, running) = two_platforms(version).await;
-        let text =
-            format!("name = 'release'\njob = 'demo'\nplatforms = ['linux-x86_64', '{MAC}']\n");
-        std::fs::write(f.dir.path().join(MAIN).join("release/unit.toml"), text).unwrap();
-        let mut mac = f.report().await;
-        mac["platform"] = json!(MAC);
-        let units = mac["units"].as_object_mut().unwrap();
-        units.retain(|unit, _| unit == "release");
-        let h = f.hub("deploy");
-        h.doc_create("doc.deploy.host.mac", mac).await.unwrap();
-        f.pin(&["builder", "deploy"]).await;
+        release_on_a_mac(&f).await;
 
         let package = f.work("builder", "build", MAC_PACKAGE).await;
         let mut failed = package.clone();
@@ -595,11 +608,7 @@ async fn deploy_status_names_only_packages_from_one_tree() {
         failed["steps"][0]["status"] = json!("fail");
         remove(&mut failed, "test");
         f.result(failed).await;
-        let mut marked = package;
-        to_mac(&mut marked, MARKED);
-        marked["steps"][1] = json!({"name":"clippy","status":"skipped",
-            "reason":"left out by the override (without)"});
-        marked["without"] = json!("clippy");
+        let mut marked = marked_package(package, MARKED);
         f.result(marked.clone()).await;
         if version == OLD {
             let input = "20261218-180020-123456";
@@ -632,4 +641,28 @@ async fn deploy_status_names_only_packages_from_one_tree() {
         }
         running.stop().await.unwrap();
     }
+}
+
+/// Both complete packages passed, from two trees. One without a step has the Linux versions.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_names_a_marked_package_where_the_complete_ones_do_not_go_together() {
+    const MARKED: &str = "20261218-180009-123456";
+    let (f, running) = two_platforms(NEXT).await;
+    release_on_a_mac(&f).await;
+    let p = f.tick().await;
+    assert!(p.stalled["release"].contains("cannot pack both builder"));
+    assert!(!p.ways.contains_key("release"), "{:?}", p.ways);
+
+    let input = "20261218-180020-123456";
+    mac_input(&f, OLD, input, "20261218-180021-123456").await;
+    let package = f.work("builder", "build", MAC_PACKAGE).await;
+    let mut marked = marked_package(package, MARKED);
+    marked["packed"][0]["version"] = json!(OLD);
+    marked["packed"][0]["build"] = json!(input);
+    f.result(marked).await;
+    let p = f.tick().await;
+    let named = format!("--build {PACKAGE} --build {MARKED}");
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+    override_release(&f, &[PACKAGE, MARKED]).await.unwrap();
+    running.stop().await.unwrap();
 }

@@ -597,6 +597,16 @@ impl Deployer<'_, '_> {
         if self.record.state != State::Broken && self.record.cancelling.as_deref() == Some(id) {
             return self.cancelled().await;
         }
+        // This host has had a later order since, and never began this one: the set was
+        // restored. The next round of the service drops it, see `Host::past`.
+        let newest = self.store.host.newest().max(self.record.newest());
+        if self.record.at_rest()
+            && crate::prune::sequence(id).is_some_and(|n| n < newest)
+            && (self.ended || !self.record.journal.taken(id))
+        {
+            tracing::warn!(named = id, newest, "an order from before a later one");
+            return Ok(());
+        }
         if let Err(why) = f.signed.verify(&op.host, keys) {
             // Nothing of it is on this host, and it never will be. An error alone would
             // leave the order open, and it holds the rolls of all hosts.

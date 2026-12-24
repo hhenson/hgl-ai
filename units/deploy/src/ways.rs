@@ -43,13 +43,21 @@ pub(crate) fn restarts(rules: &Value, hosts: &Map<String, Value>) -> Map<String,
 
 /// What an override of a stalled unit can take, see `Proof::fitting`.
 pub(crate) struct Fit {
-    /// Its builds that were made without a step.
-    pub marked: Set<String>,
-    /// Its passed builds that an override refuses now, each with the replaced build to make
-    /// again, where that is why.
-    pub refused: Map<String, Option<String>>,
-    /// The builds of all platforms can be selected together.
+    /// Platform to the build to select, also one that was made without a step.
+    pub chosen: Map<String, String>,
+    /// The passed builds that an override refuses now.
+    pub refused: Map<String, Refused>,
+    /// Each platform has one in `chosen`.
     pub together: bool,
+}
+
+/// Why an override refuses a passed build, with the build to make again.
+pub(crate) enum Refused {
+    Replaced(String),
+    /// Its record is there, and shows that the work is not complete.
+    Spoilt(String),
+    /// Also a read that failed. `stalled` has the reason.
+    Other,
 }
 
 impl Plan {
@@ -87,12 +95,15 @@ impl Plan {
         let (mut builds, mut named) = (Vec::new(), false);
         for platform in self.targets.get(unit)? {
             let last = self.latest_attempt(unit, version, platform, None);
-            let Some((id, a)) = last.filter(|(_, a)| a.passed) else {
-                if let Some(id) = self.newest(&fit.marked, platform) {
-                    named = true;
-                    builds.push(id);
-                    continue;
-                }
+            let complete = last.filter(|(_, a)| a.passed);
+            if let Some(id) = fit.chosen.get(platform)
+                && complete.is_none_or(|(complete, _)| complete != id)
+            {
+                named = true;
+                builds.push(id);
+                continue;
+            }
+            let Some((id, a)) = complete else {
                 // Not built yet. Builder's own status says what that waits for.
                 let (id, _) = last?;
                 return Some(match self.retries.contains_key(id) {
@@ -113,11 +124,17 @@ impl Plan {
             {
                 return Some(format!("hgl-ai deploy recover {run} --reason TEXT"));
             }
-            if let Some(replaced) = fit.refused.get(id) {
+            match fit.refused.get(id) {
                 // Deploy asks for it, too. Once builder has accepted, a new one is on its way.
-                let again = replaced.as_ref();
-                let again = again.filter(|id| !self.retried.contains_key(*id))?;
-                return Some(format!("hgl-ai build again {again}"));
+                Some(Refused::Replaced(id)) => {
+                    let again = !self.retried.contains_key(id);
+                    return again.then(|| format!("hgl-ai build again {id}"));
+                }
+                Some(Refused::Spoilt(id)) => {
+                    return Some(format!("hgl-ai build override fresh {id} --reason TEXT"));
+                }
+                Some(Refused::Other) => return None,
+                None => {}
             }
             // Only by its name, where a later one is no longer kept.
             named |= self.build_gap(a);
@@ -134,15 +151,5 @@ impl Plan {
             }
         }
         Some(way)
-    }
-
-    /// The newest of these builds for the platform.
-    fn newest<'a>(&self, builds: &'a Set<String>, platform: &str) -> Option<&'a String> {
-        builds
-            .iter()
-            .filter_map(|id| Some((self.builds.get(id)?, id)))
-            .filter(|(a, _)| a.platform == platform)
-            .max_by_key(|(a, id)| (a.seq, *id))
-            .map(|(_, id)| id)
     }
 }

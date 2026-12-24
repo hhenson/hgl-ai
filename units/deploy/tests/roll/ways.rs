@@ -349,14 +349,63 @@ async fn a_restored_set_does_not_give_an_override_over_a_later_roll_back() {
         assert_eq!(p.closed[0].id, request);
         let why = &p.closed[0].reason;
         assert!(why.contains("set was restored"), "{why}");
-        assert!(f.tick().await.flight.is_none());
 
-        // The operator can still ask for it again.
+        // The operator can ask for it again at once.
         override_builder(&f, MAIN).await.unwrap();
         let p = f.tick().await;
         assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
         running.stop().await.unwrap();
     }
+}
+
+/// The first order of an override ended before the host took it, and the next one was rolled
+/// back. The restored set has the first one.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_never_began_does_not_come_back_with_a_restored_set() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    override_builder(&f, MAIN).await.unwrap();
+    let first = f.tick().await;
+    let flight = first.flight.as_ref().unwrap();
+    let request = flight.request.clone().unwrap();
+    let mut mute = Fake::new(false);
+    mute.mute = true;
+    f.apply(&first, &mute).await.unwrap();
+    assert_eq!(builder(&f).await["completed"], flight.id());
+    assert!(f.tick().await.flight.is_none());
+    let p = f.tick().await;
+    let next = p.flight.as_ref().unwrap();
+    assert_eq!(next.request.as_ref(), Some(&request));
+    assert_ne!(next.id(), flight.id());
+    // The roll-back sets a pin only where the operator has none.
+    f.pin(&[]).await;
+    ends::apply_with_pin(&f, &p, &Fake::new(true)).await;
+    f.pin(&["builder"]).await;
+    assert!(f.tick().await.asks.is_empty());
+    let r = builder(&f).await;
+    assert_eq!(
+        (&r["build"], &r["completed"]),
+        (&json!(BASE), &json!(next.id()))
+    );
+    assert!(r["journal"]["results"][next.id()].is_object());
+
+    let h = f.hub("deploy");
+    let (_, rev) = Plan::load(h).await.unwrap();
+    first.save(h, rev).await.unwrap();
+    // The agent sees the restored set before the service has its round.
+    let local = Fake::new(false);
+    f.apply(&first, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert_eq!(builder(&f).await["completed"], next.id());
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.is_empty());
+    assert_eq!(p.closed[0].id, request);
+
+    override_builder(&f, MAIN).await.unwrap();
+    assert!(f.tick().await.flight.is_some());
+    running.stop().await.unwrap();
 }
 
 /// The restored set names an older order of the unit that is in the middle of a later one,
@@ -617,6 +666,30 @@ async fn deploy_status_asks_for_a_replaced_build_and_not_for_its_roll() {
             json!({"id":"20261218-191001-abcdef"})
         )
     );
+    assert!(p.stalled.contains_key("builder"));
+    assert!(!p.ways.contains_key("builder"), "{:?}", p.ways);
+    running.stop().await.unwrap();
+}
+
+/// Its record shows that a step is missing, so only a fresh build helps. A record that cannot
+/// be read shows nothing.
+#[tokio::test(start_paused = true)]
+async fn deploy_status_asks_for_a_fresh_build_where_the_passed_one_is_incomplete() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    let (build, run) = fresh_pair(&f).await;
+    short_result(&f, build).await;
+    f.result(run).await;
+    let p = f.tick().await;
+    assert!(p.stalled["builder"].contains("incomplete work"));
+    let way = format!("hgl-ai build override fresh {FRESH_BUILD} --reason TEXT");
+    assert_eq!(p.ways["builder"], way);
+
+    let h = f.hub("builder");
+    let key = format!("doc.builder.build.{FRESH_BUILD}");
+    let rev = h.doc_get(&key).await.unwrap().unwrap().revision;
+    h.doc_delete(&key, rev).await.unwrap();
+    let p = f.tick().await;
     assert!(p.stalled.contains_key("builder"));
     assert!(!p.ways.contains_key("builder"), "{:?}", p.ways);
     running.stop().await.unwrap();

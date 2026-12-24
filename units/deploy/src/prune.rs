@@ -155,7 +155,7 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
             let units = h.units.iter().chain(&h.left);
             units.map(move |(unit, r)| (host, unit, r))
         })
-        .map(|(host, unit, r)| (r.journal.newest(), Some((host, unit))))
+        .map(|(host, unit, r)| (r.newest(), Some((host, unit))))
         .chain([(p.orders, None)])
         .max()
         .unwrap_or_default();
@@ -170,11 +170,7 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
 
 /// The newest order that any host has taken.
 pub(crate) fn newest_order(hosts: &Map<String, Host>) -> u64 {
-    let units = |h: &Host| {
-        let newest = h.units.values().chain(h.left.values());
-        newest.map(|r| r.journal.newest()).max()
-    };
-    hosts.values().filter_map(units).max().unwrap_or_default()
+    hosts.values().map(Host::newest).max().unwrap_or_default()
 }
 
 fn place(unit: &str, version: &str, platform: &str) -> String {
@@ -689,9 +685,8 @@ impl Plan {
             self.close(&id, why, at);
         }
         // Once, or a new override would end so, too.
-        if self.flight.is_none() {
-            self.orders = newest;
-        }
+        self.orders = newest;
+        self.old_flight = self.flight.as_ref().map(|f| f.id().into());
     }
 
     /// End the requests that can never roll, and those that waited too long.

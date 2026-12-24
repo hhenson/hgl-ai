@@ -191,8 +191,9 @@ impl Plan {
             if unreadable.contains(host) {
                 return true;
             }
-            let record = hosts.get(host).and_then(|h| h.units.get(&f.op().unit));
-            record.is_some_and(|r| !r.past(f.id()))
+            let unit = &f.op().unit;
+            let host = hosts.get(host).filter(|h| h.units.contains_key(unit));
+            host.is_some_and(|h| !h.past(unit, f.id()))
         });
     }
 
