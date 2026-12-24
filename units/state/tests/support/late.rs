@@ -233,3 +233,85 @@ async fn health_answers_during_a_full_fold_and_says_why_it_runs() {
     assert_eq!(health(&operator).await["level"], "ok");
     service.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn health_answers_when_another_instance_took_the_writer() {
+    let (bus, c) = context();
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let last = give(&bus, &mut service, filler(100), 0).await;
+    // A claim gives it a new revision.
+    let key = "doc.state.event.writer";
+    let writer = c.hub.doc_get(key).await.unwrap().unwrap();
+    c.hub
+        .doc_update(key, writer.value, writer.revision)
+        .await
+        .unwrap();
+    bus.only("req.*.health", &["operator"]);
+    let operator = bus.connect("operator");
+    let reading = bus.gate(&format!("get:doc.state.event.{last:020}"));
+    let mut next = filler(101);
+    next["env"]["id"] = json!("after-it");
+    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&next).unwrap());
+    reading.reached().await;
+    let check = health(&operator).await;
+    let detail = check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("evt.forge.issue after-it at EVT"),
+        "{detail}"
+    );
+    reading.open();
+    let done = service
+        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    let handled = done.handled.iter().find(|(p, _, _)| p == &place);
+    assert_eq!(handled.unwrap().2, Handled::Done);
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_link_after_a_retry_keeps_the_retry_apart() {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["env"]["kind"] = json!("evt.state.override");
+    skip["body"]["item"]["id"] = json!("event-1");
+    let events = [
+        (filler(12), 1),
+        (skip, 2),
+        (unlinked(REVIEW, "changes-with-text"), 3),
+        // Given again by an unskip, whose record has not come.
+        (filler(12), 1),
+        (opening(), 4),
+    ];
+    let (_, c, hub) = counted();
+    let (_, whole) = context();
+    let p = Projector::saving_every(1);
+    for (event, seq) in events {
+        entries(&hub);
+        apply(&p, &c, event.clone(), seq).await;
+        apply(&Projector::default(), &whole, event, seq).await;
+    }
+    let read = entries(&hub);
+    assert!(read.iter().all(|&at| at >= 3), "{read:?}");
+    let entry = |seq: u64| format!("event.{seq:020}");
+    assert_eq!(get(&c, &entry(1)).await["retried_after"], 2);
+    assert!(get(&c, &entry(4)).await["retried_after"].is_null());
+    // The outcome of the retry is not recorded, so no picture is saved.
+    assert!(get(&c, "picture.head").await["through"].is_null());
+    assert_eq!(picture(&c).await, picture(&whole).await);
+}
+
+#[tokio::test]
+async fn health_names_no_saved_picture_after_a_full_fold() {
+    let (_, c) = context();
+    apply(&Projector::saving_every(1), &c, filler(100), 2).await;
+    let p = Projector::default();
+    let detail = async || {
+        let checks = p.checks(&c).await;
+        let check = checks.iter().find(|check| check.name == "picture");
+        check.unwrap().detail.clone()
+    };
+    apply(&p, &c, filler(101), 3).await;
+    assert!(detail().await.contains("the picture saved at place 2"));
+    // It comes before all that is saved.
+    apply(&p, &c, filler(102), 1).await;
+    assert_eq!(detail().await, "history read");
+}

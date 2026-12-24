@@ -216,8 +216,8 @@ A full read after the start is part of one event. State does it as the event
 comes, before the kit takes it, so `health` answers: `picture` is a warning with
 the same count, the reason and the event. A `rebuild` and an `unskip` wait or are
 refused as at the start. `health` still waits for the full read of a `rebuild`, of
-an `unskip` and of an event that is tried again after it was stuck. Only the log
-tells of those. A stop does not wait for a full read: the event comes again.
+an `unskip`, of an event that is tried again after it was stuck, and of one during
+which another instance takes over the writer. Only the log tells of those. A stop does not wait for a full read: the event comes again.
 A picture that cannot be saved is the warning `saved picture`.
 Where an event that state did not finish is the reason, it names the place.
 

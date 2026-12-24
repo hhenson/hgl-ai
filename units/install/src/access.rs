@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+pub mod release;
+
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
 
@@ -52,18 +54,9 @@ pub enum Step {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub step: Step,
-    /// The forge's program, settings file and working directory.
-    pub forge: PathBuf,
-    pub config: PathBuf,
-    pub work: PathBuf,
-    /// Where this run keeps its administrator's name and token: a file that
-    /// only the forge's user can read. A killed run leaves it to the next.
-    pub admin_token: PathBuf,
-    /// The temporary administrator, a name of this run alone.
-    pub administrator: String,
+    pub door: Door,
     /// Seconds that the forge has to answer after a restart.
     pub wait: u64,
-    pub api: String,
     pub main: String,
     pub lander: User,
     pub adaptor: User,
@@ -73,11 +66,27 @@ pub struct Request {
     pub database: PathBuf,
     /// So many of the newest rows of an activity feed are compared.
     pub feed_rows: u32,
-    #[serde(default)]
-    pub limits: Limits,
     /// Whether this run removes the workers' earlier tokens, which takes a password.
     pub retires: bool,
     pub hook: Hook,
+}
+
+/// How a run gets into the forge: its admin command, its API and a temporary administrator.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Door {
+    /// The forge's program, settings file and working directory.
+    pub forge: PathBuf,
+    pub config: PathBuf,
+    pub work: PathBuf,
+    /// Where this run keeps its administrator's name and token: a file that
+    /// only the forge's user can read. A killed run leaves it to the next.
+    pub admin_token: PathBuf,
+    /// The temporary administrator, a name of this run alone.
+    pub administrator: String,
+    pub api: String,
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -176,10 +185,15 @@ impl<'a> Api<'a> {
     /// Every repository that this user sees and what it may do there, or `None`
     /// if the forge does not take the token.
     pub fn visible(&self) -> Result<Option<Visible>> {
+        self.visible_to(None)
+    }
+
+    /// The same of `user`, asked by an administrator.
+    fn visible_to(&self, user: Option<&str>) -> Result<Option<Visible>> {
         let mut all = Visible::new();
         for page in 1.. {
             let path = format!("/repos/search?limit=50&page={page}");
-            let (status, found) = self.call("GET", &path, None)?;
+            let (status, found) = self.call_as(user, "GET", &path, None)?;
             if status == 401 {
                 return Ok(None);
             }
@@ -213,6 +227,56 @@ impl<'a> Api<'a> {
             }
             _ => bail!("the forge does not say who may push {main} of {repo}"),
         }
+    }
+
+    /// True if the user is there. It must be one that this program made. Where a run only
+    /// takes rights away, one that sees too much is no reason to stop.
+    fn made(&self, user: &User, only_less: bool) -> Result<bool> {
+        let name = &user.name;
+        let Some(found) = self.get(&format!("/users/{name}"))? else {
+            ensure!(
+                !user.has_token,
+                "a token file for {name} is there, but the forge has no such user"
+            );
+            return Ok(false);
+        };
+        ensure!(
+            found["email"] == format!("{name}@{MAIL}") && found["is_admin"] != true,
+            "the forge user {name} was not made by this command. v3 needs users of its own"
+        );
+        ensure!(
+            only_less || found["restricted"] == true,
+            "the forge user {name} is not restricted any more, so it sees more than it is \
+             given. Restrict it again on the forge"
+        );
+        Ok(true)
+    }
+
+    /// The protection of `main`, and its path.
+    fn rule(&self, repo: &str, main: &str) -> Result<(String, Value)> {
+        let path = format!("/repos/{repo}/branch_protections/{main}");
+        let rule = self.get(&path)?.with_context(|| {
+            format!("{main} of {repo} is not protected on the forge, or {repo} is not there")
+        })?;
+        ensure!(
+            rule["enable_push"] == true && rule["enable_push_whitelist"] == true,
+            "the protection of {main} in {repo} names no users who may push it"
+        );
+        Ok((path, rule))
+    }
+
+    /// What `user` may do in `repo`, set only where it differs.
+    fn permission(&self, repo: &str, user: &str, wanted: &str) -> Result<()> {
+        let path = format!("/repos/{repo}/collaborators/{user}");
+        let now = self.get(&format!("{path}/permission"))?;
+        // The forge may show a public repository's readers without a row.
+        let member = self.call("GET", &path, None)?.0 == 204;
+        if member && now.is_some_and(|v| v["permission"] == wanted) {
+            return Ok(());
+        }
+        self.send("PUT", &path, &json!({ "permission": wanted }))?;
+        report!("{user} may {wanted} in {repo}");
+        Ok(())
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
@@ -318,6 +382,30 @@ fn listed(rule: &Value, key: &str) -> Vec<String> {
     all.map(str::to_owned).collect()
 }
 
+/// Refuse if one of `users`, who may write in `repo`, may move `main` there. The forge lets
+/// everyone who may write merge a pull request, unless the rule names those who may (#3689).
+fn kept_out(repo: &str, main: &str, rule: &Value, users: &[&str]) -> Result<()> {
+    ensure!(
+        rule["enable_merge_whitelist"] == true,
+        "the protection of {main} in {repo} has no merge whitelist, so {} could merge \
+         there. Switch it on, with those who may merge",
+        users[0]
+    );
+    for (key, list, may) in [
+        ("merge_whitelist_usernames", "merge whitelist", "merge"),
+        ("push_whitelist_usernames", "push whitelist", "push it"),
+    ] {
+        let listed = listed(rule, key);
+        for user in users {
+            ensure!(
+                !listed.iter().any(|n| same(n, user)),
+                "the {list} of {main} in {repo} names {user}, which must not {may}. Take it off"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The forge's own address, from that of its API.
 pub fn site(api: &str) -> Result<&str> {
     let api = api.trim_end_matches('/');
@@ -354,7 +442,7 @@ pub fn may_merge(
     }
 }
 
-impl Request {
+impl Door {
     fn admin(&self, args: &[&str]) -> Result<Cmd> {
         let text = |p: &Path| p.to_str().map(str::to_owned).context("bad path");
         Ok(Cmd::new(text(&self.forge)?)
@@ -419,7 +507,8 @@ impl Request {
 
     /// The name goes to the file before the forge makes the user, so that a
     /// run that is killed here leaves no unknown administrator.
-    fn open(&self, sys: &dyn System) -> Result<()> {
+    /// `keep_password` for what the forge takes a password alone.
+    pub fn open(&self, sys: &dyn System, keep_password: bool) -> Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         if self.token_file()?.is_some() {
             report!("an earlier run was stopped before its end");
@@ -438,7 +527,7 @@ impl Request {
             .with_context(|| format!("cannot make {}", self.admin_token.display()))?;
         writeln!(file, "{name}")?;
         file.sync_all()?;
-        // This output holds the password. It is kept only for `Retire`.
+        // This output holds the password.
         let out = sys.run(&self.admin(&[
             "create",
             "--admin",
@@ -450,10 +539,9 @@ impl Request {
             "--must-change-password=false",
         ])?)?;
         ensure!(out.ok(), "the forge did not make the administrator {name}");
-        let old = self.retires && !self.earlier(sys)?.is_empty();
         let token = self.generate(sys, name, "run", ADMIN_SCOPES)?;
         writeln!(file, "{token}")?;
-        if old {
+        if keep_password {
             let mut lines = out.stdout.lines();
             let password = lines
                 .find_map(|l| l.strip_prefix("generated random password is '"))
@@ -466,8 +554,26 @@ impl Request {
         Ok(())
     }
 
+    /// Make a user. Restricted: it sees no repository that it is not given. Nobody
+    /// learns the password, which this output holds.
+    fn make(&self, sys: &dyn System, name: &str) -> Result<()> {
+        let out = sys.run(&self.admin(&[
+            "create",
+            "--username",
+            name,
+            "--email",
+            &format!("{name}@{MAIL}"),
+            "--random-password",
+            "--must-change-password=false",
+            "--restricted",
+        ])?)?;
+        ensure!(out.ok(), "the forge did not make the user {name}");
+        report!("made the forge user {name}");
+        Ok(())
+    }
+
     /// The forge deletes a user's tokens with the user.
-    fn close(&self, sys: &dyn System) -> Result<()> {
+    pub fn close(&self, sys: &dyn System) -> Result<()> {
         // One that is not ours is never read, deleted or removed.
         let Some(admin) = self.token_file()? else {
             return Ok(());
@@ -507,12 +613,122 @@ impl Request {
         Ok(())
     }
 
+    pub fn api<'a>(&'a self, sys: &'a dyn System) -> Result<Api<'a>> {
+        let admin = self
+            .token_file()?
+            .context("this run has no administrator")?;
+        token(&admin.token)?;
+        let api = Api {
+            sys,
+            base: &self.api,
+            admin,
+            limits: self.limits,
+        };
+        let me = api.get("/user")?.context("no forge user")?;
+        ensure!(
+            me["is_admin"] == true,
+            "{} is no administrator of the forge",
+            api.admin.name
+        );
+        Ok(api)
+    }
+
+    /// The scopes that the stored token `text` of `user` lacks. Only the forge
+    /// knows them. It is asked once the user has its rights in the repositories,
+    /// so that a refusal is the token's. A request for a write has an empty
+    /// body, which no route takes, so nothing changes.
+    pub fn lacks<'a>(&self, sys: &dyn System, user: &'a User, text: &str) -> Result<Vec<&'a str>> {
+        let again = "Remove the file, then run the same command again";
+        let token = token(text)
+            .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
+        let api = Api::of(sys, &self.api, token, self.limits);
+        let scopes: Vec<_> = user.scopes.split(',').collect();
+        let (own, found) = api.call("GET", "/user", None)?;
+        match own {
+            // The forge knows this token no longer.
+            401 => return Ok(scopes),
+            200 => ensure!(
+                found["login"].as_str().is_some_and(|n| same(n, &user.name)),
+                "the file of {} holds another user's token. {again}",
+                user.name
+            ),
+            403 => (),
+            status => bail!("the forge answered {status} to GET /user"),
+        }
+        let mut lacks = Vec::new();
+        for scope in scopes {
+            let status = if scope == "read:user" {
+                own
+            } else {
+                let probe = PROBES.iter().find(|p| p.scope == scope);
+                let probe = probe.with_context(|| format!("no request shows {scope}"))?;
+                let all = if probe.is_write() {
+                    &user.writes
+                } else {
+                    &user.repositories
+                };
+                let repo = all.first().and_then(|r| r.split_once('/'));
+                let (owner, repo) = repo.context("no repository to ask about")?;
+                let body = probe.is_write().then(|| json!({}));
+                let path = probe.path_for(owner, repo);
+                let (status, _) = api.call(probe.method, &path, body.as_ref())?;
+                ensure!(
+                    status == 403 || probe.allowed.contains(&status),
+                    "the forge answered {status} to {}",
+                    probe.line()
+                );
+                status
+            };
+            if status == 403 {
+                lacks.push(scope);
+            }
+        }
+        // A token that may not read users still shows its owner's own right, and to nobody
+        // but an administrator that of another.
+        if own == 403
+            && lacks.is_empty()
+            && let Some(repo) = user.repositories.first()
+        {
+            let path = format!("/repos/{repo}/collaborators/{}/permission", user.name);
+            let (status, _) = api.call("GET", &path, None)?;
+            ensure!(
+                status == 200,
+                "the file of {} holds another user's token. {again}",
+                user.name
+            );
+        }
+        Ok(lacks)
+    }
+
+    pub fn generate(
+        &self,
+        sys: &dyn System,
+        name: &str,
+        label: &str,
+        scopes: &str,
+    ) -> Result<String> {
+        let out = sys.run(&self.admin(&[
+            "generate-access-token",
+            "--username",
+            name,
+            "--token-name",
+            label,
+            "--scopes",
+            scopes,
+            "--raw",
+        ])?)?;
+        ensure!(out.ok(), "the forge made no token for {name}");
+        Ok(token(&out.stdout)?.to_owned())
+    }
+}
+
+impl Request {
     fn all_users(&self) -> [&User; 3] {
         [&self.lander, &self.adaptor, &self.worker]
     }
 
     fn sql(&self, sys: &dyn System, query: &str) -> Result<Vec<Vec<String>>> {
-        crate::receiver::sql(sys, &self.database, query, self.limits.answer())
+        crate::receiver::sql(sys, &self.database, query, self.door.limits.answer())
     }
 
     /// The workers' tokens of another user than their own.
@@ -568,7 +784,7 @@ impl Request {
         // In place, so that no moment has no file: the name comes first, and stays.
         let mut file = std::fs::File::options()
             .write(true)
-            .open(&self.admin_token)?;
+            .open(&self.door.admin_token)?;
         let kept = format!("{}\n{}\n", admin.name, admin.token);
         file.write_all(kept.as_bytes())?;
         file.set_len(kept.len() as u64)?;
@@ -608,31 +824,11 @@ impl Request {
         Ok(())
     }
 
-    fn api<'a>(&'a self, sys: &'a dyn System) -> Result<Api<'a>> {
-        let admin = self
-            .token_file()?
-            .context("this run has no administrator")?;
-        token(&admin.token)?;
-        let api = Api {
-            sys,
-            base: &self.api,
-            admin,
-            limits: self.limits,
-        };
-        let me = api.get("/user")?.context("no forge user")?;
-        ensure!(
-            me["is_admin"] == true,
-            "{} is no administrator of the forge",
-            api.admin.name
-        );
-        Ok(api)
-    }
-
     fn answers(&self, sys: &dyn System) -> Result<()> {
-        let (wait, limits) = (self.wait.to_string(), self.limits);
+        let (wait, limits) = (self.wait.to_string(), self.door.limits);
         let [between, call] = [limits.retry_seconds, limits.call_seconds].map(|n| n.to_string());
         // Without a login, also where the forge asks for one to read.
-        let url = format!("{}/api/healthz", site(&self.api)?);
+        let url = format!("{}/api/healthz", site(&self.door.api)?);
         let cmd = Cmd::new("curl")
             .args(["-q", "-sS", "--fail", "--noproxy", "*"])
             .args(["--retry", &wait, "--retry-delay", &between])
@@ -643,7 +839,7 @@ impl Request {
         ensure!(
             sys.run(&cmd)?.ok(),
             "the forge does not answer at {}",
-            self.api
+            self.door.api
         );
         report!("the forge answers");
         Ok(())
@@ -654,7 +850,7 @@ impl Request {
     fn pushes(&self, api: &Api) -> Result<()> {
         use base64::Engine;
         for repo in &self.lander.repositories {
-            let (_, rule) = self.rule(api, repo)?;
+            let (_, rule) = api.rule(repo, &self.main)?;
             let mut users = names(&rule);
             users.retain(|n| !same(n, &self.lander.name));
             for user in &users {
@@ -668,7 +864,7 @@ impl Request {
                     self.main
                 );
             }
-            let base = site(&self.api)?;
+            let base = site(&self.door.api)?;
             let url = format!("{base}/{repo}.git/info/refs?service=git-receive-pack");
             let login = format!("{}:{}", api.admin.name, api.admin.token);
             let login = base64::engine::general_purpose::STANDARD.encode(login);
@@ -676,9 +872,9 @@ impl Request {
                 line("url", &url)? + &line("header", &format!("Authorization: Basic {login}"))?;
             let cmd = Cmd::new("curl")
                 .args(["-q", "-sS", "--fail", "--noproxy", "*", "--max-time"])
-                .arg(self.limits.call_seconds.to_string())
+                .arg(self.door.limits.call_seconds.to_string())
                 .args(["--output", "/dev/null", "--config", "-"])
-                .time_limit(Some(self.limits.call()))
+                .time_limit(Some(self.door.limits.call()))
                 .secret(text);
             ensure!(sys_ok(api.sys, &cmd)?, "the forge takes no push to {repo}");
             report!(
@@ -690,69 +886,10 @@ impl Request {
         Ok(())
     }
 
-    /// True if the user is there. It must be one that this command made.
-    fn user(&self, api: &Api, user: &User) -> Result<bool> {
-        let name = &user.name;
-        let Some(found) = api.get(&format!("/users/{name}"))? else {
-            ensure!(
-                !user.has_token,
-                "a token file for {name} is there, but the forge has no such user"
-            );
-            return Ok(false);
-        };
-        ensure!(
-            found["email"] == format!("{name}@{MAIL}") && found["is_admin"] != true,
-            "the forge user {name} was not made by this command. v3 needs users of its own"
-        );
-        // Not at `--undo`, which only takes rights away.
-        ensure!(
-            self.step == Step::Undo || found["restricted"] == true,
-            "the forge user {name} is not restricted any more, so it sees more than it is \
-             given. Restrict it again on the forge"
-        );
-        Ok(true)
-    }
-
-    fn rule(&self, api: &Api, repo: &str) -> Result<(String, Value)> {
-        let path = format!("/repos/{repo}/branch_protections/{}", self.main);
-        let rule = api.get(&path)?.with_context(|| {
-            format!(
-                "{} of {repo} is not protected on the forge, or {repo} is not there",
-                self.main
-            )
-        })?;
-        ensure!(
-            rule["enable_push"] == true && rule["enable_push_whitelist"] == true,
-            "the protection of {} in {repo} names no users who may push it",
-            self.main
-        );
-        Ok((path, rule))
-    }
-
-    /// The forge lets everyone who may write merge a pull request, unless the
-    /// rule names those who may (#3689). The adaptor's user and the workers' may
-    /// write, and neither may move main.
+    /// The adaptor's user and the workers' may write, and neither may move main.
     fn merges(&self, repo: &str, rule: &Value) -> Result<()> {
-        let main = &self.main;
-        ensure!(
-            rule["enable_merge_whitelist"] == true,
-            "the protection of {main} in {repo} has no merge whitelist, so {} could merge \
-             there. Switch it on, with those who may merge",
-            self.adaptor.name
-        );
-        for (key, list, may) in [
-            ("merge_whitelist_usernames", "merge whitelist", "merge"),
-            ("push_whitelist_usernames", "push whitelist", "push it"),
-        ] {
-            let listed = listed(rule, key);
-            for user in [&self.adaptor.name, &self.worker.name] {
-                ensure!(
-                    !listed.iter().any(|n| same(n, user)),
-                    "the {list} of {main} in {repo} names {user}, which must not {may}. Take it off"
-                );
-            }
-        }
-        Ok(())
+        let users = [&self.adaptor.name, &self.worker.name].map(String::as_str);
+        kept_out(repo, &self.main, rule, &users)
     }
 
     /// Who may write may approve too, unless the rule names those who may.
@@ -798,22 +935,9 @@ impl Request {
         Ok(found)
     }
 
-    fn permission(&self, api: &Api, repo: &str, user: &str, wanted: &str) -> Result<()> {
-        let path = format!("/repos/{repo}/collaborators/{user}");
-        let now = api.get(&format!("{path}/permission"))?;
-        // The forge may show a public repository's readers without a row.
-        let member = api.call("GET", &path, None)?.0 == 204;
-        if member && now.is_some_and(|v| v["permission"] == wanted) {
-            return Ok(());
-        }
-        api.send("PUT", &path, &json!({ "permission": wanted }))?;
-        report!("{user} may {wanted} in {repo}");
-        Ok(())
-    }
-
     /// Who may push main besides the rest that is there. Nobody else changes.
     fn allow(&self, api: &Api, repo: &str, on: bool) -> Result<()> {
-        let (path, rule) = self.rule(api, repo)?;
+        let (path, rule) = api.rule(repo, &self.main)?;
         let (main, lander) = (&self.main, &self.lander.name);
         let old = names(&rule);
         if old.iter().any(|n| same(n, lander)) == on {
@@ -826,7 +950,7 @@ impl Request {
             new.push(lander.clone());
         }
         api.send("PATCH", &path, &json!({ "push_whitelist_usernames": new }))?;
-        let (_, rule) = self.rule(api, repo)?;
+        let (_, rule) = api.rule(repo, &self.main)?;
         let (mut now, mut new) = (names(&rule), new);
         now.sort();
         new.sort();
@@ -846,7 +970,7 @@ impl Request {
             "the lander, the adaptor and the workers need three users"
         );
         for user in self.all_users() {
-            let there = self.user(api, user)?;
+            let there = api.made(user, false)?;
             report!(
                 "forge user {}: {}",
                 user.name,
@@ -858,7 +982,7 @@ impl Request {
             );
         }
         for repo in &self.lander.repositories {
-            let (_, rule) = self.rule(api, repo)?;
+            let (_, rule) = api.rule(repo, &self.main)?;
             self.merges(repo, &rule)?;
             self.approvals(repo, &rule);
             let users = names(&rule);
@@ -880,7 +1004,7 @@ impl Request {
         // The adaptor and the workers may write where v3 does not land yet.
         for repo in &self.worker.writes {
             if !self.lander.repositories.contains(repo) {
-                let (_, rule) = self.rule(api, repo)?;
+                let (_, rule) = api.rule(repo, &self.main)?;
                 self.merges(repo, &rule)?;
                 self.approvals(repo, &rule);
             }
@@ -910,25 +1034,12 @@ impl Request {
     fn users(&self, sys: &dyn System, api: &Api) -> Result<()> {
         for user in self.all_users() {
             let name = &user.name;
-            if !self.user(api, user)? {
-                // Restricted: it sees no repository that it is not given. Nobody
-                // learns the password, which this output holds.
-                let out = sys.run(&self.admin(&[
-                    "create",
-                    "--username",
-                    name,
-                    "--email",
-                    &format!("{name}@{MAIL}"),
-                    "--random-password",
-                    "--must-change-password=false",
-                    "--restricted",
-                ])?)?;
-                ensure!(out.ok(), "the forge did not make the user {name}");
-                report!("made the forge user {name}");
+            if !api.made(user, false)? {
+                self.door.make(sys, name)?;
             }
             for repo in &user.repositories {
                 let writes = user.writes.contains(repo);
-                self.permission(api, repo, name, if writes { "write" } else { "read" })?;
+                api.permission(repo, name, if writes { "write" } else { "read" })?;
             }
         }
         Ok(())
@@ -1091,12 +1202,16 @@ impl Request {
 
     pub fn run(&self, sys: &dyn System) -> Result<()> {
         match self.step {
-            Step::Open => return self.open(sys),
-            Step::Close => return self.close(sys),
+            Step::Open => {
+                // Only `Retire` needs the password.
+                let old = self.retires && !self.earlier(sys)?.is_empty();
+                return self.door.open(sys, old);
+            }
+            Step::Close => return self.door.close(sys),
             Step::Pushes => self.answers(sys)?,
             _ => (),
         }
-        let api = self.api(sys)?;
+        let api = self.door.api(sys)?;
         match self.step {
             Step::Open | Step::Close => Ok(()),
             Step::Check => {
@@ -1118,80 +1233,13 @@ impl Request {
             Step::Undo => {
                 for repo in &self.lander.repositories {
                     self.allow(&api, repo, false)?;
-                    if self.user(&api, &self.lander)? {
-                        self.permission(&api, repo, &self.lander.name, "read")?;
+                    if api.made(&self.lander, true)? {
+                        api.permission(repo, &self.lander.name, "read")?;
                     }
                 }
                 Ok(())
             }
         }
-    }
-
-    /// The scopes that the stored token `text` of `user` lacks. Only the forge
-    /// knows them. It is asked once the user has its rights in the repositories,
-    /// so that a refusal is the token's. A request for a write has an empty
-    /// body, which no route takes, so nothing changes.
-    pub fn lacks<'a>(&self, sys: &dyn System, user: &'a User, text: &str) -> Result<Vec<&'a str>> {
-        let again = "Remove the file, then run the same command again";
-        let token = token(text)
-            .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
-        let api = Api::of(sys, &self.api, token, self.limits);
-        let scopes: Vec<_> = user.scopes.split(',').collect();
-        let (own, found) = api.call("GET", "/user", None)?;
-        match own {
-            // The forge knows this token no longer.
-            401 => return Ok(scopes),
-            200 => ensure!(
-                found["login"].as_str().is_some_and(|n| same(n, &user.name)),
-                "the file of {} holds another user's token. {again}",
-                user.name
-            ),
-            403 => (),
-            status => bail!("the forge answered {status} to GET /user"),
-        }
-        let mut lacks = Vec::new();
-        for scope in scopes {
-            let status = if scope == "read:user" {
-                own
-            } else {
-                let probe = PROBES.iter().find(|p| p.scope == scope);
-                let probe = probe.with_context(|| format!("no request shows {scope}"))?;
-                let all = if probe.is_write() {
-                    &user.writes
-                } else {
-                    &user.repositories
-                };
-                let repo = all.first().and_then(|r| r.split_once('/'));
-                let (owner, repo) = repo.context("no repository to ask about")?;
-                let body = probe.is_write().then(|| json!({}));
-                let path = probe.path_for(owner, repo);
-                let (status, _) = api.call(probe.method, &path, body.as_ref())?;
-                ensure!(
-                    status == 403 || probe.allowed.contains(&status),
-                    "the forge answered {status} to {}",
-                    probe.line()
-                );
-                status
-            };
-            if status == 403 {
-                lacks.push(scope);
-            }
-        }
-        // A token that may not read users still shows its owner's own right, and to nobody
-        // but an administrator that of another.
-        if own == 403
-            && lacks.is_empty()
-            && let Some(repo) = user.repositories.first()
-        {
-            let path = format!("/repos/{repo}/collaborators/{}/permission", user.name);
-            let (status, _) = api.call("GET", &path, None)?;
-            ensure!(
-                status == 200,
-                "the file of {} holds another user's token. {again}",
-                user.name
-            );
-        }
-        Ok(lacks)
     }
 
     /// A new token of `name`, for the caller's pipe alone.
@@ -1201,22 +1249,7 @@ impl Request {
             .into_iter()
             .find(|u| u.name == name)
             .context("unknown user")?;
-        self.generate(sys, name, label, &user.scopes)
-    }
-
-    fn generate(&self, sys: &dyn System, name: &str, label: &str, scopes: &str) -> Result<String> {
-        let out = sys.run(&self.admin(&[
-            "generate-access-token",
-            "--username",
-            name,
-            "--token-name",
-            label,
-            "--scopes",
-            scopes,
-            "--raw",
-        ])?)?;
-        ensure!(out.ok(), "the forge made no token for {name}");
-        Ok(token(&out.stdout)?.to_owned())
+        self.door.generate(sys, name, label, &user.scopes)
     }
 }
 
@@ -1436,6 +1469,18 @@ mod tests {
         }
     }
 
+    pub(super) fn door(admin_token: PathBuf) -> Door {
+        Door {
+            forge: "/f/bin".into(),
+            config: "/f/app.ini".into(),
+            work: "/f".into(),
+            admin_token,
+            administrator: TEMP.into(),
+            api: "http://f/api/v1/".into(),
+            limits: Limits::default(),
+        }
+    }
+
     fn setup() -> (hgl_ai_kit::testing::hub_process::OwnedDir, Forge, Request) {
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("access").unwrap();
         let admin_token = dir.path().join("admin.token");
@@ -1465,13 +1510,8 @@ mod tests {
         };
         let request = Request {
             step: Step::Check,
-            forge: "/f/bin".into(),
-            config: "/f/app.ini".into(),
-            work: "/f".into(),
-            admin_token,
-            administrator: TEMP.into(),
+            door: door(admin_token),
             wait: 7,
-            api: "http://f/api/v1/".into(),
             main: "main".into(),
             lander: User {
                 writes: vec!["o/one".into()],
@@ -1484,7 +1524,6 @@ mod tests {
             },
             database,
             feed_rows: 100,
-            limits: Limits::default(),
             retires: true,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
@@ -1614,7 +1653,7 @@ mod tests {
             assert!(!said.contains("'pw'"), "{said}");
             done.map(|()| said).map_err(|e| format!("{e:#}"))
         };
-        let file = || std::fs::read_to_string(&r.admin_token).unwrap();
+        let file = || std::fs::read_to_string(&r.door.admin_token).unwrap();
         // With none to remove, the administrator's password is not kept.
         assert_eq!(file(), "hgl-v3-tmp-1\nadmintoken\n");
         assert_eq!(at(Step::Retire).unwrap(), "");
@@ -1649,7 +1688,7 @@ mod tests {
         let said = at(Step::Retire).unwrap();
         assert!(said.contains("takes 2 tokens of v3-worker (hgl-v3-1, hgl-v3-2)"));
         at(Step::Close).unwrap();
-        assert!(!r.admin_token.exists());
+        assert!(!r.door.admin_token.exists());
 
         // An undo removes none, so it keeps no password.
         forge.tokens.borrow_mut().extend(old);
@@ -1727,14 +1766,14 @@ mod tests {
             }
         }
         let (_dir, _forge, mut r) = setup();
-        r.limits = Limits {
+        r.door.limits = Limits {
             call_seconds: 5,
             retry_seconds: 2,
             answer_mib: 1,
             ..Limits::default()
         };
         let slow = Slow(Default::default());
-        let why = Api::of(&slow, "http://f/api/v1", "tok9", r.limits);
+        let why = Api::of(&slow, "http://f/api/v1", "tok9", r.door.limits);
         let why = why.get("/user").unwrap_err().to_string();
         assert!(why.contains("within 5 s (call_seconds)"), "{why}");
         r.answers(&slow).unwrap_err();
@@ -1797,7 +1836,7 @@ mod tests {
         let lacks = |r: &Request, own: u16, issue_: u16, branch_: u16| {
             let says = [("GET /user", own), (issue, issue_), (branch, branch_)];
             let forge = Token(says.into(), "V3-Forge");
-            let said = r.lacks(&forge, &r.adaptor, "tok9\n");
+            let said = r.door.lacks(&forge, &r.adaptor, "tok9\n");
             said.map(|l| l.join(",")).map_err(|e| format!("{e:#}"))
         };
         assert_eq!(lacks(&r, 200, 422, 422).unwrap(), "");
@@ -1811,9 +1850,14 @@ mod tests {
             assert!(why.contains("the forge answered"), "{why}");
         }
         let other = Token([("GET /user", 200)].into(), "v3-lander");
-        let why = r.lacks(&other, &r.adaptor, "tok9").unwrap_err().to_string();
+        let why = r
+            .door
+            .lacks(&other, &r.adaptor, "tok9")
+            .unwrap_err()
+            .to_string();
         assert!(why.contains("another user's token"), "{why}");
         let why = r
+            .door
             .lacks(&other, &r.adaptor, "no token\n")
             .unwrap_err()
             .to_string();
@@ -1828,7 +1872,7 @@ mod tests {
         ];
         let said = Token(reads.into(), "v3-forge");
         assert_eq!(
-            r.lacks(&said, &r.adaptor, "tok9").unwrap(),
+            r.door.lacks(&said, &r.adaptor, "tok9").unwrap(),
             ["read:repository"]
         );
 
@@ -1836,7 +1880,7 @@ mod tests {
         r.worker.scopes = "write:repository".into();
         let owner = "GET /repos/o/one/collaborators/v3-worker/permission";
         let says = [("GET /user", 403), (branch, 422), (owner, 403)];
-        let why = r.lacks(&Token(says.into(), ""), &r.worker, "tok9");
+        let why = r.door.lacks(&Token(says.into(), ""), &r.worker, "tok9");
         let why = why.unwrap_err().to_string();
         assert!(
             why.contains("v3-worker holds another user's token"),
@@ -1849,7 +1893,11 @@ mod tests {
         ] {
             let says = [("GET /user", own), (branch, branch_), (owner, 200)];
             let says = Token(says.into(), "");
-            assert_eq!(r.lacks(&says, &r.worker, "tok9").unwrap(), wants, "{own}");
+            assert_eq!(
+                r.door.lacks(&says, &r.worker, "tok9").unwrap(),
+                wants,
+                "{own}"
+            );
         }
     }
 
@@ -1983,7 +2031,7 @@ mod tests {
             done.map(|()| said).map_err(|e| format!("{e:#}"))
         };
         let admins = || forge.admins.borrow().clone();
-        let file = &r.admin_token;
+        let file = &r.door.admin_token;
         let read = || std::fs::read_to_string(file).unwrap();
         let mode = std::fs::metadata(file).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);
@@ -2084,7 +2132,10 @@ mod tests {
         forge.rule.replace(Value::Null);
         assert!(refused(&r).contains("not protected"));
         let none = Request {
-            admin_token: "/none/admin.token".into(),
+            door: Door {
+                admin_token: "/none/admin.token".into(),
+                ..r.door.clone()
+            },
             ..r.clone()
         };
         assert!(refused(&none).contains("no administrator"));

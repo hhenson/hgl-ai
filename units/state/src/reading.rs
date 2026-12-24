@@ -63,6 +63,7 @@ impl Reading {
         tracing::warn!(%cause, %why, "folds the whole history again");
         let mut now = self.now();
         now.whole = Some(format!("for {cause}: {why}"));
+        now.from.clear();
         now.step = "the index is listed".into();
     }
     pub fn folded(&self) {

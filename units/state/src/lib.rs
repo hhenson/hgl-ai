@@ -1475,9 +1475,16 @@ impl Projector {
     /// handles an event. [`Unit::handle`] then gives what came of it.
     async fn ahead(&self, hub: &dyn Hub, d: &Delivery) {
         let Ok(msg) = &d.message else { return };
-        if !Event::new(msg, String::new()).valid()
-            || Self::follows(self.0.slot.lock().await.as_ref(), msg)
-        {
+        if !Event::new(msg, String::new()).valid() {
+            return;
+        }
+        let ready = match self.0.slot.lock().await.as_ref() {
+            // After another writer it reads again. A hub that does not
+            // answer is for the kit's own try.
+            Some(p) if Self::follows(Some(p), msg) => owns(hub, p.writer).await.unwrap_or(true),
+            _ => false,
+        };
+        if ready {
             return;
         }
         // The kit can have set it aside, and decides on it first.

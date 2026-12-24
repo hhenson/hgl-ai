@@ -134,12 +134,16 @@ pub(super) async fn relink(
     new.points = old.points;
     new.writer = old.writer;
     new.last_excluded = old.last_excluded;
+    // A copy made while a retry was folded has the mark of that delivery.
+    new.retry_after = None;
     let why = new
         .fold_later(hub, &later, Some(msg.place.seq), reading)
         .await?;
     if why.is_some() {
         return Ok(None);
     }
+    // What a full read learned of a retry at its end is in no copy.
+    new.unsettled = old.unsettled.or(new.unsettled);
     // An event whose ID came before is an entry too, but has no place in `ids`.
     new.entries = old.entries + 1;
     new.saved = old.saved;
