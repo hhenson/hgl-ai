@@ -2,8 +2,8 @@
 //!
 //! On macOS `/bin/ps` is setuid root, and the kernel refuses to exec a setuid binary from
 //! any sandboxed process, so `ps` fails inside a Seatbelt profile (hgl-ai#407). libproc
-//! works there and lists what the profile lets the caller see. Other systems get an
-//! empty table.
+//! works there and lists what the profile lets the caller see. Other systems have no
+//! process list.
 //!
 //! [`Process`] is a handle bound to one process, not to its pid: a pidfd on Linux, the
 //! pid version and unique id on macOS (signals go through an audit token). What it reads and the signals it sends
@@ -28,9 +28,46 @@ pub struct Proc {
     pub rss: u64,
 }
 
-/// Every process visible to this one.
-pub fn list() -> Vec<Proc> {
-    imp::pids().into_iter().filter_map(imp::get).collect()
+/// Every process visible to this one. An error proves nothing about any process: neither
+/// that one is gone nor that one is there.
+pub fn list() -> io::Result<Vec<Proc>> {
+    Ok(imp::pids()?.into_iter().filter_map(imp::get).collect())
+}
+
+/// Bound on the macOS pid list: far above `kern.maxproc`.
+#[cfg(any(target_os = "macos", test))]
+const MAX_PIDS: usize = 1 << 20;
+
+/// The pids that `call` lists, as `proc_listallpids` does: it fills the buffer and returns
+/// how many it wrote, or for an empty buffer how many there are. The caller itself is
+/// always there, so 0 is a failure too: libproc returns it when the kernel refuses.
+#[cfg(any(target_os = "macos", test))]
+fn read_pids(mut call: impl FnMut(&mut [libc::pid_t]) -> libc::c_int) -> io::Result<Vec<u32>> {
+    let mut count = |buf: &mut [libc::pid_t]| match usize::try_from(call(buf)) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => {
+            let e = io::Error::last_os_error();
+            Err(io::Error::other(format!("cannot list processes: {e}")))
+        }
+    };
+    // Room for processes started between the two calls; a full buffer is retried.
+    let mut cap = (count(&mut [])? + 64).min(MAX_PIDS);
+    loop {
+        let mut buf = vec![0; cap];
+        let got = count(&mut buf)?;
+        if got < cap {
+            buf.truncate(got);
+            return Ok(buf
+                .into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .collect());
+        }
+        if cap == MAX_PIDS {
+            return Err(io::Error::other("cannot list processes: too many"));
+        }
+        cap = (cap * 2).min(MAX_PIDS);
+    }
 }
 
 /// One process, if it exists and is visible here (a zombie included). Every field comes
@@ -149,13 +186,17 @@ mod imp {
     /// Bound on `/proc/<pid>/cmdline`.
     const ARGS_READ: u64 = 1 << 20;
 
-    pub fn pids() -> Vec<u32> {
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        dir.flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse().ok())
-            .collect()
+    pub fn pids() -> io::Result<Vec<u32>> {
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            pids.extend(
+                entry?
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok()),
+            );
+        }
+        Ok(pids)
     }
 
     pub fn get(pid: u32) -> Option<Proc> {
@@ -266,42 +307,26 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{Identity, Proc};
-    use std::ffi::{OsStr, OsString, c_int, c_void};
+    use std::ffi::{OsStr, OsString, c_int};
     use std::io;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::PathBuf;
 
-    /// Bound on the pid list: far above `kern.maxproc`.
-    const MAX_PIDS: usize = 1 << 20;
     /// Bound on a process's argument area (`kern.argmax` is 1 MiB).
     const MAX_ARGS: usize = 4 << 20;
 
-    pub fn pids() -> Vec<u32> {
-        // SAFETY: a null buffer asks for the count only.
-        let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        let Ok(n) = usize::try_from(n) else {
-            return Vec::new();
-        };
-        // Room for processes started between the two calls; a full buffer is retried.
-        let mut cap = (n + 64).min(MAX_PIDS);
-        loop {
-            let mut buf = vec![0 as libc::pid_t; cap];
-            let bytes = c_int::try_from(cap * size_of::<libc::pid_t>()).unwrap_or(c_int::MAX);
-            // SAFETY: buf holds `bytes` bytes; the call writes at most that many.
-            let got = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast::<c_void>(), bytes) };
-            let Ok(got) = usize::try_from(got) else {
-                return Vec::new();
+    pub fn pids() -> io::Result<Vec<u32>> {
+        super::read_pids(|buf| {
+            let bytes = c_int::try_from(size_of_val(buf)).unwrap_or(c_int::MAX);
+            let at = if buf.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                buf.as_mut_ptr().cast()
             };
-            if got < cap || cap == MAX_PIDS {
-                buf.truncate(got.min(cap));
-                return buf
-                    .into_iter()
-                    .filter_map(|p| u32::try_from(p).ok())
-                    .filter(|p| *p > 0)
-                    .collect();
-            }
-            cap = (cap * 2).min(MAX_PIDS);
-        }
+            // SAFETY: buf holds `bytes` bytes and the call writes at most that many; a
+            // null buffer asks for the count only.
+            unsafe { libc::proc_listallpids(at, bytes) }
+        })
     }
 
     pub fn get(pid: u32) -> Option<Proc> {
@@ -538,8 +563,8 @@ mod imp {
     fn none() -> io::Error {
         io::Error::from(io::ErrorKind::Unsupported)
     }
-    pub fn pids() -> Vec<u32> {
-        Vec::new()
+    pub fn pids() -> io::Result<Vec<u32>> {
+        Err(none())
     }
     pub fn get(_pid: u32) -> Option<Proc> {
         None
@@ -564,6 +589,49 @@ mod imp {
         pub fn signal(&self, _sig: libc::c_int) -> io::Result<()> {
             Err(none())
         }
+    }
+}
+
+#[cfg(test)]
+mod pid_list {
+    use super::*;
+
+    /// [`read_pids`] over scripted answers: the return value, and the pids written. The
+    /// sizes of the buffers it offered come with the result.
+    fn read(script: &[(libc::c_int, &[libc::pid_t])]) -> (io::Result<Vec<u32>>, Vec<usize>) {
+        let mut sizes = Vec::new();
+        let list = read_pids(|buf| {
+            let (n, pids) = script[sizes.len()];
+            sizes.push(buf.len());
+            buf[..pids.len()].copy_from_slice(pids);
+            n
+        });
+        (list, sizes)
+    }
+
+    #[test]
+    fn a_failure_of_either_call_is_an_error() {
+        for failed in [-1, 0] {
+            assert!(read(&[(failed, &[])]).0.is_err());
+            let (list, sizes) = read(&[(2, &[]), (failed, &[])]);
+            assert!(list.is_err());
+            assert_eq!(sizes, [0, 66]);
+        }
+    }
+
+    #[test]
+    fn a_list_holds_the_live_pids_and_not_the_absent() {
+        let (list, _) = read(&[(3, &[]), (3, &[0, 41, 42])]);
+        assert_eq!(list.unwrap(), [41, 42]);
+    }
+
+    #[test]
+    fn a_full_buffer_is_read_again_and_never_passes_for_a_whole_list() {
+        let (list, sizes) = read(&[(1, &[]), (65, &[]), (1, &[42])]);
+        assert_eq!(list.unwrap(), [42]);
+        assert_eq!(sizes, [0, 65, 130]);
+        let full = libc::c_int::try_from(MAX_PIDS).unwrap();
+        assert!(read(&[(full, &[]), (full, &[])]).0.is_err());
     }
 }
 
@@ -637,7 +705,7 @@ mod integration {
     fn this_process_and_its_parent_are_listed() {
         let me = std::process::id();
         let ppid = std::os::unix::process::parent_id();
-        let all = list();
+        let all = list().unwrap();
         let mine = all.iter().find(|p| p.pid == me).expect("listed");
         assert_eq!(mine.ppid, ppid);
         // SAFETY: getpgrp has no preconditions.
@@ -713,7 +781,7 @@ mod integration {
         let pid = child.id();
         let p = get(pid).expect("the child is visible");
         assert_eq!((p.ppid, p.pgid, p.zombie), (std::process::id(), pid, false));
-        assert!(list().iter().any(|q| q.pid == pid));
+        assert!(list().unwrap().iter().any(|q| q.pid == pid));
         exit_unreaped(pid);
         let z = get(pid).expect("a zombie is listed");
         assert!(z.zombie && z.rss == 0, "{z:?}");
