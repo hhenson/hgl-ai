@@ -24,7 +24,7 @@ use hgl_ai_release::{
     prepare::{Preparer, Started},
     revoked::Rules,
     run, schema,
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
+    sources::{Answered, Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged, wrong_by},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -55,6 +55,10 @@ struct Repo {
     own_at: Option<Time>,
     /// Why a sync of this repository fails, while it does.
     down: Option<String>,
+    /// What is wrong with GitHub's `main`: the cause and what it names.
+    wrong: Option<(&'static str, Option<String>)>,
+    /// The status by which GitHub refuses a push.
+    refuses: Option<u16>,
 }
 
 #[derive(Default)]
@@ -217,6 +221,17 @@ impl World {
         state.repos.get_mut(repo).unwrap().down = why.map(str::to_owned);
     }
 
+    /// Something is wrong with GitHub's `main`, or no longer.
+    pub fn wrong(&self, repo: &str, cause: Option<(&'static str, Option<&str>)>) {
+        let cause = cause.map(|(cause, of)| (cause, of.map(str::to_owned)));
+        self.lock().repos.get_mut(repo).unwrap().wrong = cause;
+    }
+
+    /// GitHub refuses each push, or no longer.
+    pub fn refuses(&self, repo: &str, status: Option<u16>) {
+        self.lock().repos.get_mut(repo).unwrap().refuses = status;
+    }
+
     /// What was synced since the last time.
     pub fn synced(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().synced)
@@ -338,6 +353,9 @@ impl Github for World {
         self.of(repo, |r| r.pushed.contains(commit))
     }
     async fn is_synced(&self, repo: &str, main: &str) -> anyhow::Result<bool> {
+        if let Some((cause, of)) = self.of(repo, |r| r.wrong.clone())? {
+            return Err(wrong_by(cause, of.as_deref(), "GitHub's main is wrong"));
+        }
         self.on_main(repo, main).await
     }
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
@@ -347,6 +365,10 @@ impl Github for World {
         if let Some(commit) = of.own.clone() {
             let at = of.own_at.unwrap_or(Time::UNIX_EPOCH);
             return Err(Foreign { commit, at }.into());
+        }
+        if let Some(status) = of.refuses {
+            let why = format!("GitHub answered {status}");
+            return Err(Answered { status, why }.into());
         }
         let line = of.line.iter().map(|c| c.landing.commit.clone());
         of.pushed.extend(line);
@@ -699,6 +721,30 @@ impl Bench {
         let doc = run::of(&self.unit(), repo).await.unwrap().unwrap();
         doc.run.unwrap();
         doc.value
+    }
+
+    /// Each alert that is on the hub, in its order: its id, its repository and its body.
+    pub fn alerts(&self) -> Vec<(String, String, Value)> {
+        let stored = self.bus.stored().into_iter();
+        let stored = stored.filter(|m| m.subject == "evt.release.stopped");
+        let alerts = stored.map(|m| {
+            let m = m.decode().unwrap();
+            let body = m.body;
+            assert!(schema::accepts("evt.release.stopped.v1", &body), "{body}");
+            (m.env.id, m.env.about.unwrap().repo.unwrap(), body)
+        });
+        alerts.collect()
+    }
+
+    /// The cause of each, and what it names.
+    pub fn causes(&self) -> Vec<String> {
+        let alerts = self.alerts().into_iter();
+        let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let cause =
+            |(_, _, body): (_, _, Value)| format!("{} {}", word(&body["cause"]), word(&body["of"]));
+        alerts
+            .map(|alert| cause(alert).trim_end().to_owned())
+            .collect()
     }
 
     /// Change the run's document, as a later piece of the unit or another version would.

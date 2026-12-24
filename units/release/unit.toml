@@ -1,7 +1,7 @@
 name = "release"
 job = "Keeps the public face on GitHub: a release goes out, and what the public opens there comes in."
 platforms = ["linux-x86_64", "linux-arm64"]
-provides = ["file.release.release.v1", "doc.release.run.v1"]
+provides = ["file.release.release.v1", "doc.release.run.v1", "evt.release.stopped.v1"]
 consumes = [
   "evt.scheduler.tick.v1", "evt.lander.landed.v1", "evt.release.published.v1",
   "evt.roles.receipt.v2", "evt.forge.issue.v1",

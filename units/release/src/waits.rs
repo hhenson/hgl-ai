@@ -61,6 +61,9 @@ pub struct Cause {
     /// landings came before that is not known.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopened: bool,
+    /// Nothing that an agent does brings it, so the operator is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -90,19 +93,24 @@ pub enum How {
     Settled,
 }
 
-/// What only a person can put right, such as a setting.
+/// What no issue asks for, such as a setting that only a person can put right.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Note {
     pub step: String,
     pub reason: String,
+    /// What a person has to put right: the cause and what it names, as `evt.release.stopped`
+    /// has them. `None`: it goes by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<(String, String)>,
 }
 
 impl Waits {
-    /// Take up another cut. The issues that are open stay asked for.
+    /// Take up another cut. The issues that are open stay asked for, and what a person has to
+    /// put right stays until a look finds it gone.
     pub fn take_up(&mut self, cut: &str, now: &str) {
         if self.cut != cut {
             (self.cut, self.since) = (cut.into(), now.into());
-            self.notes.clear();
+            self.notes.retain(|note| note.stop.is_some());
         }
     }
 }

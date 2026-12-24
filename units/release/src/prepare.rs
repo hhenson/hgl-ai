@@ -17,7 +17,7 @@ use chrono::Duration;
 use hgl_ai_kit::{
     Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp, whole_second_up},
-    hub::Revision,
+    hub::{Revision, new_id},
     way::Check,
 };
 use serde_json::{Value, json};
@@ -27,13 +27,16 @@ use crate::{
     cut,
     figures::{Figures, Live},
     issue::{self, Issue},
-    list::{Entry, List, Next, Prepare},
+    list::{Entry, List, Names, Next, Prepare},
     proof::Records,
     redact::line,
     reviews,
     revoked::{Revoked, Rules},
-    run::{self, Run, State, StepState},
+    run::{self, Need, Run, State, StepState},
     sources::{Forge, Github, Wrong, wrong},
+    status::{self, Alert},
+    stops::{self, Of, Stop, When},
+    sync::Syncer,
     waits,
 };
 
@@ -72,6 +75,8 @@ pub struct Preparer {
     forge: Arc<dyn Forge>,
     github: Arc<dyn Github>,
     rules: Rules,
+    /// The sync beside it, which brings what a run needs on GitHub.
+    syncer: Option<Arc<Syncer>>,
     /// One thing at a time: a run is read, taken on and written by one.
     busy: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -96,11 +101,18 @@ impl Preparer {
             forge,
             github,
             rules,
+            syncer: None,
             busy: tokio::sync::Mutex::default(),
             wake: Notify::new(),
             records: Records::default(),
             trouble: Mutex::default(),
         }
+    }
+
+    /// Go on beside this sync.
+    pub fn beside(self, syncer: Arc<Syncer>) -> Self {
+        let syncer = Some(syncer);
+        Self { syncer, ..self }
     }
 
     fn now(&self) -> Time {
@@ -376,9 +388,17 @@ impl Preparer {
             return None;
         }
         let again = || Some(self.now() + figures.retry_every);
+        let began = self.now();
         let went = match self.go_on(r, &figures).await {
             Ok(next) => match self.say(&r.repo, &figures).await {
                 Ok(again) => Ok([next, again].into_iter().flatten().min()),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        let went = match went {
+            Ok(next) => match self.tell(&r.repo, began, &figures).await {
+                Ok(due) => Ok([next, due].into_iter().flatten().min()),
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
@@ -439,6 +459,96 @@ impl Preparer {
                 }
                 Err(e) if e.is::<HubError>() => return Err(e),
                 Err(e) => return self.failed(&mut held, step, &e, figures).await,
+            }
+        }
+    }
+
+    /// Tell the operator of each stop of the run, once. `began`: when this look at it did.
+    /// When the next one is to be told of.
+    async fn tell(&self, repo: &str, began: Time, figures: &Figures) -> Result<Option<Time>> {
+        let hub = self.hub.as_ref();
+        let Ok(Some(run)) = self.run(repo).await else {
+            return Ok(None);
+        };
+        let waits = match waits_of(hub, &run).await {
+            Ok(waits) => waits,
+            Err(e) if e.is::<HubError>() => return Err(e),
+            // What stands is not known, so nothing begins or ends.
+            Err(_) => return Ok(None),
+        };
+        let mut met = Vec::new();
+        for stall in status::stalls(&run, &waits, &self.list) {
+            let Some(alert) = stall.alert else { continue };
+            // What else a run waits for is not looked at once it has stopped.
+            let now = match run.stop.is_some() {
+                true => When::Held,
+                false => When::Now,
+            };
+            let later = match now {
+                When::Now => When::After(figures.stop_wait),
+                now => now,
+            };
+            let (mut id, mut at) = (None, None);
+            let (cause, of, when) = match alert {
+                Alert::Stopped { id: own, at: since } => {
+                    (id, at) = (own, Some(since));
+                    ("stopped".to_owned(), None, When::Now)
+                }
+                Alert::NotRun(of) => ("not_run".to_owned(), Some(of), now),
+                Alert::NoReceipt(commit) => ("no_receipt".to_owned(), Some(commit), now),
+                Alert::Other(cause, of) => (cause, Some(of), later),
+                Alert::Need(need) => {
+                    let when = match self.brings(&run, &need, began, figures).await? {
+                        true => When::Held,
+                        false => later,
+                    };
+                    let of = format!("{} {}", need.repo, need.value);
+                    ("need".to_owned(), Some(of), when)
+                }
+            };
+            met.push(Stop {
+                cause,
+                of,
+                step: Some(stall.step),
+                reason: line(&stall.reason),
+                command: stall.command,
+                id,
+                at,
+                when,
+            });
+        }
+        let of = Of {
+            repo,
+            run: Some(stops::Run {
+                id: &run.id,
+                version: run.version.as_deref(),
+            }),
+        };
+        // The documents say what the last look found, so what is not there is gone.
+        stops::tell(hub, &of, &met, |_, _| true).await
+    }
+
+    /// Whether what the run needs comes without a person: by a run of the other repository, or
+    /// by its sync. Each tells of its own stop.
+    async fn brings(&self, run: &Run, need: &Need, began: Time, figures: &Figures) -> Result<bool> {
+        match need.names {
+            Names::Release => {
+                let other = run::of(self.hub.as_ref(), &need.repo).await?;
+                let other = other.and_then(|doc| doc.run.ok());
+                // One that is out has its tag on the forge soon.
+                Ok(figures.serves(&need.repo)
+                    && other.is_some_and(|other| {
+                        let goes = !other.state.over() || other.state == State::Published;
+                        goes && other.version.is_none_or(|v| v == need.value)
+                    }))
+            }
+            Names::Commit => {
+                let since = run
+                    .step("needs")
+                    .and_then(|s| parse_stamp(s.at.as_deref()?));
+                let syncer = self.syncer.as_ref();
+                Ok(self.list.to_github(&need.repo)
+                    && syncer.is_some_and(|s| s.brings(&need.repo, since.unwrap_or(began), began)))
             }
         }
     }
@@ -627,7 +737,7 @@ impl Preparer {
             json!({ "state": "stopped", "at": at, "tries": tries }),
         );
         held.value["stop"] = json!({
-            "step": name, "reason": reason, "at": at,
+            "id": new_id(), "step": name, "reason": reason, "at": at,
             "command": format!("hgl-ai release {command} {repo}"),
         });
         self.save(held).await?;

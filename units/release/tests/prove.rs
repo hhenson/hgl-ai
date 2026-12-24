@@ -566,6 +566,128 @@ async fn without_its_settings_nothing_is_asked_for() {
     }
 }
 
+// --- What the operator is told of -----------------------------------------------------------
+
+/// One alert for each platform, and another once a fresh attempt was not run either. A build
+/// that failed has an issue, and none.
+#[tokio::test]
+async fn a_proof_that_was_not_run_is_told_once_for_each_attempt() {
+    let case = Case::new().await;
+    let run = case.prepare().await;
+    let not_run = async |id: &str| {
+        let gone = |b: &mut Value| {
+            b["status"] = json!("not-run");
+            b["reason"] = json!("no builder has room");
+        };
+        case.fleet.built(id, gone).await;
+    };
+    let linux = build(&run, "linux-x86_64");
+    let macos = build(&run, "macos-arm64");
+    not_run(&linux).await;
+    not_run(&macos).await;
+    for _ in 0..3 {
+        case.look().await;
+    }
+    let mut both = [format!("not_run {linux}"), format!("not_run {macos}")];
+    both.sort();
+    let mut told = case.bench.causes();
+    told.sort();
+    assert_eq!(told, both);
+    let alerts = case.bench.alerts();
+    let of_linux = alerts.iter().find(|a| a.2["of"] == linux.as_str()).unwrap();
+    assert_eq!(of_linux.1, "hgraph");
+    let body = &of_linux.2;
+    assert_eq!(body["command"], format!("hgl-ai build again {linux}"));
+    assert_eq!(
+        [&body["what"], &body["run"], &body["step"], &body["version"]],
+        ["run", "ask-1", "proof", "0.9.42"]
+    );
+
+    case.bench.clock.advance(Duration::minutes(1));
+    let again = case.fleet.again(&case.bench, &linux).await;
+    case.look().await;
+    assert_eq!(case.bench.alerts().len(), 2);
+    not_run(&again).await;
+    case.look().await;
+    case.look().await;
+    assert_eq!(case.bench.causes()[2..], [format!("not_run {again}")]);
+    fails(&case, &again).await;
+    case.look().await;
+    assert_eq!((case.bench.alerts().len(), case.filed().len()), (3, 1));
+}
+
+#[tokio::test]
+async fn a_landing_that_no_receipt_can_name_is_told_once() {
+    let case = Case::new().await;
+    let commit = case.bench.world.land("hgraph", "By hand", &[]);
+    case.prepare().await;
+    case.unheard().await;
+    // Its issue asks an agent only to say what the change is.
+    case.close(800).await;
+    case.look().await;
+    assert_eq!(case.bench.causes(), [format!("no_receipt {commit}")]);
+    let body = &case.bench.alerts()[0].2;
+    let command = body["command"].as_str().unwrap();
+    assert!(command.contains("override publish hgraph"), "{body}");
+    // One that an agent can review is none.
+    let case = unreviewed().await;
+    case.look().await;
+    assert_eq!(case.reviews().len(), 1);
+    assert!(case.bench.alerts().is_empty());
+}
+
+/// What may go by itself is told of after `stop_wait`, and once it was gone, anew. A look that
+/// does not come so far does not find it gone.
+#[tokio::test]
+async fn a_label_that_stays_missing_is_told_once() {
+    let case = Case::new().await;
+    let missing = |labels: &[&str]| {
+        let labels = labels.iter().map(|l| (*l).to_owned()).collect();
+        case.bench.board.lock().unwrap().no_label = labels;
+    };
+    missing(&["release-blocker"]);
+    case.prepare().await;
+    assert!(case.bench.alerts().is_empty());
+    // Gone before its time.
+    missing(&[]);
+    case.look().await;
+    case.bench.clock.advance(Duration::minutes(15));
+    case.look().await;
+    assert!(case.bench.alerts().is_empty());
+
+    missing(&["release-blocker"]);
+    let began = utc_stamp(case.bench.now());
+    let next = case.bench.preparer().advance_all().await;
+    assert_eq!(next, case.bench.now() + Duration::minutes(15));
+    case.bench.clock.set(next);
+    case.look().await;
+    let told = ["setting release-blocker"];
+    assert_eq!(case.bench.causes(), told);
+    let body = &case.bench.alerts()[0].2;
+    assert_eq!(
+        (&body["at"], &body["command"]),
+        (&json!(began), &Value::Null)
+    );
+    // Without `gate` no look comes to the blockers; and with a new cut each starts again.
+    case.bench.settings("stop_wait = \"1m\"");
+    case.look().await;
+    case.bench.clock.advance(Duration::minutes(1));
+    case.look().await;
+    let both = ["setting release-blocker", "setting gate.hgraph"];
+    assert_eq!(case.bench.causes(), both);
+    case.bench.settings(SETTINGS);
+    case.look().await;
+    assert_eq!(case.bench.causes(), both);
+    // There, and missing again.
+    missing(&[]);
+    case.look().await;
+    missing(&["release-blocker"]);
+    case.look().await;
+    case.bench.clock.advance(Duration::minutes(15));
+    case.look().await;
+    assert_eq!(case.bench.causes()[2..], told);
+}
+
 // --- The commit status -------------------------------------------------------------------
 
 #[tokio::test]

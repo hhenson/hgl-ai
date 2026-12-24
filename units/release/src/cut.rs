@@ -11,7 +11,7 @@ use crate::{
     list::{Cut, Entry, How, List, Names, Scheme, Source},
     redact::line,
     run::{Change, Need, Run, Since},
-    sources::{Forge, Github, Landing, Seen, Tagged, wrong},
+    sources::{Forge, Github, Landing, Seen, Tagged, wrong, wrong_by},
 };
 
 /// The last release: the highest tag on GitHub that was not abandoned.
@@ -417,10 +417,9 @@ pub async fn pins(
     let mut pins = Vec::new();
     for pin in forge.pins(repo, commit).await? {
         let url = pin.url.as_deref().ok_or_else(|| {
-            wrong(format!(
-                "the submodule {} at {commit} has no URL in .gitmodules",
-                line(&pin.path)
-            ))
+            let path = line(&pin.path);
+            let why = format!("the submodule {path} at {commit} has no URL in .gitmodules");
+            wrong_by("submodule", Some(&path), why)
         })?;
         let name = url.trim_end_matches('/').rsplit(['/', ':']).next();
         let name = name.unwrap_or_default();

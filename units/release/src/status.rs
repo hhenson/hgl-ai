@@ -18,7 +18,7 @@ use crate::{
     list::{List, Names},
     prepare::waits_of,
     redact::line,
-    run::{self, Doc, ProofState, Run, State, StepState},
+    run::{self, Doc, Need, ProofState, Run, State, StepState},
     sync::CHECK,
     waits::Waits,
 };
@@ -31,6 +31,26 @@ pub struct Stall {
     /// Absent: a person has to put something right first, and `reason` says what.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Where neither the unit nor an agent mends it.
+    #[serde(skip)]
+    pub alert: Option<Alert>,
+}
+
+/// What `evt.release.stopped` knows a stop by (hgl-ai#4564).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Alert {
+    /// The run's own `stop`, with its id and time.
+    Stopped {
+        id: Option<String>,
+        at: String,
+    },
+    /// The id of the build or the test run.
+    NotRun(String),
+    Need(Need),
+    /// The commit of the landing.
+    NoReceipt(String),
+    /// Another cause, and what it names. It may go by itself.
+    Other(String, String),
 }
 
 impl Stall {
@@ -39,7 +59,12 @@ impl Stall {
             step: step.into(),
             reason: reason.into(),
             command,
+            alert: None,
         }
+    }
+
+    fn alert(self, alert: Option<Alert>) -> Self {
+        Self { alert, ..self }
     }
 }
 
@@ -51,7 +76,9 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
     }
     let mut out = Vec::new();
     if let Some(stop) = &run.stop {
-        out.push(Stall::new(&stop.step, &stop.reason, stop.command.clone()));
+        let (id, at) = (stop.id.clone(), stop.at.clone());
+        let stall = Stall::new(&stop.step, &stop.reason, stop.command.clone());
+        out.push(stall.alert(Some(Alert::Stopped { id, at })));
     }
     if let Some(issue) = run.issue
         && !run.done("version")
@@ -81,13 +108,14 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                     list.to_github(repo),
                 ),
             };
-            if listed {
+            let stall = if listed {
                 let command = format!("hgl-ai release {verb} {repo}");
                 Stall::new("needs", what, Some(command))
             } else {
                 let what = format!("{what} The release list does not send {repo} to GitHub.");
                 Stall::new("needs", what, None)
-            }
+            };
+            stall.alert(Some(Alert::Need(need.clone())))
         }));
     }
     if run.state != State::Preparing {
@@ -134,7 +162,10 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                     },
                 ),
             };
-            Some(Stall::new("proof", reason, command))
+            let not_run = proof.state == ProofState::NotRun && proof.status.is_none();
+            let id = proof.run.as_ref().or(proof.build.as_ref());
+            let alert = id.filter(|_| not_run).cloned().map(Alert::NotRun);
+            Some(Stall::new("proof", reason, command).alert(alert))
         }));
     }
     for step in ["reviews", "blockers"] {
@@ -158,7 +189,9 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
                 "{}.{issue}{stands} The command asks the owner without it.",
                 cause.what
             );
-            out.push(Stall::new(step, what, publish.clone()));
+            let landing = cause.key.strip_prefix("review:").filter(|_| cause.never);
+            let alert = landing.map(|commit| Alert::NoReceipt(commit.into()));
+            out.push(Stall::new(step, what, publish.clone()).alert(alert));
         }
         if let Some(first) = unnamed.first() {
             let more = match unnamed.len() - 1 {
@@ -174,7 +207,11 @@ pub fn stalls(run: &Run, waits: &Waits, list: &List) -> Vec<Stall> {
         }
     }
     let notes = waits.notes.iter();
-    out.extend(notes.map(|note| Stall::new(&note.step, &note.reason, None)));
+    out.extend(notes.map(|note| {
+        let alert = note.stop.clone();
+        let alert = alert.map(|(cause, of)| Alert::Other(cause, of));
+        Stall::new(&note.step, &note.reason, None).alert(alert)
+    }));
     out
 }
 

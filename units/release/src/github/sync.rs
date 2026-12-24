@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use super::{Client, Session, Step};
-use crate::sources::{Extra, Foreign, wrong};
+use crate::sources::{Extra, Foreign, wrong_by};
 
 /// The first commit of GitHub's `main` that is not an earlier sync commit. `extra` is all
 /// that the forge's `main` lacks, the oldest first. A sync commit has the tree of its second
@@ -36,10 +36,11 @@ impl Session<'_> {
         let main = self.at("heads/main").await?;
         // One that is not there is not made: its repository was not set up for this.
         main.ok_or_else(|| {
-            wrong(format!(
+            let why = format!(
                 "GitHub's {} has no main, and the unit makes none",
                 self.repo
-            ))
+            );
+            wrong_by("no_main", None, why)
         })
     }
 
@@ -66,9 +67,8 @@ impl Session<'_> {
                 "{why}: it brings in {second}, which follows that, so the forge is looked at again"
             );
         }
-        Err(wrong(format!(
-            "{why}: a sync went wrong, or somebody pushed there"
-        )))
+        let why = format!("{why}: a sync went wrong, or somebody pushed there");
+        Err(wrong_by("other_tree", Some(at), why))
     }
 }
 

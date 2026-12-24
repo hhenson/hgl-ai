@@ -8,19 +8,46 @@ use hgl_ai_kit::{Time, way::Check};
 /// Something that trying again does not mend, such as a file at the cut that names
 /// nothing. Any other error of a read is tried again.
 #[derive(Debug)]
-pub struct Wrong(pub String);
+pub struct Wrong {
+    why: String,
+    /// The cause by which `evt.release.stopped` tells it from others, and what that names.
+    pub cause: Option<(&'static str, Option<String>)>,
+}
 
 impl std::fmt::Display for Wrong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
 impl std::error::Error for Wrong {}
 
 pub fn wrong(why: impl Into<String>) -> anyhow::Error {
-    Wrong(why.into()).into()
+    let why = why.into();
+    Wrong { why, cause: None }.into()
 }
+
+/// One that a sync can stop at.
+pub fn wrong_by(cause: &'static str, of: Option<&str>, why: impl Into<String>) -> anyhow::Error {
+    let cause = Some((cause, of.map(str::to_owned)));
+    let why = why.into();
+    Wrong { why, cause }.into()
+}
+
+/// An answer that is no success, with its HTTP status.
+#[derive(Debug)]
+pub struct Answered {
+    pub status: u16,
+    pub why: String,
+}
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Answered {}
 
 /// The forge's repository as it is now.
 #[derive(Clone, Debug, PartialEq, Eq)]
