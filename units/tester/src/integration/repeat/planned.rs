@@ -231,7 +231,8 @@ async fn a_restart_and_a_retry_follow_the_same_plan() {
 /// hgl-ai#3685: the steps follow the read that comes with the artifacts, not the first one.
 #[tokio::test]
 async fn a_record_that_changes_after_the_first_read_is_not_run() {
-    let changes: [(&str, fn(&mut Value)); 3] = [
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 3] = [
         ("build leaves out other steps", |doc| {
             doc["test_plan"][1] = json!({"name":"docs","trigger_skip":"main-only"});
         }),
