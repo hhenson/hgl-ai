@@ -20,6 +20,7 @@ use hgl_ai_kit::{
 use hgl_ai_release::{
     List,
     figures::Live,
+    installed::Installed,
     prepare::{Preparer, Started},
     run,
     sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged},
@@ -49,6 +50,8 @@ struct Repo {
     own: Option<String>,
     /// Where GitHub's `main` is, of what changes there first.
     first: Option<String>,
+    /// When that commit was made. `None`: long ago.
+    own_at: Option<Time>,
     /// Why a sync of this repository fails, while it does.
     down: Option<String>,
 }
@@ -163,6 +166,11 @@ impl World {
         let mut state = self.lock();
         let repo = state.repos.get_mut(repo).unwrap();
         repo.own = commit.map(str::to_owned);
+    }
+
+    /// The time of that commit.
+    pub fn own_at(&self, repo: &str, at: Time) {
+        self.lock().repos.get_mut(repo).unwrap().own_at = Some(at);
     }
 
     /// GitHub's `main` of what changes there first is at a new commit.
@@ -297,12 +305,15 @@ impl Github for World {
     async fn on_main(&self, repo: &str, commit: &str) -> anyhow::Result<bool> {
         self.of(repo, |r| r.pushed.contains(commit))
     }
+    async fn is_synced(&self, repo: &str, main: &str) -> anyhow::Result<bool> {
+        self.on_main(repo, main).await
+    }
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
         self.up(repo)?;
         let mut state = self.lock();
         let of = state.repos.get_mut(repo).unwrap();
         if let Some(commit) = of.own.clone() {
-            let at = Time::UNIX_EPOCH;
+            let at = of.own_at.unwrap_or(Time::UNIX_EPOCH);
             return Err(Foreign { commit, at }.into());
         }
         let line = of.line.iter().map(|c| c.landing.commit.clone());
@@ -473,6 +484,10 @@ impl Bench {
             Arc::new(self.world.clone()),
             Arc::new(self.world.clone()),
         )
+    }
+
+    pub fn installed(&self) -> Installed {
+        Installed::new(Some(self.file()))
     }
 
     /// `[release.sync]` alone, with these repositories and `more`.

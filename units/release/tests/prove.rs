@@ -1081,7 +1081,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     let run = case.prepare().await;
     let bench = &case.bench;
     let hub = std::sync::Arc::new(bench.unit());
-    let mut running = service::start(hub, bench.preparer(), bench.syncer())
+    let mut running = service::start(hub, bench.preparer(), bench.syncer(), bench.installed())
         .await
         .unwrap();
     let publish = async |who: &str, id: &str, mut whole: Value| {

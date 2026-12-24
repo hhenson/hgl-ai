@@ -353,7 +353,7 @@ impl Client {
             .await?;
         let what = format!("a token for {word} on {repo}");
         ensure!(reply.status == 201, "{}", said(&reply, figures, &what));
-        app::token(&reply.body, owner, repo, rights, self.now())
+        app::token(figures, &reply.body, owner, repo, rights, self.now())
     }
 
     /// A request with the App's own statement. Its answers are read by their status, and
@@ -434,6 +434,11 @@ fn address(base: &str, path: &[&str], query: &[(&str, &str)]) -> Result<String> 
     Ok(url.into())
 }
 
+/// GitHub's own words, for one line and of a limited length.
+fn shown(words: &str, figures: &Public) -> String {
+    line(words).chars().take(figures.max_message).collect()
+}
+
 /// GitHub's refusal in one line, with its own words where it gave some.
 fn said(reply: &Reply, figures: &Public, what: &str) -> String {
     if reply.status == 429 || (reply.status == 403 && reply.spent) {
@@ -441,8 +446,7 @@ fn said(reply: &Reply, figures: &Public, what: &str) -> String {
     }
     let body: Option<Value> = serde_json::from_str(&reply.body).ok();
     let words = body.as_ref().and_then(|b| b["message"].as_str());
-    let words = line(words.unwrap_or_default());
-    let words: String = words.chars().take(figures.max_message).collect();
+    let words = shown(words.unwrap_or_default(), figures);
     let colon = if words.is_empty() { "" } else { ": " };
     format!("GitHub answered {} to {what}{colon}{words}", reply.status)
 }
@@ -601,7 +605,7 @@ impl Session<'_> {
             "GitHub answered with another ref"
         );
         // A tag of a tag is unheard of, but allowed.
-        for _ in 0..8 {
+        for _ in 0..self.figures.max_tag_depth {
             let object = &held["object"];
             let sha = object["sha"].as_str().filter(|sha| is_head(sha));
             let sha = sha
@@ -643,6 +647,12 @@ impl Session<'_> {
             return Ok(Put::Made);
         }
         pushed.with_context(|| format!("GitHub did not take {name} [step {}]", self.grant.word))?;
+        // Git says that it is done, and GitHub's API can be behind: a later try sees it.
+        ensure!(
+            held.is_some(),
+            "GitHub took {name} of {} and does not show it yet",
+            self.repo
+        );
         self.holds(name, held.as_deref(), Some(commit))?;
         Ok(Put::Made)
     }
@@ -670,6 +680,11 @@ impl Session<'_> {
         ensure!(is_head(commit), "not a commit");
         let main = self.at("heads/main").await?;
         let main = main.with_context(|| format!("GitHub's {} has no main", self.repo))?;
+        self.behind(&main, commit).await
+    }
+
+    /// Whether GitHub's `main`, a commit that it has, holds `commit`.
+    async fn behind(&self, main: &str, commit: &str) -> Result<bool> {
         if main == commit {
             return Ok(true);
         }
@@ -791,20 +806,60 @@ impl Session<'_> {
         checks.context("GitHub gave a check without a name")
     }
 
+    /// The release page of a tag that is at `commit`, if there is one. One that is a draft,
+    /// or has another title or commit, is an error. The note can have been mended since, so
+    /// it is not compared.
+    async fn has_page(&self, tag: &str, commit: &str, title: &str) -> Result<bool> {
+        let there = match self.get(&["releases", "tags", tag], &[]).await? {
+            Some(page) => Some(page),
+            // A draft is in the list alone.
+            None => {
+                let mut all = self.all(&["releases"], &[], None).await?.into_iter();
+                all.find(|page| page["tag_name"] == tag)
+            }
+        };
+        let Some(page) = there else {
+            return Ok(false);
+        };
+        let refuse = |why: String| {
+            let repo = &self.repo;
+            Err(wrong(format!(
+                "GitHub's release page of {tag} of {repo} {why}"
+            )))
+        };
+        if page["draft"] == true {
+            return refuse("is a draft: publish it or take it away".into());
+        }
+        if page["name"] != title {
+            let name = shown(page["name"].as_str().unwrap_or_default(), &self.figures);
+            return refuse(format!("has the title `{name}`, not `{title}`"));
+        }
+        // A branch there says nothing: GitHub goes by the tag, once there is one.
+        let at = page["target_commitish"].as_str().filter(|at| is_head(at));
+        match at {
+            Some(at) if at != commit => refuse(format!("is for {at}, not for {commit}")),
+            _ => Ok(true),
+        }
+    }
+
     /// Make the release page of a tag that is at `commit`. Without the tag GitHub would
     /// make one, on whatever its `main` is.
     pub async fn page(&self, tag: &str, commit: &str, title: &str, note: &str) -> Result<Put> {
         let held = self.at(&format!("tags/{tag}")).await?;
         self.holds(&format!("tags/{tag}"), held.as_deref(), Some(commit))?;
-        let there = self.get(&["releases", "tags", tag], &[]).await?;
-        if there.is_some() {
+        if self.has_page(tag, commit, title).await? {
             return Ok(Put::Was);
         }
         let body = json!({
             "tag_name": tag, "target_commitish": commit, "name": title, "body": note,
         });
-        self.write(Method::POST, &["releases"], &body).await?;
-        Ok(Put::Made)
+        let made = self.write(Method::POST, &["releases"], &body).await;
+        // As with a push: what counts is what is there.
+        if self.has_page(tag, commit, title).await? {
+            return Ok(Put::Made);
+        }
+        made?;
+        bail!("GitHub took the release page of {tag} and does not show it yet")
     }
 
     /// Merge a pull request, only at `head`.
@@ -859,6 +914,10 @@ impl Github for Client {
 
     async fn on_main(&self, repo: &str, commit: &str) -> Result<bool> {
         self.step(repo, Step::Read).await?.on_main(commit).await
+    }
+
+    async fn is_synced(&self, repo: &str, main: &str) -> Result<bool> {
+        self.synced(repo, main).await
     }
 
     async fn bring_up(&self, repo: &str, main: &str, by: &str) -> Result<String> {

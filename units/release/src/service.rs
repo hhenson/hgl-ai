@@ -14,7 +14,8 @@ use hgl_ai_kit::{
 };
 
 use crate::{
-    list::List,
+    installed::Installed,
+    list::{self, List},
     prepare::{Preparer, Started},
     proof,
     redact::line,
@@ -30,6 +31,7 @@ const SYNC_TICK: &str = "github-sync";
 struct Release {
     preparer: Arc<Preparer>,
     syncer: Arc<Syncer>,
+    installed: Installed,
     drives: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -39,13 +41,11 @@ impl Drop for Release {
     }
 }
 
-/// The list that is in force.
+/// The list that this program has, for its command. The service's own check also compares it
+/// ([`Installed`]).
 pub fn check(list: &Result<List>) -> Check {
     match list {
-        Ok(list) => {
-            let (released, synced) = (list.releases.len(), list.sync.len());
-            Check::ok("list", format!("{released} released, {synced} only synced"))
-        }
+        Ok(list) => Check::ok("list", list::count(list)),
         Err(e) => Check::fail(
             "list",
             format!("{e:#}"),
@@ -74,13 +74,7 @@ fn kept(done: Result<()>) -> Handled {
 #[async_trait]
 impl Unit for Release {
     async fn checks(&self, _ctx: &Ctx) -> Vec<Check> {
-        let list = &self.preparer.list;
-        let detail = format!(
-            "{} released, {} only synced",
-            list.releases.len(),
-            list.sync.len()
-        );
-        let mut checks = vec![Check::ok("list", detail)];
+        let mut checks = vec![self.installed.check(&self.preparer.list)];
         checks.extend(self.preparer.checks());
         checks.extend(self.syncer.checks());
         checks
@@ -201,7 +195,12 @@ impl Unit for Release {
 }
 
 /// Start the service. Its open runs go on at once, and so does the sync.
-pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer, syncer: Syncer) -> hub::Result<Running> {
+pub async fn start(
+    hub: Arc<dyn Hub>,
+    preparer: Preparer,
+    syncer: Syncer,
+    installed: Installed,
+) -> hub::Result<Running> {
     let (preparer, syncer) = (Arc::new(preparer), Arc::new(syncer));
     let drives = [
         tokio::spawn(preparer.clone().drive()),
@@ -210,6 +209,7 @@ pub async fn start(hub: Arc<dyn Hub>, preparer: Preparer, syncer: Syncer) -> hub
     let unit = Release {
         preparer,
         syncer,
+        installed,
         drives,
     };
     Service::new("release", env!("CARGO_PKG_VERSION"), hub)

@@ -35,6 +35,11 @@ GitHub; releases that follow each other in a ring; a version from the tag with v
 files, a note file or another cut than `main`; a rehearsal without a workflow; and what
 v2's reader refuses. A key that it does not know is refused too: it would be a mistake.
 
+`install release` gives the unit's user its rights on the forge by the reviewed list file, and
+names its copy in `[release] list`. The service compares that file with the list it has built
+in, comments left out, at each `health`: the check `list` fails if they differ or the file
+cannot be read, and warns if none is named. Program and list have to be of one commit.
+
 There are no `platform` and `package` rows. GitHub's workflows build what is published until
 v3 has replaced v2 (hgl-ai#4358), and the builder packs each unit that a row names into this
 unit's artifact.
@@ -107,7 +112,8 @@ run takes away the rows of what is out.
 
 `[release]` of the service's host file, read at the start: `hub`; `forge` (`api_base`, `owner`,
 `main`, `token_file`; the token is read at each use); `copies`, where its copies of the
-repositories are (without it `release-copies`, beside the host file).
+repositories are (without it `release-copies`, beside the host file). `list`, the installed
+release list, is read again at each `health`.
 
 `[release.prepare]` is read again at each use, so a change needs no restart. A table that
 cannot be taken changes nothing: the last good one stays, and the check `prepare` of `health`
@@ -142,11 +148,11 @@ For each repository, with P for GitHub's `main` and M for the forge's:
 
 | Step | What is done |
 | --- | --- |
-| P holds M | Nothing |
+| P holds M | Nothing, if P has the tree of M. If not, it stops, until a sync finds the trees equal |
 | M pins a commit that GitHub's `main` of a repository of the list lacks | That one is synced first. If the commit is still not there, this one waits for it |
 | P holds a commit that M lacks | It has to be an earlier sync commit: its tree is that of its second parent, which M holds. Otherwise nothing is pushed, and one issue on the forge says how to bring the commit over |
 | Push | One commit with the tree of M and the parents P and M, only forward and only while `main` is at P |
-| After it | GitHub's `main` is read again, and its tree compared with that of M |
+| After it | GitHub's `main` is read again, and its tree compared with that of M: another one stops it |
 
 A repository with `from = "github"` in the list, the tap, goes the other way: the forge's
 `main` is moved forward to GitHub's, with no commit of its own. If the forge's holds a commit
@@ -155,7 +161,7 @@ that GitHub's lacks, nothing is pushed, and an issue says so.
 - **No repository is made**, no `main` where there is none, and no visibility is changed.
 - **One that fails** is tried again every `retry_every` for `retry_for`; the others go on. Then
   it stops, with its reason and `hgl-ai release sync REPO` in `status`, and the next tick
-  tries it again. A foreign commit stops it at once.
+  tries it again. A foreign commit, another tree or a GitHub without a `main` stops it at once.
 - **Nothing is written down.** Each sync reads both sides first, so one that was cut off
   anywhere is right after the next. How each stands is in memory and in `health`.
 - **The copies.** One copy of a repository has the commits of both sides: the forge's under
@@ -208,8 +214,10 @@ request that `tap` then merges.
 - **A write reads first.** What is right counts as done, what is missing is made once and
   read back, what is wrong is refused. A tag is never moved. `main` moves only forward and
   only from the commit where it was seen; a pull request is merged only at the head that was
-  checked. A run of a workflow counts only by the workflow's file: another one at the same
-  commit is not taken for it. So a step that was stopped anywhere can be done again.
+  checked. A release page under the tag that is a draft, or has another title or commit, is
+  refused; its note is not compared. A run of a workflow counts only by the workflow's file:
+  another one at the same commit is not taken for it. So a step that was stopped anywhere can
+  be done again.
 
 ### Settings
 
@@ -223,10 +231,12 @@ step, as `[release.prepare]` is; the check `public` shows what is in force.
 | `owner` | `[release.forge] owner` | Whose repositories the list names there |
 | `answer_wait`, `git_wait` | `30s`, `10m` | One answer, one Git command |
 | `renew_before` | `5m` | A token with less time left is replaced, at most `30m` |
+| `min_life`, `clock_skew` | `1m`, `5m` | A new token is taken with at least `min_life` left, and at most an hour and `clock_skew`, which is what the two clocks may differ. Each at most `30m` |
 | `poll_every`, `run_wait` | `10s`, `15m` | Looking at a workflow, and for how long the proof waits |
 | `page_size`, `max_pages` | 100, 100 | Of a list; one that is longer is an error |
 | `max_bytes` | 16777216 | One answer, and all pages of a list |
-| `max_message` | 300 | Characters of GitHub's words in an error |
+| `max_message` | 300 | Characters of GitHub's words in an error or a proof |
+| `max_tag_depth` | 8 | Objects looked at under a ref to find its commit, since a tag can be of a tag; at most 100 |
 
 ### `github-proof SCRATCH_REPO`
 
@@ -238,8 +248,22 @@ the operator's to run, in the login that has it; it needs no hub and no forge.
 The repository is not in the list, has `scratch` in its name, a `main` with a commit, Actions
 switched on, the App installed, and a ruleset on `main` that asks for a pull request, with the
 App in its bypass list. The proof leaves two commits and a merge on `main` and a closed issue.
-It takes its branches, tag and release page away again. A run that was cut off may leave
-those; run it again, each run uses new names.
+It takes its branches, tags and release page away again, also those of a part that failed;
+the tap's pull request closes with its branch.
+
+A run that was cut off may leave, each with the time of its start in the name or title:
+
+- the branches `release/proof-…`, `release/alone-…` and `proof-tap-…`, the last with its open
+  pull request;
+- the tags `proof-…` and `alone-…`, `narrow-…` if the token of `read` could write, and the
+  release page of `proof-…`;
+- an open issue `Proof …`. That one also stays if closing it fails.
+
+Take them away by hand, and run it again: each run uses new names.
+
+`branch` and `tag` have `workflows write` on a guess: the commit is on `main` already. The parts
+`branch alone` and `tag alone` try the same push with `contents write` alone, and say whether
+GitHub took it. Either answer is `proved`. The rights above stay as they are until that run.
 
 ## `status`
 
