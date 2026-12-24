@@ -524,6 +524,57 @@ async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
     assert!(answering.findings().is_empty());
 }
 
+/// The bridge of host-b makes the open bind void, which is the request after
+/// `n` others.
+async fn makes_void(p: &Player, open: &Value, n: usize) {
+    let bridge = p.connect("bridge.host-b");
+    p.hub.until(|_| sent(p, "req.bridge.bind").len() > n).await;
+    let void = sent(p, "req.bridge.bind")[n].clone();
+    assert_eq!(void.body["void"], true);
+    assert_eq!(void.body["host"], "host-b");
+    assert_eq!(void.body["number"], open["number"]);
+    let doc = json!({"seat":open["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
+        "voided":[open["number"]]});
+    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
+    bridge.doc_create(key, doc).await.unwrap();
+    let done = Reply::done().body(&void.env.id);
+    bridge.answer(&void, done).await.unwrap();
+}
+
+/// The step is refused once the bind is void, also in a later try than the one
+/// that made it so (#4435).
+#[tokio::test]
+async fn a_refusal_names_the_bind_that_was_made_void_before_it() {
+    for cut in [None, Some("doc.coordinator.steps")] {
+        let (p, _, ctx) = unanswered().await;
+        let binds = sent(&p, "req.bridge.bind");
+        let open = binds.last().unwrap().body.clone();
+        let decided = sent(&p, "evt.coordinator.decision").len();
+        if let Some(point) = cut {
+            // The first write to it follows the save of the row.
+            p.hub.cut(point, 0);
+        }
+        let value = json!({"step":"assign","account":"codex-b","model":"other","over":true});
+        let ask = request("ov-2", 66, value);
+        let (outcome, ()) = tokio::join!(take(&ctx, &ask), makes_void(&p, &open, binds.len()));
+        let why = refusal(outcome);
+        assert!(
+            why.contains("the mix gives no other on codex-b"),
+            "{cut:?}: {why}"
+        );
+        let void = format!(
+            "already set aside: the open bind {} on host-a, whose bridge does not answer: its \
+             number is void",
+            open["number"]
+        );
+        assert!(why.ends_with(&void), "{cut:?}: {why}");
+        // Nothing was bound, and no decision says that it was.
+        assert_eq!(sent(&p, "req.bridge.bind").len(), binds.len() + 1);
+        assert_eq!(sent(&p, "evt.coordinator.decision").len(), decided);
+        assert_eq!(assigned(&p), [2385]);
+    }
+}
+
 /// The host of an open bind is gone for good. The bridge of another makes its
 /// number void, and the worker is bound there (#4308).
 #[tokio::test]
@@ -536,17 +587,7 @@ async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
     let ask = request("ov-2", 66, value);
     let bridge = p.connect("bridge.host-b");
     let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
-        p.hub.until(|_| sent(&p, "req.bridge.bind").len() > n).await;
-        let void = sent(&p, "req.bridge.bind")[n].clone();
-        assert_eq!(void.body["void"], true);
-        assert_eq!(void.body["host"], "host-b");
-        assert_eq!(void.body["number"], open["number"]);
-        let doc = json!({"seat":open["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
-            "voided":[open["number"]]});
-        let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
-        bridge.doc_create(key, doc).await.unwrap();
-        let done = |m: &Message| Reply::done().body(&m.env.id);
-        bridge.answer(&void, done(&void)).await.unwrap();
+        makes_void(&p, &open, n).await;
         p.hub
             .until(|_| sent(&p, "req.bridge.bind").len() > n + 1)
             .await;
@@ -554,7 +595,8 @@ async fn a_bind_with_no_answer_is_made_void_by_the_host_that_takes_over() {
         assert_eq!(bind.body["host"], "host-b");
         assert_eq!(bind.body["number"], 2);
         assert_eq!(bind.body["over"], true);
-        bridge.answer(&bind, done(&bind)).await.unwrap();
+        let done = Reply::done().body(&bind.env.id);
+        bridge.answer(&bind, done).await.unwrap();
     });
     let aside = set_aside(outcome).join("\n");
     assert!(aside.contains("its number is void"), "{aside}");

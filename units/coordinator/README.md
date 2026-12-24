@@ -1156,6 +1156,7 @@ in the decision:
   is bound anew. If the first host wrote it after all, that step is finished
   instead, and the command says so.
 
+If the step is refused after a bind was made void, the refusal names that bind.
 A last note that no turn has taken still refuses the step.
 
 ### End a task whose merge has no record

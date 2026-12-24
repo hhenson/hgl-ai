@@ -257,6 +257,17 @@ impl Dispatch {
         }
         let tuning = self.tuning.get();
         let mut last = String::new();
+        // Kept over the tries: once it is saved, the row no longer shows it.
+        let mut voided = None;
+        let refused = |why: String, voided: Option<String>| {
+            WayOutcome::Refused(match voided {
+                Some(v) => {
+                    let v = single_line(&v, tuning.escalation_bytes);
+                    format!("{why}; already set aside: {v}")
+                }
+                None => why,
+            })
+        };
         for _ in 0..tuning.step_tries {
             let outcome = match &ask.land {
                 _ if ask.closes => {
@@ -264,7 +275,7 @@ impl Dispatch {
                     Box::pin(self.close_by_word(hub, &ask.task, asked)).await
                 }
                 Some(change) => Box::pin(self.land_again(hub, &req.env.id, &ask, change)).await,
-                None => Box::pin(self.step(hub, &req.env.id, &ask)).await,
+                None => Box::pin(self.step(hub, &req.env.id, &ask, &mut voided)).await,
             };
             match outcome {
                 Ok(Ok(set_aside)) => {
@@ -274,7 +285,7 @@ impl Dispatch {
                     });
                 }
                 Ok(Err(why)) => {
-                    return WayOutcome::Refused(single_line(&why, tuning.escalation_bytes));
+                    return refused(single_line(&why, tuning.escalation_bytes), voided);
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -286,7 +297,7 @@ impl Dispatch {
                 single_line(&last, tuning.escalation_bytes),
             ));
         }
-        WayOutcome::Refused(self.no_outcome(hub, &ask.task, last).await)
+        refused(self.no_outcome(hub, &ask.task, last).await, voided)
     }
 
     /// Why no step is taken for a task of this repository, if none is.
@@ -427,12 +438,14 @@ impl Dispatch {
         self.park(hub, j, rev).await
     }
 
-    /// What it set aside, or why it is refused.
+    /// What it set aside, or why it is refused. `voided` is the open bind that
+    /// this request made void, in this try or an earlier one.
     async fn step(
         &self,
         hub: &dyn Hub,
         request: &str,
         ask: &Ask,
+        voided: &mut Option<String>,
     ) -> Result<Result<Vec<String>, String>> {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
@@ -451,13 +464,14 @@ impl Dispatch {
         if let Some((true, set_aside)) = mine {
             return Ok(Ok(set_aside));
         }
-        let mut set_aside = Vec::new();
-        if ask.over && mine.is_none() {
-            match Box::pin(self.void_elsewhere(hub, &mut j, &mut rev, ask)).await? {
-                Ok(voided) => set_aside.extend(voided),
-                Err(why) => return refused(why),
-            }
+        if ask.over
+            && mine.is_none()
+            && let Err(why) =
+                Box::pin(self.void_elsewhere(hub, &mut j, &mut rev, ask, voided)).await?
+        {
+            return refused(why);
         }
+        let mut set_aside: Vec<_> = voided.iter().cloned().collect();
         // Finish what is open first: this step, or what stands before it.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(|s| !s.done) {
             let assigns = j.row.pending.as_ref().is_none_or(|p| p.choice.is_ok());
@@ -630,19 +644,20 @@ impl Dispatch {
 
     /// `--over`, where a bind of the worker is open on a host whose bridge does
     /// not answer: the bridge of the account's host makes its number void, so
-    /// that it binds nothing if it still arrives. Gives what that set aside.
+    /// that it binds nothing if it still arrives. `voided` then says so.
     async fn void_elsewhere(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
         rev: &mut Revision,
         ask: &Ask,
-    ) -> Result<Result<Option<String>, String>> {
+        voided: &mut Option<String>,
+    ) -> Result<Result<(), String>> {
         let Some(step) = &j.row.pending else {
-            return Ok(Ok(None));
+            return Ok(Ok(()));
         };
         let Ok(pick) = &step.choice else {
-            return Ok(Ok(None));
+            return Ok(Ok(()));
         };
         let rules = rules(hub).await?;
         let account = ask.account.as_deref().unwrap_or_default();
@@ -652,7 +667,7 @@ impl Dispatch {
         // One on this host is finished by its own bridge, and so is one whose
         // decision is out.
         if pick.binding.host == host || hub.fetch(&step.id()).await?.is_some() {
-            return Ok(Ok(None));
+            return Ok(Ok(()));
         }
         let bind = step.request().again(j.row.reopened());
         let mut evidence = reconcile(hub, &bind, "", &mut None).await?;
@@ -670,11 +685,16 @@ impl Dispatch {
             // It was written after all. On record, it is finished as any other.
             Evidence::Written => {
                 hub.publish(step.decision_event()).await?;
-                return Ok(Ok(None));
+                return Ok(Ok(()));
             }
             Evidence::Voided => (),
         }
         let (worker, binding) = (step.worker.clone(), pick.binding.clone());
+        // Before the save, whose answer can be lost.
+        *voided = Some(format!(
+            "the open bind {} on {}, whose bridge does not answer: its number is void",
+            binding.number, binding.host
+        ));
         let (asked, resent) = (step.asked.is_some(), step.resent.is_some());
         let incomplete = step.incomplete_labels && !resent;
         j.reservations
@@ -695,10 +715,7 @@ impl Dispatch {
         let task = &j.row.task;
         again::set(&STEP, hub, task, 0, None).await?;
         self.bind_over(hub, task).await?;
-        Ok(Ok(Some(format!(
-            "the open bind {} on {}, whose bridge does not answer: its number is void",
-            binding.number, binding.host
-        ))))
+        Ok(Ok(()))
     }
 
     /// Save a new step, then carry it out.
