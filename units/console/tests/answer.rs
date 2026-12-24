@@ -1,5 +1,6 @@
-//! The owner's answer: who may give one, what is sent of it, and what the page is told. The
-//! console's router is called in this process, on the hub's scripted clock: no socket.
+//! The owner's answer: who may give one, what is sent of it, and what the page is told; and a
+//! reader's search. The console's router is called in this process, on the hub's scripted
+//! clock: no socket.
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
@@ -159,8 +160,8 @@ impl Desk {
         }
     }
 
-    /// The status of the console's answer to `request`, and the error that it tells.
-    fn told(&self, request: Request<Body>) -> impl Future<Output = (u16, String)> + use<> {
+    /// The status of the console's answer to `request`, and its JSON.
+    fn told_whole(&self, request: Request<Body>) -> impl Future<Output = (u16, Value)> + use<> {
         let router = self.router.clone();
         async move {
             let response: Response<Body> = router.oneshot(request).await.unwrap();
@@ -170,8 +171,14 @@ impl Desk {
             let error = body["error"].as_str().unwrap_or_default();
             // The page shows it as it is, and an apostrophe would come escaped.
             assert!(!error.contains('\\'), "{error}");
-            (status, error.to_owned())
+            (status, body)
         }
+    }
+
+    /// The status of the console's answer to `request`, and the error that it tells.
+    async fn told(&self, request: Request<Body>) -> (u16, String) {
+        let (status, body) = self.told_whole(request).await;
+        (status, error(&body))
     }
 
     /// `request` as far as unit owner's own, which `reply` answers; without one, none comes.
@@ -181,7 +188,17 @@ impl Desk {
         request: Request<Body>,
         reply: Option<Value>,
     ) -> (u16, String, Message) {
-        let mut told = std::pin::pin!(self.told(request));
+        let (status, body, ask) = self.asks_whole(request, reply).await;
+        (status, error(&body), ask)
+    }
+
+    /// The same, with the whole JSON that the page is told.
+    async fn asks_whole(
+        &mut self,
+        request: Request<Body>,
+        reply: Option<Value>,
+    ) -> (u16, Value, Message) {
+        let mut told = std::pin::pin!(self.told_whole(request));
         let ask = tokio::select! {
             told = &mut told => panic!("nothing was asked: {told:?}"),
             given = self.asked.next() => {
@@ -198,9 +215,13 @@ impl Desk {
             // The wait ends by the hub's clock.
             None => self.clock.advance(chrono::Duration::seconds(16)),
         }
-        let (status, why) = told.await;
-        (status, why, ask)
+        let (status, body) = told.await;
+        (status, body, ask)
     }
+}
+
+fn error(body: &Value) -> String {
+    body["error"].as_str().unwrap_or_default().to_owned()
 }
 
 fn done() -> Option<Value> {
@@ -326,4 +347,73 @@ async fn the_page_is_told_when_an_answer_is_not_recorded() {
     assert_eq!((status, why.contains("not known")), (504, true), "{why}");
     // The same words again are another try.
     assert_ne!(first.env.id, second.env.id);
+}
+
+const FIND: &str = "/api/find";
+
+#[tokio::test]
+async fn a_reader_searches_without_a_sign_in_and_sees_no_login_and_no_secret() {
+    let mut desk = Desk::new().await;
+    desk.hub.only("req.owner.find", &["console"]);
+    let nobody = Reader::default();
+
+    let asked = json!({ "words": "two weeks", "projects": ["demo"], "decided": true });
+    let found = json!({ "threads": [], "days": [], "next": "n-0001" });
+    let reply = json!({ "state": "done", "value": found });
+    let (status, body, ask) = desk
+        .asks_whole(nobody.post(FIND, &asked), Some(reply))
+        .await;
+    assert_eq!((status, body), (200, found));
+    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.find", 1));
+    assert_eq!(ask.body, asked);
+
+    let key = ["gh", "p_", "0123456789abcdefghij"].concat();
+    let place = json!({ "thread": "c-0123abcd", "message": "m-1", "after": 0 });
+    let message = json!({ "id": "m-1", "sender": "owner", "at": "20261223T160000Z",
+        "body": format!("Use {key} now"), "user": "slack:U0123", "handle": "This Dude" });
+    let around = json!({ "thread": "c-0123abcd", "messages": [message], "older": 3, "newer": 0 });
+    let reply = json!({ "state": "done", "value": around });
+    let (status, body, ask) = desk
+        .asks_whole(nobody.post(FIND, &place), Some(reply))
+        .await;
+    assert_eq!((status, &ask.body), (200, &place));
+    let shown = json!({ "id": "m-1", "sender": "owner", "at": "20261223T160000Z",
+        "body": "Use [redacted] now" });
+    assert_eq!((&body["messages"][0], &body["older"]), (&shown, &json!(3)));
+}
+
+#[tokio::test]
+async fn a_search_that_is_not_answered_says_why() {
+    let mut desk = Desk::new().await;
+    let nobody = Reader::default();
+    let search = || nobody.post(FIND, &json!({}));
+
+    // Until its key has the right (units/install), nothing goes out.
+    let (status, why) = desk.told(search()).await;
+    assert_eq!((status, why.contains("not search")), (502, true), "{why}");
+    desk.hub.only("req.owner.find", &["console"]);
+
+    for body in [
+        json!({ "words": "" }),
+        json!({ "from": "yesterday" }),
+        json!({ "words": "a", "thread": "c-0123abcd", "message": "m-1" }),
+        json!([]),
+    ] {
+        let (status, why) = desk.told(nobody.post(FIND, &body)).await;
+        assert_eq!((status, why.as_str()), (400, "This is not a search."));
+    }
+    // What a form of another site can send.
+    let mut form = search();
+    let plain = "text/plain".parse().unwrap();
+    form.headers_mut().insert("content-type", plain);
+    assert_eq!(desk.told(form).await.0, 415);
+
+    let refusal = json!({ "state": "refused", "reason": "there is no word to look for" });
+    let (status, why, _) = desk.asks(search(), Some(refusal)).await;
+    assert_eq!((status, why.contains("no word")), (409, true), "{why}");
+    let odd = json!({ "state": "done", "value": { "threads": [{ "id": "7" }], "days": [] } });
+    let (status, why, _) = desk.asks(search(), Some(odd)).await;
+    assert_eq!((status, why.contains("cannot be read")), (502, true));
+    let (status, why, _) = desk.asks(search(), None).await;
+    assert_eq!((status, why.contains("did not reply")), (504, true));
 }

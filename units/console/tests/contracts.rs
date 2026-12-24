@@ -1,7 +1,7 @@
 //! Contract tests for `units/console/` against `contracts/`.
 use std::{fs, path::PathBuf};
 
-use hgl_ai_console::{feed, way};
+use hgl_ai_console::{feed, schema, way};
 use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, schema::Schemas};
 
 #[path = "support/inputs.rs"]
@@ -43,6 +43,28 @@ async fn the_documents() {
     .await;
     report.assert_clean();
     assert!(report.played.len() > 40, "{:?}", report.played);
+}
+
+/// The search that is sent for a reader, and what unit owner gives.
+#[test]
+fn a_search_and_its_result() {
+    for id in ["req.owner.find.v1", "find-result.v1"] {
+        let mut played = [0, 0];
+        for (name, text) in CONTRACTS.iter() {
+            let Some(example) = name.strip_prefix(&format!("owner/{id}.examples/")) else {
+                continue;
+            };
+            let good = example.starts_with("ok/");
+            let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
+            // An example of a request is the whole message.
+            if id.starts_with("req.") {
+                value = value["body"].take();
+            }
+            assert_eq!(schema::accepts(id, &value), good, "{name}");
+            played[usize::from(good)] += 1;
+        }
+        assert!(played.iter().all(|n| *n > 0), "{id}: {played:?}");
+    }
 }
 
 #[test]
