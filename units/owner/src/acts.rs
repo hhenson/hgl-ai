@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
-    ask::{ROLLED, ROLLED_BACK},
+    ask::{BACK, ROLLED, ROLLED_BACK},
     gate::{self, PROPOSED, Proposed},
     model::{Act, Leave, ProposalState, Thread, check_id, decision_id},
     schema,
@@ -99,25 +99,26 @@ impl Since {
         }
     }
 
-    /// The first event of this act's own roll on a host, as the gate finds it while the act is on
-    /// its way ([`gate::came`]): a later roll of the same version is another's.
+    /// This act's own roll came to a host, as the gate finds it while the act is on its way
+    /// ([`gate::came`]): a later roll of the same version is another's. One that was put back at once
+    /// is in the reason of the act ([`BACK`]).
     pub(crate) fn rolls(&mut self, msg: &Message) {
         let b = &msg.body;
+        if msg.env.kind != ROLLED {
+            return;
+        }
         let host = b["host"].as_str().unwrap_or_default();
         let Some(h) = self.hosts.get_mut(host).filter(|h| h.rolled.is_none()) else {
             return;
         };
-        let at = utc_stamp(msg.env.time);
-        if msg.env.kind == ROLLED_BACK {
-            self.undone.get_or_insert(at);
-            return;
-        }
         // It can have changed since the request went out.
         if let Some(prior) = b["prior"].as_str().filter(|prior| b["version"] != **prior) {
             h.before = prior.to_owned();
         }
-        let n = msg.place.seq;
-        h.rolled = Some(Mark { n, at });
+        h.rolled = Some(Mark {
+            n: msg.place.seq,
+            at: utc_stamp(msg.env.time),
+        });
     }
 
     /// Whether each host of the roll is known to have got it.
@@ -363,7 +364,13 @@ impl Cards {
                 let struck = t.decision(&id).and_then(|d| d.struck_at.as_deref());
                 struck.is_some_and(|struck| within_a_week(&end.0, struck))
             };
-            let undone = s.since.undone.is_some() || (first.act == Act::Decision && struck());
+            let put_back = || {
+                let why = p.reason.as_deref().unwrap_or_default();
+                p.state == ProposalState::Refused && why.starts_with(BACK)
+            };
+            let undone = s.since.undone.is_some()
+                || (first.act == Act::Decision && struck())
+                || (first.act == Act::Deploy && put_back());
             let unasked =
                 first.act == Act::Rule && word == Word::Taken && s.since.free != Some(true);
             // Accepted, and not each host is known to have got it: it can still come.

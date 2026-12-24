@@ -199,7 +199,8 @@ nothing: the page may offer a row, and the owner taps.
   of the deputy; the unit's own new card for a moved head does not count.
 - **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after the
   change. What the events say is written on the proposal, also while its act is on its way. The first
-  event of a roll on a host counts only while the act waits for it.
+  event of a roll on a host counts only while the act waits for it. No act waits for these writes or
+  fails by them: what is missing withholds the offer.
 
   | Act | Taken back by |
   | --- | --- |
@@ -218,7 +219,8 @@ nothing: the page may offer a row, and the owner taps.
   each tapped rule, unit rules is also asked for the same change without `tapped`, at a revision that
   is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`: no rule
   is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. A
-  card shown again with another value is asked for anew. A key that had the value already needed none.
+  card shown again with another value is asked for anew. Where the
+  key had the value already the answer is `unchanged`, and that needed none.
 - The document does not say whether the row is at once already: that is in `powers`.
 
 ## Search

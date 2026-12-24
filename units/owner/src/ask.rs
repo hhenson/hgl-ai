@@ -28,6 +28,9 @@ pub const NOT_LANDED: &str = "evt.lander.refused";
 pub const ROLLED: &str = "evt.deploy.rolled";
 pub const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 
+/// How the reason of a roll begins that was put back on a host.
+pub(crate) const BACK: &str = "rolled back on ";
+
 /// `<repo>.<n>`, the repository as [`token`] writes it.
 const PULL: &str = "doc.state.pr.";
 const TEXT: &str = "doc.state.thread.";
@@ -180,7 +183,7 @@ impl Asked {
                 };
                 if kind == ROLLED_BACK {
                     let mut why = format!(
-                        "rolled back on {host} to {}: {}",
+                        "{BACK}{host} to {}: {}",
                         short(text("prior")),
                         text("reason")
                     );

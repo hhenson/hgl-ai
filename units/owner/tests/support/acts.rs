@@ -325,6 +325,47 @@ async fn a_later_roll_is_not_of_a_refused_one() {
     gate.row("deploy", [1, 1, 0, 0, 0]).await;
 }
 
+/// What the count needs of a roll cannot be written down: the act has its end all the same, and is
+/// not offered.
+#[tokio::test]
+async fn a_roll_ends_without_what_the_count_needs() {
+    for (kind, state, undone) in [
+        ("evt.deploy.rolled", "done", 0),
+        ("evt.deploy.rolled_back", "refused", 1),
+    ] {
+        let mut gate = Gate::with(Live::fixed(one())).await;
+        let tap = json!({ "asked": "tap", "alone": "tap" });
+        gate.fleet.table(json!({ "deploy": tap })).await;
+        let (old, new) = (commit('a'), commit('b'));
+        gate.runs("host-a", &old).await;
+        gate.answers("deploy", |m| Some(queued(&m.env.id)));
+        gate.proposes(deploy("p-1", &new)).await;
+        // The tap's own write is the one before.
+        let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+        let begins = undone == 1;
+        if begins {
+            gate.fleet.bus.cut(&name, 1);
+        }
+        gate.accepts("t-1", "p-1").await;
+        gate.taken("p-1").await;
+        assert_eq!(gate.since("p-1").await["hosts"].is_null(), begins);
+        if !begins {
+            gate.fleet.bus.cut(&name, 0);
+        }
+        let mut body = rolled("host-a", &new);
+        if state == "refused" {
+            body["prior"] = json!(old);
+            body["prior_build"] = json!("20261218-021509-7f3a09");
+            body["reason"] = json!("health: hub check failed");
+        }
+        gate.tells("deploy", kind, None, body).await;
+        assert_eq!(gate.proposal("p-1").await["state"], state);
+        let row = gate.row("deploy", [1, 1, 0, 0, undone]).await;
+        assert_eq!(row["offer"], false, "{kind}");
+        gate.up.stop().await.unwrap();
+    }
+}
+
 /// The owner ended the wait for a roll that can still come: what became of it is not known.
 #[tokio::test]
 async fn a_roll_that_is_not_waited_for_is_not_offered() {
@@ -396,20 +437,33 @@ async fn the_question_of_the_tap_holds_up_no_change() {
         let tap = json!({ "asked": "tap", "alone": "tap" });
         gate.fleet.table(json!({ "rule": tap })).await;
         gate.changes("tasks_in_hand", json!(6)).await;
-        gate.rules_to(move |m| answered || !m.env.id.ends_with("-untapped"));
         gate.proposes(set("p-1", "tasks_in_hand", json!(8))).await;
-        if answered {
-            // The write after the tap's own.
-            let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
-            gate.fleet.bus.cut(&name, 1);
-        }
         gate.taps_on("t-1", "p-1", json!(6)).await;
-        gate.becomes("p-1", "done").await;
-        assert_eq!(gate.sets().len(), 1);
-        if !answered {
-            assert!(gate.since("p-1").await["free"].is_null());
-            assert_eq!(gate.row("rule", [1, 1, 0, 0, 0]).await["offer"], false);
+        let bus = gate.fleet.bus.clone();
+        if answered {
+            // The rules are not changed before the answer is at its write, so that is the one
+            // which fails, and not what the event of the change writes there.
+            let name = format!("doc.owner.proposed.{}.p-1", gate.thread);
+            let change = bus.gate(&format!("put:{RULES}"));
+            let answer = bus.gate(&format!("put:{name}"));
+            gate.rules();
+            answer.reached().await;
+            change.reached().await;
+            bus.cut(&name, 0);
+            answer.open();
+            change.open();
+        } else {
+            gate.rules_to(|m| !m.env.id.ends_with("-untapped"));
         }
+        gate.becomes("p-1", "done").await;
+        // Every event of the rules is read then.
+        gate.changed().await;
+        assert_eq!(gate.sets().len(), 1);
+        let row = gate.row("rule", [1, 1, 0, 0, 0]).await;
+        assert_eq!(row["offer"], false, "{answered}");
+        let since = gate.since("p-1").await;
+        assert!(since["free"].is_null(), "{since}");
+        assert!(since["set"].is_object(), "{since}");
         gate.up.stop().await.unwrap();
     }
 }
@@ -445,18 +499,31 @@ async fn a_card_shown_again_is_judged_anew() {
     gate.row("rule", [1, 1, 0, 0, 0]).await;
 }
 
-/// The key has the value already: nothing is changed, and that needs no tap.
+/// The key has the value already, and nothing is changed: that needs no tap where unit rules says
+/// so. Without its word it is not known, as for a key that always needs one.
 #[tokio::test]
 async fn a_value_that_is_there_needs_no_tap() {
-    let mut gate = Gate::with(Live::fixed(one())).await;
-    let tap = json!({ "asked": "tap", "alone": "tap" });
-    gate.fleet.table(json!({ "rule": tap })).await;
-    gate.changes("tasks_in_hand", json!(6)).await;
-    gate.rules();
-    gate.sets_rule("p-1", "tasks_in_hand", json!(6), json!(6))
-        .await;
-    gate.free("p-1", true).await;
-    gate.offers("rule", true).await;
+    for (key, value, answered) in [
+        ("tasks_in_hand", json!(6), true),
+        ("tasks_in_hand", json!(6), false),
+        ("review", json!({ "rows": [] }), false),
+    ] {
+        let mut gate = Gate::with(Live::fixed(one())).await;
+        let tap = json!({ "asked": "tap", "alone": "tap" });
+        gate.fleet.table(json!({ "rule": tap })).await;
+        gate.changes(key, value.clone()).await;
+        gate.rules_to(move |m| answered || !m.env.id.ends_with("-untapped"));
+        gate.sets_rule("p-1", key, value.clone(), value).await;
+        if answered {
+            gate.free("p-1", true).await;
+            gate.offers("rule", true).await;
+        } else {
+            let row = gate.row("rule", [1, 1, 0, 0, 0]).await;
+            assert_eq!(row["offer"], false, "{key}");
+            assert!(gate.since("p-1").await["free"].is_null(), "{key}");
+        }
+        gate.up.stop().await.unwrap();
+    }
 }
 
 /// A hold that ends in its time was not taken back, whatever changes of the holds follow.

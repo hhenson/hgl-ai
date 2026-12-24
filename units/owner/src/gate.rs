@@ -451,6 +451,14 @@ pub(crate) async fn mark(
     Ok(())
 }
 
+/// [`mark`] something that only the count of the cards needs ([`crate::acts`]). No act waits for it
+/// or fails by it: what could not be written is missing there, and then the act is not offered.
+async fn mark_for_the_count(hub: &dyn Hub, thread: &str, id: &str, set: impl Fn(&mut Proposed)) {
+    if let Err(e) = mark(hub, thread, id, set).await {
+        tracing::warn!(thread, proposal = id, %e, "something of a card is not kept for its count");
+    }
+}
+
 /// Give `t` every proposal, each with its texts whole.
 pub(crate) async fn whole(hub: &dyn Hub, t: &mut Thread) -> Result<()> {
     let mut dropped = Vec::new();
@@ -1074,7 +1082,7 @@ async fn begin(
         && !a.before.is_empty()
     {
         // Before the request goes out, so that each of its events finds them.
-        mark(hub, thread, id, |s| s.since.goes_to(&a.before)).await?;
+        mark_for_the_count(hub, thread, id, |s| s.since.goes_to(&a.before)).await;
     }
     let made = match &doing.out {
         Out::Decision { decision, .. } => Some(decision),
@@ -1971,7 +1979,8 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     };
     let until = hub.clock().now() + tuning.act_wait();
     let act = asks(hub, thread, &s, &doing, draft, until, limits);
-    if !counts_as_a_rule(&s, &doing) || s.since.free.is_some() {
+    let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
+    if !tapped || s.since.free.is_some() {
         return act.await;
     }
     // Only the cards are counted by it, so the act waits for no part of it.
@@ -1987,12 +1996,6 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         question.await;
     }
     Ok(sent)
-}
-
-/// Whether it is a change of the rules with the owner's tap, whose card is counted
-/// ([`crate::acts`]).
-fn counts_as_a_rule(s: &Proposed, doing: &Doing) -> bool {
-    doing.by == Leave::Tap && s.proposal.act == Act::Rule
 }
 
 /// Send the request `draft` of `doing`, and go on with its answer.
@@ -2054,13 +2057,7 @@ async fn asks(
         State::Done if rule => match value["state"].as_str() {
             Some("changed") => Ok(Some(rule_change(doing, body, &value, at))),
             // The key had this value already, so nothing was changed.
-            Some("unchanged") => {
-                if counts_as_a_rule(s, doing) {
-                    // Without a tap the same would have come of it.
-                    judged(hub, thread, id, doing, true).await;
-                }
-                Ok(None)
-            }
+            Some("unchanged") => Ok(None),
             Some("stale") => return stale(hub, thread, s, doing, body, limits).await,
             _ => return unreadable(),
         },
@@ -2097,9 +2094,7 @@ async fn judged(hub: &dyn Hub, thread: &str, id: &str, doing: &Doing, free: bool
             s.since.free = Some(free);
         }
     };
-    if let Err(e) = mark(hub, thread, id, set).await {
-        tracing::warn!(thread, proposal = id, %e, "whether a rule needs a tap is not kept");
-    }
+    mark_for_the_count(hub, thread, id, set).await;
 }
 
 /// Whether unit rules would take the change `body` without the owner's tap; `None` where it does
@@ -2136,8 +2131,10 @@ async fn without_a_tap(
         State::Done if value["state"] == "stale" && value["stale"]["current"].as_u64() == read => {
             Some(true)
         }
-        // Also where the key has this value already: the change's own reply tells whether it had it
-        // before.
+        // The key had the value already. At a later revision it can be from the change itself.
+        State::Done if value["state"] == "unchanged" && value["revision"].as_u64() == read => {
+            Some(true)
+        }
         _ => None,
     })
 }
@@ -2247,7 +2244,7 @@ pub async fn came(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()> {
             let heard = a.hear(&own, msg);
             if !matches!(heard, Heard::Nothing) && a.change() == ChangeKind::Deploy {
                 // First: once the event is written down here, it is not looked at again.
-                mark(hub, thread, id, |s| s.since.rolls(msg)).await?;
+                mark_for_the_count(hub, thread, id, |s| s.since.rolls(msg)).await;
             }
             let how = match heard {
                 Heard::Nothing => break,
