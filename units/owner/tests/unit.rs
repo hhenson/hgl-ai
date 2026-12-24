@@ -104,7 +104,8 @@ impl Fleet {
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
         for unit in [
-            "common", "owner", "bridge", "release", "rules", "state", "forge",
+            "common", "owner", "bridge", "release", "rules", "state", "forge", "lander", "deploy",
+            "builder", "tester",
         ] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
@@ -508,10 +509,10 @@ async fn one_of_two_answers_is_taken() {
     }
     let (one, two) = (fleet.owner(), fleet.owner());
     let gate = fleet.bus.gate(&format!("put:doc.owner.thread.{Q}"));
-    let first = store::take(one.as_ref(), &asked[0], &limits);
+    let first = store::take(one.as_ref(), &asked[0], &limits, None);
     let second = async {
         gate.reached().await;
-        let taken = store::take(two.as_ref(), &asked[1], &limits).await;
+        let taken = store::take(two.as_ref(), &asked[1], &limits, None).await;
         gate.open();
         taken
     };
@@ -974,7 +975,7 @@ async fn every_word_is_kept() {
         let m = m.decode().ok()?;
         (m.env.id == "r-3" && m.env.kind == "req.owner.answer").then_some(m)
     });
-    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &old.unwrap(), &limits, None).await;
     let Ok(store::Outcome::Taken(taken)) = taken else {
         panic!("{taken:?}")
     };
@@ -1357,7 +1358,7 @@ async fn a_decision_is_made_corrected_and_struck() {
         .iter()
         .find_map(|m| m.decode().ok().filter(|m| m.env.id == "r-2"));
     let calls = fleet.bus.sent_calls().len();
-    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits).await;
+    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits, None).await;
     assert!(matches!(taken, Ok(store::Outcome::Taken(t)) if t.repeated));
     assert_eq!(fleet.bus.sent_calls().len(), calls);
 
@@ -1753,7 +1754,7 @@ async fn the_terminals_words_are_a_record_of_their_day() {
     let up = fleet.start().await;
     let limits = Live::default().refresh().limits();
     for stored in fleet.sent_requests() {
-        store::take(fleet.owner().as_ref(), &stored, &limits)
+        store::take(fleet.owner().as_ref(), &stored, &limits, None)
             .await
             .unwrap();
     }

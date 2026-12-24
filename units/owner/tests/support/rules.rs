@@ -348,6 +348,24 @@ async fn a_tap_says_which_value_it_saw() {
     assert_eq!(gate.value("tasks_in_hand").await, 8);
 }
 
+/// A plain button does not say which value its page showed, so it changes no rule.
+#[tokio::test]
+async fn a_button_changes_no_rule() {
+    let gate = Gate::ruled("tap").await;
+    let way = json!({ "text": "Say it in one line.", "roles": ["all"] });
+    for (id, act) in [
+        ("b-1", set("", "tasks_in_hand", json!(8))),
+        ("b-2", set("", "ways.short", way)),
+    ] {
+        let page = json!({ "session": "ses-1", "id": gate.thread });
+        let refused = gate.presses("console", id, act, page).await;
+        assert!(refusal(&refused).contains("plain button"), "{refused:?}");
+    }
+    let t = gate.fleet.thread(&gate.thread).await;
+    assert!(t["proposals"].as_array().is_none_or(Vec::is_empty), "{t}");
+    assert!(gate.fleet.sent(SET).is_empty());
+}
+
 /// The table let it through, and wants a tap by the time that unit rules answers `stale`: it
 /// becomes a card, and leaves its place in the day's count.
 #[tokio::test]

@@ -17,5 +17,12 @@ consumes = [
   # and the change of a rule.
   "evt.roles.proposed.v1", "doc.state.task.v1", "req.forge.write.v2",
   "req.rules.set.v1",
+  # The acts of other units: what the card of a landing or a roll shows, what is asked, and
+  # what came of it.
+  "doc.state.pr.v1", "doc.state.thread.v2", "doc.deploy.host.v1",
+  "req.builder.again.v2", "req.tester.again.v1", "req.bridge.run.v1", "req.lander.land.v1",
+  "req.deploy.roll.v1",
+  "evt.lander.landed.v1", "evt.lander.refused.v1", "evt.deploy.rolled.v1",
+  "evt.deploy.rolled_back.v1",
 ]
 commands = ["thread"]
