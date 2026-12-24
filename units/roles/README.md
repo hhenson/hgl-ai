@@ -609,8 +609,9 @@ how the close ended, for a bridge that runs it again. A close removes those that
 are 30 days old. The write's `key` is a digest of the note and the seat alone.
 The forge binds a key to one text and one sender. So a run on another host, where
 the file is not, makes no second task: its write is refused, and at the last try
-the role searches for the note's ID to find the first one. The search leaves out
-private repositories.
+the role searches for the first one: the one issue there with the title of such a
+task whose own text has the note's line. The search leaves out private
+repositories. A run that finds ten tries spent only searches.
 
 The run may read and look up only, a controller's too: no rule, hold or retry. A
 task opened this way starts with the line `<!-- hgl-ai:layer-change -->`. The

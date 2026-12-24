@@ -75,11 +75,20 @@ impl Fixture {
         (r, prepared, sent)
     }
 
-    fn settled(&self) -> bool {
-        let note = landed()["notes"][0]["note"]["env"]["id"].take();
-        let name = format!("closing-{}.json", note.as_str().unwrap());
-        read(self.root.join("state/hgl-ai/roles").join(name))["settled"].is_object()
+    fn kept_close(&self) -> PathBuf {
+        let name = format!("closing-{}.json", closing_note());
+        self.root.join("state/hgl-ai/roles").join(name)
     }
+
+    fn settled(&self) -> bool {
+        read(self.kept_close())["settled"].is_object()
+    }
+}
+
+fn closing_note() -> String {
+    let req = landed();
+    let id = req["notes"][0]["note"]["env"]["id"].as_str();
+    id.unwrap().into()
 }
 
 fn landed() -> Value {
@@ -261,14 +270,42 @@ fn a_write_that_is_not_confirmed_is_sent_again_as_it_was_and_not_for_ever() {
     assert!(why.contains("not known to be open, and may be"), "{why}");
 }
 
+/// The search's answer with the task that another run of the close opened.
+fn other_task() -> Value {
+    json!({"ok":{"id":"req-2","state":"done","value":{"as_of":"20261219T100000Z",
+        "issues":[{"repo":"farm","issue":57,"title":"Layer of the role architect: Other words",
+            "state":"open","updated_at":"20261219T100000Z",
+            "hits":[{"hit":format!("The closing note: {}", closing_note())}]}]}}})
+}
+
 #[test]
 fn a_task_that_another_run_opened_is_found_at_the_last_try() {
-    let r = unconfirmed(&json!({"ok":{"id":"req-2","state":"done","value":{
-        "issues":[{"repo":"farm","issue":57,"title":"Layer of the role architect: Other words",
-            "state":"open","updated_at":"20261219T100000Z"}],"as_of":"20261219T100000Z"}}}));
+    let r = unconfirmed(&other_task());
     assert!(r.get("why").is_none(), "{r}");
     let summary = r["record"]["summary"].as_str().unwrap();
     assert!(summary.contains("farm#57"), "{summary}");
+    assert!(summary.contains("Other words"), "{summary}");
+}
+
+#[test]
+fn a_run_after_the_last_try_only_searches() {
+    let f = Fixture::distiller(PROPOSAL);
+    let (r, _, _) = f.closing(&again(1), |asked| match asked.get("send") {
+        Some(_) => json!({"error":"no route"}),
+        None => read_of(asked, "Fix it."),
+    });
+    assert_eq!(r["outcome"], "busy", "{r}");
+    // The run of the tenth try died before it settled the close.
+    let mut kept = read(f.kept_close());
+    kept["tries"] = json!(10);
+    fs::write(f.kept_close(), kept.to_string()).unwrap();
+    let (r, _, sent) = f.closing(&again(11), |_| other_task());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["kind"], "req.forge.find");
+    let summary = r["record"]["summary"].as_str().unwrap();
+    assert!(summary.contains("farm#57"), "{summary}");
+    assert!(f.settled());
 }
 
 /// Ten runs that fail with `outcome`, and the summary of the one after them.

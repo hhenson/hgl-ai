@@ -37,8 +37,6 @@ pub const NOTHING_SENT: &str = "the last turn on a task sends no note and no que
 /// The first line of a task that this turn opens. The closing turn of such a task proposes
 /// nothing more.
 const MARKER: &str = "<!-- hgl-ai:layer-change -->";
-/// How the title of such a task starts.
-const TITLE: &str = "Layer of the role ";
 const RULES: &str = "doc.rules.rules";
 /// How often the close is tried up to the model's answer, and then how often its write is
 /// sent. Else a fault that stays would keep the topic for good.
@@ -102,7 +100,8 @@ enum Plan {
 
 #[derive(Debug, PartialEq)]
 enum Filed {
-    Made(u64),
+    /// The issue's number and title.
+    Made(u64, String),
     /// Not known to be made. The forge also refuses a write that it took and does not show
     /// yet, so a refusal is no proof. The same write again is safe.
     Open(String),
@@ -227,27 +226,31 @@ pub async fn turn(
         }
     };
     if let Some(write) = write {
-        kept.tries += 1;
+        // The run of the last try can have died before it settled the close.
+        let spent = kept.tries >= TRIES;
+        if !spent {
+            kept.tries += 1;
+        }
         kept.write = Some(write.clone());
         let last = !keep(&file, &kept) || kept.tries >= TRIES;
         let filed = control.step(async {
-            match send(&bridge, &write).await {
+            let sent = if spent {
+                Filed::Open(format!("it was sent {TRIES} times"))
+            } else {
+                send(&bridge, &write).await
+            };
+            match sent {
                 // Another run of this close can have opened it, with other words.
-                Filed::Open(why) if last => match look(&bridge, &write, note).await {
-                    Some(number) => Filed::Made(number),
-                    None => Filed::Open(why),
-                },
+                Filed::Open(why) if last => look(&bridge, j, &write, note)
+                    .await
+                    .unwrap_or(Filed::Open(why)),
                 filed => filed,
             }
         });
         match filed.await {
-            Filed::Made(number) => {
-                let text = |key: &str| write[key].as_str().unwrap_or_default();
-                end.summary = Some(format!(
-                    "Opened {}#{number}: {}",
-                    text("repo"),
-                    text("title")
-                ));
+            Filed::Made(number, title) => {
+                let repo = write["repo"].as_str().unwrap_or_default();
+                end.summary = Some(format!("Opened {repo}#{number}: {title}"));
             }
             Filed::Open(why) => {
                 let why = single_line(&why, 300);
@@ -336,10 +339,17 @@ fn keep(file: &Path, kept: &Kept) -> bool {
     written.is_ok()
 }
 
+/// Whether a file of the state directory is what is kept of a close. The directory also has the
+/// locks of trees and topics, whose names start with that of the host.
+fn is_kept(name: &str) -> bool {
+    let note = name.strip_prefix("closing-");
+    note.and_then(|n| n.strip_suffix(".json")).is_some_and(id)
+}
+
 /// Remove what is kept of old closes.
 fn prune(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with("closing-");
+        let ours = entry.file_name().to_str().is_some_and(is_kept);
         let changed = entry.metadata().and_then(|m| m.modified()).ok();
         let age = changed.and_then(|at| at.elapsed().ok());
         if ours && age.is_some_and(|age| age > KEPT_FOR) {
@@ -438,6 +448,16 @@ fn proposal(said: &str) -> Result<Option<Proposal>> {
     }))
 }
 
+/// How the title of a role's task starts.
+fn title(role: &str) -> String {
+    format!("Layer of the role {role}: ")
+}
+
+/// The line of a task that names the note it comes from.
+fn note_line(note: &str) -> String {
+    format!("The closing note: {note}")
+}
+
 /// The task for the change, in the layer's repository.
 fn write(j: &Job, (note, first): (&str, &str), place: &Place, p: &Proposal) -> Value {
     let role = &j.role;
@@ -456,13 +476,13 @@ fn write(j: &Job, (note, first): (&str, &str), place: &Place, p: &Proposal) -> V
         }
     }
     // `look` finds the task by the note.
-    body += &format!("\nThe closing note: {note}\n");
+    body += &format!("\n{}\n", note_line(note));
     body += "\nThe seat did not have the text of the layer: check each line against it first. Nothing is changed yet. The change is built, reviewed and landed as any other.\n";
     // Of the note and the seat alone: the forge binds a key to one text and one sender for
     // good, so no run of this close with other words or on another host makes a second task.
     let digest = Sha256::digest(json!([note, j.seat]).to_string());
     json!({"op":"create_issue","key":format!("distil:{digest:x}"),"repo":place.repo,
-        "title":format!("{TITLE}{role}: {}", p.title),"body":body,"labels":[],
+        "title":format!("{}{}", title(role), p.title),"body":body,"labels":[],
         "first_attempt":first})
 }
 
@@ -477,17 +497,37 @@ async fn send(bridge: &Bridge, write: &Value) -> Filed {
 
 /// The task that a run of this close opened, if the forge's search has it. The search can be
 /// behind, and leaves out a private repository.
-async fn look(bridge: &Bridge, write: &Value, note: &str) -> Option<u64> {
-    let body = json!({"words":format!("\"{note}\""),"repos":[write["repo"]]});
-    let asked = json!({"kind":FIND,"body":body});
+async fn look(bridge: &Bridge, j: &Job, write: &Value, note: &str) -> Option<Filed> {
+    let words = format!("\"{}\"", note_line(note));
+    let asked = json!({"kind":FIND,"body":{"words":words,"repos":[write["repo"]]}});
     let line = relay::own(bridge, "send", &asked).await.ok()??;
-    found(&serde_json::from_slice(&line).ok()?)
+    found(&serde_json::from_slice(&line).ok()?, j, write, note)
 }
 
-fn found(reply: &Value) -> Option<u64> {
-    let issues = reply["ok"]["value"]["issues"].as_array()?;
-    let ours = |i: &&Value| i["title"].as_str().is_some_and(|t| t.starts_with(TITLE));
-    issues.iter().find(ours)?["issue"].as_u64()
+/// The one issue with the title of such a task whose own text has the note's line, alone on
+/// it. The search also gives comments, quotes and longer words.
+fn found(reply: &Value, j: &Job, write: &Value, note: &str) -> Option<Filed> {
+    let (title, line) = (title(&j.role), note_line(note));
+    let names = |hit: &Value| {
+        let empty = |key: &str| hit[key].as_str().is_none_or(str::is_empty);
+        hit["comment"].is_null() && hit["hit"] == line && empty("before") && empty("after")
+    };
+    let ours = |i: &&Value| {
+        i["repo"] == write["repo"]
+            && i["title"].as_str().is_some_and(|t| t.starts_with(&title))
+            && i["hits"].as_array().is_some_and(|h| h.iter().any(names))
+    };
+    let mut all = reply["ok"]["value"]["issues"]
+        .as_array()?
+        .iter()
+        .filter(ours);
+    let (Some(one), None) = (all.next(), all.next()) else {
+        return None;
+    };
+    Some(Filed::Made(
+        one["issue"].as_u64()?,
+        one["title"].as_str()?.into(),
+    ))
 }
 
 fn filed(write: &Value, line: &[u8]) -> Filed {
@@ -504,7 +544,9 @@ fn filed(write: &Value, line: &[u8]) -> Filed {
     }
     let made = reply.value.unwrap_or_default();
     match made["number"].as_u64() {
-        Some(number) if number > 0 && made["key"] == write["key"] => Filed::Made(number),
+        Some(number) if number > 0 && made["key"] == write["key"] => {
+            Filed::Made(number, write["title"].as_str().unwrap_or_default().into())
+        }
         _ => Filed::Open("the answer names no issue".into()),
     }
 }
@@ -662,12 +704,12 @@ mod tests {
 
     #[test]
     fn only_a_number_under_the_key_settles_the_write() {
-        let write = json!({"key":"distil:1"});
+        let write = json!({"key":"distil:1","title":"T"});
         let read = |reply: Value| filed(&write, reply.to_string().as_bytes());
         let done = |value: Value| json!({"ok":{"id":"req-1","state":"done","value":value}});
         assert_eq!(
             read(done(json!({"key":"distil:1","number":57}))),
-            Filed::Made(57)
+            Filed::Made(57, "T".into())
         );
         let refused = json!({"ok":{"id":"req-1","state":"refused","reason":"no such repository"}});
         assert_eq!(read(refused), Filed::Open("no such repository".into()));
@@ -715,13 +757,58 @@ mod tests {
     }
 
     #[test]
-    fn a_task_is_found_by_the_start_of_its_title() {
-        let reply = |title: &str| {
-            json!({"ok":{"id":"req-1","state":"done","value":{"as_of":"20261219T100000Z",
-                "issues":[{"repo":"farm","issue":57,"title":title}]}}})
+    fn a_task_is_found_by_its_title_and_the_line_of_its_note() {
+        let j = Job::parse(&closing("architect", "landed")).unwrap();
+        let write = json!({"repo":"farm"});
+        let row = |repo: &str, title: &str, hit: Value| json!({"repo":repo,"issue":57,"title":title,"hits":[hit]});
+        let look = |issues: Value| {
+            let reply = json!({"ok":{"id":"req-1","state":"done",
+                "value":{"as_of":"20261219T100000Z","issues":issues}}});
+            found(&reply, &j, &write, "note-1")
         };
-        assert_eq!(found(&reply("Layer of the role architect: T")), Some(57));
-        assert_eq!(found(&reply("About that note")), None);
-        assert_eq!(found(&json!({"error":"no route"})), None);
+        let title = "Layer of the role architect: Other words";
+        let line = json!({"hit":"The closing note: note-1"});
+        let ours = row("farm", title, line.clone());
+        // An unrelated and newer one, whose comment quotes the note.
+        let mut said = line.clone();
+        said["comment"] = json!(901);
+        let made = Some(Filed::Made(57, title.into()));
+        assert_eq!(look(json!([row("farm", title, said.clone()), ours])), made);
+        let mut longer = line.clone();
+        longer["after"] = json!("0");
+        let mut quoted = line.clone();
+        quoted["before"] = json!("> ");
+        for other in [
+            json!([]),
+            json!([row("farm", title, said)]),
+            json!([row("farm", title, longer)]),
+            json!([row("farm", title, quoted)]),
+            json!([row("demo", title, line.clone())]),
+            json!([row("farm", "Layer of the role designer: T", line.clone())]),
+            json!([row("farm", "About that note", line)]),
+            // Not known which of them it is.
+            json!([ours, ours]),
+        ] {
+            assert_eq!(look(other.clone()), None, "{other}");
+        }
+        assert_eq!(
+            found(&json!({"error":"no route"}), &j, &write, "note-1"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_what_is_kept_of_a_close_is_removed() {
+        assert!(is_kept("closing-note-landed-1.json"));
+        for other in [
+            "closing-a=demo=12.lock",
+            "closing-a=demo=12=architect.lock",
+            "closing-a=demo=12.json",
+            "closing-a.lock",
+            "closing-.json",
+            "settings.json",
+        ] {
+            assert!(!is_kept(other), "{other}");
+        }
     }
 }
