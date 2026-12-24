@@ -13,6 +13,7 @@ pub mod command;
 pub mod hub;
 pub mod lease;
 pub mod log;
+pub mod redact;
 pub mod service;
 pub mod settings;
 pub mod testing;

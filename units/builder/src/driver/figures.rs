@@ -9,7 +9,7 @@ use std::time::Duration;
 const LIMIT_GIB: u32 = crate::recipe::DEFAULT_MEMCAP_GB as u32;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 22] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 21] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -30,7 +30,6 @@ pub(crate) const FIGURES: [(&str, u32, u32); 22] = [
     ("step_cpu_sample_ms", 100, 60_000),
     ("step_cpu_burst_ms", 10, 60_000),
     ("step_poll_ms", 100, 60_000),
-    ("step_reprobe_heartbeats", 0, 1024),
     ("step_artifacts_mib", 0, 1 << 20),
     ("step_wait_report_gib", 0, 65_536),
     ("step_wait_report_cores", 0, 1024),
@@ -96,9 +95,6 @@ pub(super) struct Rules {
     /// Steps that one build runs at a time.
     pub parallel: usize,
     pub times: Times,
-    /// The longest wait, in heartbeats, between two probes of a serial macOS pool.
-    /// 0: no probe.
-    pub reprobe: u32,
     /// See [`artifacts`]. Admission does not use it.
     pub artifacts: u64,
     /// How far a memory figure of the pool, in bytes, and the idle cores move before a
@@ -128,7 +124,6 @@ impl Rules {
             sdk_jobs: 4,
             parallel: 8,
             times: Times::default(),
-            reprobe: 32,
             artifacts: ARTIFACT_LIMIT,
             report_bytes: 4 << 30,
             report_cores: 16,
@@ -183,7 +178,6 @@ impl Rules {
                 recent: ms(cfg.step_cpu_burst_ms, was.times.recent),
                 poll: ms(cfg.step_poll_ms, was.times.poll),
             },
-            reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
             artifacts: artifacts(cfg)?,
             report_bytes: (cfg.step_wait_report_gib)
                 .map_or(was.report_bytes, |n| u64::from(n) << 30),
@@ -254,7 +248,6 @@ impl Rules {
             "step_cpu_sample_ms": self.times.average.as_millis() as u64,
             "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
             "step_poll_ms": self.times.poll.as_millis() as u64,
-            "step_reprobe_heartbeats": self.reprobe,
             "step_artifacts_mib": artifacts_mib(self.artifacts),
             "step_wait_report_gib": self.report_bytes >> 30,
             "step_wait_report_cores": self.report_cores,
@@ -407,7 +400,7 @@ mod tests {
             rules.report(),
             json!({"step_pool_gib":0,"step_reserve_gib":reserve,"step_backfill_seconds":120,
                 "step_small_mib":1024,"step_small_total_mib":4096,"step_growth_percent":25,
-                "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
+                "step_growth_largest_percent":100,
                 "step_peak_margin_percent":10,"step_peak_margin_mib":256,"step_unmeasured_gib":32,
                 "step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,

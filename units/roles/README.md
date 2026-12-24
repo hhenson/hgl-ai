@@ -19,15 +19,18 @@ cannot release the active turn's claim. Beside it is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
-a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
-the commit and push facts and restores the previous waits.
+a new turn answers `in-use` and a round end stays owed. On macOS the
+process groups of such a run are kept beside the lock for the next try.
+If release fails, the role keeps the commit and push facts and restores
+the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
-`comment_bytes`, which a prompt shows where it cuts, and `clone_url`.
+`comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
+`git_busy_tries`, `diagnostic_bytes` and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -44,6 +47,9 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
+| `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
+| `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
@@ -55,8 +61,9 @@ If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
-the forge command, `tree make` or `tree free` that waits, with its whole
-process group, and the turn fails as `controller-ended`. A push stopped
+the forge command, `tree make`, `tree free` or the adaptor's `where` that
+waits, with its whole process group, and the turn fails as
+`controller-ended`. A push stopped
 that way stays owed, and the next round end asks the forge first.
 Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
@@ -454,7 +461,9 @@ platform and arch, and the kind of test. A mismatch refuses the request. A
 build or test note must also come from the builder or the tester, by the
 identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
 Where those are per host, the sender's host must be the one the note
-states. A note without a match is news and ends nothing.
+states. A note without a match is news and ends nothing. Two versions of
+`note.report` come from no helper and end the wait too: the bridge's word that
+no report came (v2) and the coordinator's that none starts (v3, #4338).
 
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names
