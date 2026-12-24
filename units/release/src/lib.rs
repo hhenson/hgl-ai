@@ -9,6 +9,7 @@ pub mod figures;
 pub mod forge;
 pub mod git;
 pub mod github;
+pub mod installed;
 pub mod issue;
 pub mod list;
 pub mod plan;

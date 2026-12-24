@@ -1,17 +1,21 @@
 //! The list, the plan and the status on the kit's hub in memory. Nothing here starts a
 //! program or reads a clock.
 
+use std::fs;
+
 use chrono::Duration;
 use hgl_ai_kit::{
     Hub,
     command::{Ctx, Done, Usage, WithValue},
     hub::memory::MemoryHub,
     key_token,
-    way::Check,
+    testing::hub_process::OwnedDir,
+    way::{Check, Level},
 };
 use hgl_ai_release::{
     List,
     command::{self, Cmd},
+    installed::Installed,
     list::{Cut, From, How, Next, Prepare, Rehearsal},
     plan, status,
 };
@@ -20,6 +24,9 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+
+/// The list as the unit has it built in.
+const OWN: &str = include_str!("../release.toml");
 
 const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
@@ -67,6 +74,49 @@ fn refused(text: &str) -> String {
 
 fn names(steps: &[plan::Step]) -> Vec<&str> {
     steps.iter().map(|s| s.name.as_str()).collect()
+}
+
+/// By the installed file, `None` where there is none: the level of the check, and its words.
+#[test]
+fn the_installed_list_has_to_be_the_units_own() {
+    let dir = OwnedDir::new("release-list").unwrap();
+    let (host, path) = (dir.path().join("host.toml"), dir.path().join("list.toml"));
+    let own = List::own().unwrap();
+    let installed = Installed::new(Some(host.clone()));
+    let check = || {
+        let check = installed.check(&own);
+        assert_eq!(check.name, "list");
+        (check.level, check.detail)
+    };
+    fs::write(&host, "[release]\n").unwrap();
+    assert_eq!(check().0, Level::Warn);
+    fs::write(&host, format!("[release]\nlist = {path:?}\n")).unwrap();
+    let (level, detail) = check();
+    assert!(
+        level == Level::Fail && detail.contains("cannot be read"),
+        "{detail}"
+    );
+    // Each is seen with no new start. A comment changes nothing.
+    let other = OWN.replacen("hgraph", "another", 1);
+    assert_ne!(other, OWN);
+    for (text, wanted, why) in [
+        (OWN.to_owned(), Level::Ok, "as installed"),
+        (format!("# newer\n{OWN}"), Level::Ok, "as installed"),
+        (other, Level::Fail, "is not the one"),
+        (String::new(), Level::Fail, "is not the one"),
+        ("hidden".into(), Level::Fail, "not TOML"),
+    ] {
+        fs::write(&path, text).unwrap();
+        let (level, detail) = check();
+        assert!(level == wanted && detail.contains(why), "{detail}");
+        assert!(!detail.contains("hidden"), "{detail}");
+    }
+    fs::write(&host, "[release\nlist = \"hidden\"").unwrap();
+    let (level, detail) = check();
+    assert!(
+        level == Level::Fail && !detail.contains("hidden"),
+        "{detail}"
+    );
 }
 
 /// The table of the design on hgl-ai#4341, section 1.
