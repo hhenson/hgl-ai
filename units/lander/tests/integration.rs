@@ -137,7 +137,7 @@ impl Rig {
             facts: "f".repeat(64),
             issues: vec![12],
             after: 0,
-            moved: None,
+            began: 0,
         }
     }
 

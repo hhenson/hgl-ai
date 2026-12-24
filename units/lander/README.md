@@ -230,10 +230,12 @@ rule `contract-read` for the PR and head names the designer and the note. Until 
 holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
 
 - The decision is of this visit, and so is its `trigger`: no earlier than the newest push
-  that the events show, also one to the same commit. If the receiver names another visit
-  than before, and no push was told of since the lander last found the earlier one, the
-  `trigger` has to be later than the place where the lander saw the change. One
-  that puts an older note on record does not count.
+  that the events show, also one to the same commit, and later than the place where the
+  lander saw the receiver name another visit than before. The receiver names no push, so
+  one that was told of before that place proves nothing. Of the first visit that the lander
+  saw, the events alone decide. One that puts an older note on record does not count, and
+  line 1 names both places. The coordinator does not ask again yet, so such a change waits
+  until it sees another visit.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -387,7 +389,7 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 - **Visit.** `doc.lander.visits.<repo>` keeps the visit of each open PR and the EVT
   tail read after the receiver first named it, with the time that EVT was made: in
   an EVT made again the place is taken anew. Evidence counts only after that place. The record
-  also has the place through which the lander had found another visit (`moved`). So a branch that left a head and came back needs its evidence again, also
+  also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
   if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
   or build that is from before the branch's present visit, and the visit's place.
 - **Issues.** The question names each issue of the risk document in the PR's own

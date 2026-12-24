@@ -21,16 +21,10 @@ struct Seen {
     made: Time,
     /// The newest place that told of the head when the receiver was asked.
     told: u64,
-    /// The place through which the lander had found the branch at another
-    /// visit, or `None` for the first that it saw. No push explains this visit
-    /// in a record from before this field.
-    #[serde(default = "unexplained")]
-    moved: Option<u64>,
-}
-
-/// No push is told of after this place.
-fn unexplained() -> Option<u64> {
-    Some(u64::MAX)
+    /// Whether the lander knew no other visit of the pull request before. A
+    /// record from before this field does not say, and counts as another.
+    #[serde(default)]
+    first: bool,
 }
 
 pub struct Visits {
@@ -81,30 +75,27 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
-        let moved = match (old, self.seen.get(&pr)) {
-            (Some(same), _) => same.moved,
-            (None, None) => None,
-            (None, Some(other)) if other.made == evt.created => Some(other.told.max(other.after)),
-            (None, Some(_)) => unexplained(),
-        };
+        let first = old.map_or(!self.seen.contains_key(&pr), |old| old.first);
         let mut seen = self.seen.clone();
         let new = Seen {
             visit: visit.to_owned(),
             after,
             made: evt.created,
             told,
-            moved,
+            first,
         };
         seen.insert(pr, new);
         self.save(seen).await?;
         Ok(after)
     }
 
-    /// The place through which the lander had found the branch at another visit
-    /// than the noted one. `None` if it saw no other. Only a push that is told of
-    /// after it can be the move to this visit.
-    pub fn moved(&self, pr: u64) -> Option<u64> {
-        self.seen.get(&pr)?.moved
+    /// The first EVT place that is proved to be of the noted visit. The lander
+    /// saw another visit end by `after`, and cannot tell when: a push that was told
+    /// of by then can be of a visit between the two. Of the first visit that it
+    /// saw, only the events can say, and this is 0.
+    pub fn began(&self, pr: u64) -> Option<u64> {
+        let seen = self.seen.get(&pr)?;
+        Some(if seen.first { 0 } else { seen.after + 1 })
     }
 
     /// The pull requests with a visit.

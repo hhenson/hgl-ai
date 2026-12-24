@@ -39,15 +39,13 @@ pub(crate) struct Present {
 }
 
 impl Present {
-    /// By the newest push that the events show, also one to the same commit. If
-    /// the lander saw the visit change and no push told since explains it, only
-    /// what came after the lander saw it is proved to be of this visit.
+    /// By the newest push that the events show, also one to the same commit, and
+    /// by the receiver's word. The two are not joined: neither names the other, so
+    /// a push told of before the lander saw the visit does not prove it.
     pub fn of(seen: &Seen, asked: Option<&Asked>) -> Self {
-        let after = seen.after.max(asked.map_or(0, |a| a.after));
-        let untold = asked.is_some_and(|a| a.moved.is_some_and(|at| seen.after <= at));
         Self {
-            after,
-            began: if untold { after + 1 } else { seen.after },
+            after: seen.after.max(asked.map_or(0, |a| a.after)),
+            began: seen.after.max(asked.map_or(0, |a| a.began)),
         }
     }
 }
@@ -178,12 +176,20 @@ pub(crate) fn check(
         let all = originals.iter().copied();
         all.filter(move |m| m.place.seq > after)
     };
-    let asked = present()
-        .filter_map(|m| request(m, t))
-        .rfind(|asked| asked.trigger >= began);
-    let asked = asked.context(
-        "missing: the coordinator's request for the designer's read of the contract at this head",
-    )?;
+    let requests = || present().filter_map(move |m| request(m, t));
+    let asked = requests().rfind(|asked| asked.trigger >= began);
+    let asked = asked.with_context(|| {
+        let mut why = "missing: the coordinator's request for the designer's read of the \
+                       contract at this head"
+            .to_owned();
+        if let Some(old) = requests().next_back() {
+            why += &format!(
+                ": the one at EVT {} answers EVT {}, and this visit is proved only from EVT {began}",
+                old.m.place.seq, old.trigger
+            );
+        }
+        why
+    })?;
     let designer = designer.context("missing: the rules name no single designer")?;
     ensure!(
         asked.to == designer,
@@ -686,6 +692,8 @@ mod tests {
                 Err(e) => {
                     let e = e.to_string();
                     assert!(!holds && e.contains("the coordinator's request"), "{e}");
+                    let why = format!("EVT 7 answers EVT {trigger}, and this visit");
+                    assert!(e.contains(&why), "{e}");
                 }
             }
         }

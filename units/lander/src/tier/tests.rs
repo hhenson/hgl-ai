@@ -913,15 +913,17 @@ mod visits {
         assert!(assigned(t, &events, old, None));
     }
 
-    /// What the receiver said, with the EVT tail at `after`.
-    fn answered(after: usize, moved: Option<usize>) -> crate::journal::Asked {
+    /// What the receiver said, with the EVT tail at `after`. `first`: the lander
+    /// saw no other visit before.
+    fn answered(after: usize, first: bool) -> crate::journal::Asked {
+        let after = after as u64;
         crate::journal::Asked {
             receiver: "e".repeat(32),
             visit: "d".repeat(64),
             facts: "f".repeat(64),
             issues: vec![],
-            after: after as u64,
-            moved: moved.map(|at| at as u64),
+            after,
+            began: if first { 0 } else { after + 1 },
         }
     }
 
@@ -929,55 +931,37 @@ mod visits {
     #[test]
     fn a_delayed_assignment_from_before_a_move_that_no_event_told_of_does_not_count() {
         let (t, mut events) = initial();
-        let known = events.len();
         next(&mut events, 3);
         let after = events.len();
         next(&mut events, 3);
-        let moved = answered(after, Some(known));
+        let moved = answered(after, false);
         for (trigger, holds) in [(after - 1, false), (after, false), (after + 1, true)] {
             assert_eq!(assigned(t, &events, trigger, Some(&moved)), holds);
         }
         // The first visit that the lander saw can be older than its question.
-        assert!(assigned(
-            t,
-            &events,
-            after - 1,
-            Some(&answered(after, None))
-        ));
+        let first = answered(after, true);
+        assert!(assigned(t, &events, after - 1, Some(&first)));
     }
 
-    /// The lander knew the branch at A. The coordinator's request answers an
-    /// event after the push, before the lander asks the receiver again, and is on
-    /// record after that. The coordinator does not ask again.
+    /// The lander knew an earlier visit, and then a push to A is told. The branch
+    /// can go A, B, A before the lander asks again, and no event tells of it. So an
+    /// assignment that answers that push, or what follows it, is not proved. One
+    /// that answers an event after the lander asked is.
     #[test]
-    fn a_push_that_was_told_begins_the_visit_that_the_lander_sees_later() {
-        for returns in [false, true] {
-            let (mut t, mut events) = initial();
-            let other = "b".repeat(40);
-            push(&mut events, &other, 72);
-            if returns {
-                next(&mut events, 3).env.about.as_mut().unwrap().head = Some(other.clone());
-            } else {
-                t.head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-                // Labels and reads of the new head follow its push.
-                events.pop();
-            }
-            let known = events.len();
-            push(&mut events, t.head, 73);
-            let pushed = events.len();
-            next(&mut events, 3).env.about.as_mut().unwrap().head = Some(t.head.into());
-            let trigger = events.len();
-            next(&mut events, 3).env.about.as_mut().unwrap().head = Some(t.head.into());
-            let after = events.len();
-            let seen = answered(after, Some(known));
-            assert!(assigned(t, &events, trigger, Some(&seen)));
-            assert!(assigned(t, &events, pushed, Some(&seen)));
-            assert!(!assigned(t, &events, known, Some(&seen)));
-            // A later move that no event told of: that push does not explain it.
-            next(&mut events, 3).env.about.as_mut().unwrap().head = Some(t.head.into());
-            let later = answered(events.len(), Some(after));
-            assert!(!assigned(t, &events, trigger, Some(&later)));
+    fn a_told_push_does_not_prove_the_visit_that_the_lander_sees_later() {
+        let (t, mut events) = initial();
+        push(&mut events, &"b".repeat(40), 72);
+        push(&mut events, t.head, 73);
+        let pushed = events.len();
+        next(&mut events, 3);
+        let after = events.len();
+        let seen = answered(after, false);
+        for trigger in pushed..=after {
+            assert!(assigned(t, &events, trigger, None));
+            assert!(!assigned(t, &events, trigger, Some(&seen)), "{trigger}");
         }
+        next(&mut events, 3);
+        assert!(assigned(t, &events, after + 1, Some(&seen)));
     }
 
     #[test]
