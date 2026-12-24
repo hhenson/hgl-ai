@@ -728,7 +728,8 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
             "stale" => {
                 let guard = |model: &str| {
                     json!({"runtime":"codex","profile":"codex-b","model":model,
-                        "account":"00000000abcd","max_age_s":1800,"limits":[]})
+                        "account":"00000000abcd","max_age_s":1800,
+                        "limits":[{"scope":"all","window":"week"}]})
                 };
                 revise(&p, "rules", "doc.rules.rules", |r| {
                     r["usage_dispatch"] = json!({"guards":{"sol":guard(SOL),
@@ -751,6 +752,10 @@ async fn a_review_goes_out_once_usage_has_the_reading_of_the_sign_in() {
         back.body["account"] = json!("00000000abcd");
         play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
         play(&ctx, &m).await;
+        // The login alone holds it back, and not the rules.
+        let held = decisions(&p, "escalate").remove(0);
+        let why = held.body["reason"].as_str().unwrap();
+        assert!(why.contains("codex-b: signed-out"), "{before}: {why}");
         play(&ctx, &back).await;
         assert!(asks(&p).is_empty(), "{before}");
         let resets = |p: &Player| {
