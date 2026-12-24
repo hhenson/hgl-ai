@@ -81,10 +81,12 @@ async fn copies_in_the_archive_hold_the_roll() {
     let (mut f, running) = memory().await;
     f.seed_builder().await;
     record(&f, BUILD, json!({"units/builder/unit.toml":manifest()})).await;
+    // The same text as in the record, until the roll is ordered.
+    let file = staged(&f, "builder/unit.toml");
+    std::fs::write(&file, manifest()).unwrap();
     let p = f.tick().await;
     assert!(p.flight.is_some(), "{:?}", p.blocked);
-    let file = staged(&f, "builder/unit.toml");
-    std::fs::write(file, manifest() + "commands = ['more']\n").unwrap();
+    std::fs::write(&file, manifest() + "commands = ['more']\n").unwrap();
     f.opts.taken = Some(f.opts.manifests.clone());
     f.apply(&p, &Fake::new(false)).await.unwrap();
     let report = f.report().await;
