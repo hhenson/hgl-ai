@@ -36,6 +36,43 @@ async fn a_visit_keeps_its_first_place_and_a_return_gets_a_new_one() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_first_visit_seen_can_have_begun_before_it_was_seen() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.began(12), None);
+    event(&hub, 12, "pull-request-opened").await?;
+    visits.note(12, "a", 1).await?;
+    assert_eq!(visits.began(12), Some(0));
+    // A push told of since does not say which visit it began.
+    event(&hub, 12, "pull-request-synchronized").await?;
+    visits.note(12, "a", 2).await?;
+    assert_eq!(visits.began(12), Some(0));
+    event(&hub, 12, "pull-request-synchronized").await?;
+    assert_eq!(visits.note(12, "b", 3).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    event(&hub, 12, "pull-request-edited").await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert_eq!(visits.note(12, "b", 4).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    // A record of an earlier version does not say that it was the first.
+    let name = "doc.lander.visits.demo";
+    let mut doc = lander.doc_get(name).await?.unwrap();
+    let old = doc.value["seen"]["12"].as_object_mut().unwrap();
+    old.remove("first").unwrap();
+    lander.doc_update(name, doc.value, doc.revision).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.note(12, "b", 5).await?, 3);
+    assert_eq!(visits.began(12), Some(4));
+    // Nor do the places of an EVT that was made again.
+    hub.remake_stream("EVT");
+    event(&hub, 12, "pull-request-read").await?;
+    assert_eq!(visits.note(12, "b", 1).await?, 1);
+    assert_eq!(visits.began(12), Some(2));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_place_means_nothing_once_evt_was_made_again() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let mut visits = Visits::load(Arc::new(hub.connect("lander")), "demo").await?;
@@ -105,62 +142,6 @@ fn told(seq: u64, head: &str, push: Option<u64>) -> Message {
         "time":"20261222T090000Z","sender":"forge",
         "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
     Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
-}
-
-/// A new head is no return, however late it is seen.
-#[test]
-fn a_return_is_the_newest_push_back_to_a_head_that_was_left() {
-    let head = "a".repeat(40);
-    let mut unnamed = told(4, "b", Some(2));
-    unnamed.env.about.as_mut().unwrap().head = None;
-    for (facts, want) in [
-        (vec![], 0),
-        (vec![told(2, "a", Some(1)), told(3, "a", None)], 0),
-        (vec![told(2, "b", Some(1)), told(3, "a", Some(2))], 0),
-        // It is away, or only a read or an old push names it again.
-        (vec![told(2, "a", Some(1)), told(3, "b", Some(2))], 0),
-        (
-            vec![
-                told(2, "a", Some(1)),
-                told(3, "b", Some(2)),
-                told(4, "a", None),
-                told(5, "a", Some(1)),
-            ],
-            0,
-        ),
-        (
-            vec![
-                told(2, "a", Some(1)),
-                told(3, "b", Some(2)),
-                told(4, "a", None),
-                told(5, "a", Some(3)),
-                told(6, "a", Some(3)),
-            ],
-            5,
-        ),
-        (
-            vec![
-                told(2, "a", Some(1)),
-                told(3, "b", Some(2)),
-                told(4, "a", Some(3)),
-                told(5, "b", Some(4)),
-                told(6, "a", Some(5)),
-            ],
-            6,
-        ),
-        (
-            vec![told(2, "a", Some(1)), unnamed, told(5, "a", Some(3))],
-            5,
-        ),
-    ] {
-        assert_eq!(
-            returned(facts.iter(), ("demo", 34, &head)),
-            want,
-            "{facts:?}"
-        );
-        assert_eq!(returned(facts.iter(), ("demo", 35, &head)), 0);
-        assert_eq!(returned(facts.iter(), ("other", 34, &head)), 0);
-    }
 }
 
 #[test]

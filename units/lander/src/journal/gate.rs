@@ -52,6 +52,9 @@ pub struct Asked {
     pub issues: Vec<u64>,
     /// Evidence for this visit is stored after this EVT place.
     pub after: u64,
+    /// The first EVT place proved to be of this visit, or 0 if the lander saw
+    /// no other visit before.
+    pub began: u64,
 }
 
 /// A bound place as the hub gave it, before what it holds was read.
@@ -469,7 +472,8 @@ impl Gate<'_> {
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
-        let after = seen.after.max(self.asked.map_or(0, |a| a.after));
+        let present = contract_read::Present::of(&seen, self.asked.ok());
+        let after = present.after;
         let read = risk::Read {
             events: self.events,
             issues: self.issues,
@@ -507,7 +511,7 @@ impl Gate<'_> {
                 // designer while the gate runs.
                 let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, after, designer, |who, seq| {
+                    contract_read::check(target, &originals, present, designer, |who, seq| {
                         (self.revoked)(who, seq) || listed(who, seq)
                     })
                 });
