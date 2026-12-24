@@ -116,12 +116,21 @@ that names it. A question that nothing will answer is closed with
 
 ### What one message reads
 
-One message reads the seats, state's tasks and pull requests, the issues' texts, the
-questions and the accounts' readings at most once each, at their first use, for all the
-tasks that it judges (#4854, `src/dispatch/reading.rs`). A later change by another unit
-comes with an event or a wake of its own, whose message reads anew. After a request to
-a bridge to bind a worker or to void a bind, answered or not, that seat alone is read
-again. The rules, the pool and what else must be newest are read from the hub each time.
+A message reads the seats, state's tasks and pull requests, the issues' texts, the
+questions and the accounts' readings once for all the tasks that it judges, each at its
+first use (#4854, `src/dispatch/reading.rs`). The rules, the pool and what else must be
+newest are read from the hub each time. Two rules keep a pick from an old reading:
+
+- The reading ends, and the next use reads anew: where the pool is at a revision that
+  this message did not save, after each request to a bridge or the lander, answered or
+  not, and where a seat's document is seen to differ.
+- A place is given only by a reading that began after the task's journal was loaded, and
+  that has not ended since. Else the task is judged again before anything is saved. A
+  refusal stands.
+
+So a message that gives no place reads each prefix once, and each place given adds at most
+two readings, however many tasks wait. A question to the owner that opens between the last
+reading and the bind request can still be missed.
 
 The tasks' rows stay in memory between messages. They are good for one revision of
 `doc.coordinator.pool`, which each save moves on. If the pool is at another revision,

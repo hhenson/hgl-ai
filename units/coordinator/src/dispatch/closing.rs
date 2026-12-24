@@ -257,10 +257,11 @@ fn in_force(key: &str, doc: &Value, task: &Task) -> Option<Seat> {
 /// proves nothing of it.
 pub(super) async fn worker_doc(hub: &dyn Hub, w: &Worker) -> Result<Option<Value>> {
     let doc = hub.doc_get(&doc_key(&w.seat())?).await?.map(|d| d.value);
-    Ok(doc.filter(|doc| {
-        serde_json::from_value::<Worker>(doc["seat"].clone()).is_ok_and(|seat| seat == *w)
-            && names(doc, &w.task)
-    }))
+    Ok(doc.filter(|doc| is_of(doc, w)))
+}
+
+pub(super) fn is_of(doc: &Value, w: &Worker) -> bool {
+    Worker::deserialize(&doc["seat"]).is_ok_and(|seat| seat == *w) && names(doc, &w.task)
 }
 
 fn names(doc: &Value, task: &Task) -> bool {
@@ -737,16 +738,13 @@ impl Handling<'_> {
         if hub.fetch(&asked.id).await?.is_some() {
             return Ok(Evidence::Written);
         }
-        let evidence = reconcile(hub, &bind, "", &mut None).await?;
+        let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence != Evidence::Unknown {
             return Ok(evidence);
         }
         let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-        let voided = self
-            .reading
-            .ask_bridge(hub, bind.worker, bind.void(), until);
-        let answer = voided.await?;
-        let evidence = reconcile(hub, &bind, "", &mut None).await?;
+        let answer = self.reading.ask(hub, bind.void(), until).await?;
+        let evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
             *silent = Some(Unanswered::of(&bind));
         }

@@ -871,9 +871,12 @@ impl Handling<'_> {
         let sent = clock.now();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(land.ask(&task), sent + valid) => Some(answer?),
+            answer = hub.request(land.ask(&task), sent + valid) => Some(answer),
             () = clock.until(sent + wait) => None,
         };
+        // As after `Reading::ask`: anything can have changed during the wait.
+        self.reading.end();
+        let answer = answer.transpose()?;
         let faults = land.fault.take().map_or(0, |f| f.times);
         let Some(Answer::Reply(answer)) = answer else {
             if faults > 0 {

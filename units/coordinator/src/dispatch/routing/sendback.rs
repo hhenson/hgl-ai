@@ -571,7 +571,8 @@ impl Handling<'_> {
                 Some(step) => {
                     let step = step.of_life(row.life());
                     hub.fetch(&order.id).await?.is_some()
-                        || reconcile(hub, &step, "", &mut None).await? == Evidence::Written
+                        || reconcile((hub, &self.reading), &step, "", &mut None).await?
+                            == Evidence::Written
                 }
                 None => false,
             };

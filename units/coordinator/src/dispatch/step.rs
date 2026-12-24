@@ -283,6 +283,7 @@ impl Handling<'_> {
             })
         };
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             let outcome = match &ask.land {
                 _ if ask.closes => {
                     let asked = asked_by(&req.env.id, &ask, tuning.step_reason_bytes);
@@ -665,7 +666,7 @@ impl Handling<'_> {
                 pick.reason += &format!("; set aside: {}", set_aside.join("; "));
             }
             pick.reason += &format!("; the operator: {}", asked.reason);
-            j.reservations.push((worker.clone(), pick.binding.clone()));
+            j.reserve(&worker, &pick.binding)?;
             j.row.pending = Some(Step {
                 trigger: 0,
                 completed: None,
@@ -717,13 +718,11 @@ impl Handling<'_> {
             return Ok(Ok(()));
         }
         let bind = step.request().of_life(j.row.life());
-        let mut evidence = reconcile(hub, &bind, "", &mut None).await?;
+        let mut evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let voided = bind.void_at(host);
-            let voided = self.reading.ask_bridge(hub, bind.worker, voided, until);
-            let answer = voided.await?;
-            evidence = reconcile(hub, &bind, "", &mut None).await?;
+            let answer = self.reading.ask(hub, bind.void_at(host), until).await?;
+            evidence = reconcile((hub, &self.reading), &bind, "", &mut None).await?;
             ensure!(
                 evidence != Evidence::Unknown || !matches!(answer, Answer::NoAnswer { .. }),
                 "the bridge of {host} did not answer"

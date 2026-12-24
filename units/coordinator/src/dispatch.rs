@@ -32,7 +32,7 @@ mod step;
 mod triage;
 use closing::Lands;
 pub use reading::Kept;
-pub(crate) use reading::Reading;
+pub(crate) use reading::{Reading, Text};
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
@@ -148,6 +148,11 @@ struct Journal {
     /// What the message that loaded it has read.
     #[serde(skip)]
     reading: Reading,
+    /// When it was loaded, and when the reading began that its places are of.
+    #[serde(skip)]
+    loaded: u64,
+    #[serde(skip)]
+    judged: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,7 +418,7 @@ impl Row {
             return Ok(Vec::new());
         }
         let open = reading.questions(hub).await?;
-        self.asks_of(hub, reading, open).await
+        self.asks_of(hub, reading, &open).await
     }
 
     /// Those of these open questions that hold this task.
@@ -511,26 +516,34 @@ impl Journal {
         trigger: Option<u64>,
         history_reads: usize,
     ) -> Result<(Self, Option<Revision>)> {
+        let loaded;
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
-                reading.kept().read(revision, &journal.row)?;
+                loaded = reading.loaded(Some((revision, &journal.row)))?;
                 if journal.row.task != *task {
                     journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
                 }
                 (journal, Some(revision))
             }
-            None => (
-                Self {
-                    reservations: Vec::new(),
-                    reserved_asks: Vec::new(),
-                    row: Row::read(hub, task).await?,
-                    reading: Reading::default(),
-                },
-                None,
-            ),
+            None => {
+                loaded = reading.loaded(None)?;
+                let row = Row::read(hub, task).await?;
+                (
+                    Self {
+                        reservations: Vec::new(),
+                        reserved_asks: Vec::new(),
+                        row,
+                        reading: Reading::default(),
+                        loaded: 0,
+                        judged: None,
+                    },
+                    None,
+                )
+            }
         };
         journal.reading = reading.clone();
+        journal.loaded = loaded;
         journal
             .row
             .review
@@ -544,7 +557,7 @@ impl Journal {
         let value = serde_json::to_value(self)?;
         let row = Row::deserialize(&value["row"])?;
         let saved = crate::evidence::save(hub, KEY, rev, value).await?;
-        self.reading.kept().saved(rev, saved, row);
+        self.reading.saved(rev, saved, row);
         Ok(saved)
     }
 
@@ -558,6 +571,21 @@ impl Journal {
         }
     }
 
+    /// Whether the places that this step goes by, if any, were read after its
+    /// journal, and nothing has ended that reading. Only then can a pick be saved,
+    /// since the save shows that the pool has not moved in between.
+    fn fresh(&self) -> bool {
+        self.judged
+            .is_none_or(|began| began > self.loaded && began == self.reading.began())
+    }
+
+    /// Hold the place of a pick until the bridge shows its bind.
+    fn reserve(&mut self, worker: &Worker, binding: &Binding) -> Result<()> {
+        ensure!(self.fresh(), "a pick by an old reading");
+        self.reservations.push((worker.clone(), binding.clone()));
+        Ok(())
+    }
+
     fn unread(&self, s: &Snapshot) -> Option<Unreadable> {
         s.unread.get(&self.row.task).cloned().map(Unreadable)
     }
@@ -568,7 +596,7 @@ impl Journal {
         let mut s = self.bound(hub).await?;
         let reading = self.reading.clone();
         let reading = &reading;
-        let open = reading.questions(hub).await?;
+        let open = &reading.questions(hub).await?;
         if open.is_empty() {
             return Ok(s);
         }
@@ -593,6 +621,7 @@ impl Journal {
     /// The places taken, whether the owner is asked or not. This only reads.
     async fn bound(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
         let mut s = self.reading.seats(hub).await?;
+        self.judged = Some(self.reading.began());
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
         // A document that cannot be read settles none.
@@ -702,14 +731,17 @@ enum Evidence {
 // A retry can be refused by the kit before reaching the bridge. Only the
 // seat's binding history can establish whether a previous attempt wrote.
 async fn reconcile(
-    hub: &dyn Hub,
+    (hub, reading): (&dyn Hub, &Reading),
     step: &Bind<'_>,
     reason: &str,
     deferred: &mut Option<Waiting>,
 ) -> Result<Evidence> {
     let binding = step.binding;
     let mut running = None;
-    if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
+    let key = closing::doc_key(&step.worker.seat())?;
+    let doc = hub.doc_get(&key).await?.map(|d| d.value);
+    reading.seen(&key, doc.as_ref());
+    if let Some(doc) = doc.filter(|doc| closing::is_of(doc, step.worker)) {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
         let mut fenced = doc["cleared"] == true && step.life.is_none();
@@ -974,7 +1006,7 @@ impl Dispatch {
 
 impl Handling<'_> {
     async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
-        let Some((rows, revision)) = self.reading.kept().rows(hub).await? else {
+        let Some((rows, revision)) = self.reading.rows(hub).await? else {
             return Ok(Vec::new());
         };
         let rules = rules(hub).await?;
@@ -1162,7 +1194,7 @@ impl Handling<'_> {
     async fn hold(&self, hub: &dyn Hub, row: &mut Row, trigger: u64, start: bool) -> Result<bool> {
         use crate::question;
         let open = row.asks_owner(hub, &self.reading).await?;
-        question::set(hub, &row.task, trigger, &open).await?;
+        question::set(hub, &self.reading, &row.task, trigger, &open).await?;
         if open.is_empty() {
             // Whatever it waits for next is news, also a word of the owner's.
             if !row.questions.is_empty() && row.parked == Some(For::Owner) {
@@ -1308,7 +1340,7 @@ impl Handling<'_> {
     /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
     /// can have another word, as where its account is spent too.
     async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
-        let Some((mut all, _)) = self.reading.kept().rows(hub).await? else {
+        let Some((mut all, _)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
         all.retain(|r| !r.work.ended);
@@ -1383,8 +1415,7 @@ impl Handling<'_> {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
             let request = bind.bind();
             let id = request.id.clone().unwrap();
-            let answer = self.reading.ask_bridge(hub, &step.worker, request, until);
-            let Answer::Reply(answer) = answer.await? else {
+            let Answer::Reply(answer) = self.reading.ask(hub, request, until).await? else {
                 return Err(Unanswered::of(&bind).into());
             };
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
@@ -1394,8 +1425,13 @@ impl Handling<'_> {
                 State::Accepted => bail!("bind not complete"),
                 State::Refused => {
                     let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
-                    let mut evidence =
-                        reconcile(hub, &bind, &reason, &mut journal.row.deferred).await?;
+                    let mut evidence = reconcile(
+                        (hub, &self.reading),
+                        &bind,
+                        &reason,
+                        &mut journal.row.deferred,
+                    )
+                    .await?;
                     if retry && evidence == Evidence::Unknown {
                         // A void can outlive the running turn. Save its wait
                         // alongside the pending step before asking the bridge.
@@ -1407,12 +1443,14 @@ impl Handling<'_> {
                         // also mean the bridge found the original binding.
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-                        let voided = self
-                            .reading
-                            .ask_bridge(hub, bind.worker, bind.void(), until);
-                        let answer = voided.await?;
-                        evidence =
-                            reconcile(hub, &bind, &reason, &mut journal.row.deferred).await?;
+                        let answer = self.reading.ask(hub, bind.void(), until).await?;
+                        evidence = reconcile(
+                            (hub, &self.reading),
+                            &bind,
+                            &reason,
+                            &mut journal.row.deferred,
+                        )
+                        .await?;
                         if evidence == Evidence::Unknown
                             && matches!(answer, Answer::NoAnswer { .. })
                         {
@@ -1510,6 +1548,7 @@ impl Handling<'_> {
             s.workers.get(worker).and_then(|h| h.current.as_ref()) == Some(&pick.binding),
             "ask requires a bind"
         );
+        ensure!(journal.fresh(), "a pick by an old reading");
         journal.reserved_asks.push(ReservedAsk {
             worker: worker.clone(),
             binding: pick.binding.clone(),
@@ -1608,7 +1647,7 @@ impl Handling<'_> {
         // another task, or a wake, is no event of this one.
         let turn = if freed { 0 } else { trigger.saturating_sub(1) };
         let due = row.work.labels_at.max(turn);
-        for (task, doc) in self.reading.slots(hub, s).await? {
+        for (task, doc) in self.reading.slots(hub, s).await?.iter() {
             if *task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
@@ -1707,7 +1746,7 @@ impl Handling<'_> {
     /// A bind that gets no answer leaves its task for later, and the others are
     /// still offered the room (#4239).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
-        let Some((mut all, mut revision)) = self.reading.kept().rows(hub).await? else {
+        let Some((mut all, mut revision)) = self.reading.rows(hub).await? else {
             return Ok(());
         };
         // Work in hand goes before a new task.
@@ -1721,8 +1760,7 @@ impl Handling<'_> {
             for task in &stopped {
                 Box::pin(self.route(hub, task, trigger)).await?;
             }
-            let kept = self.reading.kept();
-            (all, revision) = kept.rows(hub).await?.context("missing task pool")?;
+            (all, revision) = self.reading.rows(hub).await?.context("missing task pool")?;
         }
         // Also those whose bind was asked for just now.
         let held = again::held(&BIND, hub).await?;
@@ -1861,36 +1899,43 @@ impl Handling<'_> {
         (trigger, freed): (u64, bool),
         previous_class: Option<Complexity>,
     ) -> Result<usize> {
-        let mut snapshot = journal.taken(hub).await?;
-        let unread = journal.unread(&snapshot);
-        let row = &mut journal.row;
-        row.deferred = None;
-        row.wants_room = false;
-        row.awaits = None;
-        row.short = None;
-        // Label edits can arrive in pieces while the queue still shows
-        // ready. A held task keeps its last complete class and its slot.
-        if row.work.control.is_some() || snapshot.staffed().contains(&row.task) {
-            row.work.class = row.work.class.or(previous_class);
-        } else if let Some(unread) = unread {
-            // The event is folded all the same. The next try offers the room.
-            row.wants_room = true;
-            self.read_later(hub, &row.task, trigger, &unread).await?;
-        } else if row.work.class.is_some() || trigger > row.work.labels_at {
-            // A skipped relabel before a turn end can restore the class.
-            row.pending = self
-                .ready(hub, row, (trigger, freed), &mut snapshot)
-                .await?;
-            row.wants_room |= row.pending.as_ref().is_some_and(|s| s.choice.is_err());
-            if let Some(step) = &row.pending
-                && let Ok(pick) = &step.choice
-            {
-                journal
-                    .reservations
-                    .push((step.worker.clone(), pick.binding.clone()));
+        loop {
+            let mut snapshot = journal.taken(hub).await?;
+            let unread = journal.unread(&snapshot);
+            let row = &mut journal.row;
+            row.deferred = None;
+            row.wants_room = false;
+            row.awaits = None;
+            row.short = None;
+            // Label edits can arrive in pieces while the queue still shows
+            // ready. A held task keeps its last complete class and its slot.
+            if row.work.control.is_some() || snapshot.staffed().contains(&row.task) {
+                row.work.class = row.work.class.or(previous_class);
+            } else if let Some(unread) = unread {
+                // The event is folded all the same. The next try offers the room.
+                row.wants_room = true;
+                self.read_later(hub, &row.task, trigger, &unread).await?;
+            } else if row.work.class.is_some() || trigger > row.work.labels_at {
+                // A skipped relabel before a turn end can restore the class.
+                let step = self
+                    .ready(hub, row, (trigger, freed), &mut snapshot)
+                    .await?;
+                if step.as_ref().is_some_and(|s| s.choice.is_ok()) && !journal.fresh() {
+                    self.reading.end();
+                    continue;
+                }
+                let row = &mut journal.row;
+                row.pending = step;
+                row.wants_room |= row.pending.as_ref().is_some_and(|s| s.choice.is_err());
+                if let Some(step) = &row.pending
+                    && let Ok(pick) = &step.choice
+                {
+                    let (worker, binding) = (step.worker.clone(), pick.binding.clone());
+                    journal.reserve(&worker, &binding)?;
+                }
             }
+            return Ok(snapshot.in_hand().len());
         }
-        Ok(snapshot.in_hand().len())
     }
 
     /// What this delivery says, with the message that says it: the first copy

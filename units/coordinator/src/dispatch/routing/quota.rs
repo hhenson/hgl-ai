@@ -316,8 +316,14 @@ impl Handling<'_> {
         // Also for a pick: the bridge can refuse its bind.
         spent.short = listed(trigger, rules.spent(&usage, &signed_out, now));
         match pool.recommend(&worker, class, Request::Failover, None) {
+            Ok(_) if !j.fresh() => {
+                // The owner can have been asked since, too.
+                self.reading.end();
+                self.see_held(hub, j, rev, trigger).await?;
+                Box::pin(self.fail_over(hub, j, rev, trigger)).await
+            }
             Ok(pick) => {
-                j.reservations.push((worker.clone(), pick.binding.clone()));
+                j.reserve(&worker, &pick.binding)?;
                 j.row.pending = Some(Step {
                     trigger,
                     completed: None,

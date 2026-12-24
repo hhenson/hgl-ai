@@ -494,6 +494,7 @@ impl Handling<'_> {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             match Box::pin(self.review_asked(hub, &ask)).await {
                 Ok((said, before)) => return said.reply(before),
                 Err(e) => last = e.to_string(),
@@ -802,7 +803,7 @@ impl Handling<'_> {
         revision: Revision,
     ) -> Result<Result<(), String>> {
         if bind && let Some((w, b)) = &intent.reviewer {
-            j.reservations.push((w.clone(), b.clone()));
+            j.reserve(w, b)?;
         }
         let routing = &mut j.row.routing;
         let old = routing.review.take().filter(|o| o.sent).map(|o| o.id);
@@ -970,7 +971,16 @@ impl Handling<'_> {
         let done = if due {
             self.send_landed(hub, j, rev, true).await?
         } else {
-            let plan = Box::pin(self.plan_landed(hub, j)).await?;
+            let mut plan = Box::pin(self.plan_landed(hub, j)).await?;
+            if plan.pick.as_ref().is_ok_and(|(_, bind)| *bind) && !j.fresh() {
+                // The owner can have been asked since, too.
+                self.reading.end();
+                self.see_held(hub, j, rev, at).await?;
+                if j.row.held {
+                    return Ok(true);
+                }
+                plan = Box::pin(self.plan_landed(hub, j)).await?;
+            }
             let landed = j.row.routing.landed.as_ref();
             let none_out = landed.is_some_and(|l| l.asked.is_none());
             match plan.pick {

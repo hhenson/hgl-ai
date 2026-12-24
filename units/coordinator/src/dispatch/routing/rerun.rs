@@ -303,9 +303,12 @@ impl Handling<'_> {
         let id = request.id.clone();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(request, sent + valid) => Some(answer?),
+            answer = hub.request(request, sent + valid) => Some(answer),
             () = clock.until(sent + wait) => None,
         };
+        // As after `Reading::ask`: anything can have changed during the wait.
+        self.reading.end();
+        let answer = answer.transpose()?;
         let Some(Answer::Reply(answer)) = answer else {
             return Ok(Some(Later::Unanswered(due())));
         };

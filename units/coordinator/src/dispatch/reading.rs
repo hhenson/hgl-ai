@@ -1,8 +1,16 @@
 //! What one message reads of the hub, once for all the tasks that it judges
 //! (#4854). Each prefix is read at its first use, so a message that needs none
-//! reads none. A later change by another unit comes with an event or a wake of
-//! its own, whose message makes its own reading. It stands beside the hub: what
-//! must be newest is asked of the hub itself.
+//! reads none. It stands beside the hub: what must be newest is asked of the hub
+//! itself.
+//!
+//! A refusal by an old reading does no harm, since what changed since comes with a
+//! message of its own. Nothing takes an assignment back, so:
+//!
+//! - A reading ends, and the next use reads anew, where the pool moved by another
+//!   hand, after each request that waits for an answer, and where a seat's
+//!   document is seen to differ.
+//! - A pick is saved only by a reading that began after its journal was loaded.
+//!   Else the task is judged again.
 use super::*;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::OnceCell;
@@ -128,20 +136,9 @@ impl Kept {
 }
 
 /// The seat documents, and the places that they show.
-#[derive(Clone, Default)]
 pub(super) struct Seats {
     pub docs: BTreeMap<String, Value>,
     snapshot: Snapshot,
-}
-
-impl Seats {
-    fn new(docs: BTreeMap<String, Value>) -> Self {
-        let mut snapshot = Snapshot::default();
-        for (key, doc) in &docs {
-            snapshot.take(key, doc);
-        }
-        Self { docs, snapshot }
-    }
 }
 
 /// An open pull request, as state holds it.
@@ -154,39 +151,121 @@ struct Open {
 
 /// The reading of one message.
 #[derive(Clone, Default)]
-pub(crate) struct Reading(Arc<Once>);
+pub(crate) struct Reading {
+    kept: Kept,
+    state: Arc<Mutex<Current>>,
+}
+
+#[derive(Default)]
+struct Current {
+    /// Counts the loads of a journal and the beginnings of a reading.
+    step: u64,
+    /// The step at which the reading in hand began, once it is used.
+    began: Option<u64>,
+    /// The pool's revision, as this message read or saved it last.
+    pool: Option<Revision>,
+    once: Arc<Once>,
+}
+
+impl Current {
+    fn end(&mut self) {
+        self.began = None;
+        self.once = Default::default();
+    }
+}
 
 #[derive(Default)]
 struct Once {
-    kept: Kept,
-    seats: tokio::sync::Mutex<Option<Arc<Seats>>>,
-    tasks: OnceCell<Vec<(Task, Value)>>,
-    pulls: OnceCell<Vec<Open>>,
-    questions: OnceCell<Vec<Value>>,
-    texts: Mutex<BTreeMap<Task, Arc<str>>>,
+    seats: OnceCell<Arc<Seats>>,
+    tasks: OnceCell<Arc<Vec<(Task, Value)>>>,
+    pulls: OnceCell<Arc<Vec<Open>>>,
+    questions: OnceCell<Arc<Vec<Value>>>,
+    texts: Mutex<BTreeMap<Task, Arc<Text>>>,
     usage: OnceCell<Vec<crate::UsageRecord>>,
+}
+
+/// The text of an issue and the edit that it stands at, from one read.
+pub(crate) struct Text {
+    pub body: String,
+    pub edit: String,
 }
 
 impl Reading {
     pub(super) fn new(kept: &Kept) -> Self {
-        Self(Arc::new(Once {
+        Self {
             kept: kept.clone(),
-            ..Once::default()
-        }))
+            ..Self::default()
+        }
     }
 
-    pub(super) fn kept(&self) -> &Kept {
-        &self.0.kept
+    /// The reading in hand, which begins with its first use.
+    fn once(&self) -> Arc<Once> {
+        let mut state = lock(&self.state);
+        if state.began.is_none() {
+            state.step += 1;
+            state.began = Some(state.step);
+        }
+        state.once.clone()
+    }
+
+    /// When the reading in hand began. One that is not in use begins later than
+    /// anything yet.
+    pub(super) fn began(&self) -> u64 {
+        lock(&self.state).began.unwrap_or(u64::MAX)
+    }
+
+    /// End the reading. The next use reads anew.
+    pub(super) fn end(&self) {
+        lock(&self.state).end();
+    }
+
+    /// The pool was read at this revision. If this message did not expect it,
+    /// another instance wrote, and its places are not in the reading.
+    fn pool_at(&self, at: Revision) {
+        let mut state = lock(&self.state);
+        if state.pool.is_some_and(|expected| expected != at) {
+            state.end();
+        }
+        state.pool = Some(at);
+    }
+
+    /// A journal was loaded, with this row in the pool. Gives when.
+    pub(super) fn loaded(&self, pool: Option<(Revision, &Row)>) -> Result<u64> {
+        if let Some((at, row)) = pool {
+            self.pool_at(at);
+            self.kept.read(at, row)?;
+        }
+        let mut state = lock(&self.state);
+        state.step += 1;
+        Ok(state.step)
+    }
+
+    /// This message saved the pool.
+    pub(super) fn saved(&self, before: Option<Revision>, at: Revision, row: Row) {
+        lock(&self.state).pool = Some(at);
+        self.kept.saved(before, at, row);
+    }
+
+    /// Every task's row, and the pool revision that they are of.
+    pub(super) async fn rows(&self, hub: &dyn Hub) -> Result<Option<(Vec<Arc<Row>>, Revision)>> {
+        let read = self.kept.rows(hub).await?;
+        if let Some((_, at)) = &read {
+            self.pool_at(*at);
+        }
+        Ok(read)
     }
 
     pub(super) async fn seat_documents(&self, hub: &dyn Hub) -> Result<Arc<Seats>> {
-        let mut seats = self.0.seats.lock().await;
-        if let Some(seats) = &*seats {
-            return Ok(seats.clone());
-        }
-        let docs = keyed(hub, "doc.bridge.seat.").await?;
-        let read = Arc::new(Seats::new(docs.into_iter().collect()));
-        Ok(seats.insert(read).clone())
+        let once = self.once();
+        let read = once.seats.get_or_try_init(|| async {
+            let docs: BTreeMap<_, _> = keyed(hub, "doc.bridge.seat.").await?.into_iter().collect();
+            let mut snapshot = Snapshot::default();
+            for (key, doc) in &docs {
+                snapshot.take(key, doc);
+            }
+            anyhow::Ok(Arc::new(Seats { docs, snapshot }))
+        });
+        Ok(read.await?.clone())
     }
 
     /// Every seat that the bridges have on record.
@@ -194,62 +273,52 @@ impl Reading {
         Ok(self.seat_documents(hub).await?.snapshot.clone())
     }
 
-    /// Read the document of this worker's seat again, whose bridge was asked to
-    /// change it. A pick after a void must see the number that is gone.
-    async fn seat_again(&self, hub: &dyn Hub, w: &Worker) -> Result<()> {
-        let mut seats = self.0.seats.lock().await;
-        let Some(read) = &mut *seats else {
-            return Ok(());
-        };
-        let key = closing::doc_key(&w.seat())?;
-        let doc = hub.doc_get(&key).await?.filter(|d| !d.is_deleted());
-        let mut docs = std::mem::take(&mut Arc::make_mut(read).docs);
-        match doc {
-            Some(doc) => docs.insert(key, doc.value),
-            None => docs.remove(&key),
-        };
-        *read = Arc::new(Seats::new(docs));
-        Ok(())
+    /// A seat's document was read by itself. If the reading has another, it is old.
+    pub(super) fn seen(&self, key: &str, doc: Option<&Value>) {
+        let mut state = lock(&self.state);
+        let seats = state.once.seats.get();
+        if seats.is_some_and(|seats| seats.docs.get(key) != doc) {
+            state.end();
+        }
     }
 
-    /// Ask the bridge to bind this worker, or to void its bind. Whether it
-    /// answers or not, its seat is read again.
-    pub(super) async fn ask_bridge(
+    /// Ask, and wait for the answer. Anything can change meanwhile, so the reading
+    /// ends, answered or not.
+    pub(super) async fn ask(
         &self,
         hub: &dyn Hub,
-        w: &Worker,
         request: hgl_ai_kit::Draft,
         until: hgl_ai_kit::Time,
     ) -> Result<Answer> {
         let answer = hub.request(request, until).await;
-        let again = self.seat_again(hub, w).await;
-        let answer = answer?;
-        again?;
-        Ok(answer)
+        self.end();
+        Ok(answer?)
     }
 
     /// Every open question to the owner, as its thread.
-    pub(super) async fn questions(&self, hub: &dyn Hub) -> Result<&[Value]> {
-        let read = self
-            .0
+    pub(super) async fn questions(&self, hub: &dyn Hub) -> Result<Arc<Vec<Value>>> {
+        let once = self.once();
+        let read = once
             .questions
-            .get_or_try_init(|| crate::question::all(hub));
-        Ok(read.await?)
+            .get_or_try_init(|| async { anyhow::Ok(Arc::new(crate::question::all(hub).await?)) });
+        Ok(read.await?.clone())
     }
 
     /// The text of the task's issue, as state holds it.
-    pub(crate) async fn text(&self, hub: &dyn Hub, task: &Task) -> Result<Arc<str>> {
-        if let Some(text) = lock(&self.0.texts).get(task) {
+    pub(crate) async fn text(&self, hub: &dyn Hub, task: &Task) -> Result<Arc<Text>> {
+        let once = self.once();
+        if let Some(text) = lock(&once.texts).get(task) {
             return Ok(text.clone());
         }
-        let text: Arc<str> = crate::question::text(hub, task).await?.into();
-        lock(&self.0.texts).insert(task.clone(), text.clone());
+        let text = Arc::new(crate::question::text(hub, task).await?);
+        lock(&once.texts).insert(task.clone(), text.clone());
         Ok(text)
     }
 
     /// The accounts' readings, each spent that a turn ran out on since.
     pub(crate) async fn usage(&self, hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
-        let read = self.0.usage.get_or_try_init(|| async {
+        let once = self.once();
+        let read = once.usage.get_or_try_init(|| async {
             let docs = documents(hub, "doc.usage.account.").await?;
             let read = docs.into_iter().map(serde_json::from_value);
             anyhow::Ok(read.collect::<Result<Vec<_>, _>>()?)
@@ -259,18 +328,24 @@ impl Reading {
 
     /// The task's row, for a step whose journal is loaded.
     pub(super) async fn row(&self, hub: &dyn Hub, task: &Task) -> Result<Arc<Row>> {
-        self.0.kept.row(hub, task).await
+        self.kept.row(hub, task).await
     }
 
     /// Read the slots and PR links that `state` holds into the snapshot.
-    pub(super) async fn slots(&self, hub: &dyn Hub, s: &mut Snapshot) -> Result<&[(Task, Value)]> {
-        let read = self.0.tasks.get_or_try_init(|| async {
+    pub(super) async fn slots(
+        &self,
+        hub: &dyn Hub,
+        s: &mut Snapshot,
+    ) -> Result<Arc<Vec<(Task, Value)>>> {
+        let once = self.once();
+        let read = once.tasks.get_or_try_init(|| async {
             let docs = documents(hub, "doc.state.task.").await?;
             let task = |doc: Value| anyhow::Ok((Task::deserialize(&doc)?, doc));
-            docs.into_iter().map(task).collect::<Result<Vec<_>>>()
+            let tasks = docs.into_iter().map(task).collect::<Result<Vec<_>>>()?;
+            anyhow::Ok(Arc::new(tasks))
         });
-        let tasks = read.await?;
-        for (task, doc) in tasks {
+        let tasks = read.await?.clone();
+        for (task, doc) in tasks.iter() {
             if doc["slot"].is_object() {
                 s.slots.insert(task.clone());
             }
@@ -281,8 +356,9 @@ impl Reading {
         Ok(tasks)
     }
 
-    async fn pulls(&self, hub: &dyn Hub) -> Result<&[Open]> {
-        let read = self.0.pulls.get_or_try_init(|| async {
+    async fn pulls(&self, hub: &dyn Hub) -> Result<Arc<Vec<Open>>> {
+        let once = self.once();
+        let read = once.pulls.get_or_try_init(|| async {
             let mut open = Vec::new();
             for pr in documents(hub, "doc.state.pr.").await? {
                 if pr["closed"] == true || pr.get("landed").is_some() {
@@ -295,9 +371,9 @@ impl Reading {
                     folded: pr["folded"]["place"].as_u64(),
                 });
             }
-            anyhow::Ok(open)
+            anyhow::Ok(Arc::new(open))
         });
-        Ok(read.await?)
+        Ok(read.await?.clone())
     }
 
     pub(super) async fn restore(
@@ -333,7 +409,7 @@ impl Reading {
             ends.insert(task.clone(), row);
             s.tasks.insert(task, work);
         }
-        for pr in self.pulls(hub).await? {
+        for pr in self.pulls(hub).await?.iter() {
             // State can be behind the end that made this room, and nothing
             // offers the room again once it has caught up.
             if let (Some(task), Some(folded)) = (&pr.task, pr.folded) {
@@ -360,56 +436,113 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::hub::memory::{MemoryClient, MemoryHub};
     use serde_json::json;
 
-    fn seat(issue: u64, void: bool) -> Value {
-        let mut binding = json!({"number":1,"host":"host-a","account":"worker-a",
-            "model":"vendor/model-1","session":"s"});
-        if void {
-            binding["void"] = json!(true);
-        }
-        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":issue});
-        json!({"seat":worker,"repo":"demo","issue":issue,"bindings":[binding]})
+    const KEY_7: &str = "doc.bridge.seat.worker.impl.demo.7";
+
+    fn task(issue: u64) -> Task {
+        let repo = "demo".into();
+        Task { repo, issue }
     }
 
-    /// The bridge voids the bind of 7, and answers or not. A pick after that has
-    /// to see it, while what this message read of 8 stays as it was.
-    #[tokio::test]
-    async fn a_seat_is_read_again_once_its_bridge_was_asked() {
-        for answered in [true, false] {
-            let (hub, clock) = MemoryHub::scripted();
-            hub.unit("coordinator", "coordinator", false);
-            hub.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true,
-                "request":[{"name":"req.bridge.bind","senders":["coordinator"]}]}));
-            let bridge = hub.connect("bridge.host-a");
-            let own = hub.connect("coordinator");
-            let worker = |issue| {
-                let repo = "demo".into();
-                Task { repo, issue }.worker("impl")
-            };
-            let key = |issue| format!("doc.bridge.seat.worker.impl.demo.{issue}");
-            let mut at = Vec::new();
-            for issue in [7, 8] {
-                let doc = seat(issue, false);
-                at.push(bridge.doc_create(&key(issue), doc).await.unwrap());
-            }
-            let reading = Reading::default();
-            let bound = |s: &Snapshot, issue| s.workers[&worker(issue)].current.is_some();
-            let before = reading.seats(&own).await.unwrap();
-            assert!(bound(&before, 7) && bound(&before, 8));
+    fn binding(number: u64) -> Value {
+        json!({"number":number,"host":"host-a","account":"worker-a",
+            "model":"vendor/model-1","session":"s"})
+    }
 
+    fn seat(voided: &[u64]) -> Value {
+        json!({"seat":task(7).worker("impl").seat(),"repo":"demo","issue":7,
+            "bindings":[],"voided":voided})
+    }
+
+    /// The hub, the bridge with a seat document, and the coordinator with a
+    /// reading of it.
+    async fn read() -> (
+        MemoryHub,
+        hgl_ai_kit::clock::ScriptedClock,
+        [MemoryClient; 2],
+        Reading,
+    ) {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.unit("coordinator", "coordinator", false);
+        hub.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true,
+            "request":[{"name":"req.bridge.bind","senders":["coordinator"]}]}));
+        let bridge = hub.connect("bridge.host-a");
+        bridge.doc_create(KEY_7, seat(&[])).await.unwrap();
+        let own = hub.connect("coordinator");
+        let reading = Reading::default();
+        assert_eq!(number(&reading, &own).await, 0);
+        (hub, clock, [bridge, own], reading)
+    }
+
+    /// The last number of the worker, as the reading shows it.
+    async fn number(reading: &Reading, hub: &dyn Hub) -> u64 {
+        let s = reading.seats(hub).await.unwrap();
+        s.workers[&task(7).worker("impl")].last_number
+    }
+
+    async fn void(bridge: &dyn Hub) {
+        let at = bridge.doc_get(KEY_7).await.unwrap().unwrap().revision;
+        bridge.doc_update(KEY_7, seat(&[1]), at).await.unwrap();
+    }
+
+    /// Only this message's own saves of the pool leave the reading as it is.
+    #[tokio::test]
+    async fn a_pool_that_another_instance_moved_ends_the_reading() {
+        let (_hub, _, [bridge, own], reading) = read().await;
+        let load = async |reading| {
+            let (j, rev) = Journal::load(&own, reading, &task(7), None, 1)
+                .await
+                .unwrap();
+            (j, rev)
+        };
+        let (j, rev) = load(&reading).await;
+        void(&bridge).await;
+        let rev = j.save(&own, rev).await.unwrap();
+        let (j, _) = load(&reading).await;
+        j.save(&own, Some(rev)).await.unwrap();
+        load(&reading).await;
+        assert_eq!(number(&reading, &own).await, 0, "its own saves");
+
+        let other = Reading::default();
+        let (j, rev) = load(&other).await;
+        j.save(&own, rev).await.unwrap();
+        load(&reading).await;
+        assert_eq!(number(&reading, &own).await, 1);
+    }
+
+    /// The same where only the list of all rows is read. The copy of the rows is
+    /// shared, so another message of this process can have moved it on.
+    #[tokio::test]
+    async fn a_list_of_the_rows_at_another_revision_ends_the_reading() {
+        let (_hub, _, [bridge, own], reading) = read().await;
+        let (j, rev) = Journal::load(&own, &reading, &task(7), None, 1)
+            .await
+            .unwrap();
+        let rev = j.save(&own, rev).await.unwrap();
+        void(&bridge).await;
+        let beside = Reading::new(&reading.kept);
+        let (j, _) = Journal::load(&own, &beside, &task(7), None, 1)
+            .await
+            .unwrap();
+        j.save(&own, Some(rev)).await.unwrap();
+        assert_eq!(number(&reading, &own).await, 0);
+        reading.rows(&own).await.unwrap().unwrap();
+        assert_eq!(number(&reading, &own).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_ends_the_reading_answered_or_not() {
+        for answered in [true, false] {
+            let (_hub, clock, [bridge, own], reading) = read().await;
             let mut requests = bridge.requests("bridge").await.unwrap();
             let until = own.clock().now() + chrono::Duration::seconds(30);
             let request = hgl_ai_kit::Draft::new("req.bridge.bind", json!({"host":"host-a"}));
-            let asked = worker(7);
-            let ask = reading.ask_bridge(&own, &asked, request, until);
+            let ask = reading.ask(&own, request, until);
             let write = async {
                 let request = requests.next().await.unwrap().unwrap();
-                for (issue, at) in [7, 8].into_iter().zip(at) {
-                    let doc = seat(issue, true);
-                    bridge.doc_update(&key(issue), doc, at).await.unwrap();
-                }
+                void(&bridge).await;
                 let m = request.message.as_ref().unwrap();
                 if answered {
                     let reply = Reply::done().body(&m.env.id);
@@ -422,9 +555,54 @@ mod tests {
             };
             let (answer, ()) = tokio::try_join!(ask, write).unwrap();
             assert_eq!(matches!(answer, Answer::Reply(_)), answered);
-            let after = reading.seats(&own).await.unwrap();
-            assert!(!bound(&after, 7), "{answered}");
-            assert!(bound(&after, 8), "{answered}");
+            assert_eq!(number(&reading, &own).await, 1, "{answered}");
         }
+    }
+
+    /// A void that is proved late, with no request that waited for it.
+    #[tokio::test]
+    async fn a_seat_that_is_seen_to_differ_ends_the_reading() {
+        let (_hub, _, [bridge, own], reading) = read().await;
+        let worker = task(7).worker("impl");
+        let binding = Binding::deserialize(&binding(1)).unwrap();
+        let bind = Bind {
+            id: "step-1".into(),
+            trigger: 1,
+            worker: &worker,
+            binding: &binding,
+            life: None,
+            over: false,
+        };
+        let look = async || {
+            let mut deferred = None;
+            reconcile((&own, &reading), &bind, "", &mut deferred)
+                .await
+                .unwrap()
+        };
+        let began = reading.began();
+        assert!(look().await == Evidence::Unknown);
+        assert_eq!(reading.began(), began, "the same document");
+        void(&bridge).await;
+        assert!(look().await == Evidence::Voided);
+        assert_eq!(number(&reading, &own).await, 1);
+    }
+
+    /// The mention and its edit are from one read, whatever comes between.
+    #[tokio::test]
+    async fn a_text_is_kept_with_its_edit() {
+        const TEXT: &str = "doc.state.thread.demo.7";
+        let (hub, _, [_, own], reading) = read().await;
+        hub.unit("state", "state", false);
+        let state = hub.connect("state");
+        let doc = |body: &str, revision| json!({"issue_text":{"body":body,"revision":revision}});
+        let at = state.doc_create(TEXT, doc("q-0123abcd", 1)).await.unwrap();
+        let before = reading.text(&own, &task(7)).await.unwrap();
+        state.doc_update(TEXT, doc("none", 2), at).await.unwrap();
+        let after = reading.text(&own, &task(7)).await.unwrap();
+        assert_eq!((&after.body, &after.edit), (&before.body, &before.edit));
+        reading.end();
+        let after = reading.text(&own, &task(7)).await.unwrap();
+        assert_eq!(after.body, "none");
+        assert_ne!(after.edit, before.edit);
     }
 }

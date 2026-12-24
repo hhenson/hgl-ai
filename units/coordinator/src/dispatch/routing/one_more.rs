@@ -277,6 +277,7 @@ impl Handling<'_> {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             match Box::pin(self.one_more(hub, &ask)).await {
                 Ok(Ok((decision, before))) => {
                     return Reply {

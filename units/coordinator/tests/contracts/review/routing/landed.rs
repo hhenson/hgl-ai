@@ -546,6 +546,42 @@ async fn a_failed_review_waits_until_a_reviewer_can_be_picked_again() {
     assert!(answering.findings().is_empty());
 }
 
+/// The one place that a reviewer could have goes to another task after the seats
+/// were read, or the owner is asked after the questions were.
+#[tokio::test]
+async fn a_landed_change_is_picked_for_by_a_new_reading() {
+    let mut bind = Value::Null;
+    for since in ["nothing", "a place", "a question"] {
+        let (p, unit, mut ctx) = setup_landed().await;
+        let answering = p.answer_requests(&unit).await;
+        accepted(&ctx, "rel-1").await;
+        bridge_wrote(&p, &binds(&p)[0]).await;
+        let ran_out = reviewer_turn(&p, "failed", "quota-1", &asks(&p)[0], |m| {
+            m.env.about.as_mut().unwrap().issue = Some(U);
+            m.body["task"]["issue"] = json!(U);
+            quota::on_quota(m, "codex-b");
+        });
+        play(&ctx, &ran_out).await;
+        assert_eq!(asks(&p).len(), 1);
+        quota::another_reviewer(&p, &ctx).await;
+        let known = binds(&p).len();
+        let end = quota::end_of_another(&p);
+        if since == "a place" {
+            let own = |name: &str, _: &Value| name == "doc.bridge.seat.worker.review.demo.73";
+            ctx = quota::taken_at(&p, &ctx, &bind, own).await;
+        } else if since == "a question" {
+            ctx = quota::asked_at_pick(&p, &ctx, U);
+        }
+        play(&ctx, &end).await;
+        assert_eq!(binds(&p).len(), known + usize::from(since == "nothing"));
+        assert_eq!(asks(&p).len(), 1 + usize::from(since == "nothing"));
+        bind = binds(&p).pop().unwrap().body;
+        let waits = quota::held(&ctx).await;
+        assert_eq!(!waits.is_empty(), since == "a question");
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn an_open_question_to_the_owner_holds_the_review() {
     const Q: &str = "q-0123abcd";

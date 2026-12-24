@@ -2,10 +2,10 @@
 use super::*;
 use std::sync::Mutex;
 
-type Event = futures::future::BoxFuture<'static, ()>;
+pub(crate) type Event = futures::future::BoxFuture<'static, ()>;
 
 /// What this unit reads (a name and null) or has written (with its value).
-type Call = fn(&str, &Value) -> bool;
+pub(crate) type Call = fn(&str, &Value) -> bool;
 
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
@@ -76,7 +76,7 @@ async fn begin(reads: &Mutex<(usize, usize)>) {
 }
 
 /// The same unit, with this event during its first such call.
-pub(super) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
+pub(crate) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
     let mut ctx = ctx.clone();
     ctx.hub = Arc::new(Altered {
         during: Mutex::new(Some((call, event))),
@@ -211,6 +211,14 @@ impl hgl_ai_kit::Hub for Altered {
     }
     async fn events_tail(&self) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Place> {
         self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &hgl_ai_kit::Place,
+        through: &hgl_ai_kit::Place,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::EventStep> {
+        self.hub.event_next(filters, after, through).await
     }
     async fn settled(
         &self,
