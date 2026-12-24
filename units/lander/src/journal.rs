@@ -4,7 +4,7 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
-    overrides::{Aside, Outcome as Said},
+    overrides::{Aside, Outcome as Said, SET_ASIDE},
     queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
@@ -143,7 +143,7 @@ impl Record {
     fn stuck(&self, why: &str, now: &str) -> Stuck {
         let a = &self.ask;
         let command = format!(
-            "hgl-ai land override drop {}#{} {} --at {} --ask-id {} --attempt {} --was {} \
+            "hgl-ai land override {SET_ASIDE} {}#{} {} --at {} --ask-id {} --attempt {} --was {} \
              --receiver {now} --reason TEXT",
             a.repo, a.pr, a.head, a.revision, a.request, self.nonce, self.primary
         );

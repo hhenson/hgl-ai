@@ -13,7 +13,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::auth::{
-    AuthError, FLOW_COOKIE, LOGIN_COOKIE, Login, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
+    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
 };
 use super::settings::Identity;
 use super::store::Known;
@@ -214,10 +214,9 @@ pub async fn google_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("Google: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .google_callback(&q.code, &q.state, binding.as_deref())
+        .google_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -309,10 +308,9 @@ pub async fn github_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("GitHub: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .github_callback(&q.code, &q.state, binding.as_deref())
+        .github_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -328,10 +326,9 @@ pub async fn apple_callback(
     if !q.error.is_empty() {
         return auth_failure(AuthError::Bad(format!("Apple: {}", q.error)));
     }
-    let binding = app.auth.cookie(cookies(&h), FLOW_COOKIE);
     match app
         .auth
-        .apple_callback(&q.code, &q.state, binding.as_deref())
+        .apple_callback(&q.code, &q.state, cookies(&h))
         .await
     {
         Ok(id) => enrol_page(&app, id),
@@ -441,12 +438,8 @@ pub async fn login_finish(State(app): AppState, h: HeaderMap, Json(r): Json<Answ
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
-    let Some(id) = app.auth.cookie(cookies(&h), LOGIN_COOKIE) else {
+    let Some(login) = app.auth.started_login(cookies(&h), r.started) else {
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
-    };
-    let login = Login {
-        id,
-        sealed: r.started,
     };
     match app.auth.login_finish(&login, &r.credential) {
         Ok(s) => signed_in(&app, &h, &s),

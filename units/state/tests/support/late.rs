@@ -235,40 +235,6 @@ async fn health_answers_during_a_full_fold_and_says_why_it_runs() {
 }
 
 #[tokio::test]
-async fn health_answers_when_another_instance_took_the_writer() {
-    let (bus, c) = context();
-    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
-    let last = give(&bus, &mut service, filler(100), 0).await;
-    // A claim gives it a new revision.
-    let key = "doc.state.event.writer";
-    let writer = c.hub.doc_get(key).await.unwrap().unwrap();
-    c.hub
-        .doc_update(key, writer.value, writer.revision)
-        .await
-        .unwrap();
-    bus.only("req.*.health", &["operator"]);
-    let operator = bus.connect("operator");
-    let reading = bus.gate(&format!("get:doc.state.event.{last:020}"));
-    let mut next = filler(101);
-    next["env"]["id"] = json!("after-it");
-    let place = bus.inject("evt.forge.issue", serde_json::to_vec(&next).unwrap());
-    reading.reached().await;
-    let check = health(&operator).await;
-    let detail = check["detail"].as_str().unwrap();
-    assert!(
-        detail.contains("evt.forge.issue after-it at EVT"),
-        "{detail}"
-    );
-    reading.open();
-    let done = service
-        .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
-        .await;
-    let handled = done.handled.iter().find(|(p, _, _)| p == &place);
-    assert_eq!(handled.unwrap().2, Handled::Done);
-    service.stop().await.unwrap();
-}
-
-#[tokio::test]
 async fn a_late_link_after_a_retry_keeps_the_retry_apart() {
     let mut skip = example("override-record.v1", "skip-done");
     skip["env"]["kind"] = json!("evt.state.override");

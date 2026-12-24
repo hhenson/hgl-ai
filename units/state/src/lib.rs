@@ -1478,13 +1478,9 @@ impl Projector {
         if !Event::new(msg, String::new()).valid() {
             return;
         }
-        let ready = match self.0.slot.lock().await.as_ref() {
-            // After another writer it reads again. A hub that does not
-            // answer is for the kit's own try.
-            Some(p) if Self::follows(Some(p), msg) => owns(hub, p.writer).await.unwrap_or(true),
-            _ => false,
-        };
-        if ready {
+        // One that lost the writer is left to the kit. Ahead, this instance
+        // would take a rebuild and put it off, which the other can do now.
+        if Self::follows(self.0.slot.lock().await.as_ref(), msg) {
             return;
         }
         // The kit can have set it aside, and decides on it first.
