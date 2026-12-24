@@ -111,6 +111,7 @@ impl Fleet {
             { "event": "evt.deploy.rolled_back" },
             { "event": "evt.receiver.report" },
             { "event": "evt.builder.fault" },
+            { "event": "evt.release.stopped" },
             { "event": "evt.watcher.stall" },
             { "event": "evt.lander.override", "when": { "way": ["merge"] } },
         ]});
@@ -427,6 +428,134 @@ async fn a_fault_in_main_without_its_row_sends_nothing() {
         assert_eq!(fleet.item(id).await, None);
     }
     assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// The `ok` example `name` of a release run or a sync that stopped.
+fn stop(name: &str) -> Value {
+    let path = format!("release/evt.release.stopped.v1.examples/ok/{name}.json");
+    serde_json::from_str(&CONTRACTS[&path]).unwrap()
+}
+
+impl Fleet {
+    fn stopped(&self, event: &Value) -> hgl_ai_kit::Place {
+        let bytes = serde_json::to_vec(event).unwrap();
+        self.bus.inject("evt.release.stopped", bytes)
+    }
+}
+
+/// hgl-ai#4747: one urgent item for a stop, also where its event is sent again, and one for
+/// each of two that differ in their ids alone.
+#[tokio::test]
+async fn each_stop_of_a_release_is_told_once() {
+    let mut fleet = Fleet::new(&[]).await;
+    let mut up = fleet.start().await;
+    let mut event = stop("run-stopped");
+    fleet.stopped(&event);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(
+        sent.title,
+        "hgraph: release stopped: PyPI did not answer until the limit; hgl-ai release again hgraph"
+    );
+    assert_eq!(sent.priority, Priority::Urgent);
+    let first = "01JFX456400000000000000001";
+    fleet.settled(first, "sent", "").await;
+    let again = fleet.stopped(&event);
+    let status = up
+        .running
+        .wait(|s| s.handled.iter().any(|(at, ..)| at.seq == again.seq))
+        .await;
+    let last = status.handled.last().unwrap();
+    assert_eq!((last.1.as_str(), &last.2), (first, &Handled::Done));
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err(), "told once");
+    event["env"]["id"] = json!("stop-2");
+    fleet.stopped(&event);
+    assert_eq!(fleet.attempts.recv().await.unwrap(), sent);
+    fleet.settled("stop-2", "sent", "").await;
+    let items = fleet.notifier().doc_keys("doc.notifier.item.").await;
+    assert_eq!(
+        items.unwrap(),
+        [
+            format!("doc.notifier.item.{first}"),
+            "doc.notifier.item.stop-2".into()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_without_its_row_sends_nothing() {
+    let mut fleet = Fleet::new(&[]).await;
+    let rules = fleet.bus.connect("rules");
+    let now = rules.doc_get(RULES).await.unwrap().unwrap();
+    let urgent = json!({ "urgent": [{ "event": "evt.builder.fault" }] });
+    rules.doc_update(RULES, urgent, now.revision).await.unwrap();
+    let mut up = fleet.start().await;
+    for name in ["run-stopped", "sync-no-main"] {
+        let event = stop(name);
+        fleet.stopped(&event);
+        let id = event["env"]["id"].as_str().unwrap();
+        assert_eq!(handled(&mut up, id).await, Handled::Done);
+        assert_eq!(fleet.item(id).await, None);
+    }
+    assert!(fleet.attempts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_stop_without_a_command_says_what_to_put_right() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    fleet.stopped(&stop("run-without-a-version-or-a-command"));
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "hgraph_spec: release stopped: The repository has no label release-blocker."
+    );
+}
+
+#[tokio::test]
+async fn a_long_reason_of_a_stop_is_cut_and_its_command_is_whole() {
+    let mut fleet = Fleet::new(&[]).await;
+    let _up = fleet.start().await;
+    let mut event = stop("sync-other-tree-after-no-main");
+    fleet.stopped(&event);
+    let title = fleet.attempts.recv().await.unwrap().title;
+    assert_eq!(title.chars().count(), 200, "{title}");
+    let start = "hgraph: sync stopped: GitHub's main of hgraph is at ";
+    assert!(title.starts_with(start), "{title}");
+    let end = "…; hgl-ai release sync hgraph";
+    assert!(title.ends_with(end), "{title}");
+    // Masked, on one line, and a field's name at the end of the reason masks no command.
+    let path = ["", "home", "someone", "key"].join("/");
+    event["env"]["id"] = json!("stop-2");
+    event["body"]["reason"] = json!(format!("It cannot\nread {path} with token:"));
+    fleet.stopped(&event);
+    assert_eq!(
+        fleet.attempts.recv().await.unwrap().title,
+        "hgraph: sync stopped: It cannot read [redacted] with token:; hgl-ai release sync hgraph"
+    );
+}
+
+/// A part of a command is never shown.
+#[tokio::test]
+async fn a_stop_in_a_short_title_has_its_whole_command_or_none() {
+    let head = "hgraph: sync stopped";
+    let whole = format!("{head}; hgl-ai release sync hgraph");
+    let least = whole.chars().count();
+    let some = format!("{head}: GitHub'…; hgl-ai release sync hgraph");
+    let without = "hgraph: sync stopped: GitHub's hgraph has no m…".to_owned();
+    for (chars, title) in [
+        (least + 10, some),
+        (least, whole),
+        (least - 1, without),
+        (20, head.into()),
+    ] {
+        let mut fleet = Fleet::new(&[]).await;
+        let mut settings = settings();
+        settings.tuning.title_chars = chars.try_into().unwrap();
+        fleet.live = Arc::new(Live::fixed(settings));
+        let _up = fleet.start().await;
+        fleet.stopped(&stop("sync-no-main"));
+        assert_eq!(fleet.attempts.recv().await.unwrap().title, title);
+    }
 }
 
 /// The `ok` example `name` of a release that is out.
