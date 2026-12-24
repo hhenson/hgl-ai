@@ -251,7 +251,7 @@ impl Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Finish a request whose note is out, even when its head has gone.
     pub(super) async fn settle_read(
         &self,

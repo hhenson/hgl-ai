@@ -114,6 +114,20 @@ set aside names the question. The lander still refuses a change with an open que
 that names it. A question that nothing will answer is closed with
 `hgl-ai thread close`.
 
+### What one message reads
+
+One message reads the seats, state's tasks and pull requests, the issues' texts, the
+questions and the accounts' readings at most once each, at their first use, for all the
+tasks that it judges (#4854, `src/dispatch/reading.rs`). A later change by another unit
+comes with an event or a wake of its own, whose message reads anew. After a request to
+a bridge to bind a worker or to void a bind, answered or not, that seat alone is read
+again. The rules, the pool and what else must be newest are read from the hub each time.
+
+The tasks' rows stay in memory between messages. They are good for one revision of
+`doc.coordinator.pool`, which each save moves on. If the pool is at another revision,
+another instance wrote, and all rows are read again. A message still reads each closed
+pull request and finished task once.
+
 ### Room
 
 A pick keeps room for the reviews of the tasks that hold a place, and of the

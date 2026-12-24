@@ -389,6 +389,7 @@ async fn the_built_program_ends_each_task_once_and_frees_its_place() {
         landing: toml::from_str(GATE).unwrap(),
         bind_seconds: 30,
         tuning: Default::default(),
+        kept: Default::default(),
     };
     let at = async |seq| {
         let place = Place::new(EVENTS, seq);
@@ -1017,6 +1018,7 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
         landing: toml::from_str(GATE).unwrap(),
         bind_seconds: 30,
         tuning: Default::default(),
+        kept: Default::default(),
     };
     for place in [first, second] {
         let place = Place::new(EVENTS, place);

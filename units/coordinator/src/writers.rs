@@ -6,7 +6,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Writers {
     starts: BTreeMap<String, Link>,
     #[serde(default)]
@@ -29,7 +29,7 @@ pub(crate) struct Writers {
     unreadable: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
@@ -84,7 +84,7 @@ async fn park(hub: &dyn Hub, task: &Task, trigger: u64) -> anyhow::Result<u64> {
 
 // The projected links omit notes, actions and envelope fields. Remember
 // their identity without retaining those payloads in the pool or archive.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Originals {
     events: BTreeMap<String, String>,
     starts: BTreeMap<String, String>,
@@ -94,7 +94,7 @@ struct Originals {
     completion_stamps: BTreeMap<String, Stamps>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stamps {
     role: Option<String>,
     account: Option<String>,
@@ -174,7 +174,7 @@ impl Originals {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Link {
     id: String,
     host: String,

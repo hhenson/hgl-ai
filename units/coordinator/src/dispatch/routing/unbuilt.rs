@@ -122,7 +122,7 @@ fn holds_notes(doc: &Value) -> bool {
     asks.any(|a| a["kind"] == "build" || a["kind"] == "test")
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep the builder's refusal of this Ready for its implementor, if one is
     /// bound that can still put it right. The caller saves the row.
     pub(super) async fn ready_back(

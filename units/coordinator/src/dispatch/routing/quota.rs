@@ -91,7 +91,7 @@ pub(super) fn took_notes_after(doc: &Value, turn: &Value) -> bool {
     later.any(|t| t["notes"].as_array().is_some_and(|n| !n.is_empty()))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep the request that this turn left for want of allowance, if it left
     /// one. The caller saves the row.
     pub(in crate::dispatch) async fn ran_out(
@@ -284,9 +284,9 @@ impl Dispatch {
             return Ok(());
         };
         s.tasks.insert(task.clone(), j.row.work.clone());
-        Self::restore(hub, &task, &mut s).await?;
+        self.reading.restore(hub, &task, &mut s).await?;
         let rules = rules(hub).await?;
-        let usage = Self::usage(hub).await?;
+        let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());

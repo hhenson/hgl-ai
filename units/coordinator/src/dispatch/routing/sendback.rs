@@ -61,7 +61,7 @@ fn author(row: &Row, c: &Candidate, pool: &Pool<'_>) -> Result<Author, String> {
 /// Bind an implementor for the pin update, by the rules that start any task.
 /// Its open PR is the work being admitted, so it takes no second place there.
 async fn take_over(
-    hub: &dyn Hub,
+    (hub, reading): (&dyn Hub, &Reading),
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
@@ -75,8 +75,8 @@ async fn take_over(
     {
         snapshot.pending.remove(w);
     }
-    Dispatch::slots(hub, &mut snapshot).await?;
-    Dispatch::restore(hub, task, &mut snapshot).await?;
+    reading.slots(hub, &mut snapshot).await?;
+    reading.restore(hub, task, &mut snapshot).await?;
     if let Some(open) = snapshot.pulls.get_mut(&task.repo) {
         open.remove(&c.pr);
     }
@@ -244,7 +244,7 @@ pub(super) fn starts(
 
 /// What to do about this visit's findings and failed gates, if it has any.
 pub(super) async fn correct(
-    hub: &dyn Hub,
+    by: (&dyn Hub, &Reading),
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
@@ -285,7 +285,7 @@ pub(super) async fn correct(
             let reason = format!("{what}; {} stays bound", seat.written());
             Intent::new(c, "sendback", Some(seat), reason)
         }
-        Ok(Author::Pin) => match take_over(hub, row, c, pool).await? {
+        Ok(Author::Pin) => match take_over(by, row, c, pool).await? {
             Ok(pick) => {
                 let worker = row.task.worker("impl");
                 let reason = format!("{what} on a pin update: {}", pick.reason);
@@ -304,7 +304,7 @@ pub(super) async fn correct(
     };
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
-        intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
+        intent.text = Some(text(by.0, &row.task, c, &what, objections, &faults, tuning).await?);
         let mut newest = faults.iter().rev();
         if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
             intent.conflict = r.main.clone();
@@ -516,7 +516,7 @@ impl Order {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Send back a Ready that the forge cannot confirm, since its head does not
     /// merge. Gives also the places that the pick went by, and what usage holds
     /// back while nobody can be picked.
@@ -532,8 +532,8 @@ impl Dispatch {
         let mut snapshot = j.snapshot(hub).await?;
         j.row.proofs.restore(&mut snapshot);
         snapshot.tasks.insert(task.clone(), j.row.work.clone());
-        Self::restore(hub, &task, &mut snapshot).await?;
-        let usage = Self::usage(hub).await?;
+        self.reading.restore(hub, &task, &mut snapshot).await?;
+        let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let pool = Pool {
             rules,
@@ -543,7 +543,7 @@ impl Dispatch {
             now: hub.clock().now(),
         };
         let tuning = self.tuning.get();
-        let want = correct(hub, &j.row, c, &pool, &[], entry, &tuning).await?;
+        let want = correct((hub, &self.reading), &j.row, c, &pool, &[], entry, &tuning).await?;
         let want = j.row.or_told(want, c, rules, at, &tuning);
         // By the same readings as the pick, so that none falls between them.
         let spent = match &want {

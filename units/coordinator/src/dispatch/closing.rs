@@ -361,8 +361,8 @@ impl Row {
         staged.pull
     }
 
-    pub(super) async fn next(&mut self, hub: &dyn Hub) -> Result<()> {
-        let mut seats = seats(hub).await?;
+    pub(super) async fn next(&mut self, hub: &dyn Hub, reading: &Reading) -> Result<()> {
+        let mut seats = reading.seats(hub).await?;
         // Without its last number the earlier worker could pass for a new one.
         if let Some(why) = seats.unread.remove(&self.task) {
             return Err(Unreadable(why).into());
@@ -480,8 +480,8 @@ impl Journal {
             read: row.routing.untold_read().cloned().map(Box::new),
             word: None,
         };
-        for (key, doc) in keyed(hub, SEATS).await? {
-            if let Some(seat) = in_force(&key, &doc, &task) {
+        for (key, doc) in &self.reading.seat_documents(hub).await?.docs {
+            if let Some(seat) = in_force(key, doc, &task) {
                 end.add(seat);
             }
         }
@@ -559,7 +559,7 @@ impl Journal {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// `step TASK closed`: end a task whose issue is closed and whose merge the
     /// lander does not record. It states no landing. If the lander records one
     /// after all, that corrects this end as it does any other without one.
@@ -572,7 +572,7 @@ impl Dispatch {
         let refused = |why: String| Ok(Err(why));
         let Task { repo, issue } = task;
         let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, task, None, reads).await?;
+        let (mut j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
         let Some(mut rev) = rev else {
             return refused("the coordinator has no such task".into());
         };
@@ -741,7 +741,10 @@ impl Dispatch {
             return Ok(evidence);
         }
         let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-        let answer = hub.request(bind.void(), until).await?;
+        let voided = self
+            .reading
+            .ask_bridge(hub, bind.worker, bind.void(), until);
+        let answer = voided.await?;
         let evidence = reconcile(hub, &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
             *silent = Some(Unanswered::of(&bind));
@@ -799,7 +802,7 @@ impl Dispatch {
             return Err(silent.into());
         }
         self.settled(j)?;
-        j.row.next(hub).await
+        j.row.next(hub, &self.reading).await
     }
 
     /// Fold again what EVT holds of the task from after the opening. The row
@@ -815,7 +818,7 @@ impl Dispatch {
         Box::pin(async move {
             let load = async || {
                 let reads = self.tuning.get().history_reads;
-                Journal::load(hub, task, None, reads).await
+                Journal::load(hub, &self.reading, task, None, reads).await
             };
             let (j, _) = load().await?;
             let Some(mut at) = j.row.closing.replay else {

@@ -94,7 +94,7 @@ fn text_key(task: &Task) -> String {
 }
 
 /// The text of the task's issue, as state holds it.
-async fn text(hub: &dyn Hub, task: &Task) -> Result<String> {
+pub(crate) async fn text(hub: &dyn Hub, task: &Task) -> Result<String> {
     let doc = hub.doc_get(&text_key(task)).await?;
     let body = doc.and_then(|d| d.value["issue_text"]["body"].as_str().map(str::to_owned));
     Ok(body.unwrap_or_default())
@@ -117,6 +117,7 @@ pub(crate) async fn all(hub: &dyn Hub) -> Result<Vec<Value>> {
 /// these are.
 pub(crate) async fn of(
     hub: &dyn Hub,
+    reading: &crate::dispatch::Reading,
     open: &[Value],
     task: &Task,
     pulls: &[u64],
@@ -136,7 +137,7 @@ pub(crate) async fn of(
         }
     }
     if !others.is_empty() {
-        let text = text(hub, task).await?;
+        let text = reading.text(hub, task).await?;
         let named = others.into_iter().filter(|id| mentions(&text, id));
         found.extend(named.map(|id| Question { id, text: true }));
     }

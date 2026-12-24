@@ -107,7 +107,7 @@ pub(crate) fn idling(ctx: &Ctx, name: &'static str) -> (Ctx, Arc<tokio::sync::No
 }
 
 /// The same unit, and each operation that it asks of the hub.
-pub(super) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn counted(ctx: &Ctx) -> (Ctx, Arc<Mutex<Vec<String>>>) {
     let altered = Altered::new(ctx);
     let calls = altered.calls.clone();
     let mut ctx = ctx.clone();

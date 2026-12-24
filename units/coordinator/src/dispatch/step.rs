@@ -257,7 +257,7 @@ pub(super) fn bound_by(doc: &Value) -> Option<&str> {
     bindings.find(|b| b["void"] != true)?["step"].as_str()
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// The kit takes one answer, for good. So try again here while the outcome
     /// is not known, and leave the rest to the row.
     pub(super) async fn take_step(&self, hub: &dyn Hub, req: &Message, _: &Override) -> WayOutcome {
@@ -355,7 +355,8 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let task = &ask.task;
         let refused = |why: String| Ok(Err(why));
-        let load = async || Journal::load(hub, task, None, tuning.history_reads).await;
+        let load =
+            async || Journal::load(hub, &self.reading, task, None, tuning.history_reads).await;
         let (mut j, rev) = load().await?;
         let Some(rev) = rev else {
             return refused("the coordinator has no such task".into());
@@ -372,7 +373,7 @@ impl Dispatch {
                 now.pr, now.head
             ));
         }
-        let waits = crate::question::aside(&j.row.asks_owner(hub).await?);
+        let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
         if !j.row.routing.lands_by(request) {
             let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
             if let Some(waits) = &waits {
@@ -416,7 +417,8 @@ impl Dispatch {
     /// tasks that wait are offered what room there is.
     pub(super) async fn step_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let tuning = self.tuning.get();
-        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         // The end of a task takes its open binds over.
         let open = !j.row.work.ended
             && (j.row.pending.as_ref().is_some_and(|p| p.asked.is_some())
@@ -473,7 +475,8 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let refused = |why: String| Ok(Err(why));
         let task = &ask.task;
-        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = match rev {
             Some(rev) => rev,
             None => j.save(hub, None).await?,
@@ -539,8 +542,8 @@ impl Dispatch {
         {
             return refused(format!("the control seat {seat} works this task"));
         }
-        let tasks = Self::slots(hub, &mut s).await?;
-        let Some((_, state)) = tasks.into_iter().find(|(t, _)| t == task) else {
+        let tasks = self.reading.slots(hub, &mut s).await?;
+        let Some((_, state)) = tasks.iter().find(|(t, _)| t == task) else {
             return refused("state has no such task".into());
         };
         if state.get("closed_at").is_some() || state.get("landed").is_some() {
@@ -549,7 +552,7 @@ impl Dispatch {
         let mut asked = asked_by(request, ask, tuning.step_reason_bytes);
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
-            let waits = crate::question::aside(&j.row.asks_owner(hub).await?);
+            let waits = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
             if Self::first_review(&j.row, request, waits.is_some()) {
                 if let Some(waits) = &waits {
                     asked.reason += &format!("; set aside: {waits}");
@@ -602,7 +605,9 @@ impl Dispatch {
                 asked.supersedes = bound_by(&doc).map(str::to_owned);
             }
         }
-        set_aside.extend(crate::question::aside(&j.row.asks_owner(hub).await?));
+        set_aside.extend(crate::question::aside(
+            &j.row.asks_owner(hub, &self.reading).await?,
+        ));
         let class = j.row.work.class;
         if ask.account.is_none()
             && let Some(b) = history.and_then(|h| h.current.as_ref())
@@ -628,8 +633,8 @@ impl Dispatch {
                 }
             }
             s.tasks.insert(task.clone(), j.row.work.clone());
-            Self::restore(hub, task, &mut s).await?;
-            let usage = Self::usage(hub).await?;
+            self.reading.restore(hub, task, &mut s).await?;
+            let usage = self.reading.usage(hub).await?;
             let signed_out = allowance::signed_out(hub).await?;
             let pool = Pool {
                 rules: &rules,
@@ -710,7 +715,9 @@ impl Dispatch {
         let mut evidence = reconcile(hub, &bind, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let answer = hub.request(bind.void_at(host), until).await?;
+            let voided = bind.void_at(host);
+            let voided = self.reading.ask_bridge(hub, bind.worker, voided, until);
+            let answer = voided.await?;
             evidence = reconcile(hub, &bind, "", &mut None).await?;
             ensure!(
                 evidence != Evidence::Unknown || !matches!(answer, Answer::NoAnswer { .. }),

@@ -638,7 +638,7 @@ impl routing::Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Record an operator's drop once, whatever else the change waits for.
     pub(super) async fn show_drop(&self, hub: &dyn Hub, row: &Row) -> Result<()> {
         if let Some(land) = &row.routing.land

@@ -130,7 +130,7 @@ enum Wait {
     Hidden,
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep a worker's work that was not run. The caller saves the row.
     pub(in crate::dispatch) async fn not_run(
         &self,

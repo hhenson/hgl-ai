@@ -25,11 +25,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod closing;
 mod landing;
+mod reading;
 mod routing;
 mod seats;
 mod step;
 mod triage;
 use closing::Lands;
+pub use reading::Kept;
+pub(crate) use reading::Reading;
 
 pub(crate) const KEY: &str = "doc.coordinator.pool";
 pub(crate) const RULES: &str = "doc.rules.rules";
@@ -106,6 +109,31 @@ pub struct Dispatch {
     pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
     pub tuning: crate::Live,
+    /// The tasks' rows, for the next message.
+    pub kept: Kept,
+}
+
+/// The dispatch of one message, with what that message has read.
+struct Handling<'a> {
+    dispatch: &'a Dispatch,
+    reading: Reading,
+}
+
+impl<'a> Handling<'a> {
+    fn new(dispatch: &'a Dispatch) -> Self {
+        Self {
+            dispatch,
+            reading: Reading::new(&dispatch.kept),
+        }
+    }
+}
+
+impl std::ops::Deref for Handling<'_> {
+    type Target = Dispatch;
+
+    fn deref(&self) -> &Dispatch {
+        self.dispatch
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,6 +145,9 @@ struct Journal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reserved_asks: Vec<ReservedAsk>,
     row: Row,
+    /// What the message that loaded it has read.
+    #[serde(skip)]
+    reading: Reading,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -368,25 +399,30 @@ impl Row {
     }
 
     /// The questions to the owner that hold this task now (question.rs).
-    async fn asks_owner(&self, hub: &dyn Hub) -> Result<Vec<crate::question::Question>> {
+    async fn asks_owner(
+        &self,
+        hub: &dyn Hub,
+        reading: &Reading,
+    ) -> Result<Vec<crate::question::Question>> {
         if self.work.ended {
             return Ok(Vec::new());
         }
-        let open = crate::question::all(hub).await?;
-        self.asks_of(hub, &open).await
+        let open = reading.questions(hub).await?;
+        self.asks_of(hub, reading, open).await
     }
 
     /// Those of these open questions that hold this task.
     async fn asks_of(
         &self,
         hub: &dyn Hub,
+        reading: &Reading,
         open: &[Value],
     ) -> Result<Vec<crate::question::Question>> {
         if self.work.ended {
             return Ok(Vec::new());
         }
         let pulls: Vec<_> = self.review.numbers().collect();
-        crate::question::of(hub, open, &self.task, &pulls).await
+        crate::question::of(hub, reading, open, &self.task, &pulls).await
     }
 
     /// The control seat that works the task itself: its topic wrote the change,
@@ -465,12 +501,14 @@ impl Journal {
     // Only a fold passes its trigger, since only a fold always saves.
     async fn load(
         hub: &dyn Hub,
+        reading: &Reading,
         task: &Task,
         trigger: Option<u64>,
         history_reads: usize,
     ) -> Result<(Self, Option<Revision>)> {
         let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
+                reading.kept().read(revision, &journal.row)?;
                 if journal.row.task != *task {
                     journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
@@ -482,10 +520,12 @@ impl Journal {
                     reservations: Vec::new(),
                     reserved_asks: Vec::new(),
                     row: Row::read(hub, task).await?,
+                    reading: Reading::default(),
                 },
                 None,
             ),
         };
+        journal.reading = reading.clone();
         journal
             .row
             .review
@@ -496,7 +536,11 @@ impl Journal {
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
-        crate::evidence::save(hub, KEY, rev, serde_json::to_value(self)?).await
+        let value = serde_json::to_value(self)?;
+        let row = Row::deserialize(&value["row"])?;
+        let saved = crate::evidence::save(hub, KEY, rev, value).await?;
+        self.reading.kept().saved(rev, saved, row);
+        Ok(saved)
     }
 
     /// The snapshot for a step of the row's task. There is none while a seat
@@ -517,19 +561,21 @@ impl Journal {
     /// with the tasks that a question to the owner holds.
     async fn taken(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
         let mut s = self.bound(hub).await?;
-        let open = crate::question::all(hub).await?;
+        let reading = self.reading.clone();
+        let reading = &reading;
+        let open = reading.questions(hub).await?;
         if open.is_empty() {
             return Ok(s);
         }
         let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
         let mut tasks: BTreeSet<_> = bound.map(|(w, _)| w.task.clone()).collect();
-        if tasks.remove(&self.row.task) && !self.row.asks_of(hub, &open).await?.is_empty() {
+        if tasks.remove(&self.row.task) && !self.row.asks_of(hub, reading, open).await?.is_empty() {
             s.asked.insert(self.row.task.clone());
         }
-        let open = open.as_slice();
         let mut others = futures::stream::iter(tasks)
             .map(|task| async move {
-                let held = Row::look(hub, &task).await?.asks_of(hub, open).await?;
+                let row = reading.row(hub, &task).await?;
+                let held = row.asks_of(hub, reading, open).await?;
                 anyhow::Ok((!held.is_empty()).then_some(task))
             })
             .buffered(AHEAD);
@@ -541,7 +587,7 @@ impl Journal {
 
     /// The places taken, whether the owner is asked or not. This only reads.
     async fn bound(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
-        let mut s = seats(hub).await?;
+        let mut s = self.reading.seats(hub).await?;
         // Only a bind is settled by the bridge consuming its number. A worker
         // can still show as cleared while its next lifetime's bind is open.
         // A document that cannot be read settles none.
@@ -589,15 +635,6 @@ impl Journal {
                 .insert(ask.into());
         }
     }
-}
-
-/// Every seat that the bridges have on record.
-async fn seats(hub: &dyn Hub) -> Result<Snapshot> {
-    let mut s = Snapshot::default();
-    for (key, doc) in keyed(hub, "doc.bridge.seat.").await? {
-        s.take(&key, &doc);
-    }
-    Ok(s)
 }
 
 /// Why this worker's document cannot be read, if so.
@@ -714,28 +751,11 @@ async fn reconcile(
     Ok(Evidence::Unknown)
 }
 
-/// Every task's row, and the pool revision that they were read at. Take the
-/// pool row over its older archived copy.
-async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
-    let Some(doc) = hub.doc_get(KEY).await? else {
-        return Ok(None);
-    };
-    let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
-    let mut rows = vec![journal.row];
-    for saved in documents(hub, "doc.coordinator.task.").await? {
-        let row = crate::evidence::decode::<Archive>(hub, saved).await?.row;
-        if row.task != rows[0].task {
-            rows.push(row);
-        }
-    }
-    Ok(Some((rows, doc.revision)))
-}
-
 /// The places taken now, as a decision counts them. This only reads: the
 /// records are written and tidied by the steps that run beside it.
 pub(crate) async fn places(hub: &dyn Hub) -> Result<Snapshot> {
     let Some(doc) = hub.doc_get(KEY).await? else {
-        return seats(hub).await;
+        return Reading::default().seats(hub).await;
     };
     let mut journal: Journal = crate::evidence::decode(hub, doc.value).await?;
     let mut s = journal.bound(hub).await?;
@@ -793,12 +813,13 @@ pub(crate) async fn holding(
         return Ok(found);
     }
     let pool = beside::<Journal>(hub, KEY).await?.map(|j| j.row);
+    let reading = Reading::default();
     for task in tasks {
         let questions = match &pool {
-            Some(row) if row.task == task => row.asks_of(hub, open).await?,
+            Some(row) if row.task == task => row.asks_of(hub, &reading, open).await?,
             _ => {
                 let row = Row::look(hub, &task).await?;
-                row.asks_of(hub, open).await?
+                row.asks_of(hub, &reading, open).await?
             }
         };
         found.push((task, questions));
@@ -871,7 +892,7 @@ fn moved(m: &Message) -> bool {
 
 /// Whether the end of this turn, or this new question, leaves its task waiting
 /// for the owner, which frees the task's place in `tasks_in_hand`.
-async fn left_to_owner(hub: &dyn Hub, m: &Message) -> Result<bool> {
+async fn left_to_owner(hub: &dyn Hub, reading: &Reading, m: &Message) -> Result<bool> {
     let b = &m.body;
     let task = if let Some(task) = crate::question::asked(m) {
         task
@@ -884,9 +905,9 @@ async fn left_to_owner(hub: &dyn Hub, m: &Message) -> Result<bool> {
     } else {
         return Ok(false);
     };
-    let mut s = seats(hub).await?;
+    let mut s = reading.seats(hub).await?;
     let row = Box::pin(Row::newest(hub, &task)).await?;
-    if !row.asks_owner(hub).await?.is_empty() {
+    if !row.asks_owner(hub, reading).await?.is_empty() {
         s.asked.insert(task.clone());
     }
     Ok(s.waits_for_owner(&task))
@@ -905,23 +926,64 @@ async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
 impl Dispatch {
     /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
-        let Some((mut rows, revision)) = rows(hub).await? else {
+        Handling::new(self).review_inputs(hub).await
+    }
+
+    /// Reserve a later ask before sending its note. No bridge bind is needed.
+    pub async fn reserve_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<Binding> {
+        Handling::new(self).reserve_ask(hub, worker, ask).await
+    }
+
+    /// Transfer the reservation to the task's open asks in one pool revision.
+    pub async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        Handling::new(self).open_ask(hub, worker, ask).await
+    }
+
+    /// A coordinator cancellation has the same scope as the helper's done.
+    pub async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        Handling::new(self).cancel_ask(hub, worker, ask).await
+    }
+
+    pub async fn start(self, service: Service) -> Result<Running, HubError> {
+        service
+            .consume(
+                &[
+                    &TASK_EVENTS[..],
+                    &[
+                        "evt.rules.changed",
+                        "evt.coordinator.decision",
+                        "evt.bridge.account",
+                        "evt.bridge.note",
+                        "evt.scheduler.tick",
+                    ],
+                ]
+                .concat(),
+            )
+            .ways(&step::WAYS)
+            // The kit's own ways come at v1 too, as they did before the step.
+            .override_versions(&[1, 2])
+            .start(self)
+            .await
+    }
+}
+
+impl Handling<'_> {
+    async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+        let Some((rows, revision)) = self.reading.kept().rows(hub).await? else {
             return Ok(Vec::new());
         };
         let rules = rules(hub).await?;
         let reads = self.tuning.get().history_reads;
-        for row in &mut rows {
-            row.review
-                .writers
-                .recover(hub, &row.task, None, reads)
-                .await?;
+        let mut open = Vec::new();
+        for row in rows.iter().filter(|r| !r.work.ended) {
+            let mut review = row.review.clone();
+            review.writers.recover(hub, &row.task, None, reads).await?;
+            open.push((&row.task, review));
         }
         unmoved(hub, revision).await?;
         let mut out = Vec::new();
-        for row in rows {
-            if !row.work.ended
-                && let Some(step) = row.review.current(&row.task, &rules, &self.landing)
-            {
+        for (task, review) in open {
+            if let Some(step) = review.current(task, &rules, &self.landing) {
                 out.push(step);
             }
         }
@@ -947,28 +1009,6 @@ impl Dispatch {
             hub.publish(event).await?;
         }
         Ok(())
-    }
-
-    pub async fn start(self, service: Service) -> Result<Running, HubError> {
-        service
-            .consume(
-                &[
-                    &TASK_EVENTS[..],
-                    &[
-                        "evt.rules.changed",
-                        "evt.coordinator.decision",
-                        "evt.bridge.account",
-                        "evt.bridge.note",
-                        "evt.scheduler.tick",
-                    ],
-                ]
-                .concat(),
-            )
-            .ways(&step::WAYS)
-            // The kit's own ways come at v1 too, as they did before the step.
-            .override_versions(&[1, 2])
-            .start(self)
-            .await
     }
 
     /// With `offer`, the step is for the room that this event made. Its refusal
@@ -1044,7 +1084,7 @@ impl Dispatch {
     /// The seat documents that cannot be read, for the health check.
     async fn seat_documents(&self, hub: &dyn Hub) -> Check {
         const NAME: &str = "seat-documents";
-        let faults = match seats(hub).await {
+        let faults = match self.reading.seats(hub).await {
             Ok(s) => s.faults,
             Err(e) => vec![format!("they cannot be looked at: {e}")],
         };
@@ -1116,7 +1156,7 @@ impl Dispatch {
     /// stop, or for work in hand. The caller saves the row.
     async fn hold(&self, hub: &dyn Hub, row: &mut Row, trigger: u64, start: bool) -> Result<bool> {
         use crate::question;
-        let open = row.asks_owner(hub).await?;
+        let open = row.asks_owner(hub, &self.reading).await?;
         question::set(hub, &row.task, trigger, &open).await?;
         if open.is_empty() {
             // Whatever it waits for next is news, also a word of the owner's.
@@ -1181,7 +1221,7 @@ impl Dispatch {
     /// holds back nothing else.
     async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let reads = self.tuning.get().history_reads;
-        let (mut j, mut rev) = Journal::load(hub, task, None, reads).await?;
+        let (mut j, mut rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
         if let Some(mut at) = rev.filter(|_| j.row.work.ended) {
             // One that was opened again is still ended only if something held
             // that up. Any other can still owe what its end left open.
@@ -1197,7 +1237,7 @@ impl Dispatch {
             if let Err(e) = done {
                 return self.bind_later(hub, task, trigger, e).await;
             }
-            (j, rev) = Journal::load(hub, task, None, reads).await?;
+            (j, rev) = Journal::load(hub, &self.reading, task, None, reads).await?;
         }
         // The route below takes up a repeated request and a review.
         let own = j.row.open_step().is_some_and(|p| p.resent.is_none());
@@ -1215,7 +1255,7 @@ impl Dispatch {
             // One that the route could not come to is tried again. Its host is
             // not known to be silent any more.
             let row = Box::pin(Row::newest(hub, task)).await?;
-            let unread = seats(hub).await?.unread.remove(task);
+            let unread = self.reading.seats(hub).await?.unread.remove(task);
             if let Some(why) = unread.filter(|_| !row.work.ended) {
                 // The entry stays as long as the fault does.
                 self.read_later(hub, task, trigger, &Unreadable(why))
@@ -1263,13 +1303,13 @@ impl Dispatch {
     /// `task`: the place is one of `tasks_in_hand`. A task that waits for it
     /// can have another word, as where its account is spent too.
     async fn fill_moved(&self, hub: &dyn Hub, trigger: u64, task: bool) -> Result<()> {
-        let Some((mut all, _)) = rows(hub).await? else {
+        let Some((mut all, _)) = self.reading.kept().rows(hub).await? else {
             return Ok(());
         };
         all.retain(|r| !r.work.ended);
         let reviews = all.iter().any(|r| r.routing.waits_for_room());
         let room = |r: &Row| r.wants_room && (task || r.parked == Some(For::Room));
-        let starts = all.iter().any(room);
+        let starts = all.iter().any(|r| room(r));
         if reviews {
             self.route_reviews(hub, trigger, None, None, None).await?;
         }
@@ -1336,7 +1376,8 @@ impl Dispatch {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
             let request = bind.bind();
             let id = request.id.clone().unwrap();
-            let Answer::Reply(answer) = hub.request(request, until).await? else {
+            let answer = self.reading.ask_bridge(hub, &step.worker, request, until);
+            let Answer::Reply(answer) = answer.await? else {
                 return Err(Unanswered::of(&bind).into());
             };
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
@@ -1359,7 +1400,10 @@ impl Dispatch {
                         // also mean the bridge found the original binding.
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-                        let answer = hub.request(bind.void(), until).await?;
+                        let voided = self
+                            .reading
+                            .ask_bridge(hub, bind.worker, bind.void(), until);
+                        let answer = voided.await?;
                         evidence =
                             reconcile(hub, &bind, &reason, &mut journal.row.deferred).await?;
                         if evidence == Evidence::Unknown
@@ -1419,14 +1463,19 @@ impl Dispatch {
         Ok(Handled::Done)
     }
 
-    /// Reserve a later ask before sending its note. No bridge bind is needed.
-    pub async fn reserve_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<Binding> {
+    async fn reserve_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<Binding> {
         ensure!(
             worker.helper() && hgl_ai_kit::hub::is_id(ask),
             "invalid helper ask"
         );
-        let (mut journal, revision) =
-            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
+        let (mut journal, revision) = Journal::load(
+            hub,
+            &self.reading,
+            &worker.task,
+            None,
+            self.tuning.get().history_reads,
+        )
+        .await?;
         ensure!(
             !journal
                 .row
@@ -1463,10 +1512,15 @@ impl Dispatch {
         Ok(pick.binding)
     }
 
-    /// Transfer the reservation to the task's open asks in one pool revision.
-    pub async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) =
-            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
+    async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        let (mut journal, revision) = Journal::load(
+            hub,
+            &self.reading,
+            &worker.task,
+            None,
+            self.tuning.get().history_reads,
+        )
+        .await?;
         let reserved = journal.release_ask(worker, ask);
         let open = journal
             .row
@@ -1483,10 +1537,15 @@ impl Dispatch {
         Ok(())
     }
 
-    /// A coordinator cancellation has the same scope as the helper's done.
-    pub async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
-        let (mut journal, revision) =
-            Journal::load(hub, &worker.task, None, self.tuning.get().history_reads).await?;
+    async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        let (mut journal, revision) = Journal::load(
+            hub,
+            &self.reading,
+            &worker.task,
+            None,
+            self.tuning.get().history_reads,
+        )
+        .await?;
         journal.end_ask(worker, ask);
         journal.save(hub, revision).await?;
         Ok(())
@@ -1500,8 +1559,8 @@ impl Dispatch {
         s: &mut Snapshot,
     ) -> Result<Result<crate::Recommendation, Refusal>> {
         let rules = rules(hub).await?;
-        Self::restore(hub, &worker.task, s).await?;
-        let usage = Self::usage(hub).await?;
+        self.reading.restore(hub, &worker.task, s).await?;
+        let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let pool = Pool {
@@ -1525,90 +1584,6 @@ impl Dispatch {
         Ok(choice)
     }
 
-    async fn restore(hub: &dyn Hub, current: &Task, s: &mut Snapshot) -> Result<()> {
-        // A bridge retains its history after landing. Restore the task's
-        // end marker and its own writers before counting those bindings.
-        let mut ends = BTreeMap::new();
-        let tasks: BTreeSet<_> = s
-            .workers
-            .keys()
-            .chain(s.pending.keys())
-            .map(|w| &w.task)
-            .chain(&s.slots)
-            .cloned()
-            .collect();
-        let others = tasks.into_iter().filter(|task| task != current);
-        let mut rows = futures::stream::iter(others)
-            .map(|task| async move { Row::look(hub, &task).await })
-            .buffered(AHEAD);
-        while let Some(row) = rows.next().await {
-            let mut row = row?;
-            let task = row.task.clone();
-            if let Some(history) = s.tasks.remove(&task) {
-                row.work.writers.extend(history.writers);
-            }
-            s.set_aside(&task, &row.work.prior, row.reopened());
-            row.work.control = row.control(s);
-            ends.insert(task.clone(), row.closing);
-            s.tasks.insert(task, row.work);
-        }
-        for pr in documents(hub, "doc.state.pr.").await? {
-            if pr["closed"] == true || pr.get("landed").is_some() {
-                continue;
-            }
-            let repo = pr["repo"].as_str().context("missing repo")?;
-            let number = pr["number"].as_u64().context("missing PR")?;
-            let task: Option<Task> = match pr.get("task") {
-                Some(task) => Some(serde_json::from_value(task.clone())?),
-                None => None,
-            };
-            // State can be behind the end that made this room, and nothing
-            // offers the room again once it has caught up.
-            if let Some(task) = &task
-                && let Some(folded) = pr["folded"]["place"].as_u64()
-            {
-                if !ends.contains_key(task) {
-                    let row = Box::pin(Row::newest(hub, task)).await?;
-                    ends.insert(task.clone(), row.closing);
-                }
-                if ends[task].released(number, folded) {
-                    continue;
-                }
-            }
-            s.pulls.entry(repo.into()).or_default().insert(number);
-            if let Some(task) = task {
-                let links = s.pr_tasks.entry(repo.into()).or_default();
-                links.insert(number, task);
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the slots and PR links that `state` holds into the snapshot.
-    async fn slots(hub: &dyn Hub, s: &mut Snapshot) -> Result<Vec<(Task, Value)>> {
-        let mut tasks = Vec::new();
-        for doc in documents(hub, "doc.state.task.").await? {
-            let task: Task = serde_json::from_value(doc.clone())?;
-            if doc["slot"].is_object() {
-                s.slots.insert(task.clone());
-            }
-            if let Some(n) = doc["pr"]["number"].as_u64() {
-                s.task_prs.insert(task.clone(), n);
-            }
-            tasks.push((task, doc));
-        }
-        Ok(tasks)
-    }
-
-    pub(crate) async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
-        let read = documents(hub, "doc.usage.account.")
-            .await?
-            .into_iter()
-            .map(serde_json::from_value)
-            .collect::<Result<Vec<_>, _>>()?;
-        allowance::since_turns(hub, read).await
-    }
-
     async fn ready(
         &self,
         hub: &dyn Hub,
@@ -1626,8 +1601,8 @@ impl Dispatch {
         // another task, or a wake, is no event of this one.
         let turn = if freed { 0 } else { trigger.saturating_sub(1) };
         let due = row.work.labels_at.max(turn);
-        for (task, doc) in Self::slots(hub, s).await? {
-            if task == row.task {
+        for (task, doc) in self.reading.slots(hub, s).await? {
+            if *task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
                 if place < due {
@@ -1720,7 +1695,7 @@ impl Dispatch {
     /// A bind that gets no answer leaves its task for later, and the others are
     /// still offered the room (#4239).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
-        let Some((mut all, mut revision)) = rows(hub).await? else {
+        let Some((mut all, mut revision)) = self.reading.kept().rows(hub).await? else {
             return Ok(());
         };
         // Work in hand goes before a new task.
@@ -1734,7 +1709,8 @@ impl Dispatch {
             for task in &stopped {
                 Box::pin(self.route(hub, task, trigger)).await?;
             }
-            (all, revision) = rows(hub).await?.context("missing task pool")?;
+            let kept = self.reading.kept();
+            (all, revision) = kept.rows(hub).await?.context("missing task pool")?;
         }
         // Also those whose bind was asked for just now.
         let held = again::held(&BIND, hub).await?;
@@ -1759,7 +1735,7 @@ impl Dispatch {
         let listed = rows.iter().filter(|r| r.short.is_some());
         let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
-        let untold = |r: &&Row| r.unassigned.as_ref().is_some_and(|u| !u.told);
+        let untold = |r: &&std::sync::Arc<Row>| r.unassigned.as_ref().is_some_and(|u| !u.told);
         let open = rows.iter().filter(|r| !r.work.ended);
         let owed: Vec<_> = open.filter(untold).map(|r| r.task.clone()).collect();
         let mut waiting: Vec<_> = rows
@@ -1786,7 +1762,7 @@ impl Dispatch {
                     rules.priority(&r.task.repo),
                     lacks("bundle"),
                     r.work.labels_at,
-                    r.task,
+                    r.task.clone(),
                 )
             })
             .collect();
@@ -1794,12 +1770,12 @@ impl Dispatch {
         unmoved(hub, revision).await?;
         let reads = self.tuning.get().history_reads;
         for task in owed {
-            let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+            let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let rev = rev.context("missing task pool")?;
             self.park(hub, &mut j, rev).await?;
         }
         for (.., task) in waiting {
-            let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+            let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
             let mut at_limit = false;
@@ -1855,7 +1831,7 @@ impl Dispatch {
         if full {
             listed.extend(std::mem::take(&mut short).into_keys());
             for task in listed {
-                let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+                let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
                 if j.row.short.take().is_some() {
                     j.save(hub, rev).await?;
                 }
@@ -2180,7 +2156,7 @@ impl Dispatch {
             // A refused bind ends the wait for the document all the same.
             if !bound && matches!(result, Handled::Refused(_)) {
                 let reads = self.tuning.get().history_reads;
-                let (j, _) = Journal::load(hub, &task, None, reads).await?;
+                let (j, _) = Journal::load(hub, &self.reading, &task, None, reads).await?;
                 crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
             }
             return Ok(result);
@@ -2261,7 +2237,16 @@ impl Dispatch {
     ) -> Result<Handled> {
         let tuning = self.tuning.get();
         let trigger = m.place.seq;
-        let load = async || Journal::load(hub, &task, Some(trigger), tuning.history_reads).await;
+        let load = async || {
+            Journal::load(
+                hub,
+                &self.reading,
+                &task,
+                Some(trigger),
+                tuning.history_reads,
+            )
+            .await
+        };
         let (mut journal, mut revision) = load().await?;
         if !replay && journal.row.closing.replay.is_some() {
             self.replay(hub, &task, trigger).await?;
@@ -2684,7 +2669,7 @@ impl Unit for Dispatch {
             Err(_) => "unknown: no readable rules".into(),
         };
         let hub = ctx.hub.as_ref();
-        let documents = self.seat_documents(hub).await;
+        let documents = Handling::new(self).seat_documents(hub).await;
         let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
         let triage = triage::check(hub, rules.as_ref().ok()).await;
         let check = match rules {
@@ -2725,11 +2710,13 @@ impl Unit for Dispatch {
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();
-        self.take_step(ctx.hub.as_ref(), req, ov).await
+        Handling::new(self)
+            .take_step(ctx.hub.as_ref(), req, ov)
+            .await
     }
     async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
         self.tuning.refresh();
-        Box::pin(self.take_again(ctx.hub.as_ref(), req)).await
+        Box::pin(Handling::new(self).take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
@@ -2739,21 +2726,22 @@ impl Unit for Dispatch {
             Ok(true) => return Handled::Done,
             Err(e) => return Handled::Stuck(e.to_string()),
         }
-        let facts = match self.read(hub, m).await {
+        let pass = Handling::new(self);
+        let facts = match pass.read(hub, m).await {
             Ok(facts) => facts,
             Err(outcome) => return outcome,
         };
         for (m, fact) in facts {
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
-            match Box::pin(self.handle_fact(hub, &m, fact)).await {
+            match Box::pin(pass.handle_fact(hub, &m, fact)).await {
                 Ok(Handled::Done) => {
-                    let left = match Box::pin(left_to_owner(hub, &m)).await {
+                    let left = match Box::pin(left_to_owner(hub, &pass.reading, &m)).await {
                         Ok(left) => left,
                         Err(e) => return Handled::Stuck(e.to_string()),
                     };
                     if (left || moved(&m))
-                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
+                        && let Err(e) = Box::pin(pass.fill_moved(hub, m.place.seq, left)).await
                     {
                         return Handled::Stuck(e.to_string());
                     }

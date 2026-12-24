@@ -615,7 +615,7 @@ pub(super) async fn published(
     Ok(Some(m.place.seq))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
         let repo = m
             .env
@@ -742,7 +742,8 @@ impl Dispatch {
     /// Gives when to try the land ask again, if it waits for the lander.
     async fn routed(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<Option<Later>> {
         let tuning = self.tuning.get();
-        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        let (mut j, rev) =
+            Journal::load(hub, &self.reading, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
         j.row.forge_conflicts = tuning.forge_conflicts == 1;
         self.judge_kept(hub, &mut j, &mut rev).await?;
@@ -930,8 +931,8 @@ impl Dispatch {
             work.writers.extend(c.writers.iter().cloned());
             work.risk = Some(c.class.risk);
             snapshot.tasks.insert(task.clone(), work);
-            Self::restore(hub, task, &mut snapshot).await?;
-            let usage = Self::usage(hub).await?;
+            self.reading.restore(hub, task, &mut snapshot).await?;
+            let usage = self.reading.usage(hub).await?;
             let signed_out = allowance::signed_out(hub).await?;
             if j.row.routing.quota.is_some() {
                 spent = rules.spent(&usage, &signed_out, hub.clock().now());
@@ -1021,8 +1022,16 @@ impl Dispatch {
                     return Box::pin(self.routed(hub, task, trigger)).await;
                 }
                 let entry = (known, newer);
-                sendback =
-                    sendback::correct(hub, &j.row, c, &pool, &objections, entry, &tuning).await?;
+                sendback = sendback::correct(
+                    (hub, &self.reading),
+                    &j.row,
+                    c,
+                    &pool,
+                    &objections,
+                    entry,
+                    &tuning,
+                )
+                .await?;
                 let at = rules_doc.revision;
                 sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }
@@ -1425,7 +1434,10 @@ impl Dispatch {
         let mut evidence = reconcile(hub, &step, "", &mut None).await?;
         if evidence == Evidence::Unknown {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let answer = hub.request(step.void(), until).await?;
+            let voided = self
+                .reading
+                .ask_bridge(hub, step.worker, step.void(), until);
+            let answer = voided.await?;
             evidence = reconcile(hub, &step, "", &mut None).await?;
             if evidence == Evidence::Unknown && matches!(answer, Answer::NoAnswer { .. }) {
                 return Err(Unanswered::of(&step).into());
@@ -1484,7 +1496,8 @@ impl Dispatch {
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
                         let request = step.bind();
                         let id = request.id.clone().unwrap();
-                        let answer = hub.request(request, until).await?;
+                        let bound = self.reading.ask_bridge(hub, step.worker, request, until);
+                        let answer = bound.await?;
                         let silent = matches!(answer, Answer::NoAnswer { .. });
                         let reply = match answer {
                             Answer::Reply(answer) => {

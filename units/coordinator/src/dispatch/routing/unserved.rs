@@ -159,7 +159,7 @@ enum Handed {
     Waits,
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Judge a refusal and keep what follows from it. Gives why the event
     /// itself is refused.
     pub(in crate::dispatch) async fn unserved(
