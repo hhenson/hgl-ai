@@ -597,8 +597,9 @@ struct Picture {
     // It passed over an entry whose documents are not all written, or took a
     // retry whose outcome the kit has not recorded. A later delivery decides
     // on either, so this picture must not be saved.
+    // The place of the first such entry.
     #[serde(skip)]
-    unsettled: bool,
+    unsettled: Option<u64>,
     #[serde(skip)]
     writer: u64,
     #[serde(skip)]
@@ -1130,7 +1131,7 @@ async fn replay(
         places.retain(|&seq| seq < limit);
     }
     let total = places.len();
-    let mut provisional = false;
+    let mut provisional = None;
     let mut history = Vec::new();
     let mut decisions = BTreeMap::new();
     let mut excluded = BTreeMap::new();
@@ -1179,7 +1180,9 @@ async fn replay(
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
             }
-            provisional |= *applied && !take;
+            if *applied && !take {
+                provisional = provisional.or(Some(msg.place.seq));
+            }
         }
         // Older indexes could admit conflicting targets or helper asks.
         // Apply the live checks before discovery and the requester fold.
@@ -1222,7 +1225,9 @@ async fn replay(
             } else {
                 // Keep the original wire available for the unit's aside.
                 picture.pass_over(msg);
-                picture.unsettled |= !excluded.contains_key(&msg.env.id);
+                if !excluded.contains_key(&msg.env.id) {
+                    picture.unsettled = picture.unsettled.or(Some(msg.place.seq));
+                }
             }
         }
         if !rediscover {
@@ -1234,10 +1239,10 @@ async fn replay(
             ..Default::default()
         };
     }
-    picture.unsettled |= provisional;
+    picture.unsettled = picture.unsettled.or(provisional);
     picture.publish_summaries()?;
     if before.is_none() {
-        repair_partial(hub, picture, &excluded).await?;
+        repair_partial(hub, picture, &excluded, reading).await?;
     }
     Ok(())
 }
@@ -1250,6 +1255,7 @@ async fn repair_partial(
     hub: &dyn Hub,
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
+    reading: &Reading,
 ) -> Result<()> {
     let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
     for kind in [
@@ -1261,7 +1267,10 @@ async fn repair_partial(
         if last_excluded.is_none() && !matches!(kind, "thread" | "timeline" | "usual") {
             continue;
         }
-        for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+        let keys = hub.doc_keys(&format!("doc.state.{kind}.")).await?;
+        let (what, total) = (format!("{kind} documents checked"), keys.len());
+        for (n, key) in keys.into_iter().enumerate() {
+            reading.step(&what, n, total).await;
             if picture.docs.contains_key(&key) || days::past(&key, hub.clock().now()) {
                 continue;
             }
@@ -1382,10 +1391,12 @@ impl Projector {
 
     // A picture that is not saved costs time at the next start, and no more.
     async fn save(&self, hub: &dyn Hub, picture: &mut Picture) {
-        if picture.unsettled || picture.entries < picture.saved + self.0.every.0 {
+        let due = picture.entries >= picture.saved + self.0.every.0;
+        self.0.reading.unsettled(picture.unsettled.filter(|_| due));
+        if !due || picture.unsettled.is_some() {
             return;
         }
-        let failed = saved::save(hub, picture).await.err();
+        let failed = saved::save(hub, picture, &self.0.reading).await.err();
         // Also after a failure: the next try is as many events later.
         picture.saved = picture.entries;
         self.0.reading.saved(failed.map(|e| e.to_string()));
@@ -1535,26 +1546,30 @@ pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Run
 }
 /// The service answers its health from the start on. This returns once the picture is
 /// read and interrupted writes are repaired, also on a quiet stream. No event is taken
-/// before that.
+/// before that, and `up` is published only then: a start that fails gives none.
 pub async fn start_with(
     hub: Arc<dyn Hub>,
     projector: Projector,
 ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
     let reading = &projector.0.reading;
     reading.begin();
-    let (gated, open) = reading::gate(hub.clone());
+    let (gated, gate) = reading::gate(hub.clone());
     let running = Service::new("state", env!("CARGO_PKG_VERSION"), gated)
         .consume(&schema::events())
         .ways(command::WAYS)
         .start(projector.clone())
         .await?;
-    if let Err(e) = projector.load(hub.as_ref()).await {
+    let loaded = projector.load(hub.as_ref()).await;
+    reading.end();
+    let opened = match loaded {
+        Ok(()) => gate.open(hub.as_ref()).await,
+        Err(e) => Err(start_error(e)),
+    };
+    if let Err(e) = opened {
         // The first failure is the one to report.
         let _ = running.stop().await;
-        return Err(start_error(e));
+        return Err(e);
     }
-    reading.end();
-    open.send_replace(true);
     Ok(running)
 }
 fn start_error(e: anyhow::Error) -> HubError {

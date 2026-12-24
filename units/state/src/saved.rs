@@ -17,7 +17,7 @@ const PART_BYTES: usize = 500 * 1024;
 const GROUP: u64 = 50;
 /// The sources and schemas that decide what a fold gives (build.rs). A build
 /// that folds differently must fold the stored events again.
-const FOLD: &str = env!("HGL_STATE_FOLD");
+pub(super) const FOLD: &str = env!("HGL_STATE_FOLD");
 
 /// The events between two saves, and so about the most that a start reads.
 pub(super) struct Every(pub u64);
@@ -96,7 +96,7 @@ pub(super) async fn resume(
         picture.entries += 1;
         if entry.pending && delivering != Some(seq) {
             picture.pass_over(&entry.msg);
-            picture.unsettled = true;
+            picture.unsettled = picture.unsettled.or(Some(seq));
         } else if !picture.fold(hub, &mut event).await? {
             reading.began(String::new());
             return Ok(None);
@@ -135,7 +135,7 @@ async fn load(hub: &dyn Hub, head: &Head, reading: &Reading) -> Result<Option<Pi
 }
 
 /// Write `picture`, whose documents and index entries are all written.
-pub(super) async fn save(hub: &dyn Hub, picture: &Picture) -> Result<()> {
+pub(super) async fn save(hub: &dyn Hub, picture: &Picture, reading: &Reading) -> Result<()> {
     // Read before the check of the writer. A writer that takes over later and
     // discards the head makes the write below fail.
     let old = hub.doc_get(HEAD).await?;
@@ -144,9 +144,14 @@ pub(super) async fn save(hub: &dyn Hub, picture: &Picture) -> Result<()> {
     there.remove(HEAD);
     let mut used = BTreeSet::new();
     let mut sections = Vec::new();
-    for (name, text) in split(picture)? {
+    let texts = split(picture)?;
+    let total: usize = texts.iter().map(|(_, text)| pieces(text).len()).sum();
+    let mut n = 0;
+    for (name, text) in texts {
         let mut parts = Vec::new();
         for piece in pieces(&text) {
+            reading.step("parts of the picture saved", n, total).await;
+            n += 1;
             let part = digest(piece);
             let key = format!("{PARTS}{part}");
             if !there.contains(&key) && !used.contains(&key) {

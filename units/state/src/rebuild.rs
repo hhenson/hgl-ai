@@ -200,11 +200,16 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     let next = if preparing {
         json!({"preparing":true})
     } else {
-        json!({})
+        json!({"fold":saved::FOLD})
     };
     let Some(writer) = hub.doc_get(WRITER).await? else {
         return Ok(hub.doc_create(WRITER, next).await?);
     };
+    // A build that knows no saved picture claims without a fold, and can have
+    // written every document by its own. Only a full read mends those.
+    if !preparing && writer.value["fold"] != saved::FOLD {
+        saved::discard(hub).await?;
+    }
     // Preparations only read the fold. Share this generation so two
     // redeliveries cannot continually invalidate each other's replay.
     // Installing a target write below still requires an exclusive CAS.

@@ -1,10 +1,11 @@
 //! How far the first read of the history is, for health, and the gate that
-//! keeps the events back until it ends. Requests are answered meanwhile.
+//! keeps the events and the unit's `up` back until it ends. Requests are
+//! answered meanwhile.
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hgl_ai_kit::{
     Answer, Check, Clock, Deliveries, Doc, Draft, EventStep, Hub, Message, NoteInbox, Place,
-    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::Result,
+    Revision, Revisions, Seat, SendReceipt, StreamState, Time, hub::EVENTS, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,6 +23,8 @@ struct Now {
     /// How the reading began: from a saved picture or not.
     from: String,
     unsaved: Option<String>,
+    /// The place of the entry for which no picture is saved.
+    unsettled: Option<u64>,
 }
 
 #[derive(Default)]
@@ -48,12 +51,13 @@ impl Reading {
     pub fn saved(&self, failed: Option<String>) {
         self.now().unsaved = failed;
     }
+    pub fn unsettled(&self, place: Option<u64>) {
+        self.now().unsettled = place;
+    }
     /// `done` of `total` are done. The fold itself waits for nothing, so this
     /// also lets the service answer.
     pub async fn step(&self, what: &str, done: usize, total: usize) {
-        if done.is_multiple_of(TURN) {
-            self.now().step = format!("{done} of {total} {what}");
-        }
+        self.now().step = format!("{done} of {total} {what}");
         if done % TURN == TURN - 1 {
             tokio::task::yield_now().await;
         }
@@ -61,8 +65,8 @@ impl Reading {
     pub fn checks(&self) -> Vec<Check> {
         let now = self.now();
         let mut checks = vec![if now.busy {
-            // No failure: deploy puts a version back on the first one.
-            Check::warn(
+            // Deploy asks once it has the `up`, which comes after this.
+            Check::fail(
                 CHECK,
                 format!("reads its history{}: {}", now.from, now.step),
                 "wait while this changes; if it stays the same, read the log",
@@ -77,19 +81,59 @@ impl Reading {
                 "mend what the hub refuses; it is tried again as events come",
             ));
         }
+        if let Some(place) = now.unsettled {
+            checks.push(Check::warn(
+                "saved picture",
+                format!(
+                    "not saved, so the next start reads more: the event at EVT place \
+                     {place} is not finished"
+                ),
+                "see in the log why state did not finish that event",
+            ));
+        }
         checks
     }
 }
 
-/// `hub` for the service, whose events begin once the sender says `true`.
-pub(super) fn gate(hub: Arc<dyn Hub>) -> (Arc<dyn Hub>, watch::Sender<bool>) {
+const UP: &str = "evt.state.up";
+
+/// What opens the hub of [`gate`].
+pub(super) struct Gate {
+    open: watch::Sender<bool>,
+    up: Arc<Mutex<Option<Draft>>>,
+}
+impl Gate {
+    /// Publish the `up` that was kept back, and let the events begin.
+    pub async fn open(self, hub: &dyn Hub) -> Result<()> {
+        let up = self
+            .up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(up) = up {
+            hub.publish(up).await?;
+        }
+        self.open.send_replace(true);
+        Ok(())
+    }
+}
+
+/// `hub` for the service, whose events and `up` wait for the gate. Deploy takes
+/// an `up` as the proof that this version could restore its picture.
+pub(super) fn gate(hub: Arc<dyn Hub>) -> (Arc<dyn Hub>, Gate) {
     let (open, live) = watch::channel(false);
-    (Arc::new(Gated { hub, live }), open)
+    let up = Arc::default();
+    let gate = Gate {
+        open,
+        up: Arc::clone(&up),
+    };
+    (Arc::new(Gated { hub, live, up }), gate)
 }
 
 struct Gated {
     hub: Arc<dyn Hub>,
     live: watch::Receiver<bool>,
+    up: Arc<Mutex<Option<Draft>>>,
 }
 
 #[async_trait]
@@ -121,6 +165,16 @@ impl Hub for Gated {
         self.hub.clock()
     }
     async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        if event.kind == UP && !*self.live.borrow() {
+            // The kit does not read the receipt of its `up`.
+            let receipt = SendReceipt {
+                id: event.id.clone().unwrap_or_default(),
+                place: Place::new(EVENTS, 0),
+                duplicate: false,
+            };
+            *self.up.lock().unwrap_or_else(PoisonError::into_inner) = Some(event);
+            return Ok(receipt);
+        }
         self.hub.publish(event).await
     }
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {

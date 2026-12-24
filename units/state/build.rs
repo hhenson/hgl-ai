@@ -82,7 +82,7 @@ fn fold(schemas: &[u8]) -> String {
             !matches!(name, "command.rs" | "main.rs" | "program.rs" | "reading.rs")
         })
         .chain(
-            ["clock", "hub", "way"]
+            ["clock", "hub", "hub/seat", "way"]
                 .map(|f| Path::new("../../kit/src").join(f).with_extension("rs")),
         )
         .collect();

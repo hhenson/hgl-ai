@@ -5,6 +5,7 @@ use hgl_ai_state::start_with;
 use std::collections::BTreeSet;
 
 const HEAD: &str = "picture.head";
+const UP: &str = "evt.state.up";
 
 /// The places of the index entries read since the last call.
 fn entries(hub: &rejection::RejectOnce) -> Vec<u64> {
@@ -198,15 +199,68 @@ async fn health_tells_how_far_the_reading_is() {
     }
     bus.only("req.*.health", &["operator"]);
     let operator = bus.connect("operator");
+    let ups = || bus.stored().iter().filter(|s| s.subject == UP).count();
     let reading = bus.gate("get:doc.state.event.00000000000000000003");
     let (service, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
         reading.reached().await;
         let check = health(&operator).await;
-        assert_eq!(check["level"], "warn");
+        assert_eq!(check["level"], "fail");
+        assert_eq!(ups(), 0, "deploy would take it as ready");
         let detail = check["detail"].as_str().unwrap();
-        assert!(detail.contains("0 of 8 events read"), "{detail}");
+        assert!(detail.contains("2 of 8 events read"), "{detail}");
         reading.open();
     });
+    assert_eq!(ups(), 1);
     assert_eq!(health(&operator).await["level"], "ok");
     service.unwrap().stop().await.unwrap();
+
+    // A start that cannot restore its picture never says that it is up.
+    bus.cut("doc.state.event.writer", 0);
+    assert!(hgl_ai_state::start(c.hub.clone()).await.is_err());
+    assert_eq!(ups(), 1);
+}
+
+#[tokio::test]
+async fn an_older_build_in_between_makes_the_next_start_read_everything() {
+    let (_, c) = context();
+    let p = Projector::saving_every(1);
+    for (n, v) in some_events().into_iter().enumerate() {
+        apply(&p, &c, v, n as u64 + 1).await;
+    }
+    let good = picture(&c).await;
+    // It claims with an empty value, and folds a row in its own way.
+    for (key, value) in [
+        ("event.writer", json!({})),
+        ("task.demo.12", {
+            let mut row = good["doc.state.task.demo.12"].clone();
+            row["priority"] = json!("of another fold");
+            row
+        }),
+    ] {
+        let key = format!("doc.state.{key}");
+        let old = c.hub.doc_get(&key).await.unwrap().unwrap();
+        c.hub.doc_update(&key, value, old.revision).await.unwrap();
+    }
+    let next = example("override-record.v1", "merge-done");
+    apply(&Projector::default(), &c, next, 9).await;
+    let task = "doc.state.task.demo.12";
+    assert_eq!(picture(&c).await[task], good[task]);
+}
+
+#[tokio::test]
+async fn health_names_the_unfinished_event_that_keeps_the_picture_unsaved() {
+    let (bus, c) = context();
+    let p = Projector::saving_every(1);
+    bus.cut("doc.state.task.hgl-ai.2399", 0);
+    let assign = example("evt.coordinator.decision.v2", "assign");
+    let stuck = p.handle(&c, &msg(assign.clone(), 1)).await;
+    assert!(matches!(stuck, Handled::Stuck(_)));
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 2).await;
+    let told = p.checks(&c).await;
+    let warning = told.iter().find(|c| c.name == "saved picture").unwrap();
+    assert!(warning.line().contains("place 1 "), "{}", warning.line());
+    apply(&p, &c, assign, 1).await;
+    let told = p.checks(&c).await;
+    assert!(told.iter().all(|c| c.name != "saved picture"));
+    assert!(get(&c, HEAD).await["entries"].is_u64());
 }
