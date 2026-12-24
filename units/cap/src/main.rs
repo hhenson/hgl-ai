@@ -70,6 +70,10 @@ pub struct Args {
     /// Without it a sandboxed run on Linux has none. Linux only.
     #[arg(long, value_name = "DIR")]
     sockets: Option<PathBuf>,
+    /// Allow a sandboxed run on Linux pseudo-terminals. It then reaches every terminal of
+    /// its account. Refused for source and fetch. On macOS it changes nothing.
+    #[arg(long)]
+    terminal: bool,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -126,6 +130,7 @@ fn run(args: Args) -> std::io::Result<i32> {
         &args.writable,
         &args.readable,
         args.sockets.as_deref(),
+        args.terminal,
         &executable,
         &args.command[1..],
     )?;

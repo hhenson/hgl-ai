@@ -9,7 +9,7 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--sockets DIR] -- CMD...
+    [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
 ```
 
 `cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
@@ -17,9 +17,9 @@ A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
-With no profile and no directory the run is unsandboxed.
+With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
-`build`, `test`, `fetch` and `source`. Directories alone select `seat`.
+`build`, `test`, `fetch` and `source`. Directories or `--terminal` alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
@@ -96,6 +96,14 @@ are made the same way, unchecked. In such a run:
 
 The directory should be new and the run's own: a socket that another process put there
 can be reached. A move within the run's writable directories can bring one there too.
+
+`--terminal` lets a sandboxed run on Linux open a pseudo-terminal, as a debugger does for
+the program it starts (hgl-ai#3633). It grants reading and writing `/dev/ptmx` and what is
+below `/dev/pts`, without listing it, and not `/dev/tty`. Landlock cannot limit this to the
+run's own terminal: **the run reaches every terminal of its account**, and can read what is
+typed there and write to it. So nobody should log in as the tester's account while such a
+step runs. Other accounts' terminals stay closed by their file mode. `source` and `fetch`
+refuse the flag. On macOS it changes no grant: the other profiles have terminals already.
 
 On Linux a seat's explicit `--host-file` is the one host file granted, and the
 child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same
