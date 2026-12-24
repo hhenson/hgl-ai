@@ -1425,8 +1425,9 @@ impl Bridge {
     }
 
     async fn try_track(&mut self, name: &str) -> Result<()> {
-        self.astray.remove(name);
-        let was_held = self.state.unread.remove(name).is_some();
+        // Each failed look leaves the name there, whatever its error was.
+        let failed = self.astray.remove(name);
+        self.state.unread.remove(name);
         if !self.bound.contains_key(name) {
             let worker = matches!(seat::parts(name)?, Seat::Worker { .. });
             let key = seat::document(name);
@@ -1442,7 +1443,7 @@ impl Bridge {
             let ours = bindings::host(&seen).is_none_or(|host| host == self.opts.host);
             let held = worker && read.is_err() && ours;
             let mut bound = Bound::open(&self.bus, name, seen, at, &self.opts);
-            bound.aside = was_held;
+            bound.aside = failed;
             if !held && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
             }
@@ -1462,7 +1463,7 @@ impl Bridge {
     }
 
     pub(super) async fn beat_bound(&mut self) {
-        for name in std::mem::take(&mut self.astray) {
+        for name in self.astray.clone() {
             self.track(&name).await;
         }
         let (bus, opts, rules) = (&self.bus, &self.opts, &self.state.rules);

@@ -133,7 +133,7 @@ impl Bridge {
     pub(super) async fn tell_unreported(&mut self) {
         let (bus, limit) = (&self.bus, self.state.tuning.helper_report_s);
         let now = bus.hub.clock().now();
-        let told = &mut self.state.told;
+        let (told, unread) = (&mut self.state.told, &self.state.unread);
         for (name, worker) in &mut self.bound {
             if let Some(pending) = worker.asks_here(&self.opts.host, now)
                 && open(&worker.seen)
@@ -148,7 +148,13 @@ impl Bridge {
             }
             let mut docs = vec![seat.doc.clone()];
             for (topic, doc) in &seat.topics {
-                if !seat.unread.contains_key(topic) {
+                // The reader that follows the topic can know before this seat does. Its
+                // record keeps the last value where the new one is no JSON.
+                let bound = self.bound.get(topic);
+                if !seat.unread.contains_key(topic)
+                    && !unread.contains_key(topic)
+                    && bound.is_none_or(|b| b.unread.is_none())
+                {
                     docs.push(doc.clone());
                 }
             }

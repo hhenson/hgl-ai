@@ -1422,6 +1422,24 @@ mod tests {
         assert!(bridge.state.retiring_docs.is_empty());
         let released = hub.doc_get(key).await.unwrap().unwrap().value;
         assert!(released.get("serving").is_none() && released.get("turn").is_none());
+
+        // A worker whose document was held, and whose next look failed at the hub, is only
+        // astray. Notes can have come since, so its asks wait once its inbox opens.
+        let name = "worker.impl.demo.12";
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let binding = json!({"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a"});
+        let worker = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]});
+        hub.doc_create(&seat::document(name), worker).await.unwrap();
+        bridge.state.rules = json!({"models":{"model-a":{"family":"gpt"}},
+            "accounts":{"login":{"host":PLAYED_HOST,"runtime":"codex"}}});
+        bridge.astray.insert(name.into());
+        bridge.beat_bound().await;
+        assert!(bridge.astray.is_empty());
+        let now = hub.clock().now();
+        let worker = &bridge.bound[name];
+        assert!(worker.serves(PLAYED_HOST) && worker.asks_here(PLAYED_HOST, now).is_none());
+        let later = now + kit::hub::nats::ACK_WAIT;
+        assert!(worker.asks_here(PLAYED_HOST, later).is_some());
     }
 
     #[tokio::test(start_paused = true)]
