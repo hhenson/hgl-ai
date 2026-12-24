@@ -236,15 +236,17 @@ fn wants(id: &str, pr: u64, head: &str) -> Message {
     });
     Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("REQ", 1)).unwrap()
 }
-async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+async fn aside(ctx: &Ctx, m: &Message) -> Result<Vec<String>, String> {
     let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
     match lands().way(ctx, m, &ov).await {
-        WayOutcome::Done(done) => {
-            assert!(done.set_aside.is_empty());
-            Ok(())
-        }
+        WayOutcome::Done(done) => Ok(done.set_aside),
         WayOutcome::Refused(why) => Err(why),
     }
+}
+async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+    let aside = aside(ctx, m).await?;
+    assert!(aside.is_empty(), "{aside:?}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -290,7 +292,8 @@ async fn a_step_lands_a_change_that_a_question_to_the_owner_holds() {
     give(&ctx, &changed(43)).await;
     assert_eq!(asked(&p).len(), 1);
 
-    take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
+    let named = aside(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
+    assert!(named[0].contains("q-0123abcd"), "{named:?}");
     assert_eq!((asked(&p).len(), asks(&p).len()), (2, 1));
     // It was that one step. The next try waits for the answer again.
     queue(&p, asked(&p).last()).await;

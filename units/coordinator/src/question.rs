@@ -123,6 +123,11 @@ pub(crate) fn waits(questions: &[Question]) -> String {
     format!("waits for the owner to answer {}", ids.join(", "))
 }
 
+/// What a step passes over, if any question is open.
+pub(crate) fn aside(questions: &[Question]) -> Option<String> {
+    (!questions.is_empty()).then(|| format!("the task {}", waits(questions)))
+}
+
 /// Say once what the task waits for. Only a task that has yet to `start` waits
 /// for nothing else, so state shows it as the owner's.
 pub(crate) async fn tell(

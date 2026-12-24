@@ -530,6 +530,10 @@ impl routing::Routing {
     /// Whether this request of the operator is the step's, or is to become the
     /// next one's.
     pub(super) fn lands_by(&self, request: &str) -> bool {
+        let pass = self.pass.as_ref();
+        if pass.is_some_and(|p| p.land && p.asked.request == request) {
+            return true;
+        }
         self.land.as_ref().is_some_and(|l| {
             let by = [&l.asked, &l.wanted];
             by.into_iter().flatten().any(|a| a.request == request)
@@ -539,9 +543,11 @@ impl routing::Routing {
     /// Whether a landing of this visit that the operator asked for has yet to
     /// reach the lander.
     pub(super) fn lands_by_step(&self, now: Option<&Visit>) -> bool {
-        self.step(now).is_some_and(|l| {
-            l.wanted.is_some() || (l.asked.is_some() && matches!(l.state, Standing::Asking))
-        })
+        let step = self.step(now);
+        let asking = |l: &Land| matches!(l.state, Standing::Asking);
+        let pass = self.pass.as_ref().zip(now);
+        pass.is_some_and(|(p, now)| p.land && p.covers(now) && step.is_none_or(asking))
+            || step.is_some_and(|l| l.wanted.is_some() || (l.asked.is_some() && asking(l)))
     }
 
     /// Let the operator's word renew the step of this visit, or say what
@@ -551,8 +557,27 @@ impl routing::Routing {
         now: &Visit,
         dropped: bool,
         asked: AskedBy,
+        held: bool,
     ) -> Result<(), &'static str> {
         let land = self.land.as_mut().filter(|l| l.covers(now));
+        // A question to the owner keeps the first ask back, and each new try of
+        // one that has no answer.
+        let back = land
+            .as_ref()
+            .is_none_or(|l| matches!(l.state, Standing::Asking));
+        if held && back {
+            if dropped {
+                return Err("the operator dropped this head: it waits for a new one");
+            }
+            self.pass = Some(Box::new(routing::Pass {
+                asked,
+                land: true,
+                pr: now.pr,
+                head: now.head.clone(),
+                why: None,
+            }));
+            return Ok(());
+        }
         let Some(land) = land else {
             return Err(
                 "no landing was asked for at this head yet: it goes out by itself once \
@@ -578,7 +603,12 @@ impl routing::Routing {
     }
 
     /// Take back a request that made no step. True if it was open still.
-    pub(super) fn unwanted(&mut self, request: &str) -> bool {
+    pub(super) fn unwanted(&mut self, request: &str, now: Option<&Visit>) -> bool {
+        let begun = self.step(now).is_some();
+        let pass = |p: &mut Box<routing::Pass>| p.land && p.asked.request == request;
+        if !begun && self.pass.take_if(pass).is_some() {
+            return true;
+        }
         let land = self.land.as_mut();
         land.is_some_and(|l| l.wanted.take_if(|a| a.request == request).is_some())
     }
@@ -713,7 +743,11 @@ impl Dispatch {
                 },
                 _ => Unrun::default(),
             },
-            asked: same.and_then(|l| l.wanted.clone()),
+            asked: same.and_then(|l| l.wanted.clone()).or_else(|| {
+                let pass = row.routing.pass.as_ref();
+                let pass = pass.filter(|p| p.land && p.covers(&now));
+                pass.map(|p| p.asked.clone())
+            }),
             wanted: None,
             state: Standing::Asking,
         }))
@@ -744,6 +778,8 @@ impl Dispatch {
         {
             let mut found = self.begin(hub, &j.row, (trigger, rev), ask, None).await?;
             found.end(last);
+            // The operator's word renews it at once.
+            found.wanted = found.asked.take();
             fresh = true;
             same = Some(found);
         }

@@ -79,8 +79,8 @@ the task's if
 A task that has not started gets no worker and takes no place. An applied `park`
 names each question, `for` the `owner`. A bind that is out already is finished.
 For a task that has begun, nothing new goes out: no review, sign-off, contract
-read, send-back, repeated request, build or test asked again, turn at the
-controller's word, or landing ask. One `park` that is `not-acted` names the
+read, send-back, repeated request, build or test asked again, word of a Ready that
+the builder refused, turn at the controller's word, or landing ask. One `park` that is `not-acted` names the
 questions, and state goes on to show where the task stands. A turn that runs
 finishes, and the bridge starts the turn that takes the answer. The controller is
 still told of a worker that stands still. What came meanwhile is kept, and counts
@@ -93,7 +93,10 @@ none is left, work in hand goes on, and a task that has yet to start is offered
 room with the others, in the usual order.
 
 `step REPO#N assign`, `review` or `land` takes that one step all the same, and the
-hold stays for the rest. The lander still refuses a change with an open question
+hold stays for the rest. That is so for a first review or landing too, which the
+hold kept back: `review` binds the reviewer that the rules pick, and is refused
+if no review is due. `land` still needs the review and the sign-off. What the step
+set aside names the question. The lander still refuses a change with an open question
 that names it. A question that nothing will answer is closed with
 `hgl-ai thread close`.
 
