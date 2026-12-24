@@ -138,6 +138,9 @@ pub struct Lane {
 pub fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().with_context(|| format!("missing {key}"))
 }
+fn not_free(e: crate::exec::HostError) -> anyhow::Error {
+    anyhow::anyhow!("the checkout is not free: {}", e.into_reason())
+}
 fn clean(p: &Path) -> bool {
     !p.is_absolute()
         && p.components().all(|p| {
@@ -354,6 +357,7 @@ impl Lane {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .with_waits(cfg.waits.clone())
+                .on_host(&cfg.host)
                 .rust_default(cfg.rust_default.clone())
                 .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
@@ -622,9 +626,7 @@ impl Lane {
                 {
                     others.push(service.to_str().context("invalid root")?.into());
                 }
-                self.exec
-                    .settle_outside(&others)
-                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+                self.exec.settle_outside(&others).map_err(not_free)?;
             }
         }
         self.tree(cmd, &[], Some(request))
@@ -659,9 +661,7 @@ impl Lane {
     }
 
     fn settle(&self, dir: &str) -> Result<()> {
-        self.exec
-            .settle(Some(dir))
-            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+        self.exec.settle(Some(dir)).map_err(not_free)
     }
 
     pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
