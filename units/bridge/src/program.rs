@@ -1,5 +1,6 @@
 //! The installed program. With no words, or `serve`, it serves this host's
-//! seats until a stop signal; `health` checks what a start needs.
+//! seats until a stop signal; `health` checks what a start needs. The others are the
+//! operator's commands, which need no bridge on their host.
 use super::*;
 use kit::{Check, UtcClock, command, hub::nats::NatsHub};
 use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
@@ -59,8 +60,16 @@ impl command::Command for Program {
             [] | ["serve"] => {}
             ["override"] => return Ok(super::command::list()),
             ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
+            ["end", rest @ ..] if ctx.request.is_none() => return end(ctx, rest),
+            ["status"] if ctx.request.is_none() => {
+                let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+                return on_hub(ctx, async |hub: &dyn Hub| {
+                    status::look(hub, &mut contracts).await
+                });
+            }
             _ => {
-                let usage = "bridge [serve] | bridge health | bridge override [WAY ITEM ...]";
+                let usage = "bridge [serve] | bridge health | bridge status [--json] | \
+                             bridge override [WAY ITEM ...] | bridge end turn|wait ...";
                 return Err(command::Usage(usage.into()).into());
             }
         }
@@ -93,19 +102,33 @@ impl command::Command for Program {
     }
 }
 
-/// The hub takes an override from the operator alone, so it goes with the
-/// caller's own `[hub]`, never with the bridge's.
+fn end(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    let end = ending::parse(words, &mut contracts)?;
+    let tuning = Tuning::for_command(ctx.host_file());
+    on_hub(ctx, async |hub: &dyn Hub| end.send(hub, &tuning).await)
+}
+
 fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
     let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
     let order = super::command::parse(words, &mut contracts)?;
     let tuning = Tuning::for_command(ctx.host_file());
+    on_hub(ctx, async |hub: &dyn Hub| order.send(hub, &tuning).await)
+}
+
+/// The hub takes an override and an end from the operator, so a command goes with the
+/// caller's own `[hub]`, never with the bridge's.
+fn on_hub(
+    ctx: &command::Ctx,
+    ask: impl AsyncFnOnce(&dyn Hub) -> Result<command::Done>,
+) -> Result<command::Done> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let settings = || Ok(kit::settings::load_from(&ctx.host_file()?, "hub")?);
             let hub = command::hub(ctx, settings).await?;
-            order.send(&*hub, &tuning).await
+            ask(&*hub).await
         })
 }
 

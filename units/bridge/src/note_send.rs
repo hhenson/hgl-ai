@@ -387,7 +387,8 @@ impl Handler {
     }
 
     /// Send under `stable` where it is given: a note already on the hub under
-    /// it is not sent again (a close that runs again sends each layer once).
+    /// it is not sent again (a close that runs again sends each layer once), and
+    /// neither is the Ready of an override.
     pub async fn send_as(&self, message: &Value, stable: Option<String>) -> Result<Value> {
         let sent = self.send_checked(message, stable).await;
         let kind = message["kind"].as_str().unwrap_or_default();
@@ -486,7 +487,7 @@ impl Handler {
                 body["binding"] = self.cfg.binding["number"].clone();
             }
         }
-        let stable = stable.filter(|_| kind.starts_with("note."));
+        let stable = stable.filter(|_| kind.starts_with("note.") || kind == ways::MADE);
         let once = stable.is_some();
         let id = stable.unwrap_or_else(new_id);
         let ask = match kind {

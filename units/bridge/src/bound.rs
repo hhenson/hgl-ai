@@ -756,11 +756,29 @@ impl Bound {
         rows
     }
 
-    /// No `deliver` starts a turn after a stopped answer in this boot.
-    pub(super) async fn refuse_delivers(&mut self, bus: &Bus) {
+    /// No `deliver` and no `ready` starts a turn after a stopped answer in this boot.
+    pub(super) async fn refuse_ways(&mut self, bus: &Bus) {
         if let Err(error) = self.known.refuse(bus).await {
             tracing::warn!("a deliver to {} is refused later: {error:#}", self.name);
         }
+        if let Err(error) = self.refuse_ready(bus).await {
+            tracing::warn!("a ready of {} is refused later: {error:#}", self.name);
+        }
+    }
+
+    async fn refuse_ready(&mut self, bus: &Bus) -> Result<()> {
+        let host = bus.host()?;
+        if !self.here(host) || ways::readies(&self.seen).is_none() {
+            return Ok(());
+        }
+        let mut doc = self.doc.lock().await;
+        doc.amend(bus, &|value: &Value| {
+            let here = bindings::host(value) == Some(host);
+            Ok(ways::refuse_ready(value).filter(|_| here))
+        })
+        .await?;
+        drop(doc);
+        self.look(bus).await
     }
 
     /// Whether a note for the worker waits here, or may: a closed inbox gave
@@ -859,7 +877,9 @@ impl Bound {
         // A note that a `deliver` names passes the hold, and so does the round
         // end that must run before it.
         self.known.confirm(bus, &self.name).await?;
-        let passes = self.waiting_here().any(|msg| self.known.delivers(msg));
+        // So does the turn of a `ready`, which runs no model.
+        let ready = ways::readies(&self.seen);
+        let passes = ready.is_some() || self.waiting_here().any(|msg| self.known.delivers(msg));
         let debt = bindings::due(&self.seen, host, now, closing, state.tuning.debt_retry());
         let owes = bindings::owing(&self.seen, host).next().is_some();
         let again = self.seen.get("closing").filter(|c| {
@@ -869,8 +889,9 @@ impl Bound {
             && tree == Tree::Free
             && !self.over()
             && self.seen.get("closing").is_none();
+        let ready = ready.filter(|_| !owes && !closing && !self.over() && tree == Tree::Free);
         if (cut && self.seen["turn"]["round"] != true)
-            || (!cut && debt.is_none() && !notes && again.is_none())
+            || (!cut && debt.is_none() && !notes && again.is_none() && ready.is_none())
         {
             return Ok(());
         }
@@ -898,13 +919,14 @@ impl Bound {
             }
             return self.look(bus).await;
         }
-        if let Some(debt) = debt {
+        if debt.is_some() || ready.is_some() {
             let order = work::Order {
                 cfg: &cfg,
                 value: &self.seen,
                 control: None,
                 note: None,
-                owing: Some(debt),
+                owing: debt,
+                ready: ready.filter(|_| debt.is_none()),
                 again: false,
                 rules,
             };
@@ -933,6 +955,7 @@ impl Bound {
                 control: None,
                 note: Some((&msg, 1)),
                 owing: None,
+                ready: None,
                 again: true,
                 rules,
             };
@@ -992,6 +1015,7 @@ impl Bound {
                 control: None,
                 note: Some((msg, delivered)),
                 owing: if last { None } else { owing },
+                ready: None,
                 again: false,
                 rules,
             };

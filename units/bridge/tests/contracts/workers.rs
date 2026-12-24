@@ -83,7 +83,8 @@ fi
 writes=false; session=new; head="\"$start\""
 if [[ $request =~ '"binding":{'[^}]*'"session":' ]]; then session=resume; fi
 case "$request" in
-  # A passing release test makes Ready with no model.
+  # An override, or a passing release test, makes Ready with no model.
+  *'"override":{'*) session=none ;;
   *'"kind":"release"'*'"purpose":"ready"'*'"status":"pass"'*) session=none ;;
   *'"role":"implementor"'*) writes=true ;;
   *'"role":"pin-updater"'*) writes=true; session=none ;;
@@ -97,7 +98,7 @@ esac
 says="{\"turn_id\":\"$turn\",\"binding\":$number,\"writes\":$writes,\"start_head\":$head,\"session\":\"$session\"$checkpoint}"
 # A run alone has nothing to prepare; one that is busy, or that the forge
 # stops at the owed end, does not come to it.
-case "$request" in *'"notes":['*) ;; *) says=none ;; esac
+case "$request" in *'"notes":['* | *'"override":{'*) ;; *) says=none ;; esac
 case "$answer" in *'"outcome":"busy"'* | *'"outcome":"blocked"'*) says=none ;; esac
 if [ -n "$owed_end" ] && [[ $answer != *'"run":'* && $answer != *'"round_end":'* ]]; then says=none; fi
 if [[ $request != *'"number":'* ]]; then says=none; fi

@@ -527,6 +527,7 @@ impl SeatRt {
             control: Some((&self.cfg, topics)),
             note: Some((&msg, delivered)),
             owing: None,
+            ready: None,
             again: false,
             rules: state.revision,
         };
@@ -643,6 +644,7 @@ impl SeatRt {
                 control: Some((&self.cfg, topics)),
                 note: Some((&msg, 1)),
                 owing: None,
+                ready: None,
                 again: true,
                 rules: state.revision,
             };

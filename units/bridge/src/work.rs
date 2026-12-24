@@ -137,6 +137,8 @@ pub(super) struct Order<'a> {
     pub note: Option<(&'a Message, u64)>,
     /// The end whose round end this turn takes up first.
     pub owing: Option<&'a Value>,
+    /// The row of the `ready` override that starts it, with no note and no debt.
+    pub ready: Option<&'a Value>,
     /// The note is a closure that a turn took and could not finish: it runs
     /// again, with no admission of its own.
     pub again: bool,
@@ -285,7 +287,10 @@ impl Order<'_> {
         } else {
             None
         };
-        ensure!(self.note.is_some() || self.owing.is_some(), "nothing to do");
+        ensure!(
+            self.note.is_some() || self.owing.is_some() || self.ready.is_some(),
+            "nothing to do"
+        );
 
         let at = utc_stamp(now);
         let id = format!("{at}-{host}-{}-{}", token(&cfg.name), new_id());
@@ -348,6 +353,13 @@ impl Order<'_> {
             }
             turn["owed"] = owing["id"].clone();
             start["from_turn"] = owing["id"].clone();
+        }
+        if let Some(row) = self.ready {
+            let by = &row["request"];
+            start["override"] = by.clone();
+            turn["override"] = by.clone();
+            request["override"] = json!({"request":by,"way":ways::READY,"repo":task["repo"],
+                "issue":task["issue"],"head":row["head"]});
         }
         if let Some(revision) = value["handoff"]["revision"].as_u64() {
             // Only the record at the named revision is in force.
@@ -464,10 +476,14 @@ pub(super) async fn begin(
     let mut doc = doc.lock().await;
     doc.reload(bus).await?;
     let host = bus.host()?;
-    let ready = bindings::in_force(&doc.value)
-        .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
+    // The row of a `ready` waits still, at the revision that the start replaces.
+    let by = &job.turn["override"];
+    let asked = by.is_null() || ways::readies(&doc.value).is_some_and(|r| r["request"] == *by);
+    let ready = asked
+        && bindings::in_force(&doc.value)
+            .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"])
         && doc.value.get("turn").is_none()
-        && (msg.is_none() || doc.value.get("ended").is_none())
+        && ((msg.is_none() && by.is_null()) || doc.value.get("ended").is_none())
         && doc.value["cleared"] != true
         && bindings::published(&doc.value);
     if !ready {
@@ -897,6 +913,7 @@ pub(super) async fn first(
         control: None,
         note: None,
         owing: Some(&owing),
+        ready: None,
         again: false,
         rules,
     };
@@ -1392,6 +1409,7 @@ pub(super) fn ended(
             bound["proven_by"] = end_id.clone();
         }
     }
+    ways::decide_ready(&mut next, &turn, out);
     if let Some(seq) = turn.get("ends_task") {
         // A close that was busy, or cut short, comes again: the task is not
         // over until a close has run (roles, close). One that never prepared,

@@ -17,6 +17,8 @@ struct Inbox {
     room: host::Room,
     waiting: passed::Waiting,
     ways: ways::Ways,
+    /// What the start did to a drain record that could not be read.
+    rebuilt: Option<String>,
 }
 
 impl Drop for Inbox {
@@ -42,6 +44,10 @@ impl Unit for Inbox {
             self.waiting.check(),
         ];
         checks.extend(self.accounts.checks());
+        checks.extend(self.rebuilt.as_ref().map(|what| {
+            let fix = "nothing for the record itself: it can be read again";
+            Check::warn("drains", what, fix)
+        }));
         checks
     }
 
@@ -182,14 +188,11 @@ pub(super) async fn start(
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
-    let drain = Drain::load(&bus, &host).await?;
+    let drain = Drain::load(&bus, &host, boot).await?;
     let boot_stamp = utc_stamp(boot);
     let mut state = RunState {
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
-        stopped: drain
-            .rows
-            .values()
-            .any(|row| row["body"]["outcome"] == "stopped" && row["body"]["boot"] == boot_stamp),
+        stopped: drain.stopped,
         tuning: opts.tuning,
         ..Default::default()
     };
@@ -219,6 +222,7 @@ pub(super) async fn start(
         waiting: waiting.clone(),
         accounts: reports,
     };
+    let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
     let (stops, stopped) = mpsc::channel(1);
     let serving = link.serving();
@@ -248,6 +252,7 @@ pub(super) async fn start(
             room,
             waiting,
             ways,
+            rebuilt,
         })
         .await?;
     Ok((running, link, stops))
@@ -259,22 +264,120 @@ pub(super) struct Drain {
     name: String,
     revision: Option<Revision>,
     rows: BTreeMap<u64, Value>,
+    /// This boot has a stopped answer, or may have one: no turn starts in it.
+    stopped: bool,
+    /// The record could not be read at this start, and what was done, for health.
+    rebuilt: Option<String>,
+}
+
+/// Names the boot of `host` whose answers are not all known.
+fn unsure_mark(host: &str) -> String {
+    format!("doc.bridge.drains-unsure.{host}")
+}
+
+/// The rows of a drain record. None: it cannot be read, or a row of it could not be
+/// answered or published as it is.
+fn drain_rows(bus: &Bus, value: &Value) -> Option<BTreeMap<u64, Value>> {
+    let rows: BTreeMap<u64, Value> = serde_json::from_value(value.clone()).ok()?;
+    let whole = |(hold, row): (&u64, &Value)| {
+        let body = &row["body"];
+        let owed = body.get("outcome").is_some() && row.get("published").is_none();
+        row["id"].as_str().is_some_and(kit::hub::is_id)
+            && body["hold"] == *hold
+            && (!owed || bus.check("evt.bridge.drain.v2", body).is_ok())
+    };
+    rows.iter().all(whole).then_some(rows)
+}
+
+fn stopped_in(body: &Value, boot: &str) -> bool {
+    body["outcome"] == "stopped" && body["boot"] == boot
 }
 
 impl Drain {
-    async fn load(bus: &Bus, host: &str) -> kit::hub::Result<Self> {
+    async fn load(bus: &Bus, host: &str, boot: Time) -> kit::hub::Result<Self> {
         let name = format!("doc.bridge.drains.{host}");
         let doc = bus.hub.doc_get(&name).await?;
-        let rows = match &doc {
-            Some(d) => serde_json::from_value(d.value.clone())
-                .map_err(|_| kit::HubError::Invalid("invalid drain record".into()))?,
-            None => BTreeMap::new(),
-        };
-        Ok(Self {
+        let mark = bus.hub.doc_get(&unsure_mark(host)).await?;
+        let stamp = utc_stamp(boot);
+        let mut drain = Self {
             name,
-            revision: doc.map(|d| d.revision),
-            rows,
-        })
+            revision: doc.as_ref().map(|d| d.revision),
+            rows: BTreeMap::new(),
+            stopped: mark.is_some_and(|mark| mark.value["boot"] == stamp),
+            rebuilt: None,
+        };
+        if let Some(doc) = doc {
+            match drain_rows(bus, &doc.value) {
+                Some(rows) => drain.rows = rows,
+                None => drain.rebuild(bus, host, boot, doc).await?,
+            }
+        }
+        let mut rows = drain.rows.values();
+        drain.stopped |= rows.any(|row| stopped_in(&row["body"], &stamp));
+        Ok(drain)
+    }
+
+    /// Write a record that cannot be read again (hgl-ai#4387). What this host answered is
+    /// in its own events. What it had not published was told to nobody, so it is decided
+    /// again, from the rules. The old value is kept first, and the record is written last:
+    /// a start that is cut short does all of it again.
+    async fn rebuild(
+        &mut self,
+        bus: &Bus,
+        host: &str,
+        boot: Time,
+        old: Doc,
+    ) -> kit::hub::Result<()> {
+        let kept = format!("doc.bridge.drains-kept.{host}.{}", old.revision);
+        match bus.hub.doc_create(&kept, old.value).await {
+            Ok(_) | Err(kit::HubError::Conflict { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        // Every bridge's events: each tells when the hub had come to its place.
+        let feed = feed::read(&*bus.hub, &["evt.bridge.>".into()]).await?;
+        let stamp = utc_stamp(boot);
+        let own = |m: &&Message| {
+            m.env.kind == "evt.bridge.drain"
+                && m.env.sender == bus.hub.identity()
+                && m.body["host"] == host
+        };
+        for answer in feed.events.iter().filter(own) {
+            if let Some(hold) = answer.body["hold"].as_u64() {
+                // A later answer to the same hold takes its row.
+                self.stopped |= stopped_in(&answer.body, &stamp);
+                let row = json!({"id":answer.env.id,"body":answer.body,"published":true});
+                self.rows.insert(hold, row);
+            }
+        }
+        // A gap before an event that is older than the boot is older than it too.
+        let since = |(_, last): &(u64, u64)| {
+            let next = feed.after(*last).and_then(Message::accepted_at);
+            next.is_none_or(|at| at >= boot)
+        };
+        let unsure = feed.gaps.iter().any(since);
+        if unsure {
+            // The rows cannot say it, and a restart of the bridge alone has to know it.
+            let name = unsure_mark(host);
+            let at = bus.hub.doc_get(&name).await?.map(|d| d.revision);
+            bus.put(&name, json!({ "boot": stamp }), at).await?;
+            self.stopped = true;
+        }
+        let gap = if unsure {
+            ". The events have a gap since this host started, which can hide a stopped \
+             answer, so no turn starts here until the host restarts"
+        } else {
+            ""
+        };
+        let what = format!(
+            "the drain record could not be read: it is kept as {kept}, and written again \
+             with the {} answers of this host that the hub holds{gap}",
+            self.rows.len()
+        );
+        tracing::warn!("{what}");
+        self.rebuilt = Some(what);
+        let rows = json!(self.rows);
+        self.revision = Some(bus.hub.doc_update(&self.name, rows, old.revision).await?);
+        Ok(())
     }
 
     async fn save(&mut self, bus: &Bus) -> Result<()> {
@@ -417,7 +520,7 @@ impl Bridge {
                 seat.known.refuse(&bus).await?;
             }
             for bound in self.bound.values_mut() {
-                bound.refuse_delivers(&bus).await;
+                bound.refuse_ways(&bus).await;
             }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
@@ -707,7 +810,9 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+                .await
+                .unwrap(),
             opts,
             bus,
             boot: utc_stamp(hub.clock().now()),
@@ -814,7 +919,9 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+                .await
+                .unwrap(),
             opts: opts.clone(),
             boot: utc_stamp(bus.hub.clock().now()),
             seats: BTreeMap::new(),
@@ -1007,7 +1114,9 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, host).await.unwrap(),
+            drain: Drain::load(&bus, host, bus.hub.clock().now())
+                .await
+                .unwrap(),
             opts,
             boot: utc_stamp(bus.hub.clock().now()),
             seats: BTreeMap::new(),
@@ -1262,7 +1371,9 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+                .await
+                .unwrap(),
             opts,
             bus,
             boot: utc_stamp(hub.clock().now()),

@@ -49,10 +49,11 @@ fn check(value: &Value, cfg: &SeatConfig, p: &Value) -> std::result::Result<(), 
     let closes = turn.get("ends_task").is_some();
     let model = cfg.binding["model"].is_string();
     let (writes, start, session) = (p["writes"] == true, &p["start_head"], &p["session"]);
-    if list(turn, "notes").is_empty() && turn.get("again").is_none() {
+    let by = turn.get("override").is_some();
+    if list(turn, "notes").is_empty() && turn.get("again").is_none() && !by {
         return Err("a round end alone prepares nothing");
     }
-    if writes && (closes || !matches!(cfg.role.as_str(), "implementor" | "pin-updater")) {
+    if writes && (closes || by || !matches!(cfg.role.as_str(), "implementor" | "pin-updater")) {
         return Err("this turn may not write");
     }
     let worker = value["seat"]["kind"] == "worker";

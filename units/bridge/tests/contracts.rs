@@ -281,10 +281,9 @@ async fn service() {
         },
     )
     .await;
-    // The examples of a tree are of another host, and roles has no Ready by an
-    // override yet (hgl-ai#4378).
+    // The examples of a tree are of another host, and the hub has no such pull request.
     let refused = [
-        ("ready", "roles runs no such turn yet (hgl-ai#4378)"),
+        ("ready", "44 is no open pull request of demo#24"),
         ("tree-remove", "the tree is on host-a"),
         ("tree-set-branch", "the tree is on host-a"),
     ];
@@ -707,6 +706,96 @@ async fn an_unfinished_drain_protects_the_boot_that_stops() {
         "stopped"
     );
     running.stop().await.unwrap();
+    h.check();
+}
+
+/// The host's answer to a restart hold, as its bridge published it.
+async fn answered(h: &H, id: &str, hold: u64, boot: &str) -> Place {
+    let body = json!({"host":PLAYED_HOST,"hold":hold,"rules":1,"boot":boot,"outcome":"stopped"});
+    let event = Draft::new("evt.bridge.drain", body).id(id).v(2);
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.publish(event).await.unwrap().place
+}
+
+/// Nothing was published, so nobody was told: the hold is answered as on a first start.
+#[tokio::test(start_paused = true)]
+async fn a_drain_record_that_cannot_be_read_is_kept_and_written_again() {
+    let mut h = H::new(json!([restart()])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bad = json!({"7":"stopped"});
+    let at = bridge.doc_create(&key, bad.clone()).await.unwrap();
+    let mut running = h.start().await;
+    let kept = format!("doc.bridge.drains-kept.{PLAYED_HOST}.{at}");
+    assert_eq!(h.doc(&kept).await, bad);
+    h.check_loop(&mut running).await;
+    assert_eq!(h.doc(&key).await["7"]["published"], true);
+    let drains = h.events("evt.bridge.drain");
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].body["hold"], 7);
+    let hub = h.p.connect("operator");
+    let until = h.p.clock.now() + chrono::Duration::minutes(5);
+    let ask = Draft::new("req.bridge.health", json!({}));
+    let kit::Answer::Reply(health) = hub.request(ask, until).await.unwrap() else {
+        panic!("no answer")
+    };
+    let checks = health.body["value"]["checks"].as_array().unwrap();
+    let check = checks.iter().find(|c| c["name"] == "drains").unwrap();
+    assert_eq!(check["level"], "warn");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("doc.bridge.drains-kept."), "{detail}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A stopped answer of this boot is on the hub alone. It is found there, is not stated
+/// again, and no turn starts. One of the boot before stops nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rebuilt_drain_record_has_the_answers_that_were_published() {
+    for (of_this_boot, state) in [(true, "stopped"), (false, "idle")] {
+        let mut h = H::new(json!([])).await;
+        let boot = match of_this_boot {
+            true => kit::clock::utc_stamp(h.p.clock.now()),
+            false => "20250101T000000Z".into(),
+        };
+        answered(&h, "drain-seven", 7, &boot).await;
+        let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+        let bridge = h.p.connect(&h.p.identity("bridge"));
+        bridge.doc_create(&key, json!([])).await.unwrap();
+        let running = h.start().await;
+        h.state(state, None).await;
+        let record = h.doc(&key).await;
+        assert_eq!(record["7"]["id"], "drain-seven");
+        assert_eq!(record["7"]["published"], true);
+        assert_eq!(h.events("evt.bridge.drain").len(), 1);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// What the hub lost since the boot can be a stopped answer. The bridge starts no turn in
+/// this boot, also after a restart of its own, which reads the new record.
+#[tokio::test(start_paused = true)]
+async fn a_gap_in_the_events_since_the_boot_counts_as_a_stopped_answer() {
+    let mut h = H::new(json!([])).await;
+    let boot = kit::clock::utc_stamp(h.p.clock.now());
+    let lost = answered(&h, "drain-seven", 7, &boot).await;
+    answered(&h, "drain-eight", 8, "20250101T000000Z").await;
+    h.p.hub.remove(&lost);
+    let key = format!("doc.bridge.drains.{PLAYED_HOST}");
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    bridge.doc_create(&key, json!("broken")).await.unwrap();
+    for _ in 0..2 {
+        let seen = h.events("evt.bridge.seat").len();
+        let running = h.start().await;
+        h.p.hub
+            .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+            .await;
+        let last = h.events("evt.bridge.seat").pop().unwrap();
+        assert_eq!(last.body["state"], "stopped");
+        running.stop().await.unwrap();
+        assert!(h.doc(&key).await["8"].is_object());
+    }
     h.check();
 }
 

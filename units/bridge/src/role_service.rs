@@ -87,6 +87,8 @@ pub(super) async fn turn(
         .get("ends_task")
         .and(job.turn["notes"][0].as_str().or(job.turn["again"].as_str()));
     let messages = result["messages"].as_array().context("missing messages")?;
+    // The Ready of an override goes out once, whichever of its turns sends it.
+    let by = job.turn["override"].as_str();
     for (i, message) in messages.iter().enumerate() {
         let stable = closing.map(|note| {
             format!(
@@ -94,6 +96,8 @@ pub(super) async fn turn(
                 Sha256::digest(format!("{note}\0{i}").as_bytes())
             )
         });
+        let ready = by.filter(|_| message["kind"] == ways::MADE);
+        let stable = stable.or_else(|| ready.map(ways::ready_id));
         if let Err(error) = handler.send_as(message, stable).await {
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;

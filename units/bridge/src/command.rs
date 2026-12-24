@@ -16,7 +16,7 @@ const TEXT: &str = "usage: hgl-ai bridge override WAY ITEM --reason REASON [--th
   move NOTE SEAT --at REVISION|none   give the note to a control seat, or to a worker of its task
                                       (worker.ROLE.REPO.ISSUE)
   ready REPO#ISSUE HEAD [--pr N]      publish Ready for HEAD though no test said pass
-                                      (refused until roles runs it: hgl-ai#4378)
+                                      (--pr where the task has a pull request)
   tree remove TREE                    remove the task's place on its host, its work saved first
   tree set-branch TREE BRANCH         register the tree's branch
   turns REPO#ISSUE                    publish the ends of the task's writing turns again
@@ -41,7 +41,7 @@ pub(super) struct Order {
     host: Option<String>,
 }
 
-fn task(text: &str) -> Result<Value> {
+pub(super) fn task(text: &str) -> Result<Value> {
     let parts = text.rsplit_once('#');
     let issue = parts.and_then(|(_, n)| n.parse::<u64>().ok());
     match (parts, issue) {
@@ -146,10 +146,33 @@ pub(super) fn parse(args: &[&str], contracts: &mut Contracts) -> Result<Order> {
     Ok(Order { body, id, host })
 }
 
+/// Ask a bridge as `hub`'s identity, and wait for the answer as long as `[bridge.tuning]
+/// override_wait_s` says. The id that it was asked under, and the answer.
+pub(super) async fn answer(
+    hub: &dyn Hub,
+    draft: Draft,
+    (tuning, wrong): &tuning::InForce,
+) -> Result<(String, Reply)> {
+    let until = hub.clock().now() + tuning.override_wait();
+    match hub.request(draft, until).await? {
+        Answer::Reply(m) => Reply::of(&m.body).context("invalid reply"),
+        // The bridge may still do it: a deliver waits for the note's turn.
+        Answer::NoAnswer { id } => {
+            let wrong = wrong.as_ref().map(|why| format!(", the default: {why}"));
+            let why = format!(
+                "no answer to {id} in {} s ([bridge.tuning] override_wait_s{}), so its \
+                 outcome is not known: ask again with --id {id}",
+                tuning.override_wait_s,
+                wrong.unwrap_or_default()
+            );
+            Err(WithValue::new(anyhow::Error::msg(why), json!({"id":id})).into())
+        }
+    }
+}
+
 impl Order {
-    /// Send it as `hub`'s identity, which has to be the operator's, and wait for
-    /// the answer as long as `[bridge.tuning] override_wait_s` says.
-    pub async fn send(&self, hub: &dyn Hub, (tuning, wrong): &tuning::InForce) -> Result<Done> {
+    /// Send it as `hub`'s identity, which has to be the operator's.
+    pub async fn send(&self, hub: &dyn Hub, tuning: &tuning::InForce) -> Result<Done> {
         let mut draft = Draft::new("req.bridge.override", self.body.clone());
         if let Some(id) = &self.id {
             draft = draft.id(id);
@@ -157,21 +180,7 @@ impl Order {
         if let Some(host) = &self.host {
             draft = draft.host(host);
         }
-        let until = hub.clock().now() + tuning.override_wait();
-        let (id, reply) = match hub.request(draft, until).await? {
-            Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
-            // The bridge may still do it: a deliver waits for the note's turn.
-            Answer::NoAnswer { id } => {
-                let wrong = wrong.as_ref().map(|why| format!(", the default: {why}"));
-                let why = format!(
-                    "no answer to {id} in {} s ([bridge.tuning] override_wait_s{}), so its \
-                     outcome is not known: ask again with --id {id}",
-                    tuning.override_wait_s,
-                    wrong.unwrap_or_default()
-                );
-                return Err(WithValue::new(anyhow::Error::msg(why), json!({"id":id})).into());
-            }
-        };
+        let (id, reply) = answer(hub, draft, tuning).await?;
         let (way, item) = (self.body["way"].as_str().unwrap(), &self.body["item"]);
         let item = match item["id"].as_str() {
             Some(id) => id.to_owned(),

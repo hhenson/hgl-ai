@@ -7,7 +7,7 @@ provides = [
   "evt.bridge.account.v1", "evt.bridge.seat.v1", "evt.bridge.note.v1", "evt.bridge.drain.v2",
   "req.bridge.run.v1", "req.bridge.bind.v1", "doc.bridge.handoff.v1",
   "override.bridge.v1",
-  "cmd.bridge.relay.v2", "cmd.bridge.prepared.v1", "note.distil.v1", "note.moved.v1", "note.report.v1", "note.report.v2",
+  "cmd.bridge.relay.v2", "cmd.bridge.prepared.v1", "cmd.bridge.status.v1", "note.distil.v1", "note.moved.v1", "note.report.v1", "note.report.v2",
   "evt.roles.ready.v1", "evt.roles.receipt.v2",
   "evt.roles.blocked.v1", "evt.roles.done.v2", "evt.roles.question.v1",
   "evt.roles.asked.v1", "evt.roles.signoff.v2", "evt.roles.escaped.v1",
