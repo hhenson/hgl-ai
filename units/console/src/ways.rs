@@ -16,11 +16,10 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::{
-    answer::{Asker, REQUEST, Words, ask, asker, fail},
+    answer::{By, REQUEST, Told, Words, ask},
     feed,
     redact::single_line,
     schema,
-    signin::auth::{SESSIONS, session_key},
     web::App,
 };
 
@@ -156,13 +155,14 @@ pub async fn change(
     Path(id): Path<String>,
     said: Result<Json<Change>, JsonRejection>,
 ) -> Response {
-    let Asker {
+    let fail = |status, why: &str| Told::of(status, why).into_response();
+    let By {
         session,
         user,
         handle,
-    } = match asker(&app, &headers) {
-        Ok(asker) => asker,
-        Err(refused) => return refused.into_response(),
+    } = match By::of(&app, &headers) {
+        Ok(by) => by,
+        Err(told) => return told.into_response(),
     };
     let Change { shown, mut line } = match said {
         Ok(Json(said)) => said,
@@ -198,15 +198,13 @@ pub async fn change(
         (Value::Null, _) => "The owner added a way of working on the page",
         _ => "The owner corrected a way of working on the page",
     };
-    // Never the key of the session's cookie: only the hash that the hub knows it by.
-    let session = session_key(&session.id);
     let body = json!({
         "type": "act", "act": "way",
         "request": { "kind": "req.rules.set", "body": {
             "key": format!("ways.{id}"), "value": line, "reason": reason, "by": "owner",
             "if_revision": rules.revision,
         } },
-        "user": user, "handle": handle, "session": session.trim_start_matches(SESSIONS),
+        "user": user, "handle": handle, "session": session.name(),
     });
     if !schema::accepts("req.owner.answer.v2", &body) {
         return fail(StatusCode::BAD_REQUEST, NO_CHANGE);
@@ -216,6 +214,6 @@ pub async fn change(
             tracing::info!(way = id, by = handle, "a way of working is changed");
             Json(json!({})).into_response()
         }
-        Err((status, why)) => fail(status, &why),
+        Err(told) => told.into_response(),
     }
 }

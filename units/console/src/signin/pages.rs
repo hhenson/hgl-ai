@@ -340,7 +340,7 @@ fn json_error(status: StatusCode, m: &str) -> Response {
     (status, Json::<Value>(json!({ "error": m }))).into_response()
 }
 
-fn json_auth_error(e: AuthError) -> Response {
+pub(crate) fn json_auth_error(e: AuthError) -> Response {
     let status = match e {
         AuthError::NotAllowed(_) => StatusCode::FORBIDDEN,
         AuthError::Setup(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -431,6 +431,16 @@ pub async fn login_start(State(app): AppState, h: HeaderMap) -> Response {
             [app.auth.pending_cookie(LOGIN_COOKIE, &login.id)],
         ),
         Err(e) => json_auth_error(e),
+    }
+}
+
+/// The challenge for a new touch, which a tap on what the deputy may do needs
+/// ([`crate::tap`]). Its answer goes with the tap.
+pub async fn touch_start(State(app): AppState, h: HeaderMap) -> Response {
+    match poster(&app, &h).map(|s| app.auth.touch_start(&s)) {
+        Ok(Ok((ask, started))) => Json(Asked { ask, started }).into_response(),
+        Ok(Err(e)) => json_auth_error(e),
+        Err(refused) => refused.into_response(),
     }
 }
 

@@ -1,5 +1,6 @@
 // Who is signed in, in the page's header. The page is read without a sign-in.
 import { dropPageKey, keepTicket, withPageKey } from "./key.js";
+import { prove } from "./proof.js";
 
 let info = null;
 
@@ -39,6 +40,12 @@ export async function send(path, said) {
     if (e.status === 401 || e.status === 403) await ask().catch(() => {});
     throw e;
   }
+}
+
+/** Have the signed-in user touch the passkey anew. What a tap brings along as its proof. */
+export async function touch() {
+  const { started, publicKey } = await send("auth/passkey/touch/start", {});
+  return { started, credential: await prove(publicKey) };
 }
 
 async function post(path, { headers, body } = {}) {

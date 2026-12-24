@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { after, mock, test } from "node:test";
 import { browser, open, start } from "./browser.mjs";
-import { burst, question, update, ways, whole } from "./burst.mjs";
+import { burst, proposal, question, update, ways, whole } from "./burst.mjs";
 
 /** The most layout shift, as the browser counts it, over a burst. It counts none for an element
  *  that was made again, so the test holds the elements too. */
@@ -15,7 +15,7 @@ const MOST_SHIFT = 0.01;
 
 const here = import.meta.dirname;
 const web = existsSync(join(here, "web")) ? join(here, "web") : join(here, "../web");
-const { pace } = await import(pathToFileURL(join(web, "smooth.js")));
+const { children, pace } = await import(pathToFileURL(join(web, "smooth.js")));
 const program = browser();
 const options = { skip: program ? false : "there is no browser that this run may start" };
 const chrome = program && start(program);
@@ -84,6 +84,22 @@ test("the first change shows at once, and those soon after it as one", (t) => {
   soon(5);
   mock.timers.tick(50);
   assert.equal(drawn, 4);
+});
+
+test("a card with a part of it selected changes as a whole or not at all", (t) => {
+  t.after(() => { delete globalThis.Node; });
+  globalThis.Node = { ELEMENT_NODE: 1 };
+  /** A card whose attributes and children are not to be looked at. */
+  const card = () => ({
+    nodeName: "ARTICLE", nodeType: 1, dataset: { row: "c-1/p1" }, isEqualNode: () => false, matches: (s) => s === "[data-whole]",
+    get attributes() { throw new Error("its buttons change"); },
+    get childNodes() { throw new Error("its text changes"); },
+  });
+  const [old, next] = [{ childNodes: [card()] }, { childNodes: [card()] }];
+  const did = { gone: [], said: [], owed: false };
+  children(old, next, { at: [], range: { intersectsNode: () => true } }, did);
+  assert.equal(did.owed, true);
+  assert.throws(() => children(old, next, { at: [], range: { intersectsNode: () => false } }, did), /its buttons change/);
 });
 
 test("a burst of messages is drawn as one, keeps each row's element and shifts nothing", options, async (t) => {
@@ -228,6 +244,47 @@ test("what was written stays while an answer is not recorded, and goes with a si
   await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
   await page.run(() => until(() => !document.getElementById("send-q-1")));
   assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
+});
+
+test("a card is tapped once, and says on its own element what came of it", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(question("q-1", 9), proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  await page.run(() => {
+    window.card = document.querySelector('[data-row="c-1/p1"]');
+    const yes = card.querySelector('[data-tap="accept"]');
+    yes.click();
+    yes.click();
+  });
+  await page.run(() => until(() => card.textContent.includes("Your tap is recorded")));
+  assert.deepEqual(page.taps, [{ path: "/api/threads/c-1/proposals/p1/accept", said: { seen: { sentence: "Work on eight tasks at once.", shows: { key: "tasks_in_hand", now: 6, then: 8 } } } }]);
+  page.say(update(proposal("c-1", 5, { state: "done", by: "tap", ended_at: update().now })));
+  await page.run(() => until(() => card.textContent.includes("Done after your tap")));
+  assert.deepEqual(await page.run(() => [card.isConnected, [...card.querySelectorAll("button")].map((b) => b.textContent)]), [true, ["Take it back"]]);
+});
+
+test("a card that changed while its text is selected takes no tap for what was not shown", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 }, { session: { sign_in: true, user: "Owner" } });
+  page.say(update(proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  await page.run(() => {
+    window.card = document.querySelector('[data-row="c-1/p1"]');
+    getSelection().selectAllChildren(card.querySelectorAll(".shows dd")[1]);
+  });
+  page.say(update(proposal("c-1", 5, { shows: { key: "tasks_in_hand", now: 7, then: 8 } })), ...burst());
+  await page.run(() => until(() => rowAt(".tasks", "demo.60")));
+  assert.equal(await page.run(() => card.querySelector(".shows").textContent), "Keytasks_in_handNow6Then8");
+  await page.run(() => card.querySelector('[data-tap="accept"]').click());
+  await page.run(() => until(() => card.textContent.includes("did nothing")));
+  assert.deepEqual(page.taps, []);
+  assert.match(await page.run(() => card.textContent), /its value now was 6, and is 7/);
+});
+
+test("a reader without a sign-in sees the card and no button", options, async (t) => {
+  const page = await shown(t, { draw_ms: 0 });
+  page.say(update(proposal("c-1", 5)));
+  await page.run(() => until(() => document.querySelector('[data-row="c-1/p1"]')));
+  assert.deepEqual(await page.run(() => [document.querySelectorAll("main button").length, document.querySelector(".shows").textContent]), [0, "Keytasks_in_handNow6Then8"]);
 });
 
 test("each page takes a burst and keeps its rows", options, async (t) => {

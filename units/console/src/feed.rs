@@ -61,6 +61,9 @@ pub(crate) const LOGIN: &[&str] = &["user", "handle"];
 /// Where the services of each unit say that they run.
 const ALIVE: &[&str] = include!(concat!(env!("OUT_DIR"), "/alive.rs"));
 
+/// The owner's threads: the questions, and what the deputy proposed.
+const ASKED: &str = "doc.owner.thread.";
+
 pub fn sources() -> impl Iterator<Item = Source> {
     let alive = ALIVE.iter().map(|of| all(of, "alive.v1", &[]));
     SOURCES.into_iter().chain(alive)
@@ -129,7 +132,7 @@ const SOURCES: [Source; 11] = [
     // Not who gave them: reading needs no sign-in, and that is the name of a login.
     Source {
         without: LOGIN,
-        ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
+        ..all(ASKED, "doc.owner.thread.v1", &[])
     },
     all(
         "doc.usage.account.",
@@ -209,11 +212,14 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
     out
 }
 
+/// What a proposal's card `shows` stays whole: a rule can have a field of such a name, and the
+/// owner sees all that a tap changes.
 pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     match v {
         Value::Object(m) => {
             m.retain(|name, _| !names.contains(&name.as_str()));
-            m.values_mut().for_each(|v| leave_out(v, names));
+            (m.iter_mut().filter(|(name, _)| *name != "shows"))
+                .for_each(|(_, v)| leave_out(v, names));
         }
         Value::Array(a) => a.iter_mut().for_each(|v| leave_out(v, names)),
         _ => {}
@@ -481,6 +487,19 @@ fn over(task: &Value, old: Time) -> bool {
         && (state["since"].as_str())
             .and_then(parse_stamp)
             .is_some_and(|at| at < old)
+}
+
+/// A thread of the owner's as the hub has it now, and the same as a page is given it.
+pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, HubError> {
+    let Some(doc) = hub.doc_get(&format!("{ASKED}{id}")).await? else {
+        return Ok(None);
+    };
+    let source = SOURCES
+        .into_iter()
+        .find(|s| s.of == ASKED)
+        .expect("a source");
+    let shown = source.read(doc.value.clone()).map_err(HubError::Invalid)?;
+    Ok(shown.map(|shown| (doc.value, shown)))
 }
 
 /// Read when a page asks for one, and not followed.

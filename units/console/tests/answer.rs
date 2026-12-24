@@ -1,5 +1,5 @@
-//! The owner's answer, and a change of a way of working: who may send one, what is sent of it,
-//! and what the page is told; and a reader's search. The console's router is called in this
+//! The owner's answer, tap, and change of a way of working: who may send one, what is sent of
+//! it, and what the page is told; and a reader's search. The console's router is called in this
 //! process, on the hub's scripted clock: no socket.
 
 use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
@@ -14,7 +14,7 @@ use hgl_ai_console::{
     feed::Feed,
     schema,
     settings::Live,
-    signin::{Auth, PAGE_KEY_HEADER},
+    signin::{Auth, PAGE_KEY_HEADER, auth::session_key},
     web::{self, App},
 };
 use hgl_ai_kit::{
@@ -27,7 +27,10 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use webauthn_authenticator_rs::{WebauthnAuthenticator as _, softpasskey::SoftPasskey};
-use webauthn_rs::prelude::{Url, Uuid, WebauthnBuilder};
+use webauthn_rs::prelude::{RequestChallengeResponse, Url, Uuid, WebauthnBuilder};
+
+#[path = "support/inputs.rs"]
+mod inputs;
 
 const ORIGIN: &str = "https://console.example.com:8444";
 const ADDRESS: &str = "127.0.0.1:1";
@@ -93,6 +96,7 @@ struct Desk {
     clock: ScriptedClock,
     /// The [`USERS`], each signed in with a passkey.
     readers: [Reader; 2],
+    devices: [SoftPasskey; 2],
 }
 
 impl Desk {
@@ -158,6 +162,7 @@ impl Desk {
             owner,
             clock,
             readers,
+            devices,
         }
     }
 
@@ -168,11 +173,7 @@ impl Desk {
             let response: Response<Body> = router.oneshot(request).await.unwrap();
             let status = response.status().as_u16();
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            let error = body["error"].as_str().unwrap_or_default();
-            // The page shows it as it is, and an apostrophe would come escaped.
-            assert!(!error.contains('\\'), "{error}");
-            (status, body)
+            (status, serde_json::from_slice(&body).unwrap())
         }
     }
 
@@ -247,7 +248,10 @@ impl Desk {
 }
 
 fn error(body: &Value) -> String {
-    body["error"].as_str().unwrap_or_default().to_owned()
+    let error = body["error"].as_str().unwrap_or_default();
+    // The page shows it as it is, and an apostrophe would come escaped.
+    assert!(!error.contains('\\'), "{error}");
+    error.to_owned()
 }
 
 fn done() -> Option<Value> {
@@ -530,6 +534,242 @@ async fn the_page_has_the_earlier_versions_of_each_line_with_their_time() {
     archive(13, json!({ "short": b })).await;
     all["other"] = json!([version(10, &other), version(13, &Value::Null)]);
     assert_eq!(desk.past().await, all);
+}
+
+const TALK: &str = "c-39640001";
+
+fn tap_path(proposal: &str, what: &str) -> String {
+    format!("/api/threads/{TALK}/proposals/{proposal}/{what}")
+}
+
+/// The contract's thread with a proposal of each kind, as `change` leaves it.
+fn talk(change: impl FnOnce(&mut Vec<Value>)) -> Value {
+    let name = "owner/doc.owner.thread.v1.examples/ok/with-proposals.json";
+    let mut thread: Value = serde_json::from_str(&inputs::CONTRACTS[name]).unwrap();
+    change(thread["proposals"].as_array_mut().unwrap());
+    thread
+}
+
+fn of<'a>(proposals: &'a mut [Value], id: &str) -> &'a mut Value {
+    proposals.iter_mut().find(|p| p["id"] == id).unwrap()
+}
+
+/// What the page says of a tap: what the card had.
+fn seen(thread: &Value, id: &str) -> Value {
+    let p = (thread["proposals"].as_array().unwrap().iter())
+        .find(|p| p["id"] == id)
+        .unwrap();
+    json!({ "seen": { "sentence": p["sentence"], "shows": p["shows"] } })
+}
+
+impl Desk {
+    async fn with(thread: &Value) -> Self {
+        let desk = Self::new().await;
+        desk.hub.only("req.owner.answer", &["console"]);
+        let name = format!("doc.owner.thread.{TALK}");
+        desk.owner.doc_create(&name, thread.clone()).await.unwrap();
+        desk
+    }
+
+    /// The name of the first reader's session, as the hub has it.
+    fn session(&self) -> String {
+        let cookie = self.readers[0].cookie.as_deref().unwrap();
+        let (_, value) = cookie.split_once('=').unwrap();
+        let key = session_key(value.split_once('.').unwrap().0);
+        key.rsplit_once('.').unwrap().1.to_owned()
+    }
+
+    /// A new touch by the reader `who`, as the page sends it.
+    async fn touch(&mut self, who: usize) -> Value {
+        let start = self.readers[who].post("/auth/passkey/touch/start", &json!({}));
+        let (status, asks) = self.told_whole(start).await;
+        assert_eq!(status, 200, "{asks}");
+        let started = asks["started"].clone();
+        let asks: RequestChallengeResponse = serde_json::from_value(asks).unwrap();
+        let origin = Url::parse(ORIGIN).unwrap();
+        let proof = self.devices[who].do_authentication(origin, asks).unwrap();
+        json!({ "started": started, "credential": proof })
+    }
+}
+
+#[tokio::test]
+async fn a_tap_goes_to_unit_owner_with_the_session_that_it_came_from() {
+    let thread = talk(|_| {});
+    let mut desk = Desk::with(&thread).await;
+    let owner = desk.readers[0].clone();
+    let rule = seen(&thread, "prop-3964-rule");
+    let path = tap_path("prop-3964-rule", "accept");
+
+    assert_eq!(desk.told(Reader::default().post(&path, &rule)).await.0, 401);
+    let (status, why, ask) = desk.asks(owner.post(&path, &rule), done()).await;
+    assert_eq!((status, why.as_str()), (200, ""));
+    assert_eq!((ask.env.kind.as_str(), ask.env.v), ("req.owner.answer", 2));
+    let session = desk.session();
+    assert_eq!(
+        ask.body,
+        json!({ "type": "accept", "id": TALK, "proposal": "prop-3964-rule", "shown": 6,
+            "user": FIRST, "handle": "This Dude", "session": session })
+    );
+    // The name opens nothing.
+    assert!(!owner.cookie.unwrap().contains(&session) && owner.key.unwrap() != session);
+
+    let owner = desk.readers[0].clone();
+    let path = tap_path("prop-3964-rule", "decline");
+    let (status, _, ask) = desk.asks(owner.post(&path, &rule), done()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        ask.body,
+        json!({ "type": "decline", "id": TALK, "proposal": "prop-3964-rule",
+            "user": FIRST, "handle": "This Dude", "session": session })
+    );
+
+    // It is told as an answer is.
+    let refusal = json!({ "state": "refused", "reason": "the key has another value" });
+    let (status, why, _) = desk.asks(owner.post(&path, &rule), Some(refusal)).await;
+    assert_eq!(
+        (status, why.contains("another value")),
+        (409, true),
+        "{why}"
+    );
+    let (status, why, _) = desk.asks(owner.post(&path, &rule), None).await;
+    assert_eq!((status, why.contains("your tap")), (504, true), "{why}");
+}
+
+#[tokio::test]
+async fn a_card_that_is_not_as_it_was_seen_takes_no_tap() {
+    let thread = talk(|_| {});
+    let mut desk = Desk::with(&thread).await;
+    let owner = desk.readers[0].clone();
+    let rule = seen(&thread, "prop-3964-rule");
+    let mut other = rule.clone();
+    other["seen"]["shows"]["now"] = json!(5);
+    let mut words = rule.clone();
+    words["seen"]["sentence"] = json!("Something else.");
+    let land = seen(&thread, "prop-3964-land");
+    let at = |proposal, what| tap_path(proposal, what);
+    for (path, said, status) in [
+        (at("prop-3964-rule", "accept"), &other, 409),
+        (at("prop-3964-rule", "accept"), &words, 409),
+        // It has ended, on another page or by a newer one.
+        (at("prop-3964-land", "accept"), &land, 409),
+        (at("prop-3964-priority", "decline"), &land, 409),
+        (at("prop-none", "accept"), &rule, 409),
+        // A rule that was not set is not taken back, nor is what is no rule.
+        (at("prop-3964-rule", "back"), &rule, 409),
+        (at("prop-3964-task", "back"), &rule, 409),
+        (at("prop-3964-rule", "act"), &rule, 404),
+        ("/api/threads/c-1/proposals/p/accept".to_owned(), &rule, 400),
+        (
+            "/api/threads/c-00000000/proposals/p/accept".to_owned(),
+            &rule,
+            404,
+        ),
+    ] {
+        let (got, why) = desk.told(owner.post(&path, said)).await;
+        let nothing = why.contains("Nothing was done");
+        assert_eq!((got, nothing), (status, true), "{path}: {why}");
+    }
+    let mut more = rule.clone();
+    more["session"] = json!("mine");
+    let path = at("prop-3964-rule", "accept");
+    assert_eq!(desk.told(owner.post(&path, &more)).await.0, 422);
+
+    // The first that unit owner is asked is the one that was let through.
+    let (status, _, ask) = desk.asks(owner.post(&path, &rule), done()).await;
+    assert_eq!((status, &ask.body["shown"]), (200, &json!(6)));
+}
+
+#[tokio::test]
+async fn a_rule_is_taken_back_by_its_own_key() {
+    let thread = talk(|all| {
+        let rule = of(all, "prop-3964-rule");
+        rule["state"] = json!("done");
+        rule["by"] = json!("table");
+        rule["ended_at"] = json!("20261223T160200Z");
+    });
+    let mut desk = Desk::with(&thread).await;
+    let owner = desk.readers[0].clone();
+    let post = || {
+        owner.post(
+            &tap_path("prop-3964-rule", "back"),
+            &seen(&thread, "prop-3964-rule"),
+        )
+    };
+    // No rule at all, and one that the operator changed since.
+    let (status, why) = desk.told(post()).await;
+    assert_eq!((status, why.contains("not set now")), (409, true), "{why}");
+    let rules = desk.hub.connect("rules");
+    let name = "doc.rules.rules";
+    let at = rules
+        .doc_create(name, json!({ "tasks_in_hand": 9 }))
+        .await
+        .unwrap();
+    let (status, why) = desk.told(post()).await;
+    let says = why.contains("It is 9 now, and this card had made it 8");
+    assert_eq!((status, says), (409, true), "{why}");
+
+    let at = rules
+        .doc_update(name, json!({ "tasks_in_hand": 8 }), at)
+        .await
+        .unwrap();
+    let (status, _, ask) = desk.asks(post(), done()).await;
+    assert_eq!((status, ask.env.v), (200, 2));
+    let session = desk.session();
+    assert_eq!(
+        ask.body,
+        json!({ "type": "act", "id": TALK, "act": "rule",
+            "request": { "kind": "req.rules.set", "body": {
+                "key": "tasks_in_hand", "value": 6, "by": "owner", "thread": TALK,
+                "reason": "The owner took back prop-3964-rule", "if_revision": at.0,
+            } },
+            "user": FIRST, "handle": "This Dude", "session": session })
+    );
+    // Once it is taken back, the same tap does nothing.
+    rules
+        .doc_update(name, json!({ "tasks_in_hand": 6 }), at)
+        .await
+        .unwrap();
+    assert_eq!(desk.told(post()).await.0, 409);
+}
+
+#[tokio::test]
+async fn the_table_of_powers_takes_a_new_touch_of_the_same_session_once() {
+    let (now, then) = (
+        json!({ "asked": "tap", "alone": "tap" }),
+        json!({ "asked": "at_once", "alone": "tap" }),
+    );
+    let thread = talk(|all| {
+        let rule = of(all, "prop-3964-rule");
+        rule["request"]["body"]["key"] = json!("powers.task");
+        rule["request"]["body"]["value"] = then.clone();
+        rule["shows"] = json!({ "key": "powers.task", "now": now, "then": then });
+    });
+    let mut desk = Desk::with(&thread).await;
+    let owner = desk.readers[0].clone();
+    let path = tap_path("prop-3964-rule", "accept");
+    let mut said = seen(&thread, "prop-3964-rule");
+    let (status, why) = desk.told(owner.post(&path, &said)).await;
+    assert_eq!((status, why.contains("new touch")), (403, true), "{why}");
+    // Another user's touch is of another session.
+    said["touch"] = desk.touch(1).await;
+    assert_eq!(desk.told(owner.post(&path, &said)).await.0, 400);
+
+    said["touch"] = desk.touch(0).await;
+    let (status, why, ask) = desk.asks(owner.post(&path, &said), done()).await;
+    assert_eq!((status, why.as_str()), (200, ""));
+    let at = hgl_ai_kit::clock::utc_stamp(hgl_ai_kit::Clock::now(&desk.clock));
+    assert_eq!(ask.body["touched_at"], json!(at));
+    assert_eq!(ask.body["shown"], now);
+    // The same touch does not count twice.
+    assert_eq!(desk.told(owner.post(&path, &said)).await.0, 400);
+    let nobody = Reader::default().post("/auth/passkey/touch/start", &json!({}));
+    assert_eq!(desk.told(nobody).await.0, 401);
+
+    // To leave it needs none.
+    let path = tap_path("prop-3964-rule", "decline");
+    let left = seen(&thread, "prop-3964-rule");
+    let (status, _, ask) = desk.asks(owner.post(&path, &left), done()).await;
+    assert_eq!((status, &ask.body["touched_at"]), (200, &Value::Null));
 }
 
 const FIND: &str = "/api/find";

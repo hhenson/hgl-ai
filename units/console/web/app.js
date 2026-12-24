@@ -1,7 +1,8 @@
 import * as threads from "./find.js";
 import * as model from "./model.js";
 import { change, holding, pace, released } from "./smooth.js";
-import { canSignIn, onSession, onSignOut, send, signedIn } from "./session.js";
+import { canSignIn, onSession, onSignOut, send, signedIn, touch } from "./session.js";
+import { tapping } from "./tap.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -174,8 +175,8 @@ function landedSays(day, most = 5) {
 }
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
-function statusView({ active, queue }, day, open) {
-  const calls = model.forPerson(state.docs, active, open);
+function statusView({ active, queue }, day, open, proposed) {
+  const calls = model.forPerson(state.docs, active, open, proposed);
   const { signIns, tasks: persons } = calls;
   const waiting = active.filter((r) => !r.person && r.waits);
   const working = active.filter((r) => !r.person && !r.waits).length;
@@ -193,6 +194,7 @@ function statusView({ active, queue }, day, open) {
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
         // Last, so that nothing stands behind a time that counts.
         `The oldest was asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`) : null,
+      proposed.length ? fact("Proposals", `${some(proposed.length, "waits", "wait")} for your tap. The oldest came ${model.when(proposed[0].since, now())}.`) : null,
       signIns.length ? fact("Sign-in", signIns.map((s) => h("div", { "data-row": s.name }, `${s.act}.`))) : null,
       persons.length ? fact("For a person", persons.slice(0, 3).map((r) => h("div", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, r.act))), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null,
       silent.length ? fact("Silent", h("a", { href: "#health" }, some(silent.length, "service")), ": ",
@@ -289,6 +291,52 @@ function questionCard(q, alone = false) {
       q.older ? h("p", null, threadLink(q.id, null, `${q.older} older, in the whole thread`)) : null,
       h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
     q.open ? answering(q) : null);
+}
+
+const cards = () => model.proposals(state.docs, state.status, now());
+const taps = tapping({
+  send, touch, signedIn, now, draw: () => draw(true),
+  find: (row) => { const { open, doing, over } = cards(); return [...open, ...doing, ...over].find((p) => p.row === row); },
+});
+
+const factView = (f) => [h("dt", null, f.name),
+  h("dd", null, f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
+    : f.code ? h("code", null, f.says) : f.url ? a(f.url, f.says) : prose(f.says))];
+
+/** The end of a proposal's card: its buttons, or how one gets them. */
+function deciding(p, { busy, off, why }) {
+  const failed = why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null;
+  const waits = p.state === "waiting";
+  if (!waits && !p.back) return failed;
+  if (!signedIn()) {
+    return h("div", { class: "answer quiet" }, failed, !waits ? null : canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to decide it here."]
+      : h("small", null, "This page cannot take a tap: no sign-in is set up."));
+  }
+  const face = taps.face(p);
+  const press = (what, kind, label) => h("button", { type: "button", class: kind, "data-tap": what, "data-card": p.row, "data-face": face, "aria-label": `${label}: ${p.sentence}`, disabled: off ? "" : null }, label);
+  return h("div", { class: "answer" },
+    h("div", { class: "press" }, waits ? [press("accept", null, busy || "Do it"), press("decline", "plain", "Leave it")] : press("back", "plain", busy || "Take it back")),
+    p.touch ? h("small", null, "It changes what the deputy may do, so you touch your passkey again first.") : null, failed);
+}
+
+/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. */
+function proposalCard(p) {
+  const waits = p.state === "waiting";
+  // Also without a sign-in: a card that changes under the reader says so.
+  taps.face(p);
+  const tap = taps.of(p);
+  const head = waits ? "● Proposal for you" : p.by === "table" && p.state === "done" ? "Done by the deputy itself" : p.deputy ? "Proposal of the deputy" : "Your change";
+  const tags = [p.act, waits && p.deputy && "by the deputy", `${p.deputy ? "proposed" : "asked"} ${model.when(p.since, now())}`].filter(Boolean).join(", ");
+  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row, "data-whole": "" },
+    h("p", { class: "tags" }, h("b", null, head), " ", h("small", null, tags)),
+    h("h3", null, prose(p.sentence)),
+    p.facts.length ? h("dl", { class: "shows" }, p.facts.map(factView)) : null,
+    tap.changed.length ? h("div", { class: "failed", role: "alert" }, h("b", null, "▲ It has changed since you first saw it"), h("ul", null, tap.changed.map((x) => h("li", null, x)))) : null,
+    p.state === "doing" ? h("p", null, h("b", null, tap.at ? `Still under way since your tap, ${clock(tap.at)}` : `Still under way, proposed ${clock(p.at)}`)) : null,
+    p.became ? h("p", { class: p.became.bad ? "bad" : null }, h("b", null, p.became.says), p.by === "tap" ? " after your tap" : "", " ", h("small", null, clock(p.became.at)),
+      p.became.did ? [". ", a(p.became.did.url, prose(p.became.did.says))] : null) : null,
+    (waits || p.back) && tap.off && !tap.busy ? h("p", { role: "status" }, "✓ Your tap is recorded.", waits ? "" : " What comes of it is on a card of its own.") : null,
+    deciding(p, tap));
 }
 
 /** An answered card leaves the first screen, so that says where it went. */
@@ -554,6 +602,8 @@ function loadView() {
 }
 
 const MOST = 5;
+/** The proposals that ended lately and stand open on the first screen. */
+const LATELY = 3;
 
 /** A build or test run that is going: what it is for, its time against the usual one, its step. */
 const runItem = (r) => {
@@ -584,11 +634,18 @@ function tasksView() {
   const [day] = model.days(all.landed, now());
   const { active, queue, unready } = all;
   const { open } = model.questions(state.docs, state.status);
-  const status = statusView(all, day, open);
+  const { open: proposed, doing, over } = cards();
+  const status = statusView(all, day, open, proposed);
+  // In one list, so that a card which goes on keeps its element.
+  const shown = [...proposed, ...doing, ...over.slice(0, LATELY)];
+  const older = over.slice(LATELY);
   return [
     answeredNote(),
-    h("div", { class: open.length ? "beside even" : null, "data-part": "status" }, status, open.length ? h("section", null, questionCard(open[0]),
-      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null) : null),
+    h("div", { class: open.length || shown.length ? "beside even" : null, "data-part": "status" }, status, open.length || shown.length ? h("section", null,
+      open.length ? questionCard(open[0]) : null,
+      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null,
+      h("div", { "data-part": "proposals" }, shown.map(proposalCard)),
+      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map(proposalCard)) : null) : null),
     h("div", { class: "beside", "data-part": "work" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
@@ -1166,8 +1223,9 @@ document.addEventListener("input", (e) => {
   draw(true);
 });
 document.addEventListener("click", (e) => {
-  const id = e.target.dataset?.send;
+  const { send: id, tap, card, face } = e.target.dataset ?? {};
   if (id) reply(id);
+  else if (tap) taps.tap(tap, card, face);
   else if (e.target.dataset?.way) wayTap(e.target);
   const button = e.target.closest?.("button");
   if (!button) return;
@@ -1213,6 +1271,7 @@ onSession(() => draw(true));
 onSignOut(() => {
   for (const id of Object.keys(drafts)) drafted(id);
   tries.clear();
+  taps.clear();
 });
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
