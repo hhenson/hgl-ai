@@ -58,6 +58,8 @@ pub struct Tuning {
     pub act_wait_seconds: u32,
     /// Seconds for which a touch of the passkey counts, for a change of `powers`.
     pub touch_seconds: u32,
+    /// The last cards of an act that are counted, and that are enough where all were taken.
+    pub acts_cards: u32,
 }
 
 impl Default for Tuning {
@@ -81,6 +83,7 @@ impl Default for Tuning {
             days_again_seconds: 30,
             act_wait_seconds: 60,
             touch_seconds: 60,
+            acts_cards: 20,
         }
     }
 }
@@ -91,7 +94,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 18] = [
+const KEYS: [Key; 19] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
@@ -184,6 +187,11 @@ const KEYS: [Key; 18] = [
         name: "touch_seconds",
         range: 5..=600,
         slot: |t| &mut t.touch_seconds,
+    },
+    Key {
+        name: "acts_cards",
+        range: 1..=500,
+        slot: |t| &mut t.acts_cards,
     },
 ];
 
