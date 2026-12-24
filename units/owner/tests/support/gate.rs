@@ -1371,6 +1371,24 @@ async fn a_roll_shows_what_each_host_has() {
     assert!(why(&gate.proposal("p-2").await).contains("one host"));
 }
 
+/// The lander reads every thread by its contract, so a refused roll must hold to it too.
+#[tokio::test]
+async fn a_refused_roll_of_no_unit_leaves_a_valid_thread() {
+    let mut gate = Gate::acts("tap").await;
+    let new = commit('b');
+    let mut roll = deploy("p-1", &new);
+    roll["request"]["body"]["unit"] = json!("");
+    gate.proposes(roll).await;
+    let p = gate.proposal("p-1").await;
+    assert!(why(&p).contains("no host"), "{p}");
+    assert_eq!(p["shows"], json!({ "then": new }));
+    let t = gate.fleet.thread(&gate.thread).await;
+    assert!(
+        hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t),
+        "{t}"
+    );
+}
+
 /// These have no event, so the reply is their end.
 #[tokio::test]
 async fn a_build_runs_again_and_a_run_is_ended() {

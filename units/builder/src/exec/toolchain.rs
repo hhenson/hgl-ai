@@ -43,6 +43,20 @@ pub(crate) struct Pin {
     pub targets: Vec<String>,
 }
 
+/// Whose pin holds for `src`: the nearest directory with one, up to `checkout`, as rustup
+/// has it. A unit has none of its own.
+pub(crate) fn pin_dir<'a>(src: &'a Path, checkout: &'a Path) -> &'a Path {
+    let has = |dir: &Path| {
+        ["rust-toolchain", "rust-toolchain.toml"]
+            .iter()
+            .any(|name| dir.join(name).symlink_metadata().is_ok())
+    };
+    src.ancestors()
+        .take_while(|dir| dir.starts_with(checkout))
+        .find(|dir| has(dir))
+        .unwrap_or(checkout)
+}
+
 /// The pin of the checkout at `src`, if it has one: `rust-toolchain` before
 /// `rust-toolchain.toml`, as rustup reads them.
 pub(crate) fn read_pin(src: &Path) -> Result<Option<Pin>, String> {
@@ -344,7 +358,7 @@ fn component_listed(installed: &str, name: &str) -> bool {
 
 /// What [`ensure`] reads and writes.
 pub(crate) struct Ensure<'a> {
-    /// The checkout.
+    /// The directory whose pin holds ([`pin_dir`]).
     pub src: &'a Path,
     /// The builder's `cargo`.
     pub cargo: Option<&'a Path>,
@@ -1052,6 +1066,23 @@ mod tests {
         ] {
             assert_eq!(distribution(&cargo, &home), None, "{why}");
         }
+    }
+
+    #[test]
+    fn a_unit_has_the_pin_of_its_checkout_unless_it_has_its_own() {
+        let outside = tempfile::tempdir().unwrap();
+        let checkout = outside.path().join("src");
+        let unit = checkout.join("units/demo");
+        std::fs::create_dir_all(&unit).unwrap();
+        for (dir, holds) in [
+            (outside.path(), &checkout),
+            (&checkout, &checkout),
+            (&unit, &unit),
+        ] {
+            std::fs::write(dir.join("rust-toolchain.toml"), "").unwrap();
+            assert_eq!(pin_dir(&unit, &checkout), holds);
+        }
+        assert_eq!(pin_dir(&checkout, &checkout), checkout);
     }
 
     #[test]

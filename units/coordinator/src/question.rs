@@ -32,8 +32,8 @@ const RULE: &str = "owner-question";
 pub(crate) const OVER: &str = "owner-question-over";
 /// The rule of the decision that a question holds a task with a worker.
 pub(crate) const ASKED: &str = "owner-question-asked";
-/// Threads asked for at once.
-const AHEAD: usize = 64;
+/// Documents asked for at once.
+pub(crate) const AHEAD: usize = 64;
 
 /// An open question of a task.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

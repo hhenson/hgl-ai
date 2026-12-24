@@ -3036,6 +3036,49 @@ async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     w.check();
 }
 
+/// Each statement costs every reader of it (hgl-ai#4679).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_states_a_change_at_once_and_repeats_it_only_after_its_beats() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let said = |w: &W, state: &str| {
+        let mut seats = w.seats(state);
+        seats.retain(|b| b["seat"] == json!(worker("impl")));
+        seats.len()
+    };
+    w.beats(15).await;
+    assert_eq!(said(&w, "idle"), 1);
+    w.beats(10).await;
+    assert_eq!(said(&w, "idle"), 2);
+    // A hold is stated with no beat, and its own beats count from there.
+    let held = |hub: &MemoryHub| {
+        messages(hub, "evt.bridge.seat")
+            .iter()
+            .any(|e| e.body["state"] == "held" && e.body["seat"] == json!(worker("impl")))
+    };
+    let mut rules = worker_rules();
+    rules["dispatch_hold"] = json!({"holds":[{"id":7,"by":"operator","reason":"maintenance",
+        "at":"20261219T120000Z","host":PLAYED_HOST}]});
+    w.h.change(rules).await;
+    w.h.p.hub.until(held).await;
+    w.beats(15).await;
+    assert_eq!((said(&w, "idle"), said(&w, "held")), (2, 1));
+    w.beats(10).await;
+    assert_eq!((said(&w, "idle"), said(&w, "held")), (2, 2));
+    running.stop().await.unwrap();
+    // The host's file can set another number.
+    let mut opts = w.h.opts.clone();
+    opts.tuning.state_beats = 3;
+    let running = w.start_as(opts).await;
+    w.beats(10).await;
+    let again = said(&w, "held") - 2;
+    assert!((3..=4).contains(&again), "{again}");
+    running.stop().await.unwrap();
+    w.check();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_drain_waits_for_a_held_statement_that_failed() {

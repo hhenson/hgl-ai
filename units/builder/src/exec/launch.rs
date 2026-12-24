@@ -55,6 +55,55 @@ const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
 const PIPED_LOG_BYTES: u64 = 64 << 20;
+/// More than any pipe holds.
+const PIPE_BYTES: usize = 1 << 20;
+
+/// Copy the output of a child to its log, at most `most` bytes, until the pipe closes or
+/// the child has ended (`finish`) and the pipe is empty. A descendant that keeps the pipe
+/// open, or floods it, holds up nothing: what the child wrote fits in the pipe.
+fn copy_output(
+    reader: &mut impl io::Read,
+    log: &mut impl io::Write,
+    most: u64,
+    finish: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut kept = 0u64;
+    let mut late = 0;
+    let mut written = Ok(());
+    loop {
+        // Before the read: a pipe that was empty while the child ran can hold its last
+        // output by now.
+        let ended = finish.load(std::sync::atomic::Ordering::Acquire);
+        if ended && late >= PIPE_BYTES {
+            return written;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return written,
+            Ok(n) => {
+                if ended {
+                    late += buf.len();
+                }
+                let room = most.saturating_sub(kept).min(n as u64);
+                if room > 0 && written.is_ok() {
+                    written = log.write_all(&buf[..room as usize]);
+                    kept += room;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if ended {
+                    return written;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let why = format!("reading the output: {e}");
+                return written.and(Err(io::Error::new(e.kind(), why)));
+            }
+        }
+    }
+}
 
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
@@ -626,13 +675,38 @@ impl Launch {
         self.capped(cmd, spec, file.into(), Box::new(err), cancel, r)
     }
 
+    /// [`Launch::run`] for a step of a macOS profile (hgl-ai#4609): a program that looks at
+    /// its stdout (`cat`) or opens `/dev/fd/1` may do so with a pipe, and not with the
+    /// log, which no profile grants. The log holds everything, as with [`Launch::run`]: the
+    /// builder reads Cargo's messages from it.
+    pub(super) fn run_whole(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        self.piped(cmd, spec, log, cancel, u64::MAX)
+    }
+
     /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
     /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        use std::io::{Read as _, Write as _};
+        self.piped(cmd, spec, log, cancel, PIPED_LOG_BYTES)
+    }
+
+    /// The log keeps at most `most` bytes. A log that cannot be written is an error.
+    fn piped(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+        most: u64,
+    ) -> StepRun {
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
@@ -649,62 +723,39 @@ impl Launch {
         let (mut reader, writer) = match std::io::pipe() {
             Ok(p) => p,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
         if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            r.error = Some(format!("a pipe for the output: {e}"));
             return r;
         }
         let err = match writer.try_clone() {
             Ok(w) => w,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let copier = {
             let finish = finish.clone();
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 64 << 10];
-                let mut kept = 0u64;
-                loop {
-                    // Once the child has ended, a descendant flooding the pipe cannot
-                    // keep the copier alive after the log's byte cap is reached.
-                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= PIPED_LOG_BYTES
-                    {
-                        break;
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
-                            if room > 0 {
-                                let _ = file.write_all(&buf[..n.min(room)]);
-                                kept += n.min(room) as u64;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            // Drain what is already available after the child ends, then
-                            // release the log even if a descendant keeps the pipe open.
-                            if finish.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
+            std::thread::spawn(move || copy_output(&mut reader, &mut file, most, &finish))
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
-        let r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
+        let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
         finish.store(true, std::sync::atomic::Ordering::Release);
         copier.thread().unpark();
-        let _ = copier.join();
+        let copied = copier
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the copy of the output panicked")));
+        if let Err(e) = copied
+            && r.error.is_none()
+        {
+            r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
+        }
         r
     }
 
@@ -1671,6 +1722,83 @@ mod tests {
             5,
             "shell is allowed in local.rs only"
         );
+    }
+
+    /// hgl-ai#4609: the child writes its last output and ends right after the copier found
+    /// the pipe empty. An interrupted read is tried again, and a failed one is an error.
+    #[test]
+    fn the_copier_reads_what_came_between_an_empty_pipe_and_the_end() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Pipe<'a>(Vec<io::Result<&'static [u8]>>, &'a AtomicBool);
+        impl io::Read for Pipe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let next = self.0.remove(0);
+                if matches!(&next, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                    self.1.store(true, Ordering::Release);
+                    std::thread::current().unpark();
+                }
+                next.map(|text| {
+                    buf[..text.len()].copy_from_slice(text);
+                    text.len()
+                })
+            }
+        }
+        let empty = || Err(io::ErrorKind::WouldBlock.into());
+        let copy = |reads| {
+            let (finish, mut log) = (AtomicBool::new(false), Vec::new());
+            let copied = copy_output(&mut Pipe(reads, &finish), &mut log, 8, &finish);
+            (log, copied.map_err(|e| e.to_string()))
+        };
+        let interrupted = Err(io::ErrorKind::Interrupted.into());
+        let reads = vec![Ok(&b"one "[..]), empty(), interrupted, Ok(b"two"), empty()];
+        assert_eq!(copy(reads), (b"one two".to_vec(), Ok(())));
+
+        let (log, copied) = copy(vec![Ok(b"one"), Err(io::Error::other("broken"))]);
+        assert_eq!(log, b"one");
+        assert_eq!(copied.unwrap_err(), "reading the output: broken");
+    }
+
+    /// hgl-ai#4609: a macOS step writes a pipe. Its log is still whole, however long; a
+    /// process that the step leaves with the pipe open holds up nothing; and a log that
+    /// could not be written is an error of a step that passed.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_piped_step_has_its_whole_log_and_waits_for_no_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("step.log");
+        let (never, hold) = fifo(dir.path(), "never");
+        let run = |script: &str, log: &Path| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let launch = Launcher::unrecorded().start("step", &[], &[]).unwrap();
+            launch.run_whole(&cmd, CapSpec::new(1 << 30), log, &Cancel::default())
+        };
+        let long = PIPED_LOG_BYTES + 5;
+        let ran = run(&format!("head -c {long} /dev/zero; echo end"), &log);
+        assert_eq!((ran.exit, ran.error), (Some(0), None));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), long + 4);
+
+        for left in [format!("read -r _ < {never}"), "yes".into()] {
+            let ran = run(
+                &format!("({left}) & echo out > /dev/fd/1; echo err >&2"),
+                &log,
+            );
+            assert_eq!((ran.exit, ran.error), (Some(0), None), "{left}");
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(text.contains("out\n") && text.contains("err\n"), "{left}");
+        }
+        drop(hold);
+
+        #[cfg(target_os = "linux")]
+        {
+            let ran = run("echo lost", Path::new("/dev/full"));
+            assert_eq!(ran.exit, Some(0));
+            let why = ran.error.unwrap();
+            assert!(
+                why.starts_with("the log is not whole: /dev/full: "),
+                "{why}"
+            );
+        }
     }
 
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,

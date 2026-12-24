@@ -301,7 +301,12 @@ pub(crate) async fn shows(hub: &dyn Hub, p: &Proposal) -> Result<Value> {
     let (Some(unit), Some(version)) = (body["unit"].as_str(), body["version"].as_str()) else {
         return Ok(json!({}));
     };
-    let mut shows = json!({ "unit": unit, "then": version });
+    let mut shows = json!({ "then": version });
+    // A refused proposal is recorded with its card too, and the thread's contract takes no
+    // empty unit.
+    if !unit.is_empty() {
+        shows["unit"] = json!(unit);
+    }
     let there: BTreeSet<_> = installed(hub, unit).await?.into_values().collect();
     match there.len() {
         0 => {}

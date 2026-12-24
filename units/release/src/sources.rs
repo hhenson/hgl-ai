@@ -104,6 +104,7 @@ pub trait Forge: Send + Sync {
 pub struct Tagged {
     pub commit: String,
     pub tree: String,
+    pub parents: Vec<String>,
     /// When the commit was made.
     pub at: Time,
 }

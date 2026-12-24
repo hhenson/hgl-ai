@@ -2,6 +2,7 @@
 //! thread's document.
 use crate::{schema, screen::ScreenRule};
 use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::clock::parse_stamp;
 use serde_json::Value;
 
 pub const THREAD: &str = "doc.owner.thread.";
@@ -41,15 +42,20 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
             options.find(|o| o["label"] == label)?["line"].as_str()
         })
         .unwrap_or_default();
-    let said = [text("text"), text("note")].map(Words::of);
-    let mut chosen = Words::of(chosen);
+    let [said, note, mut chosen] =
+        [text("text"), text("note"), chosen].map(|text| Words::of(thread, text));
     if chosen.cut
         && let Some(label) = option
-        && let Some(more) = from_message(thread, &format!("Answer: {choice} {label}: "), &chosen)
+        && let Some(more) = from_message(
+            thread,
+            &format!("Answer: {choice} {label}: "),
+            &chosen,
+            &note,
+        )
     {
         chosen = more;
     }
-    let words = [&said[0], &said[1], &chosen];
+    let words = [&said, &note, &chosen];
     if !words.iter().any(|w| names_rule(w.whole(), &rule.id)) {
         ensure!(
             words.iter().all(|w| !w.cut),
@@ -70,8 +76,8 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
     Ok(())
 }
 
-/// How the marker starts that unit owner puts at the end of a text that a record shortens.
-const SHORTENED: &str = "\n[... shortened";
+/// What unit owner puts at the end of a text that a record shortens.
+const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
 
 /// A text of the record, without the marker: that is nobody's words.
 struct Words<'a> {
@@ -81,9 +87,10 @@ struct Words<'a> {
 }
 
 impl<'a> Words<'a> {
-    fn of(text: &'a str) -> Self {
-        match text.rsplit_once(SHORTENED) {
-            Some((text, marker)) if marker.ends_with(']') => Self { text, cut: true },
+    /// A record that shortened nothing says so: a text that ends as the marker does is whole.
+    fn of(thread: &Value, text: &'a str) -> Self {
+        match text.strip_suffix(SHORTENED) {
+            Some(text) if thread["cut"] == true => Self { text, cut: true },
             _ => Self { text, cut: false },
         }
     }
@@ -99,9 +106,14 @@ impl<'a> Words<'a> {
 }
 
 /// The chosen option's line, of which the record has `kept`, from the message that recorded
-/// the answer: `head`, the line, ` (note: NOTE)` and ` [WHO, WHEN]`. A message has more room
-/// than an option, and can be cut too. `None`: the record no longer has it.
-fn from_message<'a>(thread: &'a Value, head: &str, kept: &Words) -> Option<Words<'a>> {
+/// the answer: `head`, the line and [`tail`]. A message has more room than an option, and
+/// can be cut too. `None`: the record no longer has it.
+fn from_message<'a>(
+    thread: &'a Value,
+    head: &str,
+    kept: &Words,
+    note: &Words,
+) -> Option<Words<'a>> {
     let answer = &thread["answer"];
     let line = thread["messages"]
         .as_array()?
@@ -111,12 +123,32 @@ fn from_message<'a>(thread: &'a Value, head: &str, kept: &Words) -> Option<Words
         })
         .filter_map(|m| m["body"].as_str()?.strip_prefix(head))
         .find(|line| line.starts_with(kept.text))?;
-    let mut words = Words::of(line);
-    if !words.cut {
-        // The signature is not the answer.
-        words.text = words.text.rsplit_once(" [")?.0;
+    let Words { text, cut } = Words::of(thread, line);
+    let tail = tail(answer, note);
+    if !cut {
+        let text = text.strip_suffix(tail.as_str())?;
+        return Some(Words { text, cut });
     }
-    Some(words)
+    // The cut can be inside the tail. The longest start of it that ends the text goes, but
+    // for its first character, a space: the word before that is whole.
+    let ends = tail.char_indices().map(|(i, c)| i + c.len_utf8());
+    let part = ends.rev().find(|end| text.ends_with(&tail[..*end]));
+    let text = &text[..text.len() - part.map_or(0, |end| end - 1)];
+    Some(Words { text, cut })
+}
+
+/// What unit owner writes after the line, ` (note: NOTE) [WHO, 18 Dec 10:00]`. The line does
+/// not say it. A note that is cut itself is longer than what a cut message has of it.
+fn tail(answer: &Value, note: &Words) -> String {
+    let who = answer["handle"].as_str().or(answer["user"].as_str());
+    let at = answer["at"].as_str().unwrap_or_default();
+    let at =
+        parse_stamp(at).map_or_else(|| at.to_owned(), |at| at.format("%-d %b %H:%M").to_string());
+    let note = match note.text.trim() {
+        "" => String::new(),
+        text => format!(" (note: {text})"),
+    };
+    format!("{note} [{}, {at}]", who.unwrap_or_default())
 }
 
 fn in_word(c: char) -> bool {
@@ -189,18 +221,16 @@ mod tests {
         assert!(refused(Some(&asked)).contains("does not name"));
     }
 
-    /// The marker as unit owner writes it.
-    const MARKER: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
-
     /// Option `a` was chosen. The record has `kept` of its line, and the owner's message
     /// has `said`.
     fn cut_option(kept: &str, said: &str) -> Value {
         let mut t = thread(json!({"choice":"option","option":"a"}));
-        t["options"][0]["line"] = json!(format!("{kept}{MARKER}"));
+        t["options"][0]["line"] = json!(format!("{kept}{SHORTENED}"));
         t["messages"] = json!([
             {"sender":"control","at":SINCE,"body":"Answer: option a: Let tidy act [x, y]"},
             {"sender":"owner","user":"github:owner-login","at":SINCE,"body":said}
         ]);
+        t["answer"]["handle"] = json!("thread");
         t["cut"] = json!(true);
         t
     }
@@ -229,7 +259,7 @@ mod tests {
             }
         }
         // The message is another one, gone, or cut too.
-        let cut = format!("Answer: option a: Let everything and tidy{MARKER}");
+        let cut = format!("Answer: option a: Let everything and tidy{SHORTENED}");
         for said in [
             "Answer: option b: Let tidy act [x, y]",
             "tidy",
@@ -246,6 +276,62 @@ mod tests {
     }
 
     #[test]
+    fn what_unit_owner_writes_after_the_line_names_no_rule() {
+        let body = "Answer: option a: Let tidy act (note: yes) [thread, 18 Dec 10:00]";
+        let noted = |said: &str| {
+            let mut t = cut_option("Let ", said);
+            t["answer"]["note"] = json!("yes");
+            t
+        };
+        let whole = noted(body);
+        for id in ["tidy", "yes"] {
+            let mut rule = rule();
+            rule.id = id.into();
+            check(&rule, ID, Some(&whole), SINCE).unwrap();
+        }
+        for id in ["note", "thread", "dec"] {
+            assert!(why(id, &whole).contains("does not name"), "{id}");
+        }
+        // Wherever the message is cut, the line's last word counts once a space follows it.
+        let line = "Answer: option a: Let tidy".len();
+        for end in line..=body.len() {
+            let t = noted(&format!("{}{SHORTENED}", &body[..end]));
+            assert_eq!(
+                check(&rule(), ID, Some(&t), SINCE).is_ok(),
+                end > line,
+                "{end}"
+            );
+            for id in ["note", "thread", "dec"] {
+                assert!(why(id, &t).contains("is shortened"), "{end} {id}");
+            }
+        }
+        // Without a note, and with the signature right after the ID.
+        let body = "Answer: option a: Only tidy [thread, 18 Dec 10:00]";
+        for end in "Answer: option a: Only tidy ".len()..=body.len() {
+            let t = cut_option("Only ", &format!("{}{SHORTENED}", &body[..end]));
+            check(&rule(), ID, Some(&t), SINCE).unwrap();
+            for id in ["thread", "dec"] {
+                assert!(why(id, &t).contains("is shortened"), "{end} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn words_like_the_marker_are_the_owners_where_nothing_is_cut() {
+        for text in [
+            "Approve\n[... shortened list: tidy]".to_owned(),
+            format!("Approve tidy{SHORTENED}"),
+        ] {
+            let mut t = thread(json!({"choice":"other","text":text}));
+            check(&rule(), ID, Some(&t), SINCE).unwrap();
+            t["cut"] = json!(true);
+            // Cut elsewhere, only the marker itself is one.
+            let named = check(&rule(), ID, Some(&t), SINCE).is_ok();
+            assert_eq!(named, !text.ends_with(SHORTENED), "{text}");
+        }
+    }
+
+    #[test]
     fn a_shortened_answer_counts_for_its_whole_words_only() {
         for (field, answer) in [
             ("text", json!({"choice":"other"})),
@@ -253,8 +339,10 @@ mod tests {
         ] {
             let answer = |kept: &str| {
                 let mut a = answer.clone();
-                a[field] = json!(format!("{kept}{MARKER}"));
-                thread(a)
+                a[field] = json!(format!("{kept}{SHORTENED}"));
+                let mut t = thread(a);
+                t["cut"] = json!(true);
+                t
             };
             let named = answer("tidy may act");
             check(&rule(), ID, Some(&named), SINCE).unwrap();
