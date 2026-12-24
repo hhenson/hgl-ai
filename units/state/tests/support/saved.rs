@@ -8,14 +8,14 @@ const HEAD: &str = "picture.head";
 const UP: &str = "evt.state.up";
 
 /// The places of the index entries read since the last call.
-fn entries(hub: &rejection::RejectOnce) -> Vec<u64> {
+pub(super) fn entries(hub: &rejection::RejectOnce) -> Vec<u64> {
     hub.take_reads()
         .iter()
         .filter_map(|name| name.strip_prefix("doc.state.event.")?.parse().ok())
         .collect()
 }
 
-async fn give(bus: &MemoryHub, service: &mut Running, mut v: Value, n: usize) -> u64 {
+pub(super) async fn give(bus: &MemoryHub, service: &mut Running, mut v: Value, n: usize) -> u64 {
     v["env"]["id"] = json!(format!("given-{n}"));
     let kind = v["env"]["kind"].as_str().unwrap().to_owned();
     let place = bus.inject(&kind, serde_json::to_vec(&v).unwrap());
@@ -179,7 +179,7 @@ async fn a_late_event_and_an_unfinished_one_are_never_missed() {
     assert_eq!(all, picture(&c).await);
 }
 
-async fn health(hub: &dyn Hub) -> Value {
+pub(super) async fn health(hub: &dyn Hub) -> Value {
     let until = hub.clock().now() + chrono::Duration::minutes(1);
     let ask = Draft::new("req.state.health", json!({}));
     let Answer::Reply(reply) = hub.request(ask, until).await.unwrap() else {

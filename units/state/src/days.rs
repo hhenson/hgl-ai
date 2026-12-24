@@ -32,7 +32,7 @@ pub fn left_alone(key: &str) -> String {
 }
 
 /// One version of a unit on one day.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Deploy {
     line: usize,
     /// The hosts that have it, by the events of the day so far.
@@ -43,7 +43,7 @@ struct Deploy {
     backs: Vec<Back>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Back {
     host: String,
     reason: String,
@@ -51,7 +51,7 @@ struct Back {
     same: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Day {
     folded: Value,
     /// Every line, also those that the document leaves out.
@@ -60,7 +60,7 @@ struct Day {
     deploys: BTreeMap<(String, String), Deploy>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Days {
     days: BTreeMap<String, Day>,
     changed: BTreeSet<String>,
