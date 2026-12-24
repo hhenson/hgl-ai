@@ -33,9 +33,10 @@ of its `unit.toml`, no step of a pull request runs exactly
 `cargo clippy --all-targets --all-features --locked -- -D warnings` and fails with it: a lint
 error in the integration tests would land (hgl-ai#4320, hgl-ai#4712). Such a step runs in the
 unit's directory, has no `target` or `package`, and holds only plain `cargo` commands, joined
-by `&&` or on lines of their own, with comment lines and a first line `set -e` allowed. Without
-`set -e` the lint is on the last line; with it, it may also end an earlier one. Put anything
-else in a step of its own.
+by `&&` or on lines of their own, with comment lines and a first line `set -e` allowed. The lint
+is on the last line or, after `set -e`, alone on an earlier one. Neither the step nor the recipe
+sets `env`, which can turn a lint off. Put anything else in a step of its own. `unit-toml`
+refuses such a unit with no platform.
 
 `literals` takes the names of repositories in `units/release/release.toml`, the release list,
 and in no other file (hgl-ai#4348). Every other literal there is a finding.

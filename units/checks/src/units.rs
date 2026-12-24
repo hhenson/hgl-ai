@@ -136,10 +136,16 @@ const LINT: &str = "cargo clippy --all-targets --all-features --locked -- -D war
 /// Whether `run`, a script of `sh -c`, runs [`LINT`] and fails where it fails. It reads
 /// only plain `cargo` commands joined by `&&` or on lines of their own, comment lines and
 /// a first line `set -e`. Any other script is refused, since its status is not known.
+/// Only what separates lines and words for the shell does so here.
 fn fails_with_the_lint(run: &str) -> bool {
+    const BLANK: [char; 2] = [' ', '\t'];
+    fn words(command: &str) -> Vec<&str> {
+        let words = command.split(BLANK);
+        words.filter(|word| !word.is_empty()).collect()
+    }
     let mut lines: Vec<&str> = run
-        .lines()
-        .map(str::trim)
+        .split('\n')
+        .map(|line| line.trim_matches(BLANK))
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
     let stops = lines.first() == Some(&"set -e");
@@ -148,11 +154,7 @@ fn fails_with_the_lint(run: &str) -> bool {
     }
     let lists: Vec<Vec<Vec<&str>>> = lines
         .iter()
-        .map(|line| {
-            line.split("&&")
-                .map(|command| command.split_whitespace().collect())
-                .collect()
-        })
+        .map(|line| line.split("&&").map(words).collect())
         .collect();
     let plain = |word: &&str| {
         word.chars()
@@ -165,14 +167,15 @@ fn fails_with_the_lint(run: &str) -> bool {
     {
         return false;
     }
-    let lint: Vec<&str> = LINT.split_whitespace().collect();
+    let lint = words(LINT);
     lists.iter().enumerate().any(|(at, list)| {
         if at + 1 == lists.len() {
             // The status of the last line is the script's.
             list.contains(&lint)
         } else {
-            // `set -e` stops only at a failure of the last command of an `&&` list.
-            stops && list.last() == Some(&lint)
+            // `set -e` does not stop where a command before the last of an `&&` list fails:
+            // the lint must be alone, neither skipped nor followed.
+            stops && list.len() == 1 && list.contains(&lint)
         }
     })
 }
@@ -180,12 +183,18 @@ fn fails_with_the_lint(run: &str) -> bool {
 /// Whether a build of a change on this platform fails where the integration tests do not
 /// pass the lint.
 fn lints_every_feature(recipe: &Recipe, (os, arch): (Platform, Arch)) -> bool {
+    // A variable can turn the lint off (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, a wrapper,
+    // `PATH`), so none may be set for it.
+    if !recipe.env.is_empty() {
+        return false;
+    }
     recipe.steps.iter().any(|step| {
         step.on
             .as_ref()
             .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
             // The unit's own package, in a step that no `left_out` can name.
             && step.cwd == "."
+            && step.env.is_empty()
             && step.target.is_none()
             && step.package.is_none()
             && step.run_on(os, arch).is_some_and(fails_with_the_lint)
@@ -302,6 +311,13 @@ pub fn check(input: &Input) -> Result<Report> {
                 .read(&format!("units/{unit}/Cargo.toml"))?
                 .is_some_and(|manifest| has_integration(&manifest))
         {
+            if toml.platforms.is_empty() {
+                out.push(Finding::new(
+                    "unit-toml",
+                    format!("units/{unit}/unit.toml"),
+                    "`platforms` is empty: no build lints the integration tests",
+                ));
+            }
             let without: Vec<&str> = toml
                 .platforms
                 .iter()
@@ -314,7 +330,7 @@ pub fn check(input: &Input) -> Result<Report> {
                     format!("units/{unit}/recipe.toml"),
                     format!(
                         "no step lints the integration tests and fails with the lint on {}: \
-                         run `{LINT}`, joined to other cargo commands only by `&&`",
+                         run `{LINT}` in a step of its own, with no `env` in the step or the recipe",
                         without.join(", ")
                     ),
                 ));
@@ -584,7 +600,14 @@ mod tests {
             format!("run = \"true || {PLAIN} && {FULL}\""),
             format!("run = \"\"\"\n{FULL}\n{PLAIN}\n\"\"\""),
             format!("run = \"\"\"\nset -e\n{FULL} && {PLAIN}\n{PLAIN}\n\"\"\""),
+            format!("run = \"\"\"\nset -e\n{PLAIN} && {FULL}\ncargo --version\n\"\"\""),
             format!("run = \"\"\"\nexit 0\n{FULL}\n\"\"\""),
+            // No blank for the shell: `set` is not the command, and `-e` is not set.
+            format!("run = \"\\u00A0set -e\\n{FULL}\\ncargo --version\""),
+            format!("run = \"set -e\\r\\n{FULL}\\ncargo --version\""),
+            // A variable can turn the lint off, from the step or from the recipe.
+            format!("run = \"{FULL}\"\nenv = {{ RUSTFLAGS = \"--cap-lints=allow\" }}"),
+            format!("run = \"{FULL}\"\n[env]\nRUSTFLAGS = \"--cap-lints=allow\""),
             format!("run = \"\"\"\nif false; then\n{FULL}\nfi\n\"\"\""),
             // Not the lint: the lock may move, or another package is read.
             "run = \"cargo clippy --all-targets --all-features -- -D warnings\"".into(),
@@ -654,6 +677,10 @@ mod tests {
             assert_eq!(found.len(), 1, "{only}: {found:?}");
             assert!(found[0].contains(without), "{only}: {found:?}");
         }
+        // With no platform, no build lints anything.
+        let found = judge("", &[""]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("`platforms` is empty"), "{found:?}");
     }
 
     #[test]
