@@ -1453,6 +1453,69 @@ if (echo no > "$(dirname "$HGL_AI_CHECKS")/new") 2>/dev/null; then exit 11; fi
     }
 }
 
+/// hgl-ai#3522: a script can set the stamp for its own children. Deploy could not verify
+/// the service that this makes, so the artifact fails. A command has no commit to verify.
+#[tokio::test]
+async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
+    use crate::build::{BuildStatus, StepStatus};
+    let other = format!("export HGL_AI_BUILD_COMMIT={}", "f".repeat(40));
+    let other = other.as_str();
+    let service = "unit = 'demo'\nidentity = 'demo'\n";
+    for (script, hub, passes) in [
+        ("", service, true),
+        (other, service, false),
+        ("unset HGL_AI_BUILD_COMMIT", service, false),
+        (other, "unit = 'demo'\n", true),
+    ] {
+        let recipe = r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='compile'
+parser='cargo'
+run='''
+SCRIPT
+program="$HGL_AI_BUILD_DIR/hgl-ai-demo"
+echo "program ${HGL_AI_BUILD_COMMIT-} end" > "$program"
+printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$program"
+'''
+"#
+        .replace("SCRIPT", script);
+        let fixture = LinkedFixture::with_recipe(&recipe).await;
+        let origin = fixture.root.join("origin");
+        fs::create_dir_all(origin.join("contracts/demo")).unwrap();
+        fs::write(origin.join("contracts/demo/hub.toml"), hub).unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "rights"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        let fetch = ["-c", "fetch.unpackLimit=100", "fetch", "origin"];
+        git(&fixture.common, &fetch);
+        let main = fixture.linked("main", ".main/hgl-ai", &head);
+        fixture.play("make", "host-a=hgl-ai", &main);
+        let id = "20261218-163500-4c2a42";
+        let record = json!({"id":id,"repo":"hgl-ai","head":head,"unit":"demo",
+            "purpose":"artifact","asked":{"request":{"body":{"id":id,"repo":"hgl-ai",
+            "head":head,"unit":"demo","purpose":"artifact"}}}});
+        let lane = &fixture.lane;
+        let job = lane.prepare(&record, &[], &Default::default()).unwrap();
+        assert!(job.stamp.is_some());
+        let s = lane
+            .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+            .unwrap();
+        let kept = fixture.root.join("service/artifacts").join(id);
+        assert_eq!(kept.exists(), passes, "{script}: {s:?}");
+        if passes {
+            assert_eq!(s.status, BuildStatus::Pass, "{script}: {s:?}");
+            continue;
+        }
+        assert_eq!(s.status, BuildStatus::Fail, "{script}: {s:?}");
+        let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+        assert_eq!(pack.status, StepStatus::Fail, "{script}: {s:?}");
+        let why = pack.reason.as_deref().unwrap();
+        let start = "hgl-ai-demo was not compiled with HGL_AI_BUILD_COMMIT=";
+        assert!(why.starts_with(start), "{why}");
+    }
+}
+
 /// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
 /// client names. A step gets no wrapper, also where the former setting names one and a
 /// server listens where the builder looked for it.

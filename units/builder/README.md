@@ -567,11 +567,17 @@ raise a pin together with the cases that need it.
 
 Deploy verifies a roll by `running_commit` in the started service's `up`.
 An artifact build of `hgl-ai` compiles with `HGL_AI_BUILD_COMMIT` set to
-the unit's version, taken from the verified checkout of main. A recipe
-cannot set it. No other build has it. The stamp is part of the work and
-admission identity: a gate's pass does not answer for the artifact, and
-a later request for the same version and tree reuses the stamped work.
-Other repositories have no stamp, so a gate answers for their artifacts.
+the unit's version, taken from the verified checkout of main. No other build
+has it. The stamp is part of the work and admission identity: a gate's pass
+does not answer for the artifact, and a later request for the same version
+and tree reuses the stamped work. Other repositories have no stamp, so a gate
+answers for their artifacts.
+
+The builder drops the variable from a recipe's `env`. A step's script can
+still set or unset it, so the builder checks the result: the `pack` step fails
+if the program `hgl-ai-<unit>` of a service does not hold the stamp. A unit is
+a service where its `contracts/<unit>/hub.toml` has an `identity`. Other
+programs are not checked, since deploy asks no commit of them.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
