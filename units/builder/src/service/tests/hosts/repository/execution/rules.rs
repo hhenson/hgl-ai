@@ -385,7 +385,7 @@ async fn an_alert_that_the_hub_does_not_take_holds_up_nothing() {
     // The sender tries again only as the scripted clock goes on: one cut is an outage.
     home.memory.cut("evt.builder.fault", 0);
     let started = worker.start(h.clone()).await.unwrap();
-    let held = worker.slots.free.clone().acquire_owned().await.unwrap();
+    let held = worker.slots.acquire().await.unwrap();
     for (n, purpose) in [(0, "ready"), (1, "iterate")] {
         let mut asked = home.asked(purpose, "demo", &id(n), &head);
         // So that the second runs too, and takes no result of the first.

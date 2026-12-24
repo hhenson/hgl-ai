@@ -299,17 +299,13 @@ impl Unit for Builder {
     }
 }
 
-type TreeLocks = Arc<Mutex<HashMap<(String, u64), std::sync::Weak<queue::Turns>>>>;
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
-    slots: Arc<queue::Turns>,
-    line: queue::Line,
+    slots: queue::Places,
     replies: Arc<replies::Replies>,
-    main_tree: Arc<queue::Turns>,
-    task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
     /// A build has met a fault of main to tell.
@@ -342,10 +338,7 @@ impl Worker {
             admin: lane.clone(),
             lane,
             active: Default::default(),
-            slots: Arc::new(queue::Turns::new(slots)),
-            task_trees: Default::default(),
-            main_tree: Arc::new(queue::Turns::new(1)),
-            line: Default::default(),
+            slots: queue::Places::new(slots),
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
@@ -439,9 +432,11 @@ impl Worker {
             return;
         }
         active.insert(id.clone(), cancel.clone());
+        // Before the job runs: the hub can hold it up behind one that was asked later.
+        let asked = self.slots.number();
         let worker = self.clone();
         tokio::spawn(async move {
-            let result = worker.run_job(h.clone(), &id, &cancel).await;
+            let result = worker.run_job(h.clone(), &id, &cancel, asked).await;
             let mut lost = worker.lost(h.as_ref(), &id).await;
             if !lost {
                 if let Err(error) = result {
@@ -636,16 +631,13 @@ impl Worker {
         }
         Ok(None)
     }
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, asked: u64) -> Result<()> {
         let Some(mut d) = self.take_queued(h.as_ref(), id, cancel).await? else {
             return Ok(());
         };
-        let tree_lock = self.tree_lock(&d.value);
-        let turn = turn(&d.value);
-        let Some((mut main_guard, permit)) = self
-            .claim_tree(h.as_ref(), &mut d, cancel, &tree_lock)
-            .await?
-        else {
+        let (tree, turn) = (queue::tree(&d.value), turn(&d.value));
+        let claimed = self.claim_as(h.as_ref(), &mut d, cancel, asked).await?;
+        let Some((mut main_guard, slot)) = claimed else {
             return Ok(());
         };
         let r = &mut d.value;
@@ -747,7 +739,8 @@ impl Worker {
         let r = &mut d.value;
         // A follower holds no execution permit. In particular, it can
         // wait for a fresh build queued behind it on a single-slot lane.
-        drop(permit);
+        // A leader keeps its own: with the checkout it would hold up a gate.
+        let mut slot = Some(slot);
         let mut released = false;
         let mut freed = true;
         let answer = if let Some(leader) = self.landed_work(h.as_ref(), r).await? {
@@ -758,7 +751,7 @@ impl Worker {
                     self.free(&tree_key, id).await?,
                     "an earlier command may still run in the checkout"
                 );
-                drop(main_guard.take());
+                drop((main_guard.take(), slot.take()));
                 released = true;
                 Ok(())
             })
@@ -776,6 +769,7 @@ impl Worker {
             }
         };
         let summary = if let Some((leader, how)) = answer {
+            drop(slot.take());
             let mut own = crate::driver::start(
                 &job.meta,
                 self.lane.exec.as_ref(),
@@ -791,12 +785,10 @@ impl Worker {
         } else {
             // If a leader did not run, take a new checkout and verify
             // the inputs again before acting on its vacated claim.
-            let _retaken = if released {
-                Some(acquire(&tree_lock, turn, cancel).await?)
-            } else {
-                None
+            let _held = match slot.take() {
+                Some(slot) => (None, slot),
+                None => self.slots.both(asked, turn, tree, cancel).await?,
             };
-            let _permit = acquire(&self.slots, turn, cancel).await?;
             if released {
                 // The files of a program can have gone in the meantime. Then another one
                 // judges, and the inputs are no longer the same.
@@ -1137,21 +1129,6 @@ impl Worker {
                 _ = cancelled(&self.fenced) => bail!("successor took over"),
             }
         }
-    }
-}
-
-async fn acquire<'a>(
-    line: &'a queue::Turns,
-    turn: Turn,
-    cancel: &Cancel,
-) -> Result<tokio::sync::SemaphorePermit<'a>> {
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let wake = stop.clone();
-    let _hook = cancel.hook(move || wake.notify_one());
-    tokio::select! {
-        biased;
-        _=stop.notified()=>bail!("ended"),
-        permit=line.take(turn)=>permit
     }
 }
 
@@ -1941,7 +1918,7 @@ impl Worker {
                 let (of, name) = (repo.clone(), unit.clone());
                 // Wait for no build here: the service takes one request at a
                 // time, so the `end` of that build would wait behind this one.
-                let _guard = self.main_tree.try_acquire().context(
+                let _guard = self.slots.try_main().context(
                     "a build has or waits for the main tree: `hgl-ai build list` shows it. Activate \
                      again after it, or end it with `hgl-ai build override end BUILD --reason TEXT`",
                 )?;

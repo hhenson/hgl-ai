@@ -241,12 +241,13 @@ step state, so it does not show the wait.
 
 ## Gates go first
 
-A waiting build with purpose `gate` gets the next free place, or the checkout that it
-waits for, before waiting builds with purpose `iterate`, `custom` or `ready` (#3139).
-Its steps go before theirs in the pool in the same way, over both builders of a
-handover, but not before a step that has waited for `step_backfill_seconds`. Gates keep
-the order in which they were asked, and a gate passes no `artifact` or `release` build.
-No running build is stopped for one.
+A build gets its checkout and its place on the host together, so a waiting build holds
+neither. The next free place goes to the first waiting build whose checkout is free: a
+build with purpose `gate` before those with purpose `iterate`, `custom` or `ready`
+(#3139), and else in the order asked. The steps of a gate go before theirs in the pool
+in the same way, over both builders of a handover, but not before a step that has waited
+for `step_backfill_seconds`. Gates keep the order in which they were asked, and a gate
+passes no `artifact` or `release` build. No running build is stopped for one.
 
 ## What a pending record states
 
@@ -256,9 +257,8 @@ and the next one makes it good.
 
 - **Queued and waiting:** `reason` says for what, in words: the checkout, a
   place on the host, or the end of a drain. `queue_position` is its place among
-  the waiting builds of its host. Those that have their checkout come first, and
-  of those that wait for the same, gates (see above). A build that starts at once
-  states neither.
+  the waiting builds of its host. Those whose checkout is free come first, and
+  among them gates (see above). A build that starts at once states neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
   only the steps that this build runs, with the packing. `usual_ms` is the

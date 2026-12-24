@@ -3,10 +3,9 @@
 use super::*;
 use crate::turn::gates_first;
 use std::pin::pin;
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::sync::watch;
 
-/// What a queued build waits for, in the order in which such builds start: those that
-/// have their checkout are first.
+/// What a queued build waits for. Those that need only a place start first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum For {
     Slot,
@@ -14,121 +13,212 @@ enum For {
     Resume,
 }
 
-/// A semaphore whose permits go to gates before the builds that yield to them.
-pub(super) struct Turns {
-    pub(super) free: Arc<Semaphore>,
-    /// The last number given, and who waits, in the order asked.
-    line: watch::Sender<(u64, Vec<(u64, Turn)>)>,
+/// The task whose checkout a build takes, with its repository. `None`: that of main.
+pub(super) type Tree = Option<(String, u64)>;
+
+/// What a build asks for.
+enum Ask {
+    Build(Tree),
+    /// The end of a drain, which nothing here gives.
+    Resume,
+    /// A place alone.
+    #[cfg(test)]
+    Slot,
 }
 
-/// One that waits for a permit. It leaves the line when this is dropped.
-struct Asker<'a>(&'a Turns, u64);
+/// The places of the host, the checkouts in use and the builds that wait.
+struct Held {
+    free: usize,
+    trees: BTreeSet<Tree>,
+    /// The last number given to a build.
+    last: u64,
+    /// Who waits, by number, so in the order asked.
+    line: BTreeMap<u64, (Turn, Ask)>,
+}
+
+impl Held {
+    /// The builds that wait, in the order in which they start, with what each waits for.
+    fn order(&self) -> Vec<(u64, For)> {
+        let mut taken = self.trees.clone();
+        let line = gates_first(self.line.iter().collect(), |(_, (turn, _))| *turn);
+        let mut order: Vec<_> = line
+            .into_iter()
+            .map(|(asked, (_, ask))| {
+                let what = match ask {
+                    Ask::Resume => For::Resume,
+                    // The first in line for a checkout keeps it from those behind.
+                    Ask::Build(tree) if !taken.insert(tree.clone()) => For::Tree,
+                    _ => For::Slot,
+                };
+                (*asked, what)
+            })
+            .collect();
+        order.sort_by_key(|(_, what)| *what);
+        order
+    }
+}
+
+/// Gives a build its checkout and its place on the host together, so that no build that
+/// waits for one keeps the other from a gate.
+#[derive(Clone)]
+pub(super) struct Places(Arc<watch::Sender<Held>>);
+
+/// A place on the host, or a checkout, until this is dropped.
+pub(super) struct Hold {
+    places: Places,
+    /// `None` for a place.
+    tree: Option<Tree>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.places.0.send_modify(|held| match &self.tree {
+            Some(tree) => {
+                held.trees.remove(tree);
+            }
+            None => held.free += 1,
+        });
+    }
+}
+
+/// One build in the line. It leaves when this is dropped.
+struct Asker<'a> {
+    places: &'a Places,
+    asked: u64,
+}
 
 impl Drop for Asker<'_> {
     fn drop(&mut self) {
-        self.0.line.send_modify(|(_, line)| {
-            line.retain(|w| w.0 != self.1);
-        });
+        self.places
+            .0
+            .send_if_modified(|held| held.line.remove(&self.asked).is_some());
     }
 }
 
-impl std::ops::Deref for Turns {
-    type Target = Semaphore;
-    fn deref(&self) -> &Semaphore {
-        &self.free
-    }
-}
-
-impl Turns {
-    pub(super) fn new(permits: usize) -> Self {
-        Self {
-            free: Arc::new(Semaphore::new(permits)),
-            line: Default::default(),
-        }
+impl Asker<'_> {
+    /// Its place in the line, and what it waits for.
+    fn position(&self, held: &Held) -> (usize, For) {
+        let order = held.order();
+        let at = order.iter().position(|(asked, _)| *asked == self.asked);
+        let at = at.expect("it waits");
+        (at + 1, order[at].1)
     }
 
-    /// Only the first in line asks the semaphore. When a gate comes before it, it asks no
-    /// more, which gives back a permit that it was handed but has not taken.
-    pub(super) async fn take(&self, turn: Turn) -> Result<SemaphorePermit<'_>> {
-        let mut line = self.line.subscribe();
-        let mut asker = Asker(self, 0);
-        self.line.send_modify(|(last, line)| {
-            *last += 1;
-            line.push((*last, turn));
-            asker.1 = *last;
+    /// Take what it asks for, if it is the next to start.
+    fn take(&self) -> Option<(Option<Hold>, Hold)> {
+        let mut got = None;
+        self.places.0.send_if_modified(|held| {
+            if held.free == 0 || held.order().first() != Some(&(self.asked, For::Slot)) {
+                return false;
+            }
+            held.free -= 1;
+            got = held.line.remove(&self.asked);
+            if let Some((_, Ask::Build(tree))) = &got {
+                held.trees.insert(tree.clone());
+            }
+            true
         });
+        let hold = |tree| Hold {
+            places: self.places.clone(),
+            tree,
+        };
+        got.map(|(_, ask)| {
+            let tree = match ask {
+                Ask::Build(tree) => Some(hold(Some(tree))),
+                _ => None,
+            };
+            (tree, hold(None))
+        })
+    }
+
+    /// Wait for what it asks for.
+    async fn taken(&self, cancel: &Cancel) -> Result<(Option<Hold>, Hold)> {
+        let mut changes = self.places.0.subscribe();
+        let mut ended = pin!(cancelled(cancel));
         loop {
-            let order = gates_first(line.borrow_and_update().1.clone(), |w| w.1);
-            let first = order.first().is_some_and(|w| w.0 == asker.1);
+            ensure!(!cancel.is_cancelled(), "ended");
+            drop(changes.borrow_and_update());
+            if let Some(got) = self.take() {
+                return Ok(got);
+            }
             tokio::select! {
                 biased;
-                changed = line.changed() => changed?,
-                permit = self.free.acquire(), if first => return Ok(permit?),
+                () = &mut ended => bail!("ended"),
+                changed = changes.changed() => changed?,
             }
         }
     }
 }
 
-/// The builds that wait, by what for and since when.
-#[derive(Default)]
-struct Waiting {
-    last: u64,
-    line: BTreeMap<(For, u64), Turn>,
-}
+impl Places {
+    pub(super) fn new(free: usize) -> Self {
+        Self(Arc::new(watch::Sender::new(Held {
+            free,
+            trees: Default::default(),
+            last: 0,
+            line: Default::default(),
+        })))
+    }
 
-#[derive(Clone, Default)]
-pub(super) struct Line(Arc<watch::Sender<Waiting>>);
-
-/// One build in the line. It leaves when this is dropped.
-struct Place {
-    line: Line,
-    turn: Turn,
-    at: Option<(For, u64)>,
-}
-
-impl Place {
-    /// Wait for `what` from now on. [`Turn`] says who of those that do goes first.
-    fn wait(&mut self, what: For) {
-        if self.at.is_some_and(|(now, _)| now == what) {
-            return;
-        }
-        self.line.0.send_modify(|w| {
-            if let Some(old) = self.at {
-                w.line.remove(&old);
-            }
-            w.last += 1;
-            w.line.insert((what, w.last), self.turn);
-            self.at = Some((what, w.last));
+    /// The number of a build that is asked now. It keeps it however often it waits.
+    pub(super) fn number(&self) -> u64 {
+        let mut number = 0;
+        self.0.send_if_modified(|held| {
+            held.last += 1;
+            number = held.last;
+            false
         });
+        number
     }
-    fn position(&self, w: &Waiting) -> usize {
-        let Some(at) = self.at else {
-            return 1;
-        };
-        let (first, last) = ((at.0, 0), (at.0, u64::MAX));
-        let same = w.line.range(first..=last).map(|(k, turn)| (*k, *turn));
-        let same = gates_first(same.collect::<Vec<_>>(), |w| w.1);
-        let ahead = same.iter().take_while(|w| w.0 != at).count();
-        w.line.range(..first).count() + ahead + 1
-    }
-}
 
-impl Drop for Place {
-    fn drop(&mut self) {
-        if let Some(at) = self.at {
-            self.line.0.send_modify(|w| {
-                w.line.remove(&at);
-            });
+    fn ask(&self, asked: u64, turn: Turn, ask: Ask) -> Asker<'_> {
+        self.0.send_modify(|held| {
+            held.line.insert(asked, (turn, ask));
+        });
+        Asker {
+            places: self,
+            asked,
         }
     }
+
+    /// Wait for the checkout and a place, as the build with number `asked`.
+    pub(super) async fn both(
+        &self,
+        asked: u64,
+        turn: Turn,
+        tree: Tree,
+        cancel: &Cancel,
+    ) -> Result<(Option<Hold>, Hold)> {
+        self.ask(asked, turn, Ask::Build(tree)).taken(cancel).await
+    }
+
+    /// The checkout of main, if no build has it or waits for it.
+    pub(super) fn try_main(&self) -> Option<Hold> {
+        let free = self.0.send_if_modified(|held| {
+            let waits = |(_, ask): &(Turn, Ask)| matches!(ask, Ask::Build(None));
+            !held.line.values().any(waits) && held.trees.insert(None)
+        });
+        free.then(|| Hold {
+            places: self.clone(),
+            tree: Some(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) async fn acquire(&self) -> Result<Hold> {
+        let asker = self.ask(self.number(), Turn::Asked, Ask::Slot);
+        Ok(asker.taken(&Cancel::default()).await?.1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_permits(&self) -> usize {
+        self.0.borrow().free
+    }
 }
 
-/// The checkout that a build takes, in words.
-fn checkout(r: &Value) -> String {
-    match task_issue(r) {
-        Some(n) => format!("{}#{n}", r["repo"].as_str().unwrap_or_default()),
-        None => "main".into(),
-    }
+/// The checkout that a build takes.
+pub(super) fn tree(r: &Value) -> Tree {
+    task_issue(r).map(|n| (r["repo"].as_str().unwrap_or_default().into(), n))
 }
 
 impl Worker {
@@ -138,8 +228,8 @@ impl Worker {
         &self,
         h: &dyn Hub,
         row: &mut Row<'_>,
-        place: &mut Place,
-        (what, why): (For, String),
+        asker: &Asker<'_>,
+        why: impl Fn(For) -> String,
         end: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let mut end = pin!(end);
@@ -148,15 +238,14 @@ impl Worker {
             got = &mut end => return got,
             () = std::future::ready(()) => {}
         }
-        place.wait(what);
         let clock = h.clock();
-        let mut line = self.line.0.subscribe();
+        let mut line = self.slots.0.subscribe();
         loop {
-            let position = place.position(&line.borrow_and_update());
+            let (position, what) = asker.position(&line.borrow_and_update());
             let stated = self
                 .state(h, row, |r| {
                     r["queue_position"] = position.into();
-                    r["reason"] = why.clone().into();
+                    r["reason"] = why(what).into();
                 })
                 .await;
             tokio::select! {
@@ -172,38 +261,23 @@ impl Worker {
         self.shutdown.cancel();
     }
 
-    pub(super) fn tree_lock(&self, r: &Value) -> Arc<Turns> {
-        let Some(n) = task_issue(r) else {
-            return self.main_tree.clone();
-        };
-        let mut locks = self.task_trees.lock().unwrap();
-        locks.retain(|_, lock| lock.strong_count() != 0);
-        let entry = locks
-            .entry((r["repo"].as_str().unwrap_or_default().into(), n))
-            .or_default();
-        if let Some(lock) = entry.upgrade() {
-            return lock;
-        }
-        let lock = Arc::new(Turns::new(1));
-        *entry = Arc::downgrade(&lock);
-        lock
-    }
     #[cfg(test)]
-    pub(super) async fn claim<'a>(
-        &'a self,
+    pub(super) async fn claim(
+        &self,
         h: &dyn Hub,
         d: &mut Doc,
         cancel: &Cancel,
-    ) -> Result<Option<(Option<SemaphorePermit<'a>>, SemaphorePermit<'a>)>> {
-        self.claim_tree(h, d, cancel, &self.main_tree).await
+    ) -> Result<Option<(Option<Hold>, Hold)>> {
+        self.claim_as(h, d, cancel, self.slots.number()).await
     }
-    pub(super) async fn claim_tree<'a>(
-        &'a self,
+    /// Take the checkout and a place for the queued build `d`, with its number `asked`.
+    pub(super) async fn claim_as(
+        &self,
         h: &dyn Hub,
         d: &mut Doc,
         cancel: &Cancel,
-        tree_lock: &'a Turns,
-    ) -> Result<Option<(Option<SemaphorePermit<'a>>, SemaphorePermit<'a>)>> {
+        asked: u64,
+    ) -> Result<Option<(Option<Hold>, Hold)>> {
         ensure!(
             d.value["host"] == self.lane.cfg.host && d.value["status"] == "queued",
             "not this lane's queued work"
@@ -215,14 +289,28 @@ impl Worker {
         let wake = stop.clone();
         let _shutdown = self.shutdown.hook(move || wake.notify_one());
         let host = self.lane.cfg.host.clone();
-        let in_tree = checkout(&d.value);
-        let turn = turn(&d.value);
-        let mut row = Row::of(d);
-        let mut place = Place {
-            line: self.line.clone(),
-            turn,
-            at: None,
+        let (tree, turn) = (tree(&d.value), turn(&d.value));
+        let in_tree = match &tree {
+            Some((repo, n)) => format!("{repo}#{n}"),
+            None => "main".into(),
         };
+        let why = |what| match (what, self.lane.cfg.resources.concurrency.max(1)) {
+            (For::Resume, _) => format!(
+                "waits until {host} starts builds again: it is drained, and \
+                 `hgl-ai build override resume {host} --reason TEXT` ends that"
+            ),
+            (For::Tree, _) => format!(
+                "waits for the checkout of {in_tree}, which an earlier build has: \
+                 `hgl-ai build list` shows it"
+            ),
+            (For::Slot, 1) => {
+                format!("waits for its turn on {host}, which runs one build at a time")
+            }
+            (For::Slot, n) => {
+                format!("waits for one of the {n} places on {host}: other builds have them")
+            }
+        };
+        let mut row = Row::of(d);
         loop {
             ensure!(!cancel.is_cancelled(), "ended");
             if self.shutdown.is_cancelled() {
@@ -245,34 +333,19 @@ impl Worker {
                                 }
                             }
                         };
-                        let why = format!(
-                            "waits until {host} starts builds again: it is drained, and \
-                             `hgl-ai build override resume {host} --reason TEXT` ends that"
-                        );
-                        self.wait_for(h, &mut row, &mut place, (For::Resume, why), resumed)
-                            .await?;
+                        let asker = self.slots.ask(asked, turn, Ask::Resume);
+                        self.wait_for(h, &mut row, &asker, why, resumed).await?;
                         continue;
                     }
                     Some("handover" | "retired") => return Ok(None),
                     _ => bail!("unknown builder state"),
                 }
             }
-            // All the units of a landing use the same main tree. Wait
-            // for it outside the execution slots.
-            let why = format!(
-                "waits for the checkout of {in_tree}, which an earlier build has: \
-                 `hgl-ai build list` shows it"
-            );
-            let tree = acquire(tree_lock, turn, cancel);
-            let tree = self.wait_for(h, &mut row, &mut place, (For::Tree, why), tree);
-            let tree = Some(tree.await?);
-            let why = match self.lane.cfg.resources.concurrency.max(1) {
-                1 => format!("waits for its turn on {host}, which runs one build at a time"),
-                n => format!("waits for one of the {n} places on {host}: other builds have them"),
-            };
-            let slot = acquire(&self.slots, turn, cancel);
-            let slot = self.wait_for(h, &mut row, &mut place, (For::Slot, why), slot);
-            let slot = slot.await?;
+            // All the units of a landing use the same main tree. A build that waits for
+            // it takes no place on the host.
+            let asker = self.slots.ask(asked, turn, Ask::Build(tree.clone()));
+            let taken = asker.taken(cancel);
+            let (tree, slot) = self.wait_for(h, &mut row, &asker, why, taken).await?;
             if self.shutdown.is_cancelled() {
                 return Ok(None);
             }

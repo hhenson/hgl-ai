@@ -1961,8 +1961,9 @@ impl Client {
             if !fits && due {
                 protected.get_or_insert(first);
             }
-            // A gate of the other builder goes before a step that yields at once.
-            let passes = place.turn == Turn::Gate && turn == Turn::Yields;
+            // A gate of the other builder goes at once before a later gate and before a
+            // step that yields.
+            let passes = place.turn == Turn::Gate && turn != Turn::Asked;
             if fits && path != own && !due && !passes {
                 early.get_or_insert(first);
             } else if fits || (protected.is_some() && !may_pass(least)) {
@@ -3931,6 +3932,23 @@ mod tests {
         assert!(ready.take(60, true).is_none());
         drop(second.take(60, true).unwrap());
         assert!(ready.take(60, true).is_some());
+    }
+
+    /// hgl-ai#3139
+    #[test]
+    fn the_gates_of_two_builders_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let available = Arc::new(Mutex::new(0));
+        let ([a, b], time) = sharing_pools(dir.path(), &available, (1, 4));
+        let (first, second) = (asks_for(&a, "gate"), asks_for(&b, "gate"));
+        assert!(first.take(2, true).is_none());
+        time(1);
+        assert!(second.take(2, true).is_none());
+        *available.lock().unwrap() = 2;
+        assert!(second.take(2, true).is_none());
+        assert_eq!(second.blocked().unwrap().reason, AdmissionBlock::Paused);
+        drop(first.take(2, true).unwrap());
+        assert!(second.take(2, true).is_some());
     }
 
     /// hgl-ai#3139: in a handover the gate can be the other builder's.
