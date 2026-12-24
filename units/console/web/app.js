@@ -27,7 +27,8 @@ function bar(used, pace, full) {
 
 const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
 const now = () => Date.now() + state.offset;
-const clock = (stamp) => model.clock(typeof stamp === "number" ? stamp : model.time(stamp), now());
+const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
+const clock = (stamp) => timed(typeof stamp === "number" ? stamp : model.time(stamp), now());
 
 // ---- The connection -------------------------------------------------------------------
 
@@ -62,7 +63,7 @@ function listen() {
 }
 
 function alerts() {
-  const at = (ms) => model.clock(ms, Date.now());
+  const at = (ms) => timed(ms, Date.now());
   const { status, lost } = state;
   const out = [];
   if (lost) out.push(`Lost the console at ${at(lost)}. This is what it showed then. Trying again.`);
@@ -299,7 +300,7 @@ const allowance = (x) =>
     h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
     x.main ? [
       bar(x.main.used, x.pace, x.spent),
-      h("small", null, [x.main.name, x.pace !== null && `${Math.round(x.pace)}% would last`].filter(Boolean).join(", ")),
+      h("small", null, [x.main.name, x.pace !== null && `${x.pace}% would last`].filter(Boolean).join(", ")),
       h("small", null, x.main.resets ? `resets ${clock(x.main.resets)}` : "reset not stated"),
     ] : h("small", null, "No window is stated."),
     x.others.length ? h("small", null, x.others.map((w) => `${w.name} ${Math.round(w.used)}%`).join(", ")) : null,
@@ -497,7 +498,7 @@ const stepView = (s) => {
   const waited = s.waits.map((w) => `${model.length(w.ms)} ${w.for}`);
   const took = s.took === null ? "" : s.now ? `for ${model.length(s.took)}` : model.length(s.took);
   return h("li", { class: s.now ? "now" : null },
-    h("time", null, model.clock(s.from, now())),
+    h("time", null, clock(s.from)),
     h("div", null, h("b", null, s.says, s.outcome ? `: ${s.outcome}` : ""),
       h("small", null, [took, waited.length && `${took ? "after" : "After"} waiting ${list(waited)}`].filter(Boolean).join(", ")),
       s.reviews.map(reviewView)));
