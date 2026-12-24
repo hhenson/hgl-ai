@@ -798,7 +798,10 @@ impl SeatRt {
         let doc = run.topic.clone().context("no topic")?;
         let ended = match work::finish(bus, &doc, &run.id, out, true).await {
             // The end that the document has instead is out before the note goes.
-            Ok(false) if held => work::publish_ends(bus, &mut doc.lock().await).await,
+            Ok(false) if held => {
+                let mut doc = doc.lock().await;
+                work::publish_ends(bus, &mut doc).await
+            }
             Ok(decided) => {
                 ensure!(decided, "lost turn");
                 Ok(())
