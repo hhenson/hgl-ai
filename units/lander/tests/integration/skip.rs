@@ -56,7 +56,12 @@ async fn the_merges_after_one_that_was_set_aside_are_recorded() -> Result<()> {
         let act = async {
             shown(&fleet, &idle, COMMAND).await?;
             for (id, pr, event, why) in [
-                ("no-1", 34, "pr-34", "stands at the merge event pr-36 of #36"),
+                (
+                    "no-1",
+                    34,
+                    "pr-34",
+                    "stands at the merge event pr-36 of #36",
+                ),
                 ("no-2", 34, "pr-36", "is of #36, not of #34"),
             ] {
                 let reason = refusal(skip(&fleet, id, pr, event).await?);
