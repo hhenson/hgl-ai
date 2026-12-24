@@ -75,9 +75,14 @@ pub struct Tuning {
     /// How long `hgl-ai bridge override` waits for the answer. The command reads it
     /// from its own host's file, each time that it runs.
     pub override_wait_s: u32,
+    /// How many receipts of ended waits a seat's document keeps, the newest. A
+    /// repeat of a request whose receipt is gone is refused.
+    pub wait_receipts: u32,
 }
 
 const HOUR_S: u32 = 3600;
+/// The receipts share the seat's document, and its limit, with all else in it.
+const MOST_RECEIPTS: u32 = 64;
 
 impl Default for Tuning {
     fn default() -> Self {
@@ -104,12 +109,13 @@ impl Default for Tuning {
             helper_report_s: HOUR_S,
             tree_limit_s: 600,
             override_wait_s: 300,
+            wait_receipts: 32,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 21] {
+    fn rows(&self) -> [(&'static str, u32); 22] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -132,6 +138,7 @@ impl Tuning {
             ("helper_report_s", self.helper_report_s),
             ("tree_limit_s", self.tree_limit_s),
             ("override_wait_s", self.override_wait_s),
+            ("wait_receipts", self.wait_receipts),
         ]
     }
 
@@ -154,6 +161,8 @@ impl Tuning {
                 "load_history_s is over {} times load_history_every_s, the most rows",
                 load::MOST_ROWS
             )
+        } else if self.wait_receipts > MOST_RECEIPTS {
+            format!("wait_receipts is over {MOST_RECEIPTS}")
         } else {
             return Ok(self);
         };
@@ -447,6 +456,8 @@ mod tests {
         assert_eq!(set.load_history_s, 288 * 60);
         let set = read("[bridge.tuning]\nreturn_after_s=300\n").unwrap();
         assert_eq!(set.return_after_s, 300);
+        let set = read("[bridge.tuning]\nwait_receipts=64\n").unwrap();
+        assert_eq!(set.wait_receipts, 64);
         // An older host file can set this one, which has no effect any more.
         let set = read("[bridge.tuning]\nheld_notes=1\n").unwrap();
         assert_eq!(set, Tuning::default());
@@ -470,6 +481,8 @@ mod tests {
             "helper_report_s=0",
             "tree_limit_s=0",
             "override_wait_s=0",
+            "wait_receipts=0",
+            "wait_receipts=65",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }
