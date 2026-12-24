@@ -6,6 +6,7 @@ mod fault;
 mod inputs;
 mod lifecycle;
 mod relay;
+mod repos;
 mod review;
 mod tap;
 mod ways;
