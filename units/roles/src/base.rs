@@ -127,10 +127,13 @@ async fn read(
     stop: crate::child::Stop,
 ) -> Result<(String, String)> {
     let dir = tempfile::tempdir().map_err(|e| TreeError::io(&std::env::temp_dir(), e))?;
-    let git = Git::default();
+    let git = Git {
+        host: stop.clone(),
+        ..Git::default()
+    };
     git.run(dir.path(), ["init", "--quiet"])?;
     let mut trees = Trees::new(dir.path().to_owned(), git);
-    trees.git.stop = stop;
+    trees.git.under(stop);
     let (git, dir) = (&trees.git, dir.path());
     let commit = match version {
         Some(version) => version.to_owned(),

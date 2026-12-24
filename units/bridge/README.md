@@ -823,6 +823,24 @@ The coordinator's `note.report.v3`, its refusal of the ask, ends the wait at onc
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).
 
+## Contract reads and the target of a reply
+
+A contract read (#2691) is the coordinator's `note.assign` to the designer's topic, whose
+ID is `note-` and its step. It reads the tree under the claim that a review and a sign-off
+take. Its done or blocked goes out with the turn's result, once, under the binding that
+took the note. The bridge fills `about` (task, pull request, head, step, and the note as
+`ask`) and refuses any other. A done of a turn that did not end clean is not sent. In any
+other turn a designer's done or blocked names no step and no ask.
+
+A `note.build` states no unit and no purpose, so the build's record has to be of the
+repository, head, unit, purpose, platform, CPU and host that its request names. That
+request has to be the one that the wait's row keeps: its draft until the builder or the
+tester takes it, and its task and scope, with the private `unit` and `host`, after that. An
+automatic test ends a wait only for a build that passed, from the host that the run names.
+One that was asked for again also needs the run that it took over from: a retry, one of the
+same event without a result in force; a `fresh` run, the one whose record commits it, with
+its ID, build and event.
+
 ## v2 tests
 
 - `ended.rs:158` `ends_persist_and_expire`: ends and clearing persist in the

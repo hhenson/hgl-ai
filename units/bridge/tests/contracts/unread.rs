@@ -209,6 +209,46 @@ async fn a_worker_is_held_from_the_start_and_takes_its_note_once_it_can_be_read(
     w.check_turns();
 }
 
+/// A contract read has a place in the task's tree, which its implementor's document names
+/// (hgl-ai#2691). It waits until that can be read. An assignment that takes no place goes.
+#[tokio::test(start_paused = true)]
+async fn a_contract_read_waits_until_the_implementors_document_can_be_read() {
+    let mut w = W::new().await;
+    w.h.change(control_rules("designer")).await;
+    let hub = writer(&w.h);
+    let mut doc = json!({"seat":worker("impl"),"repo":"demo","issue":12,"asks":malformed(),
+        "bindings":[{"number":1,"host":PLAYED_HOST,"model":"model-a","account":"login",
+            "step":"dec-impl-1","request":"r"}]});
+    let at = hub.doc_create(DOC, doc.clone()).await.unwrap();
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let note = Draft::new("note.assign", json!({"text":"Look."})).id("goes");
+    let to = Seat::Topic {
+        name: "designer".into(),
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let coordinator = w.h.p.connect("coordinator");
+    let goes = coordinator.send_note_to(&to, note.about(demo())).await;
+    w.h.ack(&goes.unwrap().place).await;
+    assert_eq!(notes_of(&w.roles.runs()), ["goes"]);
+    let read = ask_read(&w, "read-41-7-demo-12").await;
+    w.taken("note-read-41-7-demo-12").await;
+    w.beats(1).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    assert!(!w.h.p.hub.events(&read).contains(&Ev::Ack));
+    doc["asks"] = json!([]);
+    hub.doc_update(DOC, doc, at).await.unwrap();
+    w.beats(1).await;
+    w.h.ack(&read).await;
+    assert_eq!(
+        notes_of(&w.roles.runs()),
+        ["goes", "note-read-41-7-demo-12"]
+    );
+    running.stop().await.unwrap();
+    check_but(&mut w.h, DOC, at);
+}
+
 /// The document of a worker that is served here goes bad under its bridge.
 #[tokio::test(start_paused = true)]
 async fn a_served_worker_is_held_while_its_document_cannot_be_read() {

@@ -65,6 +65,16 @@ fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<Stri
     }
 }
 
+/// The directory `base` of `unit`, from the root. An executor compares it with the path of
+/// each file it finds, so it has no slash at its end and is never empty.
+fn directory(unit: &str, base: &str) -> String {
+    if base.is_empty() {
+        crate::unit::dir(unit)
+    } else {
+        crate::unit::path(unit, base)
+    }
+}
+
 /// The files left out, for an error about one that is not there.
 fn why(got: &Collected) -> String {
     got.why().map(|why| format!(": {why}")).unwrap_or_default()
@@ -323,7 +333,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         for patterns in patterns.chunks(crate::exec::ARTIFACT_FILES) {
             let got = lane.exec.collect(
                 &job.ws,
-                &of(&base),
+                &directory(root_unit, &base),
                 patterns,
                 &[],
                 ArtifactTarget {
@@ -409,6 +419,15 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_of_test_files_has_no_empty_part() {
+        let root = crate::unit::REPOSITORY;
+        assert_eq!(directory(root, ""), ".");
+        assert_eq!(directory(root, "tests/data"), "tests/data");
+        assert_eq!(directory("demo", ""), "units/demo");
+        assert_eq!(directory("demo", "tests"), "units/demo/tests");
+    }
 
     #[test]
     fn a_text_is_found_also_where_two_parts_of_the_file_meet() {

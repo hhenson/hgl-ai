@@ -1609,7 +1609,7 @@ impl Bridge {
             }
         }
         for (name, seat) in &self.seats {
-            // A sign-off or a close of one of its topics runs there.
+            // A sign-off, a contract read or a close of one of its topics runs there.
             let runs = seat
                 .running
                 .iter()

@@ -27,7 +27,6 @@ pub struct Builder {
     pub step_cpu_sample_ms: Option<u32>,
     pub step_cpu_burst_ms: Option<u32>,
     pub step_poll_ms: Option<u32>,
-    pub step_reprobe_heartbeats: Option<u32>,
     pub step_artifacts_mib: Option<u32>,
     pub step_wait_report_gib: Option<u32>,
     pub step_wait_report_cores: Option<u32>,

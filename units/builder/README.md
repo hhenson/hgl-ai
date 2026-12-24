@@ -143,7 +143,6 @@ the three times in milliseconds, which are never off.
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. One longer than `step_poll_ms` makes a reading count for longer, until the next one. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
-| `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
 | `step_wait_report_gib` | 4 | How far a memory figure of the pool moves before a waiting build writes its record again. 0: each move counts. |
 | `step_wait_report_cores` | 16 | The same for the idle cores. |
@@ -231,7 +230,7 @@ peaks and the figures at the time of each check.
 While the first ready step of a running build waits for memory, the build's
 `status.json` in its log directory has `admission`: the step, what holds it
 (`memory-pool`, `mem-available`, `backfill`, or `paused` during a handover
-or a cleanup), what it asks for and the pool's figures. A figure that was
+or after a failed check), what it asks for and the pool's figures. A figure that was
 not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
 `step_wait_report_gib` or `step_wait_report_cores`. An SDK installation that
@@ -625,7 +624,12 @@ lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
-and builds it again, releases last. Deploy refuses a replaced build, also in
+and builds it again, releases last. That holds for the replacements that a
+stopped start had saved too, and a queued release waits until each record has
+been looked at. If another build has taken the ID of a replacement, also of one
+by `fresh`, the builder gives it a new one in both places. A queued release
+waits, without a checkout or a slot, for each pending build that replaces one of
+its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
