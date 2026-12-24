@@ -99,16 +99,18 @@ pub async fn view(
     })
 }
 
-/// The landing that a tag of GitHub stands for: its commit, or the parent of a sync commit,
-/// which has the tree of that. A tree alone can be of several landings, as after a revert.
-/// None of those is guessed: what is taken for released is never reviewed.
+/// The landing that a tag of GitHub stands for: its commit, or the second parent of a sync
+/// commit, which is the forge's side and has its tree. The first is what GitHub had before,
+/// and says nothing. A tree alone can be of several landings, as after a revert. None of
+/// those is guessed: what is taken for released is never reviewed.
 fn base(line: &[Landing], tag: &str, on: &Tagged) -> Result<usize> {
     if let Some(at) = line.iter().position(|l| l.commit == on.commit) {
         return Ok(at);
     }
     let like = line.iter().enumerate().filter(|(_, l)| l.tree == on.tree);
     let like: Vec<_> = like.collect();
-    let parent = like.iter().find(|(_, l)| on.parents.contains(&l.commit));
+    let parent = on.parents.get(1);
+    let parent = like.iter().find(|(_, l)| Some(&l.commit) == parent);
     match (parent, &like[..]) {
         (Some((at, _)), _) | (None, [(at, _)]) => Ok(*at),
         (None, []) => Err(wrong(format!(

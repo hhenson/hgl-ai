@@ -684,6 +684,24 @@ async fn a_comment_that_is_not_answered_is_asked_for_again_and_holds_nothing() {
     assert_eq!(comments[0]["number"], 800);
 }
 
+/// A newer receipt has findings before the comment was taken: the issue is needed again, and
+/// nothing says that it can be closed until it is not.
+#[tokio::test]
+async fn a_comment_that_is_late_is_not_said_of_an_issue_that_is_needed_again() {
+    let case = unreviewed().await;
+    case.bench.board.lock().unwrap().no_comments = true;
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await), ["open", "done", "done"]);
+    case.receipt(receipt(4, 800, "findings")).await;
+    case.bench.board.lock().unwrap().no_comments = false;
+    assert_eq!(states(&case.look().await), ["open", "open", "done"]);
+    assert!(case.bench.issues.comments().is_empty());
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await), ["open", "done", "done"]);
+    case.look().await;
+    assert_eq!(case.bench.issues.comments().len(), 1);
+}
+
 // --- What failed -------------------------------------------------------------------------
 
 async fn fails(case: &Case, id: &str) {
@@ -1001,6 +1019,46 @@ async fn an_issue_whose_number_was_lost_with_its_run_is_not_filed_again() {
         assert_eq!(case.filed(), first, "{pr:?}");
         let text = case.status().await;
         assert!(text.contains("Its issue is hgraph#800"), "{text}");
+    }
+}
+
+/// Nor where the next run stops once more, when the landing has the number and the run has not.
+#[tokio::test]
+async fn an_issue_that_the_landing_has_is_not_filed_again_after_a_second_stop() {
+    let whole = async |after: Option<usize>| {
+        let case = Case::new().await;
+        case.by_hand(4).await;
+        case.bench.board.lock().unwrap().no_number = true;
+        case.prepare().await;
+        case.bench
+            .change("hgraph", |run| {
+                run["state"] = json!("withdrawn");
+                run["ended_at"] = json!(utc_stamp(case.bench.now()));
+            })
+            .await;
+        case.bench.board.lock().unwrap().no_number = false;
+        case.bench.clock.advance(Duration::minutes(1));
+        let before = case.bench.bus.writes().len();
+        let unit = case.bench.preparer();
+        unit.start("hgraph", "ask-2", None).await.unwrap();
+        if let Some(after) = after {
+            case.bench.bus.cut("doc.release.waits.hgraph", after);
+        }
+        unit.advance_all().await;
+        case.look().await;
+        assert_eq!(case.filed().len(), 1, "{after:?}");
+        let text = case.status().await;
+        assert!(text.contains("Its issue is hgraph#800"), "{text}");
+        let writes = case.bench.bus.writes().split_off(before);
+        let waits = writes
+            .iter()
+            .filter(|w| w.name == "doc.release.waits.hgraph");
+        waits.count()
+    };
+    let writes = whole(None).await;
+    assert!(writes >= 3, "{writes}");
+    for after in 0..writes {
+        whole(Some(after)).await;
     }
 }
 
@@ -1429,6 +1487,38 @@ async fn a_landing_that_closed_it_before_it_was_opened_again_does_not_answer_for
     let bundle = case.fix(6, Some(5)).await;
     case.close(700).await;
     assert_eq!(case.look().await["commit"], json!(bundle));
+}
+
+/// The same where the lander's word on #4 comes only after the look that saw it open.
+#[tokio::test]
+async fn a_landing_that_is_heard_of_after_the_blocker_was_opened_again_does_not_answer_for_it() {
+    let case = blocked().await;
+    let first = case.bench.world.land("hgraph", "Fix (#4)", &[]);
+    assert_eq!(states(&case.look().await)[2], "open");
+    case.landed(4, &first, Some(700)).await;
+    let bundle = case.fix(6, Some(5)).await;
+    case.close(700).await;
+    assert_eq!(case.look().await["commit"], json!(bundle));
+}
+
+/// And where no look saw it open again: only the forge's word says that it was.
+#[tokio::test]
+async fn a_blocker_that_was_opened_again_and_closed_between_two_looks_has_the_newest_landing() {
+    let case = blocked().await;
+    case.fix(4, Some(700)).await;
+    case.close(700).await;
+    case.issue("issue-opened", 700, &[]).await;
+    let bundle = case.fix(6, Some(5)).await;
+    case.close(700).await;
+    assert_eq!(case.look().await["commit"], json!(bundle));
+    // Once it was seen open, a landing after that answers for it as before.
+    let case = blocked().await;
+    case.issue("issue-opened", 700, &[]).await;
+    case.look().await;
+    let fix = case.fix(4, Some(700)).await;
+    case.fix(5, Some(6)).await;
+    case.close(700).await;
+    assert_eq!(case.look().await["commit"], json!(fix));
 }
 
 /// The look that chooses a new cut sees another blocker for the first time. The unit stops

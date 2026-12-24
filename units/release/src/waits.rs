@@ -50,10 +50,14 @@ pub struct Cause {
     pub asked: Option<Asked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
-    /// Of a blocker: the last landing that had closed it when it was seen open. That one is
-    /// no answer to it any more.
+    /// Of a blocker: the newest landing when it was last seen open. The closing by that one or
+    /// by one before it, whenever it is heard of, is no answer to it any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered: Option<String>,
+    pub open_at: Option<String>,
+    /// Of a blocker: the forge said that it was opened, and it was not seen open since. Which
+    /// landings came before that is not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

@@ -141,6 +141,16 @@ async fn a_tag_on_a_sync_commit_stands_for_the_landing_with_its_tree() {
     start("ask-3").await.unwrap();
     let run = bench.run("hgraph").await;
     assert_eq!(run["changes"].as_array().unwrap().len(), 2);
+    // GitHub had the older one, and got the revert: that is out, and nothing is new.
+    let revert = run["changes"][1]["commit"].as_str().unwrap();
+    bench.world.parents("hgraph", "0.9.42", &[&new, revert]);
+    bench.change("hgraph", |run| withdrawn(&bench, run)).await;
+    let why = bench.refused("hgraph", None).await;
+    assert_eq!(why, "nothing is new in hgraph since 0.9.42");
+    // The commit that GitHub had before alone does not say which of the two it got.
+    bench.world.parents("hgraph", "0.9.42", &[&new]);
+    let error = bench.preparer().start("hgraph", "ask-4", None).await;
+    assert!(format!("{:#}", error.unwrap_err()).contains("2 landings"));
 
     // One whose commit and tree the forge never had is no place to count from.
     bench.world.publish_sync("hgl_std", "2026.12.1", &old, at);

@@ -118,13 +118,13 @@ Once the needs are there, all three are looked at together, at each event and ev
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
   If it is not known what a landing closed, because another than the lander merged it or the
   lander has not said within `landed_wait`, it counts as the change.
-- **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once:
-  its fix may have landed as the task of another issue, and nothing records that. So does one
-  that a landing closed, that was then seen open again, and that is closed by hand. One that is
+- **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once: its
+  fix may have landed as the task of another issue, and nothing records that. So does one that
+  was still open, or open again, once the landing that closed it was on `main`. One that is
   gone from the forge's answer with no event that says why within `landed_wait` counts as
-  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the label off (of a P1 bug: `bug`, or the P1 in its title), and
-  close the issue once `status` names it no more. If the unit sees both at once, it counts as
-  closed.
+  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the
+  label off (of a P1 bug: `bug`, or the P1 in its title), and close the issue once `status`
+  names it no more. If the unit sees both at once, it counts as closed.
 - **What cannot be read is not "none".** A label that the repository does not have holds the
   run, and `status` names it.
 
