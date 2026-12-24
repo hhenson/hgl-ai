@@ -1412,8 +1412,8 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     // The console's login makes its key once, and nobody else can read it.
     let own = dir.path().join("console");
     DirBuilder::new().mode(0o700).create(&own)?;
-    let key = console::key(&own)?;
-    assert_eq!(console::key(&own)?, key);
+    let key = console::key(&own, "console")?;
+    assert_eq!(console::key(&own, "console")?, key);
     let file = own.join("console.cred");
     assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
     let given = Credential::load("console", &file)?;
@@ -1457,7 +1457,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     {
         let host = crate::client::Host::open_at(p.home.clone(), false)?;
         let seed = given.keypair().seed()?;
-        assert!(console::hand_over(&host, &handover(&seed), control).is_err());
+        assert!(console::hand_over(&host, "console", &handover(&seed), control).is_err());
         // Neither does what root keeps for the hub of another home.
         keep_for(&p.home.join("other"), &key)?;
         let own = creds.join("console-key.toml");
@@ -1465,10 +1465,10 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         assert_eq!(host.apart("console")?, None);
         assert!(crate::components::apart(&host).is_empty());
         fs::remove_file(own)?;
-        assert!(console::hand_over(&host, &handover(&key), control).is_err());
+        assert!(console::hand_over(&host, "console", &handover(&key), control).is_err());
         let agents = Credential::generate("console")?.public_key();
         keep(&agents)?;
-        assert!(console::hand_over(&host, &handover(&key), control).is_err());
+        assert!(console::hand_over(&host, "console", &handover(&key), control).is_err());
         assert!(runs.get() && creds.join("console.cred").exists());
         keep(&key)?;
         for (path, mode) in [(&kept, 0o664), (&by_root, 0o777)] {
@@ -1478,8 +1478,8 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
             assert!(said.contains("only root can change"), "{said}");
             fs::set_permissions(path, before)?;
         }
-        console::hand_over(&host, &handover(&key), control)?;
-        console::hand_over(&host, &handover(&key), control)?;
+        console::hand_over(&host, "console", &handover(&key), control)?;
+        console::hand_over(&host, "console", &handover(&key), control)?;
     }
     assert!(!runs.get() && !creds.join("console.cred").exists());
 
@@ -1540,14 +1540,87 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
         assert_eq!(crate::components::apart(&host), ["console"]);
         fs::remove_file(&file)?;
         assert!(console::files(&own, &files).await.is_err());
-        let again = console::key(&own)?;
+        let again = console::key(&own, "console")?;
         assert_ne!(again, key);
         keep(&again)?;
-        console::hand_over(&host, &handover(&again), control)?;
+        console::hand_over(&host, "console", &handover(&again), control)?;
     }
     run(&p, &manager, Mode::Apply).await?;
     console::files(&own, &files).await?;
     assert!(connect(&given).await.is_err());
     assert_eq!((manager.reloads.get(), manager.starts.get()), (4, starts));
+    Ok(())
+}
+
+/// hgl-ai#4347: no login with agents ever holds the release's key. The hub knows it only once
+/// root keeps its public half, and takes it by a reload, while everything runs on.
+#[tokio::test]
+async fn the_releases_key_is_never_in_the_hubs_login_and_joins_a_running_hub() -> Result<()> {
+    use crate::console::{self, Handover};
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let conf = || fs::read_to_string(paths.root.join("nats.conf"));
+    let line = |conf: &str| conf.lines().find(|l| l.ends_with("  # release")).is_some();
+    let credentials = paths.root.join("credentials/release.cred");
+    assert!(!line(&conf()?) && !credentials.exists());
+    manager.busy.replace(vec!["rules".into()]);
+    enabled(&paths, "rules")?;
+
+    let own = dir.path().join("release");
+    DirBuilder::new().mode(0o700).create(&own)?;
+    let key = console::key(&own, "release")?;
+    assert!(
+        console::reaches(&own, "release", &manager.url())
+            .await
+            .is_err()
+    );
+    let by_root = p.home.join("by-root");
+    DirBuilder::new().mode(0o755).create(&by_root)?;
+    let kept = by_root.join("release-key.toml");
+    let text = toml::to_string(&hub::Kept {
+        account: "svc".into(),
+        home: p.home.clone(),
+        key: key.clone(),
+    })?;
+    let given = Handover {
+        login: "own".into(),
+        key: key.clone(),
+    };
+    // No service of this login has the name, so there is nothing to stop.
+    let control = |args: &[&str]| -> Result<String> {
+        match args[0] {
+            "show" => Ok("inactive".into()),
+            "is-enabled" => anyhow::bail!("no such service"),
+            _ => panic!("{args:?}"),
+        }
+    };
+    {
+        let host = crate::client::Host::open_at(p.home.clone(), false)?;
+        assert!(console::hand_over(&host, "release", &given, control).is_err());
+        assert!(crate::components::apart(&host).is_empty());
+        fs::write(&kept, text)?;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o644))?;
+        console::hand_over(&host, "release", &given, control)?;
+    }
+    let starts = manager.starts.get();
+    run(&p, &manager, Mode::Prepare).await?;
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
+    assert!(line(&conf()?) && !credentials.exists());
+    console::reaches(&own, "release", &manager.url()).await?;
+
+    // Doctor and the installer's other commands know it by what root keeps.
+    let host = crate::client::Host::open_at(p.home.clone(), false)?;
+    let endpoint = hub::endpoint(&conf()?)?;
+    let settings = crate::client::Settings::bootstrap(&p.host, &p.account, &endpoint);
+    let (keys, _, _) = host.audit(&settings)?;
+    assert_eq!(keys.apart, [("release".to_owned(), key)]);
+    let apart = crate::components::apart(&host);
+    assert_eq!(apart, ["release"]);
+    let rows = crate::components::rows(&settings, &Default::default(), &apart);
+    let own = rows.iter().filter(|c| c.name == "release service");
+    assert_eq!((own.count(), rows.len()), (1, hub::APPLICATIONS.len() + 1));
     Ok(())
 }
