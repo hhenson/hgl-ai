@@ -121,10 +121,14 @@ Once the needs are there, all three are looked at together, at each event and ev
   after `look_every`; where no reviewer is free, a new one. One that is refused for good is not
   made again. `status` names the landing, its head, the issue and how the request stands.
 - **What a review finds** is written on the issue, which then needs an author, and not before.
+  Until the forge adaptor says that it is there, it is asked again after `look_every`. If the
+  forge declines the comment, `status` says so and names the receipt.
   If it is closed by hand after findings and no landing closed it, one more review is asked for,
   with the findings and the closing: one closing, one request.
 - **A receipt of a revoked bridge does not count,** by the lander's rule: up to `through_seq` of
   its row in `landing.revoked`, or without that all of them, and no copy of one that came later.
+  So that a copy is known, a clean receipt counts only with a `receipt_checkout` that holds, as
+  in the lander. Findings hold the release without one too.
   The unit looks at this each time, also once all three steps held, and then asks anew. A
   landing that was reviewed when it landed stays so; if it is in doubt, the label
   `release-blocker` holds the release. While the file cannot be read, no receipt counts and no

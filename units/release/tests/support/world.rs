@@ -386,6 +386,10 @@ pub struct Board {
     pub no_statuses: bool,
     /// No comment is answered with what came of it, while this holds.
     pub no_comments: bool,
+    /// Every comment is refused with this reason, while there is one.
+    pub refuses_comments: Option<String>,
+    /// The forge declines a new comment, while this holds.
+    pub declines_comments: bool,
     /// An issue is filed and the reply is lost, while this holds.
     pub no_number: bool,
     /// The labels that the repository does not have.
@@ -435,12 +439,22 @@ impl Unit for Adaptor {
             return self.read(&msg.body);
         }
         if msg.body["op"] == "post_comment" {
-            if self.2.lock().unwrap().no_comments {
+            let board = self.2.lock().unwrap();
+            if board.no_comments {
                 return Reply::accepted();
             }
-            self.0.1.lock().unwrap().push(msg.body.clone());
+            if let Some(why) = &board.refuses_comments {
+                return Reply::refused(why.clone());
+            }
+            let outcome = match board.declines_comments {
+                true => "declined",
+                false => "posted",
+            };
+            if outcome == "posted" {
+                self.0.1.lock().unwrap().push(msg.body.clone());
+            }
             return Reply::value(json!({
-                "op": "post_comment", "key": msg.body["key"], "outcome": "posted",
+                "op": "post_comment", "key": msg.body["key"], "outcome": outcome,
             }));
         }
         let mut issues = self.0.0.lock().unwrap();

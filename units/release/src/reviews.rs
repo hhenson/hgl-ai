@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result};
 use hgl_ai_kit::{
     Hub, Message, Time,
     clock::{parse_stamp, utc_stamp},
-    hub::{Revision, Seat, is_host},
+    hub::{Revision, Seat, is_head, is_host},
     key_token,
 };
 use serde::{Deserialize, Serialize};
@@ -103,14 +103,18 @@ struct Receipt {
     head: String,
     issue: u64,
     clean: bool,
-    /// The bridge that sent it, and the request that it answers.
+    /// The bridge that sent it.
     by: String,
+    /// The request that it answers, by a checkout that holds. A clean one always has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkout: Option<u64>,
     at: String,
     /// What it found, for the issue that asked for it, until that is written there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     words: Option<String>,
+    /// The forge declined to write that, so it is not there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    declined: bool,
 }
 
 /// The review of a landing: the one that it landed on, or else the newest receipt for its head
@@ -153,6 +157,8 @@ impl Row {
     /// The receipts of the head that count, the oldest first, by the lander's rule. What a
     /// revoked bridge sent up to its place does not, nor does a copy that it sent again after
     /// that. Of two answers to one request the first stands, unless the second has findings.
+    /// Findings that name no request are never taken for a copy: they can hold a release, and
+    /// pass none.
     fn counted(&self, head: &str, revoked: &Revoked) -> Vec<&Receipt> {
         let (mut gone, mut first) = (BTreeSet::new(), BTreeMap::new());
         let mut counted = Vec::new();
@@ -359,15 +365,21 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
         return Ok(());
     }
     let clean = body["verdict"] == "clean";
+    let checkout = checkout(msg, issue);
+    if clean && checkout.is_none() {
+        tracing::warn!(id = %env.id, "a clean receipt with no checkout that holds is not counted");
+        return Ok(());
+    }
     let mut new = Receipt {
         seq: msg.place.seq,
         head: head.clone(),
         issue,
         clean,
         by: env.sender.clone(),
-        checkout: body["receipt_checkout"]["request"].as_u64(),
+        checkout,
         at: utc_stamp(env.time),
         words: None,
+        declined: false,
     };
     change(hub, key(repo, pr)?, |row| {
         let at = row.verdicts.partition_point(|old| old.seq < new.seq);
@@ -380,6 +392,25 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message, most: usize) -> Result<()> {
         row.verdicts.insert(at, new);
     })
     .await
+}
+
+/// The request that a reviewer's own receipt answers, where all holds that the lander asks of
+/// one. Without it a copy that a bridge sends again could not be told from a new answer.
+fn checkout(msg: &Message, issue: u64) -> Option<u64> {
+    let (env, body) = (&msg.env, &msg.body);
+    let of_task = matches!(env.from_seat(), Some(Seat::Worker { issue: of, .. }) if of == issue);
+    let model = env.account.as_ref().and(env.model.as_ref());
+    let model = model.is_some_and(|model| !model.trim().is_empty() && body["model"] == **model);
+    let identity = json!(["reviewer", body["family"], body["model"]]);
+    let identity = body.get("receipt_identity").is_none_or(|i| *i == identity);
+    let evidence = body["evidence"].as_str();
+    let evidence = evidence.is_some_and(|said| !said.trim().is_empty());
+    let (main, checkout) = (&body["main"], body.get("receipt_checkout")?);
+    let base = checkout["base"].as_str();
+    let base = base.is_some_and(|base| !base.is_empty() && (!is_head(base) || main == base));
+    let holds = of_task && model && identity && evidence && base && checkout["main"] == *main;
+    let request = checkout["request"].as_u64();
+    request.filter(|request| holds && *request > 0)
 }
 
 /// What a review found, for the issue that asked for it. Another's text stands in a code

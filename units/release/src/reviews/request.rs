@@ -18,7 +18,7 @@ use serde_json::json;
 use super::{Row, change, key, read};
 use crate::{
     ask::{self, Refused},
-    issue,
+    issue::{self, Comment},
     redact::line,
     revoked::Revoked,
     schema,
@@ -203,9 +203,7 @@ impl Row {
     fn stands(&self, came: &Came, head: &str, issue: u64) -> String {
         let request = self.request_for(head, issue);
         if came.found().is_some() && request.is_none_or(|r| came.answers(r)) {
-            return "The review has findings, which are written on the issue: it waits for the \
-                    landing that mends them"
-                .into();
+            return "The review has findings: it waits for the landing that mends them".into();
         }
         let gone = match came.revoked > came.newest.map_or(0, |(seq, _)| seq) {
             true => "Its receipt came by a bridge that is revoked, and does not count. ",
@@ -233,6 +231,29 @@ impl Row {
             }
         };
         format!("{gone}{said}")
+    }
+}
+
+/// Whether what the reviews found is on the issue, after how the review stands. `unwritten` says
+/// why something is not there yet.
+fn written(counted: &[&super::Receipt], issue: u64, unwritten: Option<&str>) -> String {
+    let found = counted.iter().filter(|r| r.issue == issue && !r.clean);
+    let found = found.collect::<Vec<_>>();
+    if let Some(why) = unwritten {
+        return format!(
+            ". What it found is not on the issue yet: {why}. The forge adaptor is asked again"
+        );
+    }
+    let declined = found.iter().filter(|r| r.declined);
+    let declined = declined.map(|r| r.seq.to_string()).collect::<Vec<_>>();
+    match (found.is_empty(), declined.is_empty()) {
+        (true, _) => String::new(),
+        (false, true) => ". What it found is on the issue".into(),
+        (false, false) => format!(
+            ". The forge declined the comment with what it found, so that is not on the issue: \
+             see the receipt, at EVT {}",
+            declined.join(", ")
+        ),
     }
 }
 
@@ -312,27 +333,42 @@ pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
     let counted = held.counted(&head, of.revoked).into_iter();
     let found = counted.filter(|r| r.issue == of.issue);
     let found = found.filter_map(|r| Some((r.seq, r.words.clone()?)));
+    let mut unwritten = None;
     for (seq, words) in found.collect::<Vec<_>>() {
         let of_words = format!("findings:{}:{}:{seq}", of.repo, of.issue);
         let written = issue::comment(hub, of.repo, of.issue, &of_words, &words, of.wait).await;
-        if let Err(e) = written {
-            if e.is::<HubError>() {
-                return Err(e);
-            }
-            let why = line(&format!("{e:#}"));
-            tracing::warn!(repo = of.repo, issue = of.issue, %why, "its findings are not on it");
-            if !e.is::<Refused>() {
+        let declined = match written {
+            Ok(came) => came == Comment::Declined,
+            Err(e) if e.is::<HubError>() => return Err(e),
+            // Also a refusal can pass, as while the forge takes no write: they stay in the row
+            // until the adaptor says what came of them.
+            Err(e) => {
+                let why = line(&format!("{e:#}"));
+                tracing::warn!(repo = of.repo, issue = of.issue, %why, "its findings are not on it");
+                unwritten.get_or_insert(why.trim_end_matches('.').to_owned());
                 done.next = Some(now + of.every);
-                break;
+                match e.is::<Refused>() {
+                    true => continue,
+                    false => break,
+                }
             }
+        };
+        if declined {
+            tracing::warn!(
+                repo = of.repo,
+                issue = of.issue,
+                seq,
+                "the forge declined its findings"
+            );
         }
         change(hub, key.clone(), |row| {
             let mut verdicts = row.verdicts.iter_mut();
             if let Some(receipt) = verdicts.find(|r| r.seq == seq) {
-                receipt.words = None;
+                (receipt.words, receipt.declined) = (None, declined);
             }
         })
         .await?;
+        held = row().await?;
     }
     let landed = held.landed.as_ref();
     let landed = landed.filter(|l| l.commit == of.landing.commit);
@@ -376,6 +412,8 @@ pub async fn follow(hub: &dyn Hub, of: &Follow<'_>) -> Result<Followed> {
         Next::Send(_) | Next::Rest => {}
     }
     let came = Came::of(&held, &head, of.issue, of.revoked);
-    done.stands = held.stands(&came, &head, of.issue);
+    let counted = held.counted(&head, of.revoked);
+    let written = written(&counted, of.issue, unwritten.as_deref());
+    done.stands = held.stands(&came, &head, of.issue) + &written;
     Ok(done)
 }

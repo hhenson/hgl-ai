@@ -14,7 +14,7 @@ mod fleet;
 mod inputs;
 #[path = "support/world.rs"]
 mod world;
-use fleet::{Fleet, event, example, head, landed, receipt};
+use fleet::{Fleet, answers, event, example, head, landed, receipt};
 use world::{Bench, Says, step};
 
 const SETTINGS: &str = "status_by = [\"windows-check\"]\n\
@@ -1519,6 +1519,56 @@ async fn findings_are_cut_by_the_setting_and_asked_for_until_they_are_written() 
     assert!(body.contains("\n0123456789\n[cut here]\n"), "{body}");
 }
 
+/// A refusal of the forge adaptor can pass: the findings are asked for again, under their one
+/// key, until it says that they are there. `status` says so meanwhile.
+#[tokio::test]
+async fn findings_that_the_forge_adaptor_refuses_are_asked_for_again() {
+    let case = unreviewed().await;
+    let why = "not confirmed in time: the forge answered 429. Ask again with the same key.";
+    case.bench.board.lock().unwrap().refuses_comments = Some(why.into());
+    case.receipt(receipt(4, 800, "findings")).await;
+    for _ in 0..2 {
+        case.look().await;
+        let next = case.bench.preparer().advance_all().await;
+        assert_eq!(next, case.bench.now() + Duration::hours(1));
+        let text = case.status().await;
+        assert!(
+            text.contains("not on the issue yet: not confirmed in time: the forge answered 429"),
+            "{text}"
+        );
+        case.bench.clock.advance(Duration::hours(1));
+    }
+    assert!(found(&case).is_empty());
+    case.bench.board.lock().unwrap().refuses_comments = None;
+    case.look().await;
+    case.look().await;
+    assert_eq!(found(&case).len(), 1);
+    let text = case.status().await;
+    assert!(text.contains("What it found is on the issue."), "{text}");
+}
+
+/// A declined comment is not asked for again, since its key keeps that answer. `status` does not
+/// say that it is there.
+#[tokio::test]
+async fn findings_that_the_forge_declines_are_said_to_be_missing() {
+    let case = unreviewed().await;
+    case.bench.board.lock().unwrap().declines_comments = true;
+    case.receipt(receipt(4, 800, "findings")).await;
+    let place = case.seq.get();
+    case.look().await;
+    case.bench.board.lock().unwrap().declines_comments = false;
+    case.look().await;
+    assert!(found(&case).is_empty());
+    let text = case.status().await;
+    for part in [
+        "The review has findings",
+        "The forge declined the comment",
+        &format!("see the receipt, at EVT {place}."),
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
 /// The issue is closed by hand after findings, and nothing landed for it: one more review is
 /// asked for, with both. One closing is one request, however often it is told of.
 #[tokio::test]
@@ -1527,9 +1577,8 @@ async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
     // A closing before the findings answers none.
     case.close(800).await;
     case.look().await;
-    let mut whole = receipt(4, 800, "findings");
-    whole["body"]["receipt_checkout"] = answered(4000);
-    case.receipt(whole).await;
+    case.receipt(answers(receipt(4, 800, "findings"), 4000))
+        .await;
     let first = case.seq.get();
     case.look().await;
     assert_eq!(case.bench.reviews.taken().len(), 1);
@@ -1547,9 +1596,8 @@ async fn an_issue_that_is_closed_by_hand_after_findings_gets_one_more_review() {
     };
     let at = close().await;
     // The bridge sends its old answer again, which is no answer to the new request.
-    let mut copy = receipt(4, 800, "findings");
-    copy["body"]["receipt_checkout"] = answered(4000);
-    case.receipt(copy).await;
+    case.receipt(answers(receipt(4, 800, "findings"), 4000))
+        .await;
     case.look().await;
     let taken = case.bench.reviews.taken();
     assert_eq!(taken.len(), 2);
@@ -1663,35 +1711,68 @@ async fn a_receipt_by_a_bridge_that_is_revoked_since_counts_no_longer() {
 #[tokio::test]
 async fn a_copy_of_a_revoked_receipt_does_not_count() {
     let case = unreviewed().await;
-    case.receipt(receipt(4, 800, "clean")).await;
-    let place = case.seq.get();
-    case.look().await;
-    case.bench
-        .revoked(&HOST_B.replace("SEQ", &place.to_string()));
-    let mut copy = receipt(4, 800, "clean");
-    copy["body"]["receipt_checkout"] = answered(4000);
-    case.receipt(copy).await;
-    // It answers another request than the revoked one, so it is no copy.
-    assert_eq!(states(&case.look().await)[1], "done");
-
-    let case = unreviewed().await;
-    let answer = |request: u64| {
-        let mut whole = receipt(4, 800, "clean");
-        whole["body"]["receipt_checkout"] = answered(request);
-        whole
-    };
+    let answer = |request: u64| answers(receipt(4, 800, "clean"), request);
     case.receipt(answer(4000)).await;
     let place = case.seq.get();
     case.bench
         .revoked(&HOST_B.replace("SEQ", &place.to_string()));
     case.receipt(answer(4000)).await;
     assert_eq!(states(&case.look().await)[1], "open");
+    // An answer to another request than the revoked one is no copy.
     case.receipt(answer(4001)).await;
     assert_eq!(states(&case.look().await)[1], "done");
 }
 
-fn answered(request: u64) -> Value {
-    json!({ "request": request, "base": "main", "main": head(1) })
+/// A clean receipt counts only with all that the lander asks of one, so none can come again as
+/// a new one after its bridge was revoked. Findings hold the release all the same.
+#[tokio::test]
+async fn a_clean_receipt_without_a_checkout_that_holds_does_not_count() {
+    let case = unreviewed().await;
+    type Spoil = fn(&mut Value);
+    let spoils: [(&str, Spoil); 9] = [
+        ("no checkout", |r| {
+            r["body"]
+                .as_object_mut()
+                .unwrap()
+                .remove("receipt_checkout");
+        }),
+        ("another main", |r| {
+            r["body"]["receipt_checkout"]["main"] = json!(head(1));
+        }),
+        ("another base", |r| {
+            r["body"]["receipt_checkout"]["base"] = json!(head(1));
+        }),
+        ("no account", |r| {
+            r["env"].as_object_mut().unwrap().remove("account");
+        }),
+        ("no model", |r| {
+            r["env"].as_object_mut().unwrap().remove("model");
+        }),
+        ("another model", |r| r["env"]["model"] = json!("another")),
+        ("another identity", |r| {
+            r["body"]["receipt_identity"] = json!(["reviewer", "gpt", "another"]);
+        }),
+        ("no evidence", |r| r["body"]["evidence"] = json!(" ")),
+        ("a seat of another task", |r| {
+            r["env"]["seat_parts"]["issue"] = json!(12);
+            r["body"]["reviewer"]["issue"] = json!(12);
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let mut whole = receipt(4, 800, "clean");
+        spoil(&mut whole);
+        case.receipt(whole).await;
+        assert_eq!(states(&case.look().await)[1], "open", "{what}");
+    }
+    case.receipt(receipt(4, 800, "clean")).await;
+    let mut whole = receipt(4, 800, "findings");
+    spoils[0].1(&mut whole);
+    case.receipt(whole).await;
+    assert_eq!(states(&case.look().await)[1], "open");
+    assert_eq!(found(&case).len(), 1);
+    // The next clean one passes it.
+    case.receipt(receipt(4, 800, "clean")).await;
+    assert_eq!(states(&case.look().await)[1], "done");
 }
 
 /// Findings of a revoked bridge are none either: what they held up goes by the receipt before.
@@ -1700,11 +1781,8 @@ async fn findings_by_a_revoked_bridge_do_not_count() {
     let case = unreviewed().await;
     let mut other = receipt(4, 800, "clean");
     other["env"]["sender"] = json!("bridge.host-a");
-    other["body"]["receipt_checkout"] = answered(4000);
     case.receipt(other).await;
-    let mut later = receipt(4, 800, "findings");
-    later["body"]["receipt_checkout"] = answered(4001);
-    case.receipt(later).await;
+    case.receipt(receipt(4, 800, "findings")).await;
     assert_eq!(states(&case.look().await)[1], "open");
     case.bench.revoked("{ identity = \"bridge.host-b\" }");
     assert_eq!(states(&case.look().await)[1], "done");
@@ -2446,6 +2524,9 @@ async fn the_service_takes_the_events_of_the_proofs() {
         draft.about = serde_json::from_value(whole["env"]["about"].take()).unwrap();
         if let Ok(seat) = serde_json::from_value(whole["env"]["seat_parts"].take()) {
             draft = draft.from_parts(seat, "reviewer");
+            // A bridge stamps these two with the seat.
+            let stamped = |key: &str| whole["env"][key].as_str().map(str::to_owned);
+            (draft.account, draft.model) = (stamped("account"), stamped("model"));
         }
         bench.bus.connect(who).publish(draft).await.unwrap();
     };
@@ -2474,7 +2555,8 @@ async fn the_service_takes_the_events_of_the_proofs() {
     publish("builder.build-a", "built-1", built).await;
     bench.bus.until(state(macos, "failed")).await;
     // A receipt, and an issue that is closed.
-    publish("bridge.host-a", "receipt-1", receipt(9, 12, "clean")).await;
+    let whole = answers(receipt(9, 12, "clean"), 4000);
+    publish("bridge.host-a", "receipt-1", whole).await;
     let closed = json!({
         "env": { "kind": "evt.forge.issue", "v": 1, "about": { "repo": "hgraph" } },
         "body": {
@@ -2500,7 +2582,7 @@ async fn the_service_takes_the_events_of_the_proofs() {
     let row = row.unwrap().unwrap().value;
     let kept = json!([{
         "seq": row["verdicts"][0]["seq"], "head": head(9), "issue": 12, "clean": true,
-        "by": "bridge.host-a", "at": utc_stamp(bench.now()),
+        "by": "bridge.host-a", "checkout": 4000, "at": utc_stamp(bench.now()),
     }]);
     assert_eq!(row["verdicts"], kept);
 }
