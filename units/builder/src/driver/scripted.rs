@@ -1585,6 +1585,41 @@ fn a_peak_has_the_time_at_which_its_command_ended() {
     assert_eq!(ended, [Some(2), Some(1)]);
 }
 
+/// hgl-ai#4399: the record of a build and its text have what a step reserved and used, and
+/// the next build reserves by it. The limit stays the recipe's.
+#[test]
+fn a_build_shows_what_its_step_reserved_and_used() {
+    const MIB: u64 = 1 << 20;
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    let mut build = pooled_build(&host, &[("test", 4, None)]);
+    build.recipe.steps[0].memory_per_job_mib = None;
+    let mut run = |n: i64, id: &str, purpose: &str| {
+        let build_record = serde_json::json!({"repo":"demo","unit":"common","purpose":purpose});
+        build.opts.measured_as = super::peaks::scope(&build_record);
+        let exec = Script(move |step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.mem_bytes, 4096 * MIB);
+            StepRun {
+                peak: Some(600 * MIB),
+                cap: Some(step.mem_bytes),
+                ended: chrono::DateTime::from_timestamp_micros(n),
+                ..pass()
+            }
+        });
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        let row = &serde_json::to_value(&summary).unwrap()["steps"][0];
+        assert_eq!(row["peak_bytes"], 600 * MIB, "{id}");
+        let text = crate::summary::render(&summary);
+        (row["reserved_bytes"].as_u64().unwrap() / MIB, text)
+    };
+    let (first, text) = run(1, "first", "gate");
+    assert_eq!(first, 4096);
+    assert!(text.contains(" reserved 4G peak 600M/4G"), "{text}");
+    let (later, text) = run(2, "later", "gate");
+    assert_eq!(later, 600 + 256);
+    assert!(text.contains(" reserved 856M peak 600M/4G"), "{text}");
+    assert_eq!(run(3, "other", "artifact").0, 4096);
+}
+
 /// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
 /// the pool's charged and resident bytes, and drops the wait once it starts.
 #[test]

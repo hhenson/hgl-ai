@@ -791,7 +791,7 @@ impl Worker {
         }
     }
     /// After the last build: a successor runs already, and has only the shared file to
-    /// learn these peaks from. A next start finds them in the saved summaries.
+    /// learn these peaks from. A next start finds them in the hub's records too.
     pub async fn share_peaks(&self, h: &dyn Hub) {
         let share = async || {
             let lane = self.lane.clone();
@@ -804,6 +804,10 @@ impl Worker {
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        // Before any build starts, so that its steps reserve what former ones used.
+        if let Some(pool) = self.lane.pool() {
+            pool.learn(&records(h.as_ref()).await?, &self.lane.cfg.host);
+        }
         if h.host().is_some() {
             self.share_placements(h.as_ref(), None).await?;
         }

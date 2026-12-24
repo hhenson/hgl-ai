@@ -167,9 +167,14 @@ struct Ask {
 /// peaks. Both can change while it waits, and neither of the builders tries it then.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Need {
+    /// The runs that it is measured with ([`super::peaks::scope`]). An older builder has
+    /// the repository and the unit alone here.
     repo: String,
     step: String,
     cap: u64,
+    /// The recipe sets that cap. An older builder does not say, and reserves it.
+    #[serde(default = "yes")]
+    capped: bool,
     /// `None` without a job estimate.
     job_bytes: Option<u64>,
     /// Its session must reserve the enforced limit.
@@ -182,17 +187,28 @@ impl Need {
         self.limit && self.cap > rules.total && self.job_bytes.is_some()
     }
 
-    fn minimum(&self, peaks: &Peaks, rules: &Rules) -> u64 {
-        let expected = peaks
-            .expected(&self.repo, &self.step, rules.peak_runs, rules.margin)
-            .map(|bytes| bytes.min(self.cap));
+    /// The least that it reserves, and whether each job that it gets adds to that.
+    fn minimum(&self, peaks: &Peaks, rules: &Rules) -> (u64, bool) {
+        if self.limit {
+            let whole = self.job_bytes.filter(|_| self.exclusive(rules));
+            return (whole.map_or(self.cap, |job| rules.total.max(job)), false);
+        }
+        if let Some(peak) = peaks.highest(&self.repo, &self.step, rules.peak_runs) {
+            // The margin may ask for more than the step can get. It then has the pool alone.
+            let most = self.cap.min(rules.total.max(peak));
+            return (rules.above(peak).min(most), false);
+        }
+        // Without a measured run, the recipe's own estimate for its jobs, where it has one.
         match self.job_bytes {
-            Some(job) if self.exclusive(rules) => rules.total.max(job),
-            _ if self.limit => self.cap,
-            Some(job) => expected.unwrap_or(0).max(job),
-            None => expected.unwrap_or(self.cap),
+            Some(job) => (job, true),
+            None if self.capped => (self.cap, false),
+            None => (self.cap.min(rules.unmeasured), false),
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl From<u64> for Ask {
@@ -211,13 +227,14 @@ impl Ask {
     /// agree on whether it may start.
     fn least(&self, peaks: &Peaks, rules: &Rules, free: Capacity) -> (u64, u64) {
         let need = self.need.as_ref();
-        let minimum = need.map_or(self.minimum, |n| n.minimum(peaks, rules));
+        let (minimum, by_jobs) = need.map_or((self.minimum, true), |n| n.minimum(peaks, rules));
         let busy = Capacity { cores: 0, ..free };
         let jobs = |s: &Sizing| {
             let jobs = busy.sized(s, rules.min_jobs) as u64;
             Some(s.job_bytes?.saturating_mul(jobs))
         };
-        let sized = self.sizing.as_ref().and_then(jobs).unwrap_or(0);
+        let sizing = self.sizing.as_ref().filter(|_| by_jobs);
+        let sized = sizing.and_then(jobs).unwrap_or(0);
         (minimum, minimum.max(sized))
     }
 }
@@ -584,7 +601,6 @@ impl Host {
         #[cfg(target_os = "macos")] records: crate::exec::record::Records,
         cfg: &crate::config::Builder,
         ledger: &std::path::Path,
-        logs: &std::path::Path,
     ) -> std::io::Result<Arc<Self>> {
         // SAFETY: sysconf reads immutable host properties and takes no pointers.
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
@@ -653,7 +669,6 @@ impl Host {
         host.check = Some(crate::lane::largest_check());
         let peaks = &mut host.state.get_mut().unwrap().peaks;
         if session.is_none() {
-            *peaks = Peaks::load(logs);
             peaks.share(ledger.join(PEAKS));
         }
         peaks.kept = rules.peaks_kept;
@@ -1338,11 +1353,18 @@ impl Host {
         assert!(!state.queue.is_empty(), "build never queued for admission");
     }
 
-    pub(super) fn record(&self, repo: &str, id: &str, step: &crate::build::StepSummary) {
+    pub(super) fn record(&self, scope: &str, id: &str, step: &crate::build::StepSummary) {
         let mut state = self.state.lock().unwrap();
-        if state.peaks.record(repo, id, step) {
+        if state.peaks.record(scope, id, step) {
             self.publish_peaks(&mut state);
         }
+    }
+
+    /// Count what the records of former builds of `host` show that their steps used.
+    pub(crate) fn learn(&self, builds: &[serde_json::Value], host: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.peaks.learn(builds, host);
+        state.notify();
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
@@ -1533,7 +1555,7 @@ impl Client {
     pub fn admit_ready(
         &self,
         index: usize,
-        repo: &str,
+        scope: &str,
         step: &Step,
         starting: usize,
         ready: &[&Step],
@@ -1559,15 +1581,16 @@ impl Client {
         state.peaks.refresh();
         let rules = self.host.rules();
         let need = Need {
-            repo: repo.to_owned(),
+            repo: scope.to_owned(),
             step: step.name.clone(),
             cap: step.memcap_bytes(),
+            capped: step.memcap_gb.is_some(),
             job_bytes: step.memory_per_job_mib.map(|_| step.job_bytes()),
             limit: self.host.reserves_limit(),
         };
         // Its enforced limit is lowered to that same grant at dispatch.
         let exclusive = need.exclusive(&rules);
-        let minimum = need.minimum(&state.peaks, &rules);
+        let (minimum, by_jobs) = need.minimum(&state.peaks, &rules);
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -1628,7 +1651,7 @@ impl Client {
                 }
                 None => free.jobs(step, starting, rules.min_jobs),
             };
-            let bytes = if !self.host.reserves_limit() && step.memory_per_job_mib.is_some() {
+            let bytes = if by_jobs {
                 minimum.max(step.job_bytes().saturating_mul(jobs as u64))
             } else {
                 minimum
@@ -1893,6 +1916,7 @@ impl Client {
             host: self.host.clone(),
             id,
             jobs,
+            reserved: bytes,
             pool: total,
             track_profile: self.profiling(),
             #[cfg(target_os = "macos")]
@@ -2094,6 +2118,7 @@ pub struct Permit {
     #[cfg(target_os = "macos")]
     census: Arc<CensusHold>,
     pub jobs: usize,
+    pub(super) reserved: u64,
     /// The pool's size when it was granted: a later change moves no running step's limit.
     pool: u64,
     pub(super) track_profile: bool,
@@ -2835,7 +2860,7 @@ mod tests {
                 step_growth_percent: set,
                 ..Default::default()
             };
-            Host::native(false, &cfg, dir.path(), dir.path())
+            Host::native(false, &cfg, dir.path())
         };
         for (set, percent) in [(None, 25), (Some(0), 0), (Some(100), 100)] {
             let host = native(set).unwrap();
@@ -2954,7 +2979,7 @@ mod tests {
             step_reserve_gib: Some(0),
             ..Default::default()
         };
-        let open = || Host::native(false, &cfg, dir.path(), dir.path()).unwrap();
+        let open = || Host::native(false, &cfg, dir.path()).unwrap();
         let (outgoing, incoming) = (open(), open());
         let step = step("");
         let client = incoming.build().client(|| {});
@@ -2967,7 +2992,8 @@ mod tests {
         done.peak_bytes = Some(20 << 30);
         done.peak_at_us = Some(1);
         outgoing.record("demo", "20261222-084810-e20dc0", &done);
-        assert!(asks().starts_with(&format!("requests {} bytes", 22u64 << 30)));
+        // The peak is more than the pool, so no margin would help.
+        assert!(asks().starts_with(&format!("requests {} bytes", 20u64 << 30)));
     }
 
     /// A failed read after a good sample, on either side of the MemAvailable
@@ -3461,7 +3487,7 @@ mod tests {
             look(&host, &host.build().client(|| {}));
             let mut state = peer.state.lock().unwrap();
             state.peaks.refresh();
-            assert_eq!(state.peaks.expected("demo", "compile", 1, 0), Some(20));
+            assert_eq!(state.peaks.highest("demo", "compile", 1), Some(20));
         }
     }
 
@@ -3484,7 +3510,7 @@ mod tests {
                 host.record("demo", &format!("run-{i:03}"), &run);
             }
             let state = host.state.lock().unwrap();
-            state.peaks.expected("demo", "compile", 1000, 0)
+            state.peaks.highest("demo", "compile", 1000)
         };
         assert_eq!(longest(None, 1..101), Some(1000 - 51));
         assert_eq!(longest(Some(70), 101..121), Some(1000 - 51));
