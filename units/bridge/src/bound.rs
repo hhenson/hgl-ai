@@ -1936,9 +1936,13 @@ mod tests {
             note: note.map(str::to_owned),
             ..Default::default()
         };
-        for (to, kind, first, stated) in [
-            (&worker, kit::hub::SeatKind::Worker, "one", json!(worker)),
-            (&desk, kit::hub::SeatKind::Control, "two", topic),
+        use kit::hub::SeatKind::{Control, Worker};
+        // `gone`: the hub holds the first note no longer as its word comes.
+        for (to, kind, first, stated, gone) in [
+            (&worker, Worker, "one", json!(worker), false),
+            (&desk, Control, "two", topic.clone(), false),
+            (&worker, Worker, "three", json!(worker), true),
+            (&desk, Control, "four", topic, true),
         ] {
             let note = Draft::new("note.assign", json!({"text":"work"}))
                 .id(first)
@@ -1955,6 +1959,10 @@ mod tests {
                 .unwrap();
             // However often it comes, the drop is stated once.
             for time in ["a", "b"] {
+                // The second time it is gone in each case: what was stated stands.
+                if gone || time == "b" {
+                    p.hub.remove(&sent.place);
+                }
                 let word = Draft::new(ways::MOVED, Value::Null)
                     .id(format!("word-{first}-{time}"))
                     .about(about(Some(first)));
@@ -1985,6 +1993,9 @@ mod tests {
                 assert_eq!(drops[0]["end"], "drop");
                 assert_eq!(drops[0]["reason"], "cleared");
                 assert_eq!(drops[0]["seat"], stated);
+                assert_eq!(drops[0]["task"], json!({"repo":"demo","issue":12}));
+                assert_eq!(drops[0].get("kind").is_none(), gone, "{first}");
+                assert_eq!(drops[0].get("sender").is_none(), gone, "{first}");
             }
         }
     }

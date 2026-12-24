@@ -330,8 +330,8 @@ mod tests {
         let opts = Options {
             repo: String::new(),
             host: "demo".into(),
-            contracts: PathBuf::new(),
             manifests: PathBuf::new(),
+            taken: None,
             keys: Default::default(),
             hub: String::new(),
             credential: PathBuf::new(),

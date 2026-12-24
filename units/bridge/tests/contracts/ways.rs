@@ -1113,7 +1113,8 @@ async fn a_dropped_closure_ends_no_topic_and_no_wait() {
     }
 }
 
-/// The drop comes once the seat's asks are gone and before the topic's end is written.
+/// The drop comes once the seat's asks are gone and before the topic's end is written,
+/// and again after the seat retired with the topic ended and the note not.
 #[tokio::test(start_paused = true)]
 async fn a_closure_whose_close_has_begun_is_not_dropped() {
     let mut h = H::new(json!([])).await;
@@ -1141,16 +1142,29 @@ async fn a_closure_whose_close_has_begun_is_not_dropped() {
         let why = reply["reason"].as_str().unwrap();
         assert!(why.contains("has begun"), "{why}");
     }
+    // The rules lose the seat in the same pass, so it takes the note no further.
+    let mut without = rules(json!([]));
+    without["seat"] = json!([]);
+    h.change(without).await;
     ends.open();
-    h.ack(&place).await;
+    let retired = |hub: &MemoryHub| {
+        let writes = hub.writes();
+        let last = writes.iter().rfind(|w| w.name == SEAT);
+        last.is_some_and(|w| w.value.get("serving").is_none())
+    };
+    h.p.hub.until(retired).await;
     assert!(ever(&h, TOPIC, |d| d.get("ended").is_some()));
+    let left = bridge.doc_get(&key).await.unwrap().unwrap();
+    assert!(left.value.get("end").is_none(), "{}", left.value);
+    assert_eq!(left.revision.0, now);
+    let reply = ask(&h, "r3", override_of("drop", at("closed", now)));
+    let reply = reply.await.unwrap();
+    assert_eq!(reply["state"], "refused", "{reply}");
+    // The bridge that serves the seat next ends the note.
+    h.change(rules(json!([]))).await;
+    h.ack(&place).await;
     let end = h.doc(&key).await["end"].clone();
     assert!(end["cleared"].is_object(), "{end}");
-
-    // No bridge serves the seat, so nothing would end the note: a drop does.
-    let left = json!({"note":"left","seat":seat("away"),"closes":true});
-    let read = bridge.doc_create(&note_doc("left"), left).await.unwrap().0;
-    done(&h, "r3", override_of("drop", at("left", read))).await;
     running.stop().await.unwrap();
     h.check();
 }

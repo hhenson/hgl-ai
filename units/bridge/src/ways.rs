@@ -212,6 +212,22 @@ impl Found {
     }
 }
 
+/// Why a closure whose close has begun is not dropped: the seat's waits are over by
+/// it, and its topic may be. That holds while no bridge serves the seat too, as the
+/// next one goes on with the close.
+fn closes(found: &Found) -> Option<String> {
+    let doc = found.read()?;
+    if !topics::close_begun(&doc.value) || doc.value.get("end").is_some() {
+        return None;
+    }
+    let (id, at) = (&found.id, doc.revision.0);
+    Some(format!(
+        "the close of its task has begun with {id}, so it is not dropped any more. The \
+         bridge that serves its seat, now or next, ends it: \
+         `hgl-ai bridge override deliver {id} --at {at}` takes it past a hold or a login"
+    ))
+}
+
 pub(super) struct Ways {
     bus: Bus,
     tree: Box<dyn Adaptor>,
@@ -283,7 +299,7 @@ impl Ways {
                 return self.written(req, ov, &found).await;
             }
             if ov.way == DROP
-                && let Some(why) = self.closes(&found).await?
+                && let Some(why) = closes(&found)
             {
                 return refused(why);
             }
@@ -320,36 +336,6 @@ impl Ways {
             Err(HubError::Conflict { .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
-    }
-
-    /// Whether a bridge has the seat, or for a topic its control seat.
-    async fn served(&self, seat: &Seat) -> Result<bool> {
-        let doc = match seat {
-            Seat::Topic { name, .. } => seat::document(name),
-            _ => seat::document(&seat::key(seat)?),
-        };
-        let doc = self.bus.hub.doc_get(&doc).await?;
-        Ok(doc.is_some_and(|d| bindings::holder(&d.value).is_some()))
-    }
-
-    /// Why a closure whose close has begun is not dropped: the seat's waits are over
-    /// by it. One that no bridge would take further still goes.
-    async fn closes(&self, found: &Found) -> Result<Option<String>> {
-        let Some(doc) = found.read() else {
-            return Ok(None);
-        };
-        if !topics::close_begun(&doc.value) || doc.value.get("end").is_some() {
-            return Ok(None);
-        }
-        let seat: Seat = serde_json::from_value(doc.value["seat"].clone())?;
-        if !self.served(&seat).await? {
-            return Ok(None);
-        }
-        let (id, at) = (&found.id, doc.revision.0);
-        Ok(Some(format!(
-            "the close of its task has begun with {id}, so it is not dropped any more: \
-             `hgl-ai bridge override deliver {id} --at {at}` takes it past a hold or a login"
-        )))
     }
 
     /// Why the note is not as the operator read it, or waits no longer.
@@ -412,7 +398,12 @@ impl Ways {
         }
         let seat = found.seat()?;
         let to: Seat = serde_json::from_value(seat.clone())?;
-        if !self.served(&to).await? {
+        let served = match &to {
+            Seat::Topic { name, .. } => seat::document(name),
+            _ => seat::document(&seat::key(&to)?),
+        };
+        let served = self.bus.hub.doc_get(&served).await?;
+        if served.is_none_or(|d| bindings::holder(&d.value).is_none()) {
             return Ok(Err(match to {
                 Seat::Worker { .. } => format!(
                     "{} has no binding in force, so no bridge starts its turn: \
