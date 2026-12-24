@@ -17,7 +17,10 @@ pub(super) enum Taken {
 /// The topic that a note opens or continues. None: it names no task.
 pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     let topic = match msg.env.recipient() {
-        Some(topic @ Seat::Topic { .. }) => topic,
+        // One of another seat's topics came here by a move, for its task.
+        Some(Seat::Topic { name, repo, issue }) if name == seat => {
+            Seat::Topic { name, repo, issue }
+        }
         _ => {
             let task = dispatch::task(msg);
             let (Some(repo), Some(issue)) = (task["repo"].as_str(), task["issue"].as_u64()) else {
@@ -304,6 +307,7 @@ impl SeatRt {
         let delivery = &self.pending[i];
         let msg = delivery.message.as_ref().unwrap().clone();
         let delivered = delivery.delivered;
+        let passes = self.known.delivers(&msg);
         ensure!(
             matches!(&topic, Seat::Topic { name, .. } if *name == self.cfg.name),
             "another seat's topic"
@@ -327,7 +331,9 @@ impl SeatRt {
             if !self.answered(bus, &msg).await? {
                 return Ok(Taken::Waits);
             }
-            bound::drop_note(bus, name, at, &msg).await?;
+            if !bound::drop_note(bus, name, at, &msg).await? {
+                return Ok(Taken::Waits);
+            }
             self.pending[i].ack().await?;
             self.pending.remove(i);
             return Ok(Taken::Over);
@@ -391,6 +397,8 @@ impl SeatRt {
             Ok(cfg) => cfg,
             Err(error) => {
                 tracing::warn!("{name} starts no turn: {error:#}");
+                self.known
+                    .because(&msg.env.id, format!("{name} starts no turn: {error:#}"));
                 return Ok(Taken::Waits);
             }
         };
@@ -401,8 +409,7 @@ impl SeatRt {
         let barred = state.barred(&cfg, &task, bus.hub.clock().now()).is_some();
         // A reply to the seat's own older ask passes the topic's waits, which
         // stay.
-        if state.holding(&cfg, &task).is_some()
-            || barred
+        if (!passes && (barred || state.holding(&cfg, &task).is_some()))
             || (dispatch::waits(&bus.senders, &value, &msg)
                 && !dispatch::replies_to(&bus.senders, &own, &msg))
             || dispatch::publishing(&bus.senders, &value, &journal, &msg)
@@ -436,6 +443,7 @@ impl SeatRt {
         };
         let Some(mut job) = order.job(bus).await? else {
             tracing::warn!("{name} waits for the inputs of its turn");
+            self.known.because(&msg.env.id, work::no_inputs(name)?);
             return Ok(Taken::Waits);
         };
         // A closure ends the seat's own asks before the admission, and a

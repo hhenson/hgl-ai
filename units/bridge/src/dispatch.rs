@@ -513,6 +513,7 @@ impl SeatRt {
             replays: requests::Replays::new(),
             owed,
             pending: VecDeque::new(),
+            known: Default::default(),
             running: None,
             retiring: false,
         };
@@ -528,8 +529,29 @@ impl SeatRt {
         for d in &self.pending {
             d.in_progress().await?;
         }
-        if let Some(d) = self.running.as_ref().and_then(|r| r.delivery.as_ref()) {
+        let running = self.running.as_ref().and_then(|r| r.delivery.as_ref());
+        if let Some(d) = running {
             d.in_progress().await?;
+        }
+        drop(doc);
+        let name = &self.cfg.name;
+        let look = self
+            .known
+            .look(bus, name, &mut self.pending, running.into_iter());
+        let gone = look.await?;
+        // A note that was moved ends the wait that it answers here too.
+        let away = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        let away: Vec<_> = away.filter(|m| self.known.away(m)).cloned().collect();
+        for msg in away {
+            self.answered(bus, &msg).await?;
+        }
+        for d in gone {
+            let msg = d.message.as_ref().ok().context("no message")?;
+            if self.known.away(msg) && !self.answered(bus, &msg.clone()).await? {
+                held::queue(&mut self.pending, d);
+            } else {
+                d.ack().await?;
+            }
         }
         Ok(())
     }
@@ -548,21 +570,33 @@ impl SeatRt {
         if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
-        let to = msg.env.recipient().map_or(self.cfg.seat(), |to| json!(to));
+        match passed::arrived(bus, &self.cfg.name, &self.known, d).await? {
+            Some((d, moved)) => self.take_in(bus, d, moved).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Queue a note for this seat, or settle it by what its document says.
+    /// `moved`: the place of the note that brought it from another seat.
+    async fn take_in(&mut self, bus: &Bus, d: Delivery, moved: Option<kit::Place>) -> Result<()> {
+        let msg = d.message.as_ref().ok().context("no message")?;
+        let to = ways::addressee(&self.cfg.name, msg)?;
         // Redelivery replaces the handle, even while the command is out.
-        if let Some(run) = &mut self.running
-            && run
-                .delivery
-                .as_ref()
-                .is_some_and(|r| r.place() == d.place())
-        {
-            run.delivery = Some(d);
-        } else if let Some(p) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
-            *p = d;
+        let running = self.running.as_mut().and_then(|r| r.delivery.as_mut());
+        let held = running.into_iter().chain(&mut self.pending);
+        if let Some(held) = held.into_iter().find(|p| p.place() == d.place()) {
+            self.known.again(held, d, moved).await?;
         } else {
-            if let Some(existing) = bus.hub.doc_get(&note_key(&msg.env.id)).await? {
-                bus.check("doc.bridge.note.v1", &existing.value)?;
-                ensure!(existing.value["note"] == msg.env.id, "wrong note");
+            let existing = bus.hub.doc_get(&note_key(&msg.env.id)).await?;
+            let id = msg.env.id.clone();
+            self.known.read(bus, &self.cfg.name, &id, existing.as_ref());
+            self.known.came(&d, moved);
+            // Its end is read only where its document can be.
+            if let Some(existing) = existing {
+                if !passed::readable(bus, &id, &existing.value) {
+                    held::queue(&mut self.pending, d);
+                    return Ok(());
+                }
                 if let Some(end) = existing.value.get("end") {
                     let topic = topics::name(&self.cfg.name, msg)?;
                     // A drop at a topic's clearing is stated before the note goes.
@@ -572,18 +606,18 @@ impl SeatRt {
                     }
                     // A restart after a topic took the note: the seat's own
                     // asks that it answers are settled before it goes.
-                    if topic.is_some() && !self.answered(bus, msg).await? {
+                    if (topic.is_some() || self.known.away(msg)) && !self.answered(bus, msg).await?
+                    {
                         held::queue(&mut self.pending, d);
                         return Ok(());
                     }
                     return Ok(d.ack().await?);
                 }
-                if existing.value["seat"] != to {
+                if self.known.away(msg) {
                     held::queue(&mut self.pending, d);
                     return Ok(());
                 }
             }
-            let to: Seat = serde_json::from_value(to)?;
             completion::taken(bus, &seat::key(&to)?, msg).await?;
             held::queue(&mut self.pending, d);
         }
@@ -676,9 +710,12 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             let topic = topics::name(&self.cfg.name, msg)?;
+            let passes = self.known.delivers(msg);
             if self.owed.holds(msg, bus.hub.clock().now())
-                || state.holding(&self.cfg, &task(msg)).is_some()
-                || (topic.is_none()
+                || self.known.stays(msg)
+                || (!passes && state.holding(&self.cfg, &task(msg)).is_some())
+                || (!passes
+                    && topic.is_none()
                     && state
                         .barred(&self.cfg, &task(msg), bus.hub.clock().now())
                         .is_some())
@@ -706,14 +743,16 @@ impl SeatRt {
             let key = note_key(&msg.env.id);
             let old = bus.hub.doc_get(&key).await?;
             if let Some(old) = &old {
-                bus.check("doc.bridge.note.v1", &old.value)?;
-                ensure!(old.value["note"] == msg.env.id, "wrong note");
+                if !passed::readable(bus, &msg.env.id, &old.value) {
+                    i += 1;
+                    continue;
+                }
                 if old.value.get("end").is_some() {
                     d.ack().await?;
                     self.pending.remove(i);
                     continue;
                 }
-                if old.value["seat"] != self.cfg.seat() {
+                if !ways::ours(&self.cfg.name, &old.value["seat"]) {
                     i += 1;
                     continue;
                 }
@@ -759,6 +798,7 @@ impl SeatRt {
         }
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
+        ways::settle(&mut note, "done");
         // A rule or the reply's work changed during admission. Process it in
         // watch order.
         let changed = !current(bus, state.revision).await?
@@ -777,7 +817,7 @@ impl SeatRt {
             Err(kit::HubError::Conflict { .. }) => {
                 doc.save(bus, before).await?;
                 drop(doc);
-                return self.on_delivery(bus, d).await;
+                return self.take_in(bus, d, None).await;
             }
             // An unknown outcome must be resolved by recovery, never by
             // guessing that the note write failed.
@@ -846,6 +886,7 @@ mod tests {
             logins: Default::default(),
             file: None,
             played: None,
+            played_tree: None,
         };
         let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
         let old = p.connect("bridge.first");

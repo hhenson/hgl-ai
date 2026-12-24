@@ -323,7 +323,7 @@ impl Order<'_> {
                 start["notes"] =
                     json!([{"id":msg.env.id,"seq":msg.place.seq,"kind":kind,"from":from}]);
                 turn["notes"] = json!([msg.env.id]);
-                let to = msg.env.recipient().context("no recipient")?;
+                let to = ways::addressee(&cfg.name, msg)?;
                 turn["notice"] = completion::notice(&json!(to), msg);
             }
             request["notes"] =
@@ -381,6 +381,17 @@ impl Order<'_> {
         turn["start"] = start;
         Ok(Some(Job { id, turn, request }))
     }
+}
+
+/// What a person can do where [`Order::job`] has no inputs.
+pub(super) fn no_inputs(name: &str) -> Result<String> {
+    let task = seat::task(&seat::parts(name)?);
+    let (repo, issue) = (&task["repo"], &task["issue"]);
+    let repo = repo.as_str().context("no task")?;
+    Ok(format!(
+        "{name} waits for the text of {repo}#{issue} or its handoff: \
+         `hgl-ai state override rebuild` folds the task's thread again"
+    ))
 }
 
 pub(super) enum Begun {
@@ -443,21 +454,24 @@ pub(super) async fn begin(
             return Ok(Begun::Not);
         }
         let key = dispatch::note_key(&msg.env.id);
-        let to = json!(msg.env.recipient());
+        let name = seat::name_of(&doc.name);
+        let to = json!(ways::addressee(name, msg)?);
         let old = bus.hub.doc_get(&key).await?;
         let mut value = json!({"seat":to,"note":msg.env.id,"seq":msg.place.seq});
         if let Some(old) = &old {
-            bus.check("doc.bridge.note.v1", &old.value)?;
-            ensure!(old.value["note"] == msg.env.id, "wrong note");
+            if !passed::readable(bus, &msg.env.id, &old.value) {
+                return Ok(Begun::Not);
+            }
             if old.value.get("end").is_some() {
                 return Ok(Begun::Over);
             }
-            if old.value["seat"] != to {
+            if !ways::ours(name, &old.value["seat"]) {
                 return Ok(Begun::Not);
             }
             value = old.value.clone();
         }
         value["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
+        ways::settle(&mut value, "done");
         note = Some((key, value, old.map(|d| d.revision)));
         let Some(reply) = replies::admit(bus, (&doc.name, &doc.value), parent, msg).await? else {
             return Ok(Begun::Not);

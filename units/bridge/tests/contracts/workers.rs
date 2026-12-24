@@ -17,6 +17,8 @@ mod settling;
 #[cfg(feature = "integration")]
 #[path = "unreported.rs"]
 mod unreported;
+#[path = "ways.rs"]
+mod ways;
 
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";

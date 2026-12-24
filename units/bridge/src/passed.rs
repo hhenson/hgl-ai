@@ -1,0 +1,315 @@
+//! What an override did to a note that waits here ([`ways`]), as the loop of its
+//! seat sees it: a `deliver` lets one note past a hold or a spent login, a
+//! `drop` or a `move` ends its wait here, and a `moved` note brings the first
+//! note of another seat. Each note's document says so. It is read as the note
+//! comes and again at each beat, so a way needs no word to the seat's bridge.
+use super::*;
+use kit::Check;
+use std::collections::BTreeSet;
+
+/// What the documents of a seat's waiting notes last said, by the notes' ids.
+#[derive(Default)]
+pub(super) struct Known {
+    at: BTreeMap<String, u64>,
+    delivers: BTreeSet<String>,
+    /// Moved to another seat, which has not started its turn yet.
+    away: BTreeSet<String>,
+    unread: BTreeSet<String>,
+    /// The place of the `moved` note that brought each note that came by one.
+    moved: BTreeMap<String, kit::Place>,
+    /// Why a note's last try started no turn, where nobody else says so.
+    why: BTreeMap<String, String>,
+}
+
+/// Whether a note's document is of the note `id` and by its contract.
+pub(super) fn readable(bus: &Bus, id: &str, value: &Value) -> bool {
+    bus.check("doc.bridge.note.v1", value).is_ok() && value["note"] == id
+}
+
+impl Known {
+    pub fn read(&mut self, bus: &Bus, name: &str, id: &str, doc: Option<&Doc>) {
+        self.at.remove(id);
+        self.delivers.remove(id);
+        self.away.remove(id);
+        self.unread.remove(id);
+        let Some(doc) = doc else {
+            return;
+        };
+        self.at.insert(id.into(), doc.revision.0);
+        if !readable(bus, id, &doc.value) {
+            self.unread.insert(id.into());
+        } else if !ways::ours(name, &doc.value["seat"]) {
+            self.away.insert(id.into());
+        } else if ways::delivers(&doc.value) {
+            self.delivers.insert(id.into());
+        }
+    }
+
+    pub fn delivers(&self, msg: &Message) -> bool {
+        self.delivers.contains(&msg.env.id)
+    }
+
+    /// No turn of this seat can take it now, whatever holds there are.
+    pub fn stays(&self, msg: &Message) -> bool {
+        self.away.contains(&msg.env.id) || self.unread.contains(&msg.env.id)
+    }
+
+    pub fn away(&self, msg: &Message) -> bool {
+        self.away.contains(&msg.env.id)
+    }
+
+    pub fn because(&mut self, id: &str, why: String) {
+        self.why.insert(id.into(), why);
+    }
+
+    /// Forget what is not in `ids`, the notes that are held here.
+    fn keep(&mut self, ids: &BTreeSet<String>) {
+        self.at.retain(|id, _| ids.contains(id));
+        self.why.retain(|id, _| ids.contains(id));
+        self.moved.retain(|id, _| ids.contains(id));
+        for set in [&mut self.delivers, &mut self.away, &mut self.unread] {
+            set.retain(|id| ids.contains(id));
+        }
+    }
+}
+
+fn id_of(d: &Delivery) -> Option<&str> {
+    d.message.as_ref().ok().map(|m| m.env.id.as_str())
+}
+
+/// A delivery for `name`, with the place of its `moved` note where it came by
+/// one: the first note itself then stands in it, as the hub holds it, and the
+/// `moved` note is what is acknowledged. None: it is settled.
+pub(super) async fn arrived(
+    bus: &Bus,
+    name: &str,
+    known: &Known,
+    d: Delivery,
+) -> Result<Option<(Delivery, Option<kit::Place>)>> {
+    let Some(msg) = d
+        .message
+        .as_ref()
+        .ok()
+        .filter(|m| m.env.kind == ways::MOVED)
+    else {
+        return Ok(Some((d, None)));
+    };
+    let Some(first) = msg.env.about.as_ref().and_then(|a| a.note.clone()) else {
+        d.term().await?;
+        return Ok(None);
+    };
+    let place = d.place().clone();
+    if known.moved.get(&first) != Some(&place) {
+        // The document alone says whose the note is: a later move, a drop or a
+        // turn leaves this one nothing to do.
+        let doc = bus.hub.doc_get(&dispatch::note_key(&first)).await?;
+        let waits = doc.is_some_and(|doc| {
+            readable(bus, &first, &doc.value)
+                && doc.value.get("end").is_none()
+                && ways::ours(name, &doc.value["seat"])
+        });
+        if !waits {
+            d.ack().await?;
+            return Ok(None);
+        }
+    }
+    let found = bus.hub.fetch(&first).await?;
+    let Some(note) = found.filter(|m| m.env.kind.starts_with("note.")) else {
+        tracing::warn!(
+            "{first}, moved to {name}, is gone from the hub: \
+             `hgl-ai bridge override drop {first}` gives it up"
+        );
+        d.term().await?;
+        return Ok(None);
+    };
+    let (subject, delivered) = (d.subject.clone(), d.delivered);
+    let d = Delivery::new(subject, Ok(note), delivered, d.into_acker());
+    Ok(Some((d, Some(place))))
+}
+
+impl Known {
+    /// Note how a delivery that is new here came.
+    pub fn came(&mut self, d: &Delivery, moved: Option<kit::Place>) {
+        if let (Some(id), Some(place)) = (id_of(d), moved) {
+            self.moved.insert(id.into(), place);
+        }
+    }
+
+    /// The note of `held` came again: by its own redelivery, which replaces the
+    /// handle, or by another way, as a note that was moved away and back. One
+    /// message on the hub is enough to keep it, so the other is settled: two
+    /// that replaced each other would come again for ever.
+    pub async fn again(
+        &mut self,
+        held: &mut Delivery,
+        d: Delivery,
+        moved: Option<kit::Place>,
+    ) -> Result<()> {
+        let id = id_of(held).context("no note")?.to_owned();
+        let was = self.moved.get(&id).cloned();
+        if was == moved {
+            *held = d;
+        } else if was.is_none() {
+            d.ack().await?;
+        } else {
+            let old = std::mem::replace(held, d);
+            match moved {
+                Some(place) => self.moved.insert(id, place),
+                None => self.moved.remove(&id),
+            };
+            old.ack().await?;
+        }
+        Ok(())
+    }
+
+    /// Read the documents of the notes that wait again. The ones that were dropped,
+    /// or that another seat has a turn for, wait here no longer: they are taken out
+    /// of `pending` for the caller to settle. `held` are the other notes that the
+    /// seat has.
+    pub async fn look(
+        &mut self,
+        bus: &Bus,
+        name: &str,
+        pending: &mut VecDeque<Delivery>,
+        held: impl Iterator<Item = &Delivery>,
+    ) -> Result<Vec<Delivery>> {
+        let mut gone = Vec::new();
+        let mut ids: BTreeSet<_> = held.filter_map(id_of).map(str::to_owned).collect();
+        let mut i = 0;
+        while let Some(d) = pending.get(i) {
+            let Some(id) = id_of(d).map(str::to_owned) else {
+                i += 1;
+                continue;
+            };
+            let doc = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
+            self.read(bus, name, &id, doc.as_ref());
+            // The end of a turn here, or at a clearing, has its own path.
+            let over = doc.is_some_and(|doc| {
+                doc.value.get("end").is_some_and(|end| {
+                    self.away.contains(&id)
+                        || (end["kind"] == "drop" && end.get("cleared").is_none())
+                })
+            });
+            if over {
+                ids.insert(id);
+                gone.extend(pending.remove(i));
+            } else {
+                ids.insert(id);
+                i += 1;
+            }
+        }
+        self.keep(&ids);
+        Ok(gone)
+    }
+
+    /// The bridge answered stopped: no `deliver` starts a turn in this boot.
+    pub async fn refuse(&mut self, bus: &Bus) -> Result<()> {
+        while let Some(id) = self.delivers.first().cloned() {
+            let key = dispatch::note_key(&id);
+            while let Some(doc) = bus.hub.doc_get(&key).await?
+                && ways::delivers(&doc.value)
+            {
+                let mut next = doc.value;
+                ways::settle(&mut next, "refused");
+                match bus.put(&key, next, Some(doc.revision)).await {
+                    Err(kit::HubError::Conflict { .. }) => continue,
+                    other => {
+                        self.at.insert(id.clone(), other?.0);
+                    }
+                }
+            }
+            self.delivers.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// The notes that wait for a cause that needs somebody, each with its
+    /// revision as an override takes it. `held` says why a note of a task waits.
+    pub fn list(
+        &self,
+        name: &str,
+        pending: &VecDeque<Delivery>,
+        held: impl Fn(&Message) -> Option<String>,
+    ) -> Vec<String> {
+        let mut rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for msg in pending.iter().filter_map(|d| d.message.as_ref().ok()) {
+            let id = &msg.env.id;
+            if self.away.contains(id) {
+                continue;
+            }
+            let why = if self.unread.contains(id) {
+                Some("its document cannot be read, and only a drop gets past it".into())
+            } else {
+                held(msg).or_else(|| self.why.get(id).cloned())
+            };
+            if let Some(why) = why {
+                let at = self.at.get(id).map_or("none".into(), u64::to_string);
+                rows.entry(why).or_default().push(format!("{id} --at {at}"));
+            }
+        }
+        let row = |(why, notes): (String, Vec<_>)| format!("{name}: {why}: {}", notes.join(", "));
+        rows.into_iter().map(row).collect()
+    }
+}
+
+/// Why no turn of the seat may start for a note of `task`, for a person.
+pub(super) fn held_back(
+    state: &RunState,
+    cfg: &SeatConfig,
+    task: &Value,
+    now: Time,
+) -> Option<String> {
+    if state.stopped {
+        return Some("stopped until its host restarts".into());
+    }
+    if state.invalid {
+        return Some("the rules could not be read".into());
+    }
+    if let Some(hold) = state.holding(cfg, task) {
+        return Some(format!("held by hold {} ({})", hold.id, hold.reason));
+    }
+    match state.barred(cfg, task, now)? {
+        accounts::Bar::Unread => None,
+        accounts::Bar::Spent(why) | accounts::Bar::Not(why) => Some(why),
+    }
+}
+
+/// For health: the notes that are kept back here, as last looked at.
+#[derive(Clone, Default)]
+pub(super) struct Waiting(Arc<Mutex<Vec<String>>>);
+
+impl Waiting {
+    pub fn set(&self, rows: Vec<String>) {
+        *self.0.lock().unwrap() = rows;
+    }
+
+    pub fn check(&self) -> Check {
+        let rows = self.0.lock().unwrap();
+        if rows.is_empty() {
+            return Check::ok("notes", "none is kept back");
+        }
+        Check::warn(
+            "notes",
+            rows.join("; "),
+            "end the cause, or take one note past it: `hgl-ai bridge override \
+             deliver|move|drop NOTE --at REVISION --reason REASON`",
+        )
+    }
+}
+
+impl Bridge {
+    /// Look at the notes that are kept back, for health.
+    pub(super) fn list_waiting(&self) {
+        let (state, now) = (&self.state, self.bus.hub.clock().now());
+        let mut rows = Vec::new();
+        for (name, seat) in &self.seats {
+            rows.extend(seat.known.list(name, &seat.pending, |msg| {
+                held_back(state, &seat.cfg, &dispatch::task(msg), now)
+            }));
+        }
+        for bound in self.bound.values() {
+            rows.extend(bound.list_waiting(state, now));
+        }
+        self.waiting.set(rows);
+    }
+}
