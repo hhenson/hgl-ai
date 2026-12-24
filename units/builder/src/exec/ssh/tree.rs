@@ -90,10 +90,9 @@ impl ShellExecutor {
             ));
         }
         let mut command = format!(
-            "{grants}exec {} {}B --profile {} --time {}s --kill-after 5s --writable {} --writable {}",
+            "{grants}exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
             q(&self.cap),
             step.mem_bytes,
-            crate::exec::launch::Profile::Build.name(),
             step.time.as_secs().max(1),
             q(&ws.build),
             q(step.scratch.as_deref().unwrap_or(&ws.tmp))

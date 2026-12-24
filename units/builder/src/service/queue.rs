@@ -10,6 +10,7 @@ use tokio::sync::{SemaphorePermit, watch};
 enum For {
     Slot,
     Tree,
+    Inputs,
     Resume,
 }
 
@@ -190,6 +191,31 @@ impl Worker {
                     Some("handover" | "retired") => return Ok(None),
                     _ => bail!("unknown builder state"),
                 }
+            }
+            // A producer needs the checkout and a slot too, so wait without them.
+            if row.doc.value["unit"] == "release"
+                && let Some(input) = self.replaced_input(h, &row.doc.value).await?
+            {
+                let mut updates = h.doc_watch(&key(&input)).await?;
+                let ended = async {
+                    loop {
+                        tokio::select! {
+                            () = stop.notified() => return Ok(()),
+                            row = updates.next() => {
+                                if !pending(&row.context("build stream ended")??.value) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                };
+                let why = format!(
+                    "waits for build {input}, which replaces one of its inputs: \
+                     `hgl-ai build list` shows it"
+                );
+                self.wait_for(h, &mut row, &mut place, (For::Inputs, why), ended)
+                    .await?;
+                continue;
             }
             // All the units of a landing use the same main tree. Wait
             // for it outside the execution slots.

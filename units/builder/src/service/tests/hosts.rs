@@ -1551,6 +1551,45 @@ mod execution {
         site.worker.drained().await;
     }
 
+    /// hgl-ai#3563: the producer needs the main checkout and a slot, so the release has none.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_waits_for_the_build_that_replaces_its_input() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        let (h, worker) = (site.h.as_ref(), &site.worker);
+        let mut old = unstamped(FIRST, "demo");
+        old["replaced"] = json!({"by":SECOND});
+        let next = worker.initial(h, SECOND, old["asked"].clone());
+        let release = unstamped(THIRD, "release")["asked"].clone();
+        for r in [old, next, worker.initial(h, THIRD, release)] {
+            let name = key(r["id"].as_str().unwrap());
+            h.doc_create(&name, r).await.unwrap();
+        }
+        let mut d = get(h, THIRD).await.unwrap();
+        let cancel = Cancel::default();
+        let free = worker.slots.available_permits();
+        let producer = async {
+            let mut rows = h.doc_watch(&key(THIRD)).await.unwrap();
+            loop {
+                let row = rows.next().await.unwrap().unwrap().value;
+                if let Some(why) = row["reason"].as_str() {
+                    assert!(why.contains(SECOND), "{why}");
+                    break;
+                }
+            }
+            assert_eq!(worker.main_tree.available_permits(), 1);
+            assert_eq!(worker.slots.available_permits(), free);
+            let mut next = get(h, SECOND).await.unwrap();
+            next.value["status"] = "pass".into();
+            h.doc_update(&next.name, next.value, next.revision)
+                .await
+                .unwrap();
+        };
+        let (claimed, ()) = tokio::join!(worker.claim(h, &mut d, &cancel), producer);
+        assert!(claimed.unwrap().is_some());
+        assert_eq!(d.value["status"], "running");
+    }
+
     /// hgl-ai#3563: the ID of a replacement is not reserved until its build is submitted.
     #[tokio::test]
     async fn a_replacement_whose_id_another_host_took_gets_another_one() {
@@ -1594,12 +1633,31 @@ mod execution {
         }
         assert_eq!(repaired[0], repaired[1]);
 
-        // The ID of a `fresh` follows from its request, so it stays.
+        // The replacement of a `fresh` too. The same `fresh` again then gets that build.
+        let ask = landed(&"a".repeat(40));
         let mut fresh = conflict;
-        fresh["replaced"]["override"] = "fresh".into();
+        fresh["replaced"]["override"] = ask.env.id.clone().into();
+        fresh["replacement"]["replaces"] = FIRST.into();
         owner::replace(h, &key(FIRST), fresh).await.unwrap();
         site.worker.reconcile_runs(site.h.clone()).await.unwrap();
-        assert_eq!(get(h, FIRST).await.unwrap().value["replaced"]["by"], taken);
+        let by = submitted().await;
+        let row = get(h, FIRST).await.unwrap();
+        assert_eq!(row.value["replaced"]["override"], ask.env.id.as_str());
+        let again = site
+            .worker
+            .again(site.h.clone(), &ask, &row.value, "fresh")
+            .await;
+        assert_eq!(again.unwrap().value.unwrap()["id"], by.as_str());
+
+        // An older record does not have the replacement itself.
+        let mut bare = row.value;
+        bare.as_object_mut().unwrap().remove("replacement");
+        owner::replace(h, &key(FIRST), bare).await.unwrap();
+        let mut later = Later::default();
+        let row = get(h, FIRST).await.unwrap();
+        let settled = site.worker.reconcile_run(&site.h, row, &mut later).await;
+        settled.unwrap();
+        assert!(later.replacements.is_empty());
         site.worker.quiesce();
         site.worker.drained().await;
     }

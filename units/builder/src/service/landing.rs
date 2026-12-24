@@ -109,6 +109,42 @@ impl Worker {
         Ok(false)
     }
 
+    /// A pending build of this host that replaces an input of the release `r`. The input
+    /// itself counts for nothing any more, so the release could not be packed yet.
+    pub(super) async fn replaced_input(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        let rows = records(h).await?;
+        let platform = format!("{}-{}", field(r, "platform")?, field(r, "arch")?);
+        let mut packages = None;
+        for old in rows.iter().filter(|v| v["host"] == r["host"]) {
+            let mut seen = BTreeSet::new();
+            let mut last = old;
+            while let Some(by) = last["replaced"]["by"].as_str()
+                && seen.insert(by)
+                && let Some(next) = rows.iter().find(|v| v["id"] == by)
+            {
+                last = next;
+            }
+            if seen.is_empty() || !pending(last) {
+                continue;
+            }
+            if packages.is_none() {
+                packages = Some(
+                    match self.placement_data(h, asked_body(&r["asked"])).await {
+                        Ok(data) => data.packages,
+                        Err(error) if is_away(&error) => return Err(error),
+                        // The checkout tells what is wrong with it.
+                        Err(_) => Value::Null,
+                    },
+                );
+            }
+            let packages = packages.as_ref().unwrap();
+            if self.can_supply(h, r, packages, &platform, old).await? {
+                return Ok(Some(field(last, "id")?.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn place_artifact(
         &self,
         h: Bus,

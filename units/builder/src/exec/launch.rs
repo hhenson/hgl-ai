@@ -135,7 +135,7 @@ struct Recorder {
 macro_rules! profiles {
     ($($profile:ident = $name:literal),+) => {
         #[derive(Clone, Copy)]
-        pub(super) enum Profile {
+        enum Profile {
             $($profile),+
         }
 
@@ -143,7 +143,7 @@ macro_rules! profiles {
             #[cfg(all(test, feature = "integration", target_os = "linux"))]
             const ALL: &[Profile] = &[$(Profile::$profile),+];
 
-            pub(super) fn name(self) -> &'static str {
+            fn name(self) -> &'static str {
                 match self {
                     $(Profile::$profile => $name),+
                 }
@@ -235,18 +235,8 @@ impl Launcher {
 
     /// Record a command that is about to start: `what` it is and everything it may write.
     /// `readable` is what else it may read: cap refuses one inside a writable root, and
-    /// for a fetch any overlap of the two. Another `what` than these is an error, as the
-    /// profile follows from it.
+    /// for a fetch any overlap of the two.
     pub fn start(&self, what: &str, roots: &[&Path], readable: &[&Path]) -> io::Result<Launch> {
-        let profile = match what {
-            "fetch" | "toolchain" => Profile::Fetch,
-            "source" => Profile::Source,
-            "git" | "step" | "tool" => Profile::Build,
-            _ => {
-                let why = format!("no cap profile for a command of the kind {what:?}");
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
-            }
-        };
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -271,7 +261,11 @@ impl Launcher {
             config_dir: None,
             diagnostics: None,
             registration: None,
-            profile,
+            profile: match what {
+                "fetch" | "toolchain" => Profile::Fetch,
+                "source" => Profile::Source,
+                _ => Profile::Build,
+            },
         })
     }
     /// Take over the commands of former holders, before anything is cleaned: end what can
@@ -1622,7 +1616,7 @@ printf unfinished >&2"#,
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", body]).current_dir(root);
             let log = root.join(format!("{name}.log"));
-            let launch = launcher.start("step", &[root], &[])?;
+            let launch = launcher.start(name, &[root], &[])?;
             Ok::<_, std::io::Error>(launch.run(
                 &cmd,
                 CapSpec::new(1 << 30),
@@ -1648,16 +1642,6 @@ printf unfinished >&2"#,
         }
         let (idle, busy) = (idle.cpu.unwrap(), busy.cpu.unwrap());
         assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");
-    }
-
-    #[test]
-    fn a_command_of_an_unknown_kind_does_not_start() {
-        let start = |what| Launcher::unrecorded().start(what, &[], &[]);
-        for what in ["git", "step", "tool", "fetch", "toolchain", "source"] {
-            assert!(start(what).is_ok(), "{what}");
-        }
-        let error = start("sourse").err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -1010,10 +1010,11 @@ impl Worker {
         let id = id.to_owned();
         if let Some(next) = d.value["replaced"]["by"].as_str() {
             let r = &d.value["replacement"];
-            // The builder chose this ID itself, and another build can have taken it since.
-            let own = d.value["replaced"]["override"].is_null();
             let saved = h.doc_get(&key(next)).await?;
-            if saved.is_none_or(|s| own && !same_build(&s.value, r, &self.lane.cfg.host)) {
+            // Another build can have taken the ID since. A record need not have the
+            // replacement itself, and then nothing says whose build this is.
+            if saved.is_none_or(|s| r.is_object() && !same_build(&s.value, r, &self.lane.cfg.host))
+            {
                 later.replacements.push((id.clone(), r.clone()));
             }
         }
@@ -1067,13 +1068,13 @@ impl Worker {
     }
     /// Submit the replacement `r` that the record of `old` has saved. Its ID is not
     /// reserved: where another build has it, the record gets another one first.
-    async fn submit_replacement(&self, h: &Bus, old: &str, mut r: Value) -> Result<()> {
+    async fn submit_replacement(&self, h: &Bus, old: &str, mut r: Value) -> Result<Reply> {
         loop {
             match self.submit(h.clone(), r.clone()).await {
                 Err(error) if error.is::<IdTaken>() => {
                     r = self.renumber(h.as_ref(), old, r, error).await?;
                 }
-                result => return result.map(drop),
+                result => return result,
             }
         }
     }
@@ -1088,13 +1089,13 @@ impl Worker {
         let was = r["id"].clone();
         loop {
             let mut d = get(h, old).await?;
-            // A `fresh` makes the ID of its build from its own request.
-            if d.value["replaced"]["by"] != was || !d.value["replaced"]["override"].is_null() {
+            if d.value["replaced"]["by"] != was {
                 return Err(taken);
             }
             let by = free_id(h, old).await?;
             r["id"] = by.clone().into();
-            d.value["replaced"] = json!({"by":by});
+            // It keeps the override: the same `fresh` again finds its build by that.
+            d.value["replaced"]["by"] = by.clone().into();
             d.value["replacement"] = r.clone();
             match h.doc_update(&d.name, d.value, d.revision).await {
                 Ok(_) => {
@@ -1660,7 +1661,12 @@ impl Worker {
         Ok(Reply::value(json!({"data":STANDARD.encode(data)})))
     }
     async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
-        self.again_as(h, m, old, way, next_id(m, way)).await
+        let made = match way {
+            "fresh" => replacement_by(h.as_ref(), m, old).await?,
+            _ => None,
+        };
+        let id = made.unwrap_or_else(|| next_id(m, way));
+        self.again_as(h, m, old, way, id).await
     }
     async fn again_as(
         &self,
@@ -1742,6 +1748,10 @@ impl Worker {
                 field(old, "id")?
             ),
         }
+        if way == "fresh" {
+            let of = field(&r, "replaces")?.to_owned();
+            return self.submit_replacement(&h, &of, r).await;
+        }
         self.submit(h, r).await
     }
     /// After `fresh` of `old`: ask again for each other request whose answer was the result
@@ -1758,7 +1768,7 @@ impl Worker {
         let next = |r: &Value| next_id(m, &format!("fresh-{}", r["id"]));
         // After a redelivery these are there already.
         let mut own: BTreeSet<_> = rows.iter().map(next).collect();
-        own.insert(next_id(m, "fresh"));
+        own.extend(replacement_by(h.as_ref(), m, old).await?);
         rows.retain(|r| {
             r["asked"]["request"].is_object()
                 && r["id"].as_str().is_some_and(|id| !own.contains(id))
