@@ -176,6 +176,17 @@ pub(super) enum Bind {
     Write(Value),
 }
 
+/// Whether the binding that a step wrote is the one that `request` asks for, so
+/// that a bind asked again is done. A request without a `life` asks for any.
+pub(super) fn asked(binding: &Value, request: &Value) -> bool {
+    ["number", "host", "account", "model"]
+        .iter()
+        .all(|key| binding[*key] == request[*key])
+        && request
+            .get("life")
+            .is_none_or(|life| binding["life"] == *life)
+}
+
 /// What `req.bridge.bind` does to the document read. `host` is the host asked.
 /// `admitted`: whether the note of the turn that the document shows has its
 /// end naming that turn. A turn whose note has none never ran.
@@ -213,11 +224,7 @@ pub(super) fn bind(
         .iter()
         .find(|b| b["step"] == request["step"])
     {
-        let same = ["number", "host", "account", "model"]
-            .iter()
-            .all(|key| b[*key] == request[*key])
-            && request.get("life").is_none_or(|life| b["life"] == *life);
-        return if same {
+        return if asked(b, request) {
             Ok(Bind::Done)
         } else {
             refused(format!("this step wrote binding {}", b["number"]))
