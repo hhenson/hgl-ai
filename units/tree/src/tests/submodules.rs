@@ -1,7 +1,7 @@
 //! The removal of v2's trees, whose submodules a build filled (hgl-ai#4597).
 use super::*;
 
-/// A pushed tree of w1 with the submodule `sub`, filled by Git alone.
+/// A pushed tree of w1 with the submodule `lib` at `sub`, filled by Git alone.
 fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
     let config = "[protocol \"file\"]\n\tallow = always\n";
     std::fs::write(e.root.join("gitconfig"), config).unwrap();
@@ -9,7 +9,10 @@ fn filled(e: &Env, issue: u64) -> (PathBuf, PathBuf) {
         remote(&e.git, &e.root, "lib");
         let url = e.root.join("lib.git").display().to_string();
         e.git
-            .run(&e.seed, ["submodule", "add", "--quiet", &url, "sub"])
+            .run(
+                &e.seed,
+                ["submodule", "add", "--quiet", "--name", "lib", &url, "sub"],
+            )
             .unwrap();
         commit(&e.git, &e.seed, "pinned", "pinned", "pins");
         e.git.run(&e.seed, ["push", "origin", "main"]).unwrap();
@@ -48,14 +51,19 @@ fn a_forced_legacy_removal_keeps_work_in_a_submodule() {
     let remove = || e.trees.remove(&seat("w1"), &task(2), false);
     std::fs::write(sub.join("README"), "edit").unwrap();
     let why = remove().unwrap_err().to_string();
-    assert!(why.contains("edit in submodule sub"), "{why}");
+    assert!(why.contains("submodule sub: uncommitted changes"), "{why}");
     e.git.run(&sub, ["checkout", "README"]).unwrap();
+    let pin = e.git.run(&sub, ["rev-parse", "HEAD"]).unwrap();
     commit(&e.git, &sub, "mine", "mine", "mine");
-    assert!(remove().is_err());
+    let why = remove().unwrap_err().to_string();
+    assert!(why.contains("commit in submodule lib"), "{why}");
     assert!(sub.join("mine").is_file() && dir.join(TASK_FILE).is_file());
     e.git
         .run(&sub, ["push", "origin", "HEAD:refs/heads/mine"])
         .unwrap();
+    let why = remove().unwrap_err().to_string();
+    assert!(why.contains("stands at another commit"), "{why}");
+    e.git.run(&sub, ["checkout", pin.trim()]).unwrap();
     remove().unwrap().unwrap();
     assert!(!dir.exists());
 }
@@ -75,7 +83,7 @@ fn a_forced_legacy_removal_finds_an_ignored_checkout() {
     std::fs::write(sub.join("README"), "edit").unwrap();
     let remove = || e.trees.remove(&seat("w1"), &task(3), false);
     let why = remove().unwrap_err().to_string();
-    assert!(why.contains("edit in submodule sub"), "{why}");
+    assert!(why.contains("ignored sub/ is not build output"), "{why}");
     e.git
         .run(&sub, ["update-index", "--assume-unchanged", "README"])
         .unwrap();
@@ -86,11 +94,11 @@ fn a_forced_legacy_removal_finds_an_ignored_checkout() {
     e.git.run(&sub, ["add", "README"]).unwrap();
     std::fs::remove_dir_all(&sub).unwrap();
     let why = remove().unwrap_err().to_string();
-    assert!(why.contains("edit in submodule sub"), "{why}");
+    assert!(why.contains("edit in submodule lib"), "{why}");
 }
 
 /// r31 on #4685, P1: the ignored directory of a dropped submodule, by the state of its
-/// `.git`. What cannot be verified is kept.
+/// `.git`. The parent's status judges it, whatever the submodule was called.
 #[test]
 fn a_forced_legacy_removal_keeps_an_ignored_checkout_that_it_cannot_read() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -150,6 +158,29 @@ fn a_forced_legacy_removal_keeps_an_ignored_checkout_that_it_cannot_read() {
         remove().unwrap().unwrap();
         assert!(!dir.exists(), "{state}");
     }
+}
+
+/// Ruling on #4685: a repository that lost its `HEAD` is not passed over.
+#[test]
+fn a_forced_legacy_removal_keeps_a_broken_repository() {
+    let e = env();
+    let (dir, sub) = filled(&e, 21);
+    let module = git_dir(&sub).unwrap().canonicalize().unwrap();
+    let head = module.join("HEAD");
+    std::fs::remove_dir_all(&sub).unwrap();
+    let text = std::fs::read_to_string(&head).unwrap();
+    std::fs::remove_file(&head).unwrap();
+    // A further `HEAD` in it would look like a repository.
+    for inner in ["logs", "refs/remotes"] {
+        std::fs::remove_dir_all(module.join(inner)).unwrap();
+    }
+    let remove = || e.trees.remove(&seat("w1"), &task(21), false);
+    let why = remove().unwrap_err().to_string();
+    assert!(why.contains("submodule lib/"), "{why}");
+    assert!(dir.join(TASK_FILE).is_file() && head.with_file_name("config").is_file());
+    std::fs::write(&head, text).unwrap();
+    remove().unwrap().unwrap();
+    assert!(!dir.exists());
 }
 
 /// A build's own clones are its output, also in a tree with submodules.

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Component;
 
 const PLACED: &str = "refs/hgl-ai/placed";
-/// Every commit that was `placed`, under its own name: a forge can drop a branch since. Only
-/// such a record is proof. Any other ref here, whatever its name, is a user's.
+/// Every commit that was `placed`, under its own name: a forge can drop a branch since. No
+/// other ref here is a proof, whatever its name.
 const FORGE: &str = "refs/hgl-ai/forge/";
 /// Beside `modules`: the submodule whose first fill has not ended. Nobody had the tree since.
 const FILLING: &str = "hgl-ai-filling.json";
@@ -384,14 +384,14 @@ impl Trees {
             && self.submodule_clean(src, path, None).is_ok()
     }
 
-    /// Whether a submodule's repository has work that its forge lacks. Every ref counts but
-    /// tree's own records and what Git itself took from `origin`. The forge is asked only
-    /// about commits that no record covers.
-    fn unpublished(&self, dir: &Path) -> Result<bool> {
+    /// Whether the submodule's repository `dir` has work that its forge lacks. Every ref
+    /// counts but tree's own records, whatever its name. The forge is asked only about
+    /// commits that no record covers.
+    fn unpublished(&self, src: &Path, dir: &Path) -> Result<bool> {
         let mut commits = std::collections::BTreeSet::new();
         let mut others = Vec::new();
         for r in self.refs(dir, &[])? {
-            if r.recorded() || self.tracked(dir, &r.name)? {
+            if r.recorded() {
                 continue;
             }
             match r.kind.as_str() {
@@ -419,12 +419,41 @@ impl Trees {
         if others.iter().any(|oid| !tips.contains(oid)) {
             return Ok(true);
         }
+        let mut asked = Vec::new();
         for oid in own {
             if !self.is_pushed(dir, &oid, &tips)? {
-                return Ok(true);
+                asked.push(oid);
             }
         }
-        Ok(false)
+        Ok(!asked.is_empty() && !self.served(src, dir, &asked)?)
+    }
+
+    /// Whether the forge of `dir` hands over every one of `commits` by its id: it can have
+    /// one that no branch has now. The question comes from a new, empty repository: in
+    /// `dir` Git can find the commit itself and report success.
+    fn served(&self, src: &Path, dir: &Path, commits: &[String]) -> Result<bool> {
+        let address = self
+            .git
+            .run(dir, ["config", "--get", "remote.origin.url"])?;
+        let task = src.parent().ok_or_else(|| invalid("missing checkout"))?;
+        let tmp = clean::scratch_dir(task)?;
+        let empty = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+        let at = empty.path();
+        let env = [("GIT_DIR", at.as_os_str())];
+        let git = &self.git.git;
+        git.run_env(at, ["init", "--quiet", "--bare", "--template="], &env)?;
+        let fetch = [
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--filter=tree:0",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            address.trim_end_matches('\n'),
+        ];
+        let ids = commits.iter().map(String::as_str);
+        Ok(git.output_env(at, fetch.into_iter().chain(ids), &env)?.ok)
     }
 
     /// The refs of `dir` below `within`, without the names that only stand for another ref.
@@ -470,139 +499,22 @@ impl Trees {
             .collect())
     }
 
-    /// Whether `name` is a tracking ref that Git set from `origin`: by the clone, which logs
-    /// nothing, or by a fetch or push that its log names. Another's branch can leave the
-    /// forge, so its commit alone does not tell. A ref set by hand is a user's.
-    fn tracked(&self, dir: &Path, name: &str) -> Result<bool> {
-        if !name.starts_with("refs/remotes/origin/") {
-            return Ok(false);
-        }
-        let args = ["log", "--walk-reflogs", "-1", "--format=:%gs", name, "--"];
-        let log = self.git.run(dir, args)?;
-        Ok(log.trim_end().strip_prefix(':').is_none_or(from_origin))
-    }
-
-    /// All work in the submodules of `src` that would go with it, also in one that the
-    /// present commit does not have or whose directory is gone.
+    /// The work in the submodules' repositories that would go with `src`, also in one that
+    /// the present commit does not have or whose directory is gone. The files in a checkout
+    /// are for `check_changes` to judge.
     pub(crate) fn submodule_work(&self, src: &Path) -> Result<Vec<String>> {
         let mut work = std::collections::BTreeSet::new();
         self.foreign_files(src, "", &mut work)?;
-        let dirs = self.module_dirs(src)?;
-        for (label, dir) in &dirs {
-            if self.retained(dir).map_err(|e| named(label, e))? {
+        for (label, dir) in self.module_dirs(src)? {
+            if self.retained(&dir).map_err(|e| named(&label, e))? {
                 work.insert(format!("edit in submodule {label}"));
             }
-            if self.unpublished(dir).map_err(|e| named(label, e))? {
+            let own = self.unpublished(src, &dir);
+            if own.map_err(|e| named(&label, e))? {
                 work.insert(format!("commit in submodule {label}"));
             }
         }
-        let checkouts = self.checkouts(src)?;
-        for (at, dir) in &checkouts {
-            let label = at.strip_prefix(src).unwrap_or(at).display();
-            let Some(dir) = dir else {
-                work.insert(format!("a repository of its own in {label}"));
-                continue;
-            };
-            let status = [
-                "status",
-                "--porcelain",
-                "--untracked-files=all",
-                "--ignore-submodules=all",
-            ];
-            // A state that Git cannot tell keeps the tree.
-            let clean = dirs.iter().any(|(_, known)| known == dir)
-                && self.no_hidden_edits(at).is_ok()
-                && self.pinned(at, &status).is_ok_and(|s| s.is_empty());
-            if !clean {
-                work.insert(format!("edit in submodule {label}"));
-            }
-        }
-        let own: Vec<&Path> = checkouts
-            .iter()
-            .filter(|(_, dir)| dir.is_some())
-            .map(|(at, _)| at.as_path())
-            .collect();
-        for (label, dir) in &dirs {
-            for place in self.belongs(src, label, dir).map_err(|e| named(label, e))? {
-                if self
-                    .holds_ignored(src, &own, &place)
-                    .map_err(|e| named(label, e))?
-                {
-                    work.insert(format!("files in the place of submodule {label}"));
-                }
-            }
-        }
         Ok(work.into_iter().collect())
-    }
-
-    /// Where the checkout of the repository `dir` belongs: as its configuration says, and as
-    /// its name does, which `git submodule deinit` leaves alone.
-    fn belongs(&self, src: &Path, label: &str, dir: &Path) -> Result<Vec<PathBuf>> {
-        let mut places = vec![src.join(label)];
-        let link = dir.join("gitdir");
-        if link.symlink_metadata().is_ok() {
-            // A further worktree of a submodule.
-            let text = read_regular(&link).map_err(|e| TreeError::io(&link, e))?;
-            places.extend(Path::new(text.trim_end()).parent().map(Path::to_path_buf));
-            return Ok(places);
-        }
-        let out = self.git.output(dir, ["config", "--get", "core.worktree"])?;
-        match out.code {
-            Some(0) => places.push(lexical(&dir.join(out.stdout.trim_end_matches('\n')))),
-            Some(1) => {}
-            code => {
-                return Err(TreeError::Git {
-                    args: "config --get core.worktree".into(),
-                    code,
-                    stderr: out.stderr.trim().to_owned(),
-                });
-            }
-        }
-        places.dedup();
-        Ok(places)
-    }
-
-    /// Whether `place` has files that its repository ignores, so no patch of it would, and is
-    /// no checkout that was judged itself. Files that are not ignored are the repository's.
-    fn holds_ignored(&self, src: &Path, own: &[&Path], place: &Path) -> Result<bool> {
-        if !place.starts_with(src) || place == src || own.contains(&place) {
-            return Ok(false);
-        }
-        match place.symlink_metadata() {
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(TreeError::io(place, e)),
-        }
-        let within = own
-            .iter()
-            .copied()
-            .filter(|at| place.starts_with(at))
-            .max_by_key(|at| at.components().count())
-            .unwrap_or(src);
-        let path = place
-            .strip_prefix(within)
-            .ok()
-            .and_then(Path::to_str)
-            .ok_or_else(|| invalid("a submodule's path is not UTF-8"))?;
-        let args = [
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--no-empty-directory",
-            "-z",
-            "--",
-            &format!(":(literal){path}"),
-        ];
-        Ok(!self.git.run_bytes_env(within, args, &[])?.is_empty())
     }
 
     /// Refuse to delete a checkout whose submodules hold work: salvage reads only the
@@ -643,51 +555,6 @@ impl Trees {
             }
         }
         Ok(())
-    }
-
-    /// Every directory below `src` that has a `.git`, with its repository if that is one of
-    /// the submodules': Git may ignore the directory, or no longer know its path. `None` is
-    /// a repository that nothing here can judge, but for those that a build makes.
-    fn checkouts(&self, src: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>)>> {
-        let modules = self.modules(src)?;
-        let any = real_dir(&modules)?;
-        let stopped = self.unfinished(&self.home(src)?)?;
-        let mut found = Vec::new();
-        let mut left = vec![src.to_path_buf()];
-        while let Some(dir) = left.pop() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                // It can hide no submodule where there was none.
-                Err(_) if !any && dir != src => continue,
-                Err(e) => return Err(TreeError::io(&dir, e)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| TreeError::io(&dir, e))?;
-                let path = entry.path();
-                let kind = entry.file_type().map_err(|e| TreeError::io(&path, e))?;
-                if entry.file_name() != ".git" {
-                    if kind.is_dir() {
-                        left.push(path);
-                    }
-                    continue;
-                }
-                if dir == src {
-                    continue;
-                }
-                let repository = kind
-                    .is_file()
-                    .then(|| git_dir(&dir).map(|dir| lexical(&dir)))
-                    .flatten()
-                    .filter(|repository| repository.starts_with(&modules));
-                if repository.as_ref().is_some_and(|r| stopped.contains(r))
-                    || repository.is_none() && built(src, &dir)
-                {
-                    continue;
-                }
-                found.push((dir.clone(), repository));
-            }
-        }
-        Ok(found)
     }
 
     /// An index that differs from `HEAD`, or an operation that has not ended. Neither needs
@@ -753,7 +620,10 @@ impl Trees {
             }
             let mut dirs = vec![home.join("modules")];
             while let Some(dir) = dirs.pop() {
-                for path in sub_dirs(&dir)? {
+                for (path, is_dir) in entries(&dir)? {
+                    if !is_dir {
+                        continue;
+                    }
                     if path.join("HEAD").is_file() {
                         left.push(path);
                     } else {
@@ -766,19 +636,24 @@ impl Trees {
     }
 
     /// Every submodule repository of the worktree with its path of names, and each further
-    /// worktree of one. A stopped first fill is none.
+    /// worktree of one. A stopped first fill is none. Anything else that is in no repository
+    /// can be what is left of one, and is an error.
     fn module_dirs(&self, src: &Path) -> Result<Vec<(String, PathBuf)>> {
         let home = self.home(src)?;
         let stopped = self.unfinished(&home)?;
         let mut found = Vec::new();
         let mut left = vec![(String::new(), home.join("modules"))];
         while let Some((within, dir)) = left.pop() {
-            for path in sub_dirs(&dir)? {
+            for (path, is_dir) in entries(&dir)? {
                 if stopped.contains(&path) {
                     continue;
                 }
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 let label = format!("{within}{name}");
+                if !is_dir {
+                    let why = "a file in no repository that Git can read";
+                    return Err(named(&label, invalid(why)));
+                }
                 if path.join("HEAD").is_file() {
                     for inner in ["modules", "worktrees"] {
                         left.push((format!("{label}/"), path.join(inner)));
@@ -1011,66 +886,18 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn sub_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    if real_dir(dir)? {
-        for entry in std::fs::read_dir(dir).map_err(|e| TreeError::io(dir, e))? {
+/// What `dir` holds, each with whether it is a directory. Nothing where it is absent.
+fn entries(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
+    if !real_dir(dir)? {
+        return Ok(Vec::new());
+    }
+    std::fs::read_dir(dir)
+        .map_err(|e| TreeError::io(dir, e))?
+        .map(|entry| {
             let entry = entry.map_err(|e| TreeError::io(dir, e))?;
             let path = entry.path();
-            if entry
-                .file_type()
-                .map_err(|e| TreeError::io(&path, e))?
-                .is_dir()
-            {
-                found.push(path);
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Whether a tracking ref's log entry is of a push, or of a fetch from `origin`.
-fn from_origin(entry: &str) -> bool {
-    if entry == "update by push" {
-        return true;
-    }
-    let Some((call, _)) = entry.rsplit_once(": ") else {
-        return false;
-    };
-    let mut words = call.split(' ');
-    matches!(words.next(), Some("fetch" | "pull"))
-        && words
-            .find(|word| !word.starts_with('-'))
-            .is_none_or(|word| word == "origin")
-}
-
-/// Whether `dir` is in a build's output.
-fn built(src: &Path, dir: &Path) -> bool {
-    dir.ancestors()
-        .take_while(|at| *at != src)
-        .filter_map(|at| at.strip_prefix(src).ok()?.to_str())
-        .any(|at| clean::is_build_output(src, &format!("{at}/")))
-}
-
-#[test]
-fn only_a_fetch_or_push_of_origin_tracks_it() {
-    for entry in [
-        "update by push",
-        "fetch: fast-forward",
-        "fetch -q: storing head",
-        "fetch --quiet --no-recurse-submodules origin: forced-update",
-        "fetch origin +a:refs/remotes/origin/a: storing head",
-        "pull --ff-only origin main: fast-forward",
-    ] {
-        assert!(from_origin(entry), "{entry}");
-    }
-    for entry in [
-        "",
-        "note",
-        "commit: fetch",
-        "fetch ../other mine:refs/remotes/origin/mine: storing head",
-        "fetch --quiet fork: storing head",
-    ] {
-        assert!(!from_origin(entry), "{entry}");
-    }
+            let kind = entry.file_type().map_err(|e| TreeError::io(&path, e))?;
+            Ok((path, kind.is_dir()))
+        })
+        .collect()
 }

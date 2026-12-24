@@ -594,7 +594,7 @@ impl Trees {
         Ok(head)
     }
 
-    pub(super) fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    fn pinned(&self, src: &Path, args: &[&str]) -> std::result::Result<String, String> {
         let mut all: Vec<&str> = PINNED.to_vec();
         all.extend_from_slice(args);
         self.git
@@ -618,17 +618,6 @@ impl Trees {
         self.check_changes(src, head, false).map(|_| ())
     }
 
-    /// `S`: skip-worktree; a lower-case tag: assume-unchanged.
-    pub(super) fn no_hidden_edits(&self, src: &Path) -> std::result::Result<(), String> {
-        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
-            let tag = line.chars().next().unwrap_or(' ');
-            if tag == 'S' || tag.is_ascii_lowercase() {
-                return Err("an index entry is marked skip-worktree or assume-unchanged".into());
-            }
-        }
-        Ok(())
-    }
-
     /// For override salvage, permit only changes the patch can capture. Keep
     /// checking later paths even after the first patchable edit.
     pub(super) fn check_changes(
@@ -638,7 +627,13 @@ impl Trees {
         salvage: bool,
     ) -> std::result::Result<bool, String> {
         let mut edits = false;
-        self.no_hidden_edits(src)?;
+        // `S`: skip-worktree; a lower-case tag: assume-unchanged.
+        for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
+            let tag = line.chars().next().unwrap_or(' ');
+            if tag == 'S' || tag.is_ascii_lowercase() {
+                return Err("an index entry is marked skip-worktree or assume-unchanged".into());
+            }
+        }
         let status = self.pinned(
             src,
             &[

@@ -574,9 +574,98 @@ fn an_ignored_leftover_of_a_submodule_is_reported() {
     fs::write(core.join("README"), "edit").unwrap();
     f.free(KEY, turn("impl"));
     let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
-    assert!(why.contains("edit in submodule spec/core"), "{why}");
+    assert!(why.contains("(edit)"), "{why}");
     w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
     assert_eq!(fs::read_to_string(core.join("README")).unwrap(), "edit");
+}
+
+/// Ruling on #4685: the parent's status judges a path, whatever the submodule was called.
+#[test]
+fn a_leftover_of_another_name_than_its_path_is_reported() {
+    let w = world();
+    let f = &w.f;
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    let url = f.root.join("deep.git");
+    let args = ["submodule", "add", "--quiet", "--name", "lib"];
+    f.git
+        .run(
+            &f.seed,
+            args.into_iter().chain([url.to_str().unwrap(), "sub"]),
+        )
+        .unwrap();
+    record(f, &f.seed);
+    push(f, &f.seed, "topic");
+    let tree = f.topic();
+    let src = tree.join("src");
+    let sub = src.join("sub");
+    let module = f.git.run(&sub, ["rev-parse", "--absolute-git-dir"]);
+    let module = PathBuf::from(module.unwrap().trim());
+    assert!(module.ends_with("modules/lib"));
+    f.git
+        .run(&src, ["rm", "--quiet", "--cached", "sub"])
+        .unwrap();
+    fs::write(src.join(".gitignore"), "/sub/\n").unwrap();
+    f.git.run(&src, ["add", ".gitignore"]).unwrap();
+    record(f, &src);
+    push(f, &src, "topic");
+    fs::write(sub.join("README"), "edit").unwrap();
+    // As `git submodule deinit` leaves the repository.
+    let unset = ["config", "--file", "config", "--unset", "core.worktree"];
+    f.git.run(&module, unset).unwrap();
+    fs::remove_file(sub.join(".git")).unwrap();
+    f.free(KEY, turn("impl"));
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("(edit)"), "{why}");
+    let why = w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert!(why.contains("ignored sub/"), "{why}");
+    assert_eq!(fs::read_to_string(sub.join("README")).unwrap(), "edit");
+}
+
+/// Ruling on #4685: a repository that lost its `HEAD` is not passed over.
+#[test]
+fn a_broken_repository_keeps_the_tree() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    f.free(KEY, turn("impl"));
+    let core = tree.join("src").join(CORE);
+    let head = f.git.run(&core, ["rev-parse", "--absolute-git-dir"]);
+    let head = PathBuf::from(head.unwrap().trim()).join("HEAD");
+    fs::remove_dir_all(&core).unwrap();
+    let text = fs::read_to_string(&head).unwrap();
+    fs::remove_file(&head).unwrap();
+    // A further `HEAD` in it would look like a repository.
+    for inner in ["logs", "refs/remotes"] {
+        fs::remove_dir_all(head.with_file_name(inner)).unwrap();
+    }
+    for args in [&["remove", KEY][..], &["remove", KEY, "--salvage"]] {
+        let why = w.error(args, Value::Null, "tree");
+        assert!(why.contains("submodule spec/core/"), "{why}");
+    }
+    assert!(head.with_file_name("config").is_file());
+    fs::write(&head, text).unwrap();
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+/// Ruling on #4685: a copy without its record is made anew only if its submodules hold no
+/// work.
+#[test]
+fn a_partial_copy_keeps_work_in_a_submodule() {
+    let w = world();
+    let f = &w.f;
+    let tree = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    let core = tree.join("src").join(CORE);
+    let start = rev(f, &core, "HEAD");
+    f.git.run(&core, ["checkout", "-b", "mine"]).unwrap();
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    fs::remove_file(tree.join("task.json")).unwrap();
+    let why = w.error(&["copy"], copy("debug", &f.head), "not-clean");
+    assert!(why.contains("commit in submodule spec/core"), "{why}");
+    assert_eq!(rev(f, &core, "mine"), mine);
+    f.git.run(&core, ["push", "origin", "mine"]).unwrap();
+    w.proved(&dir(&f.ok(&["copy"], copy("debug", &f.head))));
 }
 
 /// The branch `topic` with ordinary files in the place of the submodule.
@@ -715,7 +804,7 @@ fn a_pin_that_left_its_branch_is_no_work_of_a_user() {
     f.ok(&["remove", KEY], Value::Null);
 }
 
-/// r31 on #4685, P1: whatever a ref is called, only tree's record is proof.
+/// r31 on #4685, P1: whatever a ref is called, only the forge proves its commit.
 #[test]
 fn a_ref_of_any_name_is_no_proof() {
     let w = world();
@@ -726,6 +815,14 @@ fn a_ref_of_any_name_is_no_proof() {
     let start = rev(f, &core, "HEAD");
     let mine = commit(&f.git, &core, "mine", "mine", "mine");
     f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    // As the farm's forge does. A fetch in the submodule itself would find the commit.
+    let forge = f.root.join("core.git");
+    f.git
+        .run(&forge, ["config", "uploadpack.allowAnySHA1InWant", "true"])
+        .unwrap();
+    f.git
+        .run(&core, ["config", "core.logAllRefUpdates", "false"])
+        .unwrap();
     let kept = |name: &str| {
         let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
         assert!(
@@ -739,7 +836,7 @@ fn a_ref_of_any_name_is_no_proof() {
         "refs/hgl-ai/owed/mine",
         "refs/hgl-ai/forge/mine",
         "refs/hgl-ai/placed",
-        "refs/remotes/origin/mine",
+        "refs/remotes/origin/keep",
         "refs/remotes/backup/mine",
         "refs/original/mine",
         "refs/worktree/mine",
@@ -762,7 +859,8 @@ fn a_ref_of_any_name_is_no_proof() {
         }
         .unwrap();
     }
-    // Another's branch that the user fetched, and that is gone since, is no work.
+    // Another's branch that the user fetched, and that is gone since, is no work while the
+    // forge still has its commit.
     commit(&f.git, &w.core, "side", "side", "side");
     push(f, &w.core, "side");
     f.git.run(&core, ["fetch", "--quiet"]).unwrap();
@@ -770,5 +868,23 @@ fn a_ref_of_any_name_is_no_proof() {
         .run(&w.core, ["push", "origin", "--delete", "side"])
         .unwrap();
     rev(f, &core, "refs/remotes/origin/side");
+    let copied = f.root.join("aside.git");
+    let mirror = ["clone", "--quiet", "--mirror", "--no-local"];
+    f.git
+        .run(
+            &f.root,
+            mirror
+                .into_iter()
+                .chain([forge.to_str().unwrap(), copied.to_str().unwrap()]),
+        )
+        .unwrap();
+    // The mirror has only what a branch has.
+    let whole = f.root.join("whole.git");
+    fs::rename(&forge, &whole).unwrap();
+    fs::rename(&copied, &forge).unwrap();
+    kept("refs/remotes/origin/side");
+    fs::remove_dir_all(&forge).unwrap();
+    fs::rename(&whole, &forge).unwrap();
     f.ok(&["remove", KEY], Value::Null);
+    assert!(!tree.exists());
 }

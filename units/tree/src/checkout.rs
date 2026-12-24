@@ -324,6 +324,7 @@ impl Trees {
                     "unpushed HEAD in partial tree".into(),
                 ));
             }
+            self.keep_submodule_work(&src)?;
         }
         self.remove_dir(&place.dir)
     }

@@ -1020,6 +1020,14 @@ impl Trees {
             if checkout && self.git.checkout_git_dir(&src)?.is_some() {
                 clear_stale_index_lock(&src);
                 self.keep_submodule_work(&src)?;
+                if self.has_modules(&src)? {
+                    // Salvage saves no ignored file, and nothing of a submodule.
+                    self.head_and_state(&src)
+                        .and_then(|head| self.check_changes(&src, &head, true))
+                        .map_err(|why| {
+                            TreeError::BranchBlocked(format!("{why}; the tree is kept"))
+                        })?;
+                }
                 let made = file.as_ref().map(|f| f.start.as_str());
                 salvage =
                     self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
