@@ -620,6 +620,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
                 .iter()
                 .map(|app| crate::console::closed(&system, app, &s.user)),
         );
+        if let Some(command) = s.staged_command(host, crate::release::NAME) {
+            checks.push(crate::release::command(&system, &command));
+        }
         match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {

@@ -207,6 +207,24 @@ async fn each_target_is_asked_again_with_no_hand_step() {
 }
 
 #[tokio::test]
+async fn work_is_asked_again_only_once_the_owner_has_answered() {
+    use crate::question::{answer, ask, over};
+    for work in WORKS {
+        let (mut p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        ask(&p, "q-0123abcd", Some("demo#12")).await;
+        after(&p, &ctx, 60, true).await;
+        assert!(work.asked(&p).is_empty());
+        answer(&p, "q-0123abcd", "answered").await;
+        play(&ctx, &over(&p, &ctx, 1).await).await;
+        assert_eq!(work.asked(&p).len(), 1);
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
 async fn the_last_try_that_is_not_run_tells_the_controller_once() {
     for work in WORKS {
         let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
@@ -392,6 +410,28 @@ async fn a_ready_refused_for_its_change_goes_back_to_its_worker() {
     after(&p, &ctx, 86_400, false).await;
     back(&p, 2);
     assert!(work.asked(&p).is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The bridge may hold the answer behind the refused build. The end of the
+/// question sends the refusal, whatever the bridge holds.
+#[tokio::test]
+async fn a_refused_ready_goes_back_only_once_the_owner_has_answered() {
+    use crate::question::{answer, ask, over};
+    let work = Work { test: false };
+    let (mut p, unit, ctx) = coding().await;
+    ask(&p, "q-0123abcd", Some("demo#12")).await;
+    let refused = work.ends(&p, 0, unfit).await;
+    for _ in 0..2 {
+        play(&ctx, &refused).await;
+        back(&p, 0);
+    }
+    answer(&p, "q-0123abcd", "answered").await;
+    let wake = over(&p, &ctx, 1).await;
+    for _ in 0..2 {
+        play(&ctx, &wake).await;
+        back(&p, 1);
+    }
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 

@@ -65,6 +65,43 @@ bridge starts the turn of the answer at once, without asking the coordinator. Th
 task then counts again, so more tasks than N can be in hand for a time, and no
 new one starts until the count is below N.
 
+### A question to the owner
+
+A task with an open question to the owner gets nothing new until the question is
+answered, withdrawn or closed (the owner, 2026-12-24, hgl-ai#4503). A question is
+the task's if
+
+- its `issue` names the task's issue or its pull request, matched as the lander
+  does: the repository by its last part, in any case; or
+- its ID stands in the text of the task's issue, as state holds it
+  (`doc.state.thread.*`). A text that is too large for state names none.
+
+A task that has not started gets no worker and takes no place. An applied `park`
+names each question, `for` the `owner`. A bind that is out already is finished.
+For a task that has begun, nothing new goes out: no review, sign-off, contract
+read, send-back, repeated request, build or test asked again, word of a Ready that
+the builder refused, turn at the controller's word, or landing ask. One `park` that is `not-acted` names the
+questions, and state goes on to show where the task stands. A turn that runs
+finishes, and the bridge starts the turn that takes the answer. The controller is
+still told of a worker that stands still. What came meanwhile is kept, and counts
+after the answer.
+
+`doc.coordinator.held` lists the tasks that are held. The watcher follows it, the
+questions and the texts that name one, and publishes an `owner-question-over`
+decision when a question of a task is over. The coordinator then looks again. If
+none is left, work in hand goes on, and a task that has yet to start is offered
+room with the others, in the usual order.
+
+`step REPO#N assign`, `review` or `land` takes that one step all the same, and the
+hold stays for the rest. That is so for a first review or landing too, which the
+hold kept back: `review` binds the reviewer that the rules pick, and is refused
+if no review is due. `land` still needs the review and the sign-off. What the step
+set aside names the question. The lander still refuses a change with an open question
+that names it. A question that nothing will answer is closed with
+`hgl-ai thread close`.
+
+### Room
+
 A pick keeps room for the reviews of the tasks that hold a place, and of the
 task that it is for, but for a pin update. Another task without a worker, or that
 waits for the owner, has none kept. A refusal for a limit says which limit, how
@@ -1151,6 +1188,7 @@ override merge REPO#PR HEAD`.
 | --- | --- |
 | No worker: N, a limit, the repository cap, an allowance, a hold, `start_labels`, no place in the queue, or the review plan | `step assign`, with `--account` to choose. Under a hold the note waits for its end |
 | No worker: the issue has no class, or the mix has no model for it | the labels, or `hgl-ai rules set` |
+| An open question to the owner holds the task | the answer, `hgl-ai thread close` for one that nothing will answer, or `step` for that one step |
 | The worker is idle, blocked, or its turn failed or was refused | `step assign`, or the controller's `hgl-ai coordinator again` |
 | The worker's account, model or login cannot do the work | `step assign --account ACCOUNT` |
 | The worker's host is gone, with a turn, an owed push or an open bind there | `step assign --account ACCOUNT --over` |
@@ -1198,8 +1236,9 @@ ask, the operator dropped this head, or the review no longer holds. Its
 decision is marked `override` and names the request.
 
 Against a step that binds, these do not stand: N, the repository cap, account
-limits and usage, a hold, `start_labels`, a missing place in the queue, the
-label `bundled` and the review plan (room for every review, by a reviewer who stays independent). The
+limits and usage, a hold, an open question to the owner, `start_labels`, a
+missing place in the queue, the label `bundled` and the review plan (room for
+every review, by a reviewer who stays independent). The
 command prints what was set aside, from the kit's record of the request, and
 the decision's reason names it too. Where N is full, the repository cap is not
 looked at. The candidate with the fewest against it is taken, then the order
