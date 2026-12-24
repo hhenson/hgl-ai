@@ -214,6 +214,8 @@ act_forge_release() {
     on_github || stop "github-sync.sh ran, and $WHY: $SYNCED"
     finish github-sync "GitHub's main of $R holds the cut"
   fi
+  # The checks and the sync take long: the version may be taken by now.
+  version_free
   gh api -X POST "repos/$OWNER/$R/git/refs" -f ref="refs/tags/$V" -f sha="$SHA" > /dev/null 2> "$work/err" ||
     stop "the tag $V was not made: $(one_line < "$work/err")"
 }
@@ -242,6 +244,7 @@ act_plugin_release() {
     plugin_checks || stop "github-sync.sh ran, and release-plugin.sh still asks for it: $SYNCED"
     finish github-sync "GitHub's main of $R holds the forge's main"
   fi
+  version_free
   helper release-plugin.sh "$V" --go "$SHA" || stop "$(said release-plugin.sh)"
 }
 
@@ -268,7 +271,8 @@ read_forge_tag() {
 # version_free: no change is made for a version that the forge has given to another commit.
 version_free() { [[ -z $(setting forge_url) ]] || read_forge_tag || stop "$WHY"; }
 check_tag_back() {
-  read_tag || return
+  # Without the tag on GitHub nothing is published: this is no "not done".
+  read_tag || return $(($? == 1 ? 3 : $?))
   read_forge_tag || return
   [[ -n $THERE ]] || { WHY="copy the tag $V to the forge"; return 1; }
   WHY="the forge has the tag $V at the cut ${SHA:0:12}"
@@ -282,6 +286,8 @@ act_tag_back() {
     stop "$R could not be read from the forge: $(one_line < "$work/err")"
   git -C "$copy" merge-base --is-ancestor "$SHA" refs/forge/main 2> /dev/null ||
     stop "the forge's main of $R does not hold the cut ${SHA:0:12}"
+  # The fetch may have taken long.
+  read_tag || stop "$WHY"
   forge_git -C "$copy" push -q "$url" "$SHA:refs/tags/$V" 2> "$work/err" ||
     stop "the forge did not take the tag $V: $(one_line < "$work/err")"
 }
@@ -434,13 +440,15 @@ check_tap() {
   return 1
 }
 # The tap's own checks of HEAD: --admin would merge over one that runs still or has failed.
+# Only a run of GitHub Actions at that head counts: another app may use the same name.
 check_tap_checks() {
   local name names status conclusion
   github --paginate "repos/$OWNER/$TAP/commits/$HEAD/check-runs?per_page=100" || return 2
   read -ra names <<< "$(setting tap_checks)"
   for name in "${names[@]}"; do
     LIMIT=run_minutes
-    read -r status conclusion < <(jq -nr --arg n "$name" '[inputs.check_runs[] | select(.name == $n)]
+    read -r status conclusion < <(jq -nr --arg n "$name" --arg h "$HEAD" '[inputs.check_runs[]
+      | select(.name == $n and .head_sha == $h and .app.slug == "github-actions")]
       | max_by(.id) // empty | "\(.status) \(.conclusion)"' <<< "$JSON")
     if [[ -z $status ]]; then
       LIMIT=run_start_minutes
@@ -467,6 +475,8 @@ act_tap() {
     *) stop "$WHY" ;;
   esac
   version_free
+  # Last, as a check may have been started again on the same head.
+  check_tap_checks || stop "$WHY"
   # The head that was checked, and no later one.
   gh pr merge "$PR" -R "$OWNER/$TAP" --merge --admin --match-head-commit "$HEAD" > "$work/err" 2>&1 < /dev/null ||
     stop "pull request #$PR of $TAP was not merged: $(one_line < "$work/err")"
