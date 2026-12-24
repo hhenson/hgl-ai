@@ -71,7 +71,10 @@ until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
   (hgl-ai#3826). One that says it is newer is renewed by the vendor first, outside the
   sandbox, and what comes of that is the login's. A refused one changes nothing and is
   overwritten. While the vendor does not answer the offer stays, and `forget` refuses to
-  delete its binding.
+  delete its binding. It goes once the vendor renews the login's own sign-in, which shows
+  that the offer was no renewal of it (hgl-ai#3730).
+- An offer that still has the login's own refresh token is no renewal: the vendor is not
+  asked, and it is overwritten.
 - `where` and `usage` also renew a login once that ends within `renew_before`. A renewal is
   `claude auth status` in `<login>/renewal`, with a copy that says it has ended.
 - A running CLI reads its file again before each request, so a worker goes on under the
@@ -134,8 +137,14 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 - `RemoteTrigger`, `ListAgents` and `Workflow` are denied (`--disallowedTools`), for
   subagents too. A cloud task that `RemoteTrigger` creates can get the account's
   connectors, mail among them, even with the connectors off here. A run whose start event
-  lists one of them all the same is stopped before its `started` line, as `cannot-start`
-  (hgl-ai#3686). A tool with a new name is not noticed.
+  lists one of them all the same is stopped before its `started` line (hgl-ai#3686). A
+  tool with a new name is not noticed.
+- Such a run ends as `cannot-start` only if that event was the CLI's first line and no
+  process of the run is left: roles takes this as proof that nothing was written. Else it
+  is a failed run, `exited` with `result_ok: false`, as after a hook's event or where a
+  later event lists the tool (hgl-ai#3730). Off Linux it always is, since the adaptor
+  cannot check there that the run is gone.
+- `started` goes out at the CLI's `init` event, not at one of a `SessionStart` hook.
 - `SendMessage` stays, for a run's own subagents. Without `ListAgents` it still reaches a
   session whose name it is given, and the CLI has no rule for that part. A `PreToolUse`
   hook in `--settings` refuses every address but `main` (the run itself) and an agentId,
@@ -145,9 +154,10 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 - `crossSessionInbound: refuse` in the same settings drops what another session sends to
   the run by its name. The run's own subagents still reach it.
 - All of this is in one `--settings`: of two, the CLI takes the last alone.
-- No run starts an agent in the vendor's cloud, whatever an agent file of the checkout
-  (`.claude/agents/`) says (hgl-ai#3728). Such a file can hold `isolation: remote`, also
-  under the name of one of the CLI's own agents, and a call of `Agent` does not show it.
+- No `Agent` call of a run starts one in the vendor's cloud, whatever an agent file of
+  the checkout (`.claude/agents/`) says (hgl-ai#3728). Such a file can hold
+  `isolation: remote`, also under the name of one of the CLI's own agents, and a call of
+  `Agent` does not show it.
   - `--agents` defines `general-purpose` and `Explore`. The CLI takes these before a file.
   - A hook on `Agent` lets through a call that names one of the two, or that asks for
     `isolation: "worktree"`, which the CLI takes before the file's. It refuses the rest: a
@@ -157,8 +167,9 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
   - `Workflow` is denied: its script's `agent()` takes the same option, and the hook does
     not see those agents.
   - Not closed: a hook of the checkout can rewrite a call to name another of its agents. It
-    can run any command as well, and so can the run's `Bash`: a `claude` started there has
-    none of these switches.
+    can run any command as well, and so can the run's `Bash`: a `claude` started there
+    has the login and none of these arguments. `RemoteTrigger` is back in it, and it can
+    take `--cloud`; only the connectors stay off, by the environment (hgl-ai#3730).
 
 The stand-in refuses a run without the denied tools or `--agents`. `tests/seat.rs` runs the
 hooks. `tests/real/` starts the real `claude` of `PATH` with an API of its own in the

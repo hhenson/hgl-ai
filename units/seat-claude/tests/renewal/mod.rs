@@ -168,6 +168,8 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
         sign_in("v", "w", FAR + 1),
         // The real one with another end: no news, and the vendor is not asked.
         sign_in("access-0", "refresh-0", i64::MAX),
+        // Nor with another access token: a renewal has a refresh token of its own.
+        sign_in("u", "refresh-0", i64::MAX),
     ]
     .iter()
     .enumerate()
@@ -182,8 +184,9 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
     }
     assert_eq!(vendor(&h), ["refused", "refused"]);
     // Beside a real renewal, which still counts.
+    vendor_takes(&h, "refresh-w");
     write(&one, &sign_in("x", "z", i64::MAX));
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     assert_eq!(forget(&h, 1).code, 0);
     assert_eq!(copy(&login), renewed(1));
     assert_eq!(copy(&two), renewed(1));
@@ -221,8 +224,8 @@ fn a_renewal_that_names_another_account_is_refused() {
     }
     // A real renewal still counts after it.
     vendor_names(&h, "ours");
-    vendor_takes(&h, "refresh-0");
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    vendor_takes(&h, "refresh-w");
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     where_out(&h, 1);
     for dir in [&login, &one, &two] {
         assert_eq!(copy(dir), renewed(2), "{}", dir.display());
@@ -281,10 +284,10 @@ fn a_waiting_renewal_does_not_hold_up_the_logins_own() {
 #[test]
 fn a_login_without_a_record_is_bound_to_the_account_it_has() {
     let h = Host::new();
-    let login = login(&h, FAR, "refresh-0");
+    let login = login(&h, FAR, "refresh-w");
     std::fs::remove_file(login.join(".claude.json")).unwrap();
     let one = h.where_("claude-a", 1);
-    let offer = sign_in("access-1", "refresh-0", FAR + 1);
+    let offer = sign_in("access-w", "refresh-w", FAR + 1);
     write(&one, &offer);
     where_out(&h, 2);
     assert_eq!(copy(&one), offer);
@@ -303,14 +306,31 @@ fn a_login_without_a_record_is_bound_to_the_account_it_has() {
 #[test]
 fn an_offer_without_an_answer_holds_up_no_other() {
     let h = Host::new();
-    let login = login(&h, FAR, "refresh-0");
+    let login = login(&h, FAR, "refresh-w");
     let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
     let odd = sign_in("x", "unanswered", i64::MAX);
     write(&one, &odd);
-    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    write(&two, &sign_in("access-w", "refresh-w", FAR + 1));
     assert_eq!(forget(&h, 2).code, 0);
     assert_eq!(copy(&login), renewed(1));
     assert_eq!(copy(&one), odd);
+}
+
+/// hgl-ai#3730: the login's own renewal shows that the offer was none of it.
+#[test]
+fn an_offer_without_an_answer_goes_once_the_login_is_renewed() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-0");
+    let one = h.where_("claude-a", 1);
+    write(&one, &sign_in("x", "unanswered", i64::MAX));
+    assert_eq!(forget(&h, 1).code, 1);
+    write(&login, &sign_in("access-0", "refresh-0", ENDED));
+    h.where_("claude-a", 2);
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    assert_eq!(forget(&h, 1).code, 0);
+    assert!(!one.exists());
+    assert_eq!(vendor(&h), ["renewed"]);
 }
 
 /// hgl-ai#3826: a person's sign-in repairs the login whatever the bindings hold.

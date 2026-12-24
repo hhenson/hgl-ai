@@ -15,6 +15,9 @@
 //!   one is refused. With no name it is kept here, for the next command to ask again: the
 //!   refresh token of the offer is used up. The login's own file is renewed unasked, since
 //!   no worker can write that.
+//! - An offer with the login's own refresh token is no renewal, and is not asked for. One
+//!   that the vendor does not answer goes once the login's own is renewed: that would have
+//!   been refused, had the offer been a renewal of it (hgl-ai#3730).
 //! - [`settle`] does so with each offer, renews a login that ends within `renew_before`,
 //!   before the CLI of any worker would ([`CLI_RENEWS`]), and gives the login's file to
 //!   every binding. A running CLI reads its file again before each request (2.1.354).
@@ -206,13 +209,26 @@ impl<'a> Held<'a> {
     }
 
     /// What the binding in `dir` offers: copies newer than the login's by their own word
-    /// that the vendor has not refused.
+    /// that the vendor has not refused. A renewal uses the refresh token up, so one that
+    /// still has the login's own is none, and holds nothing that the login has not.
     fn offers(&self, dir: &Path) -> Vec<SignIn> {
         let (own, refused) = (self.own().unwrap_or_else(SignIn::none), self.refused());
         copies(dir)
-            .filter(|c| c.says_newer(&own))
+            .filter(|c| c.says_newer(&own) && c.refresh_id() != own.refresh_id())
             .filter(|c| c.refresh_id().is_none_or(|id| !refused.contains(&id)))
             .collect()
+    }
+
+    /// After the vendor renewed the login's own sign-in: what is still offered was made up
+    /// or is used up, and the login lacks none of it.
+    fn drop_offers(&self) -> io::Result<()> {
+        for dir in self.bindings()? {
+            for offer in self.offers(&dir) {
+                tracing::warn!("dropped a binding's sign-in that the vendor did not answer for");
+                self.refuse(&offer)?;
+            }
+        }
+        Ok(())
     }
 
     /// The bindings' directories, without the forgotten list and any link.
@@ -439,6 +455,7 @@ pub async fn settle<'a>(cfg: &Config, login: &'a Path, now: i64) -> io::Result<H
                 Outcome::Renewed(new) => {
                     put(login, &new)?;
                     remove(&dir)?;
+                    held.drop_offers()?;
                 }
                 Outcome::Refused => {
                     tracing::warn!("the vendor refused to renew the login's sign-in");

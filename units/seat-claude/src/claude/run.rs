@@ -8,6 +8,7 @@
 //! binding) is refused as `cannot-start`, exit 1, before any process starts.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -18,11 +19,15 @@ use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
-use hgl_ai_kit::adaptor::proc::{self, Ended, TreeId};
+use hgl_ai_kit::adaptor::proc::{self, Ended, Run, TreeId};
 use hgl_ai_kit::adaptor::turn::{Parsed, ended};
 
 /// The longest prompt read from stdin.
 pub const MAX_PROMPT: usize = 16 << 20;
+
+/// How long a stopped run may take to end and be cleaned up: longer than the kit's own
+/// waits for that together.
+const STOPPED: Duration = Duration::from_secs(30);
 
 /// The arguments, as given; what is missing is the refusal's, not a usage error.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -254,17 +259,26 @@ async fn turn(
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut started = false;
+    // Whether the CLI wrote a line before the one that lists a denied tool.
+    let mut spoke = false;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let stop = tokio::sync::Notify::new();
-    let running = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+    let on_line = |line: &str| {
+        if parser.denied_tool.is_some() {
+            return;
+        }
         parser.line(line);
+        super::capture::line(&mut capture, line);
         if parser.denied_tool.is_some() {
             stop.notify_one();
             return;
         }
-        super::capture::line(&mut capture, line);
-        if !started && let Some(id) = parser.session_id() {
+        spoke = true;
+        if !started
+            && parser.init
+            && let Some(id) = parser.session_id()
+        {
             started = true;
             let tag = tag_of(id, parser.version.as_ref());
             write(&tag);
@@ -288,26 +302,33 @@ async fn turn(
             }
             out(&Value::Object(m));
         }
-    });
-    // Dropping the run kills its processes.
+    };
+    let mut running = Box::pin(proc::run(
+        &spec, UNATTENDED, &masker, cfg.limits, &marker, on_line,
+    ));
     let ran = tokio::select! {
         biased;
-        ran = running => Some(ran),
+        ran = &mut running => Some(ran),
         () = stop.notified() => None,
     };
-    if let Some(tool) = parser.denied_tool {
-        let mut why = format!("the CLI started with the tool {tool}, which no run may have");
-        let tree = TreeId {
-            marker: Some(marker),
-            pgid: None,
-        };
-        let grace = cfg.limits.kill_grace;
-        if !proc::reap(&tree, grace, grace).await {
-            why.push_str(". A process of the run may still be running");
+    let ran = match ran {
+        Some(ran) => {
+            drop(running);
+            ran
         }
-        return (false, cannot_start(&why));
+        None => stopped(running, &marker, cfg.limits.kill_grace).await,
+    };
+    let denied = parser
+        .denied_tool
+        .map(|tool| format!("the CLI started with the tool {tool}, which no run may have"));
+    // Roles takes `cannot-start` as proof that nothing was written (hgl-ai#3730): only
+    // where the CLI had said nothing before, also of a hook, and none of it is left.
+    if let Some(why) = &denied
+        && !spoke
+        && ran.reaped
+    {
+        return (false, cannot_start(why));
     }
-    let ran = ran.expect("only a denied tool stops a run");
 
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
@@ -316,6 +337,9 @@ async fn turn(
         if written.as_ref() != Some(&tag) {
             write(&tag);
         }
+    }
+    if let Some(why) = &denied {
+        fail(&mut parsed, why);
     }
     settle(&mut parsed, ran.reaped);
     let success = parsed.success(ran.ended.success());
@@ -336,13 +360,39 @@ async fn turn(
     (success, Value::Object(result))
 }
 
+/// End the run now. On Linux its processes are killed by their marker, and the kit's own
+/// cleanup of a run that ended checks the rest. Elsewhere only the kit knows the process
+/// group: dropping the run kills it, and nobody checks that.
+async fn stopped(running: impl Future<Output = Run>, marker: &str, grace: Duration) -> Run {
+    if cfg!(target_os = "linux") {
+        let tree = TreeId {
+            marker: Some(marker.into()),
+            pgid: None,
+        };
+        let both = async { tokio::join!(running, proc::reap(&tree, Duration::ZERO, grace)).0 };
+        if let Ok(ran) = tokio::time::timeout(STOPPED, both).await {
+            return ran;
+        }
+    }
+    Run {
+        ended: Ended::Exited(128 + libc::SIGKILL),
+        stderr_tail: String::new(),
+        long_lines: 0,
+        reaped: false,
+    }
+}
+
 /// A run whose processes could not be verified to have ended is no success, whatever
 /// the CLI said: the tree may still change (#3020).
 fn settle(parsed: &mut Parsed, reaped: bool) {
-    if reaped {
-        return;
+    if !reaped {
+        fail(parsed, "a process of the run may still be running");
     }
-    let mut why = String::from("a process of the run may still be running");
+}
+
+/// The run is no success, for `why`, which goes before the error it has.
+fn fail(parsed: &mut Parsed, why: &str) {
+    let mut why = String::from(why);
     if let Some(error) = parsed.error.take() {
         why.push_str(". ");
         why.push_str(&error);
