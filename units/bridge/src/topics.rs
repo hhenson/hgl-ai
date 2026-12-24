@@ -55,6 +55,16 @@ pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     Ok(Some(seat::key(&topic)?))
 }
 
+/// Whether each topic that the document of the control seat `control` lists is its own.
+/// A start ends the turn of each as cut short, so another seat's must never be opened.
+pub(super) fn own(control: &str, value: &Value) -> bool {
+    list(value, "topics").iter().all(|topic| {
+        serde_json::from_value::<Seat>(topic.clone()).is_ok_and(|seat| {
+            matches!(&seat, Seat::Topic { name, .. } if name == control) && seat::key(&seat).is_ok()
+        })
+    })
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
 fn follow(
@@ -179,6 +189,17 @@ async fn rules_doc<'a>(bus: &Bus, rules: &'a mut Option<Doc>) -> Result<&'a Doc>
     Ok(rules.as_ref().unwrap())
 }
 
+/// Put the topic whose document cannot be read, by `error`, with the held ones.
+pub(super) fn hold(held: &mut BTreeMap<String, seat::Unread>, error: anyhow::Error) -> Result<()> {
+    let unread = error.downcast::<seat::Unread>()?;
+    if !seat::is_bound(&unread.name) {
+        return Err(unread.into());
+    }
+    tracing::warn!("{} is held: {unread}", unread.name);
+    held.insert(unread.name.clone(), unread);
+    Ok(())
+}
+
 impl SeatRt {
     /// Open the topics that the seat's document lists, and settle what the
     /// bridge before this one left in them.
@@ -192,38 +213,134 @@ impl SeatRt {
         };
         let mut rules = None;
         for topic in listed {
-            let name = seat::key(&topic)?;
+            self.open_topic(bus, &topic, &mut rules).await?;
+        }
+        Ok(())
+    }
+
+    /// One whose document cannot be read stays listed, and starts nothing.
+    async fn open_topic(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {
+        if let Err(error) = self.try_open(bus, topic, rules).await {
+            self.hold_topic(error)?;
+            let name = seat::key(topic)?;
             let doc = bus.bound.open(&name);
-            let value = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                doc.value.clone()
-            };
-            // A clearing that is not stated yet stays listed until it is.
-            if value.is_null() || value.get("cleared_by").is_some() {
-                self.close_topic(bus, &name).await?;
-                continue;
-            }
-            let here = bindings::host(&value) == Some(bus.host()?);
-            if value["cleared"] == true {
-                // Its clearing goes on here, by the binding's host or by the lease.
-            } else if here {
-                let rules = rules_doc(bus, &mut rules).await?;
-                self.settle_claim(bus, &doc).await?;
-                work::recover(bus, &doc, &rules.value).await?;
-            } else if value.get("turn").is_some()
-                || value.get("events").is_some()
-                || value.get("ended").is_some()
-                || list(&value, "asks")
-                    .iter()
-                    .any(|a| a.get("request").is_some())
-            {
-                let rules = rules_doc(bus, &mut rules).await?.clone();
-                self.follow(bus, &doc, &topic, &rules).await?;
-            }
             self.topics.insert(name, doc);
         }
         Ok(())
+    }
+
+    /// Hold the topic whose document cannot be read, by the error of a step. Any other
+    /// error is the control seat's.
+    pub(super) fn hold_topic(&mut self, error: anyhow::Error) -> Result<()> {
+        hold(&mut self.unread, error)
+    }
+
+    async fn try_open(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {
+        let name = seat::key(topic)?;
+        let doc = bus.bound.open(&name);
+        let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+            self.topics.insert(name, doc);
+            return Ok(());
+        };
+        // A clearing that is not stated yet stays listed until it is.
+        if value.is_null() || value.get("cleared_by").is_some() {
+            return self.close_topic(bus, &name).await;
+        }
+        let here = bindings::host(&value) == Some(bus.host()?);
+        if value["cleared"] == true {
+            // Its clearing goes on here, by the binding's host or by the lease.
+        } else if here {
+            let rules = rules_doc(bus, rules).await?;
+            self.settle_claim(bus, &doc).await?;
+            work::recover(bus, &doc, &rules.value).await?;
+        } else if value.get("turn").is_some()
+            || value.get("events").is_some()
+            || value.get("ended").is_some()
+            || list(&value, "asks")
+                .iter()
+                .any(|a| a.get("request").is_some())
+        {
+            let rules = rules_doc(bus, rules).await?.clone();
+            self.follow(bus, &doc, topic, &rules).await?;
+        }
+        self.topics.insert(name, doc);
+        Ok(())
+    }
+
+    /// Write the ends that are kept, and open again, as at the start, the topics whose
+    /// documents could not be read. An end is tried whatever became of its topic since.
+    pub(super) async fn reopen_topics(&mut self, bus: &Bus) -> Result<()> {
+        if self.retiring {
+            return Ok(());
+        }
+        for name in self.ends.keys().cloned().collect::<Vec<_>>() {
+            self.end_topic(bus, &name, true).await?;
+        }
+        let mut rules = None;
+        for name in self.unread.keys().cloned().collect::<Vec<_>>() {
+            self.open_again(bus, &name, &mut rules).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the turn of the topic runs here, or its result is kept.
+    fn unended(&self, bus: &Bus, name: &str) -> bool {
+        let runs = self.running.as_ref().and_then(|r| r.topic.as_ref());
+        runs.is_some_and(|run| Arc::ptr_eq(run, &bus.bound.open(name)))
+            || self.ends.contains_key(name)
+    }
+
+    /// Open a topic as at the start. One whose turn runs, or whose result is kept, is left
+    /// until that has its end: the result is not a restart's to replace.
+    async fn open_again(&mut self, bus: &Bus, name: &str, rules: &mut Option<Doc>) -> Result<()> {
+        if self.unended(bus, name) {
+            self.topics.insert(name.into(), bus.bound.open(name));
+            return Ok(());
+        }
+        self.open_topic(bus, &seat::parts(name)?, rules).await
+    }
+
+    /// Follow the topics that the seat's document lists now: it was written by another
+    /// hand while the seat was held.
+    pub(super) async fn relist_topics(&mut self, bus: &Bus) -> Result<()> {
+        let listed = {
+            let doc = bus.record(&self.doc).await?;
+            let topics = list(&doc.value, "topics").iter();
+            topics
+                .map(|t| seat::key(&serde_json::from_value(t.clone())?))
+                .collect::<Result<std::collections::BTreeSet<_>>>()?
+        };
+        self.topics.retain(|name, _| listed.contains(name));
+        for name in self.unread.keys().cloned().collect::<Vec<_>>() {
+            if !listed.contains(&name) && !self.unended(bus, &name) {
+                self.unread.remove(&name);
+            }
+        }
+        let mut rules = None;
+        for name in listed {
+            if !self.topics.contains_key(&name) {
+                self.open_again(bus, &name, &mut rules).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The live document of a topic, null where it has none yet. None: it cannot be
+    /// read, which holds the topic and nothing else of the seat.
+    pub(super) async fn read_topic(
+        &mut self,
+        bus: &Bus,
+        name: &str,
+        doc: &Document,
+    ) -> Result<Option<Value>> {
+        let mut doc = doc.lock().await;
+        if let Err(error) = seat::read(bus, &mut doc).await {
+            drop(doc);
+            self.hold_topic(error)?;
+            return Ok(None);
+        }
+        self.unread.remove(name);
+        Ok(Some(doc.value.clone()))
     }
 
     /// Finish a claim on a wait of the seat's own, from before its topics:
@@ -232,7 +349,7 @@ impl SeatRt {
     async fn settle_claim(&mut self, bus: &Bus, doc: &Document) -> Result<()> {
         let mut parent = bus.record(&self.doc).await?;
         let mut topic = doc.lock().await;
-        topic.reload(bus).await?;
+        seat::read(bus, &mut topic).await?;
         let claim = topic.value["turn"]["claim"].clone();
         if claim["source"] != parent.name.as_str() || !work::admitted(bus, &topic.value).await? {
             return Ok(());
@@ -274,7 +391,7 @@ impl SeatRt {
         loop {
             let value = {
                 let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
+                seat::read(bus, &mut doc).await?;
                 doc.value.clone()
             };
             let cut = work::cut(bus, &value, &rules.value).await?;
@@ -306,6 +423,10 @@ impl SeatRt {
         }
         // Only now: a removal that failed is made again.
         self.topics.remove(name);
+        // The end of its turn still has to know that the document was not read.
+        if !self.unended(bus, name) {
+            self.unread.remove(name);
+        }
         Ok(())
     }
 
@@ -392,11 +513,13 @@ impl SeatRt {
             self.pending.remove(i);
             return Ok(Taken::Over);
         }
+        // Held until a beat has opened it again.
+        if self.unread.contains_key(name) {
+            return Ok(Taken::Waits);
+        }
         let doc = bus.bound.open(name);
-        let mut value = {
-            let mut doc = doc.lock().await;
-            doc.reload(bus).await?;
-            doc.value.clone()
+        let Some(mut value) = self.read_topic(bus, name, &doc).await? else {
+            return Ok(Taken::Waits);
         };
         if value["cleared"] == true {
             let Some(at) = value["cleared_by"]["revision"].as_u64() else {
@@ -446,7 +569,7 @@ impl SeatRt {
             // held across the closing write: a replay marks under it.
             let mut doc = doc.lock().await;
             loop {
-                doc.reload(bus).await?;
+                seat::read(bus, &mut doc).await?;
                 let journal = dispatch::journal(bus, &seat::document(name), &doc.value).await?;
                 if dispatch::publishing(&bus.senders, &doc.value, &journal, &msg) {
                     return Ok(Taken::Waits);
@@ -473,7 +596,7 @@ impl SeatRt {
         }
         value = {
             let mut doc = doc.lock().await;
-            doc.reload(bus).await?;
+            seat::read(bus, &mut doc).await?;
             doc.value.clone()
         };
         let cfg = match work::config(name, &value, &state.rules, Some(&self.cfg)) {
@@ -602,10 +725,11 @@ impl SeatRt {
             .map(|(n, d)| (n.clone(), d.clone()))
             .collect();
         for (name, doc) in topics {
-            let value = {
-                let mut doc = doc.lock().await;
-                doc.reload(bus).await?;
-                doc.value.clone()
+            if self.unread.contains_key(&name) {
+                continue;
+            }
+            let Some(value) = self.read_topic(bus, &name, &doc).await? else {
+                continue;
             };
             let Some(closing) = value.get("closing") else {
                 continue;
@@ -668,16 +792,43 @@ impl SeatRt {
     pub(super) async fn finish_topic(
         &mut self,
         bus: &Bus,
-        doc: Document,
         run: RunningTurn,
-        out: Result<TurnOut>,
+        out: TurnOut,
     ) -> Result<()> {
-        let out = out.unwrap_or_else(|_| TurnOut::failed("crashed"));
-        ensure!(
-            work::finish(bus, &doc, &run.id, &out, true).await?,
-            "lost turn"
-        );
         self.activity.turn_ended(bus.hub.clock().now());
+        let doc = run.topic.clone().context("no topic")?;
+        let name = seat::name_of(&doc.lock().await.name).to_owned();
+        self.ends.insert(name.clone(), (run, out));
+        let held = self.unread.contains_key(&name);
+        self.end_topic(bus, &name, held).await
+    }
+
+    /// Write the end of the topic's last turn. While the topic's document cannot be
+    /// read its result is kept, and the control seat goes on. `held`: the document could
+    /// not be read since the turn began, so whoever wrote it may have decided the end.
+    async fn end_topic(&mut self, bus: &Bus, name: &str, held: bool) -> Result<()> {
+        let Some((run, out)) = self.ends.get(name) else {
+            return Ok(());
+        };
+        let doc = run.topic.clone().context("no topic")?;
+        let ended = match work::finish(bus, &doc, &run.id, out, true).await {
+            // The end that the document has instead is out before the note goes.
+            Ok(false) if held => {
+                let mut doc = doc.lock().await;
+                work::publish_ends(bus, &mut doc).await
+            }
+            Ok(decided) => {
+                ensure!(decided, "lost turn");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ended {
+            return self.hold_topic(error);
+        }
+        let Some((run, _)) = self.ends.remove(name) else {
+            return Ok(());
+        };
         // A close run again has no delivery of its own. A send of the seat's
         // own ask that admission found publishing settles before the note goes.
         if let Some(delivery) = run.delivery {
