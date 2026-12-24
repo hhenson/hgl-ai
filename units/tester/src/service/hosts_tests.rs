@@ -656,7 +656,6 @@ async fn a_closure_removes_no_output_of_a_run_that_began_after_it() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[]);
     two.row(OLD, "test-a", &linux(), |r| {
-        r["purpose"] = "gate".into();
         r["about"]["issue"] = 12.into();
         r["status"] = "running".into();
         r["taking"] = true.into();
