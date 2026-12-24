@@ -244,6 +244,11 @@ report, but no longer those whose outcome was dropped. Its service can queue
 a late copy of a finished order as a new one, or take a dropped build or run
 again.
 
+The hub lets the owner's unit and the operator ask for a roll, and deploy itself.
+The console and Slack are refused: what the owner taps goes through the owner's
+unit, whose thread has the request. One of theirs that was taken before is
+carried out.
+
 A request ends with its roll or without it. One for a version that has not
 landed is refused at once, also a rollback to the version that install put
 there first. One that was taken ends without its roll when its build is

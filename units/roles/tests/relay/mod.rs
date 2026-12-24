@@ -11,20 +11,20 @@ use std::{
 
 const DOC: &str = "doc.state.task.demo.12";
 
-/// The run of an architect's turn, held at its start until the test lets it go on.
-struct Held {
+/// The run of a control seat's turn, held at its start until the test lets it go on.
+pub struct Held {
     bridge: TcpListener,
-    env: String,
+    pub env: String,
     address: String,
     token: String,
 }
 
 /// What the bridge took: its connection, with the request still to answer.
-struct Taken(TcpStream, Value);
+pub struct Taken(TcpStream, pub Value);
 
 impl Taken {
     /// Answer with the line `reply`, which the contract has.
-    fn answer(mut self, reply: &str) {
+    pub fn answer(mut self, reply: &str) {
         let read: Value = serde_json::from_str(reply).unwrap();
         let record = json!({"request":self.1,"reply":read});
         let errors = check("cmd.bridge.relay.v2", &record);
@@ -43,11 +43,11 @@ impl Held {
         writeln!(stream, "{line}").unwrap();
         stream
     }
-    fn ask(&self, asked: Value) -> TcpStream {
+    pub fn ask(&self, asked: Value) -> TcpStream {
         self.give(&self.token, asked)
     }
     /// The next request that reaches the bridge, with the bridge's own token.
-    fn taken(&self) -> Taken {
+    pub fn taken(&self) -> Taken {
         let (stream, _) = self.bridge.accept().unwrap();
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -58,7 +58,7 @@ impl Held {
 }
 
 /// Everything until the endpoint closes the connection.
-fn answer(mut stream: TcpStream) -> String {
+pub fn answer(mut stream: TcpStream) -> String {
     let mut line = String::new();
     stream.read_to_string(&mut line).unwrap();
     line
@@ -71,7 +71,7 @@ fn stop_listening(listener: TcpListener) {
     let _ = TcpStream::from(OwnedFd::from(listener)).shutdown(Shutdown::Both);
 }
 
-fn error(stream: TcpStream) -> String {
+pub fn error(stream: TcpStream) -> String {
     let line = answer(stream);
     assert!(!line.contains(TOKEN), "{line}");
     let reply: Value = serde_json::from_str(&line).unwrap();
@@ -79,18 +79,18 @@ fn error(stream: TcpStream) -> String {
     reply["error"].as_str().unwrap().to_owned()
 }
 
-fn read_doc() -> Value {
+pub fn read_doc() -> Value {
     json!({"read":{"doc":DOC}})
 }
 
-fn send(kind: &str) -> Value {
+pub fn send(kind: &str) -> Value {
     json!({"send":{"kind":kind,"body":{"id":"20261218-170511-b07e42","step":"unit"},
         "about":{"repo":"demo","issue":12}}})
 }
 
 impl Fixture {
-    /// Run an architect's bound turn, and `test` while its run waits.
-    fn while_held(&self, test: impl FnOnce(Held)) -> Value {
+    /// Run the control seat's bound turn `req`, and `test` while its run waits.
+    pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
         for name in ["held", "go"] {
             self.fifo(name);
         }
@@ -105,11 +105,10 @@ impl Fixture {
         };
         let (held, mut go) = (open("held"), open("go"));
 
-        let req = self.signoff();
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
         let role = self
-            .bound_command(&req, &bridge)
+            .bound_command(req, &bridge)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -139,14 +138,14 @@ impl Fixture {
             });
             go.write_all(b"go\n").unwrap();
         }
-        self.checked(&req, &ARGS, done.join().unwrap())
+        self.checked(req, &ARGS, done.join().unwrap())
     }
 }
 
 #[test]
 fn a_control_seat_s_run_reads_and_asks_through_its_bridge() {
     let f = Fixture::architect();
-    let r = f.while_held(|held| {
+    let r = f.while_held(&f.signoff(), |held| {
         let bridge = held.bridge.local_addr().unwrap().to_string();
         assert!(!held.env.contains(TOKEN) && !held.env.contains(&bridge));
         let own = format!("HGL_AI_NOTE_ENDPOINT={}\n", held.address);
@@ -200,7 +199,7 @@ fn a_control_seat_s_run_reads_and_asks_through_its_bridge() {
 #[test]
 fn a_lost_answer_is_an_error_for_a_read_and_no_line_for_a_send() {
     let f = Fixture::architect();
-    let r = f.while_held(|held| {
+    let r = f.while_held(&f.signoff(), |held| {
         let read = held.ask(read_doc());
         drop(held.taken());
         assert!(error(read).contains("the bridge did not answer"));

@@ -25,6 +25,7 @@ mod admin;
 mod alive;
 pub use admin::Admin;
 pub(crate) use alive::stand_in;
+mod fault;
 mod gone;
 mod inventory;
 mod landing;
@@ -294,6 +295,8 @@ pub struct Worker {
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
     retry_landing: Arc<tokio::sync::Notify>,
+    /// A build has met a fault of main to tell.
+    faults: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
     admits: Arc<tokio::sync::watch::Sender<bool>>,
@@ -329,6 +332,7 @@ impl Worker {
             replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
+            faults: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
             admits: Default::default(),
@@ -775,7 +779,12 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await;
+            // It is on the disk, whatever becomes of the result.
+            if self.lane.has_met(id) {
+                self.faults.notify_one();
+            }
+            let result = result?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result

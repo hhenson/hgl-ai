@@ -37,6 +37,10 @@ account's apps, mail among them, `--disable plugins` those of plugins, and
 trust without which a checkout's `.codex/config.toml` is not read. No role's profile can
 name a server yet. The stand-in refuses a run without the three.
 
+A result is `refused`, with the provider's message in `error`, where the provider refused
+the content, also after work (#3278), or rejected the turn before any work. Another failure
+after work is a crash.
+
 Each binding keeps its own dated rollouts, session tag and captures.
 
 ## The transcript of an ended task
@@ -72,6 +76,10 @@ and so has one whose limit was reset (#3019). The CLI runs under the login's own
 directory and leaves its state files there. Where it gives no answer, `usage` takes the
 newest applicable rate limits across this login's rollouts, at their own time, and the
 log says why.
+
+It too gets `--disable apps` and `--disable plugins` (#3687). `app-server` does not take
+`--ignore-user-config` (codex-cli 0.177.4), so it still reads a `config.toml` in the
+login's directory.
 
 ## Sources
 

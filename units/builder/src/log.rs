@@ -130,6 +130,12 @@ fn read_in(
             .any(|s| s.name == name && s.log.is_some() && s.first_attempt.is_some())
     {
         format!("{name}@first.log")
+    } else if let Some(name) = step.strip_suffix("@main")
+        && single_component(name)
+        && (summary.steps.iter()).any(|s| s.name == name && s.log.is_some())
+    {
+        // The comparison of a built-in check with main (hgl-ai#4453).
+        format!("{name}@main.log")
     } else if summary.steps.iter().any(|s| {
         let named = |stem: &str, artifacts: &[String]| {
             artifacts.iter().any(|a| a == step)

@@ -239,8 +239,9 @@ impl Drop for Owned {
 struct Cf(CfType);
 
 impl Cf {
+    /// None for a null value, of which no `Cf` is made: its drop would release it.
     fn own(value: CfType) -> Option<Self> {
-        (!value.is_null()).then_some(Self(value))
+        (!value.is_null()).then(|| Self(value))
     }
 
     fn text(text: &CStr) -> Option<Self> {
@@ -253,5 +254,23 @@ impl Drop for Cf {
     fn drop(&mut self) {
         // SAFETY: the value is owned here, not null, and released once.
         unsafe { CFRelease(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `CFRelease` of a null value ends the process (hgl-ai#4635).
+    #[test]
+    fn a_value_that_the_system_does_not_give_is_none_and_is_not_released() {
+        assert!(Cf::own(null()).is_none());
+        assert!(Cf::text(c"Statistics").is_some());
+    }
+
+    /// No registry entry: the lookup of its statistics gives a null value.
+    #[test]
+    fn a_driver_without_statistics_states_no_bytes() {
+        assert_eq!(moved(&Owned(0)), None);
     }
 }

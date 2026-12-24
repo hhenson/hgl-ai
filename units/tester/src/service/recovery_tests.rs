@@ -366,6 +366,36 @@ async fn a_started_run_that_did_not_run_ends_once_across_recovery() {
     }
 }
 
+#[tokio::test]
+async fn a_retry_whose_result_is_owed_names_both_earlier_runs_after_a_restart() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, _) = running(&p, h.as_ref(), false).await;
+    let id = field(&run, "id").unwrap();
+    let (first, fresh) = ("20261218-181501-aaaaaa", "20261218-181502-bbbbbb");
+    amend(h.as_ref(), id, |r| {
+        r["replaces"] = first.into();
+        r["retry_of"] = fresh.into();
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let w = worker(root.path());
+    p.hub.cut("evt.tester.not_run", 0);
+    let ended = Err(anyhow::anyhow!("ended"));
+    assert!(w.finish(h.as_ref(), id, &ended).await.is_err());
+    assert!(p.hub.stored().is_empty());
+    for _ in 0..2 {
+        worker(root.path()).start(h.clone()).await.unwrap();
+        check_ended(&p, h.as_ref(), id, root.path()).await;
+        let sent = p.hub.stored()[0].decode().unwrap();
+        assert_eq!(sent.body["replaces"], first);
+        assert_eq!(sent.body["retry_of"], fresh);
+    }
+}
+
 /// hgl-ai#3245: a packed recipe that does not parse is a run that is not run, and
 /// the parser quotes the line it refuses, with its values. Others are told the
 /// place only.

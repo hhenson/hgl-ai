@@ -103,14 +103,14 @@ fn refresh(paths: &BTreeSet<String>) -> bool {
         && paths.iter().all(|p| kit_dependency(p) || unit_lock(p))
 }
 
-/// The units that these paths of a merge by another lander touch, which can be
-/// several. As after a landing by the rules, a refresh of the kit is none.
+/// The units that these paths of one step of `main` touch, which can be several. The
+/// lock of a unit does not count in a step that touches the kit, whatever else is in it:
+/// the builder makes no version of the unit of it (`version_at` in units/builder/src/lane.rs).
 pub fn units(paths: &BTreeSet<String>) -> BTreeSet<String> {
-    if refresh(paths) {
-        return BTreeSet::new();
-    }
+    let kit = paths.iter().any(|p| p.split('/').next() == Some(KIT));
+    let paths = paths.iter().filter(|p| !(kit && unit_lock(p)));
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
-    let below = paths.iter().filter_map(|p| p.strip_prefix("units/"));
+    let below = paths.filter_map(|p| p.strip_prefix("units/"));
     below
         .filter_map(|rest| rest.split_once('/'))
         .map(|(unit, _)| unit)
@@ -543,6 +543,12 @@ mod tests {
             (&["units/a/x", "kit/Cargo.toml"], &["a"]),
             // The kit's refresh deploys nothing.
             (&["kit/Cargo.lock", "units/a/Cargo.lock"], &[]),
+            (&["kit/Cargo.lock", "units/a/Cargo.lock", "docs/a"], &[]),
+            (&["kit/src/a.rs", "units/a/Cargo.lock"], &[]),
+            (
+                &["kit/Cargo.lock", "units/a/Cargo.lock", "units/b/x"],
+                &["b"],
+            ),
             (&["units/a/Cargo.lock"], &["a"]),
             // A file beside the units, and names that no unit has.
             (&["units/README.md", "units/kit/x", "units/A b/x"], &[]),
