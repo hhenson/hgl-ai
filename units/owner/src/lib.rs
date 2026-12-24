@@ -3,6 +3,7 @@ pub mod command;
 pub mod dry;
 pub mod event;
 pub mod find;
+pub mod gate;
 pub mod import;
 pub mod index;
 pub mod model;

@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 pub const PART_BYTES: usize = 768 * 1024;
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Thread {
     issue: Value,
     comments: BTreeMap<u64, Value>,

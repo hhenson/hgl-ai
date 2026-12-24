@@ -20,7 +20,7 @@ pub struct Step {
 // The state, what it waited for, and the unit. No unit: over all tasks.
 type RowKey = (String, String, Option<String>);
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Usual {
     #[serde(with = "saved::nested")]
     repos: BTreeMap<String, BTreeMap<RowKey, VecDeque<u64>>>,

@@ -30,7 +30,7 @@ struct NotesIndex {
     by_seat: BTreeMap<String, LastNote>,
 }
 // The documents leave `source` out, but the order of notes needs it.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SavedNotes {
     by_task: Option<(LastNote, u8)>,
     by_seat: BTreeMap<String, (LastNote, u8)>,
@@ -86,7 +86,7 @@ impl NotesIndex {
 }
 // A restarted turn may have only an envelope id for an admitted
 // note. Keep its retirement even before its NOTE place becomes known.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct NoteEvidence {
     pub(super) coordinator: bool,
     seq: Option<u64>,
@@ -137,14 +137,14 @@ impl NoteEvidence {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Assignment {
     decided: bool,
     admitted: bool,
     ended: bool,
     row: Value,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
@@ -154,12 +154,12 @@ struct ActiveTurn {
     refused: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ReportedBlock {
     ask: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct NoteTarget {
     ask: Option<String>,
     pr: Option<u64>,
@@ -187,7 +187,7 @@ impl NoteTarget {
 
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum NoteState {
     Pending {
         place: u64,
@@ -242,7 +242,7 @@ enum Wait {
     Landing,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Work {
     row: Value,
     notes: NotesIndex,

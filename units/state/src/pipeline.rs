@@ -17,7 +17,7 @@ pub(super) fn heir<'a>(retries: &'a Retries, id: &'a str) -> &'a str {
     last
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Table {
     #[serde(with = "saved::pairs")]
     rows: BTreeMap<(String, u64), Row>,
@@ -46,10 +46,16 @@ pub struct Table {
     // They are no replaced work, so `gate_replaced` does not list them.
     retried: Retries,
     unresolved_heads: BTreeSet<((String, u64), String)>,
+    // Every PR that an event named.
+    seen: BTreeSet<(String, u64)>,
+    // An event took its task from a later link of its head, where the first
+    // link of its PR names another. A fold before that link had it there.
+    #[serde(skip)]
+    pub(super) moved: bool,
 }
 // One PR head can have a pending Ready from each task that owned the PR
 // before Forge confirmed the push. The PR key already identifies the repo.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ReadyCandidates {
     by_issue: BTreeMap<u64, PendingReady>,
 }
@@ -75,7 +81,7 @@ impl ReadyCandidates {
     }
 }
 // A PR can open and close before there is a live head to publish.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Lifecycle {
     Open(u64),
     // The old row still identifies the PR, but its head came from before
@@ -84,7 +90,7 @@ enum Lifecycle {
     Closed,
 }
 // A result of a gate's test, in the order of EVT.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct GateTest {
     // As in `Row.items`. A verdict has no reason.
     item: Value,
@@ -104,7 +110,7 @@ impl GateTest {
         self.same_slot(old) && (self.not_run || self.item["build"] == old.item["build"])
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Row {
     doc: Value,
     authoritative: bool,
@@ -154,13 +160,13 @@ fn names_head(e: &Event) -> bool {
 
 // Forge can send the comparison separately for an opening or a push.
 // Follow the same head transitions during discovery and publication.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Head {
     sha: String,
     authoritative: bool,
     push: Option<u64>,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Heads {
     replaced: BTreeMap<String, Vec<Value>>,
     #[serde(with = "saved::pairs")]
@@ -286,6 +292,40 @@ impl Heads {
         true
     }
 }
+// The task that an event names for its PR, if the event counts at its place.
+struct LateLink {
+    key: (String, u64),
+    head: Option<((String, u64), String)>,
+    // It is for the head that the PR has, so it links the PR as a whole.
+    current: bool,
+    task: Task,
+}
+impl LateLink {
+    fn find(e: &Event, heads: &mut Heads) -> Option<Self> {
+        heads.record_replacement(e);
+        let key = e.pr()?;
+        if heads.obsolete(e, &key.0) || !heads.observe(&key, e) {
+            return None;
+        }
+        Self::read(e, key, heads)
+    }
+    // `heads` has observed the event.
+    fn read(e: &Event, key: (String, u64), heads: &Heads) -> Option<Self> {
+        let task = e.task().filter(|t| t.repo == key.0)?;
+        let head = e.head();
+        // Also before Forge confirms the head: a Ready that moves it has
+        // done so by now, and the fold takes any other head as stale.
+        let current = head
+            .zip(heads.current.get(&key))
+            .is_none_or(|(h, c)| c.sha == h);
+        Some(Self {
+            head: head.map(|h| (key.clone(), h.into())),
+            key,
+            current,
+            task,
+        })
+    }
+}
 impl Table {
     pub fn replaced(&self, repo: &str) -> &[Value] {
         self.heads
@@ -297,36 +337,51 @@ impl Table {
     pub(super) fn retried(&self, result: &ResultWork) -> bool {
         self.retried.contains_key(&result.id)
     }
-    pub fn needs_discovery(&self, e: &Event) -> bool {
+    pub fn heads(&self) -> Heads {
+        self.heads.clone()
+    }
+    pub fn unseen(&self, key: &(String, u64)) -> bool {
+        !self.seen.contains(key)
+    }
+    // Events of this PR or head were folded without an owner.
+    fn unowned(&self, e: &Event) -> bool {
         let Some(key) = e.pr() else { return false };
         e.task().is_some()
             && (self.orphans.contains(&key)
                 || e.head()
                     .is_some_and(|h| self.unresolved_heads.contains(&(key, h.into()))))
     }
+    // Whether the next event links events that were folded without an owner.
+    // One whose link does not count, such as a replaced result, moves nothing.
+    pub fn needs_discovery(&self, e: &Event) -> bool {
+        if !self.unowned(e) {
+            return false;
+        }
+        let mut heads = self.heads.clone();
+        LateLink::find(e, &mut heads).is_some_and(|link| {
+            link.head
+                .is_some_and(|h| !self.first_head_link.contains_key(&h))
+                || (link.current && !self.first_link.contains_key(&link.key))
+        })
+    }
     // A link can arrive after comments or reviews. Discover it before
     // replay, subject to the same forge head that was known at its place.
-    pub fn discover(&mut self, e: &Event, heads: &mut Heads) {
-        heads.record_replacement(e);
-        let Some(key) = e.pr() else { return };
-        if heads.obsolete(e, &key.0) || !heads.observe(&key, e) {
-            return;
+    // True: it is new to events that this table has folded already.
+    pub fn discover(&mut self, e: &Event, heads: &mut Heads) -> bool {
+        let unowned = self.unowned(e);
+        LateLink::find(e, heads).is_some_and(|link| self.keep_link(link)) && unowned
+    }
+    fn keep_link(&mut self, link: LateLink) -> bool {
+        let known = self.first_head_link.len() + self.first_link.len();
+        if let Some(head) = link.head {
+            self.first_head_link
+                .entry(head)
+                .or_insert_with(|| link.task.clone());
         }
-        if let Some(h) = e.head() {
-            if let Some(t) = e.task().filter(|t| t.repo == key.0) {
-                self.first_head_link
-                    .entry((key.clone(), h.into()))
-                    .or_insert(t);
-            }
-            // Also before Forge confirms the head: a Ready that moves it has
-            // done so by now, and the fold takes any other head as stale.
-            if heads.current.get(&key).is_some_and(|c| c.sha != h) {
-                return;
-            }
+        if link.current {
+            self.first_link.entry(link.key).or_insert(link.task);
         }
-        if let Some(t) = e.task().filter(|t| t.repo == key.0) {
-            self.first_link.entry(key).or_insert(t);
-        }
+        self.first_head_link.len() + self.first_link.len() > known
     }
     pub fn link(&self, key: &(String, u64)) -> Option<&Task> {
         self.links.get(key).or_else(|| self.first_link.get(key))
@@ -355,9 +410,16 @@ impl Table {
         let history = head
             .as_ref()
             .and_then(|k| self.history.get(k))
-            .or_else(|| self.links.get(key))
-            .or_else(|| head.as_ref().and_then(|k| self.first_head_link.get(k)))
-            .cloned();
+            .or_else(|| self.links.get(key));
+        let later = head
+            .as_ref()
+            .filter(|_| history.is_none())
+            .and_then(|k| self.first_head_link.get(k));
+        let moved = later
+            .zip(self.first_link.get(key))
+            .is_some_and(|(a, b)| a != b);
+        let history = history.or(later).cloned();
+        self.moved |= moved;
         // A review joined only by PR number can still acquire an exact
         // head link later. Resolve it again even after the PR has an owner.
         if history.is_none()
@@ -500,6 +562,11 @@ impl Table {
             return None;
         }
         let pr = e.pr();
+        if let Some(key) = &pr
+            && self.unseen(key)
+        {
+            self.seen.insert(key.clone());
+        }
         if pr.is_none() && e.kind == "evt.roles.ready" {
             self.defer_ready(e);
             return None;
@@ -554,6 +621,10 @@ impl Table {
         let merged = self.heads.merged.contains(&key);
         if !self.heads.observe(&key, e) {
             return None;
+        }
+        // A replay has found it already.
+        if let Some(link) = LateLink::read(e, key.clone(), &self.heads) {
+            self.keep_link(link);
         }
         let historical = if e.kind == "evt.lander.landed" {
             // Picture folds the named task. Reconcile the displaced

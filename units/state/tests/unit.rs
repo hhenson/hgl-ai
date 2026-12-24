@@ -4701,6 +4701,8 @@ async fn rebuild_decision_survives_repeated_target_failures() {
     }
 }
 
+#[path = "support/late.rs"]
+mod late;
 #[path = "support/rejection.rs"]
 mod rejection;
 #[path = "support/saved.rs"]
