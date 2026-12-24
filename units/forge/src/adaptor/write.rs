@@ -386,6 +386,7 @@ async fn attempt(
         repo,
         asked,
         writer: 0,
+        hub,
     };
     if let Some(settled) = &saved.record.settled {
         return repeat(&target, settled).await;
