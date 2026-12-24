@@ -923,18 +923,10 @@ fn drive_at_width<const WIDTH: usize>(
         }
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
-    let mut workspace = ws.clone();
-    if let Some(unit) = recipe.unit.as_deref()
-        && unit != crate::unit::REPOSITORY
-    {
-        workspace.src = format!(
-            "{}/{}",
-            ws.src,
-            crate::unit::dir(crate::unit::package(unit))
-        );
-    }
+    let unit = recipe.unit.as_deref().unwrap_or(crate::unit::REPOSITORY);
+    let dir = crate::unit::dir(crate::unit::package(unit));
     if runs_a_step && !cancel.is_cancelled() {
-        match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+        match exec.fetch_dependencies(ws, &dir, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
@@ -968,7 +960,7 @@ fn drive_at_width<const WIDTH: usize>(
         && meta.builder_job
         && (opts.gate || opts.gate_rerun)
         && let Some(why) =
-            exec.gate_preflight(&workspace, &log_dir.join("cargo-preflight.log"), cancel)
+            exec.gate_preflight(ws, &dir, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {
             summary: not_run(s, why),

@@ -1,6 +1,6 @@
 //! The search in the copy of the issues' text (hgl-ai#3982).
 use super::*;
-use crate::command::{ask, parse};
+use crate::command::{self, ask, parse};
 use crate::http::Reply as Page;
 use hgl_ai_kit::{
     Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp, hub::relay::RelayHub,
@@ -10,6 +10,8 @@ use std::sync::Mutex as Lock;
 
 const API: &str = "https://forge.example/api/v1";
 const NEVER: &str = "19700101T000000Z";
+
+mod whole;
 
 /// Each wait on it ends at once, at its time.
 struct Leaping(Lock<Time>);
@@ -49,13 +51,14 @@ struct Forge {
 impl Forge {
     fn item(&mut self, number: u64, title: &str, body: &str, at: &str) {
         let row = json!({"number":number,"title":title,"body":body,"state":"open","comments":0,
-            "updated_at":at});
+            "labels":[],"user":{"login":"ada"},"created_at":"2026-12-01T09:00:00Z","updated_at":at});
         self.items.insert(number, row);
     }
 
     fn comment(&mut self, number: u64, id: u64, body: &str, at: &str) {
         let of = format!("https://forge.example/Owner/alpha/issues/{number}");
-        let row = json!({"id":id,"body":body,"updated_at":at,"issue_url":of,"pull_request_url":""});
+        let row = json!({"id":id,"body":body,"user":{"login":"bob"},"created_at":at,
+            "updated_at":at,"issue_url":of,"pull_request_url":""});
         let rows = self.comments.entry(number).or_default();
         rows.retain(|row| row["id"] != id);
         rows.push(row);
@@ -140,7 +143,18 @@ fn texts(script: &Arc<Scripted>, dir: &std::path::Path) -> find::Texts {
 
 /// The answer of `texts` to `who`.
 async fn answered(texts: &find::Texts, clock: &Leaping, who: &str, body: Value) -> Reply {
-    let (env, body) = Draft::new(find::REQUEST, body).stamp(who, clock);
+    answered_in(1, texts, clock, who, body).await
+}
+
+/// The same, asked in this version.
+async fn answered_in(
+    v: u32,
+    texts: &find::Texts,
+    clock: &Leaping,
+    who: &str,
+    body: Value,
+) -> Reply {
+    let (env, body) = Draft::new(find::REQUEST, body).v(v).stamp(who, clock);
     let place = Place::new("REQ", 1);
     texts.answer(clock, &Message { env, body, place }).await
 }
@@ -734,8 +748,20 @@ async fn the_command_searches_by_the_relay_of_a_turn() {
         .unwrap()
         .unwrap();
     let run = async |words: &str| {
-        let body = parse(&["issues", "find", words, "--open"], &chrono::Utc).unwrap();
-        ask(&turn, body, 30).await.unwrap()
+        let mut place = command::Place {
+            zone: &chrono::Utc,
+            now: Time::UNIX_EPOCH,
+            read: &mut |_| unreachable!("a search reads no file"),
+        };
+        let asked = parse(&["issues", "find", words, "--open"], &mut place).unwrap();
+        ask(
+            &turn,
+            asked,
+            &command::Caller::default(),
+            &mut std::io::sink(),
+        )
+        .await
+        .unwrap()
     };
     let done = run("passkey").await;
     assert_eq!(done.value["issues"].as_array().unwrap().len(), 1);

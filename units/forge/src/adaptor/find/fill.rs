@@ -5,7 +5,7 @@
 //! One worker makes all requests, each a while after the last.
 use super::{
     Held, Seen, Target, Texts,
-    files::{Comment, Entry, Files, Item, Mark},
+    files::{Comment, Entry, Files, Item, Mark, Text},
 };
 use crate::{Error, ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, Result, http, not_found, resp};
 use chrono::{DateTime, Duration, Utc};
@@ -43,11 +43,31 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 
-fn updated(row: &Value) -> Result<String> {
-    let at = row["updated_at"].as_str();
-    let at = at.and_then(|at| DateTime::parse_from_rfc3339(at).ok());
-    at.map(|at| utc_stamp(at.with_timezone(&Utc)))
-        .ok_or_else(|| resp("the copy of the issues", "a row has no time"))
+fn stamp(row: &Value, field: &str) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(row[field].as_str()?).ok()?;
+    Some(utc_stamp(at.with_timezone(&Utc)))
+}
+
+fn time(row: &Value, field: &str) -> Result<String> {
+    stamp(row, field).ok_or_else(|| resp("the copy of the issues", "a row has no time"))
+}
+
+fn written(row: &Value) -> Text {
+    let by = row["user"]["login"].as_str().filter(|by| !by.is_empty());
+    Text {
+        body: text(&row["body"]),
+        by: by.map(str::to_owned),
+        at: stamp(row, "created_at"),
+    }
+}
+
+/// Its labels in the order of their names, whatever order the forge gives them in.
+fn labels(row: &Value) -> Vec<String> {
+    let all = row["labels"].as_array().into_iter().flatten();
+    let names = all.map(|label| text(&label["name"]));
+    let mut names: Vec<String> = names.filter(|name| !name.is_empty()).collect();
+    names.sort();
+    names
 }
 
 /// The issue or pull request that a comment of the repository's list is on.
@@ -238,7 +258,7 @@ impl Texts {
     /// Whether the copy lacks what this row of a list shows. A row that is older than the
     /// copy shows nothing.
     fn lacks(&self, repo: &str, number: u64, row: &Value) -> Result<bool> {
-        let at = updated(row)?;
+        let at = time(row, "updated_at")?;
         let held = self.held();
         let entry = held.get(repo).and_then(|h| h.items.get(&number));
         Ok(entry.is_none_or(|e| {
@@ -246,7 +266,8 @@ impl Texts {
                 || at == e.updated_at
                     && (row["comments"].as_u64().unwrap_or_default() != e.count
                         || row["state"] != e.state.as_str()
-                        || row["title"] != e.title.as_str())
+                        || row["title"] != e.title.as_str()
+                        || labels(row) != e.labels)
         }))
     }
 
@@ -293,7 +314,7 @@ impl Texts {
                 let all = self.comments(clock, repo, &path).await?.into_iter();
                 let all = all.map(|(id, row)| Comment {
                     id,
-                    body: text(&row["body"]),
+                    text: written(&row),
                 });
                 all.collect()
             }
@@ -301,9 +322,12 @@ impl Texts {
         let item = Item {
             number,
             title: text(&row["title"]),
-            body: text(&row["body"]),
+            text: written(row),
             state,
-            updated_at: updated(row)?,
+            labels: labels(row),
+            pull: !row["pull_request"].is_null(),
+            created_at: time(row, "created_at")?,
+            updated_at: time(row, "updated_at")?,
             count,
             comments,
         };
@@ -408,16 +432,22 @@ impl Texts {
             "{}/issues/comments?since={since}",
             repo.repo_api(&repo.repo)?
         );
-        let mut found: BTreeMap<u64, Vec<Comment>> = BTreeMap::new();
+        let mut found: BTreeMap<u64, Vec<(u64, String)>> = BTreeMap::new();
         for (id, row) in self.comments(clock, repo, &path).await? {
             if let Some(number) = commented(&row) {
                 let body = text(&row["body"]);
-                found.entry(number).or_default().push(Comment { id, body });
+                found.entry(number).or_default().push((id, body));
             }
         }
         for (number, comments) in found {
             let item = files.item(number);
-            let same = item.is_some_and(|i| comments.iter().all(|c| i.comments.contains(c)));
+            let same = item.is_some_and(|i| {
+                let has = |(id, body): &(u64, String)| {
+                    let mut own = i.comments.iter();
+                    own.any(|c| c.id == *id && c.text.body == *body)
+                };
+                comments.iter().all(has)
+            });
             if !same {
                 self.hear(&repo.repo, number, clock.now());
             }

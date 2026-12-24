@@ -128,6 +128,52 @@ fn one_that_ended_and_is_not_collected_is_not_alive() {
     child.wait().unwrap();
 }
 
+/// hgl-ai#3618: where libproc refuses the lookup (the single-user Seatbelt profile), the
+/// answer to signal 0 alone is not an end: a running child is alive, an ended one that is
+/// not collected is not, and what is no child of this process is taken to run. The lookup
+/// itself tells a running one, a zombie and a vanished PID apart where it is allowed. Where it is
+/// refused, the test accepts `denied` from it and goes by the other two alone.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_denied_lookup_is_not_an_ended_process() {
+    use hgl_ai_kit::adaptor::proc::testing::{alive_when_lookup_is_denied as unseen, lookup};
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    // Under the single-user Seatbelt profile the lookup says `denied` of every process: what
+    // it says is then no part of the test, which goes by signal 0 and `waitid` alone.
+    let says = |what: &str| {
+        let seen = lookup(pid);
+        assert!(seen == what || seen == "denied", "{seen} for {what}");
+    };
+    says("running");
+    assert!(unseen(pid));
+    // Not a child of this process, so nothing tells it ended: still there.
+    assert!(unseen(
+        i32::try_from(std::os::unix::process::parent_id()).unwrap()
+    ));
+    drop(child.stdin.take());
+    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
+    // child to be collected below.
+    let ended = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(ended, 0);
+    says("zombie");
+    assert!(!unseen(pid) && !alive(pid));
+    child.wait().unwrap();
+    says("gone");
+    assert!(!alive(pid));
+}
+
 #[tokio::test]
 async fn spawn_failures_that_a_retry_cannot_fix() {
     let d = OwnedDir::new("kit-proc").unwrap();

@@ -162,6 +162,21 @@ pub(super) async fn ask_35(fleet: &Fleet, head: &str) -> Result<()> {
     Ok(())
 }
 
+/// The landing settings become `text` while the lander waits for the answer to its `nth`
+/// question for the forge's identity from now on.
+pub(super) fn settings_at_identity(fleet: &Fleet, nth: usize, text: &str) -> Result<()> {
+    let hooks = fleet.rig.primary.path().join("hooks");
+    std::fs::write(hooks.join("landing.new"), text)?;
+    let landing = fleet.dir.path().join("landing.toml");
+    let run = format!(
+        "echo >>\"$here/identities\"\n\
+         if [ \"$(wc -l <\"$here/identities\")\" -eq {nth} ]; then\n\
+         cp \"$here/landing.new\" '{}'\nfi\n",
+        landing.display()
+    );
+    Ok(std::fs::write(hooks.join("on-identity"), run)?)
+}
+
 /// The record of this override.
 pub(super) fn record(hub: &MemoryHub, id: &str) -> Value {
     let records = stated(hub, "evt.lander.override");
@@ -391,6 +406,162 @@ async fn a_repeated_override_records_all_that_was_set_aside() -> Result<()> {
         "merge":open["staged"]["merge"],"state":"Dispatched","main":"main does not hold",
         "outcome":"missed"});
     assert_eq!(said["after"], expected);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The owner sets `followed` while a `set-aside` waits: for the lease, or for the kit's
+/// next request after a write that failed. Only one that is saved by then is done.
+#[tokio::test]
+async fn a_set_aside_that_waits_does_nothing_once_the_repository_is_followed() -> Result<()> {
+    for (cut, done) in [
+        // The lease is not taken.
+        (Some((KEY, 0)), false),
+        // The public queue is written with the lease, and again after the save.
+        (Some((QUEUE, 1)), true),
+        (None, false),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_open(&fleet, &hub, false).await?;
+        let open = attempt_of(&hub);
+        renew(&fleet)?;
+        let mark = fleet.on(MARK).await?;
+        let (_lander, mut running) = fleet.start(fleet.site()).await?;
+        let words = [("outcome", "missed")];
+        let ask = aside(&fleet, "aside", &open, &words);
+        let follow = || super::follow::settings(&fleet, "followed=true");
+        let (reply, changed) = if let Some((name, after)) = cut {
+            hub.cut(name, after);
+            tokio::join!(ask, async {
+                running.wait(|s| s.deferred.len() == 1).await;
+                let changed = follow();
+                fleet.clock.advance(seconds(RETRY));
+                changed
+            })
+        } else {
+            let lease = hub.gate(&format!("get:{KEY}"));
+            tokio::join!(ask, async {
+                lease.reached().await;
+                let changed = follow();
+                lease.open();
+                changed
+            })
+        };
+        changed?;
+        let reply = reply?;
+        if done {
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+            let after = &record(&hub, "aside")["after"];
+            assert_eq!(after["attempt"], open["nonce"]);
+            assert_eq!(attempt_of(&hub), Value::Null);
+        } else {
+            let why = refusal(reply);
+            assert!(why.contains("another lander"), "{cut:?}: {why}");
+            assert_eq!(fleet.on(MARK).await?, mark, "{cut:?}");
+            assert_eq!(attempt_of(&hub), open, "{cut:?}");
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// `followed` is set while the `set-aside` makes its fence: its second question for the
+/// forge's identity is the one for the mark.
+#[tokio::test]
+async fn a_set_aside_moves_no_mark_once_the_repository_is_followed() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    left_open(&fleet, &hub, false).await?;
+    let open = attempt_of(&hub);
+    renew(&fleet)?;
+    let mark = fleet.on(MARK).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let followed = "[landing]\noverriders=['operator']\n[github.gate.demo]\nfollowed=true\n";
+    settings_at_identity(&fleet, 2, followed)?;
+    let why = refusal(aside(&fleet, "aside", &open, &[("outcome", "missed")]).await?);
+    assert!(why.contains("another lander"), "{why}");
+    assert_eq!(fleet.on(MARK).await?, mark);
+    assert_eq!(attempt_of(&hub), open);
+    running.stop().await?;
+    Ok(())
+}
+
+/// Hold the second call at `point`, or with `later` the next read of the journal after it,
+/// and set `followed` meanwhile. The override `id` is refused and not saved.
+async fn followed_at(
+    fleet: &Fleet,
+    hub: &MemoryHub,
+    (point, later): (&str, bool),
+    id: &str,
+    ask: impl Future<Output = Result<Reply>>,
+) -> Result<()> {
+    let calls = [(); 2].map(|()| hub.gate(point));
+    calls[0].open();
+    let (reply, changed) = tokio::join!(ask, async {
+        calls[1].reached().await;
+        let mut held = calls[1].clone();
+        if later {
+            held = hub.gate(&format!("get:{KEY}"));
+            calls[1].open();
+            held.reached().await;
+        }
+        let changed = super::follow::settings(fleet, "followed=true");
+        held.open();
+        changed
+    });
+    changed?;
+    let why = refusal(reply?);
+    assert!(why.contains("another lander"), "{point} {later}: {why}");
+    let last = hub.writes().into_iter().rfind(|w| w.name == KEY).unwrap();
+    let drops = last.value["drops"].as_array().cloned();
+    let saved = drops.is_some_and(|all| all.iter().any(|d| d["by"] == id));
+    assert!(!saved, "{point} {later}");
+    Ok(())
+}
+
+/// The settings change at the last call of the hub before the save, or while that confirms
+/// the lease.
+#[tokio::test]
+async fn a_set_aside_or_a_drop_is_not_saved_once_the_repository_is_followed() -> Result<()> {
+    for later in [false, true] {
+        followed_before_the_save(later).await?;
+    }
+    Ok(())
+}
+
+async fn followed_before_the_save(later: bool) -> Result<()> {
+    // An attempt that is over takes no outcome, and moves no mark.
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, finished).await;
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(seconds(600));
+    let over = attempt_of(&hub);
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    // The lease is taken, and then refreshed after `main` was read.
+    let ask = aside(&fleet, "aside", &over, &[]);
+    let point = format!("put:{KEY}");
+    followed_at(&fleet, &hub, (point.as_str(), later), "aside", ask).await?;
+    assert_eq!(attempt_of(&hub), over);
+    running.stop().await?;
+
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let asks = fleet.asks().await?;
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,
+        "at":1,"id":"land-34"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let request = Draft::new("req.lander.override", body).id("drop-34");
+    // An earlier drop by this request is looked for twice.
+    let ask = fleet.ask("operator", request);
+    let point = "get:doc.lander.dropped.demo.drop-34";
+    followed_at(&fleet, &hub, (point, later), "drop-34", ask).await?;
+    assert_eq!(asks.as_array().unwrap().len(), 1);
+    assert_eq!(fleet.asks().await?, asks);
     running.stop().await?;
     Ok(())
 }
