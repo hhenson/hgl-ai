@@ -287,6 +287,16 @@ mod imp {
     impl Bound {
         /// Whether the process got the signal.
         pub fn signal(&self, signal: libc::c_int) -> bool {
+            self.send(signal).is_ok()
+        }
+
+        /// Whether the process is gone. One that may not be signalled is there.
+        pub fn gone(&self) -> bool {
+            self.send(0)
+                .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+        }
+
+        fn send(&self, signal: libc::c_int) -> std::io::Result<()> {
             let info = std::ptr::null::<libc::siginfo_t>();
             // SAFETY: pidfd_send_signal(2) with a null siginfo only sends the signal.
             let sent = unsafe {
@@ -298,7 +308,11 @@ mod imp {
                     0,
                 )
             };
-            sent == 0
+            if sent == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
         }
     }
 
@@ -366,8 +380,9 @@ mod imp {
                         .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == name))
                 })
             };
-            // Still there after the reads, so they were of the process that is bound.
-            if (holds || named()) && bound.signal(0) {
+            // Still there after the reads, so they were of the process that is bound. One that
+            // no signal can reach counts too: the run is not gone then.
+            if (holds || named()) && !bound.gone() {
                 found.insert(proc, bound);
             }
         }
@@ -676,6 +691,14 @@ mod left {
         assert_eq!(groups.0[&10], BTreeSet::from([p(11, 6)]));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_may_not_be_signalled_is_not_gone() {
+        // The first process is another user's, unless root runs this.
+        let first = imp::bind(1).unwrap().unwrap();
+        assert!(!first.gone());
+    }
+
     #[test]
     fn groups_that_were_not_ended_are_there_for_the_next_try_of_this_boot() {
         let dir = tempfile::tempdir().unwrap();
@@ -730,6 +753,8 @@ mod tests {
         child.wait().unwrap();
         // The number is free for another one.
         assert!(!bound.signal(libc::SIGWINCH));
+        #[cfg(target_os = "linux")]
+        assert!(bound.gone());
     }
 
     /// hgl-ai#4880: the holder ends at TERM, and its child neither ends nor has the lock.
