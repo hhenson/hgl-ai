@@ -642,7 +642,6 @@ impl Bridge {
                     }
                 }
                 self.reconcile().await?;
-                self.trim();
                 Ok::<_, anyhow::Error>(true)
             };
             tokio::select! {
@@ -669,19 +668,6 @@ impl Bridge {
         self.binds.clear();
         let _ = done.send(());
         std::future::pending().await
-    }
-
-    /// Bound what the queued notes hold in memory.
-    fn trim(&mut self) {
-        let window = self.state.tuning.held_notes;
-        // The deputy's few notes are the owner's words. Each body says the model and the
-        // thread, which decide at each look whether the note waits.
-        for seat in self.seats.values_mut().filter(|s| !deputy::is(&s.cfg)) {
-            held::trim(&mut seat.pending, window);
-        }
-        for bound in self.bound.values_mut() {
-            bound.trim(window);
-        }
     }
 
     /// Return every note that is held, so that the next start is given each
