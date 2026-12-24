@@ -70,20 +70,21 @@ It derives nothing. A row is put in a group by its own fields and in the queue i
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
 issues that it names. The unit stands behind it. A landed one whose title has a priority
 (`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
-never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
-coordinator parked it, and its words stand beside it. `for: owner` with the
-detail `blocked` is "Reported as blocked": state writes that word for each `evt.roles.blocked`,
-without its text, so nobody can tell here whether other work or a person ends it. It is not
-counted for a person. With an open question about the task it waits for the answer. Open issues that are not labelled ready are counted, not
-listed. A state, a reason or an event that this version does not know is shown as it is
-stated. A document that is not as its contract has it is named on the page and not shown.
-Known secrets and home paths are masked.
+never shown as a question to a person. `for: owner` is one for a person, with a worker or
+without, and `state.detail` stands beside it. `for: owner` with the detail `blocked` is
+"Reported as blocked": state writes that word for each `evt.roles.blocked`, without its text, so
+nobody can tell here whether other work or a person ends it. It is not counted for a person.
+With an open question about the task it waits for the answer. Open issues that are not labelled
+ready are counted, not listed. A state, a reason or an event that this version does not know is
+shown as it is stated. A document that is not as its contract has it is named on the page and
+not shown. Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
-- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
-  place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
-  stands in the queue too.
+- `doc.state.task`: that a clash with newer code blocks a task. Wanted of unit state: after
+  an `evt.lander.refused` of kind `CONFLICT`, `state.detail` with the event's `line`, which
+  names the clash (hgl-ai#4447). Now it has only the `failure`, `blocked`.
+  The page names the clash only where the coordinator's reason, in `state.detail`, does.
 - `doc.state.task`: that a task is blocked by other work (the label `blocked`), as a `for` of
   its own, with the issues that it waits for; and the text of a reported block (hgl-ai#4414).
   Until then the page names no such issue and says "Blocked by other work" of no task. A
