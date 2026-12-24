@@ -1,8 +1,8 @@
 {
   "env": {
-    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2Y6",
+    "id": "01JFH3Q8Z5X9K2M4N6P8R0T2Y3",
     "kind": "req.release.override",
-    "v": 1,
+    "v": 2,
     "time": "20261218T120000Z",
     "sender": "operator",
     "until": "20261218T120500Z"
@@ -10,9 +10,9 @@
   "body": {
     "way": "publish",
     "item": {
-      "head": "89abcdef0123456789abcdef0123456789abcdef"
+      "repo": "example-repo",
+      "head": "2026.12.13"
     },
-    "history": "squash",
-    "reason": "no repository named"
+    "reason": "a tag is not a commit"
   }
 }
