@@ -54,6 +54,14 @@ impl Trees {
         if !real_dir(&p.root)? {
             if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
+                if p.moving().is_some() {
+                    // A renewal of the mark stopped halfway. Only the operator hears where.
+                    let receipt = self.renew_mark(p)?;
+                    if salvage {
+                        return Ok(receipt);
+                    }
+                    return Err(TreeError::Refused("gone", format!("{key} is gone")));
+                }
                 // With the number of a life left behind, the mark was lost.
                 let lost = p.numbered().symlink_metadata().is_ok();
                 publish(&p.mark(), &json!({"key":key,"life":0,"unknown":lost}))?;
@@ -270,25 +278,26 @@ impl Trees {
 
     /// Keep v2's patch path for a single tree. For multiple trees return
     /// one index of all the patches, each beside its optional Git bundle.
-    pub(crate) fn salvage_path(
-        &self,
-        mut patches: BTreeMap<String, PathBuf>,
-    ) -> Result<Option<PathBuf>> {
+    fn salvage_path(&self, mut patches: BTreeMap<String, PathBuf>) -> Result<Option<PathBuf>> {
         if patches.len() <= 1 {
             return Ok(patches.pop_first().map(|(_, path)| path));
         }
+        self.write_index(&patches).map(Some)
+    }
+
+    pub(crate) fn write_index(&self, patches: &BTreeMap<String, PathBuf>) -> Result<PathBuf> {
         let dir = self.layout.salvage_dir();
         let mut index = tempfile::Builder::new()
             .prefix("trees-")
             .suffix(".json")
             .tempfile_in(&dir)
             .map_err(|e| TreeError::io(&dir, e))?;
-        serde_json::to_writer_pretty(&mut index, &patches).map_err(|source| TreeError::Json {
+        serde_json::to_writer_pretty(&mut index, patches).map_err(|source| TreeError::Json {
             path: index.path().to_owned(),
             source,
         })?;
         let (_, path) = index.keep().map_err(|e| TreeError::io(&dir, e.error))?;
-        Ok(Some(path))
+        Ok(path)
     }
 
     /// The record of the removal that retired the place, and where it is.
@@ -328,15 +337,8 @@ impl Trees {
             // index names, each staged patch and each bundle.
             (Some("delete"), None) => {
                 let files = journal["files"].as_array();
-                let there = |file: &Value| {
-                    file["path"].as_str().is_some_and(|path| {
-                        Path::new(path)
-                            .symlink_metadata()
-                            .is_ok_and(|m| m.is_file() && file["bytes"].as_u64() == Some(m.len()))
-                    })
-                };
                 files.is_some_and(|files| {
-                    files.iter().all(there)
+                    files.iter().all(keep::is_listed)
                         && saved
                             .iter()
                             .all(|path| files.iter().any(|file| file["path"] == *path))
@@ -365,19 +367,23 @@ impl Trees {
     pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
         let retired = p.retired();
         let marker = p.mark();
-        let (path, journal) = self.journal(p)?;
-        let mut receipt = journal["result"].clone();
+        let (path, mut journal) = self.journal(p)?;
         let keep = journal["disposal"] == "keep";
         // Keep the journal outside the directory before clearing it.
         if path != marker {
             if marker.is_dir() {
-                // No file replaces it.
-                let salvage = self.layout.salvage_dir();
-                mkdir(&salvage)?;
-                keep::set_unread(&marker, &salvage, "mark-unread-")?;
+                // No file replaces it. The journal names its new place before it moves.
+                let to = match journal["result"]["mark"].as_str().map(PathBuf::from) {
+                    Some(to) if to.parent().is_some_and(Path::is_dir) && !to.exists() => to,
+                    _ => self.mark_dir(p)?,
+                };
+                journal["result"]["mark"] = json!(to);
+                publish(&path, &journal)?;
+                std::fs::rename(&marker, &to).map_err(|e| TreeError::io(&marker, e))?;
             }
             publish(&marker, &journal)?;
         }
+        let mut receipt = journal["result"].clone();
         if p.task.is_some() {
             // Without the mark this still tells that the place was removed.
             p.keep_number(journal["life"].as_u64().unwrap_or_default())?;

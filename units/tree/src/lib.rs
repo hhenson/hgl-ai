@@ -986,7 +986,8 @@ impl Trees {
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
         // A record that cannot be read gives up neither a branch nor a file.
-        let marked = keep::set_aside_record(&dir).is_some();
+        let own = keep::set_aside_record(&dir);
+        let marked = own.is_some();
         let noted = keep::saved_legacy(&dir);
         let resumed = !record.is_file() && (marked || noted.is_some());
         if resumed && !marked && !keep::no_source(&dir) {
@@ -996,10 +997,7 @@ impl Trees {
             )));
         }
         let known = noted.as_ref().map(|noted| noted.file.clone());
-        let file = read_task(&dir)
-            .or_else(|_| read_task_file(&removing))
-            .ok()
-            .or(known);
+        let file = read_task(&dir).ok().or(own).or(known);
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -1014,8 +1012,8 @@ impl Trees {
         // (checked out, or named in its `task.json`): it took it over after an interrupted
         // removal (hgl-ai#89), and keeps it.
         let local = file.as_ref().and_then(|f| f.local()).map(str::to_string);
-        // With the note alone it stays: only the tree's own record gives it up.
-        let local = local.filter(|_| !resumed || marked);
+        // It stays with the note alone: only the tree's own record gives it up.
+        let local = local.filter(|_| record.is_file() || marked);
         let taken = match (&clone, &local) {
             (Some(c), Some(b)) => self.live_tree_of(c, &task.repo, b, Some(&dir))?,
             _ => None,

@@ -145,8 +145,9 @@ impl Trees {
             Ok(done) => return Ok(done),
             Err(why) => why,
         };
-        let mut journal = match known {
-            Ok(journal) => journal,
+        // As it is now: the try may have added to it.
+        let mut journal = match self.journal(p) {
+            Ok((_, journal)) => journal,
             Err(_) => return self.keep_rest(p, None, &why),
         };
         let undeletable = matches!(why, TreeError::Remove { .. });
@@ -218,7 +219,7 @@ impl Trees {
             }
         };
         // What was saved before stays the receipt's salvage, with the rest beside it.
-        saved.retain(|path| journal["kept"] != **path);
+        saved.retain(|path| journal["kept"] != **path && journal["result"]["mark"] != **path);
         journal["result"]["kept"] = match saved.is_empty() {
             true => Value::Null,
             false => json!(kept.path()),
@@ -249,6 +250,8 @@ impl Trees {
     fn saved_before(&self, p: &Place) -> Result<(Vec<String>, Vec<Value>, Option<String>)> {
         let salvage = self.layout.salvage_dir();
         let (mut saved, mut old) = (Vec::new(), None);
+        // What is there, but not as it was written.
+        let mut damaged = Vec::new();
         for path in [p.journal_path(&p.retired()), p.mark()] {
             let text = read_regular(&path).unwrap_or_default();
             let journal: Value = serde_json::from_str(&text).unwrap_or_default();
@@ -263,40 +266,74 @@ impl Trees {
                         m.is_file() || m.is_dir() && !read_dir(path).is_ok_and(|d| d.is_empty())
                     })
             };
+            let listed: Vec<_> = journal["files"].as_array().into_iter().flatten().collect();
+            let whole = |path: &String| {
+                there(path)
+                    && listed
+                        .iter()
+                        .filter(|file| file["path"] == **path && file["bytes"].is_u64())
+                        .all(|file| is_listed(file))
+            };
             let mut named = saved_paths(&journal);
-            let files = journal["files"].as_array().into_iter().flatten();
-            let files: Vec<_> = files
+            let files: Vec<_> = listed
+                .iter()
                 .filter_map(|file| Some(file["path"].as_str()?.to_owned()))
                 .collect();
-            if !named.iter().chain(&files).all(there) {
+            if !named.iter().chain(&files).all(whole) {
                 // An index, or a patch that names a staged one or a bundle, may be lost.
                 named.extend(files);
             }
             for path in named {
-                if there(&path) && !saved.contains(&path) {
-                    saved.push(path);
+                if !there(&path) || saved.contains(&path) {
+                    continue;
                 }
+                if !whole(&path) {
+                    damaged.push(path.clone());
+                }
+                saved.push(path);
             }
             let tip = journal["old"]
                 .as_str()
                 .filter(|tip| check_head(tip).is_ok());
             old = old.or(tip.map(str::to_owned));
         }
-        let files = saved.iter().map(|path| json!({"path":path})).collect();
-        if saved.len() > 1 {
+        let files = saved
+            .iter()
+            .map(|path| {
+                let file = Path::new(path).symlink_metadata().ok();
+                let file = file.filter(|m| m.is_file());
+                json!({"path":path,"bytes":file.map(|m| m.len())})
+            })
+            .collect();
+        if saved.len() > 1 || !damaged.is_empty() {
             // The receipt names one path: a new index of all that is still there.
-            let named = saved.iter().map(|path| {
-                let path = PathBuf::from(path);
-                let name = path.strip_prefix(&salvage).unwrap_or(&path);
-                (name.display().to_string(), path)
+            let named = saved.iter().map(|text| {
+                let path = PathBuf::from(text);
+                let name = path.strip_prefix(&salvage).unwrap_or(&path).display();
+                let name = if damaged.contains(text) {
+                    format!("damaged: {name}")
+                } else {
+                    name.to_string()
+                };
+                (name, path)
             });
-            let index = self.salvage_path(named.collect())?;
-            saved = index
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect();
+            let index = self.write_index(&named.collect())?;
+            saved = vec![index.display().to_string()];
         }
         Ok((saved, files, old))
+    }
+
+    /// Where a mark that cannot be read goes: a new name, in a directory of its own.
+    pub(crate) fn mark_dir(&self, p: &Place) -> Result<PathBuf> {
+        let salvage = self.layout.salvage_dir();
+        real_dir(&salvage)?;
+        mkdir(&salvage)?;
+        let name = p.root.file_name().unwrap_or_default().to_string_lossy();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("mark-{name}-"))
+            .tempdir_in(&salvage)
+            .map_err(|e| TreeError::io(&salvage, e))?;
+        Ok(dir.keep().join("mark.json"))
     }
 
     /// Whether `dir` is a name that [`Trees::kept_dir`] gives.
@@ -440,7 +477,7 @@ impl Trees {
             .map(|noted| (noted.salvage, noted.file))
             .unzip();
         let salvage = salvage.flatten();
-        let file = read_task_or_removing(&dir).ok().or(file);
+        let file = read_task(&dir).ok().or(set_aside_record(&dir)).or(file);
         let branch = file.and_then(|file| file.branch);
         let (freed_bytes, left) = self.put_away(&dir, &dir)?;
         let _ = std::fs::remove_file(beside(&dir, REMOVING));
@@ -698,7 +735,11 @@ pub(crate) fn saved_paths(journal: &Value) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     // The rest of the place is named three times, so that a damaged mark still guards it.
     let more = journal["saved"].as_array().into_iter().flatten();
-    let more = more.chain([&journal["result"]["kept"], &journal["kept"]]);
+    let more = more.chain([
+        &journal["result"]["kept"],
+        &journal["kept"],
+        &journal["result"]["mark"],
+    ]);
     for path in std::iter::once(&journal["result"]["salvage"]).chain(more) {
         if let Some(path) = path.as_str()
             && !paths.iter().any(|known| known == path)
@@ -707,6 +748,15 @@ pub(crate) fn saved_paths(journal: &Value) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Whether a file that a journal lists is still there as it was written.
+pub(crate) fn is_listed(file: &Value) -> bool {
+    file["path"].as_str().is_some_and(|path| {
+        Path::new(path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && file["bytes"].as_u64() == Some(m.len()))
+    })
 }
 
 const KEEPING: &str = "keeping";
@@ -816,7 +866,7 @@ fn keep_unread(path: &Path, dir: &Path) -> Result<()> {
 }
 
 /// Move what cannot be read, a file or a directory, into a new directory in `dir`.
-pub(crate) fn set_unread(path: &Path, dir: &Path, prefix: &str) -> Result<()> {
+fn set_unread(path: &Path, dir: &Path, prefix: &str) -> Result<()> {
     let aside = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in(dir)

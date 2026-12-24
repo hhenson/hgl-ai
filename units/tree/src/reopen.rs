@@ -107,6 +107,13 @@ impl Place {
         ))
     }
 
+    /// Where a renewal that stopped had already moved the place's mark.
+    pub fn moving(&self) -> Option<PathBuf> {
+        let number = read(&self.numbered()).ok().flatten()?;
+        let to = PathBuf::from(number["moving"].as_str()?);
+        there(&to).then_some(to)
+    }
+
     /// Whether the retired place does not contradict the life in its removal's journal.
     pub fn life_agrees(&self, journal: &Value) -> bool {
         let Some(life) = journal["life"].as_u64() else {
@@ -262,36 +269,50 @@ impl Trees {
     /// operator: save it, and mark the place anew. A reopening by hand waits until someone
     /// dealt with what is saved, since it may name unsaved work.
     pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
-        let salvage = self.layout.salvage_dir();
-        real_dir(&salvage)?;
-        mkdir(&salvage)?;
-        let name = p.root.file_name().unwrap_or_default().to_string_lossy();
         let mark = p.mark();
         let life = p.life_left();
+        let number = read(&p.numbered()).ok().flatten();
+        let mut number = number
+            .filter(|number| number["life"].is_u64())
+            .unwrap_or_else(|| json!({"life":life.life}));
         // Each has a directory of its own: none takes the name of another.
-        let dir = tempfile::Builder::new()
-            .prefix(&format!("mark-{name}-"))
-            .tempdir_in(&salvage)
-            .map_err(|e| TreeError::io(&salvage, e))?;
-        let saved = dir.path().join("mark.json");
-        if !there(&p.numbered()) {
-            p.keep_number(life.life)?;
+        let mut saved: Vec<_> = p.moving().into_iter().collect();
+        if there(&mark) {
+            let to = self.mark_dir(p)?;
+            if mark.is_dir() {
+                // No file replaces it. The number names its new place before it moves, and
+                // keeps the task's place shut until the next mark.
+                number["moving"] = json!(to);
+                publish(&p.numbered(), &number)?;
+            }
+            let moved = if mark.is_dir() {
+                std::fs::rename(&mark, &to)
+            } else {
+                std::fs::hard_link(&mark, &to)
+            };
+            moved.map_err(|e| TreeError::io(&mark, e))?;
+            saved.push(to);
         }
-        let moved = if mark.is_dir() {
-            // No file replaces it. Until the next mark the number keeps the place shut.
-            std::fs::rename(&mark, &saved)
-        } else {
-            std::fs::hard_link(&mark, &saved)
+        let salvage = match saved.as_slice() {
+            [only] => only.clone(),
+            all => {
+                let named = all.iter().enumerate();
+                self.write_index(
+                    &named
+                        .map(|(n, path)| (n.to_string(), path.clone()))
+                        .collect(),
+                )?
+            }
         };
-        moved.map_err(|e| TreeError::io(&mark, e))?;
-        let _ = dir.keep();
         let receipt = json!({"key":p.key,"dir":p.root,"branch":life.branch,"local_branch":null,
-            "freed_bytes":0,"trees":[],"salvage":saved,"deregistered":false,"marked":true});
+            "freed_bytes":0,"trees":[],"salvage":salvage,"deregistered":false,"marked":true});
         publish(
             &mark,
             &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
-                "opened":life.opened,"saved":[saved]}),
+                "opened":life.opened,"saved":[salvage]}),
         )?;
+        number["moving"] = Value::Null;
+        publish(&p.numbered(), &number)?;
         Ok(receipt)
     }
 

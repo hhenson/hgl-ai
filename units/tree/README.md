@@ -132,7 +132,8 @@ lock that no process has, and else leaves the branch in the clone.
 A removed place opens in a later life of its task. Where no record says which life
 ended, also where that record is gone, a late request could be of that one, so only `reopen` opens the place, after
 what was saved is dealt with. A removed place's damaged mark is saved in
-`salvage/mark-<place>-*/`.
+`salvage/mark-<place>-*/`. A receipt names it as `salvage`, or as `mark` where it
+belongs to a removal that was being finished.
 
 A tree's `user.json` that cannot be read may be that of a running build. No command
 clears it, nor the claim of a turn that its bridge has lost: if neither the bridge,

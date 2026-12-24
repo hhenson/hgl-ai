@@ -4527,3 +4527,29 @@ fn a_salvage_note_alone_discards_no_later_work() {
         assert_eq!(e.git.run(&clone, ["rev-parse", &own]).unwrap().trim(), tip);
     }
 }
+
+/// hgl-ai#4780: a set-aside record of another tree gives up nothing of that tree.
+#[test]
+fn a_foreign_set_aside_record_deletes_no_branch() {
+    let e = env();
+    let (_w1, _src1, _src2, _branch) = two_trees(&e, 90);
+    let (dir, other) = (
+        e.root.join("work/w2/demo-90"),
+        e.root.join("work/w1/demo-89"),
+    );
+    let foreign = e
+        .trees
+        .create(&seat("w1"), &task(89), &implement("Other"))
+        .unwrap();
+    let branch = foreign.file.local().unwrap().to_owned();
+    let tip = commit(&e.git, &foreign.dir.join("src"), "mine", "mine", "mine");
+    // Nobody has the branch now, and only the shared clone holds its commit.
+    std::fs::rename(other.join(TASK_FILE), dir.join(REMOVING_FILE)).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+    std::fs::remove_file(dir.join(TASK_FILE)).unwrap();
+    let gone = e.trees.legacy_remove("w2", "demo", "90", false).unwrap();
+    assert!(!dir.exists() && gone["local_branch"].is_null());
+    let clone = e.root.join("work/clones/demo");
+    let name = format!("refs/heads/{branch}");
+    assert_eq!(e.git.run(&clone, ["rev-parse", &name]).unwrap().trim(), tip);
+}

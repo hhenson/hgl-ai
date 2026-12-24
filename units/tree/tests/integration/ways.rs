@@ -209,7 +209,13 @@ fn a_first_life_whose_mark_is_lost() {
 /// other copy goes.
 #[test]
 fn a_removal_that_lost_a_patch() {
-    for lost in ["patch", "patch for a directory", "index"] {
+    for lost in [
+        "patch",
+        "patch for a directory",
+        "index",
+        "index for a directory",
+        "end of the index",
+    ] {
         let f = Fixture::new();
         let tree = dir(&f.ok(&["make"], make()));
         let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
@@ -230,19 +236,36 @@ fn a_removal_that_lost_a_patch() {
         let patch = Path::new(patches[KEY].as_str().unwrap());
         let other = &patches[format!("{KEY}=test")];
         let index = Path::new(index.as_str().unwrap());
-        let gone = if lost == "index" { index } else { patch };
+        let of_index = lost.contains("index");
+        let gone = if of_index { index } else { patch };
         fs::remove_file(gone).unwrap();
-        if lost == "patch for a directory" {
-            fs::create_dir(gone).unwrap();
+        match lost {
+            "patch for a directory" => fs::create_dir(gone).unwrap(),
+            "index for a directory" => {
+                fs::create_dir(gone).unwrap();
+                fs::write(gone.join("held"), "held").unwrap();
+            }
+            "end of the index" => fs::write(gone, "{").unwrap(),
+            _ => {}
         }
         stalled(&f, &["remove", KEY], Value::Null, REMOVE);
         let gone = f.ok(&SALVAGE, Value::Null);
         // A new index names all that is left of them.
         let named = fs::read(gone["salvage"].as_str().unwrap()).unwrap();
         let named: Value = serde_json::from_slice(&named).unwrap();
-        let named: Vec<_> = named.as_object().unwrap().values().collect();
-        let left = if lost == "index" { patch } else { index };
-        assert_eq!(named.len(), 2, "{named:?}");
+        let named = named.as_object().unwrap();
+        let damaged = named
+            .iter()
+            .filter(|(name, _)| name.starts_with("damaged: "));
+        let damaged: Vec<_> = damaged.map(|(_, path)| path).collect();
+        if matches!(lost, "index for a directory" | "end of the index") {
+            assert_eq!(damaged, [&json!(index)]);
+        } else {
+            assert!(damaged.is_empty(), "{damaged:?}");
+        }
+        let left = if of_index { patch } else { index };
+        assert_eq!(named.len(), 2 + damaged.len(), "{named:?}");
+        let named: Vec<_> = named.values().collect();
         assert!(named.contains(&other) && named.contains(&&json!(left)));
         let kept = Path::new(gone["kept"].as_str().unwrap());
         for name in ["demo#12", "demo#12-test"] {
@@ -251,6 +274,56 @@ fn a_removal_that_lost_a_patch() {
         }
         goes_on(&f, 70);
     }
+}
+
+/// A directory in place of the mark moves before the next mark is there. A stop between the
+/// two leaves the way to it.
+#[test]
+fn a_renewal_of_a_mark_that_was_cut_short() {
+    for plain in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["make"], of(70));
+        f.free(KEY, turn("impl"));
+        f.ok(&["remove", KEY], Value::Null);
+        let places = f.root.join("work/.tasks");
+        let mark = places.join(".removed-demo#12");
+        let moved = f.root.join("work/salvage/mark-demo#12-abc123/mark.json");
+        fs::create_dir_all(&moved).unwrap();
+        fs::write(moved.join("held"), "held").unwrap();
+        fs::remove_file(&mark).unwrap();
+        let number = json!({"life":70,"moving":moved});
+        fs::write(places.join(".life-demo#12"), number.to_string()).unwrap();
+        stalled(&f, &["make"], of(70), REMOVE);
+        if plain {
+            f.err(&["remove", KEY], Value::Null, "gone");
+        } else {
+            let gone = f.ok(&SALVAGE, Value::Null);
+            assert_eq!(gone["salvage"], json!(moved));
+        }
+        opened_by_hand(&f, &moved);
+    }
+}
+
+/// The same while a removal is being finished: its receipt names the directory.
+#[test]
+fn a_directory_in_place_of_the_mark_of_a_stopped_removal() {
+    let f = Fixture::new();
+    f.ok(&["make"], make());
+    f.free(KEY, turn("impl"));
+    let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+    fs::write(&lock, "held").unwrap();
+    f.err(&["remove", KEY], Value::Null, "tree");
+    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    fs::remove_file(&mark).unwrap();
+    fs::create_dir(&mark).unwrap();
+    fs::write(mark.join("held"), "held").unwrap();
+    f.err(&["remove", KEY], Value::Null, "tree");
+    fs::remove_file(&lock).unwrap();
+    let gone = f.ok(&["remove", KEY], Value::Null);
+    let moved = Path::new(gone["mark"].as_str().unwrap());
+    assert!(moved.join("held").is_file() && mark.is_file());
+    stalled(&f, &REOPEN, Value::Null, "unsaved work in salvage/");
+    goes_on(&f, 70);
 }
 
 /// The first request of the next life can be for a copy.
