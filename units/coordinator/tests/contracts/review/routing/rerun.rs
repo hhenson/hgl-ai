@@ -1,7 +1,9 @@
 //! A worker's own build or test run that was not run is asked for again
 //! (#3729).
+use super::quota::{author_ran_out, writing};
 use super::*;
 use crate::review::routing::followed::{follows, offer};
+use crate::step::over;
 use hgl_ai_kit::Level;
 use std::collections::BTreeSet;
 
@@ -380,6 +382,7 @@ async fn a_ready_refused_for_its_change_goes_back_to_its_worker() {
     assert_eq!(step.body["worker"], worker().unwrap());
     assert_eq!(step.body["note"]["id"], note.env.id);
     // The next Ready is another ask, and is refused as well.
+    over(&p, &note).await;
     let edit = |m: &mut Message| {
         second(m);
         unfit(m);
@@ -454,6 +457,66 @@ async fn a_refused_ready_outlasts_a_turn_that_another_note_started() {
     }
 }
 
+/// The other note's turn leaves a request or a refused commit of its own. Each
+/// goes out, and one does not take the other's place.
+#[tokio::test]
+async fn a_refused_ready_follows_what_the_turn_before_it_left() {
+    let work = Work { test: false };
+    for (how, rule) in [
+        ("failed", "failed-turn-again"),
+        ("quota", "allowance-spent"),
+        ("commit", "commit-refused"),
+    ] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        in_turn(&p, Some("other")).await;
+        play(&ctx, &work.ends(&p, 0, unfit).await).await;
+        play(&ctx, &turn(&p, "started", "other", |_| ())).await;
+        in_turn(&p, None).await;
+        let left = match how {
+            "failed" => failed(&p, "other-end", |_| ()),
+            "quota" => author_ran_out(&p),
+            _ => {
+                let mut m = event("roles/evt.roles.blocked.v1.examples/ok/commit-refused", 0);
+                m.env.id = "refused-other".into();
+                m.env.seat = None;
+                let seat: Seat = serde_json::from_value(worker().unwrap()).unwrap();
+                m.env.seat_parts = Some(seat.into());
+                m.body["commit_refused"]["turn"] = json!("20261220T100000Z-host-a-other");
+                inject(&p, &mut m);
+                m
+            }
+        };
+        let sent = || {
+            let mut all_sent = all(&p, "note.assign");
+            all_sent.extend(all(&p, "note.sendback"));
+            all_sent
+        };
+        let ruled = |rule: &str| {
+            let mut steps = decisions(&p, "assign");
+            steps.extend(decisions(&p, "sendback"));
+            steps.retain(|m| m.body["rule"] == rule);
+            steps.len()
+        };
+        for _ in 0..2 {
+            play(&ctx, &left).await;
+            assert_eq!((ruled(rule), ruled("build-refused")), (1, 0), "{how}");
+            assert_eq!(sent().len(), 1, "{how}");
+        }
+        over(&p, &sent()[0]).await;
+        let clean = turn(&p, "ended", "clean-1", |_| ());
+        for _ in 0..2 {
+            play(&ctx, &clean).await;
+            assert_eq!((ruled(rule), ruled("build-refused")), (1, 1), "{how}");
+            assert_eq!(sent().len(), 2, "{how}");
+        }
+        let last = all(&p, "note.assign").pop().unwrap();
+        assert!(last.body["text"].as_str().unwrap().contains(REFUSAL));
+        assert!(decisions(&p, "escalate").is_empty(), "{how}");
+        assert!(answering.findings().is_empty(), "{how}");
+    }
+}
+
 /// The builder's own check can be broken, which no worker mends.
 #[tokio::test]
 async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
@@ -461,6 +524,9 @@ async fn the_third_refused_ready_in_a_row_goes_to_the_controller() {
     for passes in [false, true] {
         let (mut p, unit, ctx) = coding().await;
         for n in 0..3 {
+            if let Some(note) = all(&p, "note.assign").pop() {
+                over(&p, &note).await;
+            }
             if passes && n == 2 {
                 let mut m = ready(0, HEAD, None);
                 inject(&p, &mut m);

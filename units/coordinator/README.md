@@ -861,8 +861,13 @@ back to the implementor, as a failed Ready does:
   rounds. The bridge ends the wait for the build for an `assign` alone, so it is
   no `note.sendback`;
 - it goes out once no turn runs, also after a turn that another note started,
-  since that note does not say why the Ready was refused. Only a newer Ready
-  takes it back.
+  since that note does not say why the Ready was refused. Only a newer Ready or
+  the task's end takes it back;
+- each note has a turn of its own. A request that is repeated after a failed
+  turn or a spent allowance, the send-back of a refused commit and an `assign`
+  that is still open go first, and the refusal follows at the end of their turn.
+  A note that the bridge holds behind the refused build does not go first: it
+  waits for this one.
 
 The builder gives the same cause where `checks change` itself fails, which no
 worker can mend, and no field tells the two apart. So from the third refusal in

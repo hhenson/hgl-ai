@@ -541,6 +541,10 @@ impl Dispatch {
             if row.in_hand(m.body["end_head"].as_str()) {
                 return Ok(());
             }
+            // The builder's refusal of its Ready starts the next one.
+            if worker.role == "impl" && row.unbuilt.is_some() {
+                return Ok(());
+            }
             // A note that this turn did not take in starts the next one. It
             // went out as the turn ended, so the bridge did not see it wait.
             if worker.role == "impl"

@@ -4,33 +4,19 @@
 //! tries, and then tells the controller once, as `report` does.
 //!
 //! A Ready that the builder refuses for the change itself goes back to its
-//! implementor (#4507), kept and sent as a repeated request is (quota.rs). The
-//! builder gives the same cause where its own check of a change is broken, so
-//! after `BACK` in a row the controller is told.
+//! implementor (#4507, unbuilt.rs).
 //!
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
 //! two steps, or the same event again, starts nothing twice.
-use super::report::{self, Decides, Halted};
-use super::sendback::{Item, fit};
+use super::report::{Decides, Halted};
+use super::unbuilt::{Back, Refused};
 use super::*;
 use crate::{
     again::{self, Later, RUN},
-    events::{NotRun, Resent},
-    redact::quoted,
+    events::NotRun,
 };
 use hgl_ai_kit::Time;
-
-/// How many refused Readies in a row go back to the implementor.
-const BACK: usize = 2;
-
-/// The implementor's refused Readies since the last one that passed.
-#[derive(Default, Serialize, Deserialize)]
-pub(in crate::dispatch) struct RefusedBuilds {
-    /// The EVT place of the last refusal.
-    at: u64,
-    times: usize,
-}
 
 /// The work of one ask of a worker, for as long as the task lasts.
 #[derive(Serialize, Deserialize)]
@@ -64,6 +50,17 @@ enum Next {
 }
 
 impl Rerun {
+    /// It as a Ready build that the builder refused.
+    fn refused(&self) -> Refused<'_> {
+        Refused {
+            worker: &self.worker,
+            build: &self.id,
+            trigger: self.trigger,
+            head: self.head.as_deref(),
+            reason: &self.reason,
+        }
+    }
+
     fn what(&self) -> &'static str {
         if self.test { "test run" } else { "build" }
     }
@@ -124,16 +121,6 @@ impl Rerun {
     }
 }
 
-/// What becomes of a Ready that the builder refused for its change.
-enum Back {
-    /// Its implementor is told.
-    Kept,
-    /// No implementor is bound.
-    Unbound,
-    /// So many in a row: the worker does not mend it.
-    Again(usize),
-}
-
 /// What the records say of a wait that is due.
 enum Wait {
     Stands,
@@ -188,7 +175,8 @@ impl Dispatch {
         let invalid = work.cause.as_deref() == Some("invalid-request");
         let mut in_a_row = None;
         if invalid && work.ready {
-            match self.ready_back(hub, row, &rerun).await? {
+            let back = self.ready_back(hub, row, &rerun.refused()).await?;
+            match back {
                 Back::Kept => {
                     row.reruns.push(rerun);
                     return Ok(());
@@ -221,81 +209,6 @@ impl Dispatch {
         }
         row.reruns.push(rerun);
         Ok(())
-    }
-
-    /// Keep the builder's refusal of this Ready for its implementor, if one is
-    /// bound that can still put it right. The caller saves the row.
-    async fn ready_back(&self, hub: &dyn Hub, row: &mut Row, r: &Rerun) -> Result<Back> {
-        if r.worker != row.task.worker("impl") {
-            return Ok(Back::Unbound);
-        }
-        let Some(doc) = closing::worker_doc(hub, &r.worker).await? else {
-            return Ok(Back::Unbound);
-        };
-        if doc.get("ended").is_some() {
-            return Ok(Back::Unbound);
-        }
-        let mut seats = Snapshot::default();
-        seats.seat(doc)?;
-        seats.set_aside(&row.task, &row.work.prior, row.reopened());
-        let history = seats.workers.get(&r.worker);
-        if history.is_none_or(|h| h.cleared || h.current.is_none()) {
-            return Ok(Back::Unbound);
-        }
-        let passed = row.review.newest_ready().map(|(at, _)| at);
-        let last = row.refused_builds.get_or_insert_default();
-        if passed.is_some_and(|at| at > last.at) {
-            last.times = 0;
-        }
-        last.at = r.trigger;
-        last.times += 1;
-        let times = last.times;
-        if times > BACK {
-            return Ok(Back::Again(times));
-        }
-        // A cut repeat before it still owes its decision.
-        self.finish_repeat(hub, row).await?;
-        let Task { repo, issue } = &row.task;
-        let at = r.head.as_ref().map(|h| format!(" at {h}"));
-        let title = format!(
-            "[coord] Assign {repo}#{issue}: the builder refused your Ready{}, so its build {} \
-             did not run. It stays refused: put the change right and send a new Ready.\n",
-            at.unwrap_or_default(),
-            r.id
-        );
-        let item = Item {
-            seq: r.trigger,
-            head: format!("\nThe builder's words at EVT {}:\n", r.trigger),
-            parts: vec![format!("\n{}", quoted(&r.reason, usize::MAX))],
-        };
-        let text = fit(title, &[item], self.tuning.get().sendback_note_bytes);
-        let request = Resent {
-            at: r.trigger,
-            // The bridge holds every other note behind the wait for the build.
-            kind: "note.assign".into(),
-            body: json!({"text":text}),
-            pr: None,
-            head: None,
-            supersedes: None,
-            again: None,
-            refused: false,
-            build: Some(r.id.clone()),
-        };
-        // A row that was made anew does not know that it is out.
-        if hub.fetch(&request.id(&row.task)).await?.is_none()
-            && hub
-                .fetch(&report::id(&row.task, r.trigger))
-                .await?
-                .is_none()
-        {
-            row.spent = Some(Box::new(Spent {
-                request,
-                notes: Vec::new(),
-                tried: 0,
-                short: None,
-            }));
-        }
-        Ok(Back::Kept)
     }
 
     /// Ask again for each work whose time has come, and list the next time.

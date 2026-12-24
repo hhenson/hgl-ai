@@ -293,7 +293,7 @@ async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
 }
 
 /// An implementor at work on claude-a. The mix offers these accounts.
-async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
+pub(super) async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = coding().await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["dispatch_hold"]["holds"] = json!([]);
@@ -305,7 +305,7 @@ async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     (p, unit, ctx)
 }
 
-fn author_ran_out(p: &Player) -> Message {
+pub(super) fn author_ran_out(p: &Player) -> Message {
     failed(p, "quota-1", |m| on_quota(m, "claude-a"))
 }
 

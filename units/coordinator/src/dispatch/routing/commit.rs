@@ -155,7 +155,6 @@ impl Dispatch {
             supersedes: None,
             again: None,
             refused: true,
-            build: None,
         };
         // A row that was made anew does not know that it is out.
         if hub.fetch(&request.id(&row.task)).await?.is_none()

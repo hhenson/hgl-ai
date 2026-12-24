@@ -204,6 +204,9 @@ struct Row {
     // The implementor's Readies that the builder refused in a row (#4507).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_builds: Option<routing::RefusedBuilds>,
+    // The last of them, until its note to the implementor is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unbuilt: Option<Box<routing::Unbuilt>>,
     // The settings only follow its repository, so what is due is held back.
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -289,6 +292,7 @@ impl Row {
             failures: BTreeMap::new(),
             refused_commit: None,
             refused_builds: None,
+            unbuilt: None,
             followed: false,
             forge_conflicts: false,
         }
@@ -1219,8 +1223,7 @@ impl Dispatch {
             journal.row.wants_room = false;
             journal.row.awaits = None;
             journal.row.short = None;
-            let spent = journal.row.spent.take();
-            journal.row.spent = spent.filter(|s| s.refused_build());
+            journal.row.spent = None;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
