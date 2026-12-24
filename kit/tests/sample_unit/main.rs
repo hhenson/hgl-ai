@@ -173,7 +173,9 @@ async fn its_up_says_which_boot_it_is_whatever_the_clock_says() {
     let id = "7f7c1d5e-2f0b-4a7e-9d0a-3f3f1f0c2b11";
     for (seconds, id) in [(0, Some(id)), (40, Some(id)), (0, None)] {
         let boot = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
-        let service = Service::new("sample", "v1", player.connect("sample")).boot(boot, None);
+        let service = Service::new("sample", "v1", player.connect("sample"))
+            .boot(boot, None)
+            .started(player.clock.now());
         let service = match id {
             Some(id) => service.boot_id(id),
             None => service,
