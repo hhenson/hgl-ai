@@ -1,4 +1,5 @@
 //! The v3 owner unit (hgl-ai#2397): the owner's words, as questions, answers and threads.
+mod ask;
 pub mod command;
 pub mod dry;
 pub mod event;
