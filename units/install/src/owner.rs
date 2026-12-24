@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
@@ -887,7 +887,8 @@ impl Owner<'_> {
         );
         let main = r.settings.get("main").and_then(|v| v.as_str());
         let watched = plan.watched()?;
-        let writes = plan.writes(&watched)?;
+        // An undo gives no right, so what the ready rows name does not count.
+        let writes = if undo { vec![] } else { plan.writes(&watched)? };
         let events = plan.setting("forge", &["events"])?.as_array();
         let worker = plan.worker(&writes, worker_token)?;
         let access = access::Request {
@@ -1660,6 +1661,8 @@ impl Owner<'_> {
 
         report!("Every check passed. Now the changes.");
         made.keep();
+        // Whether this run has stopped the adaptor.
+        let down = Cell::new(false);
         let change = || -> Result<Vec<String>> {
             self.put(&plan.policy, &policy, 0o644)?;
             self.put(&installed, &receiver, 0o755)?;
@@ -1701,11 +1704,12 @@ impl Owner<'_> {
             }
             access(&forge.access, Step::Users)?;
             // Not every account that may write pushes a task's branch, so what
-            // this finds, or cannot find out, stops nothing.
+            // this finds, or cannot find out, stops nothing. A signal does.
+            self.go_on()?;
             let mut unseen = ask_forge(Step::Feed).unwrap_or_else(|e| {
                 let warning = access::WARNING;
                 vec![format!(
-                    "{warning}whether the adaptor sees every push is not known: {e:#}"
+                    "{warning}whether the adaptor sees all activity is not known: {e:#}"
                 )]
             });
             for line in &unseen {
@@ -1716,26 +1720,35 @@ impl Owner<'_> {
                 let words = ["secret", text(path)?, "--replace"];
                 let words = &words[..if replace { 3 } else { 2 }];
                 self.install(v3(), words, secret, limit)?;
-                report!("  made {what}, kept in {}", path.display());
+                report!("  {what} is in {}", path.display());
                 Ok(())
             };
+            // It works from here on, whatever becomes of its file.
             let token = |user: &access::User| -> Result<(String, String)> {
                 let label = format!("hgl-v3-{}", &hgl_ai_kit::hub::new_id()[..8]);
                 let cmd = git()
                     .args(["install", "token", &user.name, &label])
                     .secret(serde_json::to_string(&forge.access)?);
                 let token = self.run(cmd, "making a token on the forge")?;
-                let what = format!("token {label} of {} ({})", user.name, user.scopes);
-                Ok((access::token(&token)?.to_owned(), what))
+                report!("  made token {label} of {} ({})", user.name, user.scopes);
+                Ok((access::token(&token)?.to_owned(), label))
             };
-            let fresh = |user: &access::User, path: &Path, git: bool| -> Result<()> {
-                let (token, what) = token(user)?;
+            let lost = |user: &access::User, label: &str| {
+                format!(
+                    "the token {label} of {} works and may be in no file: remove it on the forge",
+                    user.name
+                )
+            };
+            let fresh = |user: &access::User, path: &Path, git: bool| -> Result<String> {
+                let (token, label) = token(user)?;
                 let text = if git {
                     basic(&user.name, &token)
                 } else {
                     token
                 };
-                keep(path, format!("{text}\n"), &what, user.has_token)
+                keep(path, format!("{text}\n"), "it", user.has_token)
+                    .with_context(|| lost(user, &label))?;
+                Ok(label)
             };
             let (lander, adaptor) = (&forge.access.lander, &forge.access.adaptor);
             if !lander.has_token {
@@ -1752,7 +1765,7 @@ impl Owner<'_> {
             if !has_secret {
                 let id = hgl_ai_kit::hub::new_id;
                 let secret = format!("{}{}\n", id(), id());
-                keep(&secrets.hook, secret, "the webhook secret", false)?;
+                keep(&secrets.hook, secret, "the new webhook secret", false)?;
             }
             let worker = &forge.access.worker;
             let lacking = || {
@@ -1762,12 +1775,16 @@ impl Owner<'_> {
             };
             let mut new = None;
             if !worker.has_token || lacking()? {
-                let (token, what) = token(worker)?;
-                report!("  made {what}");
-                new = Some(token);
+                new = Some(token(worker)?);
             }
             let made = new.is_some();
-            for line in git_login(new, &["--keep"])? {
+            let (new, label) = new.unzip();
+            let kept = git_login(new, &["--keep"]);
+            let kept = match &label {
+                Some(label) => kept.with_context(|| lost(worker, label)),
+                None => kept,
+            };
+            for line in kept? {
                 report!("  {line}");
             }
             ensure!(
@@ -1834,9 +1851,15 @@ impl Owner<'_> {
                 );
                 // It reads its token at its start alone. A run that is stopped
                 // from here on leaves it stopped, and the next one starts it.
+                self.go_on()?;
+                down.set(true);
                 self.install(v3(), &["stop", "forge"], String::new(), limit)?;
-                fresh(adaptor, &secrets.adaptor, false)?;
-                report!("  the earlier one still works. Remove it on the forge");
+                let label = fresh(adaptor, &secrets.adaptor, false)?;
+                report!(
+                    "  the earlier one still works. Remove each token of {} but {label} on \
+                     the forge",
+                    adaptor.name
+                );
             }
             report!(
                 "v3 services (each has {} to report its health):",
@@ -1849,8 +1872,14 @@ impl Owner<'_> {
             Ok(unseen)
         };
         let unseen = change().map_err(|e| {
+            let adaptor = if down.get() {
+                " The adaptor (hgl-v3-forge.service) was stopped for its new token and may \
+                 stay so until a run ends well."
+            } else {
+                ""
+            };
             anyhow::anyhow!(
-                "{e:#}. Stopped. What was changed is named above and can stay. \
+                "{e:#}. Stopped. What was changed is named above and can stay.{adaptor} \
                  Correct this, then run the same command again"
             )
         })?;
@@ -1984,7 +2013,6 @@ mod tests {
     use super::*;
     use crate::sys::{Input, Output};
     use hgl_ai_kit::testing::hub_process::OwnedDir;
-    use std::cell::{Cell, RefCell};
 
     const RULES: &str = include_str!(
         "../../../contracts/lander/file.lander.landing.v1.examples/ok/tiers-and-bar.json"
@@ -2003,8 +2031,10 @@ mod tests {
         applied: Cell<bool>,
         /// The hub has taken changes by a reload, which left it its name.
         reloaded: Cell<bool>,
-        /// What the forge says of the pushes that the adaptor cannot see.
-        unseen: Cell<&'static str>,
+        /// What the forge says of the activity that the adaptor cannot see, or no answer.
+        unseen: Cell<Option<&'static str>>,
+        /// The step on the forge at whose end a signal comes.
+        stops: Cell<&'static str>,
         /// What the forge says that the adaptor's stored token lacks.
         lacks: Cell<&'static [&'static str]>,
         /// The same of the workers' token.
@@ -2096,9 +2126,15 @@ mod tests {
                     let said = serde_json::json!({"ok": true, "messages": [said]});
                     return Ok(Output::success(said.to_string()));
                 }
+                if !self.stops.get().is_empty() && asks(self.stops.get()) {
+                    STOPPED.set(true);
+                }
                 if !refused && asks("feed") {
                     self.ran.borrow_mut().push((words.clone(), input));
-                    let said = serde_json::json!({"ok": true, "messages": [self.unseen.get()]});
+                    let said = match self.unseen.get() {
+                        Some(line) => serde_json::json!({"ok": true, "messages": [line]}),
+                        None => serde_json::json!({"ok": false, "error": "no feed"}),
+                    };
                     return Ok(Output::success(said.to_string()));
                 }
                 if !refused && first == "git-login" {
@@ -2249,7 +2285,8 @@ mod tests {
                 kept: Default::default(),
                 applied: Default::default(),
                 reloaded: Default::default(),
-                unseen: Cell::new("all seen"),
+                unseen: Cell::new(Some("all seen")),
+                stops: Default::default(),
                 lacks: Default::default(),
                 cannot_push: Default::default(),
                 starts: Default::default(),
@@ -2764,11 +2801,12 @@ mod tests {
         for step in ["install stop", "install token v3-forge", "install secret"] {
             host.lacks.set(&["write:issue"]);
             host.refuse.replace(Some(step));
-            assert!(
-                host.run()
-                    .unwrap_err()
-                    .contains("run the same command again")
-            );
+            let why = host.run().unwrap_err();
+            assert!(why.contains("run the same command again"), "{why}");
+            assert!(why.contains("(hgl-v3-forge.service) was stopped"), "{why}");
+            // The one that is in no file is named.
+            let label = "the token hgl-v3-";
+            assert_eq!(why.contains(label), step == "install secret", "{why}");
             assert!(
                 !host.steps().iter().any(|s| s.starts_with("start ")),
                 "{step}"
@@ -2783,7 +2821,14 @@ mod tests {
             ("[[ready]]\nrepo = 'other'", "does not watch o/other"),
         ] {
             ready(rows);
-            assert!(host.run().unwrap_err().contains(reason), "{reason}");
+            let why = host.run().unwrap_err();
+            assert!(
+                why.contains(reason) && !why.contains("was stopped"),
+                "{why}"
+            );
+            // An undo needs no such row.
+            let undone = host.go(true).unwrap();
+            assert!(undone.contains(&"receiver off".into()), "{undone:?}");
         }
     }
 
@@ -2868,9 +2913,27 @@ mod tests {
         let asked: access::Request = serde_json::from_str(&asked.unwrap().1).unwrap();
         assert_eq!(asked.feed_rows, 7);
         drop(ran);
-        host.unseen.set("WARNING: v3-forge cannot see bob");
+        host.unseen.set(Some("WARNING: v3-forge cannot see bob"));
         let (before, after) = go();
         assert!(before.contains("cannot see bob") && after.contains("cannot see bob"));
+        // The step alone fails: that is said, and the run ends well.
+        host.unseen.set(None);
+        let (before, after) = go();
+        for said in [before, after] {
+            assert!(
+                said.contains("all activity is not known: no feed"),
+                "{said}"
+            );
+        }
+        // A signal during the step before does not wait for this one.
+        host.stops.set("users");
+        let why = host.run().unwrap_err();
+        STOPPED.set(false);
+        host.stops.set("");
+        assert!(why.contains("stopped by a signal"), "{why}");
+        let steps = host.steps();
+        assert!(steps.contains(&"access Users".into()), "{steps:?}");
+        assert!(!steps.contains(&"access Feed".into()), "{steps:?}");
         host.plan(|t| {
             let forge = toml::from_str("feed_rows = 0").unwrap();
             t.insert("forge".into(), toml::Value::Table(forge));

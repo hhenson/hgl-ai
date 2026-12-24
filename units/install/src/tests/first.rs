@@ -17,6 +17,8 @@ pub(super) struct Beside {
     pub(super) dir: OwnedDir,
     pub(super) p: Profile,
     pub(super) base: PathBuf,
+    // Those of the hub, for as long as it can start again.
+    _ports: [Port; 2],
     // The hub ends with it.
     pub(super) manager: FixtureManager,
 }
@@ -26,10 +28,37 @@ fn said(program: &str, arg: &str) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+/// A port that is held for a server until it listens there, and after. The socket never
+/// listens, so Linux lets one that also has SO_REUSEADDR, as every server's here, bind
+/// beside it, and gives the port to nobody who asks for any.
+struct Port(u16, #[allow(dead_code)] tokio::net::TcpSocket);
+
+fn port() -> Result<Port> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind("127.0.0.1:0".parse()?)?;
+    Ok(Port(socket.local_addr()?.port(), socket))
+}
+
+/// It fails if Linux did not hold the port, or refused it to its server.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "each test with such a port is Linux only"
+)]
+fn a_held_port_is_its_servers_alone() -> Result<()> {
+    let Port(held, _socket) = port()?;
+    // Without SO_REUSEADDR as with it: both ask for any port, which is never this one.
+    let any = tokio::net::TcpSocket::new_v4()?;
+    any.bind("127.0.0.1:0".parse()?)?;
+    assert_ne!(any.local_addr()?.port(), held);
+    let other = tokio::net::TcpSocket::new_v4()?;
+    assert!(other.bind(([127, 0, 0, 1], held).into()).is_err());
+    // Twice, as a server that starts again. The standard library sets it too.
+    for _ in 0..2 {
+        std::net::TcpListener::bind(("127.0.0.1", held))?;
+    }
+    Ok(())
 }
 
 impl Beside {
@@ -40,8 +69,8 @@ impl Beside {
     pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
         p.other_hosts = others.iter().map(|h| h.to_string()).collect();
-        p.client = port()?;
-        p.monitor = port()?;
+        let ports = [port()?, port()?];
+        [p.client, p.monitor] = [ports[0].0, ports[1].0];
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
@@ -51,6 +80,7 @@ impl Beside {
             dir,
             p,
             base,
+            _ports: ports,
             manager,
         })
     }
@@ -458,13 +488,55 @@ async fn asked(operator: &NatsHub, pr: u64) -> Result<serde_json::Value> {
     }
 }
 
-/// Play the forge and the bridge from a ready issue through its clean review to
-/// the lander's ask, close it, and give the logins of the author and the reviewer.
+/// The event that the coordinator's first decision to land this pull request answers.
+async fn land_trigger(js: &async_nats::jetstream::Context, pr: u64) -> Result<u64> {
+    let config = async_nats::jetstream::consumer::pull::Config {
+        filter_subject: "evt.coordinator.decision".into(),
+        ..Default::default()
+    };
+    let events = js.get_stream("EVT").await?.create_consumer(config).await?;
+    let mut decisions = events.messages().await?;
+    loop {
+        let message = decisions.next().await.context("no decision")??;
+        let event: serde_json::Value = serde_json::from_slice(&message.payload)?;
+        if event["env"]["about"]["pr"] == pr && event["body"]["action"] == "land" {
+            return event["body"]["trigger"].as_u64().context("no trigger");
+        }
+    }
+}
+
+/// A pull request that is still open after its clean review.
+struct Reviewed {
+    /// Those of the author and the reviewer.
+    logins: [String; 2],
+    reviewer: Seat,
+    change: About,
+    repo: About,
+    issue: u64,
+}
+
+impl Reviewed {
+    /// Close it with its issue: other rules would review one that is open again.
+    async fn close(self, forge: &NatsHub, bridge: &NatsHub) -> Result<()> {
+        let at = "2026-12-20T09:00:00Z";
+        let shut = json!({"kind": "pull-request-closed", "closed_at": at});
+        let shut = Draft::new("evt.forge.pr", shut).about(self.change);
+        forge.publish(shut).await?;
+        let closed = json!({"kind": "issue-closed", "number": self.issue, "closed_at": at});
+        let closed = Draft::new("evt.forge.issue", closed).about(self.repo);
+        forge.publish(closed).await?;
+        noted(bridge, &self.reviewer, "note.closed").await?;
+        Ok(())
+    }
+}
+
+/// Play the forge and the bridge from a ready issue through its clean review to the
+/// lander's ask. It gives the place of the clean receipt too.
 async fn first_review(
     [forge, bridge, operator]: [&NatsHub; 3],
     binds: &mut Deliveries,
     issue: u64,
-) -> Result<[String; 2]> {
+) -> Result<(Reviewed, u64)> {
     let of = |kind: &str| -> Result<serde_json::Value> {
         let path = format!("../../contracts/{kind}.json");
         Ok(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path)?)?["body"].clone())
@@ -534,19 +606,17 @@ async fn first_review(
         .v(2)
         .from_parts(reviewer.clone(), "reviewer")
         .binding(&second, &model);
-    bridge.publish(receipt.about(change.clone())).await?;
+    let clean = bridge.publish(receipt.about(change.clone())).await?;
     let ask = asked(operator, issue + 100).await?;
     assert_eq!((&ask["issue"], &ask["head"]), (&json!(issue), &json!(head)));
-    // Other rules would review a change that is still open again.
-    let shut = json!({"kind": "pull-request-closed", "closed_at": "2026-12-20T09:00:00Z"});
-    let shut = Draft::new("evt.forge.pr", shut).about(change);
-    forge.publish(shut).await?;
-    let closed =
-        json!({"kind": "issue-closed", "number": issue, "closed_at": "2026-12-20T09:00:00Z"});
-    let closed = Draft::new("evt.forge.issue", closed).about(repo);
-    forge.publish(closed).await?;
-    noted(bridge, &reviewer, "note.closed").await?;
-    Ok([login, second])
+    let reviewed = Reviewed {
+        logins: [login, second],
+        reviewer,
+        change,
+        repo,
+        issue,
+    };
+    Ok((reviewed, clean.place.seq))
 }
 
 struct Running(Vec<(&'static str, std::process::Child)>);
@@ -651,6 +721,14 @@ async fn the_operator_reads_a_run_with_the_real_release() -> Result<()> {
 #[tokio::test]
 #[ignore = "needs the units' programs: sh real.sh"]
 async fn the_real_services_start_from_a_stage() -> Result<()> {
+    // Against a hang alone: each wait in it is for an event.
+    let whole = Duration::from_secs(900);
+    tokio::time::timeout(whole, real_services())
+        .await
+        .context("the real services gave no sign for too long")?
+}
+
+async fn real_services() -> Result<()> {
     let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").context("use real.sh")?);
     let f = Beside::new().await?;
     ANY_OWNER.set(true);
@@ -664,11 +742,12 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         Ok(path.display().to_string())
     };
     let word = "0123456789abcdef0123456789abcdef";
+    let hook = port()?;
     let forge = format!(
         "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
          secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
          repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n{}",
-        port()?,
+        hook.0,
         private("hook.secret", word)?,
         private("forge.token", word)?,
         example("**The first task.**", "toml")?
@@ -688,7 +767,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let (console, _) = console
         .split_once("[settings.sign_in]")
         .context("sign-in")?;
-    let console = console.replace("PORT", &page.to_string());
+    let console = console.replace("PORT", &page.0.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
             "notifier" => notices.clone(),
@@ -853,7 +932,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         let check = check.context(name)?;
         assert_eq!(check.level, Level::Ok, "{}", check.line());
     }
-    let url = format!("http://127.0.0.1:{page}/healthz");
+    let url = format!("http://127.0.0.1:{}/healthz", page.0);
     let out = Command::new("curl").args(["-fsS", &url]).output()?;
     assert!(out.status.success(), "{out:?}");
     // Not through the front, which passes its group word on.
@@ -873,6 +952,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let key = Credential::load("forge", &key)?;
     let adaptor = NatsHub::connect_with(&f.url(), &key, Arc::new(hgl_ai_kit::UtcClock)).await?;
     let mut binds = bridge.requests("bridge").await?;
+    let js = admin(&f.p).await?;
     for (heading, issue, author, reviewer) in [
         ("## First rules", 12, "claude-a", "claude-b"),
         ("### Later: Codex and AGY", 13, "codex-a", "agy-a"),
@@ -927,8 +1007,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
                 format!("doc.usage.account.{runtime}.{account}"),
             ] {
                 let mut seen = operator.doc_watch(&doc).await?;
-                let taken = tokio::time::timeout(guard, seen.next()).await?;
-                taken.context(doc)??;
+                seen.next().await.context(doc)??;
             }
             assert!(front(&["usage", "show"])?.contains(account));
         }
@@ -950,12 +1029,15 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         assert_eq!(on, issue == 12);
         // Each finds its author, and then its reviewer, on the login meant.
         let hubs = [&adaptor, &bridge, &operator];
-        let first = first_review(hubs, &mut binds, issue);
-        let got = tokio::time::timeout(guard, first).await??;
-        assert_eq!(got, [author, reviewer]);
+        let (first, clean) = first_review(hubs, &mut binds, issue).await?;
+        assert_eq!(first.logins, [author, reviewer]);
+        // The first decision to land it is the one on the clean receipt.
+        assert_eq!(land_trigger(&js, issue + 100).await?, clean);
+        // While it is open: the lander drops the ask of a closed one.
         let pending = command(lander.clone(), &["pending", "demo"])?;
         let line = format!("demo#{} at {issue:040x} ", issue + 100);
         assert!(pending.contains(&line), "{pending}");
+        first.close(&adaptor, &bridge).await?;
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! owner's words as the operator relays them, and the ways out ([`crate::way`]).
 //! `reply` and `withdraw` are the asker's (the roles unit).
 
-use std::io::Read as _;
+use std::{fs::File, io::Read as _, os::fd::AsFd as _};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use crate::{
     event::check_handle,
     model::{ThreadKind, check_id, day_title},
-    old, schema, store,
+    old, schema,
+    since::{MAX_NEXT_BYTES, Start},
+    store,
     terminal::Words,
     way::{self, Order},
 };
@@ -26,6 +28,7 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
        hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                           [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
+       hgl-ai thread since [D | --after-file FILE] [--limit N]
        hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT] [RELAY]
        hgl-ai thread say ID (--body TEXT | --body-file FILE) [RELAY]
        hgl-ai thread start --title TEXT (--body TEXT | --body-file FILE) [--seat SEAT] [--issue REPO#N] [RELAY]
@@ -45,6 +48,9 @@ with --json those of messages.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
 of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ. --to a day has that day too.
+`since` lists what was decided, changed and said in the threads from D on, or in the last 24
+hours, and each open card on a rule. It prints nothing where there is nothing. FILE has `next`
+of an earlier list, as --json gives it: the list is then of what that one did not have.
 RELAY: [--user NAME] [--handle HANDLE] [--id ID]";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -61,6 +67,11 @@ pub enum Cmd {
     Order(Order),
     /// A search, or the messages around a place: asked of the unit, which has the texts.
     Find(Order),
+    /// What is new in the threads ([`crate::since`]), in so many lines at most.
+    Since {
+        start: Start,
+        limit: Option<usize>,
+    },
     /// What is old, a request for each row; or, dry, only what would come in.
     Import {
         rows: Vec<old::Row>,
@@ -136,21 +147,38 @@ impl<'a> Flags<'a> {
             (None, None) => return Ok(None),
             (None, Some(file)) => file,
         };
-        let reader: Box<dyn std::io::Read> = match file {
-            "-" => Box::new(std::io::stdin()),
-            path => Box::new(std::fs::File::open(path).with_context(|| path.to_owned())?),
-        };
-        let mut text = String::new();
-        reader
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_to_string(&mut text)
-            .with_context(|| file.to_owned())?;
-        anyhow::ensure!(
-            text.len() <= MAX_REQUEST_BYTES,
-            "{file} is over {MAX_REQUEST_BYTES} bytes"
-        );
-        Ok(Some(text))
+        text_of(file).map(Some)
     }
+}
+
+/// Standard input. The kit's `main` holds the lock of [`std::io::Stdin`] while a command
+/// runs, so a read through that would wait for ever.
+fn stdin() -> std::io::Result<File> {
+    Ok(File::from(std::io::stdin().as_fd().try_clone_to_owned()?))
+}
+
+/// The text of `file`, `-` for standard input; `None` where it is over `max` bytes.
+fn text_up_to(file: &str, max: usize) -> Result<Option<String>> {
+    let reader = match file {
+        "-" => stdin(),
+        path => File::open(path),
+    };
+    let mut bytes = Vec::new();
+    reader
+        .with_context(|| file.to_owned())?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| file.to_owned())?;
+    if bytes.len() > max {
+        return Ok(None);
+    }
+    let text = String::from_utf8(bytes).with_context(|| file.to_owned())?;
+    Ok(Some(text))
+}
+
+fn text_of(file: &str) -> Result<String> {
+    text_up_to(file, MAX_REQUEST_BYTES)?
+        .ok_or_else(|| anyhow!("{file} is over {MAX_REQUEST_BYTES} bytes"))
 }
 
 /// Read the arguments, whole, before the hub is reached.
@@ -173,6 +201,7 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
         ["show", thread] => Ok(Cmd::Show(id(thread)?)),
         ["show", thread, rest @ ..] => place(id(thread)?, rest),
         ["find", rest @ ..] => find(rest, &Local),
+        ["since", rest @ ..] => since(rest),
         ["list", rest @ ..] => {
             let open = rest.contains(&"--open");
             let rest: Vec<_> = rest.iter().copied().filter(|a| *a != "--open").collect();
@@ -211,7 +240,7 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
                 _ => return Err(usage("import needs one FILE, or - for standard input")),
             };
             let text = match file {
-                "-" => std::io::read_to_string(std::io::stdin()),
+                "-" => stdin().and_then(std::io::read_to_string),
                 path => std::fs::read_to_string(path),
             };
             let rows = old::rows(&text.with_context(|| file.to_owned())?);
@@ -410,6 +439,32 @@ fn find(args: &[&str], zone: &impl TimeZone) -> Result<Cmd> {
         body["limit"] = json!(n);
     }
     asked("find".into(), body)
+}
+
+/// What is new in the threads.
+fn since(args: &[&str]) -> Result<Cmd> {
+    let flags = Flags::read(args, &["--after-file", "--limit"])?;
+    let start = match (&flags.words[..], flags.get("--after-file")) {
+        ([], None) => Start::Back,
+        ([at], None) => Start::At(stamp(&Local, "since", at, 0)?),
+        // One that another version of this program gave can differ: a list is better than none.
+        ([], Some(file)) => {
+            let given = text_up_to(file, MAX_NEXT_BYTES)?;
+            match given.and_then(|text| serde_json::from_str(&text).ok()) {
+                Some(given) => Start::After(given),
+                None => {
+                    tracing::warn!("{file} is not `next` of a list, so this one has a day");
+                    Start::Back
+                }
+            }
+        }
+        _ => return Err(usage("since takes one time, or --after-file")),
+    };
+    let limit = match flags.number("--limit")? {
+        Some(0) => return Err(usage("--limit 0 is no list")),
+        n => n.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+    };
+    Ok(Cmd::Since { start, limit })
 }
 
 /// The messages around one of a thread.
