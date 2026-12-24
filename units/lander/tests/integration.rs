@@ -609,7 +609,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
             .is_err()
     );
     let saved = journal.record().unwrap();
-    assert_eq!(saved.review.as_ref(), Some(&check));
+    assert_eq!(saved.review, check);
     let public = "doc.lander.queue.demo";
     let view = h.doc_get(public).await?.unwrap().value;
     assert_eq!(view, journal.queue().document());
@@ -671,9 +671,9 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let mut second = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
     assert!(journal.finish(&r.remote).await.is_err());
     let settled = second.recover(&restarted).await?.unwrap();
-    assert_eq!(settled.review.as_ref(), Some(&check));
+    assert_eq!(settled.review, check);
     let settled = second.recover(&restarted).await?.unwrap();
-    assert_eq!(settled.review.as_ref(), Some(&check));
+    assert_eq!(settled.review, check);
     assert!(h.fetch(&id).await?.is_none());
     // Cut the settlement after both refreshes and publication.
     hub.cut(KEY, 2);
@@ -898,8 +898,7 @@ async fn a_repository_freeze_blocks_before_save_until_its_exact_end() -> Result<
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
     clock.advance(chrono::Duration::seconds(1));
     dispatch(&mut journal).await?;
-    let review = journal.record().unwrap().review.as_ref().unwrap();
-    assert_eq!(review.revision, Some(rev.0));
+    assert_eq!(journal.record().unwrap().review.revision, Some(rev.0));
     journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
     Ok(())

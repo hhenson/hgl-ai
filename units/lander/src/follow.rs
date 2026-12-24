@@ -144,17 +144,6 @@ fn is_merge(m: &Message, repo: &str) -> bool {
     whole
 }
 
-/// Whether a landed event can name this unit.
-pub(crate) fn can_name(unit: &GateUnit) -> bool {
-    let some = "1".repeat(40);
-    let body = json!({
-        "merge": {"merge_commit": some, "resulting_main": some},
-        "units": [unit],
-        "mark": "followed"
-    });
-    schema::accepts("evt.lander.landed.v1", &body)
-}
-
 /// State one merge, unless it is stated. Returns the `main` that it left.
 /// `mains`: `main` after each of the merges recorded before it.
 async fn record(
@@ -187,17 +176,7 @@ async fn record(
         "the merge of #{pr} is not on main: {main}"
     );
     let (base, previous) = before(ws, main, head, mains).await?;
-    let paths = paths(ws, &base, main).await?;
-    let mut units = required::touched(ws, file, repo, main, &paths).await?;
-    // Its manifest is another lander's to judge. One that cannot be named does
-    // not hold up the others.
-    units.retain(|unit| {
-        let named = can_name(unit);
-        if !named {
-            tracing::warn!(repo, pr, unit = %unit.unit, "a unit of a merge cannot be named");
-        }
-        named
-    });
+    let units = touched(ws, file, repo, &base, main).await?;
     let mut body = json!({
         "merge": {"merge_commit": merge, "resulting_main": main},
         "units": units,
@@ -223,6 +202,33 @@ async fn record(
         ensure!(stated(hub, &id, merge).await?, "lost event {id}");
     }
     Ok(main.into())
+}
+
+/// The units that differ between `base` and `main`, each with its gate's platforms.
+/// No gate of this lander has judged their manifests. One that the landed event cannot
+/// name does not hold up the others.
+pub(crate) async fn touched(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    base: &str,
+    main: &str,
+) -> Result<Vec<GateUnit>> {
+    let paths = paths(ws, base, main).await?;
+    let mut units = required::touched(ws, file, repo, main, &paths).await?;
+    units.retain(|unit| {
+        let body = json!({
+            "merge": {"merge_commit": main, "resulting_main": main},
+            "units": [unit],
+            "mark": "followed"
+        });
+        let named = schema::accepts("evt.lander.landed.v1", &body);
+        if !named {
+            tracing::warn!(repo, main, unit = %unit.unit, "a unit of a merge cannot be named");
+        }
+        named
+    });
+    Ok(units)
 }
 
 /// Whether the merge is recorded, with whatever mark: a landing of this lander
@@ -283,7 +289,7 @@ async fn before(
 
 /// The paths that differ, a rename by both names. Another lander let them in, so
 /// one that is not UTF-8 is read as far as it can be: its unit still shows.
-pub(crate) async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
+async fn paths(ws: &GitWorkspace, base: &str, main: &str) -> Result<BTreeSet<String>> {
     let args = [
         "diff",
         "-z",

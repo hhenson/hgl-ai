@@ -18,7 +18,7 @@ mod attempt;
 mod follow;
 mod loss;
 mod matrix;
-mod overrides;
+mod merge;
 mod renew;
 mod repository;
 
@@ -1178,7 +1178,7 @@ fn says_word(m: &Message, sender: &str) {
     let (status, record) = row(m, 8);
     assert_eq!(status, "holds");
     let word = format!(" by land-34, at the owner's word from {sender}, thread q-9c8d7e6f");
-    assert!(record.ends_with(&word), "{record}");
+    assert!(record.contains(&word), "{record}");
 }
 
 #[tokio::test]
@@ -1237,7 +1237,10 @@ async fn the_owners_ask_ends_at_a_head_that_has_moved() -> Result<()> {
     fleet.ask("owner", worded(&fleet)).await?;
     until(&lander, &hub, ended).await;
     assert_eq!(stated(&hub, REFUSED)[0].body["kind"], "BLOCKED");
-    says_word(&stated(&hub, STATUS).pop().unwrap(), "owner");
+    let last = stated(&hub, STATUS).pop().unwrap();
+    says_word(&last, "owner");
+    // It would be refused too.
+    assert!(!row(&last, 8).1.contains("override merge"), "{}", last.body);
     assert!(fleet.gates.lock().unwrap().is_empty());
     assert_eq!(fleet.on(MAIN).await?, s.main);
     running.stop().await?;
@@ -1505,12 +1508,10 @@ async fn only_a_named_overrider_drops_an_ask_or_merges() -> Result<()> {
     let landing = fleet.dir.path().join("landing.toml");
     let text = std::fs::read_to_string(&landing)?;
     std::fs::write(&landing, text.replace("['operator']", "[]"))?;
-    for way in ["drop", "merge"] {
-        let denied = request(way, &format!("{way}-1"));
-        let denied = fleet.ask("operator", denied).await?;
-        assert_eq!(denied.state, Said::Refused, "{way}");
-        let why = denied.reason.unwrap();
-        assert!(why.contains("do not name this sender"), "{why}");
+    for (way, id) in [("drop", "drop-1"), ("merge", "merge-1")] {
+        let denied = fleet.ask("operator", request(way, id)).await?;
+        assert_eq!(denied.state, Said::Refused);
+        assert!(denied.reason.unwrap().contains("do not name this sender"));
     }
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);

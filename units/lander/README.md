@@ -2,7 +2,8 @@
 
 The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
 the open asks and `override` sends an operator's request. A forge without the
-receiver of #2962 gets no gate and no push. See the limits below before live use.
+receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
+[below](#ways-out). See the limits too before live use.
 
 ## Service
 
@@ -95,6 +96,66 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
+### Ways out
+
+Each state in which the lander refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4306). `merge` stands for
+`hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names
+while a line is unmet and `merge` could land that head. `drop` stands for
+`hgl-ai land override drop`.
+
+| State | Shown | Way past it |
+| --- | --- | --- |
+| Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
+| The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
+| The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
+| Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
+| The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
+| An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
+| An operator dropped the head | the refusal of the ask | an ask from the owner or the operator, a new push, or `merge` |
+| A refusal cannot be stated | line 1 of its ask, with the command | `drop` of that ask |
+| The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`drop --attempt`](#an-attempt-that-holds-up-the-others) |
+| A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
+| A lease of a lander that stopped | none | it ends by itself |
+| The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
+| The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
+| The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
+| EVT was made again | the health check `evidence` | it starts again by itself |
+| A saved document of the lander cannot be read: `doc.lander.dispatch`, or the head of `doc.lander.evidence` | the health check `landing`, or no start | **none yet**: a rewrite of it needs a contract, and no issue is filed for that yet |
+| The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
+
+### An override that merges
+
+`merge` lands the named head whatever evidence it lacks (#4306).
+
+- **What still holds.** The sender is one that `landing.overriders` names. The head is the
+  pull request's own, it merges onto the current `main`, and the receiver checks identity,
+  base, head and visit under its locks. The attempt states `by: override` and no evidence,
+  so the receiver reads no hub place and no settings for it.
+- **Its turn.** It goes ahead of each ask that waits. It waits for a push that is under
+  way. An earlier push that cannot be settled refuses it, with the command that sets that
+  one aside. Overrides are served one at a time.
+- **Judged** for at most 60 s, so that evidence which does not come holds up no override.
+  Line 1 then says `not judged in time`.
+- **The settings** are read again for each try and last before the push. An override that
+  they no longer allow is refused, unless its push was taken before that.
+- **The record.** An `evt.lander.status` has the lines as they stand. It is of the
+  override's request and has no place in the queue. Another one follows if a later try finds
+  other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
+  `override`, who asked, the reason, each line that did not hold and each unit that the
+  change touches. A line that was not judged counts as one that did not hold.
+- **The queue.** The pull request needs no ask. One that waits leaves the queue with the
+  landing.
+- **Refused** is final: send a new one. That is after three tries, as `main` can move
+  between the judgement and the push, and at once for a head that moved or conflicts.
+- **No answer yet.** The lander takes other requests and events when an override takes
+  longer than 5 s. Then, and while its own push is not settled, or the hub or the lease is
+  lost, the kit asks again every 30 s, also after the command has stopped waiting. Repeat the
+  command with `--id ID` to read the outcome. How an override ended stays in
+  `doc.lander.dispatch` until the kit has recorded it, whatever other overrides follow.
+- A lander from before #4306 does not start on the saved attempt of an override, until an
+  attempt by the rules has followed it.
+
 ### An attempt that holds up the others
 
 The lander keeps the last attempt, and settles it before the next. After the forge's
@@ -104,7 +165,8 @@ not over does: a copy of the repository has another identity too and must not se
 Other faults can hold up all as well, such as a backup without the attempt's mark.
 
 Line 1 of each ask that waits for this has the reason and the command that sets the
-attempt aside. It needs no change of the code or of the lander's documents:
+attempt aside. An error of the network passes by itself, so wait for the next look first.
+The command is always whole, and the reason is cut to what it leaves. It needs no change of the code or of the lander's documents:
 
 ```
 hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
@@ -119,7 +181,8 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
    states the landing. The second host gets it with the next one. `missed` is taken
    whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
-   way the mark moves first, so no late push of the attempt can land.
+   way the mark moves first, so no late push of the attempt can land. The kit's reply to a
+   way that is done has no text, so what `main` showed is in `evt.lander.override` alone.
 
 - The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
   ask for that head again. The other asks stay.
@@ -185,7 +248,7 @@ places. No setting and no command declares it empty. A change lands past it only
    saved at the start is tried again every `recheck_seconds`.
 
 Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
-is not proved. The way out is a new task and pull request. `evidence` is a warning that
+is not proved. The way out is a new task and pull request, or the operator's `merge`. `evidence` is a warning that
 names the loss, and fails where point 3 does not hold: then nothing lands.
 
 **EVT made again.** The running lander takes none of the new events and ends with an
@@ -273,8 +336,8 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   lander saw the receiver name another visit than before. The receiver names no push, so
   one that was told of before that place proves nothing. Of the first visit that the lander
   saw, the events alone decide. One that puts an older note on record does not count, and
-  line 1 names both places. The coordinator does not ask again yet, so such a change waits
-  until it sees another visit.
+  line 1 names both places. The coordinator does not ask again yet (#4305), so such a change
+  waits until it sees another visit, or until the operator's `merge`.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -390,39 +453,8 @@ can come days later, so its asks for that head are refused. An ask from the
 owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
-another head does not (#3468).
-
-### Without the evidence
-
-`hgl-ai land override merge REPO#PR HEAD --reason TEXT` (#4327) lands that head though a
-review, a sign-off, a gate or any other of the first seven lines does not hold. It needs a
-sender that `landing.overriders` names, and a served repository.
-
-- **What is set aside** is the evidence, also a hold, a freeze and a change that crosses
-  units. The head, `main` and the branch's visit are not: the receiver checks them in the
-  push, and the pull request has to be open. The attempt says `by: override` and has no evidence.
-- **When.** It needs no ask and no place in the queue. It waits for a merge that is under
-  way, and for no ask that waits for evidence. It runs beside the unit's other requests
-  and events, and beside an override for another repository. The kit asks for its end every
-  30 seconds, so the answer can come that much later than the landing.
-- **Status.** `evt.lander.status` has the override's ID as its `request`, and each line as it
-  stands. The summary says that the override sets it aside. What cannot be judged, or not
-  within a third of the lease (`lease_seconds` / `lease_refreshes`), is line 1 `missing`
-  and stops nothing. The lines after it can then be ones that were not judged.
-- **Landed.** `evt.lander.landed` has the mark `override`, who, why, each line that did not
-  hold and every unit touched, with the platforms of its row. An open ask for the same
-  head leaves the queue with it.
-- **Refused**, and spent: the head moved, it conflicts with `main` or is on it already. A
-  fault, such as a forge or a second host that is away, is tried again every 30 seconds
-  while the sender waits (5 minutes), and is then the reason of the refusal. Send a new
-  override for another try.
-- **Once.** The attempt is saved before its one push. After a lost answer or a restart it
-  is settled from Git, and `doc.lander.merge.<id>` keeps how it ended, also a refusal. One whose push did
-  not land and whose sender waits no more is refused, and not pushed again. The same
-  `--id` gives the same answer.
-- An override is not among the [counted](#attempt) attempts. One that is not over can hold
-  up the others, and is [set aside](#an-attempt-that-holds-up-the-others) like any other: as
-  `missed` it is spent.
+another head does not (#3468). An ask whose refusal cannot be stated is dropped in the
+same way, and that refusal is not tried again (#4306).
 
 ### Closing
 
@@ -447,8 +479,8 @@ the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
 v2's `hygiene_files` and `hygiene_lines` with their defaults (`src/hygiene.rs`), on
 what the staged merge changes on `main`: generated files by name, and added lines
 with a path under a home directory or an agent's temporary directory. Line 1 `fails`
-and names them, and the ask ends `blocked`. There is no setting: v2's
-`--hygiene-read` is not carried.
+and names them, and the ask ends `blocked`. There is no setting, and v2's
+`--hygiene-read` is not carried. `override merge` alone gets past it.
 
 ### Attempt
 
@@ -662,11 +694,11 @@ and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
-`overrides.rs` lands a head with no gate and no review by `override merge`, and one that
-crosses units. A moved head and a conflict are refused with `main` and the mark as they
-were. A lander stopped before and after the push answers once. A judgement that hangs
-stops neither the landing nor the unit's other requests, and the lease outlasts a slow
-workspace.
+`merge.rs` has the operator's `merge`: an ask that waits for good and lands by the command
+of its status, the refusals, a stop at each write, and an attempt of an override that is set
+aside. The played receiver takes it without evidence, as the forge's does by its own tests
+(`units/forge/tests/integration/receiver.rs`). The two together are the matter of
+`integration/landing`: a unit's tests have no other unit.
 
 `renew.rs` gives the played receiver another identity after a landing, and while an attempt
 is not over. There and where the mark is lost the operator sets the attempt aside, and

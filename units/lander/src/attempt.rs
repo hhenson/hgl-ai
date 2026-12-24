@@ -31,11 +31,13 @@ pub struct Land {
     pub head: String,
     pub visit: String,
     pub by: By,
-    /// There exactly if `by` is the rules: an override sets it aside (#4327).
+    /// There exactly if `by` is the rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
 }
 
+/// What a landing rests on. An override sets the evidence aside, never the head,
+/// the base or the visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum By {

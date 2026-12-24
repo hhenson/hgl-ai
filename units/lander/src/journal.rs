@@ -1,7 +1,7 @@
 //! The service record, private to the lander. One outstanding dispatch per repo.
 //! The queue and record share a kit lease. The Git mark fences remote pushes.
 use crate::{
-    attempt::{self, Answer, Attempt, By, Land},
+    attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
     overrides::{Aside, Outcome as Said},
@@ -9,6 +9,7 @@ use crate::{
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     settings::Figures,
+    standing::way_past,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -37,6 +38,19 @@ struct Proved {
     records: BTreeMap<String, u64>,
 }
 
+/// What the landing of an override rests on, in place of evidence. The request is
+/// that of the record's ask, which is in no queue.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Over {
+    /// Who asked.
+    pub by: String,
+    pub reason: String,
+    /// Each line of the status that did not hold.
+    pub unmet: Vec<Value>,
+    /// Each unit that the change touches.
+    pub units: Vec<GateUnit>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub ask: LandAsk,
@@ -46,9 +60,8 @@ pub struct Record {
     pub mark: String,
     /// The attempt's own name, in its mark commit and in the forge's log.
     pub nonce: String,
-    /// What changed, by the rules. The landed event names it, if it is a unit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<GateUnit>,
+    /// What changed. The landed event names it, if it is a unit.
+    pub unit: GateUnit,
     /// All that was proved, which can be more than what changed. A record from
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,44 +69,11 @@ pub struct Record {
     /// The designer's read, of a change of the contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,
-    /// By the rules alone.
+    pub review: Judgement,
+    /// Of an override. Then `unit`, `proofs` and `review` state nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review: Option<Judgement>,
-    /// By an override, which has none of the evidence above (#4327).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    overridden: Option<Overridden>,
+    over: Option<Over>,
     state: State,
-}
-
-/// `override merge`: who asked and why, and what the landed event says of it.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct Overridden {
-    /// The override's own ID. The record's `ask` has it as its request, and is
-    /// no entry of the queue.
-    pub request: String,
-    pub by: String,
-    pub reason: String,
-    /// Each prerequisite that did not hold, as `evt.lander.landed.v1` has it.
-    pub unmet: Vec<Value>,
-    /// Every unit that the change touches.
-    pub units: Vec<GateUnit>,
-}
-
-/// How an `override merge` ended. It is kept under the override's ID: the kit can
-/// run the way again before it has recorded the answer.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Merged {
-    Landed {
-        set_aside: Vec<String>,
-        after: Value,
-    },
-    Refused(String),
-}
-
-fn merged_key(request: &str) -> Result<String> {
-    ensure!(hub::is_id(request), "invalid override id");
-    Ok(format!("doc.lander.merge.{request}"))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,13 +87,10 @@ enum State {
 impl Record {
     /// Check the persisted evidence without rerunning a newer policy.
     fn valid_success(&self) -> bool {
-        let Some(review) = &self.review else {
-            return false;
-        };
-        if review.revision.is_none_or(|n| n == 0) {
+        if self.review.revision.is_none_or(|n| n == 0) {
             return false;
         }
-        let (rule, path, stages) = match &review.outcome {
+        let (rule, path, stages) = match &self.review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { tier } => return (1..=3).contains(tier),
             _ => return false,
@@ -137,9 +114,7 @@ impl Record {
     /// Each target on each platform once, with the changed one on all of its own.
     fn valid_proofs(&self) -> bool {
         let named: BTreeSet<_> = self.proofs.iter().map(|p| (&p.unit, &p.platform)).collect();
-        let Some(changed) = &self.unit else {
-            return false;
-        };
+        let changed = &self.unit;
         self.proofs.is_empty()
             || named.len() == self.proofs.len()
                 && self
@@ -152,42 +127,28 @@ impl Record {
                     .all(|platform| named.contains(&(&changed.unit, platform)))
     }
 
-    /// By the rules with their evidence, or by an override with none.
-    fn valid_ground(&self) -> bool {
-        match &self.overridden {
-            None => self.valid_proofs() && self.valid_success(),
-            Some(o) => {
-                o.request == self.ask.request
-                    && self.unit.is_none()
-                    && self.review.is_none()
-                    && self.read.is_none()
-                    && self.proofs.is_empty()
-            }
-        }
-    }
-
-    fn by_rules(&self) -> bool {
-        self.overridden.is_none()
-    }
-
-    /// The outcome of an override that landed.
-    fn merged(&self, o: &Overridden) -> Merged {
-        let text = |line: &Value, k: &str| line[k].as_str().unwrap_or_default().to_owned();
-        let unmet = o.unmet.iter();
-        Merged::Landed {
-            set_aside: unmet
-                .map(|l| format!("{}: {}", text(l, "name"), text(l, "record")))
-                .collect(),
-            after: json!({
-                "merge":self.staged.merge,
-                "previous_main":self.staged.main,
-                "units":o.units
-            }),
-        }
-    }
-
     fn outstanding(&self) -> bool {
         matches!(self.state, State::Dispatched | State::Landed)
+    }
+
+    /// Evidence for the rules, or an override in its place.
+    fn valid_ground(&self) -> bool {
+        match &self.over {
+            Some(_) => self.proofs.is_empty() && self.read.is_none(),
+            None => self.valid_proofs() && self.valid_success(),
+        }
+    }
+
+    /// See [Journal::stuck].
+    fn stuck(&self, why: &str, now: &str) -> Stuck {
+        let a = &self.ask;
+        let command = format!(
+            "hgl-ai land override drop {}#{} {} --at {} --ask-id {} --attempt {} --was {} \
+             --receiver {now} --reason TEXT",
+            a.repo, a.pr, a.head, a.revision, a.request, self.nonce, self.primary
+        );
+        let then = ". If it stays and the forge is no copy, set it aside: ";
+        Stuck(way_past(why, then, &command))
     }
 
     fn validate(&self, repo: &str) -> Result<()> {
@@ -224,8 +185,8 @@ pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
 
-const UNSETTLED: &str = "an earlier push is not settled";
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
+const UNSETTLED: &str = "an earlier attempt is not settled";
 
 /// The last entry an override dropped. The kit can run the way again.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -236,6 +197,24 @@ struct Dropped {
     /// recorded that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aside: Option<Value>,
+}
+
+/// How an override ended. The kit can run its way again before it has recorded that,
+/// and other overrides can have followed by then.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    Landed(Merged),
+    /// An operator set its attempt aside.
+    SetAside,
+}
+
+/// What an override landed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Merged {
+    pub merge: String,
+    pub previous_main: String,
+    pub unmet: Vec<Value>,
 }
 
 /// Why the last attempt holds up the others, with the operator's way past it.
@@ -308,6 +287,8 @@ struct Kept {
     queue: Queue,
     attempt: Option<Record>,
     dropped: Option<Dropped>,
+    /// By the request of each override whose answer the kit has not recorded.
+    ends: BTreeMap<String, Ended>,
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
@@ -423,6 +404,7 @@ impl Journal {
                 queue: Queue::new(repo)?,
                 attempt: None,
                 dropped: None,
+                ends: BTreeMap::new(),
                 fences: Vec::new(),
                 refusal: None,
                 counted: Counted::default(),
@@ -448,6 +430,10 @@ impl Journal {
             queue,
             attempt,
             dropped: serde_json::from_value(part("dropped"))?,
+            ends: match value.get("ends") {
+                Some(ends) => serde_json::from_value(ends.clone())?,
+                None => BTreeMap::new(),
+            },
             fences: match value.get("fences") {
                 Some(fences) => serde_json::from_value(fences.clone())?,
                 None => Vec::new(),
@@ -462,9 +448,9 @@ impl Journal {
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
         let active = queue.active();
-        // An override has no entry, and leaves those of the queue as they are.
-        let by_entry = attempt.filter(|r| r.outstanding() && r.by_rules());
-        let expected = by_entry.map(|r| &r.ask);
+        // An override has no entry.
+        let queued = attempt.filter(|r| r.outstanding() && r.over.is_none());
+        let expected = queued.map(|r| &r.ask);
         ensure!(active == expected, "attempt does not match active entry");
         Ok(())
     }
@@ -478,6 +464,42 @@ impl Journal {
     /// Whether an attempt waits to be settled against Git.
     pub fn outstanding(&self) -> bool {
         self.record().is_some_and(Record::outstanding)
+    }
+    /// The request of the override whose attempt waits to be settled.
+    pub fn overriding(&self) -> Option<&str> {
+        let own = |r: &&Record| r.outstanding() && r.over.is_some();
+        self.record().filter(own).map(|r| r.ask.request.as_str())
+    }
+    /// How the override `by` ended, until the kit has recorded its answer.
+    pub fn ended(&self, by: &str) -> Option<&Ended> {
+        self.kept.ends.get(by)
+    }
+    /// [Self::ended] by the saved journal, without its lease. The inner `None`: a push
+    /// of the override waits to be settled.
+    pub async fn of_override(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Option<Ended>>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        if let Some(ended) = doc.value["ends"].get(by) {
+            return Ok(Some(Some(serde_json::from_value(ended.clone())?)));
+        }
+        let attempt = &doc.value["attempt"];
+        let open = attempt["over"].is_object()
+            && attempt["ask"]["request"] == by
+            && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed");
+        Ok(open.then_some(None))
+    }
+    /// Keep how the override `by` ended. Those that the kit has recorded go.
+    async fn end(&self, kept: &mut Kept, by: &str, ended: Ended) -> Result<()> {
+        for id in self.kept.ends.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.ends.remove(id);
+            }
+        }
+        kept.ends.insert(by.into(), ended);
+        Ok(())
     }
     /// The first attempts, and what became of each.
     pub fn counted(&self) -> &Counted {
@@ -663,6 +685,9 @@ impl Journal {
         if let Some(dropped) = &kept.dropped {
             value["dropped"] = json!(dropped);
         }
+        if !kept.ends.is_empty() {
+            value["ends"] = json!(kept.ends);
+        }
         if !kept.fences.is_empty() {
             value["fences"] = json!(kept.fences);
         }
@@ -694,7 +719,10 @@ impl Journal {
         }
         if let Some(r) = &kept.refusal {
             let open = kept.queue.refusable(&r.ask);
-            open.context(NotNow("the refusal of the earlier ask is not stated yet"))?;
+            open.context(NotNow(
+                "the refusal of the earlier ask is not stated yet. If it stays so, line 1 of \
+                 that ask's status has the command that drops it",
+            ))?;
         }
         self.save(kept).await
     }
@@ -724,10 +752,12 @@ impl Journal {
             return Ok(Some((done.ask, action)));
         }
         let ask = self.queue().asks().iter().find(|a| a.matches_item(item));
-        let Some(ask) = ask.filter(|a| self.refusing() != Some(*a)).cloned() else {
+        let Some(ask) = ask.cloned() else {
             return Ok(None);
         };
         let mut kept = self.kept.clone();
+        // Its refusal could not be stated, and is not tried again (#4306).
+        kept.refusal = kept.refusal.filter(|r| r.ask != ask);
         let action = kept.queue.withdraw(item)?;
         kept.dropped = Some(Dropped {
             by: by.into(),
@@ -743,17 +773,16 @@ impl Journal {
     /// it (#4297). `now`: the forge's identity.
     pub fn stuck(&self, why: &anyhow::Error, now: &str) -> Stuck {
         let why = format!("{why:#}");
-        let Some(r) = self.record() else {
-            return Stuck(why);
-        };
-        // A status line is cut at its end, and the command has to fit.
-        let why: String = why.chars().take(100).collect();
-        let a = &r.ask;
-        Stuck(format!(
-            "{why}. If the forge is no copy, set it aside: hgl-ai land override drop {}#{} {} \
-             --at {} --ask-id {} --attempt {} --was {} --receiver {now} --reason TEXT",
-            a.repo, a.pr, a.head, a.revision, a.request, r.nonce, r.primary
-        ))
+        match self.record() {
+            Some(record) => record.stuck(&why, now),
+            None => Stuck(why),
+        }
+    }
+
+    /// Whether the last attempt, which is over, lets no other follow.
+    pub async fn blocks(&self, remote: &Remotes) -> Option<Stuck> {
+        let now = remote.identity().await.ok()?;
+        self.follows(remote, &now).await.err()?.downcast().ok()
     }
 
     /// Set the last attempt aside for the override `by`, so that it holds up no
@@ -793,6 +822,8 @@ impl Journal {
             Some(_) => Some(remote.advance_mark().await?),
             None => None,
         };
+        // An override has no entry to take out, and its head no ask to fence.
+        let queued = record.over.is_none();
         let main = match remote.on_primary(&record.staged).await {
             Ok(true) => "main holds",
             Ok(false) => "main does not hold",
@@ -817,35 +848,36 @@ impl Journal {
         let mut kept = self.kept.clone();
         kept.attempt = None;
         let first = self.count_first;
-        // An override has no entry in the queue, and is not counted.
-        let by_rules = record.by_rules();
+        let missed = match named.outcome {
+            Some(outcome) => outcome == Said::Missed,
+            None => record.state == State::Missed,
+        };
+        if missed && !queued {
+            self.end(&mut kept, &ask.request, Ended::SetAside).await?;
+        }
         match (named.outcome, mark) {
             (Some(Said::Landed), Some(mark)) => {
                 ensure!(
                     main == "main holds",
                     "{main} that landing, so it cannot be stated"
                 );
-                if by_rules {
+                if queued {
                     kept.queue.withdraw(item)?;
-                    kept.counted.add(&record.nonce, Fate::Landed, first);
                     kept.fence(&ask, tail);
                 }
+                kept.counted.add(&record.nonce, Fate::Landed, first);
                 // What is left is to state it, as after any landing.
                 (record.primary, record.mark) = (named.receiver.clone(), mark);
                 record.state = State::Landed;
                 kept.attempt = Some(record);
             }
-            (Some(_), _) if !by_rules => {
-                // It is spent, so the kit's next run of it does not push again.
-                let why = "an operator set its attempt aside as missed";
-                let ended = json!(Merged::Refused(why.into()));
-                write_once(self.hub.as_ref(), &merged_key(&ask.request)?, ended).await?;
-            }
             (Some(_), _) => {
-                kept.queue.withdraw(item)?;
-                kept.queue.settle(&ask, false)?;
+                if queued {
+                    kept.queue.withdraw(item)?;
+                    kept.queue.settle(&ask, false)?;
+                    kept.fence(&ask, tail);
+                }
                 kept.counted.add(&record.nonce, Fate::Unknown, first);
-                kept.fence(&ask, tail);
             }
             // It missed, and its ask waits for another attempt.
             (None, _) => {
@@ -941,7 +973,8 @@ impl Journal {
         if let Ok(asked) = gate.asked {
             ensure!(asked.receiver == primary, OTHER_PRIMARY);
         }
-        self.clear_of_last(remote, &primary).await?;
+        self.follows(remote, &primary).await?;
+        ensure!(self.overriding().is_none(), UNSETTLED);
         self.refresh().await?;
         let mut kept = self.kept.clone();
         let ask = kept
@@ -953,8 +986,6 @@ impl Journal {
             .clone();
         ensure!(self.refusing() != Some(&ask), "the ask is being refused");
         let active = kept.queue.begin(&ask)?;
-        // An override's push has no entry in the queue that would show it.
-        ensure!(!self.outstanding(), UNSETTLED);
         // Before anything is saved: without the proof there is no attempt.
         let until = self.lease.record().until;
         let proof = gate.prove(self.hub.as_ref(), &ask, until).await?;
@@ -972,18 +1003,18 @@ impl Journal {
             .await?;
         let asked = gate.asked.map_err(|why| anyhow::anyhow!("{why}"))?;
         let before = decision.before(self.hub.as_ref()).await?;
-        self.unspent(&mark, &staged, &primary)?;
+        self.unspent(&staged, &mark, &primary)?;
         let record = Record {
             ask: active,
             staged,
             primary,
             mark,
             nonce: hub::new_id(),
-            review: Some(decision.review.clone()),
-            unit: Some(decision.changed()?.clone()),
+            review: decision.review.clone(),
+            unit: decision.changed()?.clone(),
             proofs: decision.proofs(),
             read: decision.read.clone(),
-            overridden: None,
+            over: None,
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
@@ -1030,122 +1061,82 @@ impl Journal {
         // One delivered since the tail read is known, though the documents do
         // not show it yet.
         ensure!(!(gate.news)(), "news of the change during the last checks");
-        // After the blocking settings read and immediately before the push.
-        // A former holder stops here even before a successor advances the mark.
-        self.require_held()?;
-        self.submit(remote, &record, &next).await
+        self.push(remote, &record, &next).await
     }
 
-    /// The last attempt leaves room for a new one. One that is over binds none to
-    /// its identity, which `renew` replaces (#4297). A backup need not have its
-    /// mark then.
-    async fn clear_of_last(&self, remote: &Remotes, primary: &str) -> Result<()> {
-        if let Some(old) = &self.kept.attempt {
-            let bound = match old.primary == primary {
-                true => remote.bound(&old.mark).await.map(drop),
-                false if old.outstanding() => Err(anyhow::anyhow!(OTHER_PRIMARY)),
-                false => Ok(()),
-            };
-            bound.map_err(|e| self.stuck(&e, primary))?;
-        }
-        Ok(())
-    }
-
-    fn unspent(&self, mark: &str, staged: &Staged, primary: &str) -> Result<()> {
-        if let Some(old) = &self.kept.attempt {
-            let landed = old.state == State::Finished && old.staged.merge == staged.merge;
-            let why = match (old.mark == mark, landed) {
-                (true, _) => Some("spent mark"),
-                (_, true) => Some("already landed"),
-                _ => None,
-            };
-            if let Some(why) = why {
-                return Err(self.stuck(&anyhow::anyhow!(why), primary).into());
-            }
-        }
-        Ok(())
-    }
-
-    /// How this `override merge` ended, if it has.
-    pub async fn merged(&self, request: &str) -> Result<Option<Merged>> {
-        Self::merge_ended(self.hub.as_ref(), request).await
-    }
-
-    /// The same, read without the lease.
-    pub async fn merge_ended(hub: &dyn Hub, request: &str) -> Result<Option<Merged>> {
-        let doc = hub.doc_get(&merged_key(request)?).await?;
-        let ended = doc.map(|d| serde_json::from_value(d.value));
-        ended.transpose().context("invalid end of an override")
-    }
-
-    /// Whether this override's push is not settled yet, so that it can have landed.
-    pub fn merging(&self, request: &str) -> bool {
-        let open = self.record().filter(|r| r.outstanding() && !r.by_rules());
-        open.is_some_and(|r| r.ask.request == request)
-    }
-
-    /// Spend an override that has not ended and has no push to settle: a later run
-    /// of it gives this answer. Without the lease nothing is written: another
-    /// lander can be pushing it.
-    pub async fn refuse_merge(&mut self, request: &str, why: String) -> Result<()> {
-        self.refresh().await?;
-        if self.merged(request).await?.is_some() {
+    /// Whether another attempt can follow the last one on this primary. One that is
+    /// over binds none to its identity, which `renew` replaces (#4297). A backup need
+    /// not have its mark then.
+    async fn follows(&self, remote: &Remotes, primary: &str) -> Result<()> {
+        let Some(old) = &self.kept.attempt else {
             return Ok(());
-        }
-        let ended = json!(Merged::Refused(why));
-        write_once(self.hub.as_ref(), &merged_key(request)?, ended).await
+        };
+        let bound = match old.primary == primary {
+            true => remote.bound(&old.mark).await.map(drop),
+            false if old.outstanding() => Err(anyhow::anyhow!(OTHER_PRIMARY)),
+            false => Ok(()),
+        };
+        Ok(bound.map_err(|e| self.stuck(&e, primary))?)
     }
 
-    /// Whether this override has a push to settle, read without the lease.
-    pub async fn merge_began(hub: &dyn Hub, repo: &str, request: &str) -> Result<bool> {
-        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-        let doc = hub.doc_get(&name).await?;
-        Ok(doc.is_some_and(|d| {
-            let attempt = &d.value["attempt"];
-            let open = [State::Dispatched, State::Landed].map(|s| json!(s));
-            attempt["overridden"]["request"] == request && open.contains(&attempt["state"])
-        }))
+    /// Neither the mark nor the merge is the last attempt's.
+    fn unspent(&self, staged: &Staged, mark: &str, primary: &str) -> Result<()> {
+        let Some(old) = &self.kept.attempt else {
+            return Ok(());
+        };
+        let landed = old.state == State::Finished && old.staged.merge == staged.merge;
+        let why = match (old.mark == mark, landed) {
+            (true, _) => "spent mark",
+            (_, true) => "already landed",
+            _ => return Ok(()),
+        };
+        Err(self.stuck(&anyhow::anyhow!(why), primary).into())
     }
 
-    /// The one push of an `override merge` (#4327). It rests on no evidence: the
-    /// receiver still holds it to this base, head and visit. As for
-    /// [Self::dispatch], what follows is recovery, also after an error.
-    /// `allowed`: the settings of now, right before the push.
+    /// The one push of an override (#4306). It sets the evidence aside and nothing
+    /// else: the receiver, the head, the base, the visit and the mark are checked as
+    /// in [Self::dispatch], and it is settled in the same way. `ask` names the
+    /// override's request, and `answered` the receiver and the visit. `allowed` is asked
+    /// last before the push: whether the settings still allow it.
     #[allow(clippy::too_many_arguments)]
-    pub async fn merge(
+    pub async fn dispatch_over(
         &mut self,
         remote: &Remotes,
+        ask: LandAsk,
         staged: Staged,
         mark: String,
-        answer: &Answer,
-        ask: LandAsk,
-        overridden: Overridden,
-        allowed: impl Fn() -> Result<()>,
+        answered: (&str, &str),
+        over: Over,
+        allowed: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        self.sent = Sent::No;
-        let source = answer.source.as_ref();
-        let visit = source
-            .context("the receiver named no source")?
-            .visit
-            .clone();
         ensure!(!self.outstanding(), UNSETTLED);
-        self.clear_of_last(remote, &answer.receiver).await?;
-        self.unspent(&mark, &staged, &answer.receiver)?;
-        self.refresh().await?;
+        self.sent = Sent::No;
+        let (receiver, visit) = answered;
+        let primary = remote.identity().await?;
+        ensure!(receiver == primary, OTHER_PRIMARY);
+        self.follows(remote, &primary).await?;
+        self.unspent(&staged, &mark, &primary)?;
         let record = Record {
             ask,
             staged,
-            primary: answer.receiver.clone(),
+            primary,
             mark,
             nonce: hub::new_id(),
-            unit: None,
+            unit: GateUnit {
+                unit: crate::plan::REPOSITORY.into(),
+                platforms: Vec::new(),
+            },
             proofs: Vec::new(),
             read: None,
-            review: None,
-            overridden: Some(overridden),
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Unreadable("set aside by an override".into()),
+            },
+            over: Some(over),
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;
+        self.refresh().await?;
         let mut kept = self.kept.clone();
         kept.attempt = Some(record.clone());
         self.save(kept).await?;
@@ -1154,7 +1145,7 @@ impl Journal {
             pr: record.staged.pr,
             base: record.staged.main.clone(),
             head: record.staged.head.clone(),
-            visit,
+            visit: visit.into(),
             by: By::Override,
             evidence: None,
         };
@@ -1162,12 +1153,14 @@ impl Journal {
         let next = remote.mark(&record.mark, &attempt).await?;
         self.refresh().await?;
         allowed()?;
-        self.require_held()?;
-        self.submit(remote, &record, &next).await
+        self.push(remote, &record, &next).await
     }
 
-    /// The only push of the saved attempt. `next`: the mark that states it.
-    async fn submit(&mut self, remote: &Remotes, record: &Record, next: &str) -> Result<()> {
+    /// Push an attempt that is saved, once.
+    async fn push(&mut self, remote: &Remotes, record: &Record, next: &str) -> Result<()> {
+        // After the blocking settings read and immediately before the push.
+        // A former holder stops here even before a successor advances the mark.
+        self.require_held()?;
         self.sent = Sent::Yes(None);
         let pushed = remote.land(&record.staged, &record.mark, next).await?;
         if pushed.taken {
@@ -1226,15 +1219,14 @@ impl Journal {
                     (false, Sent::Lost) => Some(Fate::Unknown),
                     (false, Sent::Yes(refusal)) => Some(refusal.clone().into()),
                 };
-                // The count is of what the hub does to the rules' evidence.
-                if let Some(outcome) = outcome.filter(|_| record.by_rules()) {
+                if let Some(outcome) = outcome {
                     let first = self.count_first;
                     kept.counted.add(&record.nonce, outcome, first);
                 }
                 if landed {
                     record.state = State::Landed;
                 } else {
-                    if record.by_rules() {
+                    if record.over.is_none() {
                         kept.queue.settle(&record.ask, false)?;
                     }
                     record.state = State::Missed;
@@ -1264,15 +1256,17 @@ impl Journal {
         state_once(self.hub.as_ref(), record.landed()?).await?;
         self.end_fences(record.ask.pr).await?;
         let mut kept = self.kept.clone();
-        if let Some(o) = &record.overridden {
-            let ended = json!(record.merged(o));
-            write_once(self.hub.as_ref(), &merged_key(&o.request)?, ended).await?;
-            // The entry for the same head has what it asked for.
-            let same = |a: &&LandAsk| a.pr == record.ask.pr && a.head == record.ask.head;
-            let mut asks = self.queue().asks().iter().filter(same);
-            if let Some(ask) = asks.find(|a| self.refusing() != Some(*a)) {
-                kept.queue.refuse(ask)?;
-            }
+        if let Some(over) = &record.over {
+            // An ask for the pull request has what it asked for. One whose refusal is
+            // still to be stated ends by that.
+            let refusing = self.refusing().map(|a| a.request.as_str());
+            kept.queue.landed(record.ask.pr, refusing);
+            let landed = Ended::Landed(Merged {
+                merge: record.staged.merge.clone(),
+                previous_main: record.staged.main.clone(),
+                unmet: over.unmet.clone(),
+            });
+            self.end(&mut kept, &record.ask.request, landed).await?;
         } else {
             kept.queue.settle(&record.ask, true)?;
         }

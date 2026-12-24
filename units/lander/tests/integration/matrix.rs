@@ -525,3 +525,50 @@ async fn a_waived_review_waives_no_designers_read() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+
+/// Where the lander saw the branch at another visit before, a request that answers an
+/// event from before it saw this one is not proved to be of it.
+#[tokio::test]
+async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<()> {
+    for first in [true, false] {
+        let rig = rig(&["contracts/b.json"]).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        install_checks(&fleet)?;
+        designers(&fleet, &["designer"]).await?;
+        let (lander, running) = begin(&fleet).await?;
+        // No loop has read the visits yet.
+        let own = fleet.hub("lander");
+        let trigger = own.events_tail().await?.seq;
+        let mut doc = own.doc_get(VISITS).await?.unwrap();
+        doc.value["seen"]["34"]["after"] = json!(trigger);
+        doc.value["seen"]["34"]["first"] = json!(first);
+        own.doc_update(VISITS, doc.value, doc.revision).await?;
+        let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{STEP}"),
+            "time":"20261219T145900Z"});
+        let request = json!({"trigger":trigger,"rule":"contract-read","action":"forward",
+            "to":"designer","reason":"a contract change","candidates":[],"state":"applied",
+            "note":note});
+        let request = Draft::new("evt.coordinator.decision", request);
+        let request = request.v(2).id(STEP).about(About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(34),
+            head: Some(fleet.rig.staged.head.clone()),
+            ..Default::default()
+        });
+        fleet.hub("coordinator").publish(request).await?;
+        let taken = "missing: the designer's read of the contract";
+        let old = format!(
+            "answers EVT {trigger}, and this visit is proved only from EVT {}",
+            trigger + 1
+        );
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, taken) || says(hub, 1, &old)
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub));
+        assert_eq!((says(&hub, 1, taken), says(&hub, 1, &old)), (first, !first));
+        running.stop().await?;
+    }
+    Ok(())
+}

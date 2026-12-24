@@ -133,26 +133,19 @@ fn an_attempt_reads_as_its_contract_has_it_and_breaks_none() -> Result<()> {
         }
         assert_eq!(stated, example);
     }
+
     let good = example!("lander/landing-attempt.v1.examples/ok/rules");
     let mut bad: Attempt = serde_json::from_value(good)?;
+    // An override with evidence, and the rules without.
+    let mut mixed = bad.clone();
+    mixed.land.as_mut().unwrap().by = By::Override;
+    assert!(mixed.message().is_err());
+    let land = mixed.land.as_mut().unwrap();
+    (land.by, land.evidence) = (By::Rules, None);
+    assert!(mixed.message().is_err());
     bad.land.as_mut().unwrap().visit = "4c94".into();
     let why = bad.message().unwrap_err().to_string();
     assert_eq!(why, "the attempt breaks landing-attempt.v1");
-    // Evidence is there by the rules, and never with an override.
-    for (from, by) in [
-        (
-            example!("lander/landing-attempt.v1.examples/ok/rules"),
-            By::Override,
-        ),
-        (
-            example!("lander/landing-attempt.v1.examples/ok/override"),
-            By::Rules,
-        ),
-    ] {
-        let mut bad: Attempt = serde_json::from_value(from)?;
-        bad.land.as_mut().unwrap().by = by;
-        assert!(bad.message().is_err(), "{by:?}");
-    }
     Ok(())
 }
 

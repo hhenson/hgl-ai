@@ -1,6 +1,6 @@
 //! Recreate the event after a restart solely from the saved attempt.
 use super::{Outcome, Record};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,28 +17,20 @@ impl Record {
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
-        let s = &self.staged;
-        let merge = json!({
-            "merge_commit":s.merge,
-            "resulting_main":s.merge,
-            "previous_main":s.main
-        });
-        if let Some(o) = &self.overridden {
-            return self.event(json!({
-                "merge":merge,
-                "units":o.units,
+        if let Some(over) = &self.over {
+            return self.stated(json!({
+                "units":over.units,
                 "mark":"override",
                 "override":{
-                    "request":o.request,
-                    "by":o.by,
-                    "reason":o.reason,
-                    "unmet":o.unmet
+                    "request":self.ask.request,
+                    "by":over.by,
+                    "reason":over.reason,
+                    "unmet":over.unmet
                 }
             }));
         }
         let review = self.landed_review()?;
-        let unit = self.unit.as_ref().context("no gate target")?;
-        let platforms = &unit.platforms;
+        let platforms = &self.unit.platforms;
         ensure!(
             !platforms.is_empty()
                 && platforms
@@ -50,22 +42,25 @@ impl Record {
         );
         // Nothing is deployed from `repository`, the kit or the contracts. The other
         // targets of the kit's gate are proofs (`Record::proofs`) and did not change.
-        let deployed: Vec<_> = [unit]
+        let deployed: Vec<_> = [&self.unit]
             .into_iter()
             .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
-        let mut body = json!({
-            "merge":merge,
-            "units":deployed,
-            "mark":"rules"
-        });
+        let mut body = json!({"units":deployed,"mark":"rules"});
         if let Some(review) = review {
             body["review"] = review;
         }
-        self.event(body)
+        self.stated(body)
     }
 
-    fn event(&self, body: Value) -> Result<Draft> {
+    /// The event with this body, and the merge.
+    fn stated(&self, mut body: Value) -> Result<Draft> {
+        let s = &self.staged;
+        body["merge"] = json!({
+            "merge_commit":s.merge,
+            "resulting_main":s.merge,
+            "previous_main":s.main
+        });
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -77,8 +72,7 @@ impl Record {
 
     /// `None`: the landing settings waived it, so the event has none.
     fn landed_review(&self) -> Result<Option<Value>> {
-        let review = self.review.as_ref().context("missing saved judgement")?;
-        let (rule, path, stages) = match &review.outcome {
+        let (rule, path, stages) = match &self.review.outcome {
             Outcome::Holds { rule, path, stages } => (rule, path, stages),
             Outcome::Waived { .. } => return Ok(None),
             _ => anyhow::bail!("missing saved judgement"),
@@ -98,7 +92,7 @@ impl Record {
             taken.push(stage);
         }
         Ok(Some(json!({
-            "revision":review.revision,
+            "revision":self.review.revision,
             "rule":rule,
             "path":path,
             "stages":taken
@@ -110,11 +104,61 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Overridden, Proved, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
+
+    /// The record of a request with a repository and an ID of the greatest length.
+    #[test]
+    fn the_command_past_an_attempt_stays_whole_in_a_status_line() {
+        let ask = LandAsk {
+            repo: "r".repeat(100),
+            pr: 1_234_567,
+            head: "a".repeat(40),
+            issue: None,
+            asked_at: Time::UNIX_EPOCH,
+            request: "i".repeat(160),
+            revision: 12_345,
+            under_way: true,
+        };
+        let id = "0123456789abcdef".repeat(2);
+        let record = Record {
+            nonce: id.clone(),
+            ask,
+            staged: Staged {
+                pr: 1_234_567,
+                main: "b".repeat(40),
+                head: "a".repeat(40),
+                tree: "c".repeat(40),
+                merge: "d".repeat(40),
+            },
+            primary: id.clone(),
+            mark: "e".repeat(40),
+            state: State::Landed,
+            unit: GateUnit {
+                unit: "tree".into(),
+                platforms: Vec::new(),
+            },
+            proofs: Vec::new(),
+            read: None,
+            over: None,
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Waived { tier: 1 },
+            },
+        };
+        for why in ["no answer", &"a long reason ".repeat(60)] {
+            let said = record.stuck(why, &id).to_string();
+            assert!(said.len() <= crate::standing::LINE, "{said}");
+            assert!(said.starts_with(&why[..9]), "{said}");
+            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            assert!(said.ends_with(&end), "{said}");
+            // The command shows it whole too.
+            assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
+        }
+    }
 
     #[test]
     fn original_receipts_match_the_two_stage_contract() -> Result<()> {
@@ -163,14 +207,14 @@ mod tests {
             primary: "primary".into(),
             mark: "c".repeat(40),
             state: State::Landed,
-            unit: Some(GateUnit {
+            unit: GateUnit {
                 unit: "tree".into(),
                 platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
-            }),
-            overridden: None,
+            },
             proofs: Vec::new(),
             read: None,
-            review: Some(Judgement {
+            over: None,
+            review: Judgement {
                 revision: Some(17),
                 outcome: Outcome::Holds {
                     rule: "gpt-only".into(),
@@ -180,7 +224,7 @@ mod tests {
                         stage("final", 53, "review-final", "gemini-4-carbon"),
                     ],
                 },
-            }),
+            },
         };
         record.validate("demo")?;
         let draft = record.landed()?;
@@ -192,7 +236,7 @@ mod tests {
         assert_eq!(draft.body, body);
         // As evt.lander.landed.v1.examples/ok/repository.json has it.
         for target in ["repository", "kit", "contracts"] {
-            record.unit.as_mut().unwrap().unit = target.into();
+            record.unit.unit = target.into();
             record.validate("demo")?;
             assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
         }
@@ -204,7 +248,7 @@ mod tests {
             verdict: 8,
             records: [("doc.builder.build.x".to_owned(), 1)].into(),
         };
-        record.unit.as_mut().unwrap().unit = "kit".into();
+        record.unit.unit = "kit".into();
         record.proofs = vec![
             proof("kit", "linux-x86_64"),
             proof("kit", "macos-arm64"),
@@ -225,8 +269,8 @@ mod tests {
         record.proofs = whole;
 
         // A review that the settings waive leaves the event without one.
-        let judged = record.review.clone().unwrap();
-        record.review = Some(judged.clone().waived(2));
+        let judged = record.review.clone();
+        record.review = judged.clone().waived(2);
         let saved = serde_json::to_value(&record)?;
         assert_eq!(
             saved["review"],
@@ -236,76 +280,29 @@ mod tests {
         assert_eq!(restored, record);
         restored.validate("demo")?;
         assert!(restored.landed()?.body.get("review").is_none());
-        record.review = Some(judged.clone().waived(0));
+        // An override has its own mark and record, and no review.
+        let mut forced = record.clone();
+        let line = json!({"item":5,"name":"gate","status":"missing","record":"no build yet"});
+        forced.proofs = Vec::new();
+        forced.over = Some(crate::journal::Over {
+            by: "operator".into(),
+            reason: "the builder is down".into(),
+            unmet: vec![line.clone()],
+            units: vec![],
+        });
+        forced.validate("demo")?;
+        let body = forced.landed()?.body;
+        assert_eq!(body["mark"], "override");
+        assert_eq!(body["override"]["request"], "land");
+        assert_eq!(body["override"]["unmet"], json!([line]));
+        assert!(body.get("review").is_none());
+        record.review = judged.clone().waived(0);
         assert!(record.validate("demo").is_err());
         for revision in [None, Some(0)] {
-            let mut review = judged.clone().waived(2);
-            review.revision = revision;
-            record.review = Some(review);
+            record.review = judged.clone().waived(2);
+            record.review.revision = revision;
             assert!(record.validate("demo").is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn an_override_states_who_why_and_what_did_not_hold() -> Result<()> {
-        let example = include_bytes!(
-            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-override.json"
-        );
-        let expected = Message::decode(example, Place::new("EVT", 60)).unwrap();
-        let (merge, of) = (&expected.body["merge"], &expected.body["override"]);
-        let text = |v: &Value| v.as_str().unwrap().to_owned();
-        let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
-        let mut record = Record {
-            nonce: "n-0002".into(),
-            ask: LandAsk {
-                repo: "hgl-ai".into(),
-                pr: 2411,
-                head: head.clone(),
-                issue: None,
-                asked_at: Time::UNIX_EPOCH,
-                request: text(&of["request"]),
-                revision: 1,
-                under_way: true,
-            },
-            staged: Staged {
-                pr: 2411,
-                main: text(&merge["previous_main"]),
-                head,
-                tree: "b".repeat(40),
-                merge: text(&merge["merge_commit"]),
-            },
-            primary: "primary".into(),
-            mark: "c".repeat(40),
-            state: State::Dispatched,
-            unit: None,
-            proofs: Vec::new(),
-            read: None,
-            review: None,
-            overridden: Some(Overridden {
-                request: text(&of["request"]),
-                by: text(&of["by"]),
-                reason: text(&of["reason"]),
-                unmet: of["unmet"].as_array().unwrap().clone(),
-                units: serde_json::from_value(expected.body["units"].clone())?,
-            }),
-        };
-        record.validate("hgl-ai")?;
-        let draft = record.landed()?;
-        assert_eq!(draft.id, Some(expected.env.id));
-        assert_eq!(draft.about, expected.env.about);
-        assert_eq!(draft.body, expected.body);
-        let restored: Record = serde_json::from_value(serde_json::to_value(&record)?)?;
-        assert_eq!(restored, record);
-        // It never has evidence of its own, nor another's ask.
-        record.unit = Some(GateUnit {
-            unit: "rules".into(),
-            platforms: vec!["linux-x86_64".into()],
-        });
-        assert!(record.validate("hgl-ai").is_err());
-        record.unit = None;
-        record.ask.request = "land".into();
-        assert!(record.validate("hgl-ai").is_err());
         Ok(())
     }
 }
