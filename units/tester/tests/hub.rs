@@ -215,7 +215,11 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
         };
         let (_, reply) = Reply::of(&m.body).unwrap();
         assert_eq!(reply.state, State::Refused);
-        assert_eq!(reply.reason.as_deref(), Some("run is still in force"));
+        let why = reply.reason.unwrap();
+        assert!(
+            why.starts_with("run is still in force: `hgl-ai test"),
+            "{why}"
+        );
         // The host's log has it too: the program writes there while it serves.
         let log = fs::read_to_string(&log).unwrap();
         assert!(log.contains("refused"), "{log}");

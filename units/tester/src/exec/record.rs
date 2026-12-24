@@ -2,7 +2,7 @@
 //! each command that can change the executor, written before the command starts and
 //! removed once it has ended and its container is empty.
 //!
-//! A record is two files: `<nonce>.lock`, which the process that started the command
+//! A record is two files (a third, `<nonce>.boot`, is in [`first_seen`]): `<nonce>.lock`, which the process that started the command
 //! holds with `flock` until then, and `<nonce>.json`, the record itself, only ever
 //! replaced whole (written beside it and renamed), so a reader never sees a torn one. A
 //! lock nobody holds is a former holder's: its owner is gone and its command may live
@@ -75,6 +75,9 @@ pub struct Record {
     pub container: Container,
     /// Everything the command may write.
     pub roots: Vec<String>,
+    /// The start of the host that it ran in ([`hgl_ai_kit::way::boot_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
 }
 
 /// The records of one lane.
@@ -105,6 +108,8 @@ pub struct Dead {
     nonce: String,
     /// `None` when it could not be read: its command and roots are unknown.
     pub record: Option<Record>,
+    /// Whether its command ran before the host started again. Then no process is its.
+    past: bool,
 }
 
 /// Bound on a record's size.
@@ -172,7 +177,7 @@ impl Records {
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if let (Some("lock" | "json" | "part"), Some(stem)) =
+            if let (Some("lock" | "json" | "part" | "boot"), Some(stem)) =
                 (ext, path.file_stem().and_then(|s| s.to_str()))
                 && crate::container::valid_nonce(stem)
             {
@@ -190,12 +195,20 @@ impl Records {
             let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
             let json = file(&self.dir, &nonce, "json");
             if !json.exists() {
-                // Its command never started.
-                std::fs::remove_file(&lock_path)?;
+                // Its command never started, or was proven gone.
+                remove(&self.dir, &nonce, &lock)?;
                 continue;
             }
             let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
+            // The file is renamed into place whole. So only a host that went down leaves
+            // one without data.
+            let blank = record.is_none()
+                && std::fs::read(&json).is_ok_and(|data| data.iter().all(|b| *b == 0));
+            let here = hgl_ai_kit::way::boot_id();
+            let ran = record.as_ref().and_then(|r| r.boot.clone());
+            let ran = ran.or_else(|| first_seen(&file(&self.dir, &nonce, "boot"), here.clone()));
             dead.push(Dead {
+                past: blank || ran.is_some() && here.is_some() && ran != here,
                 lock,
                 dir: self.dir.clone(),
                 nonce,
@@ -284,6 +297,22 @@ impl Records {
     }
 }
 
+/// The start of the host in which a record that does not say it was first found, from the
+/// file beside it. If that names none it gets this one, `here`: a later start then knows
+/// that the command was from before it.
+fn first_seen(path: &Path, here: Option<String>) -> Option<String> {
+    let seen = std::fs::read_to_string(path).unwrap_or_default();
+    if !seen.trim().is_empty() {
+        return Some(seen.trim().to_owned());
+    }
+    let here = here?;
+    if let Err(error) = std::fs::write(path, &here) {
+        tracing::warn!(%error, record = %path.display(), "cannot note the host's start");
+        return None;
+    }
+    Some(here)
+}
+
 fn read(path: &Path) -> io::Result<Record> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
@@ -301,6 +330,7 @@ fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let _ = std::fs::remove_file(file(dir, nonce, "cap"));
+    let _ = std::fs::remove_file(file(dir, nonce, "boot"));
     match std::fs::remove_file(file(dir, nonce, "lock")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -341,6 +371,14 @@ impl Held {
 }
 
 impl Dead {
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub(crate) fn past(&self) -> bool {
+        self.past
+    }
+
     #[cfg(target_os = "macos")]
     pub fn profile_tree(&self) -> io::Result<crate::procs::macos::StepTree> {
         profile_tree(&self.dir, &self.nonce)
@@ -366,6 +404,7 @@ mod tests {
                 leader: None,
             },
             roots: vec!["/w/jobs.1".into()],
+            boot: None,
         }
     }
 
@@ -409,6 +448,44 @@ mod tests {
         }
         assert!(records.dead().unwrap().is_empty());
         assert_eq!(std::fs::read_dir(records.dir()).unwrap().count(), 0);
+    }
+
+    /// A reboot of the host is the way past a command that nothing else proves gone.
+    #[test]
+    fn a_record_from_before_the_host_started_again_is_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().to_path_buf());
+        let past = || {
+            let dead = records.dead().unwrap();
+            assert_eq!(dead.len(), 1);
+            dead[0].past()
+        };
+        let save = |boot: Option<String>| {
+            let record = Record { boot, ..record(A) };
+            drop(records.create(record).unwrap());
+        };
+        save(hgl_ai_kit::way::boot_id());
+        assert!(!past());
+        save(Some("an earlier start".into()));
+        assert!(past());
+        // One of an older tester does not say it, and one that is torn cannot.
+        save(None);
+        for torn in [false, true] {
+            if torn {
+                std::fs::write(file(dir.path(), A, "json"), b"\"nonce\" torn").unwrap();
+            }
+            let seen = file(dir.path(), A, "boot");
+            assert!(!past() && !past());
+            std::fs::write(&seen, "an earlier start").unwrap();
+            assert!(past());
+            std::fs::remove_file(seen).unwrap();
+        }
+        std::fs::write(file(dir.path(), A, "json"), [0; 9]).unwrap();
+        assert!(past());
+        for dead in records.dead().unwrap() {
+            dead.remove().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

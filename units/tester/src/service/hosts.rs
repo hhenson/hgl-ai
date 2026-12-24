@@ -18,7 +18,7 @@ impl Worker {
         Ok(())
     }
 
-    fn peers(&self, h: &dyn Hub) -> BTreeMap<String, Peer> {
+    pub(super) fn peers(&self, h: &dyn Hub) -> BTreeMap<String, Peer> {
         if h.host().is_none() {
             return BTreeMap::new();
         }
@@ -111,16 +111,6 @@ impl Worker {
             self.lane.cfg.host,
             r["platform"].as_str().unwrap_or("unknown"),
             r["arch"].as_str().unwrap_or("unknown")
-        );
-        Ok(())
-    }
-
-    /// Before an override saves or changes anything of the run.
-    pub(super) fn check_owner(&self, h: &dyn Hub, r: &Value) -> Result<()> {
-        ensure!(
-            h.host().is_none() || self.owns(r),
-            "run belongs to tester {}, address the override to it",
-            r["host"].as_str().unwrap_or("unknown")
         );
         Ok(())
     }

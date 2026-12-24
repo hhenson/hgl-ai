@@ -107,7 +107,11 @@ async fn end_is_refused_once_the_run_has_a_result() {
     let mut ov = fixture(&p, "override.tester.v2", "end.json");
     ov["body"]["item"]["id"] = verdict["id"].clone();
     let reply = ask(&mut p, &mut service, "override.tester.v2", &ov).await;
-    assert_eq!(reply, Reply::refused("run already has a result"));
+    let why = reply.reason.clone().unwrap();
+    assert!(
+        why.starts_with("run already has a result: `hgl-ai test override fresh"),
+        "{why}"
+    );
     assert_eq!(
         ask(&mut p, &mut service, "override.tester.v2", &ov).await,
         reply.repeated()
@@ -181,7 +185,19 @@ async fn retry_fresh(source: FreshArgs) {
         p.clock.advance(chrono::Duration::minutes(5));
         call.await.unwrap_err().to_string()
     };
-    let id = err.strip_prefix("outcome unknown for ").unwrap();
+    // The error names the request that was sent, and then the way past it.
+    let sent = events(&p, "req.tester.override")[0].env.id.clone();
+    let id = sent.as_str();
+    let past = err.strip_prefix(&format!("outcome unknown for {id}: "));
+    let past = past.unwrap_or_else(|| panic!("{id} is not named: {err}"));
+    assert!(
+        past.starts_with(&format!("ask again with --id {id}. ")),
+        "{past}"
+    );
+    assert!(
+        past.contains("[tester.peers]") && past.contains("--host"),
+        "{past}"
+    );
     gate.open();
     service
         .wait(|s| s.answered.iter().any(|answer| answer == id))
