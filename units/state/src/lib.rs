@@ -1647,7 +1647,8 @@ impl Unit for Projector {
         self.take(ctx.hub.as_ref(), msg).await
     }
     async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
-        if self.0.reading.busy() {
+        // One that is refused anyway need not wait.
+        if self.0.reading.busy() && schema::accepts("override.state.v1", &req.body) {
             return None;
         }
         Some(self.way(ctx, req, ov).await)

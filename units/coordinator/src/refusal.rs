@@ -32,8 +32,8 @@ pub(crate) struct Refusal {
     pub ids: BTreeSet<String>,
 }
 
-/// A head that the lander refused for a merge conflict, and the `main` it
-/// conflicts with.
+/// A head that has a merge conflict, as the lander or the forge says, and the
+/// `main` to merge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Conflicted {
     pub pr: u64,
@@ -91,6 +91,25 @@ impl Refusal {
             line: text("line"),
             ids: serde_json::from_value(b.get("ids").cloned().unwrap_or_else(|| json!([])))?,
         })
+    }
+
+    /// The conflict that the forge states at this EVT place, before any lander
+    /// was asked. It answers no request.
+    pub fn by_forge(task: &crate::Task, now: &Visit, seq: u64, main: &str) -> Self {
+        Self {
+            repo: task.repo.clone(),
+            pr: now.pr,
+            issue: Some(task.issue),
+            head: now.head.clone(),
+            seq,
+            request: String::new(),
+            failure: "blocked".into(),
+            kind: "CONFLICT".into(),
+            retry: false,
+            main: Some(main.into()),
+            line: "The forge says that this head no longer merges with main.".into(),
+            ids: BTreeSet::new(),
+        }
     }
 
     /// Keep the line safe to show, within `lander_text_bytes`.

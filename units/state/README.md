@@ -205,7 +205,7 @@ gives another detail from one ask to a later one, and one that hangs gives the
 same. Three steps have no count and keep the detail before them: the hub lists
 the index, it lists the stored documents of a kind, and state encodes the picture
 that it saves. Each can take seconds, so judge by more than that. No event is taken
-before the end, a `rebuild` waits for it, and an `unskip` is refused with that
+before the end, a valid `rebuild` waits for it, and an `unskip` is refused with that
 reason.
 
 A full read after the start is part of one event. State does it as the event
