@@ -1461,17 +1461,23 @@ async fn an_artifact_whose_script_replaced_the_stamp_of_a_service_fails() {
     let other = format!("export HGL_AI_BUILD_COMMIT={}", "f".repeat(40));
     let other = other.as_str();
     let service = "unit = 'demo'\nidentity = 'demo'\n";
-    for (script, hub, passes) in [
-        ("", service, true),
-        (other, service, false),
-        ("unset HGL_AI_BUILD_COMMIT", service, false),
-        (other, "unit = 'demo'\n", true),
+    // As Cargo's messages name the program, and as the step declares it.
+    let cargo = "parser='cargo'";
+    let declared = "artifacts=['$HGL_AI_BUILD_DIR/hgl-ai-demo']";
+    for (made, script, hub, passes) in [
+        (cargo, "", service, true),
+        (cargo, other, service, false),
+        (cargo, "unset HGL_AI_BUILD_COMMIT", service, false),
+        (cargo, other, "unit = 'demo'\n", true),
+        (declared, "", service, true),
+        (declared, other, service, false),
+        (declared, other, "unit = 'demo'\n", true),
     ] {
         let recipe = r#"repo='hgl-ai'
 unit='demo'
 [[step]]
 name='compile'
-parser='cargo'
+MADE
 run='''
 SCRIPT
 program="$HGL_AI_BUILD_DIR/hgl-ai-demo"
@@ -1479,6 +1485,7 @@ echo "program ${HGL_AI_BUILD_COMMIT-} end" > "$program"
 printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$program"
 '''
 "#
+        .replace("MADE", made)
         .replace("SCRIPT", script);
         let fixture = LinkedFixture::with_recipe(&recipe).await;
         let origin = fixture.root.join("origin");
@@ -1502,14 +1509,14 @@ printf '{"reason":"compiler-artifact","target":{"name":"hgl-ai-demo","kind":["bi
             .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
             .unwrap();
         let kept = fixture.root.join("service/artifacts").join(id);
-        assert_eq!(kept.exists(), passes, "{script}: {s:?}");
+        assert_eq!(kept.exists(), passes, "{made} {script}: {s:?}");
         if passes {
-            assert_eq!(s.status, BuildStatus::Pass, "{script}: {s:?}");
+            assert_eq!(s.status, BuildStatus::Pass, "{made} {script}: {s:?}");
             continue;
         }
-        assert_eq!(s.status, BuildStatus::Fail, "{script}: {s:?}");
+        assert_eq!(s.status, BuildStatus::Fail, "{made} {script}: {s:?}");
         let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
-        assert_eq!(pack.status, StepStatus::Fail, "{script}: {s:?}");
+        assert_eq!(pack.status, StepStatus::Fail, "{made} {script}: {s:?}");
         let why = pack.reason.as_deref().unwrap();
         let start = "hgl-ai-demo was not compiled with HGL_AI_BUILD_COMMIT=";
         assert!(why.starts_with(start), "{why}");

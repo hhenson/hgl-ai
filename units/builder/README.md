@@ -575,9 +575,11 @@ answers for their artifacts.
 
 The builder drops the variable from a recipe's `env`. A step's script can
 still set or unset it, so the builder checks the result: the `pack` step fails
-if the program `hgl-ai-<unit>` of a service does not hold the stamp. A unit is
-a service where its `contracts/<unit>/hub.toml` has an `identity`. Other
-programs are not checked, since deploy asks no commit of them.
+if the program `hgl-ai-<unit>` of a service, from Cargo's messages or a step's
+`artifacts`, does not hold the stamp. A unit is a service where its
+`contracts/<unit>/hub.toml` has an `identity`. Other programs are not checked.
+The check finds a mistake, not a forgery: a script that writes the stamp into
+a program compiled with another commit passes it.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,

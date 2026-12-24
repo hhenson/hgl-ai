@@ -106,6 +106,19 @@ fn holds(mut from: impl Read, text: &[u8]) -> io::Result<bool> {
     }
 }
 
+/// Refuse the program `name` of a service without the commit. No recipe's `env` sets the
+/// stamp, but a script can (hgl-ai#3522).
+fn check_stamp(service: Option<&(String, &str)>, name: &str, file: &Path) -> Result<()> {
+    if let Some((_, stamp)) = service.filter(|(program, _)| program == name) {
+        ensure!(
+            holds(fs::File::open(file)?, stamp.as_bytes())?,
+            "{name} was not compiled with {}={stamp}: does a script of the recipe change it?",
+            crate::driver::STAMP_ENV
+        );
+    }
+    Ok(())
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
@@ -113,6 +126,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
     let tmp = tempfile::tempdir_in(&root)?;
     let mut names = BTreeSet::new();
     let mut programs = BTreeMap::new();
+    let service = stamped_service(job)?;
     for row in &s.steps {
         if row.status != StepStatus::Pass {
             continue;
@@ -135,7 +149,10 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             );
             let dest = tmp.path().join(relative);
             fs::create_dir_all(dest.parent().unwrap())?;
-            fs::copy(job.opts.log_dir.join(path), dest)?;
+            fs::copy(job.opts.log_dir.join(path), &dest)?;
+            // Deploy can start a declared file too.
+            let name = relative.rsplit('/').next().unwrap();
+            check_stamp(service.as_ref(), name, &dest)?;
         }
         // Cargo's compiler-artifact messages give exact names, including
         // the hashed test programs. Never search an old target directory.
@@ -184,7 +201,6 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             }
         }
     }
-    let service = stamped_service(job)?;
     // Cargo emits in completion order. Give an integration test precedence over
     // a library, then a binary, for the unsuffixed tests/<name> entry point.
     for ((dir, name, kind), executables) in programs.into_iter().rev() {
@@ -223,14 +239,8 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 "could not collect {name}{}",
                 why(&got)
             );
-            // No recipe's `env` sets the stamp, but a script can (hgl-ai#3522).
-            let service = service.as_ref().filter(|(s, _)| dir == "bin" && *s == name);
-            if let Some((_, stamp)) = service {
-                ensure!(
-                    holds(fs::File::open(&got.files[0])?, stamp.as_bytes())?,
-                    "{name} was not compiled with {}={stamp}: does a script of the recipe change it?",
-                    crate::driver::STAMP_ENV
-                );
+            if dir == "bin" {
+                check_stamp(service.as_ref(), &name, &got.files[0])?;
             }
             fs::rename(&got.files[0], dest)?;
             names.insert(format!("artifacts/{rel}"));

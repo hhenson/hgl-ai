@@ -132,7 +132,7 @@ impl<'h> Store<'h> {
                 hub,
                 schemas,
                 repo: &options.repo,
-                manifests: &options.manifests,
+                files: options.files(),
             },
         };
         let revision = d.store.revision;
@@ -271,7 +271,7 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> 
         .as_ref()
         .context("missing agent configuration")?;
     let _reservation = reserve_handover(&cfg.lock)?;
-    let schemas = Schemas::open(options.contracts.clone())?;
+    let schemas = Schemas::built()?;
     let name = host_key(&options.host);
     let (mut host, revision) = match h.doc_get(&name).await? {
         Some(d) => (serde_json::from_value::<Host>(d.value)?, d.revision),
@@ -488,7 +488,8 @@ impl Deployer<'_, '_> {
         }
         ensure!(self.store.host.platform == f.platform, "wrong platform");
         self.proof
-            .target_manifest(&p, &op.unit, &op.version, &f.platform)?;
+            .target_manifest(&p, &op.unit, &op.version, &f.platform)
+            .await?;
         if f.force.is_none() {
             p.restore_attempts(self.proof.hub, self.proof.repo).await?;
             let rules = self
