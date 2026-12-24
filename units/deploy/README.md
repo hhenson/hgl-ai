@@ -561,7 +561,7 @@ taken back can get it.
 `abandon` prints `pending` if a process that was told to stop still works after 30 seconds: one
 of the version put back that started just before, or any of a unit that does not hand over. It
 notes the slots that have to end in `private/ending`, and handles each one whatever becomes of
-the other. The agent stays in `rolling_back` and asks again at each
+the other: each has its own part of `manager_seconds`, and the start comes last. The agent stays in `rolling_back` and asks again at each
 pass, however long the work takes, until the slot runs again. launchd ends the process at the
 latest after its `ExitTimeOut`. Until then `install` refuses. A restart of the host settles it
 too. If `abandon` fails for `health_seconds` the unit is broken, as on Linux: repeat it by hand

@@ -56,6 +56,8 @@ struct Fake {
     kills: RefCell<Vec<Vec<u8>>>,
     boots: Cell<u32>,
     load_fails: Cell<bool>,
+    /// This launchctl call hangs for as long as it may, and nothing comes of it.
+    hangs: RefCell<Option<String>>,
 }
 
 impl Fake {
@@ -185,6 +187,13 @@ impl Fake {
 impl System for Fake {
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output> {
         assert!(!most.is_zero());
+        if self.hangs.borrow().as_ref() == Some(&args.join(" ")) {
+            self.now.set(self.now.get() + most);
+            return Ok(Output {
+                timed_out: true,
+                ..Default::default()
+            });
+        }
         if args[0] == "bootout" && self.deaf.get() > 0 {
             self.deaf.set(self.deaf.get() - 1);
             return Ok(Output {
@@ -331,6 +340,7 @@ impl Fixture {
             kills: RefCell::default(),
             boots: Cell::default(),
             load_fails: Cell::default(),
+            hangs: RefCell::default(),
         };
         let f = Self {
             place,
@@ -1183,6 +1193,36 @@ fn trouble_in_the_selected_slot_does_not_keep_rejected_work_in_the_other() {
         }
         f.refused(&["verify"], "not finished");
         assert_eq!(f.ok("abandon"), "alone\n");
+        f.runs(B, "one");
+        f.ok("verify");
+    }
+}
+
+/// The same with a launchctl that hangs on the selected slot: it uses up its own part of the
+/// time and no more.
+#[test]
+fn a_hanging_call_for_the_selected_slot_leaves_time_to_end_the_other() {
+    for (call, left) in [("bootstrap", 0), ("bootout", 1), ("print", 1)] {
+        let f = Fixture::bridge();
+        f.install("two", TWO, ONE);
+        f.ok("start-b");
+        let new = f.newest().unwrap();
+        f.sys.crash(A);
+        f.sys.working.set(true);
+        f.drain(&format!("{new}\n")).unwrap();
+        f.ok("rollback");
+        let target = match call {
+            "bootstrap" => format!("system {}", f.place.base.join("b.plist").display()),
+            _ => format!("system/{B}"),
+        };
+        *f.sys.hangs.borrow_mut() = Some(format!("{call} {target}"));
+        let from = f.sys.now();
+        f.call(&["abandon"]).unwrap_err();
+        assert!(f.sys.now() - from <= Duration::from_secs(541), "{call}");
+        assert!(!f.sys.jobs.borrow().contains_key(A), "{call}");
+        assert_eq!(f.all(), vec![program("two"); left], "{call}");
+        *f.sys.hangs.borrow_mut() = None;
+        assert_eq!(f.ok("abandon"), "alone\n", "{call}");
         f.runs(B, "one");
         f.ok("verify");
     }

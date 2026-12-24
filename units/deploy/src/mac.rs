@@ -704,7 +704,8 @@ impl<'a> Unit<'a> {
     /// that was told to stop still works: the agent asks again until it has ended.
     ///
     /// What has to end is noted before any of it is told to. The two slots then go on
-    /// independently: what fails or takes long in one does not hold up the other.
+    /// independently: what fails, hangs or takes long in one does not hold up the other. A
+    /// start comes last, once both were told to stop and what was rejected got its SIGKILL.
     fn abandon(&self) -> Result<&'static str> {
         let pair = self.pair()?;
         let selected = self.selection()?.1;
@@ -719,6 +720,12 @@ impl<'a> Unit<'a> {
         let other = slot.other();
         let slots = [slot, other];
         let mut failed = None;
+        // Two looks, the stop of a drain, two stops, two ends and the start.
+        let mut parts = 8;
+        let mut part = || {
+            parts -= 1;
+            parts + 1
+        };
 
         let noted = self.ending()?;
         let mut ending = noted.clone().unwrap_or_default();
@@ -728,7 +735,9 @@ impl<'a> Unit<'a> {
             }
             let goes = match selected {
                 Selection::Starting(_) if at == other => Ok(true),
-                _ if self.profile.hands_over => self.runs_rejected(&pair, at),
+                _ if self.profile.hands_over => {
+                    pair.share(part(), || self.runs_rejected(&pair, at))
+                }
                 Selection::Switching(_) if at == other => Ok(true),
                 // Once, and not again while the other one still works.
                 _ => Ok(at == slot && noted.is_none()),
@@ -745,7 +754,7 @@ impl<'a> Unit<'a> {
                 ready = pair.boots(slot);
                 if ready.is_ok() && !ending.contains(&other) {
                     // It works on until its end.
-                    ready = pair.ask_to_stop(other);
+                    ready = pair.share(part(), || pair.ask_to_stop(other));
                 }
             }
             // What is in the note goes on from there. Any other failure repeats all this.
@@ -755,28 +764,28 @@ impl<'a> Unit<'a> {
         }
         // Neither waits for the end of the other.
         for at in &ending {
-            keep(&mut failed, pair.ask_to_stop(*at));
+            keep(&mut failed, pair.share(part(), || pair.ask_to_stop(*at)));
         }
 
         let mut works = false;
+        let mut starts = true;
         for at in slots {
-            if ending.contains(&at) {
-                match keep(&mut failed, self.end(&pair, at)) {
-                    Some(true) => {}
-                    Some(false) => {
-                        works = true;
-                        continue;
-                    }
-                    None => continue,
-                }
-            }
-            if at == slot && keep(&mut failed, pair.up(slot)).is_none() {
+            if !ending.contains(&at) {
                 continue;
             }
-            if ending.contains(&at) {
+            let ended = keep(&mut failed, pair.share(part(), || self.end(&pair, at)));
+            works |= ended == Some(false);
+            if at == slot {
+                // It leaves the note only once it runs again.
+                starts = ended == Some(true);
+            } else if ended == Some(true) {
                 ending.retain(|left| *left != at);
                 self.note_ending(&ending)?;
             }
+        }
+        if starts && keep(&mut failed, pair.up(slot)).is_some() {
+            ending.retain(|left| *left != slot);
+            self.note_ending(&ending)?;
         }
         match failed {
             Some(e) => Err(e),

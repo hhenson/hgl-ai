@@ -1043,6 +1043,8 @@ impl Deployer<'_, '_> {
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+                // One of an earlier roll-back can be in the future, if the clock was set back.
+                self.record.works_us = None;
                 // It stays failed where the roll-back breaks, too.
                 if !self.record.withdrawn {
                     self.mark_failed();

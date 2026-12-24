@@ -9,6 +9,7 @@ use crate::slots::Slot;
 use crate::sys::Output;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ pub(super) struct Pair<'a> {
     role: String,
     hands_over: bool,
     end: Duration,
+    /// The same for the part of the verb that runs now.
+    part: Cell<Duration>,
     limit: String,
 }
 
@@ -103,6 +106,7 @@ impl<'a> Pair<'a> {
             role,
             hands_over: profile.hands_over,
             end: sys.now() + Duration::from_secs(seconds),
+            part: Cell::new(Duration::MAX),
             limit,
         };
         for slot in [Slot::A, Slot::B] {
@@ -119,9 +123,22 @@ impl<'a> Pair<'a> {
         format!("system/{}", self.label(slot))
     }
 
+    fn left(&self) -> Duration {
+        let end = self.end.min(self.part.get());
+        end.saturating_sub(self.sys.now())
+    }
+    /// Do `work` in one of so many equal parts of the time that is left, so that a tool that
+    /// hangs in it leaves the others theirs.
+    pub(super) fn share<T>(&self, parts: u32, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.part.set(self.sys.now() + self.left() / parts.max(1));
+        let done = work();
+        self.part.set(Duration::MAX);
+        done
+    }
+
     /// Run a tool for at most `most`, and never past the limit of the verb.
     fn run(&self, program: &str, args: &[&str], most: Duration) -> Result<Output> {
-        let left = self.end.saturating_sub(self.sys.now());
+        let left = self.left();
         ensure!(!left.is_zero(), "launchd: no end within {}", self.limit);
         self.sys.run(program, args, left.min(most))
     }
@@ -351,8 +368,7 @@ impl<'a> Pair<'a> {
     ) -> Result<bool> {
         self.ask_to_stop(slot)?;
         // Well within the limit of the verb, which would be an error.
-        let now = self.sys.now();
-        let until = now + SPAWN.min(self.end.saturating_sub(now) / 2);
+        let until = self.sys.now() + SPAWN.min(self.left() / 2);
         let mut killed = None;
         while let Some(job) = self.look(slot)? {
             if let Some(pid) = job.pid.filter(|pid| killed != Some(*pid)) {

@@ -293,6 +293,12 @@ async fn a_failed_clean_up_leaves_the_repair_to_a_new_start() {
     let (p, mut local) = verifying(&f).await;
     local.alone = true;
     *local.unsettled.lock().unwrap() = usize::MAX;
+    // Of an earlier roll-back, before the clock was set back. It gives this one no time.
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+    let unit = &mut doc.value["units"]["builder"];
+    unit["works_us"] = json!(unit["since_us"].as_i64().unwrap() + 36_000_000_000);
+    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
     apply(&f, &p, &local, &[says("new", false)]).await;
     assert_eq!(state(&f).await, "rolling_back");
     in_stage_for(&f, 300).await;
