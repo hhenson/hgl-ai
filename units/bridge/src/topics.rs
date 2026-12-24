@@ -89,6 +89,15 @@ fn opens(value: &Value, life: u64, seq: u64) -> bool {
     Some(life) > value["life"].as_u64() && Some(seq) > value["ended"]["seq"].as_u64()
 }
 
+/// The clearing that ended the life of the note at `seq`, where the topic was opened
+/// again since.
+fn outlived(value: &Value, seq: u64) -> Option<u64> {
+    let before = &value["before"];
+    (Some(seq) <= before["seq"].as_u64())
+        .then(|| before["revision"].as_u64())
+        .flatten()
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
 /// `life`: the task's, where it is known. A cleared topic starts a later one anew.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
@@ -136,6 +145,9 @@ fn follow(
         next["life"] = json!(life);
     }
     if again {
+        // A note from before this closure can still wait, and is of no later life.
+        next["before"] = json!({"seq":value["ended"]["seq"],
+            "revision":value["cleared_by"]["revision"]});
         bindings::reopen(&mut next)?;
     } else if let Some(bound) = bindings::in_force(&next)
         && ["host", "account", "model"]
@@ -626,7 +638,7 @@ impl SeatRt {
         } else {
             task_life(bus, &topic).await
         };
-        let life = match found {
+        let mut life = match found {
             Ok(life) => life,
             Err(error) if seat::Unread::of(&error).is_none() => return Err(error),
             // Whether to drop the note, or which place its turn takes, is not known.
@@ -639,21 +651,44 @@ impl SeatRt {
             // Any other turn takes no place.
             Err(_) => None,
         };
+        let seq = msg.place.seq;
+        if life.is_some_and(|(life, _)| Some(life) > value["life"].as_u64()) {
+            // A hold can keep a closure of the life before until now.
+            let closures: Vec<u64> = self
+                .pending
+                .iter()
+                .filter_map(|d| d.message.as_ref().ok())
+                .filter(|m| work::ends_task(m, &topic) && !self.known.stays(m))
+                .map(|m| m.place.seq)
+                .collect();
+            if closures.iter().any(|closure| *closure < seq) {
+                let why = format!("an earlier closure of the task waits for {name}");
+                self.known.because(&msg.env.id, why);
+                return Ok(Taken::Waits);
+            }
+            // The note is of the life that the closure behind it ends.
+            if !closures.is_empty() {
+                life = None;
+            }
+        }
+        let mut over = outlived(&value, seq);
         if cleared {
             let Some(at) = value["cleared_by"]["revision"].as_u64() else {
                 return Ok(Taken::Waits);
             };
-            let again =
-                life.is_some_and(|(life, goes_on)| goes_on && opens(&value, life, msg.place.seq));
-            if !again {
-                if !self.answered(bus, &msg).await? {
-                    return Ok(Taken::Waits);
-                }
-                if !bound::drop_note(bus, name, at, &msg).await? {
-                    return Ok(Taken::Waits);
-                }
-                return self.over(i).await;
+            let again = life.is_some_and(|(life, goes_on)| goes_on && opens(&value, life, seq));
+            over = (!again).then_some(at);
+        }
+        if let Some(at) = over {
+            if !self.answered(bus, &msg).await? {
+                return Ok(Taken::Waits);
             }
+            if !bound::drop_note(bus, name, at, &msg).await? {
+                return Ok(Taken::Waits);
+            }
+            return self.over(i).await;
+        }
+        if cleared {
             // The task was opened again: the topic follows into its new life below.
             value = Value::Null;
         }
@@ -1027,6 +1062,11 @@ mod tests {
         assert_eq!(bindings::life(&next), 2);
         assert_eq!(next["bindings"][1]["level_reason"], bindings::REOPENED);
         assert_eq!(bindings::task_life(&next), Some(LIFE));
+        // What came before the closure stays of the life that it ended.
+        assert_eq!(outlived(&over, 8), None);
+        assert_eq!(outlived(&next, 8), Some(4));
+        assert_eq!(outlived(&next, 9), Some(4));
+        assert_eq!(outlived(&next, 10), None);
         // Cleared again, only a life after that one opens it.
         let mut over = next;
         over["ended"] = json!({"seq":20,"ended_at":"20261224T000000Z"});

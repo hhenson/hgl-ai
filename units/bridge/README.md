@@ -503,10 +503,15 @@ No bind writes a topic, so its `life` is the one that the binding of the task's
 implementor names, read at each note but a closure (#4612). It stays in the topic's
 document and goes with each of its turns. A cleared topic is opened again, under a new
 binding marked `again`, by a note from after its closure, once that worker is bound in a
-later life and its task goes on; any other note for it is dropped as before. So a note
-that comes before that bind is dropped, and a topic of a task with no implementor has no
-later life. While the implementor's document cannot be read, a note for a cleared topic
-and a sign-off wait.
+later life and its task goes on; any other note for it is dropped as before. This is
+judged when the note is looked at, not when it came: one that came after the closure and
+before that bind is dropped if the seat looks at it before the bind, and opens the topic if
+a hold kept it until after. The topic keeps the closure's place and its clearing
+(`before`): a note from before that closure is dropped in the new life too. A note with
+a closure of its task queued behind it is of the life that this one ends, and is given
+no later one; a note behind such a closure waits for it, also with a `deliver`. A topic
+of a task with no implementor has no later life. While the implementor's document cannot
+be read, a note for a cleared topic and a sign-off wait.
 
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
@@ -524,7 +529,8 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `proved` (the forge has its start head) and `retained` (its start was found
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
-published, and `cleared_by.drained`; a topic's `life`.
+published, and `cleared_by.drained`; a topic's `life`
+and `before`.
 
 Not here yet: `full` and `replay`, `bridge status` (hgl-ai#4379).
 

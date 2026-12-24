@@ -196,6 +196,86 @@ async fn deliver_takes_one_note_of_a_topic_past_its_hold() {
     h.check();
 }
 
+/// A hold of the control seat keeps an old note while its task is closed, opened again
+/// and bound anew (hgl-ai#4612). `delivered`: the operator lets the closure and the new
+/// life's sign-off pass it. Else all three wait for the end of the hold.
+async fn old_note_held_into_the_next_life(delivered: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    w.h.ack(&w.h.send_task("open").await).await;
+    let mut held = worker_rules();
+    held["dispatch_hold"] = json!({"holds":[hold()]});
+    w.h.change(held).await;
+    w.h.state("held", None).await;
+    let ran = w.roles.runs().len();
+    let old = w.h.send_task("old").await;
+    let coordinator = w.h.p.connect("coordinator");
+    let send = async |kind: &str, id: &str| {
+        let note = Draft::new(kind, json!({"text":id})).id(id).about(demo());
+        coordinator.send_note("desk", note).await.unwrap().place
+    };
+    let closed = send("note.closed", "desk-closed").await;
+    w.h.state("held", Some(2)).await;
+    if delivered {
+        let body = override_of("deliver", at("desk-closed", "none"));
+        done(&w.h, "r1", body).await;
+        w.h.ack(&closed).await;
+    }
+    let reply = w.ask(again(here("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let sign = send("note.signoff", "sign").await;
+    if delivered {
+        let taken = |e: &Message| e.body["note"] == "sign" && e.body["state"] == "taken";
+        let hub = &w.h.p.hub;
+        hub.until(|hub| messages(hub, "evt.bridge.note").iter().any(taken))
+            .await;
+        done(&w.h, "r2", override_of("deliver", at("sign", "none"))).await;
+        w.h.ack(&sign).await;
+        assert!(!w.h.p.hub.events(&old).contains(&Ev::Ack));
+    } else {
+        w.h.state("held", Some(3)).await;
+        assert_eq!(w.roles.runs().len(), ran);
+    }
+    w.h.change(worker_rules()).await;
+    for place in [&old, &closed, &sign] {
+        w.h.ack(place).await;
+    }
+    // Only the sign-off is of the new life. The old note ran in its own, or not at all.
+    let mut runs = w.roles.runs().split_off(ran);
+    let last = runs.pop().unwrap();
+    assert_eq!(notes_of(std::slice::from_ref(&last)), ["sign"]);
+    assert_eq!(last["life"], LIFE);
+    assert_eq!(last["binding"]["number"], 2);
+    let end = w.h.doc(&note_doc("old")).await["end"].clone();
+    if delivered {
+        assert!(runs.is_empty(), "{runs:?}");
+        assert!(end["cleared"]["revision"].is_u64(), "{end}");
+    } else {
+        assert_eq!(notes_of(&runs), ["old"]);
+        assert!(runs[0].get("life").is_none());
+        assert_eq!(runs[0]["binding"]["number"], 1);
+        assert_eq!(end["kind"], "turn");
+    }
+    let doc = w.h.doc(TOPIC).await;
+    assert_eq!(doc["life"], LIFE);
+    assert!(doc.get("cleared").is_none() && doc.get("ended").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_ahead_of_a_held_closure_takes_no_later_life() {
+    old_note_held_into_the_next_life(false).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_that_a_delivered_closure_passed_is_dropped_in_the_next_life() {
+    old_note_held_into_the_next_life(true).await;
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn deliver_takes_one_note_of_a_worker_past_its_hold() {
