@@ -823,7 +823,7 @@ mod tests {
         v.as_object_mut().unwrap().remove("thread");
         let j = Job::parse(&v).unwrap();
         assert_eq!(j.resume(), v["topic"]["session"].as_str());
-        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope(), false);
+        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope(), None);
         assert!(!prompt.contains("Task thread") && prompt.contains("covers its own head only"));
         assert!(!prompt.contains("hgl-ai status"));
         v["binding"]["session"] = json!("another-session");
