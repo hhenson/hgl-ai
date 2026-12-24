@@ -492,13 +492,19 @@ async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: &TurnOut) -> 
         }
         None => {}
     }
-    next.as_object_mut()
-        .unwrap()
-        .entry("turns")
-        .or_insert(json!([]))
-        .as_array_mut()
-        .unwrap()
-        .push(end);
+    // The end of a turn of the deputy that died in doubt stays until that is decided.
+    let open: Vec<_> = list(&next, "undecided")
+        .iter()
+        .map(|row| row["turn"].clone())
+        .collect();
+    let turns = next.as_object_mut().unwrap().entry("turns");
+    let turns = turns.or_insert(json!([])).as_array_mut().unwrap();
+    // A marked end is on the hub, and a control seat needs it no more. In this
+    // write, so that the document never holds it beside the new one.
+    turns.retain(|t| {
+        t["published"] != true || t["untold"] == true || open.contains(&t["body"]["id"])
+    });
+    turns.push(end);
     doc.save(bus, next).await?;
     publish_owed(bus, doc).await
 }
@@ -560,4 +566,55 @@ pub(super) async fn publish_owed(bus: &Bus, doc: &mut Record) -> Result<()> {
         doc.save(bus, next).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control seat keeps its newest end, and beside it only the ends that something is
+    /// still open of: a deputy's death in doubt, or one that is not told yet.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_stays_while_what_follows_it_is_open() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let bus = Bus {
+            hub: p.connect("bridge.first"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let seat = json!({"kind":"control","name":"deputy"});
+        let id = |n: usize| format!("20261219T120000Z-first-deputy-{n}");
+        let start = |n: usize| {
+            json!({"phase":"started","id":id(n),"host":"first","seat":seat,
+                "role":deputy::ROLE,"family":"gpt","can_write":false,"notes":[{"id":"one"}],
+                "started_at":"20261219T120000Z"})
+        };
+        let now = bus.hub.clock().now();
+        let end = |n: usize| {
+            let turn = json!({"start":start(n),"started_at":"20261219T120000Z"});
+            let body = TurnOut::failed("restart").end_event(&turn, now).unwrap();
+            json!({"id":format!("end-{n}"),"body":body,"model_ran":false,"published":true})
+        };
+        let turn = json!({"id":id(3),"started_at":"20261219T120000Z","notes":["one"],
+            "end_id":"end-3","start":start(3)});
+        let doubt = json!({"note":"two","turn":id(2),"events":["draft"]});
+        let value = json!({"seat":seat,"serving":"first","turns":[end(1), end(2)],
+            "undecided":[doubt],"turn":turn});
+        let name = seat::document("deputy");
+        let revision = bus.hub.doc_create(&name, value.clone()).await.unwrap();
+        let mut doc = Record {
+            name,
+            revision: Some(revision),
+            value: value.clone(),
+            writing: None,
+        };
+        let mut out = TurnOut::failed("restart");
+        (out.outcome, out.ending) = ("clean".into(), None);
+        decide(&bus, &mut doc, value, &out).await.unwrap();
+        let kept: Vec<_> = list(&doc.value, "turns").iter().map(|t| &t["id"]).collect();
+        assert_eq!(kept, ["end-2", "end-3"]);
+    }
 }

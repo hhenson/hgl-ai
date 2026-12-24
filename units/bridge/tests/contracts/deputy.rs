@@ -157,7 +157,7 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
     let third = w.said("third", OTHER, Some("deep")).await;
     w.h.ack(&third).await;
     w.until(DEPUTY, |d| {
-        d["turns"].as_array().is_some_and(|t| t.len() == 3)
+        d["turns"][0]["body"]["notes"][0]["id"] == "third"
             && d.get("turn").is_none()
             && d.get("sessions").is_none()
     })
@@ -188,11 +188,6 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
     );
     // Its thread has no record here.
     assert!(runs[2].get("owner_thread").is_none());
-    let doc = w.h.doc(DEPUTY).await;
-    assert!(runs[0].get("since").is_none());
-    for n in [1, 2] {
-        assert_eq!(runs[n]["since"], doc["turns"][n - 1]["body"]["started_at"]);
-    }
 
     // One turn at a time, and each session is forgotten before the next one.
     let deputy: Vec<_> =
@@ -200,6 +195,10 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
             .into_iter()
             .map(|m| m.body)
             .collect();
+    assert!(runs[0].get("since").is_none());
+    for n in [1, 2] {
+        assert_eq!(runs[n]["since"], deputy[2 * (n - 1)]["started_at"]);
+    }
     let phases: Vec<_> = deputy.iter().map(|b| b["phase"].clone()).collect();
     assert_eq!(phases, ["started", "ended"].repeat(3));
     let accounts: Vec<_> = deputy.iter().map(|b| b["account"].clone()).collect();
@@ -472,7 +471,8 @@ async fn a_turn_that_dies_twice_or_after_it_spoke_is_stated() {
         assert_eq!(stated[0]["note"], "first");
         assert!(stated[0]["reason"].as_str().unwrap().contains(why));
         let doc = w.h.doc(DEPUTY).await;
-        assert_eq!(doc["turns"][runs - 1]["died"], stated[0]);
+        // A control seat keeps its newest end alone.
+        assert_eq!(doc["turns"][0]["died"], stated[0]);
         assert!(doc.get("again").is_none());
         // The seat goes on with the next note.
         w.roles.answers(quiet());

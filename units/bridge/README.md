@@ -207,7 +207,8 @@ of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a te
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
 force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
-(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600) and `override_wait_s` (300). The file is
+(5, in force at most `load_every_s`), `helper_report_s` (3600), `tree_limit_s` (600), `override_wait_s` (300) and
+`wait_receipts` (32, at most 64). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -477,14 +478,14 @@ and writes no handoff.
   published nothing, its end leaves a row for the note in `again` of the document, and the
   note has one more turn, in its place. The note's own end stays the first turn. Otherwise
   the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
-  that turn, with a `reason`.
-  `spoke` in the turn has the ids of its events that are out or still go: each is written with
-  the event's draft, which a restart sends, and taken out if the hub refuses the event. A
-  turn that dies while all of them are drafts leaves a row in `undecided`: its note waits until
-  the drafts are settled. With every one refused the note runs again; else the end gets its
-  `died`, and `untold` until that is published. A seat that is served no more settles this
-  before its release, also after a stop in between: `doc.bridge.recovery.<seat>` says whose
-  that is.
+  that turn, with a `reason`. `spoke` in the turn has the ids of its events that are out or
+  still go: each is written with the event's draft, which a restart sends, and taken out if
+  the hub refuses the event. A turn that dies while all of them are drafts leaves a row in
+  `undecided`: its note waits until the drafts are settled. With every one refused the note
+  runs again; else the end gets its `died`, and `untold` until that is published. The end
+  stays in the document until all this is done, where a control seat else keeps its newest
+  alone. A seat that is served no more settles this before its release, also after a stop in
+  between: `doc.bridge.recovery.<seat>` says whose that is.
 - **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
   for a log, and nothing else. The bridge writes the id of the turn's note into each of its
   messages, and refuses one of any role in which the role wrote an id.
@@ -673,6 +674,16 @@ uses the recovery journal. The lease ages across retries, and settlement
 can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
+These receipts are the private field `wait_ends`. A seat of any kind keeps the
+newest `wait_receipts` of them (`[bridge.tuning]`): the write that adds one
+drops the oldest beyond that number. A receipt has the request as asked, or
+its SHA-256 where that is over 4 KiB, so a field that no contract bounds
+cannot fill the document. A repeat of a request is answered done
+while its receipt is there, and is refused after that.
+
+The document of a control seat keeps its newest end and any that is not marked
+published (#2539): the write that adds an end drops the marked ones. A worker's
+and a topic's keep every end, which the lander reads.
 
 The shared request consumer locates a turn or wait by the serving seat
 document. A remote owner receives the request by revision through
@@ -750,8 +761,8 @@ manifest names the note kinds and role events read by ID. The kit
 player only recognizes static filters (#2540). The tests check its
 diagnostics and exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
-bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
-tracked in #2538 and #2539.
+bridges with a scripted `roles` and seat adaptor. Live delivery order is
+tracked in #2538.
 
 The `integration` feature adds the contract tests that start the player's program, a
 shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.

@@ -1,5 +1,6 @@
 use super::*;
 use kit::{Check, Ctx, Override, Service, Unit, WayOutcome};
+use sha2::{Digest, Sha256};
 
 pub(super) struct RunRequest {
     pub msg: Message,
@@ -681,17 +682,8 @@ impl Bridge {
                 }));
             };
             asks.remove(i);
-            let receipts = next
-                .as_object_mut()
-                .unwrap()
-                .entry("wait_ends")
-                .or_insert(json!({}))
-                .as_object_mut()
-                .context("invalid wait receipts")?;
-            receipts.insert(
-                msg.env.id.clone(),
-                json!({"env":msg.env.fixed(),"body":body,"reply":Reply::done()}),
-            );
+            let most = self.state.tuning.wait_receipts;
+            keep_receipt(&mut next, msg, self.bus.hub.clock().now(), most)?;
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
@@ -745,12 +737,68 @@ async fn desk(bus: &Bus, doc: Document) -> Result<tokio::sync::OwnedMutexGuard<R
     Ok(desk)
 }
 
+/// The most bytes of a request that its receipt keeps as asked. A request can
+/// have fields that no contract bounds, up to a whole message of the hub.
+const WHOLE_REQUEST: usize = 4 << 10;
+
+/// The digest of a larger one. The keys of a JSON object are in one order here,
+/// so the same request has the same digest however it was written.
+fn digest(env: &Value, body: &Value) -> Option<String> {
+    let request = json!({"env":env,"body":body}).to_string();
+    (request.len() > WHOLE_REQUEST).then(|| hex::encode(Sha256::digest(request)))
+}
+
+/// Put the digest of a request that is too large to keep in its place.
+fn shorten(receipt: &mut Value) {
+    if let Some(digest) = digest(&receipt["env"], &receipt["body"])
+        && let Some(fields) = receipt.as_object_mut()
+    {
+        fields.remove("env");
+        fields.remove("body");
+        fields.insert("sha256".into(), json!(digest));
+    }
+}
+
+/// Keep the receipt of the wait that `msg` ends, among the `most` newest. The
+/// request IDs give no order, so each has its time, later than any before it
+/// also where the clock is not. One without a time is the oldest.
+fn keep_receipt(value: &mut Value, msg: &Message, now: Time, most: u32) -> Result<()> {
+    let receipts = value
+        .as_object_mut()
+        .context("invalid seat")?
+        .entry("wait_ends")
+        .or_insert(json!({}))
+        .as_object_mut()
+        .context("invalid wait receipts")?;
+    let mut held: Vec<_> = receipts
+        .iter()
+        .map(|(id, receipt)| (receipt["at_us"].as_i64(), id.clone()))
+        .collect();
+    held.sort();
+    let after = held.last().and_then(|(at, _)| *at);
+    let now = now.timestamp_micros();
+    let at = after.map_or(now, |last| now.max(last.saturating_add(1)));
+    let beyond = (held.len() + 1).saturating_sub(most as usize);
+    for (_, id) in held.into_iter().take(beyond) {
+        receipts.remove(&id);
+    }
+    receipts.insert(
+        msg.env.id.clone(),
+        json!({"env":msg.env.fixed(),"body":msg.body,"reply":Reply::done(),"at_us":at}),
+    );
+    // Also those of a bridge before this one, which kept every request whole.
+    receipts.values_mut().for_each(shorten);
+    Ok(())
+}
+
 pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
     let saved = value.get("wait_ends")?.get(&msg.env.id)?;
-    if saved["env"] == msg.env.fixed()
-        && saved["body"] == msg.body
-        && saved["reply"]["state"] == "done"
-    {
+    let env = msg.env.fixed();
+    let same = match saved["sha256"].as_str() {
+        Some(kept) => digest(&env, &msg.body).as_deref() == Some(kept),
+        None => saved["env"] == env && saved["body"] == msg.body,
+    };
+    if same && saved["reply"]["state"] == "done" {
         Some(Reply::done().repeated())
     } else {
         Some(Reply::refused("request ID already used"))
@@ -786,6 +834,64 @@ impl RunningTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_oldest_receipts_go_first_whatever_the_clock_says() {
+        let request = |id: &str| {
+            let message = json!({"env":{"id":id,"kind":"req.bridge.run","v":1,
+                "time":"20261219T120000Z","sender":"operator"},"body":{"reason":"cancel"}});
+            let bytes = serde_json::to_vec(&message).unwrap();
+            Message::decode(&bytes, kit::Place::new("requests", 0)).unwrap()
+        };
+        let now = kit::clock::parse_stamp("20261219T120000Z").unwrap();
+        // One of a bridge before this one has no time.
+        let mut value = json!({"wait_ends":{"z":{"reply":{"state":"done"}}}});
+        let held = |value: &Value| {
+            let rows = value["wait_ends"].as_object().unwrap();
+            let mut ids: Vec<_> = rows.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        keep_receipt(&mut value, &request("y"), now, 3).unwrap();
+        // The clock stands still, then goes back.
+        keep_receipt(&mut value, &request("x"), now, 3).unwrap();
+        assert_eq!(held(&value), ["x", "y", "z"]);
+        let back = now - chrono::Duration::seconds(5);
+        keep_receipt(&mut value, &request("w"), back, 3).unwrap();
+        assert_eq!(held(&value), ["w", "x", "y"]);
+        // A lowered number takes as many as it has to.
+        keep_receipt(&mut value, &request("v"), back, 2).unwrap();
+        assert_eq!(held(&value), ["v", "w"]);
+    }
+
+    #[test]
+    fn a_large_request_leaves_a_small_receipt_that_still_tells_it_from_another() {
+        let request = |id: &str, field: &str, byte: &str| {
+            let mut message = json!({"env":{"id":id,"kind":"req.bridge.run","v":1,
+                "time":"20261219T120000Z","sender":"operator","about":{"repo":"demo"}},
+                "body":{"reason":"cancel"}});
+            let place = message.pointer_mut(field).unwrap();
+            place["later"] = json!(format!("{}{byte}", "x".repeat(600_000)));
+            let bytes = serde_json::to_vec(&message).unwrap();
+            Message::decode(&bytes, kit::Place::new("requests", 0)).unwrap()
+        };
+        let now = kit::clock::parse_stamp("20261219T120000Z").unwrap();
+        // One that a bridge before this one kept whole.
+        let old = request("old", "/body", "a");
+        let mut value = json!({"wait_ends":{"old":{"env":old.env.fixed(),"body":old.body,
+            "reply":Reply::done()}}});
+        let done = Some(Reply::done().repeated());
+        assert_eq!(replay_wait(&value, &old), done);
+        for (id, field) in [("body", "/body"), ("env", "/env/about")] {
+            let msg = request(id, field, "a");
+            keep_receipt(&mut value, &msg, now, 32).unwrap();
+            assert_eq!(replay_wait(&value, &msg), done);
+            let other = replay_wait(&value, &request(id, field, "b")).unwrap();
+            assert_eq!(other, Reply::refused("request ID already used"));
+        }
+        assert_eq!(replay_wait(&value, &old), done);
+        assert!(value.to_string().len() < 3 * WHOLE_REQUEST);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_lost_bind_is_done_only_for_the_binding_that_its_step_wrote() {
