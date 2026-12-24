@@ -405,7 +405,12 @@ impl Row {
 
     /// Whether an earlier lifetime of the task ended before this one.
     fn reopened(&self) -> bool {
-        self.closing.started > 0
+        self.life().is_some()
+    }
+
+    /// The EVT place of the opening that began this lifetime. None in the first.
+    fn life(&self) -> Option<u64> {
+        Some(self.closing.started).filter(|at| *at > 0)
     }
 
     fn key(task: &Task) -> String {
@@ -665,7 +670,7 @@ async fn reconcile(
     if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
-        let mut fenced = doc["cleared"] == true && !step.again;
+        let mut fenced = doc["cleared"] == true && step.life.is_none();
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id {
                 let written = Binding::deserialize(entry).map_err(|e| {
@@ -1319,7 +1324,7 @@ impl Dispatch {
                 "decision id already used"
             );
         } else if let Ok(pick) = &step.choice {
-            let bind = step.request().again(journal.row.reopened());
+            let bind = step.request().of_life(journal.row.life());
             if step.asked.is_none()
                 && again::waits_for_host(hub, &journal.row.task, &pick.binding.host).await?
             {

@@ -158,6 +158,10 @@ more. Until then no event of another task asks for it. A `bound` event of that
 worker takes it up at once. An issue that is opened again waits in the same
 list while the bind of its earlier lifetime has no answer to its void.
 
+Each bind of a task whose issue was opened again after its end has `life`, the
+EVT place of that opening, also for a worker first bound after it (#4450). The
+tree unit refuses the task's place to an earlier life. A void has none.
+
 A host in that list takes no new task, so a silent bridge does not fill N. If no
 other account can take the task, its `park` says so with the word `hold`. Only
 an operator's `assign` can still pick such a host, if no other candidate fits. A
