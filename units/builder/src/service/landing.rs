@@ -109,6 +109,58 @@ impl Worker {
         Ok(false)
     }
 
+    /// A pending build of this host that replaces an input of the release `r`. The input
+    /// itself counts for nothing any more, so the release cannot be packed yet, unless
+    /// another package of the same version is here.
+    pub(super) async fn replaced_input(&self, h: &dyn Hub, r: &Value) -> Result<Option<String>> {
+        let rows = records(h).await?;
+        let (os, arch) = (field(r, "platform")?, field(r, "arch")?);
+        let platform = format!("{os}-{arch}");
+        let packed = |unit: &Value, version: &Value| {
+            version.is_string()
+                && rows.iter().any(|v| {
+                    v["unit"] == *unit
+                        && v["version"] == *version
+                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.has_package(work(v))
+                })
+        };
+        let mut packages = None;
+        for old in rows.iter().filter(|v| v["host"] == r["host"]) {
+            let mut seen = BTreeSet::new();
+            let mut last = old;
+            while let Some(by) = last["replaced"]["by"].as_str()
+                && seen.insert(by)
+                && let Some(next) = rows.iter().find(|v| v["id"] == by)
+            {
+                last = next;
+            }
+            if seen.is_empty() || !pending(last) {
+                continue;
+            }
+            if packages.is_none() {
+                packages = Some(
+                    match self.placement_data(h, asked_body(&r["asked"])).await {
+                        Ok(data) => data.packages,
+                        Err(error) if is_away(&error) => return Err(error),
+                        // The checkout tells what is wrong with it.
+                        Err(_) => Value::Null,
+                    },
+                );
+            }
+            let packages = packages.as_ref().unwrap();
+            let needed = packages[&platform]
+                .get(field(old, "unit")?)
+                .unwrap_or(&old["version"]);
+            if self.can_supply(h, r, packages, &platform, old).await?
+                && !packed(&old["unit"], needed)
+            {
+                return Ok(Some(field(last, "id")?.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn place_artifact(
         &self,
         h: Bus,

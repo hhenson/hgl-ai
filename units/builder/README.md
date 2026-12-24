@@ -624,7 +624,12 @@ lost stamp. It does not prove which commit `up` reports.
 
 The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
-and builds it again, releases last. Deploy refuses a replaced build, also in
+and builds it again, releases last. That holds for the replacements that a
+stopped start had saved too, and a queued release waits until each record has
+been looked at. If another build has taken the ID of a replacement, also of one
+by `fresh`, the builder gives it a new one in both places. A queued release
+waits, without a checkout or a slot, for each pending build that replaces one of
+its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit
