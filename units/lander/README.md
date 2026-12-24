@@ -398,11 +398,13 @@ See first that the forge's address leads to the right repository and not to a co
 is the document's, and `ID` the identity that the forge's receiver has now.
 
 - **Kept.** The old document whole, without its lease, as `doc.lander.renewal.<repo>.<request>`.
-  The override's record has it as `before`. One over 896 KiB does not fit there: then `set_aside`
-  says so. Then the mark moves, so no push of an earlier attempt can land. The mark names
+  The override's record has it as `before`, unless the record then passes the 1 MiB of an event: then
+  `set_aside` says so. The kit has no `before_parts` yet. Then the mark
+  moves, so no push of an earlier attempt can land. The mark names
   `ID`, so a forge with another receiver does not take it.
 - **Decided once.** What is to be done is saved before any of it, as `<that name>.plan`, with the
-  new queue as `<that name>.queue-<digest>`. A lander that takes over does the same. It
+  new queue as `<that name>.queue-<digest>` and its lists in pages, `<that name>.lost-<digest>`
+  and `<that name>.listed-<digest>`. A lander that takes over does the same. It
   asks for the forge's identity again before the plan, before it states anything and before the save.
 - **The attempt** stays if it and its ask read, and is settled as always. If not, the newest mark
   on the forge that states a landing says what landed last. If `main` holds that merge and it is
@@ -414,14 +416,18 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   One whose refusal was decided ends by it.
 - **Lost asks** are those that the old document or `doc.lander.queue.<repo>` names and that do not
   read. Each gets `evt.lander.refused`, whose line says to ask again. What it was for is read from
-  either document, then from the lander's statuses, then from what Forge told of the pull request.
+  either document, then from the lander's statuses. If only its pull request is known, it is
+  refused at the head that Forge last named, and `set_aside` says so: a coordinator that still
+  waits does so at that head, and after a push it asks anew. If none of it is known, nobody is
+  told. Then push anew, or use `merge`.
   One that only the public queue, an accepted request or the attempt names is passed over where
-  its asker has heard: its landing is stated, it was dropped, or a newer ask took its place.
+  its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. If the rows do not fit together, the queue is empty and every
   ask is lost.
 - **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
   fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
-  256 characters. The plan has the lines that do not fit.
+  256 characters. The last one says how many are left out and how many are cut, and the plan has
+  more: up to 1024 characters of a line and 256 KiB of dropped parts.
 - **Refused** if the lander can read the document, if it is not at `REVISION`, if the receiver is
   another, if the settings do not allow it as for `drop`, and if the hub or the forge cannot be
   reached before anything is written. After that the kit asks again until it is done, unless the

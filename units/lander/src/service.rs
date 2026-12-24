@@ -12,8 +12,8 @@ use crate::{
     history::{History, Remade, View, is_fact, is_news},
     hygiene,
     journal::{
-        self, Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread,
-        Works, left,
+        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread, Works,
+        left,
     },
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
@@ -355,7 +355,7 @@ fn dropped(ask: &LandAsk, after: Value) -> Changed {
 fn renewed(done: Renewed) -> Changed {
     Changed {
         set_aside: done.set_aside,
-        before: journal::shown(done.before),
+        before: done.before,
         ..Default::default()
     }
 }
@@ -896,6 +896,7 @@ impl Lander {
                 by: id,
                 at,
                 receiver,
+                asked: req.body.to_string().len(),
                 remotes: &remotes,
                 file: &file,
                 history: &self.history,

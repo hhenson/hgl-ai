@@ -190,7 +190,7 @@ mod renew;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 pub(crate) use landed::landed_id;
-pub(crate) use renew::{NotRenewed, Renewal, Renewed, shown};
+pub(crate) use renew::{NotRenewed, Renewal, Renewed};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 const UNSETTLED: &str = "an earlier attempt is not settled";

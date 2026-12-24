@@ -12,7 +12,7 @@ use crate::{
     settings::seconds,
     standing::{End, refused, refused_id},
 };
-use hgl_ai_kit::{EventStep, Place};
+use hgl_ai_kit::{EventStep, Place, hub::nats::MAX_MESSAGE_BYTES};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -20,12 +20,15 @@ use tokio::sync::Mutex;
 /// The bounds that `override-record.v1` gives for what a way set aside.
 const ENTRIES: usize = 64;
 const ENTRY: usize = 256;
-/// The room for the old document in the override's record, which is an event too: that has
-/// 1 MiB, and what was set aside and the request take some.
-const INLINE: usize = (1 << 20) - (128 << 10);
-/// The room of the whole list of what was set aside, and of a line of it.
+/// The room that an event of the kit needs beside the override's record: its envelope and the
+/// record's own names.
+const ENVELOPE: usize = 8 << 10;
+/// The room of the dropped parts in the whole list of what was set aside, and of one line.
 const LISTED: usize = 256 << 10;
 const LISTED_LINE: usize = 1024;
+const SHORTENED: &str = " (cut: the old document has the part)";
+/// The size at which a page of the plan is full. A document can have more than 1 MiB.
+const PAGE: usize = 256 << 10;
 const TOO_LARGE: &str = "the old document is too large for this record: the lander's private \
                          copy under this request has it whole";
 const LOST: &str = "the lander's saved queue was lost: ask again";
@@ -49,6 +52,8 @@ pub(crate) struct Renewal<'a> {
     pub by: &'a str,
     pub at: u64,
     pub receiver: &'a str,
+    /// The length of the request's body, which the override's record repeats.
+    pub asked: usize,
     pub remotes: &'a Remotes,
     /// The landing settings.
     pub file: &'a Value,
@@ -63,9 +68,20 @@ pub(crate) struct Renewal<'a> {
 /// The answer.
 #[derive(Debug)]
 pub(crate) struct Renewed {
-    /// The old document without its lease.
-    pub before: Value,
+    /// The old document without its lease. `None`: the override's record has no room for it,
+    /// as what was set aside says.
+    pub before: Option<Value>,
     pub set_aside: Vec<String>,
+}
+
+impl Renewed {
+    fn new(before: Value, set_aside: Vec<String>) -> Self {
+        let whole = set_aside.iter().all(|line| line != TOO_LARGE);
+        Self {
+            before: whole.then_some(before),
+            set_aside,
+        }
+    }
 }
 
 impl Renewal<'_> {
@@ -95,8 +111,18 @@ struct Known {
     own: bool,
     /// The old queue has it as open.
     open: bool,
-    /// It was refused, and not by this way.
+    /// It was refused, by whatever way.
     refused: bool,
+    /// The head is the one that Forge last named, and the ask can be of an earlier one.
+    latest: bool,
+}
+
+/// What has ended asks before, for those that the old queue does not show as open.
+struct Ends {
+    /// The requests whose ask an operator dropped.
+    dropped: BTreeSet<String>,
+    /// By each head that came onto `main`, the merges that joined it.
+    merges: BTreeMap<String, Vec<String>>,
 }
 
 /// The lost attempt, which landed.
@@ -122,11 +148,11 @@ struct Plan {
     /// The name of the document that has the new queue.
     queue: String,
     landed: Option<Settled>,
-    /// The asks to refuse.
-    lost: Vec<LandAsk>,
+    /// The pages of the asks to refuse, each a [LandAsk].
+    lost: Vec<String>,
     /// The fences that the landing ends, each at its revision: a later one stays.
     fences: BTreeMap<String, Revision>,
-    /// All that was set aside, of which the answer has as much as it can.
+    /// The pages of all that was set aside, of which the answer has as much as it can.
     listed: Vec<String>,
 }
 
@@ -154,12 +180,51 @@ fn copy_key(repo: &str, by: &str) -> Result<String> {
     Ok(format!("doc.lander.renewal.{}.{by}", queue::token(repo)?))
 }
 
-/// The kit's lease needs an object. This one cannot be read either.
+/// The kit's lease needs an object. This one cannot be read either. It is small, as the old
+/// value can be as large as a document can be, and the copy has that.
 fn holdable(raw: &Value) -> Value {
     match raw.is_object() {
         true => raw.clone(),
-        false => json!({"unreadable": raw}),
+        false => json!({"unreadable": digest(raw)}),
     }
+}
+
+fn digest(value: &Value) -> String {
+    let digest = format!("{:x}", Sha256::digest(value.to_string()));
+    digest[..16].into()
+}
+
+/// Write this list in documents under `name`, as it can be too long for one. Their names.
+async fn write_pages<T: Serialize>(hub: &dyn Hub, name: &str, all: &[T]) -> Result<Vec<String>> {
+    let mut pages = vec![Vec::new()];
+    let mut size = 0;
+    for one in all {
+        let one = json!(one);
+        size += one.to_string().len() + 1;
+        if size > PAGE {
+            pages.push(Vec::new());
+            size = one.to_string().len();
+        }
+        pages.last_mut().expect("a page").push(one);
+    }
+    let mut names = Vec::new();
+    for page in pages.into_iter().filter(|page| !page.is_empty()) {
+        let page = Value::Array(page);
+        let key = format!("{name}-{}", digest(&page));
+        write_once(hub, &key, page).await?;
+        names.push(key);
+    }
+    Ok(names)
+}
+
+async fn read_pages<T: DeserializeOwned>(hub: &dyn Hub, names: &[String]) -> Result<Vec<T>> {
+    let mut all = Vec::new();
+    for name in names {
+        let page = hub.doc_get(name).await?;
+        let page = page.with_context(|| format!("the plan has lost {name}"))?;
+        all.extend(serde_json::from_value::<Vec<T>>(page.value)?);
+    }
+    Ok(all)
 }
 
 fn lost_body(ask: &LandAsk) -> Value {
@@ -295,7 +360,14 @@ fn listed(what: &str, requests: &[&str]) -> Vec<String> {
 
 /// Everything that was set aside. The asks are first, and the parts can be too many.
 fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
-    let cut = |line: &String| -> String { redact(line).chars().take(LISTED_LINE).collect() };
+    let cut = |line: &String| -> String {
+        let line = redact(line);
+        if line.chars().count() <= LISTED_LINE {
+            return line;
+        }
+        let kept: String = line.chars().take(LISTED_LINE).collect();
+        kept + SHORTENED
+    };
     let mut lines: Vec<String> = first.iter().map(cut).collect();
     let mut room = LISTED;
     for (i, part) in parts.iter().enumerate() {
@@ -313,24 +385,33 @@ fn inventory(first: Vec<String>, parts: Vec<String>) -> Vec<String> {
     lines
 }
 
-/// As much of it as the record can have.
+/// As much of it as the record can have. The last line says what is left out, and what is cut.
 fn bounded(listed: &[String]) -> Vec<String> {
-    let cut = |line: &String| line.chars().take(ENTRY).collect();
-    let mut lines: Vec<String> = listed.iter().map(cut).collect();
-    if lines.len() <= ENTRIES && lines == listed {
-        return lines;
+    let short = |line: &String| line.chars().count() > ENTRY;
+    if listed.len() <= ENTRIES && !listed.iter().any(short) {
+        return listed.to_vec();
     }
-    let more = lines.len().saturating_sub(ENTRIES - 1);
-    lines.truncate(ENTRIES - 1);
+    let shown = &listed[..listed.len().min(ENTRIES - 1)];
+    let (left, cut) = (
+        listed.len() - shown.len(),
+        shown.iter().filter(|l| short(l)).count(),
+    );
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|line| line.chars().take(ENTRY).collect())
+        .collect();
     lines.push(format!(
-        "{more} more. The lander's private plan under this request has each line whole"
+        "{left} more lines, and {cut} cut here: the lander's private plan under this request has \
+         more"
     ));
     lines
 }
 
-/// Whether the record can have the old document.
-fn fits(raw: &Value) -> bool {
-    raw.to_string().len() <= INLINE
+/// Whether the override's record has room for the old document beside these lines. `asked`:
+/// the length of the request's body.
+fn fits(raw: &Value, set_aside: &[String], asked: usize) -> bool {
+    let size = raw.to_string().len() + json!(set_aside).to_string().len() + asked;
+    size + ENVELOPE <= MAX_MESSAGE_BYTES
 }
 
 impl Kept {
@@ -377,7 +458,7 @@ impl Journal {
     /// write put it there.
     fn answer(kept: &Kept, by: &str, before: Value) -> Option<Renewed> {
         let set_aside = kept.renewed.get(by)?.clone();
-        Some(Renewed { before, set_aside })
+        Some(Renewed::new(before, set_aside))
     }
 
     /// Get past the dispatch document of `repo`. `began`: whether something is written, by
@@ -440,16 +521,14 @@ impl Journal {
                 // Nothing else is at fault. One write drops the lease and has the answer. It
                 // is at the revision that was read, so it fences an older holder.
                 r.fence().await?;
-                let listed = [LEASE, TOO_LARGE];
-                let listed = &listed[..if fits(&raw) { 1 } else { 2 }];
-                let set_aside: Vec<_> = listed.iter().map(|line| line.to_string()).collect();
+                let mut set_aside = vec![LEASE.to_owned()];
+                if !fits(&raw, &set_aside, r.asked) {
+                    set_aside.push(TOO_LARGE.into());
+                }
                 kept.renewed.insert(r.by.into(), set_aside.clone());
                 r.holds().await?;
                 hub.doc_update(&name, kept.value()?, now).await?;
-                return Ok(Renewed {
-                    before: raw,
-                    set_aside,
-                });
+                return Ok(Renewed::new(raw, set_aside));
             }
             // The next write drops it.
             write_once(hub.as_ref(), &format!("{key}.lease"), bad).await?;
@@ -524,10 +603,7 @@ impl Journal {
             let why = redact(&format!("{e:#}"));
             tracing::warn!(repo, %why, "the second host lacks the last landing");
         }
-        Ok(Renewed {
-            before: raw,
-            set_aside,
-        })
+        Ok(Renewed::new(raw, set_aside))
     }
 
     /// Do this work, and refresh the lease each time that half of it is over. Without the
@@ -563,7 +639,7 @@ impl Sorter<'_> {
             mut kept,
             landed,
             lost,
-            mut first,
+            first,
             mut parts,
         } = sorted;
         let mut fences = BTreeMap::new();
@@ -575,19 +651,20 @@ impl Sorter<'_> {
                 }
             }
         }
-        if !fits(raw) {
-            first.insert(1, TOO_LARGE.into());
-        }
         let bad_lease = hub.doc_get(&format!("{}.lease", self.copy)).await?;
         if bad_lease.is_some() {
             parts.insert(0, LEASE.into());
         }
-        let listed = inventory(first, parts);
+        let mut listed = inventory(first, parts);
+        if !fits(raw, &bounded(&listed), self.r.asked) {
+            listed.insert(1, TOO_LARGE.into());
+        }
         kept.renewed.insert(self.r.by.into(), bounded(&listed));
         let value = kept.value()?;
-        let digest = format!("{:x}", Sha256::digest(value.to_string()));
-        let queue = format!("{}.queue-{}", self.copy, &digest[..16]);
+        let queue = format!("{}.queue-{}", self.copy, digest(&value));
         write_once(hub, &queue, value).await?;
+        let lost = write_pages(hub, &format!("{}.lost", self.copy), &lost).await?;
+        let listed = write_pages(hub, &format!("{}.listed", self.copy), &listed).await?;
         Ok(Plan {
             queue,
             landed: landed.map(|landed| landed.settled),
@@ -615,8 +692,8 @@ impl Sorter<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
-        for ask in &plan.lost {
-            let event = Draft::new("evt.lander.refused", lost_body(ask))
+        for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
+            let event = Draft::new("evt.lander.refused", lost_body(&ask))
                 .id(refused_id(&ask.request))
                 .about(ask.about());
             state_once(hub, event).await?;
@@ -754,7 +831,8 @@ impl Sorter<'_> {
 
         let (mut lost, mut untold) = (Vec::new(), Vec::new());
         let (mut gone, mut withdrawn) = (Vec::new(), Vec::new());
-        let mut dropped = None;
+        let mut latest = Vec::new();
+        let mut ends = None;
         for (id, k) in known {
             if asks.iter().any(|a| a.request == *id) {
                 continue;
@@ -767,15 +845,18 @@ impl Sorter<'_> {
                 withdrawn.push(id.as_str());
             } else if let Some(ask) = &k.ask {
                 if !k.open {
-                    let all = match dropped.take() {
-                        Some(all) => all,
-                        None => self.dropped(&kept).await?,
+                    let known = match ends.take() {
+                        Some(known) => known,
+                        None => self.ends(&kept).await?,
                     };
-                    let closed = all.contains(id) || self.is_closed(ask, read).await?;
-                    dropped = Some(all);
+                    let closed = self.is_closed(ask, read, &known).await?;
+                    ends = Some(known);
                     if closed {
                         continue;
                     }
+                }
+                if k.latest {
+                    latest.push(id.as_str());
                 }
                 lost.push(ask.clone());
             } else {
@@ -784,7 +865,10 @@ impl Sorter<'_> {
         }
         let told: Vec<_> = lost.iter().map(|a| a.request.as_str()).collect();
         lines.extend(listed("lost asks, each refused", &told));
-        let what = "lost asks of no known pull request and head, so nobody is told";
+        let what = "of these the head is not known, so the refusal has the newest one. An ask \
+                    for an earlier head ended with the push. If none follows: push anew, or merge";
+        lines.extend(listed(what, &latest));
+        let what = "lost asks of no known pull request, so nobody is told: push anew, or merge";
         lines.extend(listed(what, &untold));
         lines.extend(listed(
             "left the queue, as the operator's drop waited",
@@ -912,15 +996,15 @@ impl Sorter<'_> {
         for (id, k) in &mut all {
             let told = self.hub.fetch(&refused_id(id)).await?;
             let told = told.filter(|m| m.place.stream == hub::EVENTS);
-            let ours = k.ask.as_ref().map(lost_body);
-            k.refused = told.is_some_and(|m| Some(m.body) != ours);
+            k.refused = told.is_some();
         }
         Ok(all)
     }
 
     /// What the events say of the asks that no document tells the target of. Each status of
     /// an ask names it. Of one that has none, the pull request can still be known: then it is
-    /// told at the head that Forge last named.
+    /// told at the head that Forge last named. That reaches a coordinator that still waits:
+    /// after a push it waits for the ask of an earlier head no more, and sends another.
     async fn find(
         &self,
         all: &mut BTreeMap<String, Known>,
@@ -964,8 +1048,12 @@ impl Sorter<'_> {
                 }
                 facts => facts?,
             };
-            let mut heads = facts.iter().rev().filter(|m| m.env.kind == "evt.forge.pr");
-            let head = heads.find_map(|m| m.env.about.as_ref()?.head.clone());
+            let told = facts.iter().filter(|m| m.env.kind == "evt.forge.pr");
+            let heads: Vec<_> = told
+                .filter_map(|m| m.env.about.as_ref()?.head.clone())
+                .collect();
+            let head = heads.last();
+            k.latest = heads.iter().any(|other| Some(other) != head);
             let issue = abouts.iter().find_map(|about| about["issue"].as_u64());
             let about = json!({"pr": pr, "head": head, "issue": issue});
             k.ask = LandAsk::named(self.repo, id, &about);
@@ -973,38 +1061,43 @@ impl Sorter<'_> {
         Ok(())
     }
 
-    /// The requests whose ask an operator dropped.
-    async fn dropped(&self, kept: &Kept) -> Result<BTreeSet<String>> {
-        let mut all: BTreeSet<_> = kept.drops.iter().map(|d| d.ask.request.clone()).collect();
+    async fn ends(&self, kept: &Kept) -> Result<Ends> {
+        let mut dropped: BTreeSet<_> = kept.drops.iter().map(|d| d.ask.request.clone()).collect();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
             let doc = self.hub.doc_get(&key).await?;
             let request = doc.map(|doc| doc.value["ask"]["request"].clone());
-            all.extend(request.and_then(|id| id.as_str().map(str::to_owned)));
+            dropped.extend(request.and_then(|id| id.as_str().map(str::to_owned)));
         }
-        Ok(all)
+        let merges = self.r.remotes.merges().await?;
+        Ok(Ends { dropped, merges })
     }
 
-    /// Whether an ask that the old queue does not show as open had ended before, by a newer
-    /// one or by a landing that its asker has heard of. That `main` holds its head does not
-    /// say so. A refusal and a drop are looked for before.
-    async fn is_closed(&self, ask: &LandAsk, read: &Readable) -> Result<bool> {
+    /// Whether an ask that the old queue does not show as open had ended before: by a drop, a
+    /// newer ask or a landing that its asker has heard of. That `main` holds its head does not
+    /// say so. A refusal is looked for before.
+    async fn is_closed(&self, ask: &LandAsk, read: &Readable, ends: &Ends) -> Result<bool> {
         let place = read.accepted.get(&ask.request).map(Accepted::seq);
         let newer = |a: &Accepted| {
             a.opened() && a.pr() == Some(ask.pr) && place.is_some_and(|place| a.seq() > place)
         };
         let other = |a: &LandAsk| a.pr == ask.pr && a.request != ask.request;
-        if read.asks.iter().any(other) || read.accepted.values().any(newer) {
+        if ends.dropped.contains(&ask.request)
+            || read.asks.iter().any(other)
+            || read.accepted.values().any(newer)
+        {
             return Ok(true);
         }
-        for merge in self.r.remotes.merges_of(&ask.head).await? {
-            let landed = self
-                .hub
-                .fetch(&landed_id(self.repo, ask.pr, &merge))
-                .await?;
+        // The same head can be asked for again after its landing. Both times are of whole
+        // seconds, so within one it is not known which came first, nor where the time of the
+        // ask is lost. A refusal too many does less harm than one too few.
+        if ask.asked_at == Time::UNIX_EPOCH {
+            return Ok(false);
+        }
+        for merge in ends.merges.get(&ask.head).into_iter().flatten() {
+            let landed = self.hub.fetch(&landed_id(self.repo, ask.pr, merge)).await?;
             let landed = landed.filter(|m| m.place.stream == hub::EVENTS);
-            // The same head can be asked for again after its landing.
-            if landed.is_some_and(|m| m.env.time.timestamp() >= ask.asked_at.timestamp()) {
+            if landed.is_some_and(|m| m.env.time.timestamp() > ask.asked_at.timestamp()) {
                 return Ok(true);
             }
         }
@@ -1139,12 +1232,6 @@ impl Sorter<'_> {
     }
 }
 
-/// The old document as the override's record has it. `None`: it is too large, as what was set
-/// aside says.
-pub(crate) fn shown(before: Value) -> Option<Value> {
-    fits(&before).then_some(before)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,10 +1253,56 @@ mod tests {
         assert_eq!(shown.len(), ENTRIES);
         assert!(shown.iter().all(|line| line.chars().count() <= ENTRY));
         let more = all.len() - (ENTRIES - 1);
-        assert!(shown[ENTRIES - 1].starts_with(&format!("{more} more")));
+        let last = format!("{more} more lines, and {} cut here", ENTRIES - 1 - 5);
+        assert!(shown[ENTRIES - 1].starts_with(&last), "{shown:?}");
+        // One long line hides none.
+        let one = bounded(&["y".repeat(ENTRY + 1)]);
+        assert_eq!(one[0], "y".repeat(ENTRY));
+        assert!(one[1].starts_with("0 more lines, and 1 cut here"));
+        let long = inventory(vec!["z".repeat(LISTED_LINE + 1)], Vec::new());
+        assert!(long[0].ends_with(SHORTENED));
         assert_eq!(bounded(&lines), lines);
         // However many parts there are, the plan has room for them.
         let many = inventory(lines, vec!["x".repeat(LISTED_LINE); LISTED / 256]);
         assert!(many.iter().map(String::len).sum::<usize>() < 2 * LISTED);
+    }
+
+    /// A 900 KiB document with a short reason is in the record. One that passes the hub's
+    /// limit with the rest is not.
+    #[test]
+    fn the_record_has_the_old_document_wherever_there_is_room() {
+        let lines = vec![LEASE.to_owned()];
+        let of = |size: usize| json!("d".repeat(size));
+        assert!(fits(&of(900 << 10), &lines, 200));
+        assert!(!fits(&of(900 << 10), &lines, 200 << 10));
+        assert!(!fits(&of(MAX_MESSAGE_BYTES), &lines, 200));
+        let lines = vec![LEASE.to_owned(), TOO_LARGE.to_owned()];
+        assert!(Renewed::new(of(1), lines).before.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_list_as_long_as_a_queue_is_in_pages_that_the_hub_takes() -> Result<()> {
+        use hgl_ai_kit::hub::{memory::MemoryHub, nats::MAX_DOC_BYTES};
+        let (memory, _) = MemoryHub::scripted();
+        let hub = memory.connect("lander");
+        let ask = |n: u64| {
+            let about = json!({"pr": n, "head": "a".repeat(40)});
+            LandAsk::named("demo", &format!("{n:0>160}"), &about).unwrap()
+        };
+        let all: Vec<_> = (1..=5000).map(ask).collect();
+        let names = write_pages(&hub, "doc.lander.renewal.demo.r.lost", &all).await?;
+        assert!(json!(all).to_string().len() > MAX_DOC_BYTES && names.len() > 4);
+        let sizes = memory
+            .writes()
+            .into_iter()
+            .map(|w| w.value.to_string().len());
+        assert!(sizes.max() <= Some(PAGE + 2));
+        assert_eq!(read_pages::<LandAsk>(&hub, &names).await?, all);
+        assert!(
+            write_pages::<LandAsk>(&hub, "doc.x.y", &[])
+                .await?
+                .is_empty()
+        );
+        Ok(())
     }
 }
