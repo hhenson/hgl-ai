@@ -4,6 +4,7 @@ use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOut
 use limits::{Limits, Live};
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
+use rights::{Installer, Program};
 
 pub(crate) type Hosts = Map<String, Host>;
 
@@ -23,6 +24,10 @@ pub struct Options {
     pub hub: String,
     pub credential: PathBuf,
     pub signer: Option<PathBuf>,
+    /// The staged `hgl-ai-install` of the hub's login, for the service. Without it the
+    /// rights on the hub do not follow the rolls.
+    #[serde(default)]
+    pub installer: Option<PathBuf>,
     pub agent: Option<local::Config>,
     /// The host file, for the settings that a running process reads again.
     #[serde(skip)]
@@ -100,6 +105,7 @@ pub struct Deploy {
     pub options: Options,
     signer: KeyPair,
     live: Live,
+    installer: Option<Arc<dyn Installer>>,
 }
 
 impl Deploy {
@@ -109,12 +115,20 @@ impl Deploy {
                 && !options.keys.restart.contains(&signer.public_key()),
             "not an install key"
         );
+        let program = options.installer.clone().map(Program);
         Ok(Self {
+            installer: program.map(|program| Arc::new(program) as Arc<dyn Installer>),
             schemas: Arc::new(Schemas::built()?),
             options,
             signer,
             live: Live::default(),
         })
+    }
+
+    /// Another way to `install rights` than the program of the options.
+    pub fn with_installer(mut self, installer: Arc<dyn Installer>) -> Self {
+        self.installer = Some(installer);
+        self
     }
 
     /// The figures in force in this process, for what runs beside its events.
@@ -704,6 +718,22 @@ impl Deploy {
                 if forced && unit == "release" {
                     proof.check_together(&builds).await?;
                 }
+                // Last of all, so that only an order that is due changes the hub.
+                if let Some(installer) = &self.installer
+                    && let Err(e) = proof
+                        .give_rights(installer.as_ref(), p, &hosts, &unit, &version)
+                        .await
+                {
+                    p.stalled.insert(unit.clone(), e.to_string());
+                    if !forced {
+                        if started {
+                            return Err(e);
+                        }
+                        stalled.get_or_insert(e);
+                        break;
+                    }
+                    tracing::warn!(%unit, %version, error = %e, "an override goes on without");
+                }
                 let fingerprint = if forced {
                     None
                 } else {
@@ -1134,6 +1164,13 @@ impl Unit for Deploy {
             )];
         };
         let mut checks = vec![];
+        if self.installer.is_none() {
+            checks.push(Check::warn(
+                "rights",
+                "rolls do not wait for the rights of a version on the hub",
+                "set `installer` in [deploy] of the service, see units/deploy/README.md",
+            ));
+        }
         let mut documents = vec![("set".to_owned(), prune::size(&plan), plan.limits.clone())];
         for host in plan.health.active.keys() {
             if let Some(d) = ctx.hub.doc_get(&host_key(host)).await.ok().flatten() {
@@ -1284,6 +1321,7 @@ impl Unit for Deploy {
             let mut skipped = vec![
                 "contract order".to_string(),
                 "pin and previous failure checks".into(),
+                "the wait for its rights on the hub".into(),
             ];
             if unit == "release" {
                 // The packages can be newer than the last tick.

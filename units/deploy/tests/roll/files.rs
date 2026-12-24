@@ -1,7 +1,7 @@
 //! A roll is judged by the files in the build's record, and later by deploy's copy of them.
 use super::*;
 
-fn manifest() -> String {
+pub(super) fn manifest() -> String {
     "name = 'builder'\njob = 'demo'\nplatforms = ['linux-x86_64']\n".into()
 }
 
@@ -14,7 +14,7 @@ fn taken(f: &Fleet, file: &str) -> PathBuf {
 }
 
 // The event has no files, so the record can get them after it.
-async fn record(f: &Fleet, build: &str, files: Value) {
+pub(super) async fn record(f: &Fleet, build: &str, files: Value) {
     let h = f.hub("builder");
     let key = format!("doc.builder.build.{build}");
     let mut d = h.doc_get(&key).await.unwrap().unwrap();

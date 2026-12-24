@@ -1,7 +1,12 @@
-//! Run this executable as both the agent and the installed command. Give the
+//! Run this executable as the agent, the installed command and the installer. Give the
 //! agent a private environment so the test never changes the runner's own.
 use anyhow::Result;
-use hgl_ai_deploy::{Options, local::Helper};
+use hgl_ai_deploy::{
+    Options,
+    limits::Limits,
+    local::Helper,
+    rights::{Installer, Program},
+};
 use hgl_ai_kit::settings::{self, HOST_FILE_ENV};
 use serde_json::json;
 use std::{env, path::PathBuf, process::Command};
@@ -21,6 +26,17 @@ async fn main() -> Result<()> {
             }
             assert!(env::var_os("DEPLOY_TEST_PRIVATE").is_none());
             println!("{}", hgl_ai_kit::way::health("probe", "1", &[]));
+        }
+        // As units/install answers: a refusal is on stdout too.
+        [flag, group, verb] if flag == "--json" && group == "install" && verb == "rights" => {
+            let request: serde_json::Value = serde_json::from_reader(std::io::stdin())?;
+            if request["in_use"]["probe"][0] == "refused" {
+                println!("{}", json!({"ok":false,"error":"no such version"}));
+                std::process::exit(1);
+            }
+            let left = json!({"unit":"probe","version":request["in_use"]["probe"][0],
+                "of":"probe","right":"writing note.>","by_apply":true});
+            println!("{}", json!({"ok":true,"messages":[],"left_out":[left]}));
         }
         [flag, file] if flag == "--agent" => {
             let options = Options::load(file.as_ref())?;
@@ -58,6 +74,16 @@ async fn main() -> Result<()> {
                 .env("DEPLOY_TEST_PRIVATE", "private")
                 .status()?;
             assert!(status.success());
+
+            let installer = Program(env::current_exe()?);
+            let limits = Limits::default();
+            // More than a pipe holds, as the files of a few versions are.
+            let files = "x".repeat(1 << 20);
+            let request = |version: &str| json!({"in_use":{"probe":[version]},"files":files});
+            let left = installer.give(&request("wanted"), &limits).await?;
+            assert_eq!((left.len(), left[0].version.as_str()), (1, "wanted"));
+            let refused = installer.give(&request("refused"), &limits).await;
+            assert_eq!(refused.unwrap_err().to_string(), "no such version");
         }
     }
     Ok(())

@@ -63,6 +63,8 @@ mod restarts;
 mod restores;
 #[path = "roll/retries.rs"]
 mod retries;
+#[path = "roll/rights.rs"]
+mod rights;
 #[path = "roll/units.rs"]
 mod units;
 #[path = "roll/versions.rs"]
@@ -128,6 +130,7 @@ impl Fleet {
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
+            installer: None,
             agent: None,
             file: Some(file),
         };
@@ -155,6 +158,7 @@ impl Fleet {
             credential: PathBuf::new(),
             agent: None,
             signer: None,
+            installer: None,
             file: self.opts.file.clone(),
         }
     }
@@ -4286,6 +4290,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         hub: String::new(),
         credential: PathBuf::new(),
         signer: None,
+        installer: None,
         agent: Some(hgl_ai_deploy::local::Config {
             platform: "linux-x86_64".into(),
             units: Default::default(),
