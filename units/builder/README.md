@@ -306,6 +306,11 @@ A build of main may install a missing SDK. So may a gate or Ready build of the u
 from main. The tag is that of the job's compiler. Without an activated recipe, and for
 any other build, a missing SDK ends the build as not run.
 
+An install writes the path and size of each of its files to `.hgl-ai-files` in the SDK.
+The builder compares them at its start and when a build selects the SDK, not at each
+heartbeat. It no longer offers a damaged SDK: a lane that can install it does so again.
+An SDK without the list is served unchecked.
+
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
 account's configuration, with the includes that hold for the command's
@@ -399,9 +404,21 @@ inputs can take over an unsubmitted claim. Owners record directory
 presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
-The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result, one whose builder was away, or an
-unpinned release missing inputs, retry uses the original request and
+A landed package goes to the builder that has most of the others of its
+commit's list. Of builders with equally many, the one with more built at that
+commit comes first. A build of another commit that still waits or runs counts too,
+once its version is known from its record, a snapshot or the Git source. So the
+packages of consecutive landings meet on one host, which can pack the release.
+
+The kit forwards a shared request once. The builder that it passed an artifact
+request to looks at the packages again. If another builder has more of them by
+now, it refuses the request and names that one: ask again, with `--host HOST` to
+be sure of it. On a tie, or where the request names its builder, it stays.
+Without the recipe of the commit, only a builder with all the SDKs of this one
+counts.
+
+Reads and retries follow saved work. For a `no-builder` result, one whose
+builder was away, or an unpinned release missing inputs, retry uses the original request and
 current inventory. A worker defaults to its own installed builder, a
 tree pins its host and a custom build follows the named artifact. Each
 landed platform has one hub claim. Its revision fences reassignment,
@@ -648,6 +665,10 @@ have none, and the builder does not add it to them.
 Rust steps have no compiler cache. The builder ignores a former `sccache`
 setting and passes no `RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to
 a step.
+
+A C++ step can opt into ccache. Each call is keyed on its preprocessed source, so a hit
+still runs the preprocessor. A build never waits for a lock of the store of seeds: while
+another build has it, this one goes on without a seed, or keeps no candidate.
 
 Operator rule (#3101, #3894): on a builder host, or anywhere its steps can
 reach, run no server that starts programs for a client it does not
