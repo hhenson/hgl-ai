@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "stall-not-run-build-seat-and-parts",
+    "kind": "evt.watcher.stall",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 12
+    }
+  },
+  "body": {
+    "kind": "not_run_wait",
+    "seat": "impl-1",
+    "parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 12
+    },
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 12
+    },
+    "build_id": "20261218-164830-8a0f32",
+    "since": "20261218T164830Z",
+    "limit": {
+      "name": "not_run_wait"
+    },
+    "target": "build"
+  }
+}
