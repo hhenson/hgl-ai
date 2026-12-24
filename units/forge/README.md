@@ -826,7 +826,20 @@ comes first and refuses both refs, or follows both.
      landing may be missing: recover it first, or accept its loss.
   3. If only one of the two refs moved, decide which state of `main` is right.
   4. Run `renew N`. It takes the refs as they are now, and every older attempt is
-     void. The lander then asks for the new identity.
+     void. The lander then asks for the new identity. If its last attempt is over,
+     nothing more is needed. If that attempt is not over (saved as `dispatched`, or as
+     `landed` with the landing not yet stated), it holds up every other until the operator
+     [sets it aside](../lander/README.md#an-attempt-that-holds-up-the-others).
+     First see that the forge's address leads to this repository and not to a copy.
+     Line 1 of each waiting ask has the command with its values:
+
+     ```
+     hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
+       --attempt NONCE --was OLD_ID --receiver NEW_ID --reason TEXT
+     ```
+
+     The answer is a refusal that says whether `main` holds the landing. Then run it
+     again with `--outcome landed` or `--outcome missed` added.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told
