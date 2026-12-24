@@ -370,17 +370,26 @@ impl Host {
             Nested::Inside(_) => "joined the cap this one is in",
             _ => "the cap this one was in has ended",
         };
+        self.go_on()?;
         waiting.over((self.now)(), how);
         Ok(nested)
+    }
+
+    /// An error if a signal asked this process to stop. Asked after each pause and again
+    /// before a cap is let through, as a signal can come during the check too. A later one
+    /// goes to the command ([`crate::catch_signals`]).
+    fn go_on(&self) -> io::Result<()> {
+        if (self.stopped)() {
+            return Err(io::Error::other("stopped while it waited for the host"));
+        }
+        Ok(())
     }
 
     /// Pause before the next check, then read the settings for it. Never under the gate:
     /// the file may be slow to read. An error if a signal asked this process to stop.
     fn rest(&self, pause: Duration) -> io::Result<()> {
         (self.pause)(pause);
-        if (self.stopped)() {
-            return Err(io::Error::other("stopped while it waited for the host"));
-        }
+        self.go_on()?;
         if let Some(settings) = (self.read)() {
             self.settings.set(settings);
         }
@@ -438,6 +447,7 @@ impl Host {
             }
             let why = match self.check(entry)? {
                 Ok(share) => {
+                    self.go_on()?;
                     waiting.over((self.now)(), "the host has room");
                     return Ok(share);
                 }
@@ -575,14 +585,32 @@ pub fn confined() -> bool {
 
 /// Whether a [`confined`] cap may run: `share` is its [`crate::SHARE_ENV`]. It needs no
 /// [`crate::SLICE_ENV`], as nothing in a sandbox can leave the slice it is in. Without
-/// `share` the environment was cleared on the way, or the outer cap is itself in a
-/// sandbox: that one holds this cap all the same.
+/// `share` the environment was cleared on the way, the outer cap is itself in a sandbox or
+/// of a version without shares, or the filter is not a cap's: then the scope this process
+/// is in must have a memory limit, which holds this cap with the rest.
 pub fn in_sandbox(share: Option<&str>) -> io::Result<()> {
     let Some(share) = share else {
-        return Ok(());
+        let group = crate::cgroup_of("self").unwrap_or_default();
+        let max = crate::read_limited(
+            format!("/sys/fs/cgroup{group}/memory.max"),
+            crate::SMALL_READ,
+        );
+        return if limited(&group, &max.unwrap_or_default()) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "in this sandbox a cap can take no share, and no scope with a memory limit holds it",
+            ))
+        };
     };
     let table = std::fs::read("/proc/net/unix")?;
     held(share, &entries(parse_sockets(&table, PREFIX))?)
+}
+
+/// Whether cgroup `group`, whose `memory.max` is `max`, is a scope with a limit. A slice
+/// does not count: one with a limit can hold all of a user's processes.
+fn limited(group: &str, max: &str) -> bool {
+    group.ends_with(".scope") && max.trim().parse::<u64>().is_ok()
 }
 
 fn held(share: &str, running: &[Entry]) -> io::Result<()> {
@@ -1173,6 +1201,56 @@ mod tests {
         let joined = stopping().join(Some(&share), Some(&slice), silent);
         assert!(joined.is_err());
         assert_eq!(lab.never().entries().unwrap(), [running.entry]);
+    }
+
+    #[test]
+    fn a_signal_during_the_last_check_admits_nothing() {
+        let lab = Lab::new();
+        let outer = lab.never().admit(40 * G, silent).unwrap();
+        let signal = Rc::new(Cell::new(false));
+        // The settings read after the first pause make room, and the signal comes then.
+        let (sent, seen) = (signal.clone(), signal.clone());
+        let mut host = lab.host(|n| assert_eq!(n, 1));
+        host.read = Box::new(move || {
+            sent.set(true);
+            Some(Settings {
+                total: 80 * G,
+                ..SETTINGS
+            })
+        });
+        host.stopped = Box::new(move || seen.get());
+        let mut said = 0;
+        let e = host.admit(40 * G, |_| said += 1).unwrap_err();
+        assert_eq!(e.to_string(), "stopped while it waited for the host");
+        // It did not say that the host has room.
+        assert_eq!(said, 1);
+        assert_eq!(lab.never().entries().unwrap(), [outer.entry]);
+
+        // A cap inside, when the check it waits for ends as the settings are read.
+        signal.set(false);
+        let (share, slice) = names(&outer);
+        let gate = RefCell::new(lab.never().gate().unwrap());
+        let (sent, seen) = (signal.clone(), signal);
+        let mut host = lab.host(|n| assert_eq!(n, 1));
+        host.read = Box::new(move || {
+            gate.borrow_mut().take();
+            sent.set(true);
+            None
+        });
+        host.stopped = Box::new(move || seen.get());
+        assert!(host.join(Some(&share), Some(&slice), silent).is_err());
+        let names = lab.names.borrow();
+        assert_eq!(names.iter().collect::<Vec<_>>(), [&outer.entry.name()]);
+    }
+
+    #[test]
+    fn a_sandbox_without_a_share_needs_a_scope_with_a_limit() {
+        let scope = "/user.slice/app.slice/run-u1.scope";
+        assert!(limited(scope, "1073741824\n"));
+        assert!(!limited(scope, "max\n"));
+        assert!(!limited(scope, ""));
+        assert!(!limited("/user.slice/user-1.slice", "1073741824\n"));
+        assert!(!limited("", "1073741824\n"));
     }
 
     #[test]

@@ -50,10 +50,7 @@ impl Admission {
             return Err("cap.total_gib must be at least 1".into());
         }
         if self.start_percent > 100 {
-            return Err(format!(
-                "cap.start_percent {}: at most 100",
-                self.start_percent
-            ));
+            return Err("cap.start_percent must be at most 100".into());
         }
         let duration = |key: &str, text: &str, zero: bool| {
             let kind = if zero {
@@ -63,7 +60,7 @@ impl Admission {
             };
             parse_duration(text)
                 .filter(|d| zero || !d.is_zero())
-                .ok_or_else(|| format!("cap.{key} {text:?}: expected a {kind}"))
+                .ok_or_else(|| format!("cap.{key}: expected a {kind}"))
         };
         Ok(Settings {
             total: u64::from(self.total_gib) << 30,
@@ -163,6 +160,11 @@ mod tests {
                 .and_then(|set: Admission| set.in_force())
                 .unwrap_err();
             assert!(why.contains(key), "{why}");
+            // It never repeats the value, which may be anything.
+            let why = why.replace(&file.display().to_string(), "");
+            for value in ["soon", "0s", "1x", "101"] {
+                assert!(!why.contains(value), "{why}");
+            }
         }
         // The lookup fails, which does not say that there is no file.
         assert_eq!(host_settings(Some(file.join("host.toml"))).1(), None);

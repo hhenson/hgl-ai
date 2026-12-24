@@ -7,7 +7,7 @@ use hgl_ai_cap::{
 };
 #[cfg(target_os = "linux")]
 use hgl_ai_cap::{
-    SHARE_ENV, SLICE_ENV,
+    POOLED_ENV, SHARE_ENV, SLICE_ENV,
     admission::{self, Host, Inside, Nested, Share},
 };
 use std::ffi::OsString;
@@ -108,6 +108,8 @@ const NOT_ADMITTED: i32 = 125;
 
 #[cfg(target_os = "linux")]
 enum Admission {
+    /// In a step that the pool of v2's builder admitted.
+    Exempt,
     /// In an admitted cap, which holds this one: its share too, unless a sandbox forbids it.
     Inside {
         _share: Option<Inside>,
@@ -119,6 +121,9 @@ enum Admission {
 #[cfg(target_os = "linux")]
 fn admit(bytes: u64) -> std::io::Result<Admission> {
     let var = |name| std::env::var(name).ok();
+    if var(POOLED_ENV).is_some() {
+        return Ok(Admission::Exempt);
+    }
     let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     if admission::confined() {
         admission::in_sandbox(share.as_deref())?;
@@ -195,7 +200,7 @@ fn run(args: Args) -> std::io::Result<i32> {
     #[cfg(target_os = "linux")]
     let share = match &admission {
         Admission::Share(share) => Some(share.admitted()),
-        Admission::Inside { .. } => None,
+        Admission::Exempt | Admission::Inside { .. } => None,
     };
     #[cfg(not(target_os = "linux"))]
     let share = None;

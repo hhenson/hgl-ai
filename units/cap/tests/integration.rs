@@ -63,15 +63,12 @@ fn check(args: &[&str], out: &Output) -> Value {
     }
     let inputs = inputs::Inputs::new();
     let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
-    assert_eq!(unit.provides, ["cmd.cap.run.v1", "cmd.cap.run.v2"]);
+    assert_eq!(unit.provides, ["cmd.cap.run.v2"]);
     assert!(unit.consumes.is_empty());
     let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
-    // Only v2 knows a cap that the host did not admit.
-    let refused = code == 125 && record.get("error").is_some();
     for id in &unit.provides {
         let errors = schemas.check(id, &record);
-        let known = !refused || id == "cmd.cap.run.v2";
-        assert_eq!(errors.is_empty(), known, "{id}: {errors:?} {record}");
+        assert!(errors.is_empty(), "{id}: {errors:?} {record}");
     }
     record
 }
@@ -2175,6 +2172,19 @@ fn confined() -> bool {
     confined
 }
 
+/// `cmd` as a cap in no other: the one that runs this test has no say in its admission.
+#[cfg(target_os = "linux")]
+fn outermost(mut cmd: Command) -> Command {
+    for name in [
+        hgl_ai_cap::SHARE_ENV,
+        hgl_ai_cap::SLICE_ENV,
+        hgl_ai_cap::POOLED_ENV,
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 /// A host file with these lines in `[cap]`, for a cap's `HGL_AI_HOST_FILE`.
 #[cfg(target_os = "linux")]
 fn host_file(dir: &Path, name: &str, lines: &str) -> PathBuf {
@@ -2210,8 +2220,13 @@ fn a_cap_the_host_can_never_hold_does_not_run() {
     ] {
         let file = host_file(dir.path(), "host.toml", lines);
         let args = ["2G", "--", "echo", "ran"];
-        let out = cap(&args).env("HGL_AI_HOST_FILE", file).output().unwrap();
-        not_admitted(&args, &out, why);
+        let mut cmd = outermost(cap(&args));
+        cmd.env("HGL_AI_HOST_FILE", file);
+        not_admitted(&args, &cmd.output().unwrap(), why);
+        // The pool of v2's builder has admitted the step.
+        let out = cmd.env(hgl_ai_cap::POOLED_ENV, "1").output().unwrap();
+        check(&args, &out);
+        assert_eq!(out.stdout, b"ran\n", "{out:?}");
     }
 }
 
@@ -2227,7 +2242,7 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
     let dir = tempfile::tempdir().unwrap();
     let ample = "total_gib = 4000000\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"";
     let ample_file = host_file(dir.path(), "ample.toml", ample);
-    let mut first = cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"])
+    let mut first = outermost(cap(&["1G", "--", "sh", "-c", "echo ready; exec cat"]))
         .env("HGL_AI_HOST_FILE", ample_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2238,11 +2253,12 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line, "ready\n");
-    let full = "total_gib = 1\nblock_for = \"0\"\nrecheck = \"1s\"";
+    let full = "total_gib = 1\nreserve_gib = 0\nstart_percent = 0\nblock_for = \"0\"\n\
+                recheck = \"1s\"";
     for signal in [true, false] {
         let args = ["1G", "--", "echo", "ran"];
         let file = host_file(dir.path(), "full.toml", full);
-        let mut second = Command::new("sh")
+        let mut second = outermost(Command::new("sh"))
             .args(["-c", r#"trap '' TERM; exec "$@""#, "sh"])
             .arg(binary())
             .arg("cap")
@@ -2256,7 +2272,8 @@ fn a_waiting_cap_says_so_and_ends_by_a_signal_or_runs_when_there_is_room() {
         let mut text = String::new();
         stderr.read_line(&mut text).unwrap();
         assert!(
-            text.starts_with("hgl-ai cap: waiting for memory for 0s: this cap needs 1G and "),
+            text.starts_with("hgl-ai cap: waiting for memory for ")
+                && text.contains(": this cap needs 1G and "),
             "{text}"
         );
         if signal {
@@ -2311,7 +2328,7 @@ fn a_cap_inside_a_sandboxed_run_falls_back() {
     // Without a slice the outer cap does not hold this one's share, and the sandbox lets it
     // take none. A step that runs this test has given the outer cap no share either.
     let loose = !hgl_ai_cap::admission::confined() && method() == "rlimit";
-    let out = cap(&args).output().unwrap();
+    let out = outermost(cap(&args)).output().unwrap();
     let record = check(&args, &out);
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     if loose {

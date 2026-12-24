@@ -1,4 +1,4 @@
-//! cmd.cap.run.v1 records. One warning per threshold, even if the next
+//! cmd.cap.run.v2 records. One warning per threshold, even if the next
 //! sample is below it and a later sample crosses it again.
 use super::{CapOutcome, CapSpec, PREFIX};
 use serde_json::{Value, json};

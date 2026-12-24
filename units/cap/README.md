@@ -12,14 +12,15 @@ hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
 ```
 
-`cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
+`cmd.cap.run.v2` uses stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
 On Linux a cap may wait until the host has room for it. Where the host refuses it, it ends
 with status 125 and an error line, and nothing ran: [When a cap starts](ADMISSION.md).
-`cmd.cap.run.v2` is v1 with that status.
+That status is what v2 adds to v1. Cap no longer provides v1, whose readers do not know
+it: deploy rolls this version once no installed or kept reader consumes v1.
 
 With no profile, no directory and no `--terminal` the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,

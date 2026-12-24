@@ -81,6 +81,8 @@ pub const SLICE_ENV: &str = "HGL_AI_SLICE";
 /// Names the share of the host an admitted cap runs under, for the caps inside it
 /// ([`run_admitted`]).
 pub const SHARE_ENV: &str = "HGL_AI_CAP_SHARE";
+/// Set by v2's builder for a step that its pool admitted, whose caps ask for no share.
+pub const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
 /// Ends [`SHARE_ENV`] where the cap has a slice that holds its whole tree.
 const SLICED: &str = "/slice";
 /// Longest wait for one `systemctl` call about a slice.
@@ -415,7 +417,29 @@ fn run_quiet(cmd: &mut Command, wait: Duration) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else { return false };
+    child.is_ok_and(|mut child| succeeds(&mut child, wait))
+}
+
+/// The output, of at most a pipe's size, of a helper that succeeds within `wait`.
+fn output_within(cmd: &mut Command, wait: Duration) -> Option<String> {
+    use std::io::Read as _;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if !succeeds(&mut child, wait) {
+        return None;
+    }
+    let mut out = String::new();
+    let pipe = child.stdout.take()?;
+    pipe.take(SMALL_READ).read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Whether a helper ends with success within `wait`. One that still runs then is killed.
+fn succeeds(child: &mut std::process::Child, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         match child.try_wait() {
@@ -488,15 +512,12 @@ fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
 
 /// The cgroup of slice `name`; `Some(None)` when it has none, `None` when that is not known.
 fn slice_group(name: &str) -> Option<Option<PathBuf>> {
-    let group = Command::new("systemctl")
-        .args(["--user", "show", "--property=ControlGroup", "--value", name])
-        .env("XDG_RUNTIME_DIR", runtime_dir())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())?;
-    let group = String::from_utf8_lossy(&group.stdout);
+    let group = output_within(
+        Command::new("systemctl")
+            .args(["--user", "show", "--property=ControlGroup", "--value", name])
+            .env("XDG_RUNTIME_DIR", runtime_dir()),
+        SYSTEMCTL_WAIT,
+    )?;
     let group = group.trim();
     Some((!group.is_empty()).then(|| PathBuf::from(format!("/sys/fs/cgroup{group}"))))
 }
@@ -1649,8 +1670,9 @@ impl CapChild {
             let text = read_report(file.as_file(), SMALL_READ);
             let mut r = scope_report(text.as_deref().unwrap_or_default());
             if let Some(Some(cg)) = &cap_group {
-                let events = read_limited(cg.join("memory.events.local"), SMALL_READ);
-                r.own_slice(&events.unwrap_or_default(), scope_peak(cg));
+                let read = |name| read_limited(cg.join(name), SMALL_READ).unwrap_or_default();
+                let (events, local) = (read("memory.events"), read("memory.events.local"));
+                r.own_slice(&events, &local, scope_peak(cg));
             }
             let ended_by_cap = time_limit || stopped || forwarded;
             outcome.started = running
@@ -1744,11 +1766,19 @@ struct Report {
 }
 
 impl Report {
-    /// Add what the slice of an admitted cap counted. It has the cap's own limit, and it can
-    /// reach that before the scope inside it does: the kernel then counts the kill in the
-    /// scope and the limit in the slice.
-    fn own_slice(&mut self, local_events: &str, peak: Option<u64>) {
-        self.local_oom |= parse_report(local_events).oom;
+    /// Add what the slice of an admitted cap counted: its `memory.events`, the same of
+    /// `.local`, and its peak. It has the cap's own limit, and it can reach that before the
+    /// scope inside it does: the kernel then counts the limit in the slice, and the kill in
+    /// the scope of the victim, which may be that of a cap inside. Only `memory.events` of
+    /// the slice has every kill. While the slice itself never reached its limit, those are
+    /// kills at a limit further in or out, and none of this cap's.
+    fn own_slice(&mut self, events: &str, local_events: &str, peak: Option<u64>) {
+        if parse_report(local_events).oom {
+            let all = parse_report(events);
+            self.local_oom = true;
+            self.oom_kills = self.oom_kills.max(all.oom_kills);
+            self.group_kills = self.group_kills.max(all.group_kills);
+        }
         self.peak = self.peak.max(peak);
     }
 }
@@ -2605,7 +2635,7 @@ mod tests {
         let kill = "started\nrc 137\noom 0\noom_kill 1\nlocal oom 0\nlocal oom_kill 1\npeak 5\n";
         let with = |events: &str| {
             let mut r = scope_report(kill);
-            r.own_slice(events, Some(limit));
+            r.own_slice("oom 1\noom_kill 1\n", events, Some(limit));
             assert_eq!(r.peak, Some(limit));
             scope_memory_limit(&r, &outcome(137), limit)
         };
@@ -2613,6 +2643,24 @@ mod tests {
         // An outer slice or the host ran out.
         assert!(!with("low 0\nmax 0\noom 0\noom_kill 0\n"));
         assert!(!with(""));
+    }
+
+    /// The scope of a cap inside is beside this cap's own, in the same slice.
+    #[test]
+    fn a_kill_in_a_cap_inside_counts_when_the_outer_caps_slice_was_full() {
+        let limit = 1 << 30;
+        let fine = "started\nrc 0\noom 0\noom_kill 0\nlocal oom 0\nlocal oom_kill 0\npeak 5\n";
+        let with = |events: &str, local: &str| {
+            let mut r = scope_report(fine);
+            r.own_slice(events, local, Some(limit));
+            (r.oom_kills, scope_memory_limit(&r, &outcome(0), limit))
+        };
+        let killed = "oom 1\noom_kill 1\n";
+        assert_eq!(with(killed, "oom 1\noom_kill 0\n"), (1, true));
+        // The cap inside reached its own, smaller limit.
+        assert_eq!(with(killed, "oom 0\noom_kill 0\n"), (0, false));
+        // The slice was full, and nothing was killed.
+        assert_eq!(with("oom 1\noom_kill 0\n", "oom 1\n"), (0, false));
     }
 
     #[test]
@@ -2827,6 +2875,13 @@ mod tests {
                 let text = std::fs::read_to_string(report.path()).unwrap();
                 assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
             }
+        }
+
+        #[test]
+        fn a_helper_that_does_not_end_in_time_is_killed_and_gives_nothing() {
+            let mut endless = Command::new("tail");
+            endless.args(["-f", "/dev/null"]);
+            assert_eq!(output_within(&mut endless, Duration::ZERO), None);
         }
 
         #[cfg(target_os = "linux")]
