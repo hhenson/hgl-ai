@@ -254,6 +254,8 @@ impl<S: Store> GitHub<S> {
         let rest = rest.ok_or_else(|| anyhow!("asked elsewhere: {url}"))?;
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        // GitHub takes no other body.
+        assert!(body.is_none_or(Value::is_object), "{method} {url}");
         let null = Value::Null;
         let body = body.unwrap_or(&null);
         if let Some(reply) = self.as_app(method, &path, authorization, body) {

@@ -517,9 +517,10 @@ impl Session<'_> {
         Ok(all)
     }
 
-    /// A write that has to succeed.
+    /// A write that has to succeed. `Value::Null`: without a body.
     async fn write(&self, method: Method, path: &[&str], body: &Value) -> Result<Value> {
-        let reply = self.send(method, &self.url(path, &[])?, Some(body)).await?;
+        let body = (!body.is_null()).then_some(body);
+        let reply = self.send(method, &self.url(path, &[])?, body).await?;
         if !(200..300).contains(&reply.status) {
             return Err(self.refused(&reply, &path.join("/")));
         }
