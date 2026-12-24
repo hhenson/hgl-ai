@@ -1,5 +1,6 @@
-//! `hgl-ai release status`, `plan REPO` and `prepare REPO [VERSION]`. The first two only
-//! read; the third asks the service.
+//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]` and `github-proof REPO`.
+//! The first two only read; the third asks the service; the last runs in the unit's login,
+//! which has the App's key ([`crate::github::proof`]).
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
@@ -15,8 +16,8 @@ use serde_json::json;
 
 use crate::{list::List, plan, status};
 
-const TEXT: &str =
-    "usage: hgl-ai release <serve|status|plan REPO|prepare REPO [VERSION] [--wait 15m]>";
+const TEXT: &str = "usage: hgl-ai release <serve|status|plan REPO|prepare REPO [VERSION] [--wait 15m]\
+     |github-proof SCRATCH_REPO>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
@@ -29,6 +30,8 @@ pub enum Cmd {
         /// How long the service has to answer. The first run of a repository copies it.
         wait: Duration,
     },
+    /// Try the App's rights on a scratch repository.
+    GithubProof(String),
 }
 
 /// Read the arguments. The front passes its group word on, and that word alone is a usage
@@ -47,6 +50,8 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
         ["plan", _] => Err(usage("REPO is not a repository name".into())),
         ["plan"] => Err(usage("plan needs a repository".into())),
         ["prepare", rest @ ..] => prepare_words(rest).map_err(usage),
+        ["github-proof", repo] if is_repo(repo) => Ok(Cmd::GithubProof((*repo).to_owned())),
+        ["github-proof", ..] => Err(usage("github-proof needs a scratch repository".into())),
         [] => Err(usage("release needs a command".into())),
         _ => Err(usage("unknown command".into())),
     }

@@ -22,7 +22,7 @@ pub struct Repo {
     bare: PathBuf,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
     for who in ["AUTHOR", "COMMITTER"] {
         command

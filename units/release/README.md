@@ -1,23 +1,21 @@
 # Release
 
-Pieces R1 (hgl-ai#4348) and R4 (hgl-ai#4351) of the design on hgl-ai#4341: the release
-list, `status`, `plan`, and `prepare`, which takes a release up to what it needs first. It
-publishes, pushes and tags nothing, and asks the owner nothing. What it writes is the run's
-document and one issue.
+Pieces R1 (hgl-ai#4348), R4 (hgl-ai#4351) and R2 (hgl-ai#4349) of the design on hgl-ai#4341:
+the release list, `status`, `plan`, `prepare`, which takes a release up to what it needs
+first, and the client of GitHub. The service publishes, pushes and tags nothing yet, and asks
+the owner nothing. What it writes is the run's document and one issue.
 
 - Provides `file.release.release.v1` (the list, `release.toml`), `doc.release.run.v1`, the
-  kit's `health` with the checks `list`, `prepare` (the settings in force) and
+  kit's `health` with the checks `list`, `prepare` and `public` (the settings in force) and
   `start-REPO` (why no run could be started), and `override` with `skip` and `unskip`.
 - Consumes `evt.scheduler.tick.v1` (the schedule `release-prepare`), `evt.lander.landed.v1`
   and `evt.release.published.v1`; asks `req.forge.write.v2`.
-- Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`.
+- Commands: `hgl-ai release serve`, `status`, `plan REPO`, `prepare REPO [VERSION]`,
+  `github-proof SCRATCH_REPO`.
 
 **Requests.** `req.release.run.v1` is served in part: `prepare`. It refuses `sync` (hgl-ai#4350)
 and `again`, `withdraw` and `abandon` (hgl-ai#4357) by name. So it is not in `provides` yet: a
 unit's contract test plays every example of what stands there.
-
-**No GitHub yet.** The client is hgl-ai#4349. Until then each read of GitHub fails with that
-number, so the service starts no run.
 
 ## The list
 
@@ -84,6 +82,64 @@ says why, with every value in force.
 | `max_title` | 200 | Characters of a headline, at most 200 |
 | `max_note_bytes` | 131072 | The note, at most 262144 |
 
+## GitHub
+
+`src/github.rs` alone speaks to GitHub. Whatever is done there is a step on one repository,
+with a token of its own. The service uses `read` now; the later pieces use the others.
+
+| Step | Rights of its token | For |
+| --- | --- | --- |
+| `read` | contents read | Tags, commits, release pages |
+| `sync` | contents and workflows write | `main` |
+| `branch` | contents and workflows write | The branch of a rehearsal |
+| `tag` | contents and workflows write | The tag of a release |
+| `page` | contents write | The release page |
+| `start` | actions write | Starting a workflow |
+| `watch` | actions and checks read | Waiting for it |
+| `tap` | contents and pull requests write, checks read | Merging the tap's pull request |
+| `issue` | issues write | Issues |
+
+- **The token** is for that repository and those rights; one that GitHub gives with others is
+  not used. It ends within the hour, and a longer step gets a new one. It is in memory: in
+  the header of a request, or in the environment of the one Git command that needs it. No
+  command line, file, log or error has it.
+- **The list decides** which steps a repository has: `sync` and `issue` for what goes to
+  GitHub, `tap` for what comes from there, the steps of a release for a released one.
+- **A write reads first.** What is right counts as done, what is missing is made once and
+  read back, what is wrong is refused. A tag is never moved. `main` moves only forward and
+  only from the commit where it was seen; a pull request is merged only at the head that was
+  checked. So a step that was stopped anywhere can be done again.
+
+### Settings
+
+`[release.github]`, which `install release` writes: `app_id`, and `key_file`, a file of mode
+0600. `[release.public]`, in `[settings.public]` of its file. Both are read again at each
+step, as `[release.prepare]` is; the check `public` shows what is in force.
+
+| Key | Default | |
+| --- | --- | --- |
+| `api_base`, `web_base` | none | GitHub's API and pages. HTTPS only. Without them there is no GitHub |
+| `owner` | `[release.forge] owner` | Whose repositories the list names there |
+| `answer_wait`, `git_wait` | `30s`, `10m` | One answer, one Git command |
+| `renew_before` | `5m` | A token with less time left is replaced, at most `30m` |
+| `poll_every`, `run_wait` | `10s`, `15m` | Looking at a workflow, and for how long the proof waits |
+| `page_size`, `max_pages` | 100, 100 | Of a list; one that is longer is an error |
+| `max_bytes` | 16777216 | One answer, and all pages of a list |
+| `max_message` | 300 | Characters of GitHub's words in an error |
+
+### `github-proof SCRATCH_REPO`
+
+The rights above are from GitHub's documentation. This command tries each on a scratch
+repository, with the token of its step, and says for each part `proved`, `not proved` or
+`failed`. It exits 0 only if all are proved. It needs the App's key, so it is the owner's or
+the operator's to run, in the login that has it; it needs no hub and no forge.
+
+The repository is not in the list, has `scratch` in its name, a `main` with a commit, Actions
+switched on, the App installed, and a ruleset on `main` that asks for a pull request, with the
+App in its bypass list. The proof leaves two commits and a merge on `main` and a closed issue.
+It takes its branches, tag and release page away again. A run that was cut off may leave
+those; run it again, each run uses new names.
+
 ## `status`
 
 Each repository of the list, then any other that has a run, with its state, version and
@@ -128,10 +184,14 @@ Copied at `7559d94c3fe6929d700e7f7094e505a76596025a`.
 | `schema_supports_named_releases_and_rejects_ambiguous_or_unsafe_config`, `one_repository_can_preview_explicit_files_and_existing_adapter_declarations` of `crates/release/src/bump/tests.rs` | `tests/unit.rs`, `v2_…` | Without the choice by name; its version arithmetic is in `tests/prepare.rs` |
 | `Source::read`, `toml_version` of `crates/forge/src/forge/version_only.rs` | `src/list.rs` | None |
 | `calendar`, `next_calendar`, `stable`, `next_semver`, `increasing` of the same file | `src/versions.rs` | There may be no version yet; of a semver only the last part is counted up |
+| `App::jwt`, `App::mint`, `exchange`, `valid_token` of `crates/forge/src/forge/github/app.rs` | `src/github/app.rs`, `src/github.rs` | One App in place of two, and a scope for each step. The installation is asked for, and the key has to be a file of mode 0600 |
+| `Http`, the `Link` parser and `check_same_api_base` of `crates/forge/src/forge/http.rs` and `http/transport.rs` | `src/github/http.rs` | One provider, so one way to page; its limits are settings |
+| `push`, `update_branch_if` of `crates/forge/src/forge/github/git.rs` | `src/git.rs`, `Copy::push` | One function; it refuses a move that is not forward |
+| `GithubPublicProvider::runs_at` of `crates/forge/src/forge/github/release_back.rs` | `src/github.rs`, `Session::runs` | Without the jobs |
 | `gitlinks_of`, `read_gitmodules` of `crates/release/src/release_back/git.rs` | `src/git.rs`, `Copy::pins` | One read of the tree and one of `.gitmodules` |
 
 Not here: rewriting versions (the issue asks an author), and the rest of the table on
-hgl-ai#2401. `version_only` is not carried.
+hgl-ai#2401. `version_only` is not carried, nor are v2's token files and signer socket.
 
 From units: the commands and environment of `git.rs` from lander, `schema.rs`, `build.rs` and
 `pack.sh` from usage, `redact.rs` with its cases from rules.
