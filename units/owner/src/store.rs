@@ -1667,7 +1667,8 @@ pub async fn show_full(hub: &dyn Hub, id: &str) -> Result<Option<Thread>> {
     }
 }
 
-/// The whole of the record `t`, or an error where a part of it cannot be read.
+/// The whole of the record `t`, or an error where a part of it cannot be read. It is still
+/// partial where messages are missing.
 pub(crate) async fn all_of(hub: &dyn Hub, t: Thread) -> Result<Thread> {
     Ok(in_order(match t.partial() {
         false => t,

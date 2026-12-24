@@ -814,31 +814,53 @@ async fn a_long_file_after_two_stopped_ones() {
 }
 
 /// Where a file needs more than one step, one that is refused writes none: its seat has no
-/// name of a seat, or a part of the thread here cannot be read.
+/// name of a seat, or a part of the thread here cannot be read or is missing. The dry run
+/// says the same, and the next row comes in.
 #[tokio::test]
 async fn a_refused_file_takes_no_step() {
     let tuning = Tuning {
         messages_kept: 1,
         ..Tuning::default()
     };
-    let mut bad = answered(Q);
-    bad["seat"] = json!("bad.name");
-    for (file, broken) in [(bad, false), (answered(Q), true)] {
+    for why in ["its seat", "cannot be read", "is not whole on the hub"] {
         let fleet = Fleet::new().await;
         let live = Arc::new(Live::fixed(tuning));
         let _up = service::start(fleet.owner(), live).await.unwrap();
         fleet.brings(&text(&[open(Q)]), false).await;
-        if broken {
-            let name = format!("doc.owner.decision.{Q}.dec-1");
-            let hub = fleet.owner();
-            hub.doc_create(&name, json!({ "of": "?" })).await.unwrap();
+        let mut file = answered(Q);
+        let hub = fleet.owner();
+        match why {
+            "its seat" => file["seat"] = json!("bad.name"),
+            "cannot be read" => {
+                let name = format!("doc.owner.decision.{Q}.dec-1");
+                hub.doc_create(&name, json!({ "of": "?" })).await.unwrap();
+            }
+            _ => {
+                let name = format!("doc.owner.whole.{Q}.{}", made(Q, 0));
+                let doc = hub.doc_get(&name).await.unwrap().unwrap();
+                hub.doc_delete(&name, doc.revision).await.unwrap();
+            }
         }
-        let before = (fleet.thread(Q).await, fleet.written());
-        let (v, ok) = fleet.brings(&text(&[file]), false).await;
-        assert!(!ok, "{v}");
-        let why = if broken { "cannot be read" } else { "its seat" };
-        assert!(v.to_string().contains(why), "{v}");
-        assert_eq!((fleet.thread(Q).await, fleet.written()), before);
+        let written = || {
+            let all = fleet.bus.writes().into_iter();
+            all.filter(|w| w.name.contains(Q)).count()
+        };
+        let before = (fleet.thread(Q).await, written());
+        let file = text(&[file, answered("q-00000002")]);
+        let (dry, _) = fleet.brings(&file, true).await;
+        // Again, it is refused as before and is no repeat.
+        for next in ["in", "same"] {
+            let (v, ok) = fleet.brings(&file, false).await;
+            assert!(!ok, "{v}");
+            let rows = &v["rows"];
+            assert_eq!(rows[0]["state"], "refused", "{v}");
+            assert!(rows[0]["reason"].as_str().unwrap().contains(why), "{v}");
+            assert_eq!(rows[1]["state"], next, "{v}");
+            if next == "in" {
+                assert_eq!(&dry["rows"], rows, "{why}");
+            }
+            assert_eq!((fleet.thread(Q).await, written()), before, "{why}");
+        }
     }
 }
 

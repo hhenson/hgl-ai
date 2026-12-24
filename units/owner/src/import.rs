@@ -70,8 +70,21 @@ async fn plan(
     }
 }
 
-/// Import `body`: each step is done once, however often this runs.
+/// Import `body`: each step is done once, however often this runs. What the hub has and cannot
+/// be read refuses this row, and holds up no other.
 pub async fn take(
+    hub: &dyn Hub,
+    body: &Value,
+    has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
+) -> store::Result<Taken> {
+    match steps(hub, body, has, limits).await {
+        Err(Error::Hub(HubError::Invalid(why))) => Err(refuse(why).into()),
+        done => done,
+    }
+}
+
+async fn steps(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,
@@ -174,6 +187,10 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
             opening.ended |= !v2s;
             // With the messages that the record has dropped. Without them they would come in anew.
             let there = store::all_of(hub, t.clone()).await?;
+            if there.partial() {
+                let n = there.older;
+                return Err(refuse(format!("{id} is not whole on the hub: {n} missing")).into());
+            }
             stays(&mut new, &t, there, v2s);
             if let Some(step) = step(&t, &new, limits) {
                 return Ok(Plan {
