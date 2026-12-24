@@ -1039,7 +1039,8 @@ chmod 700 install; ./install install pairs pairs.toml' pairs INSTALLER FILE SHA2
   program, `stage` of the login and the helper's journal, which starts with `release`.
 - `/etc/sudoers.d/hgl-v3-units` lets the login use fixed words of each helper, with no
   argument of its own: what the agent uses, and `install-idle`, `verify` and, for deploy,
-  plain `status`. `verify` changes no service.
+  plain `status`. `verify` changes no service. The login stands there as its UID, since sudo
+  by default takes a name in any case. A unit that was made for another UID is refused.
 - Again for a further unit or a new helper: units that are there keep their program and
   journal, also if FILE no longer names them. During a roll it refuses. It changes neither
   the login nor `hands_over` of a unit: go back first, and remove its directory as root.
@@ -1053,8 +1054,12 @@ on them: the single service ends its work with systemd's own limit.
 
 1. `install pair UNIT`. If the staged program is not the one that root installed, it wants
    its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
-   Then it stops that one, starts the selected slot and asks the helper for `ready to roll`.
-   A slot that is not ready within `wait_seconds` is stopped, and the single service runs again.
+   Then one request to systemd stops that one and starts the selected slot, and the helper is
+   asked for `ready to roll`. A slot that is not ready within `wait_seconds`, or that ended
+   since, is stopped, and the single service runs again. That one stays enabled until the slot
+   has proved itself, so a boot in the middle has a service. If the command is cut off, repeat
+   it as it was. Only a slot that does not get ready while nobody waits for it leaves nothing
+   running, until that or a boot.
 2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
    journal of each unit that it has, and would roll a unit that is no pair:
 
@@ -1075,7 +1080,12 @@ UNIT` again writes changed figures into the services, without a restart.
 pair UNIT --back`. The agent reads its units only at its start. Take a unit out only while no
 order for it is under way: `flight` in `hgl-ai deploy status` has the order. The single service
 gets the program that the pair has now. `--back` refuses during a roll, and while an old
-process of the pair still works.
+process of the pair still works. It has the same order as the move: the slot stays enabled until
+the single service runs, and runs again if that one does not. If it is cut off, repeat it.
+
+Both directions refuse while deploy's agent can still roll the unit: it has it in its settings, or
+has not been restarted since they changed. For deploy itself they refuse as long as `LOCK.rolling`
+is there, as an order is open then. End that first, with `deploy` still in the settings.
 
 A pair that gets ready only with a new version goes this way too, as its helper refuses each
 install: back, stage the fix, and `install pair UNIT --release COMMIT.BUILD`. A unit that
@@ -1085,7 +1095,9 @@ at `hgl-ai deploy override end`.
 
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
-within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
+within `agent_start_seconds`, or fails, its own service (`ExecStopPost`) puts the version before
+back, before systemd starts it again. If that is cut off, the next failure repeats it. A run that
+began with the program before says nothing of the new one, so its failure puts nothing back. It acts
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
 before it installed it. Its first program here must say `READY=1` and note that version (#4088,
 PR #4194): an older one notes nothing, so nothing is put back if the next version does not
@@ -1099,6 +1111,7 @@ pair`, and doctor shows them:
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
 | `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
 | `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
+| `agent_back_seconds` | 300 | How long putting the agent's version before back may take, and the agent's own end when it is stopped. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and

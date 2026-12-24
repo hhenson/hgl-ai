@@ -110,6 +110,19 @@ fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
     })
 }
 
+/// Every platform that one of these manifests of a unit names. At least one
+/// manifest has to be there.
+fn either(unit: &str, found: &[Option<String>]) -> Result<Vec<String>> {
+    let mut all = BTreeSet::new();
+    for text in found.iter().flatten() {
+        all.extend(manifest(unit, Some(text))?);
+    }
+    if all.is_empty() {
+        return manifest(unit, None);
+    }
+    Ok(all.into_iter().collect())
+}
+
 /// v2 names a system alone, and each stands for one platform.
 fn platform(name: &str) -> &str {
     match name {
@@ -126,6 +139,78 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     let names = file["github"]["gate"][repo]["verdicts"].as_array();
     let names = names.into_iter().flatten().filter_map(Value::as_str);
     names.map(|name| platform(name).to_owned()).collect()
+}
+
+/// The `unit.toml` of each of these units, as it is. `None`: there is no such
+/// file. An error is git's alone, never one of what another lander let in.
+async fn manifests(
+    ws: &GitWorkspace,
+    commit: &str,
+    units: &[String],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut found = Vec::new();
+    for unit in units {
+        let path = format!("units/{unit}/unit.toml");
+        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &path];
+        let entry = ws.run_checked(&args, None, None).await?;
+        let mut fields = entry.split(['\t', ' ']);
+        let (kind, object) = (fields.nth(1), fields.next());
+        let Some(object) = object.filter(|_| kind == Some("blob")) else {
+            found.push(None);
+            continue;
+        };
+        let args = ["cat-file", "blob", object];
+        let out = ws.run_raw(&args, None, None).await?;
+        ensure!(out.status.success(), "git cat-file failed");
+        found.push(Some(out.stdout));
+    }
+    Ok(found)
+}
+
+/// The units that a merge by another lander touched and left in the tree, each
+/// with the platforms of its gate: those of the owner's row. A followed
+/// repository needs no rows. Then they are those of the manifest, and of them only
+/// the ones that the repository's own `verdicts` name, where it has any.
+pub(crate) async fn touched(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    merge: &str,
+    paths: &BTreeSet<String>,
+) -> Result<Vec<GateUnit>> {
+    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let texts = manifests(ws, merge, &units).await?;
+    let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
+    let mut found = Vec::new();
+    for (unit, text) in units.into_iter().zip(texts) {
+        let Some(text) = text else { continue };
+        let Ok(text) = String::from_utf8(text) else {
+            tracing::warn!(repo, %unit, "a unit of a merge has an unreadable unit.toml");
+            continue;
+        };
+        let platforms: BTreeSet<String> = match rows[unit.as_str()]["verdicts"].as_array() {
+            Some(row) => row
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            None => match manifest(&unit, Some(&text)) {
+                Ok(named) => named
+                    .into_iter()
+                    .filter(|p| defaults.is_empty() || defaults.contains(p))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(repo, why = %e, "a unit of a merge is not recorded");
+                    continue;
+                }
+            },
+        };
+        if !platforms.is_empty() {
+            let platforms = platforms.into_iter().collect();
+            found.push(GateUnit { unit, platforms });
+        }
+    }
+    Ok(found)
 }
 
 /// A row too short for its target would prove less than the change needs.
@@ -181,13 +266,13 @@ impl Source<'_> {
         Ok(targets)
     }
 
-    /// The platforms of a changed unit, by its manifest on main: the change's
-    /// own cannot drop one. Only a unit that is new there has its own alone.
+    /// The platforms of a changed unit, by its manifests on main and in the
+    /// merge: the change cannot drop one, and one that it adds counts at once.
     async fn own_platforms(&self, unit: &str) -> Result<Vec<String>> {
         let Staged { main, merge, .. } = self.staged;
         let files = [main, merge].map(|at| format!("{at}:units/{unit}/unit.toml"));
         let found = self.ws.texts(&files).await?;
-        manifest(unit, found.iter().flatten().next().map(String::as_str))
+        either(unit, &found)
     }
 
     /// The platforms of a gate are those of the owner's row. A manifest can only
@@ -437,5 +522,23 @@ mod tests {
         ] {
             assert!(manifest("tree", text).is_err(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_change_adds_a_platform_to_its_unit_and_drops_none() {
+        let of = |on: &str| Some(format!("name='tree'\nplatforms=[{on}]\n"));
+        let (linux, mac) = ("'linux-x86_64'", "'macos-arm64'");
+        let both = format!("{linux},{mac}");
+        for (main, merge, all) in [
+            (of(linux), of(&both), &BOTH[..]),
+            (of(&both), of(linux), &BOTH[..]),
+            (of(linux), of(mac), &BOTH[..]),
+            (None, of(linux), &BOTH[..1]),
+            (of(linux), None, &BOTH[..1]),
+        ] {
+            assert_eq!(either("tree", &[main, merge]).unwrap(), all);
+        }
+        assert!(either("tree", &[None, None]).is_err());
+        assert!(either("tree", &[of(linux), Some("name=".into())]).is_err());
     }
 }

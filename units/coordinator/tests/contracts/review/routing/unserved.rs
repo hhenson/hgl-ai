@@ -1,5 +1,6 @@
 //! A Ready that the forge refused goes back to its worker, or to the
 //! controller (#3613).
+use super::followed::{follows, offer};
 use super::sendbacks::stopped;
 use super::*;
 
@@ -326,4 +327,26 @@ async fn causes_that_take_turns_at_one_head_give_one_send_back_each() {
     let (back, up) = ("sendback", "escalate");
     assert_eq!(actions, [back, back, up, up, up]);
     assert_eq!(all(&p, "note.sendback").len(), 2);
+}
+
+/// The settings only follow the repository (#3110).
+#[tokio::test]
+async fn a_refused_ready_is_held_back_until_its_repository_is_served() {
+    for to in ["worker", "operator"] {
+        let (p, _, ctx) = coding().await;
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, to);
+        for m in [&m, &m, &offer(&p, "rules-1")] {
+            assert_eq!(follows().handle(&ctx, m).await, Handled::Done);
+            silent(&p);
+        }
+        let served = offer(&p, "rules-2");
+        for _ in 0..2 {
+            assert_eq!(played(false).handle(&ctx, &served).await, Handled::Done);
+            assert_eq!(handed(&p).len(), 1, "{to}");
+            let notes = [all(&p, "note.sendback"), all(&p, "note.escalate")];
+            let want = if to == "worker" { [1, 0] } else { [0, 1] };
+            assert_eq!(notes.map(|n| n.len()), want, "{to}");
+        }
+    }
 }

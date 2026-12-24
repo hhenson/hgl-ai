@@ -1,10 +1,11 @@
 //! The designer's read of a contract change (hgl-ai#2693), judged again here.
 //! The coordinator's decision asks one designer for it, by a note. It holds by two
-//! statements of one bridge: that designer's done for that step at this head, and
-//! the clean end of the turn that took that note in.
-//! The final review has to begin after that. The rules are those of
+//! statements of one bridge: that designer's done for that step at this head, which
+//! answers that note, and the clean end of the read-only turn that took the note in
+//! and sent the done.
+//! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
-use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts};
+use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts, visits};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message,
@@ -47,31 +48,42 @@ fn took(m: &Message, is: impl Fn(&Value) -> bool) -> bool {
     m.body["notes"].as_array().is_some_and(|n| n.iter().any(is))
 }
 
-/// The coordinator's request for the read of this change at this head. Its id
-/// is the step, and it names the designer and the note.
-struct Request<'a> {
-    m: &'a Message,
-    to: &'a str,
-}
-
-fn request<'a>(m: &'a Message, t: Target<'_>) -> Option<Request<'a>> {
-    let (b, about) = (&m.body, m.env.about.as_ref()?);
-    let ours = m.place.stream == hub::EVENTS
+/// A step that the coordinator took for this change at this head.
+fn decided(m: &Message, t: Target<'_>, action: &str) -> bool {
+    let b = &m.body;
+    m.place.stream == hub::EVENTS
         && m.env.kind == "evt.coordinator.decision"
         && m.env.v == 2
         && m.env.sender == "coordinator"
         && m.env.check().is_ok()
         && accepts("evt.coordinator.decision.v2", b)
-        && b["rule"] == READ_RULE
-        && b["action"] == "forward"
+        && b["action"] == action
         && b["state"] == "applied"
-        && b["note"]["id"] == format!("note-{}", m.env.id)
-        && about.repo.as_deref() == Some(t.repo)
-        && about.issue == Some(t.issue)
-        && about.pr == Some(t.pr)
-        && about.head.as_deref() == Some(t.head);
-    let to = b["to"].as_str()?;
-    ours.then_some(Request { m, to })
+        && m.env.about.as_ref().is_some_and(|about| {
+            about.repo.as_deref() == Some(t.repo)
+                && about.issue == Some(t.issue)
+                && about.pr == Some(t.pr)
+                && about.head.as_deref() == Some(t.head)
+        })
+}
+
+/// The coordinator's request for the read of this change at this head. Its id
+/// is the step, and it names the designer and the note.
+struct Request<'a> {
+    m: &'a Message,
+    to: &'a str,
+    /// The EVT place that it answers. The note went out after that, and can be
+    /// much older than the decision that names it.
+    trigger: u64,
+}
+
+fn request<'a>(m: &'a Message, t: Target<'_>) -> Option<Request<'a>> {
+    let b = &m.body;
+    let ours = decided(m, t, "forward")
+        && b["rule"] == READ_RULE
+        && b["note"]["id"] == format!("note-{}", m.env.id);
+    let (to, trigger) = (b["to"].as_str()?, b["trigger"].as_u64()?);
+    ours.then_some(Request { m, to, trigger })
 }
 
 impl Request<'_> {
@@ -98,7 +110,14 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
     let Seat::Topic { name, repo, issue } = &seat else {
         return None;
     };
-    let ours = (done || objects)
+    // The note is the ask that a done has to answer. A debugger's or a test
+    // writer's completion names one of its own.
+    let answers = || {
+        about.ask.as_deref() == asked.m.body["note"]["id"].as_str()
+            && m.body.get("for").is_none()
+            && m.body.get("ask").is_none()
+    };
+    let ours = (objects || (done && answers()))
         && m.env.role.as_deref() == Some("designer")
         && name == asked.to
         && about.step.as_ref() == Some(&asked.m.env.id)
@@ -116,25 +135,45 @@ fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'
 }
 
 /// `originals` in the order of their places, and `after` the place that began
-/// the head's present visit.
+/// the head's present visit. `designer`: the only one that the rules of now name.
 pub(crate) fn check(
     t: Target<'_>,
     originals: &[&Message],
     after: u64,
+    designer: Option<&str>,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
-    // The newest: a later request of this visit replaces the earlier.
-    let asked = originals.iter().filter(|m| m.place.seq > after);
-    let asked = asked.filter_map(|m| request(m, t)).next_back();
+    // The newest: a later request of this visit replaces the earlier. One whose
+    // note went out in an earlier visit can be put on record in this one. `after`
+    // cannot show that: the lander can first see a visit later than the coordinator.
+    let returned = visits::returned(originals.iter().copied(), (t.repo, t.pr, t.head));
+    let present = || {
+        let all = originals.iter().copied();
+        all.filter(move |m| m.place.seq > after)
+    };
+    let asked = present()
+        .filter_map(|m| request(m, t))
+        .rfind(|asked| asked.trigger >= returned);
     let asked = asked.context(
         "missing: the coordinator's request for the designer's read of the contract at this head",
     )?;
-    let counts = |m: &Message| m.place.seq > after && !revoked(&m.env.sender, m.place.seq);
-    let counted: Vec<&Message> = originals.iter().copied().filter(|m| counts(m)).collect();
-    let word = counted
-        .iter()
+    let designer = designer.context("missing: the rules name no single designer")?;
+    ensure!(
+        asked.to == designer,
+        "missing: a read by {designer}, the designer by the rules of now: {} was asked",
+        asked.to
+    );
+    // What a revoked bridge says after its cutoff can be a copy of what it said
+    // before. Only a request from after the cutoff is one that no copy can name.
+    let counts = |m: &Message| {
+        let sender = &m.env.sender;
+        !revoked(sender, m.place.seq) && !revoked(sender, asked.trigger)
+    };
+    let counted: Vec<&Message> = present().filter(|m| counts(m)).collect();
+    // An objection stands whoever sent it.
+    let word = present()
         .filter_map(|m| word(m, t, &asked))
-        .next_back();
+        .rfind(|word| word.objects || counts(word.m));
     let word = word.context("missing: the designer's read of the contract at this head")?;
     let done = word.m.place.seq;
     ensure!(
@@ -163,6 +202,19 @@ pub(crate) fn check(
         "the designer's turn did not end clean: EVT {}",
         ended.place.seq
     );
+    // A seat runs one turn at a time: what it says between the two is that turn's.
+    let began = counted.iter().any(|m| {
+        m.place.seq < done
+            && m.env.sender == word.m.env.sender
+            && turn(m, "started", &word.seat).is_some()
+            && m.body["id"] == ended.body["id"]
+            && m.body["can_write"] == false
+            && took(m, |note| asked.is_note(note))
+    });
+    ensure!(
+        began && ended.body["can_write"] == false,
+        "missing: the designer's done in the read-only turn that took the read in"
+    );
     Ok(Read {
         step: asked.m.env.id.clone(),
         asked: asked.m.place.seq,
@@ -171,9 +223,34 @@ pub(crate) fn check(
     })
 }
 
-/// The receipts, by EVT place, whose review did not begin after the read: by
-/// the last start of the turn that took the receipt's request in.
+/// Whether the note of this review request went out after the EVT place `read`.
+/// A request's decision is on record before its note goes out. Of a request that
+/// is made again the note is first: it is as late as the one that it repeats.
+fn asked_after(originals: &[&Message], t: Target<'_>, step: &str, read: u64) -> bool {
+    let of = |id: &str, before: u64| {
+        let mut all = originals.iter().filter(|m| m.place.seq < before);
+        all.find(|m| m.env.id == id && decided(m, t, "review"))
+    };
+    let mut found = of(step, u64::MAX);
+    while let Some(m) = found {
+        if m.place.seq <= read {
+            return false;
+        }
+        if m.body.get("note").is_none() {
+            return true;
+        }
+        // Each step is to an earlier place, so this ends.
+        let repeated = m.body["supersedes"].as_str();
+        found = repeated.and_then(|id| of(id, m.place.seq));
+    }
+    false
+}
+
+/// The receipts, by EVT place, whose review is not proved to have been asked for
+/// after the read: by the coordinator's decision for the note that the last start
+/// of the reviewer's turn took in.
 pub(crate) fn early(
+    t: Target<'_>,
     originals: &[&Message],
     after: u64,
     read: &Read,
@@ -188,7 +265,13 @@ pub(crate) fn early(
                 && turn(m, "started", &seat).is_some()
                 && took(m, |note| note["seq"] == *request)
         })?;
-        (request.is_u64() && began.place.seq > read.ended).then_some(())
+        let mut notes = began.body["notes"].as_array()?.iter();
+        let note = notes.find(|note| note["seq"] == *request)?;
+        let step = note["id"].as_str()?.strip_prefix("note-")?;
+        (request.is_u64()
+            && began.place.seq > read.ended
+            && asked_after(originals, t, step, read.ended))
+        .then_some(())
     };
     let places = receipts.iter().map(|r| r.seq);
     places.filter(|seq| late(*seq).is_none()).collect()
@@ -232,7 +315,8 @@ mod tests {
     }
 
     fn said(seq: u64, kind: &str, v: u32, head: &str) -> Message {
-        let about = json!({"repo":"demo","issue":12,"pr":34,"head":head,"step":STEP});
+        let about = json!({"repo":"demo","issue":12,"pr":34,"head":head,"step":STEP,
+            "ask":format!("note-{STEP}")});
         let env = json!({"about":about,"seat_parts":designer(),"role":"designer"});
         event(seq, kind, v, env, json!({"text":"read"}))
     }
@@ -249,25 +333,51 @@ mod tests {
         let env = json!({"id":step,"sender":"coordinator","about":about});
         let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{step}"),
             "time":"20261219T145900Z"});
-        let body = json!({"trigger":3,"rule":"contract-read","action":"forward","to":"designer",
+        let body = json!({"trigger":6,"rule":"contract-read","action":"forward","to":"designer",
             "reason":"a contract change","candidates":[],"state":"applied","note":note});
         event(seq, "evt.coordinator.decision", 2, env, body)
     }
 
+    /// A request for a review. `again`: the one that it repeats, and then its
+    /// note was sent first.
+    fn review(seq: u64, step: &str, again: Option<&str>, head: &str) -> Message {
+        let about = json!({"repo":"demo","issue":12,"pr":34,"head":head});
+        let env = json!({"id":step,"sender":"coordinator","about":about});
+        let mut body = json!({"trigger":11,"rule":"ready-review","action":"review","to":null,
+            "reason":"the last stage","candidates":[],"state":"applied"});
+        if let Some(old) = again {
+            body["trigger"] = json!(0);
+            body["rule"] = json!("asked");
+            body["supersedes"] = json!(old);
+            body["asked"] = json!({"request":"again-1",
+                "seat":{"kind":"control","name":"controller"}});
+            body["worker"] = reviewer();
+            body["note"] = json!({"stream":"NOTE","seq":20,"id":format!("note-{step}"),
+                "time":"20261219T145900Z"});
+        } else {
+            body["binding"] = json!({"worker":reviewer(),"number":1,"host":"host-a",
+                "account":"review-a","model":"gemini-4-neon"});
+        }
+        event(seq, "evt.coordinator.decision", 2, env, body)
+    }
+
     /// The done, the end of its turn, the start of the final review and its
-    /// receipt. Last the request, which came first.
+    /// receipt. Then the request, the start of the designer's turn and the
+    /// request for the review.
     fn read(head: &str) -> Vec<Message> {
         let note = json!({"id":format!("note-{STEP}"),"seq":19});
-        let review = json!({"id":"note-review","seq":20});
+        let taken = json!({"id":"note-review-1","seq":20});
         let env = json!({"about":{"repo":"demo","issue":12,"pr":34,"head":head},
             "seat_parts":reviewer(),"role":"reviewer","account":"review-a","model":"gemini-4-neon"});
         let receipt = json!({"receipt_checkout":{"request":20}});
         vec![
             said(10, "evt.roles.done", 2, head),
-            turned(11, "ended", designer(), note),
-            turned(12, "started", reviewer(), review),
-            event(13, "evt.roles.receipt", 2, env, receipt),
-            asked(8, STEP, head),
+            turned(11, "ended", designer(), note.clone()),
+            turned(13, "started", reviewer(), taken),
+            event(14, "evt.roles.receipt", 2, env, receipt),
+            asked(7, STEP, head),
+            turned(8, "started", designer(), note),
+            review(12, "review-1", None, head),
         ]
     }
 
@@ -278,14 +388,28 @@ mod tests {
     }
 
     fn judged(events: &[Message], after: u64) -> Result<Read> {
-        let (head, main) = ("a".repeat(40), "b".repeat(40));
-        check(target(&head, &main), &sorted(events), after, |_, _| false)
+        judged_by(events, after, Some("designer"), |_, _| false)
     }
 
-    /// Whether the receipt at EVT 13 can be the final review.
+    fn judged_by(
+        events: &[Message],
+        after: u64,
+        designer: Option<&str>,
+        revoked: impl Fn(&str, u64) -> bool,
+    ) -> Result<Read> {
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
+        let originals = sorted(events);
+        check(target(&head, &main), &originals, after, designer, revoked)
+    }
+
+    /// Whether the receipt at EVT 14 can be the final review.
     fn is_late(events: &[Message]) -> bool {
+        is_late_at(events, 14)
+    }
+
+    fn is_late_at(events: &[Message], seq: u64) -> bool {
         let receipt = Receipt {
-            seq: 13,
+            seq,
             seat: "worker.review.demo.12".into(),
             family: "gemini".into(),
             model: "gemini-4-neon".into(),
@@ -299,8 +423,10 @@ mod tests {
             main: MainFact::Current,
             carry: Carry::Exact,
         };
-        let read = judged(events, 7).unwrap();
-        let early = early(&sorted(events), 7, &read, &[receipt]);
+        let (head, main) = ("a".repeat(40), "b".repeat(40));
+        let read = judged(events, 5).unwrap();
+        let originals = sorted(events);
+        let early = early(target(&head, &main), &originals, 5, &read, &[receipt]);
         early.is_empty()
     }
 
@@ -308,10 +434,10 @@ mod tests {
     fn a_read_holds_by_its_done_its_end_and_a_later_final_review() {
         let head = "a".repeat(40);
         let read_events = read(&head);
-        let read = judged(&read_events, 7).unwrap();
+        let read = judged(&read_events, 5).unwrap();
         let expected = Read {
             step: STEP.into(),
-            asked: 8,
+            asked: 7,
             done: 10,
             ended: 11,
         };
@@ -334,9 +460,54 @@ mod tests {
         seat[2].body["seat"]["role"] = json!("review-final");
         assert!(!is_late(&seat));
         let mut soon = read(&head);
-        soon[1].place.seq = 12;
+        soon[1].place.seq = 13;
         soon[2].place.seq = 11;
         assert!(!is_late(&soon));
+    }
+
+    /// The turn of a review can start long after its request went out.
+    #[test]
+    fn a_review_asked_for_before_the_read_is_not_the_final_one() {
+        let head = "a".repeat(40);
+        let edit = |f: &dyn Fn(&mut Message)| {
+            let mut events = read(&head);
+            f(&mut events[6]);
+            events
+        };
+        // Asked for while the designer still read, or before that.
+        for seq in [6, 9] {
+            assert!(!is_late(&edit(&|m| m.place.seq = seq)), "{seq}");
+        }
+        // Nothing says when, or only words of another change or sender.
+        let mut none = read(&head);
+        none.remove(6);
+        assert!(!is_late(&none));
+        assert!(!is_late(&edit(&|m| m.env.sender = "operator".into())));
+        assert!(!is_late(&edit(&|m| {
+            m.env.about.as_mut().unwrap().head = Some("c".repeat(40));
+        })));
+        let mut unnamed = read(&head);
+        unnamed[2].body["notes"][0]["id"] = json!("note-other");
+        assert!(!is_late(&unnamed));
+    }
+
+    /// The note of a request made again is out before its decision, so only the
+    /// request that it repeats shows that it is late enough.
+    #[test]
+    fn a_review_asked_for_again_is_as_late_as_the_first_request() {
+        let head = "a".repeat(40);
+        for (first, late) in [(Some(12), true), (Some(9), false), (None, false)] {
+            let mut events = read(&head);
+            events[2].place.seq = 14;
+            events[2].body["notes"][0]["id"] = json!("note-review-2");
+            events[3].place.seq = 15;
+            events.push(review(13, "review-2", Some("review-1"), &head));
+            match first {
+                Some(seq) => events[6].place.seq = seq,
+                None => _ = events.remove(6),
+            }
+            assert_eq!(is_late_at(&events, 15), late, "{first:?}");
+        }
     }
 
     #[test]
@@ -397,7 +568,7 @@ mod tests {
                 "cannot read it alone",
             ),
         ] {
-            let e = judged(&events, 7).unwrap_err().to_string();
+            let e = judged(&events, 5).unwrap_err().to_string();
             assert!(e.contains(why), "{why}: {e}");
         }
         // From before the branch's present visit.
@@ -405,11 +576,123 @@ mod tests {
         assert!(e.contains(missing), "{e}");
         // The designer's last word counts.
         let mut objects = whole();
-        objects.push(said(14, "evt.roles.blocked", 1, &head));
-        let e = judged(&objects, 7).unwrap_err().to_string();
+        objects.push(said(15, "evt.roles.blocked", 1, &head));
+        let e = judged(&objects, 5).unwrap_err().to_string();
         assert!(e.contains("does not pass this contract"), "{e}");
-        objects[5].place.seq = 9;
-        judged(&objects, 7).unwrap();
+        objects[7].place.seq = 9;
+        judged(&objects, 5).unwrap();
+    }
+
+    /// The done has to answer the note, in the turn that took the note in.
+    #[test]
+    fn a_done_of_another_ask_or_turn_is_not_the_read() {
+        let head = "a".repeat(40);
+        let edit = |i: usize, f: &dyn Fn(&mut Message)| {
+            let mut events = read(&head);
+            f(&mut events[i]);
+            events
+        };
+        let ask = |ask: Option<&str>| {
+            let ask = ask.map(str::to_owned);
+            edit(0, &|m| m.env.about.as_mut().unwrap().ask = ask.clone())
+        };
+        let missing = "missing: the designer's read of the contract";
+        let turn = "in the read-only turn that took the read in";
+        let mut no_start = read(&head);
+        no_start.remove(5);
+        for (events, why) in [
+            (ask(None), missing),
+            (ask(Some("evt-other")), missing),
+            (ask(Some(STEP)), missing),
+            // A helper's completion.
+            (
+                edit(0, &|m| {
+                    m.body["for"] = json!("debug");
+                    m.body["ask"] = json!(format!("note-{STEP}"));
+                }),
+                missing,
+            ),
+            // Sent by an earlier turn, which did not take the note in.
+            (no_start, turn),
+            (edit(0, &|m| m.place.seq = 6), turn),
+            (
+                edit(5, &|m| m.body["id"] = json!("20261219T150000Z-host-a-x-0")),
+                turn,
+            ),
+            (
+                edit(5, &|m| m.body["notes"][0]["id"] = json!("note-other")),
+                turn,
+            ),
+            (
+                edit(5, &|m| {
+                    m.env.sender = "bridge.host-b".into();
+                    m.body["host"] = json!("host-b");
+                }),
+                turn,
+            ),
+            // Not said to be read-only.
+            (
+                edit(1, &|m| {
+                    m.body.as_object_mut().unwrap().remove("can_write");
+                }),
+                turn,
+            ),
+        ] {
+            let e = judged(&events, 5).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+    }
+
+    /// The branch left the head and came back at EVT 6. The decision for a note of
+    /// the earlier visit is put on record only then.
+    #[test]
+    fn a_request_of_an_earlier_visit_is_not_one_of_this() {
+        let head = "a".repeat(40);
+        let pushed = |seq: u64, head: &str, push: u64| {
+            let env = json!({"sender":"forge","about":{"repo":"demo","issue":12,"pr":34,
+                "head":head}});
+            let body = json!({"kind":"pull-request-synchronized","push":push});
+            event(seq, "evt.forge.pr", 1, env, body)
+        };
+        for (trigger, holds) in [(2, false), (5, false), (6, true)] {
+            let mut events = read(&head);
+            events[4].body["trigger"] = json!(trigger);
+            events.push(pushed(1, &head, 1));
+            events.push(pushed(3, &"c".repeat(40), 2));
+            events.push(pushed(6, &head, 3));
+            match judged(&events, 6) {
+                Ok(_) => assert!(holds, "{trigger}"),
+                Err(e) => {
+                    let e = e.to_string();
+                    assert!(!holds && e.contains("the coordinator's request"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// The lander asked the receiver of a first visit only after the event that
+    /// the request answers. The coordinator does not ask again.
+    #[test]
+    fn a_request_can_answer_an_event_from_before_the_lander_saw_the_visit() {
+        let mut events = read(&"a".repeat(40));
+        judged(&events, 6).unwrap();
+        events[4].body["trigger"] = json!(3);
+        judged(&events, 6).unwrap();
+        // What was said by then still does not count.
+        judged(&events, 10).unwrap_err();
+    }
+
+    /// The rules can name another designer, two or none while the gate runs.
+    #[test]
+    fn only_the_present_designers_read_holds() {
+        let events = read(&"a".repeat(40));
+        for (designer, why) in [
+            (Some("drafts"), "a read by drafts"),
+            (None, "no single designer"),
+        ] {
+            let e = judged_by(&events, 5, designer, |_, _| false).unwrap_err();
+            assert!(e.to_string().contains(why), "{why}: {e}");
+        }
     }
 
     /// Another seat can send the designer a note of any id, and the designer can
@@ -425,9 +708,9 @@ mod tests {
             events
         };
         let mut none = read(&head);
-        none.pop();
+        none.remove(4);
         let mut newer = read(&head);
-        newer.push(asked(9, "read-9-7-demo-12", &head));
+        newer.push(asked(9, "read-6-8-demo-12", &head));
         let mut other_note = read(&head);
         other_note[1].body["notes"][0]["seq"] = json!(18);
         for (events, why) in [
@@ -445,20 +728,42 @@ mod tests {
                 request,
             ),
             // For another seat, or replaced by a later one.
-            (edit(&|m| m.body["to"] = json!("architect")), word),
+            (
+                edit(&|m| m.body["to"] = json!("architect")),
+                "a read by designer",
+            ),
             (newer, word),
             (other_note, "the end of the designer's turn"),
         ] {
-            let e = judged(&events, 7).unwrap_err().to_string();
+            let e = judged(&events, 5).unwrap_err().to_string();
             assert!(e.contains(why), "{why}: {e}");
         }
     }
 
     #[test]
     fn a_revoked_bridge_gives_no_read() {
-        let (head, main) = ("a".repeat(40), "b".repeat(40));
-        let events = read(&head);
-        let e = check(target(&head, &main), &sorted(&events), 7, |_, _| true).unwrap_err();
+        let events = read(&"a".repeat(40));
+        let e = judged_by(&events, 5, Some("designer"), |_, _| true).unwrap_err();
         assert!(e.to_string().contains("the designer's read"), "{e}");
+    }
+
+    /// The request answers EVT 6. A done after the cutoff can be a copy of one
+    /// from before it, unless the request is later than the cutoff.
+    #[test]
+    fn a_bridge_revoked_since_the_request_gives_no_read() {
+        let head = "a".repeat(40);
+        let through =
+            |cutoff: u64| move |who: &str, seq: u64| who == "bridge.host-a" && seq <= cutoff;
+        let events = read(&head);
+        judged_by(&events, 5, Some("designer"), through(5)).unwrap();
+        for cutoff in [6, 7] {
+            let e = judged_by(&events, 5, Some("designer"), through(cutoff)).unwrap_err();
+            assert!(e.to_string().contains("the designer's read"), "{e}");
+        }
+        // What it objected to stays.
+        let mut objects = read(&head);
+        objects.push(said(15, "evt.roles.blocked", 1, &head));
+        let e = judged_by(&objects, 5, Some("designer"), through(20)).unwrap_err();
+        assert!(e.to_string().contains("does not pass"), "{e}");
     }
 }

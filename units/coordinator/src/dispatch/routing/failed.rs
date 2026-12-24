@@ -40,6 +40,9 @@ impl Row {
         }
         let worker: Worker = serde_json::from_value(b["seat"].clone())?;
         if worker.task == self.task {
+            if worker.role == "impl" {
+                self.commit_passed(m.place.seq);
+            }
             let last = self.failures.entry(worker.role).or_default();
             if last.at < m.place.seq {
                 *last = Failures {
@@ -71,12 +74,19 @@ impl Dispatch {
         last.at = at;
         let tries = last.tries + 1;
         let author = worker.role == "impl";
+        let settled = m.body["outcome"] == "displaced" || ended_on_purpose(&m.body);
+        if author && row.commit_refused(&m.body["id"]) {
+            if !settled {
+                // The refusal goes back, or the task is parked for it.
+                return Ok(true);
+            }
+            row.drop_commit();
+        }
         if author {
             // A cut one before it still owes its decision.
             self.finish_repeat(hub, row).await?;
         }
         let limit = self.tuning.get().failed_turn_tries;
-        let settled = m.body["outcome"] == "displaced" || ended_on_purpose(&m.body);
         if settled || tries > limit {
             return Ok(false);
         }

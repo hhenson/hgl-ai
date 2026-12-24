@@ -1,7 +1,7 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{
-    Delivery, ForgejoForge, Ingress, find, landings, receipts, record, risk, sync, sync::Origin,
-    tiers, write,
+    Delivery, ForgejoForge, Ingress, decisions, find, landings, receipts, record, risk, sync,
+    sync::Origin, tiers, write,
 };
 use crate::{
     Error, MAX_JSON, Result,
@@ -23,11 +23,13 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
+        checks.push(self.0.rows.followed().check());
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
+        checks.push(self.0.decisions.check());
         checks.push(self.0.writes.check());
         checks.push(self.0.receipts.check());
         checks.push(self.0.find.check());
@@ -41,6 +43,9 @@ impl Unit for Reader {
         }
         if msg.env.kind == landings::SUBJECT {
             return landings::handle(&self.0, hub, msg).await;
+        }
+        if [decisions::DECIDED, decisions::ANSWER].contains(&msg.env.kind.as_str()) {
+            return decisions::handle(&self.0, hub, msg).await;
         }
         if msg.env.kind == receipts::SUBJECT {
             return receipts::handle(&self.0, hub, msg).await;

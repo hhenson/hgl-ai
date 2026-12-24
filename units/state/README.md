@@ -7,6 +7,8 @@ settings. Read the fleet with `hgl-ai status`, a timeline with
 The key may omit `doc.state.`. Use `--json` for structured output.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
+In a control seat's turn a command goes by the turn's relay and reads no host
+file (hgl-ai#3672). The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
 folds one document again. `skip` and `unskip` take a message ID. Without
@@ -46,6 +48,22 @@ A `park` that states its cause in `for` gives that word to `state.for` and to
 `change.for` in the timeline. Without it the task waits for the owner. The
 same events end the wait whatever its cause (hgl-ai#3880).
 
+`evt.roles.blocked` with `commit_refused` makes the task wait for `change`, with
+the rule, file and line in `state.detail` (hgl-ai#4243). Of several it gives the
+count first, then as many as fit in the 200 bytes of the detail. The end of that turn
+starts no wait for a push, though its round end is owed: the same files would
+be refused again. A round end that the bridge then runs alone states its refusal
+only where none is known, such as after a restart. The
+coordinator's `escalate` of that event leaves the wait as it is. A block for
+another cause is shown first, and the refusal again when that one ends. What
+unblocks the task ends both. The refusal's wait also ends when the round end of
+the refused turn is done.
+An owed end with no `end_head` left its work uncommitted, such as a commit that
+another Git process held up. It waits for `change` too, with the reason of its
+`ending` or else its `error`, until its round end is done. After a restart it
+waits for `push`: the bridge runs that round end alone, and no commit was tried.
+If that run is refused or fails, the task waits for `change` with its reason.
+
 `doc.state.usual.<repo>` says how long each step usually takes: the median of
 its last 50 durations, over all tasks and for each `unit:<unit>` label that the
 issue has when the step ends. A new detail alone ends no step. A duration is
@@ -53,6 +71,22 @@ between the times at which the hub took two events. The index keeps them, so a
 backlog or a replay gives the same figures. Read it with
 `hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
 `rebuild`: a restart of the service folds it again.
+
+`doc.state.day.<YYYY-MM-DD>` has one line for each release, landing, deploy and
+changed rule of a day in UTC, by the time at which the hub took the event
+(hgl-ai#3950). A landing has its task's headline as of then, else its issue's
+title, else the pull request's number. A version of a unit has one line a day:
+`hosts` are those that have it by the last event of that day: a host leaves the
+line when it takes another version, and comes back when that one is rolled back.
+The text says where it was rolled, and gives each roll-back with its reason. A change of several rules has a line for each key. At 2,000 lines or
+512 KiB the oldest landings are left out first, then the oldest other lines.
+Read it with `hgl-ai state get day.2026-12-22`.
+A day that began more than 14 days ago is left as it is: a rebuild refuses it
+and says why, and a restart does not write it again. Only a missing document, or
+a later event of that day, is still written. `override.state.v1` does not take a
+day's key for `rebuild` yet, so for now the command refuses every day. That is a
+follow-up in a contracts change of its own. Until then a restart of the service
+folds the newer days again.
 
 The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 

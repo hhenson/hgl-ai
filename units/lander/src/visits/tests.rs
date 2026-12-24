@@ -95,19 +95,76 @@ async fn an_open_pull_request_is_known_by_the_last_event_of_its_head() -> Result
     Ok(())
 }
 
+fn told(seq: u64, head: &str, push: Option<u64>) -> Message {
+    let kind = push.map_or("pull-request-read", |_| "pull-request-synchronized");
+    let mut body = json!({"kind":kind});
+    if let Some(n) = push {
+        body["push"] = json!(n);
+    }
+    let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
+        "time":"20261222T090000Z","sender":"forge",
+        "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
+    Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
+}
+
+/// A new head is no return, however late it is seen.
+#[test]
+fn a_return_is_the_newest_push_back_to_a_head_that_was_left() {
+    let head = "a".repeat(40);
+    let mut unnamed = told(4, "b", Some(2));
+    unnamed.env.about.as_mut().unwrap().head = None;
+    for (facts, want) in [
+        (vec![], 0),
+        (vec![told(2, "a", Some(1)), told(3, "a", None)], 0),
+        (vec![told(2, "b", Some(1)), told(3, "a", Some(2))], 0),
+        // It is away, or only a read or an old push names it again.
+        (vec![told(2, "a", Some(1)), told(3, "b", Some(2))], 0),
+        (
+            vec![
+                told(2, "a", Some(1)),
+                told(3, "b", Some(2)),
+                told(4, "a", None),
+                told(5, "a", Some(1)),
+            ],
+            0,
+        ),
+        (
+            vec![
+                told(2, "a", Some(1)),
+                told(3, "b", Some(2)),
+                told(4, "a", None),
+                told(5, "a", Some(3)),
+                told(6, "a", Some(3)),
+            ],
+            5,
+        ),
+        (
+            vec![
+                told(2, "a", Some(1)),
+                told(3, "b", Some(2)),
+                told(4, "a", Some(3)),
+                told(5, "b", Some(4)),
+                told(6, "a", Some(5)),
+            ],
+            6,
+        ),
+        (
+            vec![told(2, "a", Some(1)), unnamed, told(5, "a", Some(3))],
+            5,
+        ),
+    ] {
+        assert_eq!(
+            returned(facts.iter(), ("demo", 34, &head)),
+            want,
+            "{facts:?}"
+        );
+        assert_eq!(returned(facts.iter(), ("demo", 35, &head)), 0);
+        assert_eq!(returned(facts.iter(), ("other", 34, &head)), 0);
+    }
+}
+
 #[test]
 fn a_head_came_back_only_by_a_newer_push_after_it_was_left() {
-    let told = |seq, head: &str, push: Option<u64>| {
-        let kind = push.map_or("pull-request-read", |_| "pull-request-synchronized");
-        let mut body = json!({"kind":kind});
-        if let Some(n) = push {
-            body["push"] = json!(n);
-        }
-        let v = json!({"env":{"id":format!("e-{seq}"),"kind":PULLS,"v":1,
-            "time":"20261222T090000Z","sender":"forge",
-            "about":{"repo":"demo","pr":34,"head":head.repeat(40)}},"body":body});
-        Message::decode(v.to_string().as_bytes(), Place::new("EVT", seq)).unwrap()
-    };
     let head = "a".repeat(40);
     for (facts, want) in [
         (vec![], false),

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::stream::{FuturesUnordered, StreamExt};
-use hgl_ai_kit::{Aside, Check, Revision};
+use hgl_ai_kit::{Aside, Check, Place, Revision};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -175,7 +175,8 @@ pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &M
     handled
 }
 
-async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
+/// Whether the operator's unskip gives this message again.
+pub(in crate::adaptor) async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let name = format!("doc.forge.aside.{}", msg.env.id);
     let aside = match hub.doc_get(&name).await {
         Ok(doc) => doc,
@@ -197,7 +198,7 @@ async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let Some(doc) = aside else {
         return Ok(false);
     };
-    let other = || reject("the Ready that was set aside under this id is another one");
+    let other = || reject("the message that was set aside under this id is another one");
     let aside: Aside = serde_json::from_value(doc.value).map_err(|_| other())?;
     if aside.place != msg.place || aside.unskip.is_none() {
         return Err(other());
@@ -284,7 +285,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     appended.map(|_| ()).map_err(|_| hub_away())
 }
 
-fn held_key(id: &str) -> String {
+pub(in crate::adaptor) fn held_key(id: &str) -> String {
     format!("doc.forge.stuck.{id}")
 }
 
@@ -311,7 +312,7 @@ enum Front {
 // stops the retry there as a restart would. The retry takes the record as
 // `trying` for the writes alone. Both go by the same revision, so a Ready
 // that was skipped never starts a write.
-pub(super) struct Held<'a> {
+pub(in crate::adaptor) struct Held<'a> {
     hub: &'a dyn Hub,
     key: String,
     record: Value,
@@ -328,6 +329,18 @@ impl<'a> Held<'a> {
             .ok_or_else(hub_away)?
             .value;
         let place = serde_json::from_value(original["place"].clone()).map_err(|_| hub_away())?;
+        let message = original["message"].clone();
+        Self::of(hub, &work.id, place, message, "retrying deferred Ready").await
+    }
+
+    /// As [`Self::take`], for a message that its own queue keeps whole.
+    pub(in crate::adaptor) async fn of(
+        hub: &'a dyn Hub,
+        id: &str,
+        place: Place,
+        message: Value,
+        why: &str,
+    ) -> Result<Option<Self>> {
         if !hub
             .settled(hub.identity(), crate::adaptor::ROLE, &place)
             .await
@@ -337,13 +350,13 @@ impl<'a> Held<'a> {
                 "the hub has not yet settled the delivery of the Ready",
             ));
         }
-        let key = held_key(&work.id);
+        let key = held_key(id);
         let mut record = json!({
             "place": place,
-            "message": original["message"],
+            "message": message,
             "consumer": hub.identity(),
             "hold": "stuck",
-            "why": "retrying deferred Ready"
+            "why": why
         });
         let revision = match hub.doc_get(&key).await.map_err(|_| hub_away())? {
             None => hub.doc_create(&key, record.clone()).await,
@@ -388,13 +401,26 @@ impl<'a> Held<'a> {
     }
 
     /// From here a skip waits. An error means that a skip came first.
-    pub(super) async fn writing(&mut self) -> Result<()> {
+    pub(in crate::adaptor) async fn writing(&mut self) -> Result<()> {
         self.set("trying").await
     }
 
     /// The writes are over, and slow reads follow.
-    pub(super) async fn written(&mut self) -> Result<()> {
+    pub(in crate::adaptor) async fn written(&mut self) -> Result<()> {
         self.set("stuck").await
+    }
+
+    /// It is done with, and a skip comes too late.
+    pub(in crate::adaptor) async fn past(&mut self) -> Result<()> {
+        self.set("past").await
+    }
+
+    /// It is tried again later. On a conflict a skip has it, and the next try sees that.
+    pub(in crate::adaptor) async fn waits(&mut self, why: &str) {
+        if self.record["hold"] != "stuck" || self.record["why"] != json!(why) {
+            self.record["why"] = json!(why);
+            let _ = self.set("stuck").await;
+        }
     }
 }
 
@@ -404,6 +430,7 @@ fn delay(failures: u32) -> i64 {
 }
 
 pub(super) const NO_ROW: &str = "the repository has no row in the settings";
+pub(super) const FOLLOWED: &str = "v3 only follows the repository, by the landing settings";
 
 async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
@@ -461,6 +488,9 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
             Ok(Some(work)) => {
                 let repair = match ingress.rows.of(&work.repo) {
                     Some(_) => "repair what it names",
+                    None if ingress.rows.followed().has(&work.repo) => {
+                        "take the line `followed` out of the landing settings"
+                    }
                     None => "put the repository's [[forge.ready]] row back",
                 };
                 // Of its last attempt, unless the worker has not got as far since.
@@ -567,7 +597,16 @@ pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Queues;
+    use super::{Queues, Work};
+    use serde_json::json;
+
+    #[test]
+    fn a_ready_queued_with_no_worker_is_the_implementors() {
+        let old = json!({"repo":"demo","issue":12,"host":"host-a","branch":"tasks/demo-12",
+            "assignment":"a","id":"first","head":"b","pr":null});
+        let work: Work = serde_json::from_value(old).unwrap();
+        assert_eq!(work.worker, "impl");
+    }
 
     #[test]
     fn a_ready_that_comes_as_its_worker_ends_is_not_left() {

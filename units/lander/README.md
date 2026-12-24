@@ -90,6 +90,41 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
+### A followed repository
+
+`followed = true` of a repository in the landing settings (#3109, #3111) says that another
+lander lands there. This one has no right on its `main`. The line is read at each look, at
+each ask and override, and at both checks of an attempt.
+
+- It only fetches from the forge. It sends no push: no mark, no question to the receiver and
+  no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+- Each merge into `main` that `evt.forge.pr` tells of is recorded once as
+  `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
+  to which that is done. It is saved after the event, whose ID is of the merge.
+- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` after
+  it. Its platforms are the `verdicts` of its row. Without a row they are those of its
+  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
+  one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
+  kit's dependencies names no unit, as after a landing by the rules.
+- `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
+  fast-forward it is not known. The units are then those of all that came since the
+  newest recorded `main` below the merge, of the last 32, so also where Forge told of a
+  later merge first. If there is none, the last commit alone counts, which can name too few
+  units: the log says so. That is the first merge recorded, one told of after it that is
+  older, and a `main` that was rewritten.
+- What another lander let in holds up nothing. A path that is not UTF-8 still shows its
+  unit. A unit whose `unit.toml` is a directory, not UTF-8 or invalid is left out, and
+  the log names an unreadable or invalid one.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it.
+- **The line is set on a served repository.** Merges count from the first look that finds
+  it. Open asks stay, and nothing judges them until the line is out again. A push of this
+  lander that is not settled then has to be settled first: take the line out until it is.
+- **The line is taken out.** The place is deleted, and the repository is served from the next
+  look.
+- Settings that cannot be read leave a served repository served, where nothing can land
+  without them. Else nothing is done until they can be read.
+
 ### A loss
 
 A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
@@ -165,10 +200,10 @@ No ask, label or result adds to it or takes from it.
 
 - **Platforms** are the `verdicts` of each target's own row, and a row that is too short
   lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
-  needs each platform that both its `unit.toml` on main and the repository's own
-  `verdicts` name. Of a unit that is new, its own `unit.toml` counts. If one is lacking,
-  line 1 `fails` with the row and the platform, and the ask waits. A row with `left_out` is
-  refused, as before.
+  needs each platform that the repository's own `verdicts` name and its `unit.toml` too,
+  on main or in the merge: a change drops none, and one that it adds counts at once. If
+  one is lacking, line 1 `fails` with the row and the platform, and the ask waits. A row
+  with `left_out` is refused, as before.
 - **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
   the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
   no build is asked for and the ask waits. A change that adds or removes a unit or one of
@@ -187,17 +222,35 @@ No ask, label or result adds to it or takes from it.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
-rule `contract-read` for the PR and head names the designer and the note. That designer's
-topic of the task sent `evt.roles.done` with the PR, the head and the decision's ID as
-`step`, and its turn that took that note in ended clean later on the same bridge. A
-later `evt.roles.blocked` or a turn of the designer that could write undoes it. Until it
-holds, line 1 is `missing` and no gate is asked for. A review whose turn did not start
-after that end cannot take the last stage. Where the settings waive the review, the read
-is needed all the same. An attempt binds these event kinds too then.
+rule `contract-read` for the PR and head names the designer and the note. Until the read
+holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
+
+- The decision is of this visit, and its `trigger` is no earlier than the push that brought
+  the branch back to this head, if it ever left. One that puts an older note on record does
+  not count.
+- The designer is the only one that `doc.rules` names now.
+- That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
+  decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
+  (`for`, `ask`) is none.
+- It came between the start and the clean end of one turn, on one bridge, that took the
+  note in and could not write (`can_write` false).
+- That bridge is not revoked, or only through a place before the `trigger`.
+
+A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
+
+A review takes the last stage only if it was asked for after that end. The turn that took
+the receipt's request in names the note, and the coordinator's `review` decision for that
+note has to be later than the end: it goes out before its note. Of a request made again
+(`asked`) the note is first, so the request that it repeats has to be later. If no decision
+shows the order, the review does not count. The copy of the events has `review` decisions
+only from this version on. Where the settings waive the review, the read is needed all the
+same. An attempt binds these event kinds too then.
 
 **Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
 until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). With a row, an ask would end or wait for good.
+(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
+either, and its own check does without: until both change, a done by the words of that note
+is held here. With a row, an ask would end or wait for good.
 
 ### A review that the settings waive
 
@@ -528,6 +581,9 @@ and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
+`follow.rs` has a followed repository: a merge recorded once, over a restart and each write
+that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
+
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, and the designer's read is late.
@@ -592,8 +648,10 @@ both refs before the next holder reconciles the missed push.
   does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, `evt.lander.landed` for a merge made by hand
-  and repositories that follow another (#3111).
+- Not done: `land check`, and `evt.lander.landed` for a merge made by hand on a served
+  repository.
+- A merge on a followed repository whose event is gone from EVT before the lander read it is
+  not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.

@@ -37,6 +37,15 @@ thread_local! {
     pub static CUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub fn cut() -> Result<()> {
+    if let Some(left) = CUT.get() {
+        ensure!(left > 0, "cut off");
+        CUT.set(Some(left - 1));
+    }
+    Ok(())
+}
+
 impl Managed {
     pub fn new(home: &Path, uid: u32) -> Self {
         Self {
@@ -160,10 +169,7 @@ impl Managed {
                 RenameFlags::NOREPLACE
             };
             #[cfg(test)]
-            if let Some(left) = CUT.get() {
-                ensure!(left > 0, "cut off");
-                CUT.set(Some(left - 1));
-            }
+            cut()?;
             renameat_with(&stage, tmp.as_str(), &dir, path.file_name().unwrap(), flags)?;
             dir.sync_all()?;
             Ok(())

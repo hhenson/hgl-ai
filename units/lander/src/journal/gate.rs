@@ -8,6 +8,7 @@ use crate::{
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
+    follow,
     git::full_head,
     history, plan,
     required::Source,
@@ -451,7 +452,12 @@ impl Gate<'_> {
         };
         st.take(4, require_clear_threads(target, &originals));
         let seen = st.take(1, crate::tier::from_originals(target, &originals));
-        let settings = st.take(5, self.read_settings());
+        let settings = self.read_settings().and_then(|read| {
+            // Its line can have been set since the round began.
+            ensure!(!follow::is_followed(&read.1, target.repo), follow::REFUSED);
+            Ok(read)
+        });
+        let settings = st.take(5, settings);
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
             st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
@@ -497,8 +503,11 @@ impl Gate<'_> {
         // another line for a missing review or sign-off.
         let read = match self.unit {
             plan::CONTRACTS => {
+                // By the rules read above, at each check: they can name another
+                // designer while the gate runs.
+                let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, after, |who, seq| {
+                    contract_read::check(target, &originals, after, designer, |who, seq| {
                         (self.revoked)(who, seq) || listed(who, seq)
                     })
                 });
@@ -507,7 +516,7 @@ impl Gate<'_> {
             _ => None,
         };
         if let (Some(facts), Some(read)) = (&mut facts, &read) {
-            facts.early = contract_read::early(&originals, after, read, &facts.receipts);
+            facts.early = contract_read::early(target, &originals, after, read, &facts.receipts);
         }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {

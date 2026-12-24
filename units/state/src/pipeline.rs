@@ -269,7 +269,7 @@ impl Table {
             self.first_link.entry(key).or_insert(t);
         }
     }
-    fn link(&self, key: &(String, u64)) -> Option<&Task> {
+    pub fn link(&self, key: &(String, u64)) -> Option<&Task> {
         self.links.get(key).or_else(|| self.first_link.get(key))
     }
     pub fn closed(&self, key: &(String, u64)) -> bool {

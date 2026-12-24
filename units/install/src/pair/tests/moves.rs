@@ -1,0 +1,575 @@
+//! A move to the pair and back, cut off after each thing that it does (hgl-ai#4069). It is
+//! asked each time: what runs now, what does a boot start, and who can end the move.
+use super::*;
+use crate::managed::{CUT, cut};
+use hgl_ai_kit::testing::hub_process::OwnedDir;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+};
+
+const OLD: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a.20261218-161000-2b3c4d";
+const NEW: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b.20261219-161000-2b3c4d";
+
+/// A hub's host with one unit staged and its protected directory. Its systemd and its helper
+/// do what they are told until the run is cut off.
+struct Played {
+    dir: OwnedDir,
+    name: &'static str,
+    apps: Vec<&'static str>,
+    state: RefCell<BTreeMap<String, &'static str>>,
+    /// They do not get ready, and systemd starts them again and again.
+    bad: RefCell<BTreeSet<String>>,
+    /// They get ready and end.
+    ends: RefCell<BTreeSet<String>>,
+    /// What the helper's `status` begins with.
+    journal: RefCell<String>,
+    /// Since when the agent runs.
+    since: Cell<&'static str>,
+}
+
+impl Io for Played {
+    fn control(&self, args: &[&str], _: Option<Duration>) -> Result<String> {
+        cut()?;
+        let words: Vec<_> = args.iter().filter(|a| !a.starts_with("--")).collect();
+        let service = args.last().unwrap().to_string();
+        match *words[0] {
+            "show" if args.contains(&"ExecMainStartTimestamp") => {
+                return Ok(self.since.get().into());
+            }
+            "show" => return Ok(self.is(&service).into()),
+            "enable" => {
+                if !enabled(&self.home(), &service) {
+                    symlink(self.units().join(&service), self.wants().join(&service))?;
+                }
+                if args.contains(&"--now") {
+                    self.start(&service)?;
+                }
+            }
+            "disable" => {
+                if enabled(&self.home(), &service) {
+                    fs::remove_file(self.wants().join(&service))?;
+                }
+                if args.contains(&"--now") {
+                    self.state.borrow_mut().remove(&service);
+                }
+            }
+            // systemd has them all, and goes on by itself.
+            "start" if args.contains(&"--no-block") => {
+                for service in &words[1..] {
+                    let _ = self.start(service);
+                }
+            }
+            "start" => self.start(&service)?,
+            "stop" => drop(self.state.borrow_mut().remove(&service)),
+            "kill" | "reset-failed" | "daemon-reload" => (),
+            _ => panic!("{args:?}"),
+        }
+        Ok(String::new())
+    }
+
+    fn helper(&self, unit: &Unit, verb: &str) -> Result<String> {
+        cut()?;
+        let journal = self.journal.borrow().clone();
+        let stage = |name| fs::read(unit.dir.join("stage").join(name)).unwrap();
+        let slots = self.apps.iter().flat_map(|app| SLOTS.map(|s| slot(app, s)));
+        Ok(match verb {
+            "status" => {
+                let whole = !journal.starts_with("installed") || unit.program.exists();
+                ensure!(whole, "digest mismatch");
+                format!("{journal}\nprevious none\n")
+            }
+            "selection" => "a\n".into(),
+            "verify" => {
+                ensure!(journal.starts_with("installed"), "incomplete");
+                "ready to roll\n".into()
+            }
+            "check" => {
+                let commit = String::from_utf8(stage("commit")).unwrap();
+                let now = journal.strip_prefix("installed ").context("incomplete")?;
+                let sum = digest(&stage("program"));
+                format!("{sum}\nchecked {} over {now}\n", commit.trim())
+            }
+            // As hgl-ai#4267 has it: for a moment there is no program.
+            "install" | "install-idle" => {
+                for service in slots.filter(|_| verb == "install-idle") {
+                    let used = enabled(&self.home(), &service) || self.is(&service) != "inactive";
+                    ensure!(!used, "{service} is in use");
+                }
+                *self.journal.borrow_mut() = format!("install {NEW} over {OLD}");
+                cut()?;
+                if verb == "install-idle" {
+                    fs::remove_file(&unit.program)?;
+                    cut()?;
+                }
+                put(unit.program.clone(), &String::from_utf8(stage("program"))?);
+                cut()?;
+                *self.journal.borrow_mut() = format!("installed {NEW}");
+                String::new()
+            }
+            // At `installed` it would take a good version away, and a slot that runs would go
+            // on with another one.
+            "rollback" => {
+                assert!(journal.starts_with("install "), "{journal}");
+                for service in slots {
+                    assert_eq!(self.is(&service), "inactive", "{service}");
+                }
+                put(unit.program.clone(), "one");
+                cut()?;
+                *self.journal.borrow_mut() = format!("installed {OLD}");
+                String::new()
+            }
+            _ => panic!("{verb}"),
+        })
+    }
+}
+
+/// The files below a directory: their mode and bytes, or where a link goes.
+type Files = Vec<(PathBuf, u32, Vec<u8>, Option<PathBuf>)>;
+
+fn files(dir: &Path, found: &mut Files) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let of = path.symlink_metadata().unwrap();
+        if of.is_dir() {
+            files(&path, found);
+        } else if let Ok(to) = fs::read_link(&path) {
+            found.push((path, 0, vec![], Some(to)));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.push((path, of.permissions().mode(), bytes, None));
+        }
+    }
+}
+
+fn put(path: PathBuf, text: &str) {
+    fs::write(&path, text).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+impl Played {
+    /// The single service runs the program that root installed.
+    fn new(name: &'static str) -> Self {
+        let new = Self {
+            dir: OwnedDir::new("move").unwrap(),
+            name,
+            apps: match name {
+                ALONE => vec![ALONE, AGENT],
+                _ => vec![name],
+            },
+            state: Default::default(),
+            bad: Default::default(),
+            ends: Default::default(),
+            journal: RefCell::new(format!("installed {OLD}")),
+            since: Cell::new("Fri 2100-01-01 00:00:00.000000 UTC"),
+        };
+        let (base, dir) = (new.base(), new.root().join(name));
+        for dir in [
+            new.wants(),
+            base.join("bin"),
+            base.join("logins"),
+            base.join("bridge"),
+            base.join("nats"),
+            base.join("services"),
+            dir.join("bin"),
+            dir.join("stage"),
+        ] {
+            let mut make = fs::DirBuilder::new();
+            make.recursive(true).mode(0o700).create(dir).unwrap();
+        }
+        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
+        put(base.join("nats/nats.conf"), conf);
+        new.agent("");
+        put(new.protected(), "one");
+        let user = crate::client::identity("id", "-un").unwrap();
+        let profile = format!(
+            "deploy_user {user}\nbinary {}\nstage {}\n",
+            new.protected().display(),
+            dir.join("stage").display()
+        );
+        put(dir.join("profile"), &profile);
+
+        let mut settings = crate::client::Settings::bootstrap("one", &user, "nats://x:1");
+        for app in &new.apps {
+            put(
+                new.units().join(single(app)),
+                &crate::plan::application(app),
+            );
+            settings.program.insert(app.to_string(), String::new());
+        }
+        new.open().save(&settings).unwrap();
+        new.stage("one");
+        for app in &new.apps {
+            new.control(&["enable", "--now", &single(app)], None)
+                .unwrap();
+        }
+        new
+    }
+    /// Everything on the disk as it was. The rest is for the caller.
+    fn restore(&self, saved: &Files) {
+        let mut now = vec![];
+        files(&self.top(), &mut now);
+        for (path, ..) in now.iter().filter(|file| !saved.contains(file)) {
+            fs::remove_file(path).unwrap();
+        }
+        for file in saved.iter().filter(|file| !now.contains(file)) {
+            let (path, mode, bytes, link) = file;
+            if let Some(to) = link {
+                symlink(to, path).unwrap();
+                continue;
+            }
+            fs::write(path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+    }
+    /// The agent's settings.
+    fn agent(&self, more: &str) {
+        let lock = self.lock();
+        let text = format!("[deploy.agent]\nlock={lock:?}\n{more}");
+        put(self.base().join(format!("services/{AGENT}.toml")), &text);
+    }
+    fn stage(&self, program: &str) {
+        let path = self.dir.path().join("staged");
+        put(path.clone(), program);
+        let sha = digest(program.as_bytes());
+        self.open().adopt_program(&self.apps, &path, &sha).unwrap();
+    }
+    fn top(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+    fn lock(&self) -> PathBuf {
+        self.top().join("agent.lock")
+    }
+    fn home(&self) -> PathBuf {
+        self.top().join("svc")
+    }
+    fn base(&self) -> PathBuf {
+        self.home().join(".local/share/hgl-v3")
+    }
+    fn root(&self) -> PathBuf {
+        self.top().join("units")
+    }
+    fn protected(&self) -> PathBuf {
+        self.root().join(self.name).join("bin").join(self.name)
+    }
+    fn units(&self) -> PathBuf {
+        unit_dir(&self.home())
+    }
+    fn wants(&self) -> PathBuf {
+        self.units().join("default.target.wants")
+    }
+    fn open(&self) -> Host {
+        Host::open_at(self.home(), false).unwrap()
+    }
+    fn is(&self, service: &str) -> &'static str {
+        self.state.borrow().get(service).unwrap_or(&"inactive")
+    }
+    fn side(&self, app: &str, side: Side) -> String {
+        match side {
+            Side::Single => single(app),
+            Side::Slot => slot(app, "a"),
+        }
+    }
+    fn start(&self, service: &str) -> Result<()> {
+        if self.is(service) == "active" {
+            return Ok(());
+        }
+        // The two sides are in `Conflicts=`.
+        for app in &self.apps {
+            for (this, other) in [(Side::Single, Side::Slot), (Side::Slot, Side::Single)] {
+                if self.side(app, this) == service {
+                    self.state.borrow_mut().remove(&self.side(app, other));
+                }
+            }
+        }
+        let bad = self.bad.borrow().contains(service);
+        if !self.ends.borrow().contains(service) {
+            let state = if bad { "activating" } else { "active" };
+            self.state.borrow_mut().insert(service.into(), state);
+        }
+        ensure!(!bad, "failed");
+        Ok(())
+    }
+    /// Of two enabled sides systemd starts the one that names the other in `Conflicts=`.
+    fn boot(&self) {
+        self.state.borrow_mut().clear();
+        for app in &self.apps {
+            for side in [Side::Single, Side::Slot] {
+                let service = self.side(app, side);
+                if enabled(&self.home(), &service) {
+                    let _ = self.start(&service);
+                }
+            }
+        }
+    }
+    fn go(&self, to: Side, release: Option<&str>) -> Result<()> {
+        match to {
+            Side::Slot => switch(&self.root(), &self.open(), self.name, release, self),
+            Side::Single => crate::pair::back(&self.root(), &mut self.open(), self.name, self),
+        }
+    }
+    /// The side of each app that runs. A boot starts that one too.
+    fn runs(&self) -> Vec<Side> {
+        let side = |app: &&str| {
+            let is = |side: &Side| self.is(&self.side(app, *side)) == "active";
+            let on = |side: &Side| enabled(&self.home(), &self.side(app, *side));
+            let run: Vec<_> = Side::BOTH.into_iter().filter(is).collect();
+            assert_eq!(
+                run,
+                Vec::from_iter(Side::BOTH.into_iter().find(on)),
+                "{app}"
+            );
+            run[0]
+        };
+        self.apps.iter().map(side).collect()
+    }
+    /// The move is over: every app is on this side, and the other one is not even enabled.
+    fn all(&self, side: Side) -> bool {
+        let left = |app: &&str| enabled(&self.home(), &self.side(app, side.other()));
+        self.runs().iter().all(|s| *s == side) && !self.apps.iter().any(left)
+    }
+    /// The program of what runs.
+    fn program(&self) -> Vec<String> {
+        let path = |(app, side): (&&str, Side)| match side {
+            Side::Single => self.base().join("services/bin").join(app),
+            Side::Slot => self.protected(),
+        };
+        let paths = self.apps.iter().zip(self.runs()).map(path);
+        paths.map(|p| fs::read_to_string(p).unwrap()).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    Slot,
+    Single,
+}
+impl Side {
+    /// As a boot prefers them.
+    const BOTH: [Side; 2] = [Side::Slot, Side::Single];
+    fn other(self) -> Side {
+        match self {
+            Side::Slot => Side::Single,
+            Side::Single => Side::Slot,
+        }
+    }
+}
+
+/// Whether the side to which the move goes gets ready.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum New {
+    Works,
+    /// Until the run is cut off.
+    Fails,
+    Never,
+}
+
+/// Each write, removal and call is once the last one of the run.
+fn cut_off(name: &'static str, to: Side, newer: bool) {
+    let from = to.other();
+    let release = newer.then_some(NEW).filter(|_| to == Side::Slot);
+    let host = Played::new(name);
+    if to == Side::Single {
+        host.go(Side::Slot, None).unwrap();
+        if newer {
+            put(host.protected(), "two");
+            *host.journal.borrow_mut() = format!("installed {NEW}");
+        }
+    } else if newer {
+        host.stage("two");
+    }
+    let mut saved = vec![];
+    files(&host.top(), &mut saved);
+    let (state, journal) = (host.state.borrow().clone(), host.journal.borrow().clone());
+    let begin = || {
+        host.restore(&saved);
+        *host.state.borrow_mut() = state.clone();
+        *host.journal.borrow_mut() = journal.clone();
+        host.bad.borrow_mut().clear();
+    };
+    let program = if newer { "two" } else { "one" };
+    let new = || host.apps.iter().map(|app| host.side(app, to)).collect();
+    for ready in [New::Works, New::Fails, New::Never] {
+        let mut cuts = 0;
+        'cuts: loop {
+            for (boots, then) in [(false, to), (true, to), (false, from), (true, from)] {
+                let at = format!(
+                    "{name} to {to:?}, newer {newer}, {ready:?}, {cuts} steps, boot {boots}, then {then:?}"
+                );
+                begin();
+                if ready == New::Never {
+                    *host.bad.borrow_mut() = new();
+                }
+                CUT.set(Some(cuts));
+                let end = host.go(to, release).map_err(|e| format!("{e:#}"));
+                CUT.set(None);
+                if !end.as_ref().is_err_and(|e| e.contains("cut off")) {
+                    assert_eq!(end.is_ok(), ready != New::Never, "{at}: {end:?}");
+                    assert!(host.all(if end.is_ok() { to } else { from }), "{at}");
+                    assert_eq!(host.program(), vec![program; host.apps.len()], "{at}");
+                    break 'cuts;
+                }
+                if boots {
+                    host.boot();
+                }
+                for app in &host.apps {
+                    let on = |side: &Side| enabled(&host.home(), &host.side(app, *side));
+                    let runs = |side: &Side| host.is(&host.side(app, *side)) == "active";
+                    assert!(Side::BOTH.iter().any(on), "{at}: a boot starts no {app}");
+                    // The one gap: the new side does not get ready, and nobody is left to see it.
+                    // The next boot has the old one.
+                    let gap = ready == New::Never && !boots && on(&from);
+                    assert!(gap || Side::BOTH.iter().any(runs), "{at}: no {app} runs");
+                }
+
+                if ready == New::Fails {
+                    *host.bad.borrow_mut() = new();
+                }
+                let release = release.filter(|_| then == to);
+                match host.go(then, release).map_err(|e| format!("{e:#}")) {
+                    Ok(()) => assert!(host.all(then), "{at}"),
+                    // Nothing was written yet, or only the last file was left.
+                    Err(e) if e.contains("is no pair here") => {
+                        assert!(then == Side::Single && host.all(then), "{at}");
+                    }
+                    // The run that was cut off had ended the move but for its last words.
+                    Err(e) if e.contains("runs as a pair already") => {
+                        assert!(release.is_some() && host.runs() == vec![to; host.apps.len()]);
+                    }
+                    Err(e) => {
+                        assert!(then == to && ready != New::Works, "{at}: {e}");
+                        assert!(host.runs().contains(&from), "{at}: {e}");
+                    }
+                }
+                assert_eq!(host.program(), vec![program; host.apps.len()], "{at}");
+                if then == Side::Single && host.all(then) {
+                    let record = fs::read_to_string(host.base().join("bridge/host.toml"));
+                    assert!(!record.unwrap().contains("next = "), "{at}");
+                }
+            }
+            cuts += 1;
+        }
+        assert!(cuts > 10, "{name} to {to:?}: {cuts}");
+    }
+}
+
+#[test]
+fn a_service_goes_to_its_pair_through_any_stop() {
+    cut_off("lander", Side::Slot, false);
+}
+#[test]
+fn a_service_goes_to_its_pair_with_a_newer_program_through_any_stop() {
+    cut_off("lander", Side::Slot, true);
+}
+#[test]
+fn a_pair_goes_back_with_its_program_through_any_stop() {
+    cut_off("lander", Side::Single, true);
+}
+#[test]
+fn deploy_goes_to_its_protected_program_through_any_stop() {
+    cut_off(ALONE, Side::Slot, false);
+}
+#[test]
+fn deploy_goes_to_a_newer_protected_program_through_any_stop() {
+    cut_off(ALONE, Side::Slot, true);
+}
+#[test]
+fn deploy_goes_back_with_its_program_through_any_stop() {
+    cut_off(ALONE, Side::Single, true);
+}
+
+#[test]
+fn a_slot_that_gets_ready_and_ends_gives_way_to_the_single_service() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        host.ends.borrow_mut().insert(slot(name, "a"));
+        let why = format!("{:#}", host.go(Side::Slot, None).unwrap_err());
+        assert!(why.starts_with("the single service runs again"), "{why}");
+        assert!(why.contains("does not run any more"), "{why}");
+        assert!(host.all(Side::Single));
+        host.ends.borrow_mut().clear();
+        host.go(Side::Slot, None).unwrap();
+        assert!(host.all(Side::Slot));
+    }
+}
+
+#[test]
+fn a_single_service_that_does_not_run_gives_way_to_the_pair() {
+    for name in ["lander", ALONE] {
+        let host = Played::new(name);
+        host.go(Side::Slot, None).unwrap();
+        let last = single(host.apps.last().unwrap());
+        for fault in [&host.bad, &host.ends] {
+            fault.borrow_mut().insert(last.clone());
+            let why = format!("{:#}", host.go(Side::Single, None).unwrap_err());
+            assert!(why.starts_with("the pair runs again"), "{why}");
+            assert!(host.all(Side::Slot));
+            fault.borrow_mut().clear();
+        }
+        host.bad.borrow_mut().extend([last, slot(name, "a")]);
+        let why = format!("{:#}", host.go(Side::Single, None).unwrap_err());
+        assert!(why.starts_with("GOING BACK FAILED TOO"), "{why}");
+        host.bad.borrow_mut().clear();
+        host.boot();
+        assert!(host.all(Side::Slot));
+    }
+}
+
+/// Deploy can have rolled it since, so the staged program is an older one.
+#[test]
+fn a_pair_that_was_stopped_starts_with_the_version_that_it_has() {
+    let host = Played::new("lander");
+    host.go(Side::Slot, None).unwrap();
+    put(host.protected(), "two");
+    *host.journal.borrow_mut() = format!("installed {NEW}");
+    host.control(&["stop", &slot("lander", "a")], None).unwrap();
+    let why = host.go(Side::Slot, Some(OLD)).unwrap_err().to_string();
+    assert!(why.contains("is a pair already"), "{why}");
+    host.go(Side::Slot, None).unwrap();
+    assert!(host.all(Side::Slot));
+    assert_eq!(host.program(), ["two"]);
+}
+
+/// The agent can still write it, or has to end it, whatever its settings say.
+#[test]
+fn deploy_does_not_move_while_its_agent_has_an_order_for_it() {
+    for to in [Side::Slot, Side::Single] {
+        let host = Played::new(ALONE);
+        if to == Side::Single {
+            host.go(Side::Slot, None).unwrap();
+        }
+        let note = host.lock().with_extension("lock.rolling");
+        put(note.clone(), NEW);
+        for units in ["", "[deploy.agent.units.deploy]\n"] {
+            host.agent(units);
+            let why = host.go(to, None).unwrap_err().to_string();
+            assert!(
+                why.contains("Leave deploy in the agent's settings"),
+                "{why}"
+            );
+            assert!(host.all(to.other()));
+        }
+        fs::remove_file(note).unwrap();
+        let why = host.go(to, None).unwrap_err().to_string();
+        assert!(why.contains("Take deploy out of its settings"), "{why}");
+        host.agent("");
+
+        // One that has not read them.
+        host.since.set("Fri 2026-12-18 06:58:31.036331 UTC");
+        let why = host.go(to, None).unwrap_err().to_string();
+        assert!(why.contains("since before its settings changed"), "{why}");
+        host.since.set("n/a");
+        assert!(host.go(to, None).is_err());
+        assert!(host.all(to.other()));
+        host.since.set("Fri 2100-01-01 00:00:00.000000 UTC");
+        host.go(to, None).unwrap();
+        assert!(host.all(to));
+    }
+    // The order is deploy's alone, and an agent that is down reads them at its start.
+    let host = Played::new("lander");
+    put(host.lock().with_extension("lock.rolling"), NEW);
+    host.since.set("");
+    host.go(Side::Slot, None).unwrap();
+    assert!(host.all(Side::Slot));
+}

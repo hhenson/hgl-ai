@@ -172,6 +172,12 @@ impl Dispatch {
             Ok(ask) => ask,
             Err(why) => return WayOutcome::Refused(why),
         };
+        if self.landing.followed(&ask.task.repo) {
+            return WayOutcome::Refused(format!(
+                "the landing settings say that {} is followed: v3 starts and lands nothing there",
+                ask.task.repo
+            ));
+        }
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {

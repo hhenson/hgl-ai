@@ -202,5 +202,41 @@ pub fn came_back<'a>(
     false
 }
 
+/// The EVT place of the push that last brought the source branch back to this
+/// head, or 0 if it never left it: as `returned` in units/coordinator/src/pull.rs.
+/// `facts` come in the order of their places.
+pub(crate) fn returned<'a>(
+    facts: impl Iterator<Item = &'a Message>,
+    (repo, pr, head): (&str, u64, &str),
+) -> u64 {
+    let (mut been, mut left, mut newest, mut back) = (false, false, 0, 0);
+    for m in facts {
+        let Some(a) = &m.env.about else { continue };
+        if m.env.sender != "forge"
+            || m.env.kind != PULLS
+            || a.repo.as_deref() != Some(repo)
+            || a.pr != Some(pr)
+        {
+            continue;
+        }
+        // A copy of an earlier push moves nothing.
+        let push = m.body["push"].as_u64();
+        if push.is_some_and(|n| n <= newest) {
+            continue;
+        }
+        newest = push.unwrap_or(newest);
+        if a.head.as_deref() == Some(head) {
+            if left && push.is_some() {
+                (left, back) = (false, m.place.seq);
+            }
+            been = true;
+        } else if a.head.is_some() || push.is_some() {
+            // A push that names no head went elsewhere too.
+            left = been;
+        }
+    }
+    back
+}
+
 #[cfg(test)]
 mod tests;

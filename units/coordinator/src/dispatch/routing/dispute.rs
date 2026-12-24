@@ -121,7 +121,8 @@ impl Row {
 
 /// The request for the answer: a delta at the same head, to the reviewer in the
 /// binding that gave the findings. No other one has read the change, so while
-/// that one cannot be used the dispute waits, and the controller is told.
+/// that one cannot be used the dispute waits. The controller is told, unless a
+/// place or an allowance is all that is short.
 pub(super) fn ask(
     row: &Row,
     c: &Candidate,
@@ -171,8 +172,9 @@ pub(super) fn ask(
             ask
         }
         Err(why) => {
-            let why = format!("{what}, and {} cannot be asked: {why}", seat.written());
-            let mut stop = Intent::escalate(c, pool.rules, why.into(), tuning.escalation_bytes);
+            let why =
+                why.told(|why| format!("{what}, and {} cannot be asked: {why}", seat.written()));
+            let mut stop = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
             stop.missing = Some(Missing {
                 rule: "dispute".into(),
                 path: String::new(),

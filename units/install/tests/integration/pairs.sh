@@ -69,14 +69,16 @@ SCRIPT
 #!/bin/sh
 [ "$1 $2" = "-n --" ] || exit 2
 shift 2
-exec /t/real/setpriv --reuid=0 --regid=0 --clear-groups -- /t/allowed "$(id -nu)" "$@"
+# Once, the way back dies in the middle of it.
+if [ "$2" = rollback ] && rm /t/home/cut 2>/dev/null; then kill -KILL "$PPID"; exit 1; fi
+exec /t/real/setpriv --reuid=0 --regid=0 --clear-groups -- /t/allowed "$(id -u)" "$@"
 SCRIPT
     cat > t/allowed <<'SCRIPT'
 #!/bin/sh
 login=$1
 shift
-grep -Fxq "$login ALL=(root) NOPASSWD: NOSETENV: $*" /etc/sudoers.d/hgl-v3-units ||
-    { echo "sudo: $login may not run $*" >&2; exit 1; }
+grep -Fxq "#$login ALL=(root) NOPASSWD: NOSETENV: $*" /etc/sudoers.d/hgl-v3-units ||
+    { echo "sudo: UID $login may not run $*" >&2; exit 1; }
 exec "$@"
 SCRIPT
     # Of runuser, without the host's PAM.
@@ -87,6 +89,23 @@ uid=$(id -u "$2")
 shift 3
 exec setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"
 SCRIPT
+    # The helper's one word for a step on the disk. After the step that `cut-at` names, a kill
+    # ends the helper and the shell that called it.
+    cat > t/mv <<'SCRIPT'
+#!/bin/sh
+/usr/bin/mv "$@" || exit
+[ -e /t/cut-at ] || exit 0
+read -r left < /t/cut-at
+left=$((left - 1))
+echo "$left" > /t/cut-at
+[ "$left" = 0 ] || exit 0
+rm /t/cut-at
+read -r stat < "/proc/$PPID/stat"
+set -- ${stat##*) }
+kill -KILL "$2" "$PPID"
+SCRIPT
+    chmod 755 t/mv
+    sed -i 's|/usr/bin/mv |/t/mv |' t/helper/common.sh t/helper/hgl-ai-deploy
     for tool in systemctl loginctl sudo runuser; do
         chmod 755 "t/$tool" t/allowed
         path=$(readlink -f "/usr/bin/$tool" || readlink -f "/usr/sbin/$tool")
@@ -249,6 +268,42 @@ bridge)
     jq -e '.[] | select(.name == "bridge service") | .level == "ok"' doctor.json
     grep -F 'slot a of its pair' doctor.json
 
+    # A move that was cut off has both sides enabled. A boot starts the slot alone, and the
+    # next run ends the move.
+    ctl enable $single
+    ctl stop $a
+    ctl start default.target
+    # `up` of that target too, in either order.
+    read -r first <&5
+    read -r then <&5
+    case "$first $then" in 'one up' | 'up one') ;; *) fail "$first and $then started" ;; esac
+    ctl start $a
+    [ "$(ctl show -P ActiveState $single)" = inactive ]
+    install pair bridge
+    runs $a
+    rests $single
+    # One request is a whole change of sides, in both directions: the other one has ended first.
+    changes() {
+        ctl reset-failed $single $a
+        ctl --no-block start "$2"
+        next one
+        ctl start "$2"
+        ended=$(ctl show -P InactiveEnterTimestampMonotonic "$1")
+        began=$(ctl show -P ExecMainStartTimestampMonotonic "$2")
+        [ "$(ctl show -P ActiveState "$1")" = inactive ] && [ "$ended" -le "$began" ] ||
+            fail "$1 ended at $ended and $2 began at $began"
+    }
+    changes $a $single
+    changes $single $a
+    # Or it has a slot that runs and is not enabled. That one runs on.
+    ctl enable $single
+    ctl disable $a
+    was=$(ctl show -P MainPID $a)
+    install pair bridge
+    runs $a
+    rests $single
+    [ "$(ctl show -P MainPID $a)" = "$was" ]
+
     # Deploy rolls it from now on, and a stage does not.
     roll two 2
     $base/bridge/hgl-ai-deploy start-b
@@ -284,6 +339,7 @@ bridge)
     install pair bridge --back
     next three
     ctl stop $single
+    ctl reset-failed $single
     stage bad replace
     ctl start $single
     next bad
@@ -295,9 +351,14 @@ bridge)
     rests $b
     # The fix is a new version, by the same way.
     ctl stop $single
+    # Else systemd refuses the sixth start in ten seconds.
+    ctl reset-failed $single
     stage two replace
     ctl start $single
-    next two
+    # `install pair` asks for the slot, then waits for it by a second request. That one starts
+    # the slot again if it has failed by then, so `bad` can have started once more.
+    while read -r ran <&5 && [ "$ran" = bad ]; do :; done
+    [ "$ran" = two ] || fail "$ran started, not two"
     install pair bridge --release "$(release 5)"
     next two
     runs $b
@@ -306,7 +367,13 @@ bridge)
 agent)
     app=deploy-agent unit=deploy
     single=hgl-v3-deploy-agent.service a=hgl-v3-deploy-agent-a.service
-    back=hgl-v3-deploy-agent-back.service marker=/t/home/agent.lock.rolling
+    marker=/t/home/agent.lock.rolling rules=/etc/sudoers.d/hgl-v3-units
+    # Ends it with an error. What systemd starts then has seen the way back at work.
+    broke() {
+        echo 1 >&6
+        next "$1"
+        ctl start $a
+    }
     stage one
     ctl enable --now $single
     next one
@@ -316,9 +383,14 @@ agent)
     runs $a
     rests $single
     [ ! -e "$units/hgl-v3-deploy-agent-b.service" ]
+    # Else each start after an error waits ten seconds, and the sixth is refused.
+    mkdir "$units/$a.d"
+    printf '[Unit]\nStartLimitIntervalSec=0\n[Service]\nRestartSec=100ms\n' > "$units/$a.d/fast.conf"
+    ctl daemon-reload
 
     # It ends for a new version by itself, and runs that one.
     echo "$(release 2)" > $marker
+    refuse "Leave deploy in the agent's settings" install pair deploy --back
     roll two 2
     echo 75 >&6
     next two
@@ -334,34 +406,91 @@ agent)
     echo 75 >&6
     next bad
     next two
-    ctl start $a $back
+    ctl start $a
     runs $a
     has two 2
 
-    # It puts back nothing else: no order, another version, or one back already.
-    ctl start $back
+    # The way back is cut off, and refused the next time. The agent starts again all the
+    # same, and its next failure ends the way back.
+    login touch home/cut
+    release 4 > $marker
+    roll bad 4
+    cp $rules rules
+    sed -i '/ rollback$/d' $rules
+    echo 75 >&6
+    next bad
+    next bad
+    next bad
+    [ ! -e home/cut ]
+    has bad 4
+    cp rules $rules
+    while read -r ran <&5 && [ "$ran" = bad ]; do :; done
+    [ "$ran" = two ]
+    ctl start $a
+    runs $a
     has two 2
-    roll three 4
-    ctl start $back
-    has three 4
+    grep -F "cannot put back $(release 4)" home/.local/state/hgl-v3/logs/deploy-agent.log
+
+    # Or it is cut off after a step on the disk, of which it has four. The agent before runs
+    # again, with nobody's help, and the helper can end what was cut off.
+    for step in 1 2 3 4; do
+        release 6 > $marker
+        roll bad 6
+        echo $step > cut-at
+        echo 75 >&6
+        next bad
+        while read -r ran <&5 && [ "$ran" = bad ]; do :; done
+        [ "$ran" = two ] && [ ! -e cut-at ] || fail "$ran runs after step $step"
+        ctl start $a
+        runs $a
+        "$base/$unit/hgl-ai-deploy" status > out
+        grep -q '^installed' out || login sudo -n -- "$base/$unit/hgl-ai-deploy" rollback
+        has two 2
+    done
+
+    # The old agent fails after the install. That says nothing of the new version.
+    release 7 > $marker
+    roll three 7
+    broke three
+    has three 7
+    login sudo -n -- "$base/$unit/hgl-ai-deploy" rollback
+    ctl restart $a
+    next two
+
+    # It puts back nothing else: one back already, another version, or no order.
+    release 4 > $marker
+    broke two
+    has two 2
+    roll three 5
+    broke three
+    has three 5
     # No whole version: an empty line, or one that was cut off.
-    for part in '' "$(release 4 | cut -c1-20)"; do
+    for part in '' "$(release 5 | cut -c1-20)"; do
         echo "$part" > $marker
-        # Else systemd refuses the sixth start in ten seconds.
-        ctl reset-failed $back
-        ctl start $back
-        has three 4
+        broke three
+        has three 5
     done
     rm $marker
-    ctl start $back
-    has three 4
+    broke three
+    has three 5
+    # Nor after an end that is no failure, with the version that the marker has.
+    release 5 > $marker
     ctl restart $a
     next three
+    has three 5
+    rm $marker
 
+    rm -r "$units/$a.d"
+    ctl daemon-reload
+    # An agent that has not read its settings can still have the unit.
+    touch home/.local/share/hgl-v3/services/deploy-agent.toml
+    refuse 'since before its settings changed' install pair deploy --back
+    ctl restart $a
+    next three
     install pair deploy --back
     next three
     runs $single
     cmp given/three home/.local/share/hgl-v3/services/bin/deploy-agent
-    [ ! -e "$units/$a" ] && [ ! -e "$units/$back" ]
+    [ ! -e "$units/$a" ]
     ;;
 esac
