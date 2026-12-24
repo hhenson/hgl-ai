@@ -149,6 +149,15 @@ impl Item {
         }
     }
 
+    /// Whether it still waits for its first attempt at `until`, unanswered. One that was tried
+    /// can be due at the same second.
+    pub(crate) fn untried(&self, until: Time) -> bool {
+        self.state == ItemState::Unsent
+            && self.said.is_none()
+            && self.failures.is_empty()
+            && self.next_at == Some(until)
+    }
+
     /// The deputy's `text` as it goes out above this item: masked, without blank lines, and
     /// cut so that the title and the link stay whole. `None` where nothing of it is left.
     pub(crate) fn above(&self, text: &str) -> Option<String> {

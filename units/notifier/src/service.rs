@@ -292,7 +292,8 @@ impl Unit for Notify {
                 let (read, not): (Vec<_>, Vec<_>) =
                     rows.into_iter().map(|r| r.event).partition(|k| reads(k));
                 let mut detail = format!(
-                    "sent at once: each release, and by the rules: {}",
+                    "sent at once, unless a row of wakes lets it wait: each release, and by \
+                     the rules: {}",
                     list(read)
                 );
                 if !not.is_empty() {
@@ -343,7 +344,15 @@ impl Unit for Notify {
         if let Err(e) = self.answered(hub, &rules, msg).await {
             return Handled::Stuck(e.to_string());
         }
-        let item = release || rows.iter().any(|r| r.matches(kind, &msg.body));
+        let urgent = rows.iter().any(|r| r.matches(kind, &msg.body));
+        let thread_only = match urgent {
+            true => self.waker.is_for_thread(&rules, msg).await,
+            false => Ok(false),
+        };
+        let item = match thread_only {
+            Ok(only) => release || (urgent && !only),
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
         let waits = item && wake::may_wait(&rules, msg);
         // The owner first: a wake holds nothing back, unless a row at `instead` says so.
         if item
@@ -352,13 +361,24 @@ impl Unit for Notify {
         {
             return Handled::Stuck(e.to_string());
         }
-        let taken = self.waker.take(&rules, msg, item, waits).await;
+        // An event that comes again can have its item, which may be out: it is not held anew.
+        let held = match waits {
+            true => hub.doc_get(&format!("{PREFIX}{}", msg.env.id)).await,
+            false => Ok(None),
+        };
+        let fresh = match held {
+            Ok(item) => waits && item.is_none(),
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        let taken = self.waker.take(&rules, msg, item, fresh).await;
         if waits {
             // Where the wait could not be recorded, it goes at once.
             let hold = taken.as_ref().ok().cloned().flatten();
             if let Err(e) = self.tell(hub, msg, hold).await {
                 return Handled::Stuck(e.to_string());
             }
+            // Its note can be out already, and only now is there an item to name it.
+            self.waker.stir.notify_one();
         }
         match taken {
             Ok(_) => Handled::Done,

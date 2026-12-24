@@ -59,16 +59,7 @@ pub struct WakeRow {
 }
 
 impl WakeRow {
-    /// For how long events are gathered. One that waits does so for `minutes` in all, of
-    /// which the deputy has half at least.
-    fn window(&self, gather: u64) -> Duration {
-        let gather = Duration::minutes(gather as i64);
-        match self.stage {
-            Stage::Instead => gather.min(self.wait() / 2),
-            _ => gather,
-        }
-    }
-
+    /// For how long an event waits for the deputy.
     fn wait(&self) -> Duration {
         Duration::minutes(self.minutes.min(MOST_MINUTES) as i64)
     }
@@ -162,16 +153,20 @@ pub(crate) fn may_wait(rules: &Value, msg: &Message) -> bool {
         && rows.any(|r| r.stage == Stage::Instead)
 }
 
-/// The id of the `wake` note that `msg` answers, and its text: a message of the deputy for
-/// the owner. The bridge wrote the id, and refuses one that the role wrote.
-pub(crate) fn answer<'a>(rules: &Value, msg: &'a Message) -> Option<(&'a str, &'a str)> {
+/// The id of the note that a message of the deputy answers. The bridge wrote it, and refuses
+/// one that the role wrote.
+fn answered<'a>(rules: &Value, msg: &'a Message) -> Option<&'a str> {
     let b = &msg.body;
-    let counts = msg.env.kind == QUESTION
-        && b["type"] == "message"
-        && b["thread_only"] != true
-        && is_from(msg, &deputy(rules)?);
-    counts.then_some(())?;
-    Some((b["note"].as_str()?, b["text"].as_str()?))
+    let counts =
+        msg.env.kind == QUESTION && b["type"] == "message" && is_from(msg, &deputy(rules)?);
+    b["note"].as_str().filter(|_| counts)
+}
+
+/// That id, and the message's text, where it is for the owner.
+pub(crate) fn answer<'a>(rules: &Value, msg: &'a Message) -> Option<(&'a str, &'a str)> {
+    let note = answered(rules, msg)?;
+    let text = msg.body["text"].as_str()?;
+    (msg.body["thread_only"] != true).then_some((note, text))
 }
 
 /// The event of a wake, as `note.wake.v1` has it.
@@ -210,6 +205,14 @@ struct Gathering {
     at: Time,
     #[serde(with = "compact")]
     until: Time,
+    /// When its note goes, where that is before `until`: the deputy has half of the wait at
+    /// least. What comes after it is of the same wake.
+    #[serde(
+        default,
+        with = "compact::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    due: Option<Time>,
     /// The id of its note, fixed before it is sent: sent again, it is the same note.
     note: String,
     post: Post,
@@ -225,6 +228,12 @@ struct Gathering {
     hold: Option<Time>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<String>,
+}
+
+impl Gathering {
+    fn due(&self) -> Time {
+        self.due.map_or(self.until, |due| due.min(self.until))
+    }
 }
 
 /// What a row did on one day (UTC). A row at another stage is another row.
@@ -250,6 +259,16 @@ struct Record {
     /// The events last taken: one that comes again is not counted again.
     #[serde(default)]
     seen: Vec<String>,
+    /// The last notes of rows at `instead`: an answer to one is no news of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asked: Vec<String>,
+}
+
+/// Add `id` as the latest of those kept.
+fn keep_id(ids: &mut Vec<String>, id: &str) {
+    ids.push(id.to_owned());
+    let over = ids.len().saturating_sub(KEPT);
+    ids.drain(..over);
 }
 
 fn bytes(v: &impl Serialize) -> usize {
@@ -318,13 +337,18 @@ impl Record {
         if self.seen.contains(&event.woke.id) {
             return false;
         }
-        self.seen.push(event.woke.id.clone());
-        let over = self.seen.len().saturating_sub(KEPT);
-        self.seen.drain(..over);
-        // The events come in their order, so nothing more joins one whose time is over.
+        keep_id(&mut self.seen, &event.woke.id);
+        for g in &mut self.open {
+            if g.hold.is_some_and(|hold| hold <= event.at) {
+                g.held.clear();
+            }
+        }
+        // The events come in their order, so nothing more joins one whose time is over. An
+        // item that has not come by the time that items are kept does not come.
         self.open.retain(|g| {
-            let ended = matches!(g.post, Post::None | Post::Sent) && g.items.is_empty();
-            !ended || event.at < g.hold.map_or(g.until, |hold| hold.max(g.until))
+            let ended = g.items.is_empty() || g.at < event.at - keep;
+            let ended = ended && matches!(g.post, Post::None | Post::Sent);
+            !ended || event.at < g.until || !g.held.is_empty()
         });
         let oldest = day(event.at - keep);
         self.days.retain(|day, _| *day >= oldest);
@@ -373,6 +397,7 @@ impl Record {
             // In whole seconds, as the item and the note have it.
             let hold =
                 (waits && r.stage == Stage::Instead).then(|| event.at.trunc_subsecs(0) + r.wait());
+            let half = hold.map(|_| event.at + r.wait() / 2);
             let held = match hold {
                 Some(_) if event.waits => items.clone(),
                 _ => Vec::new(),
@@ -385,7 +410,8 @@ impl Record {
                     first: event.woke.clone(),
                     more: 0,
                     at: event.at,
-                    until: event.at + r.window(wakes.gather),
+                    until: event.at + Duration::minutes(wakes.gather as i64),
+                    due: half,
                     note: new_id(),
                     post: if waits { Post::Waits } else { Post::None },
                     items,
@@ -400,7 +426,7 @@ impl Record {
                 // of this one, so the note begins with it.
                 g.first = event.woke.clone();
                 (g.more, g.note, g.post, g.items) = (0, new_id(), Post::Waits, items);
-                (g.hold, g.held) = (hold, held);
+                (g.due, g.hold, g.held) = (half, hold, held);
             } else if g.post != Post::None && !told {
                 told = true;
                 // One that comes after the note is fixed is not in its number, and does not
@@ -433,7 +459,8 @@ impl Record {
     /// way first: the texts that no note needs any more, then whole gatherings, those whose
     /// note still waits last and the latest of them first. A later event of one that is gone
     /// counts as a new wake. Then the rows of a day are counted together, the oldest day
-    /// first. Only where that is not enough do the oldest days go.
+    /// first, and where that is not enough the oldest days go. Only then do those go whose
+    /// note is out and whose items wait for its answer.
     fn fit(&mut self, most: usize) {
         if bytes(self) <= most {
             return;
@@ -445,37 +472,8 @@ impl Record {
             }
         }
         let mut size = bytes(self);
-        // One that is being sent stays: its note is still to be counted.
-        let mut order: Vec<usize> = (0..self.open.len())
-            .filter(|i| self.open[*i].post != Post::Sending)
-            .collect();
-        order.sort_by_key(|i| {
-            let g = &self.open[*i];
-            let at = g.at.timestamp();
-            match g.post {
-                Post::None => (0, at),
-                Post::Sent if g.items.is_empty() => (1, at),
-                Post::Sent => (2, at),
-                Post::Waits | Post::Sending => (3, -at),
-            }
-        });
-        let mut gone = BTreeSet::new();
-        let mut notes = 0;
-        for i in order {
-            if size <= most {
-                break;
-            }
-            // With its comma, which the last one left does not have.
-            let comma = usize::from(self.open.len() - gone.len() > 1);
-            size -= bytes(&self.open[i]) + comma;
-            notes += usize::from(self.open[i].post == Post::Waits);
-            gone.insert(i);
-        }
-        let mut i = 0;
-        self.open.retain(|_| {
-            i += 1;
-            !gone.contains(&(i - 1))
-        });
+        let asked = |g: &Gathering| g.post == Post::Sent && !g.held.is_empty();
+        let (gone, notes) = self.end_early(&mut size, most, |g| !asked(g));
         let mut merged = 0;
         for rows in self.days.values_mut() {
             if size <= most {
@@ -493,14 +491,57 @@ impl Record {
             size -= bytes(&day) + bytes(&rows) + 2;
             days += 1;
         }
-        if !gone.is_empty() || merged > 0 || days > 0 {
+        let (unanswered, _) = self.end_early(&mut size, most, asked);
+        let gone = gone + unanswered;
+        if gone > 0 || merged > 0 || days > 0 {
             tracing::warn!(
-                "{RECORD} is full: {} gatherings end early, {notes} of them without their \
-                 note; the rows of {merged} days are counted together, and {days} of the \
-                 oldest days are dropped",
-                gone.len()
+                "{RECORD} is full: {gone} gatherings end early, {notes} of them without their \
+                 note and {unanswered} before the answer; the rows of {merged} days are \
+                 counted together, and {days} of the oldest days are dropped"
             );
         }
+    }
+
+    /// Drop gatherings that `may` go until the record's `size` is `most`: how many went, and
+    /// how many of them had a note to send.
+    fn end_early(
+        &mut self,
+        size: &mut usize,
+        most: usize,
+        may: impl Fn(&Gathering) -> bool,
+    ) -> (usize, usize) {
+        // One that is being sent stays: its note is still to be counted.
+        let mut order: Vec<usize> = (0..self.open.len())
+            .filter(|i| self.open[*i].post != Post::Sending && may(&self.open[*i]))
+            .collect();
+        order.sort_by_key(|i| {
+            let g = &self.open[*i];
+            let at = g.at.timestamp();
+            match g.post {
+                Post::None => (0, at),
+                Post::Sent if g.items.is_empty() => (1, at),
+                Post::Sent => (2, at),
+                Post::Waits | Post::Sending => (3, -at),
+            }
+        });
+        let mut gone = BTreeSet::new();
+        let mut notes = 0;
+        for i in order {
+            if *size <= most {
+                break;
+            }
+            // With its comma, which the last one left does not have.
+            let comma = usize::from(self.open.len() - gone.len() > 1);
+            *size -= bytes(&self.open[i]) + comma;
+            notes += usize::from(self.open[i].post == Post::Waits);
+            gone.insert(i);
+        }
+        let mut i = 0;
+        self.open.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
+        (gone.len(), notes)
     }
 }
 
@@ -556,12 +597,13 @@ pub(crate) async fn holds(hub: &dyn Hub) -> hub::Result<BTreeMap<String, Hold>> 
         .collect())
 }
 
-/// Change the record, unless `change` says that there is nothing to write.
-async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> hub::Result<()> {
+/// Change the record, unless `change` says that there is nothing to write. This gives the
+/// record as the hub then has it: a full one can have lost what `change` put there.
+async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> hub::Result<Record> {
     loop {
         let (mut record, at) = load(hub).await?;
         if !change(&mut record) {
-            return Ok(());
+            return Ok(record);
         }
         record.fit(MOST_BYTES);
         let value = to_value(&record).expect("a record is JSON");
@@ -570,7 +612,7 @@ async fn change(hub: &dyn Hub, mut change: impl FnMut(&mut Record) -> bool) -> h
             None => hub.doc_create(RECORD, value).await,
         };
         match written {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(record),
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -630,22 +672,39 @@ impl Waker {
             item,
             waits,
         };
-        let mut hold = None;
         let keep = Duration::days(settings.tuning.keep_days.into());
         let taken = change(self.hub.as_ref(), |record| {
-            let new = record.take(&event, &rows, &wakes, keep);
-            hold = record.hold(&event.woke.id);
-            new
+            record.take(&event, &rows, &wakes, keep)
         });
         match taken.await {
-            Ok(()) => {
+            Ok(record) => {
                 self.stir.notify_one();
-                Ok(hold)
+                Ok(record.hold(&event.woke.id))
             }
             // Its own record is broken: that is not to stop what goes to the owner.
             Err(HubError::Invalid(why)) => {
                 tracing::error!("{why}");
                 Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `msg` is for its thread alone, whatever row of `urgent` names it: it says so,
+    /// or it answers a wake of a row at `instead`. Such an answer goes out above its event
+    /// or not at all.
+    pub(crate) async fn is_for_thread(&self, rules: &Value, msg: &Message) -> hub::Result<bool> {
+        if msg.env.kind == QUESTION && msg.body["thread_only"] == true {
+            return Ok(true);
+        }
+        let Some(note) = answered(rules, msg) else {
+            return Ok(false);
+        };
+        match load(self.hub.as_ref()).await {
+            Ok((record, _)) => Ok(record.asked.iter().any(|id| id == note)),
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("{why}");
+                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -687,7 +746,7 @@ impl Waker {
         let (record, _) = load(hub).await?;
         let now = hub.clock().now();
         for g in &record.open {
-            if g.post == Post::Sending || (g.post == Post::Waits && g.until <= now) {
+            if g.post == Post::Sending || (g.post == Post::Waits && g.due() <= now) {
                 self.send(&g.note).await?;
             }
         }
@@ -695,22 +754,28 @@ impl Waker {
         let (record, _) = load(hub).await?;
         for g in &record.open {
             if g.post == Post::Sent && !g.items.is_empty() {
+                let mut named = Vec::new();
                 for id in &g.items {
-                    mark(hub, id, &g.note).await?;
+                    if mark(hub, id, &g.note).await? {
+                        named.push(id);
+                    }
+                }
+                if named.is_empty() {
+                    continue;
                 }
                 change(hub, |record| {
                     let mut open = record.open.iter_mut();
                     let Some(o) = open.find(|o| o.note == g.note) else {
                         return false;
                     };
-                    o.items.retain(|id| !g.items.contains(id));
+                    o.items.retain(|id| !named.contains(&id));
                     true
                 })
                 .await?;
             }
         }
         let waits = record.open.iter().filter(|g| g.post == Post::Waits);
-        Ok(waits.map(|g| g.until).min())
+        Ok(waits.map(Gathering::due).min())
     }
 
     /// Fix what the note `id` says, send it, and record that.
@@ -726,6 +791,10 @@ impl Waker {
             let first = g.post == Post::Waits;
             g.post = Post::Sending;
             fixed = Some(g.clone());
+            // Before it is out, so that no answer comes first.
+            if first && g.hold.is_some() {
+                keep_id(&mut record.asked, id);
+            }
             first
         })
         .await?;
@@ -738,7 +807,10 @@ impl Waker {
             Some(name) => {
                 // `beside` where nothing waits, or no longer: no event is held back.
                 let now = hub.clock().now();
-                let until = g.hold.filter(|t| !g.held.is_empty() && *t > now);
+                let until = match g.hold.filter(|t| *t > now) {
+                    Some(t) if any_waits(hub, &g.held, t).await? => Some(t),
+                    _ => None,
+                };
                 let mut body = match until {
                     Some(t) => json!({ "event": g.first, "stage": Stage::Instead,
                         "until": utc_stamp(t) }),
@@ -774,6 +846,7 @@ impl Waker {
             true
         })
         .await
+        .map(drop)
     }
 
     /// The rows, with what each did today and in the last seven days.
@@ -849,23 +922,38 @@ impl Waker {
     }
 }
 
+/// Whether an item of these events still waits until `until`. One that is not written yet
+/// does. One can have gone out all the same, where the hub's word on the wait was lost.
+async fn any_waits(hub: &dyn Hub, events: &[String], until: Time) -> hub::Result<bool> {
+    for id in events {
+        let Some(doc) = hub.doc_get(&format!("{PREFIX}{id}")).await? else {
+            return Ok(true);
+        };
+        if serde_json::from_value::<Item>(doc.value).is_ok_and(|item| item.untried(until)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Write the note's id into the item of an event, which the sender may write meanwhile.
-async fn mark(hub: &dyn Hub, id: &str, note: &str) -> hub::Result<()> {
+/// False: the item is not written yet.
+async fn mark(hub: &dyn Hub, id: &str, note: &str) -> hub::Result<bool> {
     let name = format!("{PREFIX}{id}");
     loop {
         let Some(doc) = hub.doc_get(&name).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
-            return Ok(());
+            return Ok(true);
         };
         if item.wake.as_deref() == Some(note) {
-            return Ok(());
+            return Ok(true);
         }
         item.wake = Some(note.to_owned());
         let value = to_value(&item).expect("an item is JSON");
         match hub.doc_update(&name, value, doc.revision).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e),
         }
@@ -1052,6 +1140,45 @@ mod tests {
         record.fit(most);
         assert_eq!(record.open, [waits]);
         assert_eq!(bytes(&record), most);
+    }
+
+    /// Those at `instead` whose note is out go last of all: the deputy's answer is matched by
+    /// them after a restart. An event whose gathering did not fit does not wait.
+    #[test]
+    fn a_full_record_keeps_what_waits_for_an_answer() {
+        let rules = json!({ "deputy": {}, "wakes": { "gather_minutes": 1440, "rows": [
+            { "event": "evt.a.b", "stage": "instead", "minutes": 1440, "per_day": 1000 }] } });
+        let wakes = Wakes::of(&rules).unwrap();
+        let rows: Vec<_> = wakes.rows.iter().collect();
+        let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let mut record = Record::default();
+        for n in 0..40_i64 {
+            let event = Event {
+                subject: format!("s-{n}"),
+                woke: Woke {
+                    kind: "evt.a.b".into(),
+                    id: format!("e-{n}"),
+                    title: "t".repeat(1000),
+                    link: "l".into(),
+                },
+                at: start + Duration::minutes(n),
+                item: true,
+                waits: true,
+            };
+            assert!(record.take(&event, &rows, &wakes, Duration::days(15)));
+        }
+        for g in &mut record.open[..20] {
+            g.post = Post::Sent;
+            g.items.clear();
+        }
+        record.fit(20_000);
+        assert!(bytes(&record) <= 20_000);
+        assert!((0..20).all(|n| record.hold(&format!("e-{n}")).is_some()));
+        assert_eq!(record.hold("e-39"), None);
+        record.fit(5000);
+        assert!(bytes(&record) <= 5000);
+        assert_eq!(record.hold("e-0"), None);
+        assert!(record.hold("e-19").is_some());
     }
 
     /// More rows in one day than fit: their counts are kept as one, and the notes sent

@@ -46,9 +46,16 @@ impl Fleet {
         assert_eq!(handled(up, id).await, Handled::Done);
     }
 
-    /// Nothing has gone to a channel, also once the sender has looked again.
+    /// Nothing else is due: the next that a channel gets are two new events. The sender takes
+    /// an item that is due before the first of them, or, where it was tried, the second.
     async fn quiet(&mut self) {
-        self.check("delivery").await;
+        for _ in 0..2 {
+            let id = format!("probe-{}", self.bus.stored().len());
+            self.decision(&id, "escalate", &id).await;
+            let sent = self.attempts.recv().await.unwrap();
+            assert_eq!(sent.title, format!("demo#12 needs a decision: {id}"));
+            self.settled(&id, "sent", "").await;
+        }
         assert!(self.attempts.try_recv().is_err());
     }
 }
@@ -149,7 +156,8 @@ async fn a_p1_never_waits() {
     let kind = "evt.roles.question";
     let row = json!({ "event": kind, "stage": "instead", "minutes": 10, "per_day": 10 });
     let mut fleet = Fleet::waking(json!([row]), 0).await;
-    fleet.rule("urgent", json!([{ "event": kind }])).await;
+    let urgent = json!([{ "event": kind }, { "event": "evt.coordinator.decision" }]);
+    fleet.rule("urgent", urgent).await;
     let mut up = fleet.start().await;
     let p1 = ask("p1", "Now");
     fleet.question("ask-1", "q-00000001", p1).await;
@@ -273,6 +281,11 @@ async fn an_event_whose_wait_is_not_recorded_goes_at_once() {
     fleet.settled("e1", "sent", "").await;
     fleet.after(30);
     assert_eq!(fleet.counted("20261218", 0).await, [1, 1, 0]);
+    // The deputy is not told that the owner waits.
+    fleet.after(270);
+    let notes = fleet.noted(1).await;
+    assert_eq!(notes[0].body["stage"], "beside");
+    assert_eq!(notes[0].body.get("until"), None);
     fleet.after(600);
     fleet.quiet().await;
 }
@@ -293,7 +306,8 @@ async fn past_the_limit_of_a_day_an_event_does_not_wait() {
     assert_eq!(fleet.item("e1").await.unwrap()["state"], "unsent");
 }
 
-/// The events are gathered for less than the rules say, so that the deputy has time.
+/// The note goes before the events are all gathered, so that the deputy has time. One that
+/// comes after it is of the same wake, and does not wait.
 #[tokio::test]
 async fn the_deputy_has_half_of_a_short_wait() {
     let row = json!({ "event": BACK, "stage": "instead", "minutes": 2, "per_day": 10 });
@@ -305,6 +319,113 @@ async fn the_deputy_has_half_of_a_short_wait() {
     let notes = fleet.noted(1).await;
     assert_eq!(notes[0].body["until"], "20261218T000200Z");
     fleet.quiet().await;
-    fleet.after(60);
+    fleet.after(30);
+    fleet.rolled_back("e2", "bridge").await;
+    assert_eq!(fleet.attempts.recv().await.unwrap().title, TITLE);
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    let named = |v: &Value| v["wake"] == notes[0].env.id && v["state"] == "sent";
+    fleet.once("doc.notifier.item.e2", named).await;
+    fleet.quiet().await;
+    fleet.after(30);
     assert_eq!(fleet.attempts.recv().await.unwrap().said, None);
+    fleet.settled("e1", "sent", "").await;
+    fleet.after(180);
+    fleet.quiet().await;
+    assert_eq!(fleet.counted("20261218", 1).await, [1, 2, 1]);
+    assert_eq!(notes_of(&fleet.bus).len(), 1);
+}
+
+/// A row makes each word to the owner urgent. What is for the thread alone and an answer to
+/// a wake are still no news of their own, however late. An answer to the owner is.
+#[tokio::test]
+async fn what_the_deputy_says_of_a_wake_is_never_sent_alone() {
+    let mut fleet = Fleet::holding().await;
+    let urgent = json!([{ "event": BACK }, { "event": "evt.roles.question" },
+        { "event": "evt.coordinator.decision" }]);
+    fleet.rule("urgent", urgent).await;
+    let mut up = fleet.start().await;
+    let note = fleet.held(&mut up).await;
+    for (id, note) in [("m-1", note.as_str()), ("m-2", "another-note")] {
+        let mut body = message(note);
+        body["thread_only"] = json!(true);
+        fleet.says(&mut up, "deputy", id, body).await;
+    }
+    fleet.quiet().await;
+    fleet.says(&mut up, "deputy", "m-3", message(&note)).await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!((sent.title.as_str(), sent.said.is_some()), (TITLE, true));
+    fleet.settled("e1", "sent", "").await;
+    fleet.says(&mut up, "deputy", "m-4", message(&note)).await;
+    // Another wake ends the record of the first.
+    fleet.after(600);
+    fleet.rolled_back("e2", "lander").await;
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    fleet.says(&mut up, "deputy", "m-5", message(&note)).await;
+    fleet.quiet().await;
+    for id in ["m-1", "m-2", "m-3", "m-4", "m-5"] {
+        assert_eq!(fleet.item(id).await, None, "{id}");
+    }
+    let body = message("a-note-of-the-owner");
+    fleet.says(&mut up, "deputy", "m-6", body).await;
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert!(sent.title.ends_with(HARMLESS), "{}", sent.title);
+}
+
+/// The note is out before the hub takes the item: the item still names it, also where the
+/// unit stops between the two.
+#[tokio::test]
+async fn an_item_written_after_its_note_names_it() {
+    for restart in [false, true] {
+        let row = json!({ "event": BACK, "stage": "instead", "minutes": 10, "per_day": 10 });
+        let mut fleet = Fleet::waking(json!([row]), 0).await;
+        let mut up = fleet.start().await;
+        fleet.bus.cut(ITEM, 0);
+        fleet.rolled_back("e1", "bridge").await;
+        stuck(&mut up, "e1").await;
+        let notes = fleet.noted(1).await;
+        assert_eq!(notes[0].body["stage"], "instead");
+        fleet.counted("20261218", 1).await;
+        // The sender and the waker have both looked meanwhile.
+        fleet.check("delivery").await;
+        assert_eq!(fleet.item("e1").await, None);
+        if restart {
+            up.stop().await;
+            up = fleet.start().await;
+        }
+        fleet.after(30);
+        let item = fleet.once(ITEM, |v| v["wake"] == notes[0].env.id).await;
+        assert_eq!(item["next_at"], "20261218T001000Z");
+        assert_eq!(handled(&mut up, "e1").await, Handled::Done);
+        let answer = message(&notes[0].env.id);
+        fleet.says(&mut up, "deputy", "m-1", answer).await;
+        assert!(fleet.attempts.recv().await.unwrap().said.is_some());
+        assert_eq!(notes_of(&fleet.bus).len(), 1);
+    }
+}
+
+/// An answered event that no channel took is due again at the very end of its wait. After a
+/// restart it still has its answer and its time.
+#[tokio::test]
+async fn a_retry_at_the_end_of_the_wait_is_not_held_again() {
+    let mut fleet = Fleet::holding().await;
+    fleet.script.answers.lock().unwrap().push_back(Some("down"));
+    let mut up = fleet.start().await;
+    let note = fleet.held(&mut up).await;
+    fleet.after(270);
+    fleet.says(&mut up, "deputy", "m-1", message(&note)).await;
+    let first = fleet.attempts.recv().await.unwrap();
+    let item = fleet.settled("e1", "unsent", "down").await;
+    assert_eq!(item["next_at"], "20261218T001000Z");
+    up.stop().await;
+    fleet.after(10);
+    let mut up = fleet.start().await;
+    assert_eq!(fleet.check("delivery").await.0, Level::Warn);
+    let mut second = message(&note);
+    second["text"] = json!("Something else.");
+    fleet.says(&mut up, "deputy", "m-2", second).await;
+    fleet.quiet().await;
+    fleet.after(20);
+    assert_eq!(fleet.attempts.recv().await.unwrap(), first);
+    let item = fleet.settled("e1", "sent", "").await;
+    assert_eq!(item["said"]["id"], "m-1");
 }

@@ -1,8 +1,9 @@
 # Notifier
 
 First slice of hgl-ai#2400: what is urgent, and each release that is out, goes to the owner
-**at once**, by push or email, and is tried again until a channel takes it. The digest, the report and stalls follow
-("Left", below).
+**at once**, by push or email, and is tried again until a channel takes it. Only a row of `wakes`
+at the stage `instead` lets one wait, for some minutes ("An event that waits"). The digest, the
+report and stalls follow ("Left", below).
 
 - Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), `note.wake.v1`, the kit's `health`, and
   `override` with `skip` and `unskip`.
@@ -112,6 +113,7 @@ line of its message as the title.
   2. The rows of a day with one event and stage are counted together, as `(rows)=others`, the
      oldest day first. The limit of a day then counts the notes of all of them.
   3. The oldest days are dropped.
+  4. Last, gatherings end whose note is out and whose events wait for its answer.
 - `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
   shows today and seven days. A row at another stage is counted as another row. Where rows
   were counted together, health warns and shows their sum on a line of its own, a row's own
@@ -123,7 +125,8 @@ At the stage `instead`, an event that the owner gets waits for `minutes` (a day 
 when the hub took it. One that joins a wake waits until the end of that wake's first event.
 
 - **The note** says `until` when. It goes once the events are gathered, and at the latest after
-  half of `minutes`, so that the deputy has the other half.
+  half of `minutes`, so that the deputy has the other half. An event that comes after it and
+  within `gather_minutes` is of the same wake, and goes out at once.
 - **The deputy's message** goes out as soon as it is there, above the event's own title and
   link, once for each event of the wake. The push's title and the email's subject stay the
   event's own. The text is masked, without blank lines and cut to 1500 bytes, or to fewer so
@@ -134,7 +137,8 @@ when the hub took it. One that joins a wake waits until the end of that wake's f
   it goes out then by itself: without a message, with one that does not count, after a dead
   turn, and after a restart. If that time passed while the unit was down, it goes at the start.
 - **A later message is not sent,** also where the event went out and no channel has taken it
-  yet. It is in the thread.
+  yet. It is in the thread. Nor is an answer to such a wake, or a `thread_only` message, sent
+  as an event of its own where a row of `urgent` names it. The record has the last 256 notes.
 - **What never waits:** a `p1`; an event past `per_day` or without a deputy; one read after its
   wake's note went; and one whose wait cannot be recorded. Where no event of a wake waits, its
   note says `beside`.

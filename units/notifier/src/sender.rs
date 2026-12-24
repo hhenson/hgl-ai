@@ -64,7 +64,7 @@ impl Queue {
     /// Take an unsent item in, once, and wake the sender. It waits for the deputy where its
     /// first attempt is still to come at the end of `hold`.
     pub fn add(&self, item: &Item, now: Time, hold: Option<&Hold>) {
-        let hold = hold.filter(|h| item.next_at == Some(h.until));
+        let hold = hold.filter(|h| item.untried(h.until));
         self.entries().entry(item.name()).or_insert_with(|| Entry {
             seq: item.source.as_ref().and_then(|s| s.seq).unwrap_or(0),
             next_at: item.next_at.unwrap_or(now),
