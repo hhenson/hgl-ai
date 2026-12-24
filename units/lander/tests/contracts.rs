@@ -717,6 +717,64 @@ async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyh
 }
 
 #[tokio::test]
+async fn an_unreadable_dispatch_document_stays_as_it_is_and_its_bad_part_is_named()
+-> anyhow::Result<()> {
+    const NAME: &str = "doc.lander.dispatch.hgl-ai";
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    journal.enqueue(&request(), intake()).await?;
+    let queue = journal.queue().clone();
+    assert!(journal.release().await?);
+    let saved = h.doc_get(NAME).await?.unwrap();
+    let (good, mut revision) = (saved.value, saved.revision);
+
+    let mut cases = Vec::new();
+    for shape in [json!(null), json!([]), json!("text"), json!(7)] {
+        cases.push((shape, "it is not an object".to_owned()));
+    }
+    for (name, bad) in [
+        ("repo", json!("other")),
+        ("asks", json!({})),
+        ("through", json!(99)),
+        ("accepted", json!([])),
+        ("dropping", json!(7)),
+        ("attempt", json!({"state":"Landed"})),
+        ("refusal", json!(7)),
+        ("drops", json!("text")),
+        ("dropped", json!(7)),
+        ("ends", json!([])),
+        ("fences", json!([{"pr":"36"}])),
+        ("counted", json!({})),
+        ("_lease", json!(7)),
+    ] {
+        let mut value = good.clone();
+        value[name] = bad;
+        cases.push((value, format!("part `{name}`: ")));
+    }
+    for (value, part) in cases {
+        revision = h.doc_update(NAME, value.clone(), revision).await?;
+        let want = format!("{NAME} at revision {} cannot be read: {part}", revision.0);
+        for holder in ["second", "third"] {
+            let taken = Journal::acquire(h.clone(), "hgl-ai", holder, ttl).await;
+            let Err(why) = taken else {
+                panic!("taken: {want}")
+            };
+            let why = why.to_string();
+            assert!(why.starts_with(&want), "{why}");
+            let now = h.doc_get(NAME).await?.unwrap();
+            assert_eq!((now.revision, &now.value), (revision, &value));
+        }
+    }
+
+    h.doc_update(NAME, good, revision).await?;
+    let next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(next.queue(), &queue);
+    Ok(())
+}
+
+#[tokio::test]
 async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     let (hub, clock) = MemoryHub::scripted();
     let h = std::sync::Arc::new(hub.connect("lander"));

@@ -915,7 +915,7 @@ impl Work {
                     self.row["priority"] = json!(priority);
                     self.units = labelled_units(rows(&b["names"]));
                     let claimable = has("ready")
-                        && !["claimed", "blocked", "needs-owner", "pr-ready"]
+                        && !["claimed", "blocked", "needs-owner", "pr-ready", "bundled"]
                             .into_iter()
                             .any(has);
                     self.claimable = claimable

@@ -305,6 +305,7 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
     repair["owed_end"]["commits"] = json!([]);
     w.roles.answer(4, repair);
     w.roles.hold(4);
+    w.roles.pipes_reply(4);
     w.assign("owing").await;
     w.until(DOC, |d| d["turns"][2]["published"] == true).await;
     let next = w.assign("repair").await;
@@ -325,7 +326,7 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
                 .any(|t| t.body["id"] == turn)
         })
         .await;
-    assert!(w.roles.reply(4)["accepted"].is_object());
+    assert!(w.roles.replied(4).await["accepted"].is_object());
     w.end_turn(&turn).await;
     w.h.ack(&next).await;
     let done = w.turns("round-end-done");

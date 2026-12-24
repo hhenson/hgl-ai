@@ -174,8 +174,13 @@ pub async fn files(home: &Path, given: &Files) -> Result<()> {
 
 /// Whether the command that stage put into the hub's login, `staged`, is the program that the
 /// service starts. Another build is no failure: contracts only grow, so an older one still reads.
-pub fn command(sys: &dyn System, staged: &Path) -> Check {
+/// `apart` are this home's services with a login of their own: the host's service can belong to
+/// another home, and then says nothing of the command here.
+pub fn command(sys: &dyn System, apart: &[&str], staged: &Path) -> Check {
     let name = "release command";
+    if !apart.contains(&NAME) {
+        return Check::ok(name, "staged, and this home has no release service");
+    }
     let service = console::service(NAME);
     let unknown = |why: String| {
         Check::warn(
@@ -345,7 +350,21 @@ mod tests {
                 "ExecStart={{ path={program} ; argv[]={program} ; ignore_errors=no ; pid=7 }}\n"
             ))
         };
-        let row = |said: Option<String>| command(&Manager(said), &staged);
+        let row = |said: Option<String>| command(&Manager(said), &[NAME], &staged);
+        // Of a home without a release the host's manager is not asked.
+        struct Nobody;
+        impl System for Nobody {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                panic!("{}", cmd.line())
+            }
+        }
+        let alone = command(&Nobody, &["console"], &staged);
+        assert_eq!(alone.level, Level::Ok);
+        assert!(
+            alone.detail.contains("this home has no"),
+            "{}",
+            alone.line()
+        );
 
         let same = row(starts(&put("release-1", "build 1", 0o755)));
         assert_eq!(same.level, Level::Ok, "{}", same.line());
