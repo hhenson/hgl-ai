@@ -1,6 +1,7 @@
 //! The gate of the kit and of the contracts (hgl-ai#2695): each target on each
 //! platform, from real Git and the owner's rows, against played peers.
 use super::follow::{moved, recorded, told};
+use super::renew::{ask_35, second_change};
 use super::repository::{begin, set_up, with_text};
 use super::*;
 use std::collections::BTreeSet;
@@ -850,6 +851,69 @@ async fn a_busy_hub_holds_up_no_refusal() -> Result<()> {
     let refused = stated(&hub, REFUSED);
     let why = refused[0].body.to_string();
     assert!(why.contains("the change crosses units"), "{why}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// Another merge comes at each read right before the first refusal. The ask waits, and the
+/// one behind it is judged before that refusal is made.
+#[tokio::test]
+async fn merges_that_hold_up_a_refusal_hold_up_no_other_ask() -> Result<()> {
+    let rig = rig(&["units/demo/src/a", "units/next/src/a"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    let (second, _) = second_change(&fleet).await?;
+    ask_35(&fleet, &second).await?;
+    // None of them is in a head that is asked for.
+    let (ws, main) = (&fleet.rig.primary, &fleet.rig.staged.main);
+    let mut merges = Vec::new();
+    for pr in [36, 37, 38] {
+        let file = format!("units/builder/src/{pr}");
+        merges.push((pr, with_text(ws, main, &file, "3\n").await?));
+    }
+    let point = "get:doc.lander.skipped.demo";
+    let mut read = hub.gate(point);
+    let of = |m: &Message, pr: u64| m.env.about.as_ref().and_then(|a| a.pr) == Some(pr);
+    let act = async {
+        // The record, the judgement and the two before the status.
+        for _ in 0..4 {
+            read.reached().await;
+            let next = hub.gate(point);
+            read.open();
+            read = next;
+        }
+        for (pr, merge) in &merges {
+            read.reached().await;
+            assert!(stated(&hub, STATUS).iter().all(|m| m.body["pr"] != 35));
+            told(&fleet, &format!("pr-{pr}"), *pr, merge, merge).await?;
+            if *pr == 38 {
+                break;
+            }
+            let next = hub.gate(point);
+            read.open();
+            read = next;
+        }
+        read.open();
+        hub.until(|hub| stated(hub, REFUSED).iter().any(|m| of(m, 34)))
+            .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let all: Vec<_> = hub
+        .stored()
+        .iter()
+        .filter_map(|s| s.decode().ok())
+        .collect();
+    let judged = all
+        .iter()
+        .position(|m| m.env.kind == STATUS && m.body["pr"] == 35);
+    let refused = all.iter().position(|m| m.env.kind == REFUSED && of(m, 34));
+    assert!(judged.unwrap() < refused.unwrap());
     running.stop().await?;
     Ok(())
 }

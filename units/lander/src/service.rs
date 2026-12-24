@@ -1452,7 +1452,6 @@ impl Lander {
             }
             compared = Some(known.into_iter().map(str::to_owned).collect());
         }
-        // The other asks have their turn first.
         lane.unread = true;
         Ok(Some(UNREAD.into()))
     }
@@ -1546,9 +1545,10 @@ impl Lander {
             // Saving that fact wakes this loop.
             return Ok(Next::Waits);
         }
-        // The next look says why.
+        // The other asks have their turn first. The next round follows at once and says why.
         if self.unsure(lane, ask, &judged).await?.is_some() {
-            return Ok(Next::Again);
+            lane.unread = true;
+            return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
             let mut body = refused(ask, end, &why, judged.main.as_deref());
