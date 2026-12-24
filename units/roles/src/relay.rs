@@ -25,7 +25,8 @@ const FIND: &str = "req.forge.find";
 pub const WRITE: &str = "req.forge.write";
 /// What a worker may send. It reads and lists nothing.
 const WORKER: [&str; 2] = [FIND, WRITE];
-/// What every control seat may send.
+/// What every control seat may send. The architect's turn for a layer's lines may send
+/// [`WRITE`] too, as [`crate::distil::proposal`] has it.
 const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
 /// What the controller may send as well.
 const CONTROLLER: [&str; 4] = [
@@ -106,9 +107,16 @@ pub async fn pass(
     operation: &str,
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
-    if let Some(why) = refusal(job.control(), &job.role, operation, value) {
-        return Err(why);
-    }
+    let proposal;
+    let value = if job.distils() && operation == "send" && value["kind"] == WRITE {
+        proposal = crate::distil::proposal(job, value)?;
+        &proposal
+    } else {
+        if let Some(why) = refusal(job.control(), &job.role, operation, value) {
+            return Err(why);
+        }
+        value
+    };
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
     let connect = TcpStream::connect(bridge.address);
     ask(&bridge.env, connect, &bridge.token, operation, value).await

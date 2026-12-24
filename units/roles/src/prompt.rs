@@ -406,6 +406,33 @@ pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
     s
 }
 
+/// The architect's turn for a worker's lines for a context layer (hgl-ai#3433).
+pub fn distil(j: &Job, limits: &Limits) -> String {
+    let b = &j.binding;
+    let place = match j.layer.get() {
+        Some(place) => match &place.path {
+            Some(path) => format!("`{path}` in {}", place.repo),
+            None => format!("the `AGENTS.md` and the docs of {}", place.repo),
+        },
+        None => "a place that is not known".into(),
+    };
+    let mut s = format!(
+        "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nA worker's task is over, and its handoff had lines for {}, which is {place}. Decide whether the layer should change. This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        crate::distil::layer(j),
+        include_str!("../skills/distil.md")
+    );
+    s.push_str(&crate::relay::commands(&j.role, limits));
+    s.push_str("The note, with text from the worker\n");
+    let note = &j.items()[0].note;
+    let _ = writeln!(s, "{}\n{}", note["env"], note["body"]);
+    s
+}
+
 /// The designer's read of a contract change (hgl-ai#2692).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;

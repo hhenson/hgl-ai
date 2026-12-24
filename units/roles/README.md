@@ -2,7 +2,8 @@
 
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
-change, or the controller's for one escalation. The bridge supplies the binding, deliveries and task context. It publishes the returned
+change, or for a worker's lines for a context layer, or the controller's for one
+escalation. The bridge supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
@@ -107,6 +108,8 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
 | escalation | false | null | `new` or `resume` |
+
+A `note.distil` names no task, so its turn has no number and no `--prepared-v1`.
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -323,12 +326,14 @@ back unchanged. The bridge checks the role again.
 | --- | --- | --- |
 | controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
+| the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
 | a worker | no | `req.forge.find`, `req.forge.write` |
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
 commands of the row. The turns of a control seat so far are an architect's
-sign-off, a designer's contract read and a controller's escalation.
+sign-off and its turn for a layer's lines, a designer's contract read and a
+controller's escalation.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -480,7 +485,7 @@ round end runs.
 An architect's turn takes one `note.signoff.v1` from the coordinator, in the
 architect's topic of the task (#3383). The request has the control seat, its
 topic and an inbox target. The topic holds the tree, the binding and the
-session. Any other note, or another control seat's turn, is refused.
+session. Its other turn is for a layer's lines, below. Any other note is refused.
 
 The checkout, its checks and the writable session are a review's, at the
 exact head of the note. The diff is always the whole change from the merge
@@ -543,6 +548,31 @@ session, and the note. The run acts through the relay. `note send` and `ask`
 are refused: state would show the word "blocked" in place of the escalation's
 reason. Its last words are the finding, which goes out as `summary` of the
 turn's record. The turn itself returns only the run's usage.
+
+## Lines for a layer
+
+An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
+that a worker's handoff held for a context layer. The note names no task, so the
+turn has no topic, tree, round end or handoff, and its usage and record name no
+task. It runs as an escalation does, in an empty directory and the `seat`
+profile, always in a new session. The seat adaptor needs a number to keep the
+session under: it is always 1. The bridge does not have the session forgotten yet.
+
+| Layer | Its repository |
+| --- | --- |
+| project | the note's `repo` |
+| role | `context.layers.ROLE` in `doc.rules`, read through the relay before the run |
+| core | `context.core` there |
+
+Without that row, or without a bridge, the turn is `prep-failed` with the
+reason, and no model runs.
+
+The prompt has `skills/distil.md` and the note. The run proposes a change with
+`hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
+repository, without a label, and puts its origin above the text. It refuses every
+other write. `note send` and `ask` are refused. The turn changes no file: the
+change is made under the task that it opened. No session is given the text of
+the layers yet, so the prompt says that it is not at hand.
 
 ## End of a task
 

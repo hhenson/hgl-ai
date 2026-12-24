@@ -266,7 +266,9 @@ impl TurnHandler<'_> {
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;

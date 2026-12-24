@@ -1,6 +1,7 @@
 //! The controller's turn for one `note.escalate` (hgl-ai#3642): what the coordinator could
 //! not decide. It takes no tree and has no round end. Its finding is the summary of the
 //! turn's record, and what it settles goes out through the relay while it runs.
+//! [`turn`] also runs the other turn without a tree, [`crate::distil`]'s.
 use crate::{
     Env, Git, Trees,
     job::{Job, id},
@@ -65,7 +66,8 @@ pub async fn turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    // Not the key of the task's tree: a worker can have its turn there meanwhile.
+    // Not the key of the task's tree: a worker can have its turn there meanwhile. Without a
+    // task the repository in it is empty, so it is no task's.
     let seat = j.seat["name"].as_str().unwrap_or_default();
     let key = format!("{}={}={}={seat}", j.binding.host, j.repo(), j.issue());
     let _claim = claim_lock(env, &key)?;
@@ -77,8 +79,14 @@ pub async fn turn(
     let draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
 
-    let prepared = prepared::request((&j.turn_id, j.binding.number), false, None, session(j));
-    let refused = control.prepare(&prepared).await.denied();
+    let refused = if j.distils() {
+        let located = crate::distil::locate(j, control).await;
+        located.err().map(|e| e.to_string())
+    } else {
+        let bound = (j.turn_id.as_str(), j.binding.number);
+        let prepared = prepared::request(bound, false, None, session(j));
+        control.prepare(&prepared).await.denied()
+    };
     let ended = control.ended();
     if refused.is_some() || ended.is_some() {
         if let Some((why, ending)) = ended {
@@ -92,7 +100,7 @@ pub async fn turn(
     }
 
     // The handler of every turn has a checkout. This one's is the empty directory, and no
-    // operation that would use it as one is open to the controller.
+    // operation that would use it as one is open to this turn.
     let trees = Trees::new(cwd.clone(), Git::default());
     let handler = TurnHandler {
         job: j,
@@ -102,7 +110,12 @@ pub async fn turn(
         kept: &WorkRecord::default(),
         out: Default::default(),
     };
-    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
+    let limits = Limits::read(env);
+    let prompt = if j.distils() {
+        prompt::distil(j, &limits)
+    } else {
+        prompt::escalate(j, &limits, control.bridge.is_some())
+    };
     let mut run = Run::default();
     let launched = launch::launch(env, &handler, &cwd, prompt, idle, out, control, &mut run);
     if let Err(e) = launched.await {

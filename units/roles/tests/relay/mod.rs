@@ -35,6 +35,18 @@ impl Taken {
     }
 }
 
+impl Taken {
+    /// The next request at `bridge`, with the bridge's own token.
+    pub fn next(bridge: &TcpListener) -> Self {
+        let (stream, _) = bridge.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["token"], TOKEN);
+        Self(stream, request)
+    }
+}
+
 impl Held {
     /// Give the endpoint one line, as a command does.
     fn give(&self, token: &str, asked: Value) -> TcpStream {
@@ -48,7 +60,7 @@ impl Held {
         self.give(&self.token, asked)
     }
     /// Start `hgl-ai issue new` as the run would, with its environment alone.
-    fn issue(&self, args: &[&str]) -> Child {
+    pub fn issue(&self, args: &[&str]) -> Child {
         let env = self.env.lines().filter_map(|l| l.split_once('='));
         Command::new(program())
             .args(["issue", "new"])
@@ -65,12 +77,7 @@ impl Held {
     }
     /// The next request that reaches the bridge, with the bridge's own token.
     pub fn taken(&self) -> Taken {
-        let (stream, _) = self.bridge.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(request["token"], TOKEN);
-        Taken(stream, request)
+        Taken::next(&self.bridge)
     }
 }
 
@@ -108,6 +115,18 @@ pub fn send(kind: &str) -> Value {
 impl Fixture {
     /// Run the bound turn `req`, and `test` while its run waits.
     pub fn while_held(&self, req: &Value, test: impl FnOnce(Held)) -> Value {
+        let accepts = |bridge: &TcpListener| assert!(serve(bridge, accept).is_some());
+        self.while_held_with(req, &ARGS, accepts, test)
+    }
+
+    /// The same with other `args`. `first` answers what the turn asks before its run.
+    pub fn while_held_with(
+        &self,
+        req: &Value,
+        args: &[&str],
+        first: impl FnOnce(&TcpListener),
+        test: impl FnOnce(Held),
+    ) -> Value {
         for name in ["held", "go"] {
             self.fifo(name);
         }
@@ -125,7 +144,7 @@ impl Fixture {
         let bridge = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = bridge.local_addr().unwrap();
         let role = self
-            .bound_command(req, &bridge)
+            .bridged_command(req, &bridge, args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -138,7 +157,7 @@ impl Fixture {
             drop(TcpStream::connect(address));
             output
         });
-        assert!(serve(&bridge, accept).is_some());
+        first(&bridge);
         let mut line = String::new();
         BufReader::new(held).read_line(&mut line).unwrap();
         if line == "held\n" {
@@ -155,7 +174,7 @@ impl Fixture {
             });
             go.write_all(b"go\n").unwrap();
         }
-        self.checked(req, &ARGS, done.join().unwrap())
+        self.checked(req, args, done.join().unwrap())
     }
 }
 
@@ -273,7 +292,7 @@ const PROPOSED: [&str; 7] = [
 ];
 
 /// The exit and the result of an `issue new --json` that has ended, as its contract has them.
-fn ended(command: Child, args: &[&str]) -> (i32, Value) {
+pub fn ended(command: Child, args: &[&str]) -> (i32, Value) {
     let output = command.wait_with_output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains(TOKEN), "{text}");

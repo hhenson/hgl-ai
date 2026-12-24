@@ -373,7 +373,9 @@ impl TurnHandler<'_> {
 
     fn to_owner(&self, words: Words) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
         ensure!(
             j.review.is_none(),
             "a review or a sign-off cannot ask the owner: its turn never gets the answer. Say it \

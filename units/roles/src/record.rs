@@ -19,11 +19,17 @@ impl Draft {
             .iter()
             .map(|n| json!({"id":n.note["env"]["id"],"kind":n.note["env"]["kind"]}))
             .collect::<Vec<_>>();
+        let mut record = json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
+            "host":b.host,"seat":j.seat,"role":j.role,"binding":b.number,
+            "task":j.task(),"target":j.target,"can_write":false,"family":null});
+        if j.distils() {
+            // It has no task, and its number is the adaptor's alone.
+            let fields = record.as_object_mut().unwrap();
+            fields.retain(|key, _| !matches!(key.as_str(), "task" | "binding"));
+        }
         Self {
             started: Instant::now(),
-            record: json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
-            "host":b.host,"seat":j.seat,"role":j.role,"binding":b.number,
-            "task":j.task(),"target":j.target,"can_write":false,"family":null}),
+            record,
         }
     }
     pub fn round_end(&mut self, end: &Value, committed: bool) {
@@ -56,7 +62,7 @@ impl Draft {
         r["phase"] = json!("ended");
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
-            if !j.escalated() {
+            if !j.treeless() {
                 r["start_head"] = json!(start);
             }
             r["can_write"] = json!(j.writes());
@@ -152,10 +158,16 @@ pub fn usage(j: &Job, run: &Run) -> Value {
         "agy" => "gemini",
         other => other,
     };
-    json!({"kind":"evt.roles.run","about":j.task(),"body":{
+    let mut event = json!({"kind":"evt.roles.run","about":j.task(),"body":{
         "kind":"provider_turn","runtime":b.runtime,"account":&fingerprint[..12],"host":b.host,
         "seat":j.seat,"task":j.task(),"binding":b.number,"provider":provider,"family":b.family,
-        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]}})
+        "model":b.model,"at":utc_now_stamp(),"input_tokens":run.usage["input_tokens"],"output_tokens":run.usage["output_tokens"]}});
+    if j.distils() {
+        event.as_object_mut().unwrap().remove("about");
+        let body = event["body"].as_object_mut().unwrap();
+        body.retain(|key, _| !matches!(key.as_str(), "task" | "binding"));
+    }
+    event
 }
 
 // The bridge merges the returned parts. Omitting model preserves the previous

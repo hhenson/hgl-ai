@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 pub struct Binding {
     pub host: String,
+    /// 0 where the request has none: [`crate::distil`]'s turn alone goes without.
+    #[serde(default)]
     pub number: u64,
     /// This and the next three are empty for the pin updater, whose binding has none.
     #[serde(default)]
@@ -67,6 +69,9 @@ pub struct Job {
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
+    /// Where the layer of a `note.distil` is, once the turn has found it.
+    #[serde(skip)]
+    pub layer: std::cell::OnceCell<crate::distil::Place>,
     pub create: Option<Value>,
     /// The EVT place at which the task's issue was opened again. Absent: its first life.
     pub life: Option<u64>,
@@ -137,7 +142,10 @@ impl Job {
         let reviewer = j.role == "reviewer";
         let control = matches!(j.role.as_str(), "architect" | "designer" | "controller");
         let pins = j.role == "pin-updater";
-        if control {
+        let distil = crate::distil::is(v);
+        if distil {
+            j.take_seat(v)?;
+        } else if control {
             j.take_topic(&v["topic"])?;
         }
         let b = &j.binding;
@@ -234,6 +242,10 @@ impl Job {
                 "bad history"
             );
         }
+        if distil {
+            crate::distil::check(&j)?;
+            return Ok(j);
+        }
         if reviewer || control {
             if j.escalated() {
                 crate::escalate::check(&j)?;
@@ -324,17 +336,31 @@ impl Job {
         }
         Ok(j)
     }
+    /// Whether the seat is a control seat with a turn from its own inbox.
+    fn from_inbox(&self) -> bool {
+        let name = self.seat["name"].as_str();
+        self.seat["kind"] == "control"
+            && name.is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
+            && self.target["kind"] == "inbox"
+    }
+    /// A note that names no task opens no topic: the control seat itself has the turn, with
+    /// no binding of a number.
+    fn take_seat(&mut self, v: &Value) -> Result<()> {
+        ensure!(
+            self.from_inbox() && v["topic"].is_null() && self.binding.number == 0,
+            "expected the control seat's own turn, without a topic"
+        );
+        self.binding.number = crate::distil::NUMBER;
+        self.seat = json!({"kind":"control","name":self.seat["name"]});
+        Ok(())
+    }
     /// A control seat works on a task in that task's topic, which has the
     /// binding, the session and the tree's claim, as a worker has its own.
     fn take_topic(&mut self, topic: &Value) -> Result<()> {
         let seat = &topic["seat"];
         let name = &self.seat["name"];
         ensure!(
-            self.seat["kind"] == "control"
-                && name
-                    .as_str()
-                    .is_some_and(|s| matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
-                && self.target["kind"] == "inbox"
+            self.from_inbox()
                 && seat["kind"] == "topic"
                 && seat["name"] == *name
                 && seat["repo"]
@@ -351,9 +377,24 @@ impl Job {
         self.seat = json!({"kind":"topic","name":name,"repo":seat["repo"],"issue":seat["issue"]});
         Ok(())
     }
-    /// Whether a control seat runs the turn, in a topic of its own.
+    /// Whether a control seat runs the turn, in a topic of its own or without one.
     pub fn control(&self) -> bool {
-        self.seat["kind"] == "topic"
+        self.seat["kind"] == "topic" || self.distils()
+    }
+    /// Whether the architect runs the turn, for one `note.distil`. It has no task.
+    pub fn distils(&self) -> bool {
+        self.seat["kind"] == "control"
+    }
+    /// Whether the turn has no checkout, and so no round end.
+    pub fn treeless(&self) -> bool {
+        self.escalated() || self.distils()
+    }
+    /// Why the turn may send no note and no question, if it may not.
+    pub fn silent(&self) -> Option<&'static str> {
+        if self.distils() {
+            return Some(crate::distil::NOTHING_SENT);
+        }
+        self.escalated().then_some(crate::escalate::NOTHING_SENT)
     }
     /// Whether the controller runs the turn, for one `note.escalate`. It has no checkout.
     pub fn escalated(&self) -> bool {
@@ -361,7 +402,7 @@ impl Job {
     }
     /// Whether the run may write the task's tree.
     pub fn writes(&self) -> bool {
-        self.review.is_none() && !self.escalated()
+        self.review.is_none() && !self.treeless()
     }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
@@ -390,6 +431,9 @@ impl Job {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
+        if self.distils() {
+            return self.seat["name"].as_str().unwrap().to_owned();
+        }
         format!(
             "{}-{}#{}",
             self.seat["role"]
