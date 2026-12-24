@@ -58,6 +58,7 @@ fn command_examples() {
         "remove.v2",
         "set-branch.v1",
         "free.v1",
+        "reopen.v1",
     ] {
         assert!(
             report
