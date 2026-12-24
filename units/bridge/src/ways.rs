@@ -921,7 +921,15 @@ impl Ways {
         let mut read = false;
         loop {
             let mut record = doc.lock().await;
-            record.reload(&self.bus).await?;
+            // No row of a document that cannot be read counts, and none is written there
+            // (hgl-ai#4393).
+            if let Err(error) = seat::read(&self.bus, &mut record).await {
+                let unread = error.downcast::<seat::Unread>()?;
+                return refused(format!(
+                    "{unread}: the check `seat-documents` names the way past it. If this \
+                     request was asked before, look whether its Ready is out before you ask anew"
+                ));
+            }
             if let Some(own) = row(&record.value, request) {
                 if !(pends(own) && over(&record.value)) {
                     return self.made(&record.value, own, &task, ov).await;
@@ -940,14 +948,6 @@ impl Ways {
                 }
                 read = true;
                 continue;
-            }
-            // No write goes on a document that cannot be read (hgl-ai#4393).
-            if let at @ Some(_) = record.revision
-                && let Err(unread) = seat::check(&self.bus, &name, at, &record.value)
-            {
-                return refused(format!(
-                    "{unread}: the check `seat-documents` names the way past it"
-                ));
             }
             if let Some(why) = not_ready(&record.value, &name, &task) {
                 return refused(why);
@@ -1886,6 +1886,137 @@ mod tests {
         m.hub.reads("bridge", &[]);
         let denied = made("r1").sent(&bus).await.unwrap_err();
         assert!(denied.is::<Unfit>(), "{denied:#}");
+    }
+
+    /// A hub on which each read of a document fails in one way, and nothing else works.
+    struct Fails(fn() -> HubError);
+
+    #[async_trait::async_trait]
+    impl Hub for Fails {
+        fn identity(&self) -> &str {
+            "bridge.one"
+        }
+        fn host(&self) -> Option<&str> {
+            Some("one")
+        }
+        fn clock(&self) -> Arc<dyn kit::Clock> {
+            Arc::new(kit::ScriptedClock::at_epoch())
+        }
+        async fn publish(&self, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note(&self, _: &str, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn send_note_to(&self, _: &Seat, _: Draft) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn request(&self, _: Draft, _: Time) -> kit::hub::Result<kit::Answer> {
+            unimplemented!()
+        }
+        async fn requests(&self, _: &str) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn pass(&self, _: &Message, _: &str) -> kit::hub::Result<kit::SendReceipt> {
+            unimplemented!()
+        }
+        async fn answer(&self, _: &Message, _: Value) -> kit::hub::Result<()> {
+            unimplemented!()
+        }
+        async fn consume(&self, _: &str, _: &[String]) -> kit::hub::Result<kit::Deliveries> {
+            unimplemented!()
+        }
+        async fn fetch(&self, _: &str) -> kit::hub::Result<Option<Message>> {
+            unimplemented!()
+        }
+        async fn settled(&self, _: &str, _: &str, _: &kit::Place) -> kit::hub::Result<bool> {
+            unimplemented!()
+        }
+        async fn doc_get(&self, _: &str) -> kit::hub::Result<Option<Doc>> {
+            Err((self.0)())
+        }
+        async fn doc_get_at(&self, _: &str, _: Revision) -> kit::hub::Result<Option<Doc>> {
+            unimplemented!()
+        }
+        async fn doc_create(&self, _: &str, _: Value) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_update(&self, _: &str, _: Value, _: Revision) -> kit::hub::Result<Revision> {
+            unimplemented!()
+        }
+        async fn doc_watch(&self, _: &str) -> kit::hub::Result<kit::Revisions> {
+            unimplemented!()
+        }
+        async fn doc_keys(&self, _: &str) -> kit::hub::Result<Vec<String>> {
+            unimplemented!()
+        }
+    }
+
+    /// Ask `hub` for the `ready` r1 of demo#12, once.
+    async fn asks_ready(hub: Arc<dyn Hub>) -> Option<WayOutcome> {
+        let contracts = Contracts::open(&["../../contracts".into()]).unwrap();
+        let ways = Ways {
+            bus: Bus {
+                hub,
+                contracts: Arc::new(Mutex::new(contracts)),
+                publications: Default::default(),
+                bound: Default::default(),
+                senders: Default::default(),
+                link: None,
+            },
+            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+            shown: Default::default(),
+        };
+        let body = json!({"way":READY,"reason":"it stands still",
+            "item":{"repo":"demo","issue":12,"head":HEAD}});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let draft = Draft::new("req.bridge.override", body).id("r1");
+        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("requests", 1);
+        ways.go(&Message { env, body, place }, &ov).await
+    }
+
+    fn assert_unread(outcome: Option<WayOutcome>, why: &str) {
+        let Some(WayOutcome::Refused(said)) = outcome else {
+            panic!("not refused")
+        };
+        for part in ["cannot be read", why, "`seat-documents`"] {
+            assert!(said.contains(part), "{said}");
+        }
+    }
+
+    /// A value that is no JSON is refused, once. A hub that is away is asked again.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_tells_a_document_that_is_no_json_from_a_hub_that_is_away() {
+        let garbled = Fails(|| HubError::Invalid("expected value".into()));
+        assert_unread(asks_ready(Arc::new(garbled)).await, "it is no JSON");
+        let away = Fails(|| HubError::Unreachable {
+            url: "nats://one".into(),
+            reason: "closed".into(),
+        });
+        assert!(asks_ready(Arc::new(away)).await.is_none());
+    }
+
+    /// The contract takes the document, and it is of another seat. Its row for this request
+    /// waits, and its task is over: the row is not settled there.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_writes_nothing_on_the_document_of_another_seat() {
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let hub = p.hub.connect("bridge.one");
+        let row = json!({"request":"r1","way":READY,"head":HEAD,"life":0});
+        let other = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":13},
+            "repo":"demo","issue":13,"cleared":true,"overrides":[row],
+            "bindings":[{"number":1,"host":"one","account":"login","model":"model-a"}]});
+        let key = seat::document(NAME);
+        let at = hub.doc_create(&key, other.clone()).await.unwrap();
+        let contracts = Contracts::open(&["../../contracts".into()]);
+        let wrong = contracts.unwrap().check_value("doc.bridge.seat.v2", &other);
+        assert!(wrong.is_empty(), "{wrong:?}");
+
+        let outcome = asks_ready(Arc::new(p.hub.connect("bridge.one"))).await;
+        assert_unread(outcome, "it is of another seat");
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!((live.revision, live.value), (at, other));
     }
 
     /// The task was over and is opened again: an override of its last life starts nothing.
