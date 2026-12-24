@@ -88,3 +88,84 @@ fn a_forced_legacy_removal_finds_an_ignored_checkout() {
     let why = remove().unwrap_err().to_string();
     assert!(why.contains("edit in submodule sub"), "{why}");
 }
+
+/// r31 on #4685, P1: the ignored directory of a dropped submodule, by the state of its
+/// `.git`. What cannot be verified is kept.
+#[test]
+fn a_forced_legacy_removal_keeps_an_ignored_checkout_that_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let e = env();
+    let states = [
+        "missing",
+        "broken",
+        "unreadable",
+        "directory",
+        "link",
+        "deinit",
+    ];
+    for (issue, state) in (4..).zip(states) {
+        let (dir, sub) = filled(&e, issue);
+        let src = dir.join("src");
+        e.git
+            .run(&src, ["rm", "--quiet", "--cached", "sub"])
+            .unwrap();
+        std::fs::write(src.join(".gitignore"), "/sub/\n").unwrap();
+        e.git.run(&src, ["add", ".gitignore"]).unwrap();
+        commit(&e.git, &src, "dropped", "dropped", "dropped");
+        std::fs::write(sub.join("README"), "edit").unwrap();
+        let link = sub.join(".git");
+        let module = git_dir(&sub).unwrap();
+        match state {
+            "missing" => std::fs::remove_file(&link).unwrap(),
+            "broken" => std::fs::write(&link, "gitdir").unwrap(),
+            "unreadable" => {
+                let none = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(&link, none).unwrap();
+            }
+            "directory" => {
+                std::fs::remove_file(&link).unwrap();
+                e.git.run(&sub, ["init", "--quiet"]).unwrap();
+            }
+            "link" => {
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&module, &link).unwrap();
+            }
+            _ => {
+                // As `git submodule deinit` leaves the repository.
+                let unset = ["config", "--file", "config", "--unset", "core.worktree"];
+                e.git.run(&module, unset).unwrap();
+                std::fs::remove_file(&link).unwrap();
+            }
+        }
+        let remove = || e.trees.remove(&seat("w1"), &task(issue), false);
+        let why = remove().unwrap_err().to_string();
+        assert!(why.contains("the tree is kept"), "{state}: {why}");
+        assert_eq!(
+            std::fs::read_to_string(sub.join("README")).unwrap(),
+            "edit",
+            "{state}"
+        );
+        assert!(dir.join(TASK_FILE).is_file());
+        std::fs::remove_dir_all(&sub).unwrap();
+        remove().unwrap().unwrap();
+        assert!(!dir.exists(), "{state}");
+    }
+}
+
+/// A build's own clones are its output, also in a tree with submodules.
+#[test]
+fn a_repository_in_build_output_keeps_no_legacy_tree() {
+    let e = env();
+    let (dir, _) = filled(&e, 20);
+    let src = dir.join("src");
+    std::fs::write(src.join(".gitignore"), "/build/\n").unwrap();
+    std::fs::write(src.join("CMakeLists.txt"), "").unwrap();
+    let fetched = src.join("build/_deps/lib-src");
+    std::fs::create_dir_all(&fetched).unwrap();
+    e.git.run(&fetched, ["init", "--quiet"]).unwrap();
+    e.trees
+        .remove(&seat("w1"), &task(20), false)
+        .unwrap()
+        .unwrap();
+    assert!(!dir.exists());
+}

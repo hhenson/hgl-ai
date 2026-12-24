@@ -34,13 +34,16 @@ A first clone that was stopped is made anew.
 
 A submodule follows the pin while it stands, without an edit, at a commit that
 its forge gave or still has on a branch or tag. An object that only the tree
-has is no proof. A submodule that a worker changed stays as it is. A review,
+has is no proof. Tree records each such commit under `refs/hgl-ai/forge/` in
+the submodule's repository, and no other local ref counts. A submodule that a worker changed stays as it is. A review,
 test, debug, main or build use of such a tree is refused as `not-clean`. A gate
 tree's submodules are reset.
 
 `remove` reports a submodule's work as `not-on-forge`: edits, staged changes,
 and commits of any of its refs that its forge lacks. That includes a submodule
-whose directory is gone or that the present commit no longer has. It asks the
+whose directory is gone or that the present commit no longer has. A directory
+of one that cannot be verified, or another repository outside a build's output,
+is reported too. A commit that no ref and no `HEAD` names is not. It asks the
 forge only about commits that tree did not place. `--salvage` and the removal
 of a legacy tree save nothing of a submodule: they refuse such work as
 `not-clean`. Push or drop it first.

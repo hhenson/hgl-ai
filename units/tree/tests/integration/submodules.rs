@@ -714,3 +714,61 @@ fn a_pin_that_left_its_branch_is_no_work_of_a_user() {
     }
     f.ok(&["remove", KEY], Value::Null);
 }
+
+/// r31 on #4685, P1: whatever a ref is called, only tree's record is proof.
+#[test]
+fn a_ref_of_any_name_is_no_proof() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    f.free(KEY, turn("impl"));
+    let core = tree.join("src").join(CORE);
+    let start = rev(f, &core, "HEAD");
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    let kept = |name: &str| {
+        let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+        assert!(
+            why.contains("commit in submodule spec/core"),
+            "{name}: {why}"
+        );
+        w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    };
+    let names = [
+        "refs/heads/mine",
+        "refs/hgl-ai/owed/mine",
+        "refs/hgl-ai/forge/mine",
+        "refs/hgl-ai/placed",
+        "refs/remotes/origin/mine",
+        "refs/remotes/backup/mine",
+        "refs/original/mine",
+        "refs/worktree/mine",
+    ];
+    for name in names {
+        // Alone, and beside the branch.
+        let before = f.git.run(&core, ["rev-parse", "--verify", "-q", name]);
+        f.git.run(&core, ["update-ref", name, &mine]).unwrap();
+        kept(name);
+        f.git
+            .run(&core, ["update-ref", "refs/heads/mine", &mine])
+            .unwrap();
+        kept(name);
+        f.git
+            .run(&core, ["update-ref", "-d", "refs/heads/mine"])
+            .unwrap();
+        match before {
+            Ok(old) => f.git.run(&core, ["update-ref", name, old.trim()]),
+            Err(_) => f.git.run(&core, ["update-ref", "-d", name]),
+        }
+        .unwrap();
+    }
+    // Another's branch that the user fetched, and that is gone since, is no work.
+    commit(&f.git, &w.core, "side", "side", "side");
+    push(f, &w.core, "side");
+    f.git.run(&core, ["fetch", "--quiet"]).unwrap();
+    f.git
+        .run(&w.core, ["push", "origin", "--delete", "side"])
+        .unwrap();
+    rev(f, &core, "refs/remotes/origin/side");
+    f.ok(&["remove", KEY], Value::Null);
+}
