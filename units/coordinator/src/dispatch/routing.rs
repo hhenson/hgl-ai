@@ -110,6 +110,18 @@ pub(super) struct Pass {
 }
 
 impl Pass {
+    /// A review that is still to go out, for the change of this order, whose
+    /// bind came too late or was made void.
+    fn review(asked: crate::events::AskedBy, i: &Intent) -> Box<Self> {
+        Box::new(Self {
+            asked,
+            land: false,
+            pr: i.pr,
+            head: i.head.clone(),
+            why: Some("the bind of its reviewer was not judged: ask once more".into()),
+        })
+    }
+
     pub(super) fn covers(&self, now: &crate::review::Visit) -> bool {
         self.pr == now.pr && self.head == now.head
     }
@@ -1179,8 +1191,11 @@ impl Dispatch {
                     }
                     continue;
                 }
-                // It is over with the save of its order.
+                // It is over with the save of its order. An order whose bind has
+                // no outcome hands it on to the one that takes its place.
                 by = j.row.routing.pass.take().map(|p| Box::new(p.asked));
+                let open = j.row.routing.review.as_ref().filter(|o| !o.sent);
+                by = by.or_else(|| open.and_then(|o| o.by.clone()));
             }
             let old = j.row.routing.slot(slot).clone();
             // What was asked for this head stands until the read is there. Else
@@ -1266,6 +1281,9 @@ impl Dispatch {
                             .is_none_or(|h| h.last_number < step.binding.number)
                     {
                         *j.row.routing.slot(slot) = None;
+                        if let (Some(by), Some(i)) = (by, &want) {
+                            j.row.routing.pass = Some(Pass::review(*by, i));
+                        }
                         j.save(hub, Some(rev)).await?;
                         bail!("binding settled during routing");
                     }
@@ -1343,6 +1361,13 @@ impl Dispatch {
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;
+                    // The bridge judged no bind, so the operator's step stands.
+                    if (why == LATE || why.is_empty())
+                        && let Some(by) = &order.by
+                    {
+                        let by = by.as_ref().clone();
+                        j.row.routing.pass = Some(Pass::review(by, &order.intent));
+                    }
                     let waits = j.row.routing.waiting.is_some();
                     if reviewing && waits {
                         j.row.routing.blocked = Some((order.revision, order.intent.planned()));

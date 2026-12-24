@@ -95,3 +95,57 @@ async fn a_step_takes_the_first_review_and_the_first_landing_past_the_question()
     assert!(answering.findings().is_empty());
     keeps_contracts(&mut p, &unit);
 }
+
+/// The step's first bind gets no answer, and then its number is void. The pick
+/// that takes its place is still the step's, however often that happens.
+#[tokio::test]
+async fn a_step_past_the_question_keeps_its_mark_when_its_reviewer_is_picked_anew() {
+    const Q: &str = "q-0123abcd";
+    let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
+    upgrade(&p, 20);
+    ask(&p, Q, Some("demo#12")).await;
+    give(&ctx, &m).await;
+    let review = step("ov-1", |_| ());
+    let silence = async {
+        p.hub.until(|_| !bind_requests(&p).is_empty()).await;
+        p.clock.set(bind_requests(&p)[0].env.until.unwrap());
+        std::future::pending::<()>().await
+    };
+    let d = lands();
+    let outcome = tokio::select! {
+        outcome = take(&d, &ctx, &review) => outcome,
+        () = silence => unreachable!(),
+    };
+    let aside = set_aside(outcome);
+    assert!(aside[0].contains(Q), "{aside:?}");
+    assert!(aside[1].contains("no answer yet"), "{aside:?}");
+    assert!(asks(&p).is_empty());
+
+    // Each number that was asked for is void, so each new pick has the next one.
+    let first = bind_requests(&p).remove(0);
+    let seat = first.body["worker"].clone();
+    let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
+    let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
+    let doc = json!({"seat":seat,"repo":"demo","issue":12,"bindings":[],"voided":[1]});
+    p.connect("bridge.host-b")
+        .doc_create(&key, doc)
+        .await
+        .unwrap();
+    for (n, silent) in [(1, "host-b"), (2, "none")] {
+        p.clock.advance(chrono::Duration::seconds(300));
+        let due = binds_due(&p, &ctx, n).await.pop().unwrap();
+        let outcome = with_silence(lands(), &p, &ctx, &due, silent).await;
+        assert_eq!(outcome, Handled::Done);
+        let binds = bind_requests(&p);
+        assert_eq!(binds.len(), n + 1);
+        assert_eq!(binds[n].body["number"], n + 1);
+        revise(&p, "bridge.host-b", &key, |d| d["voided"] = json!([1, 2])).await;
+    }
+    assert_eq!(asks(&p).len(), 1);
+    let sent = decisions(&p, "review");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["rule"], "override");
+    assert_eq!(sent[0].body["override"], json!({"request":"ov-1"}));
+    assert!(sent[0].body["reason"].as_str().unwrap().contains(Q));
+    keeps_contracts(&mut p, &unit);
+}
