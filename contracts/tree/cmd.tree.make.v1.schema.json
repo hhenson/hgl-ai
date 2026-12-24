@@ -225,6 +225,11 @@
             "base"
           ],
           "description": "Added (#2445), for a gate's build on a host where the task is not worked: the merge of these two commits, which tree makes in the task's tree (workflow 4; the builder card), as cmd.tree.copy has it."
+        },
+        "life": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (hgl-ai#4418), for a task: the life of the task that the request is of, by the place in EVT of the event that opened its issue again (the coordinator's). It only rises. Absent: a turn is of the task's first life; a build or a test run states none, and takes the place as it stands. A place that was removed is made again for a later life than the one it ended with, and refused (`removed`) to that one and to any before it, as to a request without a life. While a later life has the place, a turn of an earlier one is refused the same way."
         }
       },
       "description": "What to make or take: v2 Trees::create(seat, task, what); `kind`, `repo`, `user`, `at` and `merge` are added. A task's tree names its task, its user and what to create; a main tree names its repository and its build.",
@@ -293,7 +298,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. The user holds the tree until `tree free` releases it. `tree make` runs again for the same user without an `in-use` refusal, so the user can retry if the result was lost. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. The user holds the tree until `tree free` releases it. `tree make` runs again for the same user without an `in-use` refusal, so the user can retry if the result was lost. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad. Added (hgl-ai#4418): `request.life`; a place whose task was opened again is made again for the new life, on the branch that it had where the request names none.",
   "oneOf": [
     {
       "properties": {

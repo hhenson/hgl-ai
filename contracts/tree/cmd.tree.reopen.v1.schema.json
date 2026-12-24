@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.reopen (hgl-ai#4418): `hgl-ai tree reopen KEY --reason TEXT --json`: the way out by hand for a place that its task's end removed: the next `tree make` or `copy` makes it again, in the life that it ended with and on the branch that it had. KEY is the task's whole place, `<host>=<repo>=<issue>`. Refused (`not-on-forge`) while the mark names unsaved work: a salvage file that is still where the removal put it, or a branch tip that no branch on the forge holds. The opening is recorded in the place with its time, its reason and what the mark said, and the next removal's mark keeps it. No v2 source. Level: the task's.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+              "description": "The task's place, by its unsuffixed key `<host>=<repo>=<issue>`."
+            },
+            "opened_at": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+              "description": "When, UTC."
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The reason as recorded: on one line, with secrets taken out."
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "The branch that the task's tree had; null where the mark names none."
+            },
+            "life": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The life that the place ended with (cmd.tree.make `life`); 0 for the first, or where no request named one."
+            }
+          },
+          "required": [
+            "key",
+            "opened_at",
+            "reason",
+            "life"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason: `not-removed` (the place stands, or this host never removed it), `not-on-forge` (the mark names unsaved work: `error` says which), `in-use`, `not-clean` (the forge could not be read: ask again)."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
+    }
+  ]
+}

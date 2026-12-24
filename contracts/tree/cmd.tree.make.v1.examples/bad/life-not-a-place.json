@@ -1,0 +1,52 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      }
+    },
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
+    },
+    "life": 0
+  },
+  "result": {
+    "key": "host-a=demo=12",
+    "dir": "work/demo-12",
+    "file": {
+      "repo": "demo",
+      "issue": 12,
+      "branch": "q12-fix",
+      "base": "origin/main",
+      "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "start": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "created_at": "20261219T083000Z",
+      "sessions": {},
+      "class": "complex",
+      "notes_stream": 1734500000000000000,
+      "seq": 115923,
+      "created_stream": 1734500000000000000
+    },
+    "reused": false
+  }
+}
