@@ -39,7 +39,7 @@ impl Gate {
             _dir: dir,
         }
     }
-    /// One of the tests has the gate open to read: it ends with this gate.
+    /// One of the tests has the gate open to read.
     pub(super) async fn reached(&self) {
         let mut up = self.up.try_clone().unwrap();
         let read = move || std::io::Read::read_exact(&mut up, &mut [0]).unwrap();
@@ -182,7 +182,7 @@ async fn a_run_names_the_one_whose_result_it_waits_for_and_an_end_leaves_no_step
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // One each: cap's double leaves the program of an ended run at its gate.
+    // One each: no line for the second run can go to the one that is ended.
     let (never, mut gate) = (Gate::new(), Gate::new());
     let same = "20261219-090501-ab12cd";
     let own = BTreeMap::from([

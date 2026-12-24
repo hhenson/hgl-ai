@@ -77,9 +77,19 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    // A line that never comes. The pipe is inside the step's own workspace.
-    let wait = b"#!/bin/sh\nmkfifo never && read line <never\n".to_vec();
-    let (built, server) = pack_with(&p, BTreeMap::from([(CHECK.to_owned(), wait)])).await;
+    // The program holds this pipe open for as long as it runs.
+    let pipes = tempfile::tempdir().unwrap();
+    let held = pipes.path().join("held");
+    let path = std::ffi::CString::new(held.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path that ends in NUL.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    // A line that never comes. That pipe is inside the step's own workspace.
+    let wait = format!(
+        "#!/bin/sh\nexec 3>'{}'\necho >&3\nmkfifo never && read line <never\n",
+        held.display()
+    );
+    let own = BTreeMap::from([(CHECK.to_owned(), wait.into_bytes())]);
+    let (built, server) = pack_with(&p, own).await;
     for _ in 0..50 {
         p.hub.cut(PROGRESS, 0);
     }
@@ -87,6 +97,12 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     let (w, mut service) = start_on(hub.clone(), &e, dir.path()).await;
     deliver_build(&mut p, &mut service, &built).await;
     hub.publish_failed.notified().await;
+    let started = move || {
+        let mut held = std::fs::File::open(held).unwrap();
+        std::io::Read::read_exact(&mut held, &mut [0]).unwrap();
+        held
+    };
+    let mut held = tokio::task::spawn_blocking(started).await.unwrap();
     let id = "20261219-101502-3cb902";
     let mut end = fixture(&p, "override.tester.v2", "end.json");
     end["body"]["item"]["id"] = id.into();
@@ -98,6 +114,9 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     assert_eq!(ended[0].body["reason"], "ended");
     assert_eq!(ended[0].body["not_run_cause"], "ended");
     assert!(events(&p, "evt.tester.verdict").is_empty());
+    // hgl-ai#3739: the pipe has its end once no process of the step is left.
+    let left = move || std::io::Read::read_to_end(&mut held, &mut Vec::new()).unwrap();
+    assert_eq!(tokio::task::spawn_blocking(left).await.unwrap(), 0);
     server.abort();
 }
 
