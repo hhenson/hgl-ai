@@ -630,20 +630,20 @@ impl Dispatch {
         };
         // The answer to the entry can have come before the step knew it.
         let mut changed = false;
-        let drops = row.refusals.drops(now, issue);
-        let unended = match land.state {
-            Standing::Queued => true,
-            // Set aside, and then its refusal came: that is what ended it.
-            Standing::Dropped => drops.is_empty(),
-            _ => false,
-        };
-        if unended
-            && let Some(entry) = &land.entry
+        if let Some(entry) = &land.entry
+            && match land.state {
+                Standing::Queued => true,
+                // Set aside, and then its refusal came: that is what ended it.
+                // A plain drop holds, whatever comes after it.
+                Standing::Dropped => row.refusals.only_set_aside(entry),
+                _ => false,
+            }
             && let Some(r) = row.refusals.ended(now, entry)
         {
             land.end(r);
             changed = true;
         }
+        let drops = row.refusals.drops(now, issue);
         match listed {
             Some(e) if e.live(&row.refusals, now, &drops) => {
                 if land.other(&e.request) {

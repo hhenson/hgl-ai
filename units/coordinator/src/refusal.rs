@@ -282,6 +282,12 @@ impl Refusals {
         found
     }
 
+    /// Whether this ask left the queue by a set-aside of its missed attempt,
+    /// and by no plain drop.
+    pub fn only_set_aside(&self, request: &str) -> bool {
+        self.drops.get(request).is_some_and(|d| d.aside)
+    }
+
     /// The answer at this visit that ended this request's own entry.
     pub fn ended(&self, now: &Visit, request: &str) -> Option<&Refusal> {
         self.at(now).into_iter().find(|r| r.request == request)
