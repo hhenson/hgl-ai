@@ -398,6 +398,8 @@ async fn a_place_that_another_instance_gave_is_not_given_twice() {
         let row = &pool["row"];
         name == "doc.coordinator.pool" && row["task"]["issue"] == 77 && row["pending"].is_null()
     };
+    // It has a stack of its own, as another process has.
+    let other = async { tokio::spawn(other).await.unwrap() };
     let between = during(&ctx, refused, Box::pin(other));
     let outcome = answered(&p, &between, &d, &changed, async {}).await;
     assert_eq!(outcome, Handled::Done);
