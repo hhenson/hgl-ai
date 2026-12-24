@@ -20,8 +20,8 @@ struct Following {
     written: Option<Value>,
 }
 
-/// A watch of the rules document and the revision that is applied already. The hub's
-/// revisions start again when it is built anew, so they only compare within one watch.
+/// A watch of the rules document and the revision that is applied already, if there is a
+/// document. The hub's revisions start again when it is built anew, so they only compare within one watch.
 type Watch = (Revisions, Option<Revision>);
 
 impl Worker {
@@ -30,7 +30,9 @@ impl Worker {
     /// document, and with a bad one the last good set, no step may start. A hub that does
     /// not answer later leaves the figures as they are.
     pub(crate) async fn follow_figures(&self, h: Bus) {
-        let mut following = Following::new(self.lane.clone());
+        let lane = self.lane.clone();
+        let mut file = lane.step_figure_changes();
+        let mut following = Following::new(lane.clone());
         let mut watch = following.open(h.as_ref()).await;
         while following.good.is_null() {
             if let Err(error) = &watch {
@@ -40,16 +42,14 @@ impl Worker {
             watch = following.open(h.as_ref()).await;
         }
         self.lane.open_pool();
-        let task = tokio::spawn(async move {
-            loop {
-                let error = match watch {
-                    Ok(watch) => following.follow(h.as_ref(), watch).await,
-                    Err(error) => error,
-                };
-                tracing::warn!(%error, "following the step figures needs retry");
-                following.pause(h.as_ref()).await;
-                watch = following.open(h.as_ref()).await;
+        // A change of the host file reaches the waiting steps also while the hub is away.
+        let wake = async move {
+            while file.changed().await.is_ok() {
+                lane.wake_steps();
             }
+        };
+        let task = tokio::spawn(async move {
+            tokio::join!(wake, following.run(h, watch));
         });
         if let Some(former) = self.figures.lock().unwrap().replace(task) {
             former.abort();
@@ -68,6 +68,18 @@ impl Following {
         }
     }
 
+    async fn run(mut self, h: Bus, mut watch: Result<Watch>) {
+        loop {
+            let error = match watch {
+                Ok(watch) => self.follow(h.as_ref(), watch).await,
+                Err(error) => error,
+            };
+            tracing::warn!(%error, "following the step figures needs retry");
+            self.pause(h.as_ref()).await;
+            watch = self.open(h.as_ref()).await;
+        }
+    }
+
     /// Watch the document and take it as it is now. The watch is there first: one that
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Watch> {
@@ -79,7 +91,7 @@ impl Following {
 
     /// Take each change until the watch ends, which is why it returns. A write of the row
     /// that failed is tried again meanwhile, and stops no change.
-    async fn follow(&mut self, h: &dyn Hub, (mut changes, mut applied): Watch) -> anyhow::Error {
+    async fn follow(&mut self, h: &dyn Hub, (mut changes, mut taken): Watch) -> anyhow::Error {
         let mut file = self.lane.step_figure_changes();
         // The file may have changed since the document was taken.
         self.reread(h).await;
@@ -91,20 +103,23 @@ impl Following {
                         Some(Err(error)) => return error.into(),
                         None => return anyhow::anyhow!("the watch of {RULES} ended"),
                     };
-                    // The watch begins with what may be older than the value taken. A
-                    // deletion has no revision to tell, so the document does.
-                    let doc = match applied {
-                        Some(taken) if doc.is_deleted() => match h.doc_get(RULES).await {
-                            Ok(Some(now)) if now.revision >= taken => continue,
-                            Ok(now) => now,
-                            Err(error) => return error.into(),
+                    // The watch begins with what may be older than what was taken.
+                    match taken {
+                        // It was gone already.
+                        None if doc.is_deleted() => {}
+                        Some(at) if !doc.is_deleted() && doc.revision < at => {}
+                        Some(_) if !doc.is_deleted() => {
+                            taken = Some(doc.revision);
+                            if let Err(error) = self.take(h, Some(&doc)).await {
+                                return error;
+                            }
+                        }
+                        // A deletion has no revision, and no document none to compare with.
+                        // A new watch leaves out what this one still holds of the past.
+                        _ => match self.open(h).await {
+                            Ok(watch) => (changes, taken) = watch,
+                            Err(error) => return error,
                         },
-                        Some(taken) if doc.revision < taken => continue,
-                        _ => Some(doc),
-                    };
-                    applied = None;
-                    if let Err(error) = self.take(h, doc.as_ref()).await {
-                        return error;
                     }
                 }
                 Ok(()) = file.changed() => self.reread(h).await,
@@ -240,6 +255,7 @@ async fn replace(h: &dyn Hub, name: &str, v: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::stream;
     use hgl_ai_kit::{
         Clock, ScriptedClock, Time,
         hub::memory::{MemoryClient, MemoryHub},
@@ -495,6 +511,73 @@ mod tests {
         };
         // The next row after 5: the host file's 2 was never in force.
         assert_eq!(*min_jobs(&row), 6, "{row}");
+        w.shutdown().await;
+    }
+
+    /// Both deletions came after the values that the watch still holds, the second one
+    /// after the read.
+    #[tokio::test(start_paused = true)]
+    async fn a_deleted_value_that_the_watch_still_holds_is_not_taken_again() {
+        let site = Site::new();
+        let w = site.start();
+        let h = site.h.as_ref();
+        let mut past = Vec::new();
+        for jobs in [4, 5] {
+            site.set(json!({"step_min_jobs":{"test-a":jobs}})).await;
+            let doc = h.doc_get(RULES).await.unwrap().unwrap();
+            site.rules.doc_delete(RULES, doc.revision).await.unwrap();
+            let mut gone = doc.clone();
+            (gone.value, gone.revision) = (Value::Null, Revision(0));
+            past.extend([doc, gone]);
+        }
+        let read = past[2].clone();
+        // With the read of the second value, and of none.
+        for taken in [Some(&read), None] {
+            let held: Vec<_> = past.iter().cloned().map(Ok).collect();
+            let changes = stream::iter(held).chain(stream::pending()).boxed();
+            let mut following = Following::new(w.lane.clone());
+            following.take(h, taken).await.unwrap();
+            let mut rows = h.doc_watch(ROW).await.unwrap();
+            let first = rows.next().await.unwrap().unwrap().value;
+            assert_eq!(*min_jobs(&first), if taken.is_some() { 5 } else { 2 });
+            let follow = following.follow(h, (changes, taken.map(|d| d.revision)));
+            tokio::pin!(follow);
+            let mut next = async || {
+                tokio::select! {
+                    error = &mut follow => panic!("{error}"),
+                    row = rows.next() => row.unwrap().unwrap().value,
+                }
+            };
+            if taken.is_some() {
+                assert_eq!(*min_jobs(&next().await), 2);
+            }
+            // Nothing between: neither 4 nor 5 was in force again.
+            site.set(json!({"step_min_jobs":{"test-a":6}})).await;
+            assert_eq!(*min_jobs(&next().await), 6);
+            let now = site.rules.doc_get(RULES).await.unwrap().unwrap();
+            site.rules.doc_delete(RULES, now.revision).await.unwrap();
+            assert_eq!(*min_jobs(&next().await), 2);
+        }
+        w.shutdown().await;
+    }
+
+    /// Otherwise a run that looks again each minute goes on so to the end of that minute.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_the_host_file_wakes_the_steps_that_wait() {
+        let site = Site::new();
+        site.file("step_poll_ms=60000");
+        let w = site.start();
+        w.follow_figures(site.h.clone()).await;
+        let pool = w.lane.pool().unwrap();
+        // The figures of the start wake nobody.
+        pool.reread();
+        let woken = pool.woken();
+        assert_eq!(pool.poll(), std::time::Duration::from_secs(60));
+        site.file("step_poll_ms=100");
+        // As a look at the service's health reads it.
+        w.lane.figures_check();
+        woken.notified().await;
+        assert_eq!(pool.poll(), std::time::Duration::from_millis(100));
         w.shutdown().await;
     }
 

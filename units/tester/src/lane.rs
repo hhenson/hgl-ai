@@ -379,12 +379,16 @@ impl Lane {
     /// figures. A bad set changes nothing, and the answer is why.
     pub(crate) fn set_step_figures(&self, set: Value) -> std::result::Result<(), String> {
         self.followed.set(set)?;
+        self.wake_steps();
+        Ok(())
+    }
+    /// Have the waiting steps go by the figures as they are now. A step that asks has them
+    /// already.
+    pub(crate) fn wake_steps(&self) {
         if let Some(pool) = self.admission.clone() {
-            // A step that asks meanwhile has them already. This wakes those that wait, and
-            // the pool's ledger is on disk.
+            // The pool's ledger is on disk.
             tokio::task::spawn_blocking(move || pool.reread());
         }
-        Ok(())
     }
     /// The step pool takes steps from now on.
     pub(crate) fn open_pool(&self) {
@@ -402,7 +406,7 @@ impl Lane {
     pub(crate) fn step_figure_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.followed.changes()
     }
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(test)]
     pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
         self.admission.as_ref()
     }

@@ -594,8 +594,18 @@ impl Host {
     }
 
     /// How often a run that waits on a shared pool looks again.
-    pub(super) fn poll(&self) -> Duration {
+    pub(crate) fn poll(&self) -> Duration {
         self.rules().times.poll
+    }
+
+    /// Told as a waiting run is, once.
+    #[cfg(test)]
+    pub(crate) fn woken(&self) -> Arc<tokio::sync::Notify> {
+        let told = Arc::new(tokio::sync::Notify::new());
+        let wake = told.clone();
+        let wake: Wake = Arc::new(move || wake.notify_one());
+        self.state.lock().unwrap().wakes.insert(u64::MAX, wake);
+        told
     }
 
     /// The pool takes steps from now on, with the figures as they are now. A larger one

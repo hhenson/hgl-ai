@@ -388,8 +388,8 @@ The ranges are those of the rules document. A host file may give `step_pool_gib`
 These have the builder's names, defaults and meaning of 0 (hgl-ai#3191). Each can be set in
 `[tester.resources]` of the host file, which the running service reads again as it does the
 settings under Running. A misspelt name there is refused, and so is a file whose figures are
-not good without those of the rules. The owner's channels and the
-operator change one with a command, and that goes over the host file's figure:
+not good without those of the rules. A change that is read wakes the waiting steps too. The
+owner's channels and the operator change one with a command, and that goes over the host file's figure:
 
     hgl-ai rules set tester.step_backfill_seconds.HOST 60 --reason TEXT
 
