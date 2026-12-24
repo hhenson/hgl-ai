@@ -135,14 +135,14 @@ impl Fleet {
     }
 
     /// The deputy's `evt.roles.question`, as its bridge publishes it.
-    async fn deputy_says(&self, thread: &str, id: &str, body: Value) {
+    async fn deputy_says(&self, name: &str, thread: &str, id: &str, body: Value) {
         let about = About {
             ask: Some(thread.into()),
             ..About::default()
         };
         let draft = Draft::new("evt.roles.question", body).id(id).about(about);
         let draft = draft
-            .from_seat(deputy().written(), "deputy")
+            .from_seat(name, "deputy")
             .binding("claude-a", "model-a");
         let bridge = self.bus.connect("bridge.host-a");
         bridge.publish(draft).await.unwrap();
@@ -586,12 +586,6 @@ async fn only_the_operator_relays() {
     );
 }
 
-fn deputy() -> Seat {
-    Seat::Control {
-        name: "deputy".into(),
-    }
-}
-
 fn chosen(mut body: Value, model: &str) -> Value {
     body["model"] = json!(model);
     body
@@ -640,6 +634,66 @@ async fn a_conversation_goes_to_the_deputy() {
     fleet.give_deputy(Some("peer"), &["quick"]).await;
     let c = fleet.said("r-9", start("Renamed")).await;
     assert_eq!(fleet.thread(&c).await["seat"], "peer");
+}
+
+/// The deputy's threads stay its own under a new name, whoever has the old one then.
+#[tokio::test]
+async fn a_renamed_deputy_keeps_its_threads() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Before")).await;
+    fleet.notes(1).await;
+    fleet.give_deputy(Some("peer"), &["quick"]).await;
+    fleet.said("r-2", say(&c, "And now?")).await;
+    let notes = fleet.notes(2).await;
+    let to: Vec<_> = notes.iter().map(|n| n.1["to"].as_str().unwrap()).collect();
+    assert_eq!(to, ["deputy", "peer"]);
+
+    let message = json!({ "type": "message", "text": "Here." });
+    fleet.deputy_says("peer", &c, "m-1", message.clone()).await;
+    // Its turn from before the change ends after it.
+    fleet
+        .deputy_says("deputy", &c, "m-2", message.clone())
+        .await;
+    let other = Seat::Control {
+        name: "deputy".into(),
+    };
+    fleet.seat_says(other, &c, "m-3", message).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    assert_eq!(handled(&mut up, "m-2").await, Handled::Done);
+    assert!(matches!(handled(&mut up, "m-3").await, Handled::Refused(_)));
+}
+
+/// Many links stay beside the record, which has the first of them.
+#[tokio::test]
+async fn every_link_is_kept() {
+    let fleet = Fleet::new().await;
+    fleet.give_deputy(None, &["quick"]).await;
+    let mut up = fleet.start().await;
+    let c = fleet.said("r-1", start("Which?")).await;
+    let links: Vec<_> = (1..=5000)
+        .map(|n| json!({ "to": format!("demo#{n}"), "text": "One of the many records" }))
+        .collect();
+    let body = json!({ "type": "message", "text": "These.", "links": links });
+    fleet.deputy_says("deputy", &c, "m-1", body).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let t = fleet.thread(&c).await;
+    let kept = t["messages"][1]["links"].as_array().unwrap();
+    assert!(!kept.is_empty() && kept[..] == links[..kept.len()]);
+    assert!(json!(kept).to_string().len() <= 16 << 10);
+    assert_eq!(
+        (&t["cut"], &t["messages"][1]["body"]),
+        (&json!(true), &json!("These."))
+    );
+    let full = async || fleet.show(&["show", &c]).await.unwrap().value;
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
+    // Also once the record has dropped the message.
+    for i in 0..52 {
+        fleet.said(&format!("s-{i}"), say(&c, "More.")).await;
+    }
+    assert_eq!(fleet.thread(&c).await["older"], 4);
+    assert_eq!(full().await["messages"][1]["links"], json!(links));
 }
 
 /// A note names its thread and message, and to the deputy the model: the message's, or else
@@ -720,7 +774,7 @@ async fn the_deputys_messages_keep_their_links() {
     ] {
         body["type"] = json!("message");
         body["text"] = json!("So.");
-        fleet.deputy_says(&c, id, body).await;
+        fleet.deputy_says("deputy", &c, id, body).await;
         assert_eq!(handled(&mut up, id).await, Handled::Done);
     }
     let t = fleet.thread(&c).await;
@@ -775,7 +829,9 @@ async fn the_deputy_alone_answers_in_its_thread() {
         assert!(why.contains("deputy alone answers"), "{why}");
     }
     assert_eq!(fleet.thread(&c).await, before);
-    fleet.deputy_says(&c, "m-4", message.clone()).await;
+    fleet
+        .deputy_says("deputy", &c, "m-4", message.clone())
+        .await;
     assert_eq!(handled(&mut up, "m-4").await, Handled::Done);
     // In another seat's thread every seat is heard, as before.
     fleet.seat_says(worker(), &other, "m-5", message).await;

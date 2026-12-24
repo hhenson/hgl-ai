@@ -36,7 +36,9 @@ message, request, health check or start. The health check `inputs` names what is
   that message, or else the one that the conversation was started with. One that is not in
   `deputy.models` is refused. Where the thread's row has gone from the menu since, the note names
   none and the menu's default answers.
-- In a thread of the deputy's no other seat is heard (`may_speak`, `src/store.rs`).
+- In a thread of the deputy's no other seat is heard (`may_speak`, `src/store.rs`). It is known by
+  its role, and its notes go to the name that the rules give it now. So a new name keeps the open
+  threads; their record still shows the one that they were opened with.
 - `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
   not, since it answers nothing.
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
@@ -247,7 +249,7 @@ shows the values in force.
 | `messages_kept` | 50 | 1 to 500 | The newest messages in a record |
 | `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
 | `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
-| `text_kib` | 16 | 1 to 64 | One text in a record |
+| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |

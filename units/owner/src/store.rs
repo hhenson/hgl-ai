@@ -251,6 +251,7 @@ pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revisi
             };
             if let Some(there) = &there {
                 whole.message.body.clone_from(&there.message.body);
+                whole.message.links.clone_from(&there.message.links);
             }
             if there.as_ref() == Some(&whole) {
                 break;
@@ -310,19 +311,17 @@ async fn base(hub: &dyn Hub, t: Thread, ev: &Event, opened: Option<&Opened>) -> 
     }
 }
 
-/// Whether the sender of `ev` may speak in the thread that `how` opened: in the deputy's the
-/// deputy alone answers. This is the one place of the check.
-fn may_speak(how: Option<&Opened>, ev: &Event) -> std::result::Result<(), Refused> {
-    let (Some(how), Sender::Seat(from)) = (how, &ev.sender) else {
-        return Ok(());
-    };
-    let seat = how.seat.written();
-    if !how.deputy || *from == seat {
+/// Whether the seat that sent `msg` may speak in the thread that `how` opened: in the
+/// deputy's the deputy alone answers. It is known by its role, which its bridge stamps, so
+/// also under a new name. This is the one place of the check.
+fn may_speak(how: Option<&Opened>, msg: &Message) -> std::result::Result<(), Refused> {
+    if how.is_none_or(|how| !how.deputy) || msg.env.role.as_deref() == Some(DEPUTY) {
         return Ok(());
     }
+    let from = msg.env.from_seat().map(|seat| seat.written());
     Err(refuse(format!(
-        "{} is {seat}'s, and {seat} alone answers in it, not {from}",
-        ev.thread
+        "in the deputy's thread the deputy alone answers, not {}",
+        from.unwrap_or_default()
     )))
 }
 
@@ -353,7 +352,6 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             Some(t) => Some(self::base(hub, t, ev, opened.as_ref()).await?),
             None => None,
         };
-        may_speak(opened.as_ref(), ev)?;
         let mut after = fold(base.as_ref(), ev, seat)?;
         if let (Some(base), Some(of)) = (&base, revision)
             && let Some(event) = decided(hub, ev, base, &after).await?
@@ -391,6 +389,7 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
     Ok(match (kept, whole) {
         (Some(m), Some(whole)) => Some(model::Message {
             body: whole.message.body,
+            links: whole.message.links,
             ..m.clone()
         }),
         (Some(m), None) => Some(m.clone()),
@@ -671,10 +670,29 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             return Err(refuse(format!("thread {} exists", ev.thread)).into());
         }
     }
+    may_speak(opened(hub, &ev.thread).await?.as_ref(), msg)?;
     record(hub, &ev, limits).await.map(|_| ())
 }
 
 // ---- The owner's words ----
+
+/// The deputy's name in the rules `rules`; `None` where they have no deputy.
+fn deputy_name(rules: &Value) -> Option<&str> {
+    let deputy = rules.get("deputy")?;
+    Some(deputy["name"].as_str().unwrap_or(DEPUTY))
+}
+
+/// The seat that the notes of a thread go to: the one that it was opened with, or the deputy
+/// under the name that it has now.
+async fn seat_now(hub: &dyn Hub, how: &Opened) -> Result<Seat> {
+    if how.deputy
+        && let Some(rules) = hub.doc_get(RULES).await?
+        && let Some(name) = deputy_name(&rules.value)
+    {
+        return Ok(Seat::Control { name: name.into() });
+    }
+    Ok(how.seat.clone())
+}
 
 /// The roles of `seat` in the rules that the owner can talk to.
 const ADDRESSED: [&str; 3] = ["controller", "architect", "designer"];
@@ -685,9 +703,9 @@ const ADDRESSED: [&str; 3] = ["controller", "architect", "designer"];
 pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<(Seat, bool)> {
     let rules = hub.doc_get(RULES).await?;
     let rules = rules.ok_or_else(|| refuse("the rules are not there, so no seat is known"))?;
-    let deputy = rules.value.get("deputy");
-    let deputy = deputy.map(|d| d["name"].as_str().unwrap_or(DEPUTY));
-    if let Some(name) = deputy.filter(|name| wanted.is_none_or(|wanted| wanted == *name)) {
+    if let Some(name) =
+        deputy_name(&rules.value).filter(|name| wanted.is_none_or(|wanted| wanted == *name))
+    {
         return Ok((Seat::Control { name: name.into() }, true));
     }
     let rows = rules.value["seat"].as_array().cloned().unwrap_or_default();
@@ -1181,7 +1199,7 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
     if let Some(about) = about {
         draft = draft.about(about);
     }
-    hub.send_note_to(&how.seat, draft).await?;
+    hub.send_note_to(&seat_now(hub, &how).await?, draft).await?;
     Ok(())
 }
 
@@ -1342,7 +1360,10 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
             .iter_mut()
             .find(|m| id.is_some() && m.id.as_ref() == id);
         match (kept, whole.n) {
-            (Some(m), _) => m.body = whole.message.body,
+            (Some(m), _) => {
+                m.body = whole.message.body;
+                m.links = whole.message.links;
+            }
             (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),
             // Of an event that was refused in the end.
             _ => {}
