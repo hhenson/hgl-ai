@@ -105,17 +105,10 @@ export function step(name, reason) {
 const reported = ({ state }) => state?.name === "WAITING" && state.for === "owner" && state.detail === "blocked";
 
 /**
- * The task's state. Unit state writes `for: owner` for each task that the coordinator
- * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
- * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
- * A reported block is no such wait. `asked`: a question about the task is open, so a block
- * waits for the answer.
+ * The task's state, with a reported block by a word of its own. `asked`: a question about the
+ * task is open, so a block waits for the answer.
  */
-function stateOf(t, asked = false) {
-  if (reported(t)) return asked ? t.state : { ...t.state, for: "blocked" };
-  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
-  return parked ? { ...t.state, for: "room" } : t.state;
-}
+const stateOf = (t, asked = false) => (reported(t) && !asked ? { ...t.state, for: "blocked" } : t.state);
 
 /** Whether a person has to do something before the task goes on. */
 const person = (t, asked) => stateOf(t, asked)?.for === "owner";
@@ -553,12 +546,10 @@ export function story(rows, reviews, now, blocked = false) {
     }
     open = null;
   };
-  let [asked, bound] = [false, false];
+  let asked = false;
   for (const r of rows) {
     const at = time(r.at);
-    // As in `stateOf`: before it had a worker, it can only have waited for a place.
-    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
-    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
+    const reason = r.change?.for;
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
