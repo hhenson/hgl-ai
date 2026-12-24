@@ -101,13 +101,14 @@ until the kit reads it (#2649).
 Each state in which the lander refuses, waits or stops, against the card in
 `design/v3/3-contracts.md` (#4306). `merge` stands for
 `hgl-ai land override merge REPO#PR HEAD --reason TEXT`, which line 8 of a status names
-while a line is unmet and Git has found no conflict. `drop` stands for
+while a line is unmet and `merge` could land that head. `drop` stands for
 `hgl-ai land override drop`.
 
 | State | Shown | Way past it |
 | --- | --- | --- |
 | Evidence is missing or fails: review, sign-off, findings, gate, risk, hold label, freeze, open question, closing keyword, hygiene, a change of two units, a loss | lines 1 to 7, or `evt.lander.refused` | supply it, or `merge` |
 | The settings have no fitting row for the change | line 1 or 5 | the owner sets the row, or `merge` |
+| The designer's read of a contract change is asked for at an older visit, as after a push of the same commit (#4305) | line 1, with both places | `merge` |
 | Evidence of the change cannot be read | the health checks `evidence` and `landing` | `merge` |
 | The head moved, conflicts with `main` or is on it, or the pull request is closed | `evt.lander.refused` or the override's refusal | none: ask for the new head |
 | An ask waits for a head that is gone | `hgl-ai land pending` | `drop` |
@@ -120,7 +121,7 @@ while a line is unmet and Git has found no conflict. `drop` stands for
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
-| A saved document of the lander cannot be read: `doc.lander.dispatch`, or the head of `doc.lander.evidence` | the health check `landing`, or no start | **none yet**: a rewrite of it needs a contract |
+| A saved document of the lander cannot be read: `doc.lander.dispatch`, or the head of `doc.lander.evidence` | the health check `landing`, or no start | **none yet**: a rewrite of it needs a contract, and no issue is filed for that yet |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
 ### An override that merges
@@ -134,8 +135,11 @@ while a line is unmet and Git has found no conflict. `drop` stands for
 - **Its turn.** It goes ahead of each ask that waits. It waits for a push that is under
   way. An earlier push that cannot be settled refuses it, with the command that sets that
   one aside.
-- **The record.** One `evt.lander.status` has the lines as they stand. It is of the
-  override's request and has no place in the queue. `evt.lander.landed` has the mark
+- **The settings** are read again for each try and last before the push. An override that
+  they no longer allow is refused, unless its push was taken before that.
+- **The record.** An `evt.lander.status` has the lines as they stand. It is of the
+  override's request and has no place in the queue. Another one follows if a later try finds
+  other lines or another `main`, or if the kit asks again and nothing has landed. `evt.lander.landed` has the mark
   `override`, who asked, the reason, each line that did not hold and each unit that the
   change touches. A line that was not judged counts as one that did not hold.
 - **The queue.** The pull request needs no ask. One that waits leaves the queue with the
@@ -144,7 +148,8 @@ while a line is unmet and Git has found no conflict. `drop` stands for
   between the judgement and the push, and at once for a head that moved or conflicts.
 - **No answer yet.** While its own push is not settled, or the hub or the lease is lost,
   the kit asks again every 30 s, also after the command has stopped waiting. Repeat the
-  command with `--id ID` to read the outcome.
+  command with `--id ID` to read the outcome. How an override ended stays in
+  `doc.lander.dispatch` until the kit has recorded it, whatever other overrides follow.
 - A lander from before #4306 does not start on the saved attempt of an override, until an
   attempt by the rules has followed it.
 
@@ -157,7 +162,8 @@ not over does: a copy of the repository has another identity too and must not se
 Other faults can hold up all as well, such as a backup without the attempt's mark.
 
 Line 1 of each ask that waits for this has the reason and the command that sets the
-attempt aside. It needs no change of the code or of the lander's documents:
+attempt aside. An error of the network passes by itself, so wait for the next look first.
+The command is always whole, and the reason is cut to what it leaves. It needs no change of the code or of the lander's documents:
 
 ```
 hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
@@ -172,7 +178,8 @@ hgl-ai land override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
    states the landing. The second host gets it with the next one. `missed` is taken
    whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
-   way the mark moves first, so no late push of the attempt can land.
+   way the mark moves first, so no late push of the attempt can land. The kit's reply to a
+   way that is done has no text, so what `main` showed is in `evt.lander.override` alone.
 
 - The attempt's own ask leaves the queue, as after any `drop`: the owner or the operator can
   ask for that head again. The other asks stay.
@@ -326,8 +333,8 @@ holds, line 1 is `missing` and no gate is asked for. Each check asks all of this
   lander saw the receiver name another visit than before. The receiver names no push, so
   one that was told of before that place proves nothing. Of the first visit that the lander
   saw, the events alone decide. One that puts an older note on record does not count, and
-  line 1 names both places. The coordinator does not ask again yet, so such a change waits
-  until it sees another visit.
+  line 1 names both places. The coordinator does not ask again yet (#4305), so such a change
+  waits until it sees another visit, or until the operator's `merge`.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion

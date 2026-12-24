@@ -1,5 +1,5 @@
 //! Operator client. Only the service can authorize or apply the request.
-use crate::{git::full_head, redact::redact, schema};
+use crate::{git::full_head, redact::redact, schema, standing::LINE};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
@@ -148,18 +148,15 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
     Ok(Draft::new("req.lander.override", body).id(id.unwrap_or_else(hub::new_id)))
 }
 
-/// It has room for a refusal that names the command past it.
-const REASON: usize = 512;
+/// What a refusal can hold to be shown.
+pub(crate) fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c)
+}
 
 /// A peer's reason is untrusted. Show it only as short plain words that
 /// redaction leaves unchanged. Never try to mask part of an escaped value.
-fn refusal_reason(reason: Option<&str>) -> String {
-    let plain = |s: &str| {
-        !s.trim().is_empty()
-            && s.len() <= REASON
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || " .,:;()#_-".contains(c))
-    };
+pub(crate) fn refusal_reason(reason: Option<&str>) -> String {
+    let plain = |s: &str| !s.trim().is_empty() && s.len() <= LINE && s.chars().all(is_plain);
     match reason {
         None => "refused".into(),
         Some(s) if plain(s) && redact(s) == s => s.into(),
@@ -345,7 +342,7 @@ mod tests {
             "see /home/someone/key",
             "line\nbreak",
             " ",
-            "a".repeat(REASON + 1).as_str(),
+            "a".repeat(LINE + 1).as_str(),
         ] {
             assert_eq!(refusal_reason(Some(reason)), "reason withheld", "{reason}");
         }

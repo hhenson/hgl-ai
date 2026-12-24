@@ -1237,7 +1237,10 @@ async fn the_owners_ask_ends_at_a_head_that_has_moved() -> Result<()> {
     fleet.ask("owner", worded(&fleet)).await?;
     until(&lander, &hub, ended).await;
     assert_eq!(stated(&hub, REFUSED)[0].body["kind"], "BLOCKED");
-    says_word(&stated(&hub, STATUS).pop().unwrap(), "owner");
+    let last = stated(&hub, STATUS).pop().unwrap();
+    says_word(&last, "owner");
+    // It would be refused too.
+    assert!(!row(&last, 8).1.contains("override merge"), "{}", last.body);
     assert!(fleet.gates.lock().unwrap().is_empty());
     assert_eq!(fleet.on(MAIN).await?, s.main);
     running.stop().await?;

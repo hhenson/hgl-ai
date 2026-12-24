@@ -9,6 +9,7 @@ use crate::{
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     settings::Figures,
+    standing::way_past,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -138,6 +139,18 @@ impl Record {
         }
     }
 
+    /// See [Journal::stuck].
+    fn stuck(&self, why: &str, now: &str) -> Stuck {
+        let a = &self.ask;
+        let command = format!(
+            "hgl-ai land override drop {}#{} {} --at {} --ask-id {} --attempt {} --was {} \
+             --receiver {now} --reason TEXT",
+            a.repo, a.pr, a.head, a.revision, a.request, self.nonce, self.primary
+        );
+        let then = ". If it stays and the forge is no copy, set it aside: ";
+        Stuck(way_past(why, then, &command))
+    }
+
     fn validate(&self, repo: &str) -> Result<()> {
         let a = &self.ask;
         let s = &self.staged;
@@ -186,11 +199,19 @@ struct Dropped {
     aside: Option<Value>,
 }
 
-/// The last override that landed its head. The kit can run the way again before it
-/// has recorded that, and another attempt can have followed by then.
+/// How an override ended. The kit can run its way again before it has recorded that,
+/// and other overrides can have followed by then.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ended {
+    Landed(Merged),
+    /// An operator set its attempt aside.
+    SetAside,
+}
+
+/// What an override landed.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Merged {
-    by: String,
     pub merge: String,
     pub previous_main: String,
     pub unmet: Vec<Value>,
@@ -266,7 +287,8 @@ struct Kept {
     queue: Queue,
     attempt: Option<Record>,
     dropped: Option<Dropped>,
-    merged: Option<Merged>,
+    /// By the request of each override whose answer the kit has not recorded.
+    ends: BTreeMap<String, Ended>,
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
@@ -382,7 +404,7 @@ impl Journal {
                 queue: Queue::new(repo)?,
                 attempt: None,
                 dropped: None,
-                merged: None,
+                ends: BTreeMap::new(),
                 fences: Vec::new(),
                 refusal: None,
                 counted: Counted::default(),
@@ -408,7 +430,10 @@ impl Journal {
             queue,
             attempt,
             dropped: serde_json::from_value(part("dropped"))?,
-            merged: serde_json::from_value(part("merged"))?,
+            ends: match value.get("ends") {
+                Some(ends) => serde_json::from_value(ends.clone())?,
+                None => BTreeMap::new(),
+            },
             fences: match value.get("fences") {
                 Some(fences) => serde_json::from_value(fences.clone())?,
                 None => Vec::new(),
@@ -445,14 +470,36 @@ impl Journal {
         let own = |r: &&Record| r.outstanding() && r.over.is_some();
         self.record().filter(own).map(|r| r.ask.request.as_str())
     }
-    /// What the override `by` landed.
-    pub fn merged(&self, by: &str) -> Option<&Merged> {
-        self.kept.merged.as_ref().filter(|m| m.by == by)
+    /// How the override `by` ended, until the kit has recorded its answer.
+    pub fn ended(&self, by: &str) -> Option<&Ended> {
+        self.kept.ends.get(by)
     }
-    /// Whether an operator set the attempt of the override `by` aside.
-    pub fn gave_up(&self, by: &str) -> bool {
-        let last = self.kept.dropped.as_ref();
-        last.is_some_and(|d| d.aside.is_some() && d.ask.request == by)
+    /// [Self::ended] by the saved journal, without its lease. The inner `None`: a push
+    /// of the override waits to be settled.
+    pub async fn of_override(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Option<Ended>>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        if let Some(ended) = doc.value["ends"].get(by) {
+            return Ok(Some(Some(serde_json::from_value(ended.clone())?)));
+        }
+        let attempt = &doc.value["attempt"];
+        let open = attempt["over"].is_object()
+            && attempt["ask"]["request"] == by
+            && (attempt["state"] == "Dispatched" || attempt["state"] == "Landed");
+        Ok(open.then_some(None))
+    }
+    /// Keep how the override `by` ended. Those that the kit has recorded go.
+    async fn end(&self, kept: &mut Kept, by: &str, ended: Ended) -> Result<()> {
+        for id in self.kept.ends.keys() {
+            let record = format!("doc.lander.override.{id}");
+            if self.hub.doc_get(&record).await?.is_some() {
+                kept.ends.remove(id);
+            }
+        }
+        kept.ends.insert(by.into(), ended);
+        Ok(())
     }
     /// The first attempts, and what became of each.
     pub fn counted(&self) -> &Counted {
@@ -638,8 +685,8 @@ impl Journal {
         if let Some(dropped) = &kept.dropped {
             value["dropped"] = json!(dropped);
         }
-        if let Some(merged) = &kept.merged {
-            value["merged"] = json!(merged);
+        if !kept.ends.is_empty() {
+            value["ends"] = json!(kept.ends);
         }
         if !kept.fences.is_empty() {
             value["fences"] = json!(kept.fences);
@@ -726,17 +773,16 @@ impl Journal {
     /// it (#4297). `now`: the forge's identity.
     pub fn stuck(&self, why: &anyhow::Error, now: &str) -> Stuck {
         let why = format!("{why:#}");
-        let Some(r) = self.record() else {
-            return Stuck(why);
-        };
-        // A status line is cut at its end, and the command has to fit.
-        let why: String = why.chars().take(100).collect();
-        let a = &r.ask;
-        Stuck(format!(
-            "{why}. If the forge is no copy, set it aside: hgl-ai land override drop {}#{} {} \
-             --at {} --ask-id {} --attempt {} --was {} --receiver {now} --reason TEXT",
-            a.repo, a.pr, a.head, a.revision, a.request, r.nonce, r.primary
-        ))
+        match self.record() {
+            Some(record) => record.stuck(&why, now),
+            None => Stuck(why),
+        }
+    }
+
+    /// Whether the last attempt, which is over, lets no other follow.
+    pub async fn blocks(&self, remote: &Remotes) -> Option<Stuck> {
+        let now = remote.identity().await.ok()?;
+        self.follows(remote, &now).await.err()?.downcast().ok()
     }
 
     /// Set the last attempt aside for the override `by`, so that it holds up no
@@ -802,6 +848,13 @@ impl Journal {
         let mut kept = self.kept.clone();
         kept.attempt = None;
         let first = self.count_first;
+        let missed = match named.outcome {
+            Some(outcome) => outcome == Said::Missed,
+            None => record.state == State::Missed,
+        };
+        if missed && !queued {
+            self.end(&mut kept, &ask.request, Ended::SetAside).await?;
+        }
         match (named.outcome, mark) {
             (Some(Said::Landed), Some(mark)) => {
                 ensure!(
@@ -1043,7 +1096,9 @@ impl Journal {
     /// The one push of an override (#4306). It sets the evidence aside and nothing
     /// else: the receiver, the head, the base, the visit and the mark are checked as
     /// in [Self::dispatch], and it is settled in the same way. `ask` names the
-    /// override's request, and `answered` the receiver and the visit.
+    /// override's request, and `answered` the receiver and the visit. `allowed` is asked
+    /// last before the push: whether the settings still allow it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_over(
         &mut self,
         remote: &Remotes,
@@ -1052,6 +1107,7 @@ impl Journal {
         mark: String,
         answered: (&str, &str),
         over: Over,
+        allowed: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         ensure!(!self.outstanding(), UNSETTLED);
         self.sent = Sent::No;
@@ -1096,6 +1152,7 @@ impl Journal {
         let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
         let next = remote.mark(&record.mark, &attempt).await?;
         self.refresh().await?;
+        allowed()?;
         self.push(remote, &record, &next).await
     }
 
@@ -1204,12 +1261,12 @@ impl Journal {
             // still to be stated ends by that.
             let refusing = self.refusing().map(|a| a.request.as_str());
             kept.queue.landed(record.ask.pr, refusing);
-            kept.merged = Some(Merged {
-                by: record.ask.request.clone(),
+            let landed = Ended::Landed(Merged {
                 merge: record.staged.merge.clone(),
                 previous_main: record.staged.main.clone(),
                 unmet: over.unmet.clone(),
             });
+            self.end(&mut kept, &record.ask.request, landed).await?;
         } else {
             kept.queue.settle(&record.ask, true)?;
         }

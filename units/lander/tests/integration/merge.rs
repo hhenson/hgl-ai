@@ -1,9 +1,13 @@
 //! The operator's `merge`: one head lands whatever it lacks (#4306).
-use super::renew::{aside, attempt_of, record, refusal, renew};
+use super::renew::{aside, attempt_of, record, refusal, renew, second_change};
 use super::*;
 
 fn over(fleet: &Fleet, id: &str) -> Draft {
-    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head});
+    over_of(id, 34, &fleet.rig.staged.head)
+}
+
+fn over_of(id: &str, pr: u64, head: &str) -> Draft {
+    let item = json!({"repo":"demo","pr":pr,"head":head});
     let body = json!({"way":"merge","item":item,"reason":"no builder,\nand no reviewer"});
     Draft::new("req.lander.override", body).id(id)
 }
@@ -208,6 +212,9 @@ async fn set_aside_after(after: usize) -> Result<bool> {
         let reply = aside(&fleet, "aside", &open, &[("outcome", "missed")]).await?;
         assert_eq!(reply.state, Said::Done, "{reply:?}");
         assert_eq!(attempt_of(&hub), Value::Null);
+        // A later drop does not make it forget that before the kit asks again.
+        fleet.ask("coordinator", fleet.landing()).await?;
+        dropped(&fleet, "land-34", "drop-other").await?;
         fleet.clock.advance(seconds(RETRY));
         let why = refusal(ask.await?);
         assert!(
@@ -233,5 +240,79 @@ async fn an_override_that_cannot_be_settled_is_set_aside() -> Result<()> {
     while !set_aside_after(after).await? {
         after += 1;
     }
+    Ok(())
+}
+
+/// This write of the journal fails, and another override lands before the kit asks
+/// again. `false`: the first had no push that `main` holds then.
+async fn followed_after(after: usize) -> Result<bool> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    hub.cut(KEY, after);
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        tokio::pin!(ask);
+        tokio::select! {
+            biased;
+            reply = &mut ask => panic!("no write left the push unsettled: {reply:?}"),
+            _ = running.wait(|s| !s.deferred.is_empty()) => {}
+        }
+        let first = fleet.on(MAIN).await?;
+        if first == fleet.rig.staged.main {
+            return Ok(false);
+        }
+        let (head, _) = second_change(&fleet).await?;
+        let next = over_of("merge-2", 35, &head);
+        let reply = fleet.ask("operator", next).await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        assert_ne!(fleet.on(MAIN).await?, first);
+        fleet.clock.advance(seconds(RETRY));
+        let reply = ask.await?;
+        assert_eq!(reply.state, Said::Done, "{reply:?}");
+        assert_eq!(record(&hub, "merge-1")["after"]["merge_commit"], first);
+        assert_eq!(stated(&hub, LANDED).len(), 2);
+        Ok(true)
+    };
+    let done = serving(&lander, act).await?;
+    running.stop().await?;
+    Ok(done)
+}
+
+#[tokio::test]
+async fn an_override_keeps_its_answer_when_another_follows() -> Result<()> {
+    let mut after = 0;
+    while !followed_after(after).await? {
+        after += 1;
+    }
+    Ok(())
+}
+
+/// The owner takes the sender out while the override is judged.
+#[tokio::test]
+async fn an_override_that_is_no_longer_allowed_is_not_pushed() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let landing = fleet.dir.path().join("landing.toml");
+    let act = async {
+        let judged = async {
+            hub.until(|hub| !stated(hub, STATUS).is_empty()).await;
+            let text = std::fs::read_to_string(&landing)?;
+            std::fs::write(&landing, text.replace("['operator']", "[]"))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reply, changed) = tokio::join!(
+            biased;
+            fleet.ask("operator", over(&fleet, "merge-1")),
+            judged
+        );
+        changed?;
+        reply
+    };
+    let why = refusal(serving(&lander, act).await?);
+    assert!(why.contains("do not name this sender"), "{why}");
+    assert!(attempts(&fleet.rig.primary).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    assert!(stated(&hub, LANDED).is_empty());
+    running.stop().await?;
     Ok(())
 }

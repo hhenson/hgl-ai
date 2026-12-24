@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     attempt::{Answer, Attempt, question},
     git::{CommitIdentity, GitEndpoint, GitWorkspace, Pushed, full_head},
-    standing::{Status, blocked, ends},
+    standing::gone,
 };
 
 pub const MARK: &str = "refs/lander/mark";
@@ -151,7 +151,7 @@ impl Remotes {
             "invalid target"
         );
         if head == main {
-            return Err(blocked("already on main"));
+            return Err(gone("BLOCKED", "already on main"));
         }
         let at_main = self
             .ws
@@ -166,11 +166,10 @@ impl Remotes {
             "head or main moved"
         );
         if self.ws.is_ancestor(head, main).await? {
-            return Err(blocked("already on main"));
+            return Err(gone("BLOCKED", "already on main"));
         }
         let Some(tree) = self.ws.merge_tree(main, head).await? else {
-            let why = "the head conflicts with main";
-            return Err(ends(Status::Fails, "blocked", "CONFLICT", why));
+            return Err(gone("CONFLICT", "the head conflicts with main"));
         };
         let staged_ref = landing_ref(pr);
         let staged = self

@@ -110,6 +110,56 @@ mod tests {
     };
     use hgl_ai_kit::{Message, Place, Time};
 
+    /// The record of a request with a repository and an ID of the greatest length.
+    #[test]
+    fn the_command_past_an_attempt_stays_whole_in_a_status_line() {
+        let ask = LandAsk {
+            repo: "r".repeat(100),
+            pr: 1_234_567,
+            head: "a".repeat(40),
+            issue: None,
+            asked_at: Time::UNIX_EPOCH,
+            request: "i".repeat(160),
+            revision: 12_345,
+            under_way: true,
+        };
+        let id = "0123456789abcdef".repeat(2);
+        let record = Record {
+            nonce: id.clone(),
+            ask,
+            staged: Staged {
+                pr: 1_234_567,
+                main: "b".repeat(40),
+                head: "a".repeat(40),
+                tree: "c".repeat(40),
+                merge: "d".repeat(40),
+            },
+            primary: id.clone(),
+            mark: "e".repeat(40),
+            state: State::Landed,
+            unit: GateUnit {
+                unit: "tree".into(),
+                platforms: Vec::new(),
+            },
+            proofs: Vec::new(),
+            read: None,
+            over: None,
+            review: Judgement {
+                revision: None,
+                outcome: Outcome::Waived { tier: 1 },
+            },
+        };
+        for why in ["no answer", &"a long reason ".repeat(60)] {
+            let said = record.stuck(why, &id).to_string();
+            assert!(said.len() <= crate::standing::LINE, "{said}");
+            assert!(said.starts_with(&why[..9]), "{said}");
+            let end = format!("--was {id} --receiver {id} --reason TEXT");
+            assert!(said.ends_with(&end), "{said}");
+            // The command shows it whole too.
+            assert_eq!(crate::overrides::refusal_reason(Some(&said)), said);
+        }
+    }
+
     #[test]
     fn original_receipts_match_the_two_stage_contract() -> Result<()> {
         let example = include_bytes!(

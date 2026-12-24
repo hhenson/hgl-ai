@@ -138,7 +138,7 @@ fn all_say(hub: &MemoryHub, prs: &[u64], what: &str) -> bool {
 }
 
 /// Pull request 35 of task 13: its head, with the files of 34, and its facts.
-async fn second_change(fleet: &Fleet) -> Result<(String, Vec<Message>)> {
+pub(super) async fn second_change(fleet: &Fleet) -> Result<(String, Vec<Message>)> {
     let (ws, s) = (&fleet.rig.primary, &fleet.rig.staged);
     let who = CommitIdentity {
         name: "test".into(),
@@ -381,7 +381,9 @@ async fn a_refusal_that_cannot_be_stated_hides_no_other_stall() -> Result<()> {
         s.head
     );
     let said = stated(&hub, STATUS);
-    assert!(said.iter().any(|m| row(m, 1).1.contains(&command)));
+    let shown = said.iter().find(|m| row(m, 1).1.contains(&command));
+    // It is over, and still first of two.
+    assert_eq!(shown.unwrap().body["queue"], json!({"place":1,"of":2}));
     assert!(stated(&hub, REFUSED).is_empty());
     let open = attempt_of(&hub);
     assert_eq!(open["ask"]["pr"], 35);
