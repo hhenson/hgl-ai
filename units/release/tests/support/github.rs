@@ -19,7 +19,7 @@ use hgl_ai_release::{
         app::Rights,
         http::{Method, Reply, Request, Transport},
     },
-    sources::Seen,
+    sources::Extra,
 };
 use serde_json::{Value, json};
 
@@ -35,6 +35,7 @@ pub trait Store: Send {
     fn holds(&self, of: &str, commit: &str) -> Option<bool>;
     /// Merge `head` into `main`, and give the new commit.
     fn merge(&mut self, head: &str) -> String;
+    fn tree(&self, commit: &str) -> String;
 }
 
 /// Commits as a graph alone.
@@ -44,6 +45,8 @@ pub struct Memory {
     parents: BTreeMap<String, Vec<String>>,
     /// Those that change a workflow.
     workflows: BTreeSet<String>,
+    /// The trees that are not a commit's own.
+    trees: BTreeMap<String, String>,
 }
 
 impl Memory {
@@ -52,6 +55,18 @@ impl Memory {
         let parents = parents.iter().map(|p| (*p).to_owned()).collect();
         self.parents.insert(id.clone(), parents);
         id
+    }
+
+    /// A commit with the tree of another one.
+    pub fn commit_like(&mut self, parents: &[&str], like: &str) -> String {
+        let id = self.commit(parents);
+        let tree = self.tree(like);
+        self.trees.insert(id.clone(), tree);
+        id
+    }
+
+    pub fn parents(&self, commit: &str) -> &[String] {
+        &self.parents[commit]
     }
 }
 
@@ -84,6 +99,11 @@ impl Store for Memory {
         let merged = self.commit(&[&main, head]);
         self.set("refs/heads/main", Some(&merged));
         merged
+    }
+
+    fn tree(&self, commit: &str) -> String {
+        let own = || format!("ee{}", &commit[2..]);
+        self.trees.get(commit).cloned().unwrap_or_else(own)
     }
 }
 
@@ -125,6 +145,8 @@ pub struct State<S> {
     pub lose: Option<usize>,
     /// An answer in place of the next one.
     pub next: Option<Reply>,
+    /// A sync commit gets a tree of its own, as a fault of the unit would give it.
+    pub another_tree: bool,
 }
 
 pub struct GitHub<S = Memory> {
@@ -205,6 +227,7 @@ impl<S: Store> GitHub<S> {
             annotated: BTreeMap::new(),
             lose: None,
             next: None,
+            another_tree: false,
         };
         Self {
             api: api.into(),
@@ -407,7 +430,7 @@ impl<S: Store> GitHub<S> {
                 None => none(),
             },
             ("GET", ["git", "commits", id]) => {
-                let tree = format!("{id:.38}ee");
+                let tree = self.state().store.tree(id);
                 let at = json!({ "date": "2026-12-01T10:00:00Z" });
                 answer(200, json!({ "tree": { "sha": tree }, "committer": at }))
             }
@@ -559,14 +582,43 @@ impl<S: Store> Transport for GitHub<S> {
 /// Git as the unit's copy does it, on the commits in memory.
 #[async_trait]
 impl Git for GitHub {
-    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<Seen> {
+    async fn fetch(&self, repo: &str, remote: &Remote) -> Result<String> {
         assert_eq!(remote.url, format!("{WEB}/{OWNER}/{repo}.git"));
         let who = remote.authorization.as_deref().unwrap();
         ensure!(self.may(who, repo, "contents", "read"), "git fetch failed");
-        Ok(Seen {
-            main: self.at("heads/main").unwrap(),
-            tags: Vec::new(),
-        })
+        self.state().calls.push("fetch".into());
+        Ok(self.at("heads/main").unwrap())
+    }
+
+    /// A commit has a higher number than its parents.
+    async fn beyond(&self, _: &str, of: &str, without: &str) -> Result<Vec<Extra>> {
+        let store = &self.state().store;
+        let only = |c: &&String| {
+            store.holds(of, c) == Some(true) && store.holds(without, c) == Some(false)
+        };
+        let commits = store.parents.keys().filter(only);
+        let extra = |commit: &String| Extra {
+            commit: commit.clone(),
+            tree: store.tree(commit),
+            at: self.clock.now(),
+            second: store.parents[commit]
+                .get(1)
+                .map(|p| (p.clone(), store.tree(p))),
+        };
+        Ok(commits.map(extra).collect())
+    }
+
+    async fn join(&self, _: &str, onto: &str, main: &str, by: &str, _: &str) -> Result<String> {
+        assert!(hgl_ai_release::git::is_person(by));
+        let mut state = self.state();
+        if state.another_tree {
+            return Ok(state.store.commit(&[onto, main]));
+        }
+        Ok(state.store.commit_like(&[onto, main], main))
+    }
+
+    async fn tree(&self, _: &str, commit: &str) -> Result<String> {
+        Ok(self.state().store.tree(commit))
     }
 
     async fn change(&self, _: &str, onto: &str, files: &[(&str, &str)], _: &str) -> Result<String> {

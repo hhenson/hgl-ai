@@ -30,6 +30,32 @@ pub struct Seen {
     pub tags: Vec<String>,
 }
 
+/// A commit that one side of a sync has and the other does not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extra {
+    pub commit: String,
+    pub tree: String,
+    pub at: Time,
+    /// Its second parent, with the tree of that.
+    pub second: Option<(String, String)>,
+}
+
+/// The side that a sync brings up holds a commit of its own, so nothing is pushed there.
+/// Only a person can put that right: trying again does not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreign {
+    pub commit: String,
+    pub at: Time,
+}
+
+impl std::fmt::Display for Foreign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the commit {} is on one side only", self.commit)
+    }
+}
+
+impl std::error::Error for Foreign {}
+
 /// One commit of the first-parent line of `main`: a landing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Landing {
@@ -61,6 +87,14 @@ pub trait Forge: Send + Sync {
 
     /// The title of a pull request.
     async fn title(&self, repo: &str, pr: u64) -> Result<String>;
+
+    /// The commits that `of` holds and `without` does not, the oldest first. The copy has
+    /// both: from [`Forge::look`] and [`Github::take_main`].
+    async fn beyond(&self, repo: &str, of: &str, without: &str) -> Result<Vec<Extra>>;
+
+    /// Move the forge's `main` forward from `from` to `commit`: for a repository that
+    /// changes on GitHub first.
+    async fn push_main(&self, repo: &str, commit: &str, from: &str) -> Result<()>;
 }
 
 /// What a tag stands on.
@@ -72,7 +106,7 @@ pub struct Tagged {
     pub at: Time,
 }
 
-/// GitHub as a preparation reads it. [`crate::github::Client`] is the real one.
+/// GitHub as a preparation reads it and a sync writes it. [`crate::github::Client`] is the real one.
 #[async_trait]
 pub trait Github: Send + Sync {
     /// The names of all tags.
@@ -83,6 +117,14 @@ pub trait Github: Send + Sync {
 
     /// Whether GitHub's `main` holds the commit.
     async fn on_main(&self, repo: &str, commit: &str) -> Result<bool>;
+
+    /// Bring GitHub's `main` up to `main`, the forge's as [`Forge::look`] saw it, by one
+    /// commit of `by` that has its tree. It gives the commit where GitHub's is then.
+    /// [`Foreign`]: GitHub's holds a commit of its own.
+    async fn bring_up(&self, repo: &str, main: &str, by: &str) -> Result<String>;
+
+    /// Bring GitHub's `main` into the copy, and say where it is.
+    async fn take_main(&self, repo: &str) -> Result<String>;
 
     /// For `health`: whether it can be asked, without asking it.
     fn check(&self) -> Option<Check> {
@@ -111,6 +153,12 @@ impl Forge for Absent {
     async fn title(&self, _: &str, _: u64) -> Result<String> {
         bail!(self.0)
     }
+    async fn beyond(&self, _: &str, _: &str, _: &str) -> Result<Vec<Extra>> {
+        bail!(self.0)
+    }
+    async fn push_main(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        bail!(self.0)
+    }
 }
 
 #[async_trait]
@@ -122,6 +170,12 @@ impl Github for Absent {
         bail!(self.0)
     }
     async fn on_main(&self, _: &str, _: &str) -> Result<bool> {
+        bail!(self.0)
+    }
+    async fn bring_up(&self, _: &str, _: &str, _: &str) -> Result<String> {
+        bail!(self.0)
+    }
+    async fn take_main(&self, _: &str) -> Result<String> {
         bail!(self.0)
     }
 }
