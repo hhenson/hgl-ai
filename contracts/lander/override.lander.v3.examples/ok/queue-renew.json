@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "ov-20261224-030",
+    "kind": "req.lander.override",
+    "v": 3,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-030"
+  },
+  "body": {
+    "way": "queue-renew",
+    "item": {
+      "repo": "hgl-ai",
+      "at": 4127,
+      "receiver": "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    },
+    "reason": "the saved queue cannot be read: asks[1] has no head",
+    "thread": "q-1a2b3c4d"
+  }
+}

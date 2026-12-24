@@ -35,7 +35,7 @@
     },
     "retry": {
       "type": "boolean",
-      "description": "v2's retry: waiting may change this ask's outcome, so the lander tries it again (Outcome::retry). A build_not_run ends the ask BLOCKED with retry false, as v2 (crates/gh/src/gate.rs decide, land/check/tests.rs scenario not run). Its retry is not this flag: when the watcher reports the gate's not_run_wait stall, the coordinator sends a new req.lander.land by rule, a new request (workflow 4)."
+      "description": "v2's retry: waiting may change this ask's outcome, so the lander tries it again (Outcome::retry). A build_not_run ends the ask BLOCKED with retry false, as v2 (crates/gh/src/gate.rs decide, land/check/tests.rs scenario not run). Its retry is not this flag: the coordinator sends a new req.lander.land by itself after the rules' `stall_limits.not_run_wait`, a new request (hgl-ai#3908)."
     },
     "missing_platforms": {
       "type": "array",
@@ -53,7 +53,7 @@
         "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
         "description": "summary.v1 id."
       },
-      "description": "Added (#3389): with build_not_run, the builds and test runs of this ask's own gate that were not run and that ended it, by the ids that evt.watcher.stall's ids name later. The report of one of them renews this ask's attempt and no other's, on whatever main. Absent or empty where the builder refused the gate's request: then no work is on record and no report will come."
+      "description": "Added (#3389): with build_not_run, the builds and test runs of this ask's own gate that were not run and that ended it. No report of them is needed for a new try: the coordinator asks again by itself (`retry`), and names them to the controller once its tries are over. Absent or empty where the builder refused the gate's request: then no work is on record."
     },
     "main": {
       "type": "string",

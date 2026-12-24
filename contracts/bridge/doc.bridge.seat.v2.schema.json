@@ -466,6 +466,42 @@
       ],
       "description": "v2 EndedRecord: the landed or closed note that ended the task here. Left out: v2 `StoredEnd.stream` (crates/bus/src/leases.rs), the HGL_NOTES generation that v2's lease store keeps beside the record, fixed before its first write; the bridge's own."
     },
+    "renewed": {
+      "type": "array",
+      "description": "Added (hgl-ai#4387): each rewrite of this document by `override.bridge` `seat-renew`, the oldest first. Absent: never rewritten. What was lost is in the rewrite's raw copy, the override record's `before`.",
+      "items": {
+        "type": "object",
+        "required": [
+          "turns_whole"
+        ],
+        "description": "One rewrite. The bridge writes all four fields.",
+        "properties": {
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The override request's id, under which the raw copy and the record are."
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The document's revision before the rewrite."
+          },
+          "turns_whole": {
+            "type": "boolean",
+            "description": "True only if every row of `turns` was kept, and `turn` was kept or got its end from its published `started` event. False also where an earlier `renewed` could not be read, since what that one lost is not known. A reader that needs the history of turns, as the lander after a loss in EVT, reads every row of `renewed` and takes anything but `true` in one as a document that it cannot read."
+          },
+          "lost": {
+            "type": "array",
+            "description": "The parts that were dropped, each once.",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{0,63}(\\[[0-9]{1,9}\\])?$",
+              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
+            }
+          }
+        }
+      }
+    },
     "cleared": {
       "type": "boolean",
       "description": "Added (card): the worker or topic was cleared with its task; it starts no turn, a note that comes for it is dropped naming the clearing, and a bind for it is refused, unless it says that the task's issue was opened again (req.bridge.bind `again`, a worker's only). The document stays, marked. That bind takes the mark and `ended` away and starts the worker's new life in the same document: `bindings`, `voided` and `turns` stay as they are, the new binding has the next number, and the lander reads the task's old turns here."

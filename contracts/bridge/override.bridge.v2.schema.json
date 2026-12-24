@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.bridge, v2 (hgl-ai#4387): the ways of `req.bridge.override`, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. v1's seven ways are unchanged. New, which a closed list takes only with the next number: `seat-renew`. The bounds are override.v2's. A note's way names it by `item.id` and `item.at`; a tree's by `item.id`, its key, and `item.host`; `ready` by the task, the pull request and the head; `turns` by the task; `seat-renew` by the seat's key, the revision and the host. `skip` and `unskip` are the kit's, not ways of this unit. v1 stays while a unit.toml names it.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "enum": [
+        "deliver",
+        "ready",
+        "drop",
+        "move",
+        "tree-remove",
+        "tree-set-branch",
+        "turns",
+        "seat-renew"
+      ]
+    },
+    "item": {
+      "type": "object",
+      "description": "The item, named exactly, as the operator read it (override.v2 item)."
+    },
+    "value": {
+      "description": "move: the seat, by its parts; tree-set-branch: the branch. No other way takes one, and `seat-renew` refuses one."
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "way": {
+          "const": "deliver"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it (`--at REVISION`), or `none` for a note that has no document yet (`--at none`).",
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "const": "none"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "at"
+          ],
+          "description": "The note, by its envelope id and its document's revision. Left out of v2 ResendArgs: `seat` and `seq` (the envelope id names the note, and the document names its seat), `since`, `until` and `dry_run` (a way names one note)."
+        }
+      },
+      "description": "deliver: bypass a control: the note's turn starts though the seat is held or limited."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "ready"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            },
+            "pr": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The pull request that Ready acts on, where one exists for the task. The bridge refuses where the forge's pull request for the task is another, or is there where none is named, or its head is not `head`."
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The head the operator read: the Ready is for this commit only."
+            }
+          },
+          "required": [
+            "repo",
+            "issue",
+            "head"
+          ]
+        }
+      },
+      "description": "ready: bypass a control: a turn in which the role publishes Ready for that head though no `test` note said pass. No v2 source."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "drop"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it (`--at REVISION`), or `none` for a note that has no document yet (`--at none`).",
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "const": "none"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "at"
+          ],
+          "description": "The note, by its envelope id and its document's revision. Left out of v2 ResendArgs: `seat` and `seq` (the envelope id names the note, and the document names its seat), `since`, `until` and `dry_run` (a way names one note)."
+        }
+      },
+      "description": "drop: rewrite a record: a note that waits is given up."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "move"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The note's envelope id."
+            },
+            "at": {
+              "description": "The revision of doc.bridge.note.<id> as `hgl-ai bridge status` showed it (`--at REVISION`), or `none` for a note that has no document yet (`--at none`).",
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "const": "none"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "at"
+          ],
+          "description": "The note, by its envelope id and its document's revision. Left out of v2 ResendArgs: `seat` and `seq` (the envelope id names the note, and the document names its seat), `since`, `until` and `dry_run` (a way names one note)."
+        },
+        "value": {
+          "$ref": "./seat-parts.v1.schema.json",
+          "description": "The seat the note goes to, by its parts (seat-parts.v1): a control seat, or a worker of the note's own task (reader check: its repo and issue are the note's `about`). A moved answer to an ask ends the first seat's wait for it.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "worker",
+                "control"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "description": "move: rewrite an envelope: a note that waits goes to another seat, a control seat or a worker of its own task (page 4, the operator's table). A note of the coordinator is not moved but dropped, and `step` decides again."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "tree-remove"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18})?$",
+                  "description": "v3's place: a task's tree's key, or a main tree's."
+                },
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "The place's key, as `tree list` prints it (cmd.tree.list, cmd.tree.remove): a task's `<host>=<repo>=<issue>`, which removes the task's whole place on that host (its tree and its test, debug and gate trees) or nothing, or a main tree's `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Added: the host whose bridge runs tree."
+            }
+          },
+          "required": [
+            "id",
+            "host"
+          ],
+          "description": "v2 tree RemoveArgs named SEAT REPO ISSUE [--review]; here the key names a place, removed whole (cmd.tree.remove)."
+        }
+      },
+      "description": "tree-remove (rewrite a record): the bridge on that host runs `hgl-ai tree remove` with the key and `--salvage`."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "tree-set-branch"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "oneOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$",
+                  "description": "v3's key."
+                },
+                {
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}\\.[a-z0-9][a-z0-9_-]{0,31}\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}-[1-9][0-9]{0,18}(-review)?$",
+                  "description": "v2's tree_key, of a tree v2 made."
+                }
+              ],
+              "description": "v2 SetBranchArgs.TREE: the tree's key, as `tree list` prints it. A tree's key names one checkout on one host, in fields that `=` parts (no host, repository or seat holds `=`), so the three forms never meet: a task's tree `<host>=<repo>=<issue>`, one per task and host, whoever its user (a seat, or the builder), so a handoff keeps it; a test, debug or gate tree `<host>=<repo>=<issue>=<suffix>`, one of each suffix on a host (cmd.tree.copy); a main tree `<host>=<repo>`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]`, of a tree v2 made, has no `=` and is taken too."
+            },
+            "host": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Added: the host whose bridge runs tree."
+            }
+          },
+          "required": [
+            "id",
+            "host"
+          ]
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "description": "v2 SetBranchArgs.BRANCH."
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "description": "tree-set-branch: rewrite a record: `hgl-ai tree set-branch` on that host."
+    },
+    {
+      "properties": {
+        "way": {
+          "const": "turns"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The task's issue."
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "The task whose turns are given again."
+        },
+        "value": {
+          "type": "null"
+        }
+      },
+      "description": "turns: rewrite a record: the bridge publishes again, from the task's workers' documents (doc.bridge.seat.<seat> `turns[]`), each turn end as it was published: the same evt.bridge.turn, under its own id, with its family, can_write, start_head and end_head, and each round-end-done statement under its own; so a lander that lost one can read the chain of turns from `main` to the reviewed head again (page 4, \"A part of that history is not enough\"). It writes no turn end anew and changes none. No v2 source."
+    },
+    {
+      "description": "seat-renew (rewrite a record), `hgl-ai bridge override seat renew SEAT --at REVISION --host HOST --reason TEXT [--thread ID] [--id ID]`: gets past a `doc.bridge.seat.<seat>` that cannot be read. Each part that reads stays as it is; only what does not read is dropped. A part is a top-level field, or one row of `bindings`, `turns`, `asks`, `topics` or the bridge's private `events`; it reads if the contract and the bridge's own reader take it. The raw document is kept whole: it is the record's `before`, also when the request is asked again after a crash. If the result still cannot be read, only the seat, the used binding numbers and `renewed` are written, so the way always gets past. No binding number is used twice: `voided` gets each one, up to the highest used, that no kept binding has. The binding in force stays so only if `bindings`, `voided`, `ended`, `closing` and `cleared` could all be read; otherwise each kept one is `void`, and the coordinator binds the worker again. A turn that ran and cannot be read gets its end from its published `started` event: failed, by `restart`. A control seat's topics are listed again from its topic documents that are not cleared. The document's `renewed` says what was lost; the reply and the record's `set_aside` name it too, and where a row of `turns` was dropped they say that its host's tree may hold work that was not pushed. Refused where the bridge that is asked can read the document; where there is none, or it is not at `at` (the refusal states its revision now); where `host` is not the host of the bridge that answers; where that bridge runs a turn of the seat now; and for a control seat that another host's bridge may still hold: `serving` names another host or cannot be read, and the document was written less than two minutes ago. A value that is not JSON is outside this way.",
+      "properties": {
+        "way": {
+          "const": "seat-renew"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id",
+            "at",
+            "host"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^(worker\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.[1-9][0-9]{0,18}|control\\.([A-Za-z0-9-]|_[0-9a-f]{2})+|topic\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.([A-Za-z0-9-]|_[0-9a-f]{2})+\\.[1-9][0-9]{0,18})$",
+              "description": "SEAT: the seat as `doc.bridge.seat.<seat>` keys it (seat-parts.v1, each part in key-token.v1): `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`. Never a written name."
+            },
+            "at": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "`--at REVISION`: the document's revision as the operator read it. Never `none`: a seat with no document has nothing to renew."
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+              "description": "`--host HOST`: the host whose bridge does it: the seat's own, or another where that bridge is away."
+            }
+          }
+        },
+        "value": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum. An operator who could write the document could write a turn's end, and no way out makes a result."
+        }
+      }
+    }
+  ]
+}

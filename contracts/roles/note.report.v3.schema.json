@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "As note.report.v1 `text`: UTF-8 Markdown for the asker's turn. It says that no helper starts, and why."
+    },
+    "of": {
+      "enum": [
+        "debug",
+        "tests"
+      ],
+      "description": "What was asked for: evt.roles.asked `ask`."
+    },
+    "ask": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The ask whose wait this ends: the evt.roles.asked envelope id, as env.about.ask carries it."
+    },
+    "build": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The build that the ask names, where it names one."
+    },
+    "run": {
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+      "description": "The test run that the ask names, where it names one."
+    },
+    "waited_s": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. No limit passed; that is note.report.v2."
+    },
+    "branch": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum."
+    },
+    "head": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum."
+    }
+  },
+  "required": [
+    "text",
+    "of",
+    "ask"
+  ],
+  "description": "note.report v3: the coordinator's own word that it refuses an ask for a helper, so that none starts (hgl-ai#4336, hgl-ai#4333): for example, the helper's role has no entry in the rules' mix. A helper's report stays note.report.v1, and the bridge's word that none came in time stays note.report.v2; a reader tells the three apart by the envelope's `v`. The coordinator sends it at once, to the asker alone, once for each ask: env.about.ask is the ask, env.sender is `coordinator`, and env.seat, env.seat_parts and env.role are absent, since no helper speaks. It ends the wait as a report does and starts the asker's turn. It proves nothing about the work."
+}
