@@ -146,10 +146,12 @@ async fn an_escalation_reaches_the_owner_through_the_real_program() {
     let rules = connect("rules").await.unwrap();
     let row = json!({ "event": "evt.coordinator.decision",
         "when": { "action": ["escalate"], "state": ["applied"] } });
-    rules
-        .doc_create("doc.rules.rules", json!({ "urgent": [row] }))
-        .await
-        .unwrap();
+    let mut wakes = row.clone();
+    wakes["stage"] = json!("beside");
+    wakes["per_day"] = json!(10);
+    let rows = json!({ "urgent": [row], "deputy": {},
+        "wakes": { "rows": [wakes], "gather_minutes": 0 } });
+    rules.doc_create("doc.rules.rules", rows).await.unwrap();
 
     let daemon = Daemon(command(&["serve"]).spawn().unwrap());
     let coordinator = connect("coordinator").await.unwrap();
@@ -179,6 +181,11 @@ async fn an_escalation_reaches_the_owner_through_the_real_program() {
         (&json!(title), &json!(link))
     );
     assert_eq!(sent["channel"], "ntfy");
+    // The deputy got its note, and the item names it.
+    let mut item = sent;
+    while item["wake"].is_null() {
+        item = writes.next().await.unwrap().unwrap().value;
+    }
     let request = (title.to_owned(), format!("{title}\n{link}\n"));
     assert_eq!(
         requests.try_iter().collect::<Vec<_>>(),
@@ -205,7 +212,11 @@ async fn an_escalation_reaches_the_owner_through_the_real_program() {
         ["doc.notifier.item.route-1", "doc.notifier.item.route-2"]
     );
 
-    // The operator's commands: the ways, and one that the unit refuses.
+    // The operator's commands: the wakes, the ways, and one that the unit refuses.
+    let wakes = command(&["wakes"]).output().unwrap();
+    let text = String::from_utf8(wakes.stdout).unwrap();
+    let row = "evt.coordinator.decision action=escalate state=applied (beside): ";
+    assert!(text.contains(row), "{text}");
     let ways = command(&["override"]).output().unwrap();
     assert_eq!(String::from_utf8(ways.stdout).unwrap(), "skip\nunskip\n");
     let refused = command(&["override", "skip", "route-2", "--reason", "a test"])
