@@ -501,9 +501,9 @@ async fn a_stop_after_any_step_leaves_an_agent_that_ends_the_order() {
         (Marked, Kill, true, &[OLD], OLD, None),
         (Marked, Reboot, true, &[OLD], OLD, None),
         (Journaled, Kill, true, &[OLD], OLD, None),
-        (Journaled, Reboot, true, &[OLD], OLD, Some(HALF)),
-        (Replaced, Kill, true, &[NEW], OLD, Some(HALF)),
-        (Replaced, Reboot, true, &[NEW], OLD, Some(HALF)),
+        (Journaled, Reboot, true, &[OLD], OLD, None),
+        (Replaced, Kill, true, &[NEW], OLD, None),
+        (Replaced, Reboot, true, &[NEW], OLD, None),
         (Installed, Kill, true, &[NEW], NEW, None),
         (Installed, Reboot, true, &[NEW], NEW, None),
         // The new one is taken for one that fails.
@@ -516,7 +516,7 @@ async fn a_stop_after_any_step_leaves_an_agent_that_ends_the_order() {
         (Marked, Kill, false, &[OLD], OLD, None),
         (Marked, Reboot, false, &[OLD], OLD, None),
         (Journaled, Kill, false, &[OLD], OLD, None),
-        (Journaled, Reboot, false, &[OLD], OLD, Some(HALF)),
+        (Journaled, Reboot, false, &[OLD], OLD, None),
         (Replaced, Kill, false, &[NEW, OLD], OLD, None),
         (Replaced, Reboot, false, &[NEW, OLD], OLD, None),
         (Installed, Kill, false, &[NEW, OLD], OLD, None),
@@ -547,6 +547,15 @@ async fn a_stop_after_any_step_leaves_an_agent_that_ends_the_order() {
             "{case}"
         );
         assert_eq!(ended["failed"][MAIN], json!(failed), "{case}");
+        // Neither moved nor failed: the same version can be ordered again.
+        let id = cut.p.flight.as_ref().unwrap().id();
+        let again = version == OLD && failed.is_none();
+        assert_eq!(
+            ended["interrupted"],
+            json!(again.then_some(id)),
+            "{case}: {}",
+            ended["reason"]
+        );
         let Inspection::Complete { installed, .. } = cut.local.image.lock().unwrap().clone() else {
             panic!("{case}: left halfway");
         };

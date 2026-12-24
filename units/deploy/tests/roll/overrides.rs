@@ -62,6 +62,28 @@ async fn a_restart_in_checking_does_not_end_an_override_on_two_hosts() {
     running.stop().await.unwrap();
 }
 
+/// Nor does one in the middle of the install.
+#[tokio::test(start_paused = true)]
+async fn a_restart_within_the_install_does_not_end_an_override() {
+    let (mut f, running) = queued().await;
+    let p = order(&f, "demo").await;
+    let mut local = Fake::new(false);
+    local.stop = Some(tokio::sync::Notify::new());
+    tokio::select! {
+        () = local.stop.as_ref().unwrap().notified() => {}
+        r = f.apply(&p, &local) => panic!("not interrupted: {r:?}"),
+    }
+    let (candidate, prior) = pair();
+    *local.image.lock().unwrap() = Inspection::Incomplete { candidate, prior };
+    f.apply(&p, &local).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.len() == 1);
+    install(&mut f, "demo").await;
+    install(&mut f, "other").await;
+    assert!(f.tick().await.asks.is_empty());
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_read_that_fails_once_does_not_end_an_override() {
     let (mut f, running) = queued().await;

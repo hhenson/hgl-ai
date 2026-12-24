@@ -31,6 +31,7 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
+const CUT_OFF: &str = "interrupted install";
 /// The least time for an agent to see its new program and end: a few of its looks.
 const OWN_END: Duration = Duration::from_secs(4 * upgrade::EVERY.as_secs());
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
@@ -822,7 +823,16 @@ impl Deployer<'_, '_> {
         match status {
             Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
                 self.record.installed = None;
-                self.record.reason = Some("incomplete transaction".into());
+                let installing = matches!(self.record.state, State::Checking | State::Installing);
+                if installing && !just_invoked {
+                    // A stop of the agent or a reboot cut the helper off, and nothing has
+                    // judged the version. `restore` keeps to this also after a restart.
+                    self.record.withdrawn = true;
+                    self.record.reason = Some(CUT_OFF.into());
+                    self.record.interrupted = Some(self.flight.id().into());
+                } else {
+                    self.record.reason = Some("incomplete transaction".into());
+                }
             }
             Inspection::Complete {
                 installed,
@@ -967,7 +977,13 @@ impl Deployer<'_, '_> {
         let (_, base) = self.change();
         self.before_wait().await?;
         match self.healthy(&base).await {
-            Some(true) if self.record.withdrawn => self.cancel(ENDED, false).await,
+            Some(true) if self.record.withdrawn => {
+                let cut_off = self.record.interrupted.as_deref() == Some(self.flight.id());
+                match cut_off && !self.ended {
+                    true => self.cancel(CUT_OFF, true).await,
+                    false => self.cancel(ENDED, false).await,
+                }
+            }
             Some(true) => self.finish(true).await,
             None => self.save().await,
             Some(false) => {

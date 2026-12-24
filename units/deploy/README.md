@@ -150,8 +150,10 @@ tick decides it, at the latest after `wait`. The command shows `pending` and the
 request's ID after 30 seconds. Give the same `--id` again for the outcome.
 
 A restart or a failed read before the install does not end an override or a
-rollback, unless `interruptions` orders in a row end so. A refusal or a
-roll-back does.
+rollback, unless `interruptions` orders in a row end so. Nor does a restart in the
+middle of the helper's install: the agent takes that back, and the version did not
+fail. A refusal or any other roll-back does, also after an install that the helper
+itself gave up.
 
 What an override rolled is then wanted, until a landing that comes after the
 override was taken, or a later roll. So is what a signed order rolled, once
@@ -177,7 +179,7 @@ of the host file:
 | `requests` | 512 | Unsigned request IDs remembered. An older request is refused. |
 | `signed` | 1024 | Signed orders from elsewhere, for good. |
 | `restarts` | 16 | Finished restarts kept per host. |
-| `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
+| `interruptions` | 10 | Orders in a row that end before the install or in it, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |

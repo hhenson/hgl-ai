@@ -66,7 +66,7 @@ pub struct Limits {
     pub signed: usize,
     /// Finished restarts kept for each host.
     pub restarts: usize,
-    /// Orders in a row that end interrupted, before their install, and then
+    /// Orders in a row that end interrupted, before or in their install, and then
     /// end their request. An override holds up the ordinary rolls meanwhile.
     pub interruptions: usize,
     /// Between two questions to a process that has started, until the one to
