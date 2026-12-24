@@ -83,14 +83,15 @@ impl Trees {
         }
         let _guard = self.lock_clone(&p.repo)?;
         let clone = self.layout.clone_dir(&p.repo)?;
-        let surveyed = self.survey(p, &clone, salvage);
+        let mut written = Vec::new();
+        let surveyed = self.survey(p, &clone, salvage, &mut written);
         if salvage {
             // Whatever the survey needed: without the forge the caller asks again.
             self.forge_answers(p)?;
         }
         let journal = match surveyed {
             Ok(journal) => journal,
-            Err(why) if salvage => return self.keep_place(p, &clone, &why),
+            Err(why) if salvage => return self.keep_place(p, &clone, &why, &written),
             Err(why) => return Err(why),
         };
         self.commit_removal(p, &journal)?;
@@ -140,9 +141,21 @@ impl Trees {
     }
 
     /// Judge each tree of the place, and save its work where `salvage` asks for it. Returns
-    /// the removal's journal.
-    fn survey(&self, p: &Place, clone: &Path, salvage: bool) -> Result<Value> {
+    /// the removal's journal. `files` gets each file of the salvage, also where a later step
+    /// fails.
+    fn survey(
+        &self,
+        p: &Place,
+        clone: &Path,
+        salvage: bool,
+        files: &mut Vec<PathBuf>,
+    ) -> Result<Value> {
         let key = &p.key;
+        let life = if p.task.is_some() {
+            p.life()?
+        } else {
+            Default::default()
+        };
         let trees = p.trees(self)?;
         // A gate tree is scratch: what it holds is never saved.
         let kept_of: Vec<_> = trees
@@ -158,8 +171,7 @@ impl Trees {
         let mut copies = Vec::new();
         let mut unpublished = Vec::new();
         let mut patches = BTreeMap::new();
-        // The mark names each file of the salvage: the first can be moved away alone.
-        let mut files = Vec::new();
+        let mut loose = None;
         for tree in trees {
             if tree.suffix.is_some() {
                 copies.push(tree.key.clone())
@@ -222,7 +234,7 @@ impl Trees {
                 (_, true, None) => false,
                 (_, true, Some(oid)) => !self.is_pushed(&src, oid, tips)?,
                 (Some(file), false, _) => !self.published(&tree.dir, file, &head, tips)?,
-                (None, false, _) => !self.partial_pushed(&src, &head, tips)?,
+                (None, false, _) => !self.partial_pushed(&src, &tree.repo, &head, tips)?,
             };
             if !salvage {
                 let mut what = Vec::new();
@@ -256,6 +268,11 @@ impl Trees {
                     .map(|b| format!("refs/heads/{b}"))
                     .into_iter()
                     .collect::<Vec<_>>();
+                if loose.is_none() {
+                    // It can refuse the place, so it comes before the first file of the
+                    // salvage. The task's own tree is the first: `work` is complete.
+                    loose = Some(self.loose_files(p, &kept_of, clone, &work)?);
+                }
                 let who = Seat::new(tree.suffix.unwrap_or("task"))?;
                 let (patch, staged) = self
                     .salvage_tree(
@@ -281,32 +298,24 @@ impl Trees {
             ));
         }
         let saved = self.salvage_path(patches)?;
+        // The mark names each file of the salvage: the first can be moved away alone.
         files.extend(saved.clone());
         files.sort();
         files.dedup();
-        let files = files
-            .iter()
-            .map(|path| {
-                let bytes = path
-                    .symlink_metadata()
-                    .map_err(|e| TreeError::io(path, e))?;
-                Ok(json!({"path":path,"bytes":bytes.len()}))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let life = if p.task.is_some() {
-            p.life()?
-        } else {
-            Default::default()
-        };
+        let files = keep::list(files)?;
         let branch = branch.or(life.branch);
         let mut receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
         // Last: a place that is kept whole needs no copy of its files.
-        if p.task.is_some()
-            && let Some(kept) = self.keep_evidence(p, &kept_of, clone, &work)?
-        {
-            receipt["kept"] = kept;
+        if p.task.is_some() {
+            let loose = match loose {
+                Some(loose) => loose,
+                None => self.loose_files(p, &kept_of, clone, &work)?,
+            };
+            if !loose.is_empty() {
+                receipt["kept"] = self.keep_evidence(p, loose)?;
+            }
         }
         Ok(
             json!({"result":receipt,"old":old,"life":life.life,"unknown":life.unknown,

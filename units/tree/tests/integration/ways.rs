@@ -508,11 +508,56 @@ fn a_place_with_too_many_files_to_list() {
     many_links(&tree, 3000);
     f.free(KEY, turn("impl"));
     stalled(&f, &["remove", KEY], Value::Null, REMOVE);
-    assert!(tree.join("src/README").is_file());
-    let saved = kept(&f, KEY).join("demo#12");
-    // Beside them are `src` and the records.
-    assert!(fs::read_dir(saved).unwrap().count() > 3000);
+    // Work that takes two patches, of which none is written.
+    let src = tree.join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    f.git
+        .run(&src, ["restore", "--source=HEAD", "--worktree", "base"])
+        .unwrap();
+    let saved = kept(&f, KEY);
+    for entry in fs::read_dir(f.root.join("work/salvage")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(name.starts_with("kept-demo#12-"), "{name}");
+    }
+    let note = fs::read_to_string(format!("{}.json", saved.display())).unwrap();
+    assert!(note.contains("too many to list"), "{note}");
+    // Beside the links are `src` and the records.
+    let saved = saved.join("demo#12");
+    assert!(fs::read_dir(&saved).unwrap().count() > 3000);
+    let staged = ["diff", "--cached", "--name-only"];
+    let staged = f.git.run(&saved.join("src"), staged).unwrap();
+    assert_eq!(staged, "base\n");
     goes_on(&f, 70);
+}
+
+/// The patch of the first tree is written before the second one stops the salvage. The place
+/// holds that work too, but the patch does not stay behind unnamed.
+#[test]
+fn a_patch_of_a_salvage_that_stopped_is_named() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    fs::write(tree.join("src/draft"), "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    fs::write(debug.join("task.json"), "{").unwrap();
+    let saved = kept(&f, KEY);
+    let draft = saved.join("demo#12/src/draft");
+    assert_eq!(fs::read_to_string(draft).unwrap(), "draft");
+    let note = fs::read(format!("{}.json", saved.display())).unwrap();
+    let note: Value = serde_json::from_slice(&note).unwrap();
+    let files = note["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{note}");
+    let patch = Path::new(files[0]["path"].as_str().unwrap());
+    let text = fs::read_to_string(patch).unwrap();
+    assert!(text.contains("+draft"), "{text}");
+    fs::rename(&saved, f.root.join("dealt-with")).unwrap();
+    let name = patch.file_name().unwrap().to_str().unwrap();
+    let left = format!("unsaved work in salvage/{name}");
+    stalled(&f, &REOPEN, Value::Null, &left);
+    fs::remove_file(patch).unwrap();
+    f.ok(&REOPEN, Value::Null);
 }
 
 /// The first request of the next life can be for a copy.

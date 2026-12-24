@@ -101,7 +101,16 @@ impl Trees {
 
     /// Remove the place by keeping it whole, because `why` stops every other salvage. As in
     /// each removal, one rename commits it. Requires the place and clone locks.
-    pub(crate) fn keep_place(&self, p: &Place, clone: &Path, why: &TreeError) -> Result<Value> {
+    /// The mark and the note list what the salvage that stopped had `written` by then: the
+    /// place holds the same work.
+    pub(crate) fn keep_place(
+        &self,
+        p: &Place,
+        clone: &Path,
+        why: &TreeError,
+        written: &[PathBuf],
+    ) -> Result<Value> {
+        let files = list(written)?;
         let kept = self.kept_dir(&p.root)?;
         let life = p.life_left();
         let branch = p
@@ -122,7 +131,7 @@ impl Trees {
         // No local branch goes: `old` is null.
         let journal = json!({"result":receipt,"old":null,"life":life.life,
             "unknown":life.unknown,"opened":life.opened,"disposal":"keep",
-            "kept":kept.path(),"saved":[kept.path()],"why":reason(why)});
+            "kept":kept.path(),"saved":[kept.path()],"files":files,"why":reason(why)});
         self.pin(clone, &p.root, &p.root, &p.kept_trees(self)?)?;
         self.commit_removal(p, &journal)?;
         let _ = kept.keep();
@@ -362,7 +371,7 @@ impl Trees {
         let kept = kept
             .filter(|dir| self.is_kept(dir))
             .ok_or_else(|| invalid("the removal journal names no kept place"))?;
-        note(kept, &journal["result"], &journal["why"])?;
+        note(kept, &journal["result"], journal)?;
         let now = p.retired();
         let mut freed = 0;
         for tree in p.every(self)? {
@@ -466,7 +475,7 @@ impl Trees {
         let mut receipt = journal["result"].clone();
         // With the tree in `kept` only the end is missing. What is at `dir` then is newer.
         if real_dir(dir)? && read_dir(kept)?.is_empty() {
-            note(kept, &receipt, &journal["why"])?;
+            note(kept, &receipt, journal)?;
             let whole = [PathBuf::new()];
             self.pin(&clone, dir, dir, &whole)?;
             receipt["freed_bytes"] = self.move_kept(&clone, dir, dir, kept, &whole)?.into();
@@ -761,6 +770,19 @@ pub(crate) fn saved_paths(journal: &Value) -> Vec<String> {
     paths
 }
 
+/// The files of a salvage as a journal lists them.
+pub(crate) fn list(files: &[PathBuf]) -> Result<Vec<Value>> {
+    files
+        .iter()
+        .map(|path| {
+            let file = path
+                .symlink_metadata()
+                .map_err(|e| TreeError::io(path, e))?;
+            Ok(json!({"path":path,"bytes":file.len()}))
+        })
+        .collect()
+}
+
 /// Whether a file that a journal lists is still there as it was written.
 pub(crate) fn is_listed(file: &Value) -> bool {
     file["path"].as_str().is_some_and(|path| {
@@ -894,10 +916,11 @@ fn reason(why: &TreeError) -> String {
 
 /// For the person who reads the kept directory: `<kept>.json` beside it, so that no file of
 /// the place has to give way.
-fn note(kept: &Path, receipt: &Value, why: &Value) -> Result<()> {
+fn note(kept: &Path, receipt: &Value, journal: &Value) -> Result<()> {
     publish(
         &note_path(kept),
-        &json!({"key":receipt["key"],"at":utc_now_stamp(),"branch":receipt["branch"],"why":why}),
+        &json!({"key":receipt["key"],"at":utc_now_stamp(),"branch":receipt["branch"],"why":journal["why"],
+            "files":journal["files"]}),
     )
 }
 
