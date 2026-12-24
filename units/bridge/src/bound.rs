@@ -1846,6 +1846,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let name = "worker.impl.demo.12";
@@ -1911,6 +1912,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let task = json!({"repo":"demo","issue":12});
@@ -1955,6 +1957,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let host = bus.host().unwrap().to_owned();
@@ -2048,6 +2051,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let worker = Seat::Worker {

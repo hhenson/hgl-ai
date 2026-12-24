@@ -904,6 +904,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let cfg = SeatConfig {
@@ -941,6 +942,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let host = kit::testing::player::PLAYED_HOST;
@@ -2086,6 +2088,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         fill_legacy_seat(&handler).await;
@@ -2168,6 +2171,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let sender = &handler.bus;
@@ -2591,6 +2595,7 @@ mod relay_tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let mut cfg = handler.cfg.clone();

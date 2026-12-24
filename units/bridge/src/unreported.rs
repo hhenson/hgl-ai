@@ -56,9 +56,13 @@ async fn tell<'a>(
         if list(value, "events").iter().any(draft) {
             continue;
         }
-        // The report, or this word, is here and waits for the asker's turn.
-        let mut notes = pending.clone().filter_map(|d| d.message.as_ref().ok());
-        if notes.any(|msg| replies::candidate(&bus.senders, value, ask, msg)) {
+        // The report, or this word, is here and waits for the asker's turn. One that is
+        // not proven ends no wait, and is held until this word does.
+        let mut here = false;
+        for msg in pending.clone().filter_map(|d| d.message.as_ref().ok()) {
+            here = here || replies::prove(bus, value, ask, msg).await?.is_some();
+        }
+        if here {
             continue;
         }
         if asked_at(bus, ask, id).await?.is_some_and(|at| !overdue(at)) {
@@ -198,6 +202,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         (p, bus)
@@ -303,6 +308,31 @@ mod tests {
         look(&bus, &value, &[Delivery::detached(report)], &mut told).await;
         assert!(notes(&p).is_empty() && told.is_empty());
         look(&bus, &value, &[], &mut told).await;
+        assert_eq!(notes(&p).len(), 1);
+    }
+
+    /// A row that names no work is proven by its event alone. Where the hub let that go,
+    /// the report that is here ends nothing, so the wait ends by the word.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_that_is_not_proven_keeps_no_word_back() {
+        let (p, bus) = player();
+        p.clock.advance(chrono::Duration::seconds(9999));
+        let mut old = row("ask-a");
+        for key in ["ref", "ref_kind"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let value = json!({"seat":worker(),"asks":[old]});
+        let env = json!({"id":"n-1","kind":"note.report","v":1,"time":"20261218T000000Z",
+            "sender":"bridge.two","role":"debugger","about":about(Some("ask-a")),
+            "to_parts":worker()});
+        let body = json!({"of":"debug","ask":"ask-a","run":RUN,"text":"Cause: a race."});
+        let bytes = serde_json::to_vec(&json!({"env":env,"body":body})).unwrap();
+        let report = Message::decode(&bytes, kit::Place::new("notes", 1)).unwrap();
+        let of = ("doc.bridge.seat.worker.impl.demo.12", &value);
+        let found = replies::admit(&bus, of, None, &report).await.unwrap();
+        assert!(found.is_none());
+        let pending = [Delivery::detached(report)];
+        look(&bus, &value, &pending, &mut BTreeSet::new()).await;
         assert_eq!(notes(&p).len(), 1);
     }
 

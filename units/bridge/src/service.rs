@@ -187,6 +187,7 @@ pub(super) async fn start(
         publications: Default::default(),
         bound: Default::default(),
         senders: senders.map_err(kit::HubError::Invalid)?,
+        kin: Default::default(),
         link: Some(link.clone()),
     };
     let (requests, rx) = mpsc::channel(16);
@@ -793,6 +794,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
@@ -874,6 +876,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let ask = || {
@@ -972,6 +975,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let key = "doc.bridge.seat.control.desk";
@@ -1046,6 +1050,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let cfg = SeatConfig {
@@ -1187,6 +1192,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let mut bridge = Bridge {
@@ -1347,6 +1353,7 @@ mod tests {
             bound: Default::default(),
             contracts: bridge.bus.contracts.clone(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let live = successor.hub.doc_get(key).await.unwrap().unwrap();
@@ -1444,6 +1451,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let mut bridge = Bridge {

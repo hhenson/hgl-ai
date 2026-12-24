@@ -30,6 +30,18 @@ fn address(into: &mut Value, to: &Value, control: &str, parts: &str) {
     }
 }
 
+/// The role in which the seat `to` asks.
+fn role(to: &Value) -> &'static str {
+    match to["role"].as_str() {
+        None => "designer",
+        Some("impl") => "implementor",
+        Some("debug") => "debugger",
+        Some("test") => "test-writer",
+        Some("pin") => "pin-updater",
+        Some(_) => "reviewer",
+    }
+}
+
 /// The builder's record of the build that answers `ask` of the seat `to`, as
 /// the seat's `row` requested it. Returns the body of its `note.build`.
 pub(super) async fn builder_wrote(
@@ -63,7 +75,7 @@ pub(super) async fn builder_wrote(
         "status":status,"steps":[{"name":"compile","status":status}],
         "started_at":"20261217T000000Z","log_dir":""});
     let mut env = json!({"id":ask,"kind":"req.builder.run","v":2,"time":"20261217T000000Z",
-        "sender":p.identity("bridge"),"about":task,"role":"implementor",
+        "sender":p.identity("bridge"),"about":task,"role":role(to),
         "reply":"_INBOX.bridge.host-a.ask","until":"20261217T000500Z"});
     address(&mut env, to, "seat", "seat_parts");
     let mut record = summary.clone();
@@ -116,7 +128,7 @@ pub(super) async fn direct_wrote(p: &Player, to: &Value, row: &Value) -> Value {
     let mut note = note;
     note["purpose"] = json!(body["purpose"].as_str().unwrap_or("iterate"));
     let mut env = json!({"id":ask,"kind":"req.tester.run","v":1,"time":"20261217T000000Z",
-        "sender":p.identity("bridge"),"about":request["about"],"role":"designer",
+        "sender":p.identity("bridge"),"about":request["about"],"role":role(to),
         "reply":"_INBOX.bridge.host-a.ask","until":"20261217T000500Z"});
     address(&mut env, to, "seat", "seat_parts");
     let mut run = note.clone();
@@ -460,6 +472,8 @@ async fn a_tester_record_with_a_target_too_many_proves_nothing() {
         }
         if n == 2 {
             pass["purpose"] = json!("gate");
+            // Of another event, so that the good run is the one of its own.
+            bad["asked"]["event"]["id"] = json!("built-other");
         }
         if n < 3 {
             tester.doc_update(&name, bad, doc.revision).await.unwrap();
@@ -524,7 +538,12 @@ async fn a_run_of_another_plan_or_scope_leaves_the_wait() {
         if let Some((name, change)) = wrong.get(n) {
             let mut said = note.clone();
             let doc = format!("doc.tester.run.{id}");
-            amend(&h, "tester", &doc, |run| change(run, &mut said)).await;
+            // Of another event, so that the good run is the one of its own.
+            amend(&h, "tester", &doc, |run| {
+                run["asked"]["event"]["id"] = json!(format!("event-{n}"));
+                change(run, &mut said);
+            })
+            .await;
             notes.push((*name, said));
         } else {
             notes.push(("good", note));

@@ -424,9 +424,10 @@ read, and every write is guarded by its revision.
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
-  ends. The seat's own asks that a topic note answers settle before the
-  topic's admission or closing write, under the seat's record held through
-  it, and only once no send of them is publishing.
+  ends. The seat's own asks that a closure ends settle before the topic's
+  admission or closing write. One that a reply answers goes after the topic's
+  admission, once the note is claimed. Both are under the seat's record, held
+  through the admission, and only once no send of them is publishing.
 
 A control seat's note that names no issue opens no topic, as `note.triage`, which names
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
@@ -688,7 +689,13 @@ A reply is from the builder's or the tester's identity in the contracts' hub
 files (singleton or per host; a host must own the work that it states), is
 addressed to the exact seat, and agrees with the request and with the builder's
 or the tester's record of the work. A reply that the bridge cannot prove stays
-queued and the wait stays.
+queued and the wait stays. So does a report that cites an open ask for a helper: it
+starts no turn before it is proven or the wait is over, at the latest by `helper_report_s`.
+
+The saved request has to be the seat's own: its kind, a bridge as sender, the worker's
+role, the task and any `notify`. A reply that states another task than the request does
+ends no wait, also where the ask's row names none. The document of a control seat or a
+topic does not say its role, so there the request has only to state one.
 
 An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
 `of_build`; roles does not see them. A successful build that awaits tests keeps
@@ -706,9 +713,14 @@ wait that is over, or lack the ask that a turn's note answers. The hub keeps fiv
 revisions, so one text is written once: a try again takes the record that is there.
 
 A retry or a `fresh` answers for the ask only where it is the one finished
-attempt in force at the same request: two finished retries are both held. That
-check reads every build or run record, and is made only for an attempt after the
-first. The bridge looks at the records again just before it claims the note. The
+attempt in force at the same request: two finished retries are both held, and so are
+two runs of one event. Where the work was replaced, the attempt has to be the one that
+`replaced.by` leads to, or one made after that. An ask's `ref` can be a later attempt
+than its request names, where the records lead from the one to the other.
+To find the attempts, the bridge reads each build or run record once for what it was
+asked, and keeps that in memory. One look reads at most 256 that it does not know, so
+that a long history does not hold up the seats: until all are known the reply waits.
+The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.
 

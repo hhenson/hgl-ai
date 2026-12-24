@@ -142,6 +142,7 @@ struct Bus {
     publications: Arc<events::Publications>,
     bound: Arc<bound::Documents>,
     senders: Senders,
+    kin: Arc<replies::Kin>,
     /// The seat loop's hold on the hub, where a loop runs.
     link: Option<outage::Link>,
 }

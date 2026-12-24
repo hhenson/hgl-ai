@@ -1481,6 +1481,7 @@ mod tests {
                             publications: Default::default(),
                             bound: Default::default(),
                             senders: senders.clone(),
+                            kin: Default::default(),
                             link: None,
                         },
                         tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
@@ -1899,6 +1900,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let state = m.hub.connect("state");
@@ -2010,6 +2012,7 @@ mod tests {
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
+                kin: Default::default(),
                 link: None,
             },
             tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),

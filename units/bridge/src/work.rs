@@ -1970,6 +1970,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         (bus, state)
@@ -2159,6 +2160,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            kin: Default::default(),
             link: None,
         };
         let rules = rules_hub.doc_create(RULES, json!({})).await.unwrap();
