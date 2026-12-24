@@ -1,9 +1,9 @@
-//! `doc.release.run.<repo>` as the unit reads it. The pieces that prepare and publish
-//! write it (hgl-ai#4351 and after).
+//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it up to the needs; the
+//! pieces that prove and publish write the rest (hgl-ai#4352 and after).
 
 use anyhow::{Context as _, Result, ensure};
-use hgl_ai_kit::{Hub, key_token, read_key_token};
-use serde::Deserialize;
+use hgl_ai_kit::{Hub, hub::Revision, key_token, read_key_token};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{list::Names, schema};
@@ -42,7 +42,29 @@ impl State {
     }
 }
 
+/// The last tag on GitHub when the run started.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Since {
+    pub tag: String,
+    pub commit: String,
+}
+
+/// A landing, by its headline.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    pub title: String,
+}
+
+/// A number that is never used again.
 #[derive(Clone, Debug, Deserialize)]
+pub struct Abandoned {
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Need {
     pub repo: String,
     pub names: Names,
@@ -105,19 +127,23 @@ pub struct Stop {
     pub at: String,
 }
 
-/// The parts of a run that `status` shows.
+/// The parts of a run that this version of the unit reads.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Run {
     pub repo: String,
+    pub id: String,
     pub state: State,
     pub started_at: String,
     pub ended_at: Option<String>,
     pub reason: Option<String>,
     pub version: Option<String>,
     pub commit: Option<String>,
-    pub issue: Option<u64>,
+    pub since: Option<Since>,
     #[serde(default)]
-    pub needs: Vec<Need>,
+    pub changes: Vec<Change>,
+    pub issue: Option<u64>,
+    /// `None`: not read from the cut yet.
+    pub needs: Option<Vec<Need>>,
     #[serde(default)]
     pub proofs: Vec<Proof>,
     #[serde(default)]
@@ -126,6 +152,8 @@ pub struct Run {
     pub missing: Vec<String>,
     pub question: Option<Question>,
     pub stop: Option<Stop>,
+    #[serde(default)]
+    pub abandoned: Vec<Abandoned>,
 }
 
 impl Run {
@@ -141,19 +169,41 @@ impl Run {
     pub fn step(&self, name: &str) -> Option<&Step> {
         self.steps.iter().find(|s| s.name == name)
     }
+
+    /// Whether the step holds nothing up any more.
+    pub fn done(&self, name: &str) -> bool {
+        self.step(name)
+            .is_some_and(|s| matches!(s.state, StepState::Done | StepState::SetAside))
+    }
 }
 
-/// The run of `repo`, with the document as it is: `None`, there was none yet.
-pub async fn of(hub: &dyn Hub, repo: &str) -> Result<Option<(Value, Result<Run>)>> {
+/// The name of the run's document.
+pub fn key(repo: &str) -> Result<String> {
     let key = key_token(repo).map_err(anyhow::Error::msg)?;
-    let Some(doc) = hub.doc_get(&format!("{PREFIX}{key}")).await? else {
+    Ok(format!("{PREFIX}{key}"))
+}
+
+/// A run's document: as it is, at its revision, and as it reads.
+pub struct Doc {
+    pub value: Value,
+    pub revision: Revision,
+    pub run: Result<Run>,
+}
+
+/// The run of `repo`: `None`, there was none yet.
+pub async fn of(hub: &dyn Hub, repo: &str) -> Result<Option<Doc>> {
+    let Some(doc) = hub.doc_get(&key(repo)?).await? else {
         return Ok(None);
     };
     let run = Run::read(doc.value.clone()).and_then(|run| {
         ensure!(run.repo == repo, "it names another repository");
         Ok(run)
     });
-    Ok(Some((doc.value, run)))
+    Ok(Some(Doc {
+        value: doc.value,
+        revision: doc.revision,
+        run,
+    }))
 }
 
 /// The repositories that have a run. A key that names none is given as it is.
