@@ -1791,13 +1791,28 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let ran = run("echo lost", Path::new("/dev/full"));
-            assert_eq!(ran.exit, Some(0));
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            // A file that opens and takes no byte. The cap that these tests run under
+            // does not grant `/dev/full`.
+            // SAFETY: the name is a C string, and the descriptor is new and has no other owner.
+            let full = unsafe {
+                let fd = libc::memfd_create(
+                    c"full".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                );
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                OwnedFd::from_raw_fd(fd)
+            };
+            // SAFETY: the descriptor is open, and the call takes a number.
+            let sealed =
+                unsafe { libc::fcntl(full.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+            assert_eq!(sealed, 0, "{}", io::Error::last_os_error());
+            let log = format!("/proc/self/fd/{}", full.as_raw_fd());
+            let ran = run("echo lost", Path::new(&log));
+            assert_eq!(ran.exit, Some(0), "{:?}", ran.error);
             let why = ran.error.unwrap();
-            assert!(
-                why.starts_with("the log is not whole: /dev/full: "),
-                "{why}"
-            );
+            let want = format!("the log is not whole: {log}: ");
+            assert!(why.starts_with(&want), "{why}");
         }
     }
 

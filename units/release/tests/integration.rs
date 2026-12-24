@@ -88,10 +88,13 @@ async fn live_service_and_commands() {
     };
     let url = live.url();
     let list = host_file("list.toml", include_str!("../release.toml").into());
+    let rules = "[github.gate]\n[landing]\noverriders = []\n\
+                 revoked = [{ identity = \"bridge.host-a\", through_seq = 7 }]\n";
+    let landing = host_file("landing.toml", rules.into());
     let served = host_file(
         "served.toml",
         format!(
-            "[release]\nlist = {list:?}\n\
+            "[release]\nlist = {list:?}\nlanding = {landing:?}\n\
              [release.hub]\nurl = {url:?}\ncredential = {service:?}\n"
         ),
     );
@@ -137,6 +140,8 @@ async fn live_service_and_commands() {
             .any(|c| c["name"] == "list" && c["level"] == "ok"),
         "{health}"
     );
+    let revoked = checks.iter().find(|c| c["name"] == "landing").unwrap();
+    assert_eq!(revoked["detail"], "bridge.host-a through 7", "{health}");
 
     // It prepares what the host file names, from the next read of it, and without the
     // address of GitHub nothing.

@@ -111,6 +111,8 @@ async fn github_then_passkey_then_sign_out_and_in() {
     let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
     assert_eq!(info["user"], "This Dude");
     assert_eq!(info["may_enrol"], false, "it came by a provider");
+    let id = info["id"].as_str().unwrap();
+    assert!(id.starts_with("console:") && !id.contains('@'), "{id}");
 
     // The passkeys file is private and holds no session.
     #[cfg(unix)]
@@ -921,10 +923,20 @@ async fn every_provider_reaches_the_same_user_by_email() {
     assert_eq!(google(&mut go, "owner@example.com", "").await.status(), 200);
     let mut key2 = SoftPasskey::new(true);
     assert_eq!(register(&mut go, &mut key2).await.status(), 200);
+    let mut ids = Vec::new();
     for b in [&mut gh, &mut go] {
         let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
         assert_eq!(info["user"], "This Dude");
+        ids.push(info["id"].clone());
     }
+    assert_eq!(ids[0], ids[1]);
+    let mut other = Browser::new(&base);
+    let r = google(&mut other, "second@example.com", "").await;
+    assert_eq!(r.status(), 200);
+    let mut key3 = SoftPasskey::new(true);
+    assert_eq!(register(&mut other, &mut key3).await.status(), 200);
+    let info: serde_json::Value = other.get("/api/session").await.json().await.unwrap();
+    assert_ne!(info["id"], ids[0]);
     // Apple's own address is not this user's Apple link (the relay is).
     let mut ap = Browser::new(&base);
     let r = ap.get("/auth/apple").await;

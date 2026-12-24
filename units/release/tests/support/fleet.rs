@@ -1,7 +1,10 @@
 //! A builder and a tester that keep records and build nothing, and the events of the lander,
 //! the bridges and the forge. Each starts from an example of its contract.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use async_trait::async_trait;
 use chrono::Duration;
@@ -198,15 +201,26 @@ pub fn landed(pr: u64, commit: &str, issue: Option<u64>) -> Value {
     whole
 }
 
-/// A reviewer's receipt for the head of a pull request, for the task `issue`.
+/// A reviewer's receipt, by the bridge of host-b, for the head of a pull request, for the task
+/// `issue`. Each answers a request of its own; [`answers`] names another.
 pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
     let head = head(pr);
     let mut whole = example("roles/evt.roles.receipt.v2.examples/ok/v3-effort-of-its-turn.json");
     whole["env"]["about"] = json!({ "repo": "hgraph", "issue": issue, "pr": pr, "head": head });
-    whole["env"]["seat_parts"]["repo"] = json!("hgraph");
+    let seat = json!({
+        "kind": "worker", "role": "review-final", "repo": "hgraph", "issue": issue,
+    });
+    whole["env"]["seat_parts"] = seat.clone();
     let body = &mut whole["body"];
-    body["reviewer"]["repo"] = json!("hgraph");
+    body["reviewer"] = seat;
     (body["repo"], body["pr"], body["head"]) = (json!("hgraph"), json!(pr), json!(head));
     body["verdict"] = json!(verdict);
-    whole
+    static REQUEST: AtomicU64 = AtomicU64::new(900_000);
+    answers(whole, REQUEST.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The receipt as the answer to the request at this place.
+pub fn answers(mut receipt: Value, request: u64) -> Value {
+    receipt["body"]["receipt_checkout"]["request"] = json!(request);
+    receipt
 }

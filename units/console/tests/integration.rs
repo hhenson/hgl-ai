@@ -343,6 +343,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("/", "app.js"),
         ("/app.js", "model.js"),
         ("/model.js", "export function tasks"),
+        ("/drafts.js", "export function desk"),
         ("/find.js", "export function parse"),
         ("/smooth.js", "export function change"),
         ("/tap.js", "export function tapping"),
@@ -365,6 +366,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
 fn the_pages_own_tests() {
     let dir = OwnedDir::new("console-web").unwrap();
     for (name, text) in [
+        ("drafts.js", include_str!("../web/drafts.js")),
+        ("drafts.test.mjs", include_str!("drafts.test.mjs")),
         ("find.js", include_str!("../web/find.js")),
         ("find.test.mjs", include_str!("find.test.mjs")),
         ("model.js", include_str!("../web/model.js")),
@@ -376,7 +379,13 @@ fn the_pages_own_tests() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "find.test.mjs", "model.test.mjs", "tap.test.mjs"])
+        .args([
+            "--test",
+            "drafts.test.mjs",
+            "find.test.mjs",
+            "model.test.mjs",
+            "tap.test.mjs",
+        ])
         .current_dir(dir.path())
         .output()
         .expect("node");
@@ -416,6 +425,7 @@ fn a_change_moves_the_page_smoothly() {
         ("web/app.css", include_str!("../web/app.css")),
         ("web/signin.css", include_str!("../web/signin.css")),
         ("web/app.js", include_str!("../web/app.js")),
+        ("web/drafts.js", include_str!("../web/drafts.js")),
         ("web/find.js", include_str!("../web/find.js")),
         ("web/key.js", include_str!("../web/key.js")),
         ("web/model.js", include_str!("../web/model.js")),
