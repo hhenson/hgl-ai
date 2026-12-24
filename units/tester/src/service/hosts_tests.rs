@@ -706,8 +706,8 @@ async fn a_log_of_no_such_step_names_each_step_that_has_one() {
     let mut two = Two::new();
     let (h, tester) = two.tester("test-a", linux(), &[]);
     two.row(OLD, "test-a", &linux(), |_| {}).await;
-    let names: Vec<_> = (10..40)
-        .map(|n| format!("a-suite-of-the-unit-{n}"))
+    let names: Vec<_> = (100..400)
+        .map(|n| format!("a-suite-of-the-unit-with-a-long-name-{n}"))
         .collect();
     let steps: Vec<_> = names.iter().map(String::as_str).collect();
     output(&h, &tester, OLD, &steps).await;
@@ -715,6 +715,7 @@ async fn a_log_of_no_such_step_names_each_step_that_has_one() {
         "no step of that name has a log, these have one: {}",
         names.join(", ")
     );
+    assert!(why.len() > 8 << 10);
     for step in ["unit", "silent"] {
         let log = message(&log_of(&two, OLD, step));
         let reply = tester.request(&ctx(&h), &log).await;

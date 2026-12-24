@@ -769,9 +769,9 @@ impl Worker {
     fn told(&self, m: &Message, e: &anyhow::Error) -> String {
         let (error, cause) = self.logged(e);
         tracing::warn!(id = %m.env.id, kind = %m.env.kind, %error, %cause, "refused");
-        // A reader that cannot see the steps needs each name.
+        // A reader that cannot see the steps needs each name: all that a reply can hold.
         let max = match e.is::<crate::log::NoStep>() {
-            true => crate::log::STEP_NAMES,
+            true => RUN_LIMIT,
             false => HUB_MESSAGE,
         };
         self.shared(&crate::recipe::told(e), max)
