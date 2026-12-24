@@ -823,6 +823,8 @@ impl CapCommand {
             refusal: step.map(|step| step.started()),
             #[cfg(target_os = "macos")]
             step_tree: None,
+            #[cfg(target_os = "macos")]
+            exit_limit: procs::macos::EXIT_LIMIT,
         })
     }
 }
@@ -881,6 +883,9 @@ pub struct CapChild {
     refusal: Option<sandbox::Refusal>,
     #[cfg(target_os = "macos")]
     step_tree: Option<procs::macos::StepTree>,
+    /// How long the counts after the leader's exit may stay incomplete.
+    #[cfg(target_os = "macos")]
+    exit_limit: Duration,
 }
 
 /// How a capped run ended.
@@ -1192,7 +1197,8 @@ impl CapChild {
             let stopping = exited || term.is_some();
             let figures = if sample.complete() || stopping {
                 procs::macos::CensusFigures {
-                    limit: None,
+                    // Once the census is lost, eight counts repeat the pause again.
+                    limit: (exited && !cleaning_up).then_some(self.exit_limit),
                     retries: 0,
                 }
             } else {
