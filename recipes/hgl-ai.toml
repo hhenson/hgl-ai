@@ -458,6 +458,25 @@ parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
 [[step]]
+name = "release-run-integration"
+# The owner's release command (hgl-ai#4340) against a scripted gh and local repositories.
+run = """
+if [ ! -f tooling/test-release-run.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'test-release-run' recipes/hgl-ai.toml; then
+  echo 'skipped: no release command in this checkout'
+else
+  bash tooling/test-release-run.sh
+fi
+"""
+platforms = ["linux"]
+paths = ["tooling/**", "recipes/hgl-ai.toml"]
+cargo_group = "release-run"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:bash", "tool:git", "tool:jq", "tool:flock", "tool:xargs"]
+
+[[step]]
 name = "role-image-context"
 # Build from the files admitted by containers/context.ignore, matching Containerfile.toolchain's
 # COPY of that context. This catches compile-time embedded files missing from every role image.
