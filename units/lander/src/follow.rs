@@ -26,6 +26,9 @@ const LANDED: &str = "evt.lander.landed";
 /// How many recorded `main`s are kept, for merges that Forge tells of late.
 const MAINS: usize = 32;
 
+/// How many a head is compared with after a start ([Mains]). They are commit IDs alone.
+const TOLD: usize = 256;
+
 /// How many events one look at a served repository reads, so that the first one,
 /// from the start of EVT, holds up no landing.
 const STEPS: usize = 1000;
@@ -76,6 +79,9 @@ struct Cursor {
     through: u64,
     /// `main` after each of the last merges recorded, the newest event last.
     mains: Vec<String>,
+    /// The same for more merges, of which nothing else is asked.
+    #[serde(default)]
+    told: Vec<String>,
     /// Those of `mains` that were read from the present EVT: the units that such a
     /// merge brought are named there.
     #[serde(default)]
@@ -114,9 +120,17 @@ impl Cursor {
             made,
             through: 0,
             mains: Vec::new(),
+            told: Vec::new(),
             named: Vec::new(),
             versions: Versions::new(),
         }
+    }
+
+    /// A merge that left this `main` is recorded.
+    fn add(&mut self, main: &str) {
+        keep(&mut self.mains, main, MAINS);
+        keep(&mut self.named, main, MAINS);
+        keep(&mut self.told, main, TOLD);
     }
 
     /// In an EVT made again the places start anew.
@@ -363,11 +377,11 @@ async fn next_merge(
     }
 }
 
-/// Put `main` last, of at most [MAINS].
-fn keep(mains: &mut Vec<String>, main: &str) {
+/// Put `main` last, of at most `most`.
+fn keep(mains: &mut Vec<String>, main: &str, most: usize) {
     mains.retain(|known| known != main);
     mains.push(main.into());
-    let old = mains.len().saturating_sub(MAINS);
+    let old = mains.len().saturating_sub(most);
     mains.drain(..old);
 }
 
@@ -436,8 +450,7 @@ pub(crate) async fn look(
             EventStep::Event(m) if is_merge(&m, repo) && !skips.has(&m.env.id) => {
                 let recorded = record(hub, remotes, file, &m, &cursor, by).await;
                 let done = recorded.map_err(|e| waits(&m, repo, e))?;
-                keep(&mut cursor.mains, &done.main);
-                keep(&mut cursor.named, &done.main);
+                cursor.add(&done.main);
                 cursor.versions.extend(done.versions);
                 cursor.through = place.seq;
                 revision = hub.doc_update(&key, json!(cursor), revision).await?;
@@ -467,73 +480,76 @@ pub(crate) async fn look(
     Ok(more)
 }
 
-/// Each `main` that Forge has told of in a merge, whoever made that: the last recorded ones,
-/// and those of the events since. A merge that the forge does not show on `main` is among
-/// them, unlike in the record.
+/// The `main`s that Forge has told of in a merge, whoever made that: of the last [TOLD]
+/// recorded merges, and of each event since. A merge that the forge does not show on `main`
+/// is among them, while the record waits at it.
+#[derive(Default)]
 pub(crate) struct Mains {
-    /// When the hub made the EVT of `through`.
-    made: Time,
+    /// When the hub made the EVT of the places here.
+    made: Option<Time>,
     through: u64,
     recorded: Vec<String>,
-    /// Each with the ID of its event.
-    told: Vec<(String, String)>,
+    /// The place and the ID of each later event, and its `main`.
+    told: Vec<(u64, String, String)>,
     skips: Skips,
+    whole: bool,
 }
 
 impl Mains {
     /// Without those of events that the operator set aside.
     pub(crate) fn known(&self) -> impl Iterator<Item = &str> {
-        let told = self.told.iter().filter(|(id, _)| !self.skips.has(id));
-        let told = told.map(|(_, main)| main.as_str());
+        let told = self.told.iter().filter(|(_, id, _)| !self.skips.has(id));
+        let told = told.map(|(.., main)| main.as_str());
         self.recorded.iter().map(String::as_str).chain(told)
     }
-}
 
-/// Read into `mains` what Forge has told of since the last call. It records nothing.
-pub(crate) async fn read_mains(
-    hub: &dyn Hub,
-    repo: &str,
-    mains: &mut Option<Mains>,
-    mended: &Mended,
-) -> Result<()> {
-    let evt = hub.stream_state("evt.>").await?;
-    let (skips, _) = read_skips(hub, repo, mended).await?;
-    let mut now = match mains.take().filter(|mains| mains.made == evt.created) {
-        Some(known) => Mains { skips, ..known },
-        None => {
-            let doc = hub.doc_get(&By::Owner.key(repo)?).await?;
-            // One that cannot be read is made anew by [look].
-            let saved = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
-            let mut cursor: Cursor = saved.unwrap_or_else(|| Cursor::start(evt.created));
-            cursor.in_evt(evt.created);
-            Mains {
-                made: evt.created,
-                through: cursor.through,
-                recorded: cursor.mains,
-                told: Vec::new(),
-                skips,
-            }
-        }
-    };
-    let pulls = [PULLS.to_owned()];
-    let tail = Place::new(hub::EVENTS, evt.last);
-    let mut at = Place::new(hub::EVENTS, now.through);
-    loop {
-        let step = hub.event_next(&pulls, &at, &tail).await?;
-        let Some(place) = step.place().cloned() else {
-            break;
-        };
-        if let EventStep::Event(m) = step
-            && is_merge(&m, repo)
-            && let Some(main) = m.body["merge"]["resulting_main"].as_str()
-        {
-            now.told.push((m.env.id.clone(), main.into()));
-        }
-        at = place;
+    /// Whether the last [Self::read] came to the end of EVT.
+    pub(crate) fn whole(&self) -> bool {
+        self.whole
     }
-    now.through = now.through.max(at.seq);
-    *mains = Some(now);
-    Ok(())
+
+    /// Read on, at most [STEPS] events, as each is a call to the hub. An error loses
+    /// nothing that was read. It records nothing.
+    pub(crate) async fn read(&mut self, hub: &dyn Hub, repo: &str, mended: &Mended) -> Result<()> {
+        self.whole = false;
+        let evt = hub.stream_state("evt.>").await?;
+        let (skips, _) = read_skips(hub, repo, mended).await?;
+        let doc = hub.doc_get(&By::Owner.key(repo)?).await?;
+        // One that cannot be read is made anew by [look].
+        let saved = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
+        let mut cursor: Cursor = saved.unwrap_or_else(|| Cursor::start(evt.created));
+        cursor.in_evt(evt.created);
+        if self.made != Some(evt.created) {
+            *self = Self {
+                made: Some(evt.created),
+                ..Self::default()
+            };
+        }
+        // The record has each merge that it passed.
+        self.told.retain(|(seq, ..)| *seq > cursor.through);
+        self.through = self.through.max(cursor.through);
+        self.recorded = [cursor.told, cursor.mains].concat();
+        self.skips = skips;
+        let pulls = [PULLS.to_owned()];
+        let tail = Place::new(hub::EVENTS, evt.last);
+        let mut at = Place::new(hub::EVENTS, self.through);
+        for _ in 0..STEPS {
+            let step = hub.event_next(&pulls, &at, &tail).await?;
+            let Some(place) = step.place().cloned() else {
+                break;
+            };
+            if let EventStep::Event(m) = step
+                && is_merge(&m, repo)
+                && let Some(main) = m.body["merge"]["resulting_main"].as_str()
+            {
+                self.told.push((place.seq, m.env.id.clone(), main.into()));
+            }
+            self.through = place.seq;
+            at = place;
+        }
+        self.whole = self.through >= evt.last;
+        Ok(())
+    }
 }
 
 /// Forge tells only of merges into `main` this way.
@@ -998,5 +1014,63 @@ mod tests {
         assert!(!is_followed(&file, "unknown"));
         file["github"]["gate"]["hgl-ai"]["followed"] = json!(false);
         assert!(!is_followed(&file, "hgl-ai"));
+    }
+
+    async fn tell(hub: &hgl_ai_kit::hub::memory::MemoryHub, pr: u64, main: &str) {
+        let body = json!({"kind": "pull-request-merged",
+            "merge": {"merge_commit": main, "resulting_main": main}});
+        let about = hgl_ai_kit::About {
+            repo: Some("demo".into()),
+            pr: Some(pr),
+            head: Some("e".repeat(40)),
+            ..Default::default()
+        };
+        let event = Draft::new(PULLS, body).id(format!("pr-{pr}")).about(about);
+        hub.connect("forge").publish(event).await.unwrap();
+    }
+
+    /// hgl-ai#4815: one read is bounded, and the next goes on where it stopped or failed.
+    #[tokio::test]
+    async fn the_mains_told_of_are_read_in_bounded_parts_and_none_is_lost() -> Result<()> {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (first, last) = ("a".repeat(40), "b".repeat(40));
+        tell(&hub, 1, &first).await;
+        for n in 0..STEPS {
+            let other = Draft::new("evt.forge.issue", json!({"number": n}));
+            hub.connect("forge").publish(other).await?;
+        }
+        tell(&hub, 2, &last).await;
+        let (own, mended) = (hub.connect("lander"), Mended::default());
+        let mut mains = Mains::default();
+        mains.read(&own, "demo", &mended).await?;
+        assert!(!mains.whole() && mains.known().eq([&*first]));
+        hub.cut(&format!("stream:{}", hub::EVENTS), 0);
+        assert!(mains.read(&own, "demo", &mended).await.is_err());
+        assert!(!mains.whole() && mains.known().eq([&*first]));
+        mains.read(&own, "demo", &mended).await?;
+        assert!(mains.whole() && mains.known().eq([&*first, &*last]));
+        Ok(())
+    }
+
+    /// hgl-ai#4815: more of them than the record of a merge is compared with.
+    #[tokio::test]
+    async fn a_start_knows_the_main_of_each_of_the_last_merges() -> Result<()> {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let own = hub.connect("lander");
+        let mut cursor = Cursor::start(own.stream_state("evt.>").await?.created);
+        let main = |n: usize| format!("{:040x}", n + 1);
+        for n in 0..=TOLD {
+            cursor.add(&main(n));
+        }
+        assert_eq!((cursor.mains.len(), cursor.told.len()), (MAINS, TOLD));
+        own.doc_create(&By::Owner.key("demo")?, json!(cursor))
+            .await?;
+        let mut mains = Mains::default();
+        mains.read(&own, "demo", &Mended::default()).await?;
+        assert!(mains.whole());
+        let known: BTreeSet<_> = mains.known().map(String::from).collect();
+        assert!(!known.contains(&main(0)));
+        assert!((1..=TOLD).all(|n| known.contains(&main(n))));
+        Ok(())
     }
 }

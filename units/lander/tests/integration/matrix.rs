@@ -689,28 +689,52 @@ async fn on_main(rig: &mut Rig, main: &str, head: &str) -> Result<()> {
     Ok(())
 }
 
+/// A change of `demo` whose head merged a newer `main`, on which `next` landed by `by`.
+struct Newer {
+    rig: Rig,
+    old: String,
+    next: String,
+    main: String,
+}
+
+async fn newer(by: CommitIdentity, squashed: bool) -> Result<Newer> {
+    let mut rig = rig(&["units/demo/src/a"]).await?;
+    let ws = rig.primary.clone();
+    let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
+    let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
+    let tree = ws.tree_of(&next).await?;
+    let parents = [old.as_str(), &next];
+    let parents = &parents[..if squashed { 1 } else { 2 }];
+    let main = ws.commit_tree(&tree, parents, "landing", &by, Time::UNIX_EPOCH);
+    let main = main.await?;
+    let tree = ws.merge_tree(&own, &main).await?.unwrap();
+    let writer = who("test", "test@example.invalid");
+    let parents = [own.as_str(), &main];
+    let head = ws.commit_tree(&tree, &parents, "merge main", &writer, Time::UNIX_EPOCH);
+    let head = head.await?;
+    // Its evidence is of the newer main.
+    on_main(&mut rig, &main, &head).await?;
+    Ok(Newer {
+        rig,
+        old,
+        next,
+        main,
+    })
+}
+
 /// hgl-ai#4815: against the older `main`, the landing of `next` counts as the change's.
 #[tokio::test]
 async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Result<()> {
     let lander = || who("hgl-ai lander", "lander@hgl-ai.invalid");
     let person = || who("owner", "owner@example.invalid");
     for (by, squashed) in [(lander(), false), (person(), false), (person(), true)] {
-        let mut rig = rig(&["units/demo/src/a"]).await?;
-        let ws = rig.primary.clone();
-        let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
-        let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
-        let tree = ws.tree_of(&next).await?;
-        let parents = [old.as_str(), &next];
-        let parents = &parents[..if squashed { 1 } else { 2 }];
-        let main = ws.commit_tree(&tree, parents, "landing", &by, Time::UNIX_EPOCH);
-        let main = main.await?;
-        let tree = ws.merge_tree(&own, &main).await?.unwrap();
-        let writer = who("test", "test@example.invalid");
-        let parents = [own.as_str(), &main];
-        let head = ws.commit_tree(&tree, &parents, "merge main", &writer, Time::UNIX_EPOCH);
-        let head = head.await?;
-        // Its evidence is of the newer main, which the forge does not show at first.
-        on_main(&mut rig, &main, &head).await?;
+        let Newer {
+            rig,
+            old,
+            next,
+            main,
+        } = newer(by, squashed).await?;
+        // The forge does not show it at first.
         let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
         moved(&fleet, &old).await?;
         install_checks(&fleet)?;
@@ -745,6 +769,52 @@ async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Res
         for gate in fleet.gates.lock().unwrap().iter() {
             assert_eq!(gate.body["base"], json!(main));
         }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// Forge tells of that merge only once the lander has read what it told of, or has judged
+/// the change and read that again.
+#[tokio::test]
+async fn a_merge_told_of_while_the_change_is_judged_stops_the_refusal() -> Result<()> {
+    for reads in [2, 3] {
+        let by = who("owner", "owner@example.invalid");
+        let Newer {
+            rig,
+            old,
+            next,
+            main,
+        } = newer(by, false).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        moved(&fleet, &old).await?;
+        install_checks(&fleet)?;
+        let (lander, running) = begin(&fleet).await?;
+        // Each read has the tail of EVT by then. The first one is for the record.
+        let point = "get:doc.lander.skipped.demo";
+        let mut read = hub.gate(point);
+        let act = async {
+            for _ in 1..reads {
+                read.reached().await;
+                let next = hub.gate(point);
+                read.open();
+                read = next;
+            }
+            read.reached().await;
+            told(&fleet, "pr-35", 35, &next, &main).await?;
+            read.open();
+            let why = format!("holds {main}, which a merge left as main");
+            let done = |hub: &MemoryHub| ended(hub) || says(hub, 1, &why);
+            hub.until(done).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        assert!(stated(&hub, REFUSED).is_empty(), "{reads}");
+        assert!(asked(&fleet).is_empty(), "{reads}");
         running.stop().await?;
     }
     Ok(())

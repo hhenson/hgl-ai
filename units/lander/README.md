@@ -26,11 +26,14 @@ One loop for each repository of the landing settings, beside the kit's service:
    before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
-   on `main` ends the ask. Before the merge the head is compared with each
-   `main` that a merge left, by `evt.forge.pr` whoever merged, or by the lander's own last
+   on `main` ends the ask. Before the merge the head is compared with the
+   `main` that each merge left, whoever merged: of the last 256 merges
+   [recorded](#a-merge-by-hand), of each `evt.forge.pr` since, and of the lander's own last
    landing. If it holds one that the `main` just read lacks, line 1 is `missing`, nothing is
-   judged against the older `main`, and the next look reads it again (#4815). A push to
-   `main` without a pull request, and a merge that Forge has not told of yet, are not known.
+   judged against the older `main`, and the next look reads it again (#4815). One look reads
+   at most 1000 events. No refusal that rests on `main` is made before all are read, and
+   they are read again right before it. A push to `main` without a pull request, and a merge
+   that Forge has not told of yet, are not known.
    Then ask the forge's receiver about the PR and its task, before any
    evidence is read. The answer names the receiver, the source branch's visit
    and a digest of the forge's own facts.

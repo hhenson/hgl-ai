@@ -557,7 +557,7 @@ pub(crate) fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>
     result["outcome"] = "failed".into();
     let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
     result["failure"] = json!({"turn_id":j.turn_id,"why":why,"ending":ending});
-    if j.triage.is_none() {
+    if !j.taskless() {
         result["failure"]["task"] = j.task();
     }
 }
@@ -594,6 +594,9 @@ async fn execute(
     }
     if j.triage.is_some() {
         return crate::triage::turn(env, j, out, control).await;
+    }
+    if j.has_lines() {
+        return crate::lines::turn(env, j, out, control).await;
     }
     let key = j.key();
     let _claim = claim_lock(env, &key)?;
