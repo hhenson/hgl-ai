@@ -1394,7 +1394,7 @@ mod execution {
         assert_eq!(get(h, &old_id).await.unwrap().value, old);
 
         // The builder stops between the replacement and the new build.
-        let next = site.worker.replace_unstamped(h, &old_id, &[]).await;
+        let next = site.worker.replace_unstamped(h, &old_id).await;
         let by = next.unwrap().unwrap()["id"].as_str().unwrap().to_owned();
         assert_eq!(get(h, &old_id).await.unwrap().value["replaced"]["by"], by);
         assert!(h.doc_get(&key(&by)).await.unwrap().is_none());
@@ -1490,13 +1490,116 @@ mod execution {
         let refused = site.worker.again(site.h.clone(), &msg, &old, "again").await;
         assert!(refused.unwrap_err().to_string().contains("still in force"));
         for id in [FIRST, SECOND] {
-            let next = site.worker.replace_unstamped(h, id, &[]).await.unwrap();
+            let next = site.worker.replace_unstamped(h, id).await.unwrap();
             assert_eq!(next.is_some(), id == SECOND);
         }
         assert_eq!(get(h, FIRST).await.unwrap().value, gate);
         let old = get(h, SECOND).await.unwrap().value;
         let again = site.worker.again(site.h.clone(), &msg, &old, "again").await;
         again.unwrap();
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+
+    /// A pass from before the commit stamp.
+    fn unstamped(id: &str, unit: &str) -> Value {
+        let mut body = ready(id).body;
+        let mut r = record(id, "pass");
+        for part in [&mut body, &mut r] {
+            part["repo"] = "hgl-ai".into();
+            part["unit"] = unit.into();
+            part["purpose"] = "artifact".into();
+        }
+        r["published"] = true.into();
+        r["asked"] = json!({"event":{"body":body}});
+        r
+    }
+
+    /// hgl-ai#3563: a release packs what passes, so it starts after each producer without a
+    /// stamp is replaced, also where an earlier start had saved or queued it.
+    #[tokio::test]
+    async fn a_restart_starts_each_release_after_the_producers_are_replaced() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let saved = "20261218-170000-00000a";
+        let mut release = unstamped(FIRST, "release");
+        let next = site.worker.initial(h, saved, release["asked"].clone());
+        release["replaced"] = json!({"by":saved});
+        release["replacement"] = next.clone();
+        let mut queued = next;
+        queued["id"] = THIRD.into();
+        for r in [release, unstamped(SECOND, "demo"), queued] {
+            let name = key(r["id"].as_str().unwrap());
+            h.doc_create(&name, r).await.unwrap();
+        }
+        let active = |id: &str| site.worker.active.lock().unwrap().contains_key(id);
+        let gate = memory.gate(&format!("wrote:{}", key(saved)));
+        let looked = async {
+            gate.reached().await;
+            let producer = get(h, SECOND).await.unwrap().value;
+            let by = producer["replaced"]["by"].as_str().unwrap();
+            assert_eq!(get(h, by).await.unwrap().value["status"], "queued");
+            assert!(active(by) && !active(THIRD));
+            gate.open();
+        };
+        let (started, ()) = tokio::join!(site.worker.reconcile_runs(site.h.clone()), looked);
+        started.unwrap();
+        assert!(active(saved) && active(THIRD));
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+
+    /// hgl-ai#3563: the ID of a replacement is not reserved until its build is submitted.
+    #[tokio::test]
+    async fn a_replacement_whose_id_another_host_took_gets_another_one() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let old = unstamped(FIRST, "demo");
+        h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+        let next = site.worker.replace_unstamped(h, FIRST).await;
+        let next = next.unwrap().unwrap();
+        let taken = next["id"].as_str().unwrap();
+        let mut other = unstamped(taken, "demo");
+        other["host"] = MAC.into();
+        h.doc_create(&key(taken), other.clone()).await.unwrap();
+        let conflict = get(h, FIRST).await.unwrap().value;
+        let submitted = async || {
+            let row = get(h, FIRST).await.unwrap().value;
+            let by = row["replaced"]["by"].as_str().unwrap().to_owned();
+            assert_ne!(by, taken);
+            assert_eq!(row["replacement"]["id"], by.as_str());
+            let build = get(h, &by).await.unwrap().value;
+            assert_eq!(build["host"], LINUX);
+            assert_eq!(build["asked"], old["asked"]);
+            assert_eq!(get(h, taken).await.unwrap().value, other);
+            by
+        };
+        // The other host was first in the same start.
+        let sent = site.worker.submit_replacement(&site.h, FIRST, next.clone());
+        sent.await.unwrap();
+        submitted().await;
+
+        // The builder stopped before it could submit its own.
+        owner::replace(h, &key(FIRST), conflict.clone())
+            .await
+            .unwrap();
+        let mut repaired = Vec::new();
+        for _ in 0..2 {
+            site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+            repaired.push(submitted().await);
+        }
+        assert_eq!(repaired[0], repaired[1]);
+
+        // The ID of a `fresh` follows from its request, so it stays.
+        let mut fresh = conflict;
+        fresh["replaced"]["override"] = "fresh".into();
+        owner::replace(h, &key(FIRST), fresh).await.unwrap();
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        assert_eq!(get(h, FIRST).await.unwrap().value["replaced"]["by"], taken);
         site.worker.quiesce();
         site.worker.drained().await;
     }
