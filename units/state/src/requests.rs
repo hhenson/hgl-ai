@@ -347,11 +347,7 @@ impl Attempts {
         self.stops
             .retain(|wait| wait["run_id"] != id && wait["run_id"] != *named);
         if self.retried.contains_key(&id) {
-            let last = pipeline::heir(&self.retried, &id);
-            if let Some(n) = self.stops.iter().position(|w| w["run_id"] == last) {
-                let wait = self.stops.remove(n);
-                self.stops.push(wait);
-            }
+            // Its retry came first. The others keep their order.
         } else if e.kind == "evt.tester.verdict" {
             self.stops.clear();
             return Change::Settle;

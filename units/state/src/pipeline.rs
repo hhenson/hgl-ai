@@ -83,15 +83,35 @@ enum Lifecycle {
     Reopening(u64),
     Closed,
 }
+// A result of a gate's test, in the order of EVT.
+#[derive(Serialize, Deserialize)]
+struct GateTest {
+    // As in `Row.items`. A verdict has no reason.
+    item: Value,
+    replaces: Value,
+    not_run: bool,
+    // False for a verdict, and for an item that was dropped for good.
+    stands: bool,
+}
+impl GateTest {
+    fn same_slot(&self, other: &Self) -> bool {
+        ["main", "platform"]
+            .iter()
+            .all(|k| self.item[k] == other.item[k])
+    }
+    // A stop takes the slot. A verdict settles the stops of its own build.
+    fn takes(&self, old: &Self) -> bool {
+        self.same_slot(old) && (self.not_run || self.item["build"] == old.item["build"])
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Row {
     doc: Value,
     authoritative: bool,
     items: Vec<Value>,
-    // Each item of a test that a later result settled or took the slot of,
-    // with that result's run. If a retry then takes that run's place, the item
-    // of the last retry comes back.
-    displaced: Vec<(String, Value)>,
+    // They tell which item stands once a retry takes the place of a run that
+    // had displaced another.
+    tests: Vec<GateTest>,
     #[serde(with = "saved::one")]
     active: Option<Value>,
     #[serde(with = "saved::one")]
@@ -489,8 +509,7 @@ impl Table {
                 if r == repo {
                     let live =
                         |i: &Value| !replaced.contains(&i["id"]) && !replaced.contains(&i["build"]);
-                    row.items.retain(live);
-                    row.displaced.retain(|(_, i)| live(i));
+                    row.keep(live);
                     row.publish(e, replaced, out);
                 }
             }
@@ -678,8 +697,7 @@ impl Table {
         }
         if closes {
             row.doc["closed"] = json!(true);
-            row.items.clear();
-            row.displaced.clear();
+            row.keep(|_| false);
             row.wait = None;
         }
         match e.kind {
@@ -698,8 +716,7 @@ impl Table {
                 row.doc["updated"] = json!(e.stamp);
             }
             "evt.lander.landed" => {
-                row.items.clear();
-                row.displaced.clear();
+                row.keep(|_| false);
                 row.wait = None;
                 row.doc["landed"] = json!({"merge":b["merge"]["merge_commit"],"main":b["merge"]["resulting_main"],"at":e.at});
             }
@@ -772,15 +789,13 @@ impl Row {
         let b = e.b;
         if b["main"].is_string() {
             self.doc["gate_main"] = b["main"].clone();
-            self.items.retain(|v| v["main"] == b["main"]);
-            self.displaced.retain(|(_, v)| v["main"] == b["main"]);
+            self.keep(|v| v["main"] == b["main"]);
             self.active = Some(b["main"].clone());
         }
         if matches!(text(&b["outcome"]), "ready" | "fails")
             || (e.kind == "evt.lander.refused" && b["failure"] != "build_not_run")
         {
-            self.items.clear();
-            self.displaced.clear();
+            self.keep(|_| false);
         }
         self.wait = None;
         let hold = landing_hold(b);
@@ -809,22 +824,54 @@ impl Row {
         }
         self.wait = Some(wait);
     }
+    // Drop each item that is not live. Its run still displaced what it did.
+    fn keep(&mut self, live: impl Fn(&Value) -> bool) {
+        self.items.retain(|i| live(i));
+        for test in &mut self.tests {
+            test.stands &= live(&test.item);
+        }
+    }
     // A retry took the place of the run `old`. False: nothing changed.
     fn retire(&mut self, old: &str, retries: &Retries) -> bool {
-        let slot = self.items.iter().position(|i| i["id"] == old);
-        if let Some(n) = slot {
-            self.items.remove(n);
+        let Some(gone) = self.tests.iter().find(|t| t.item["id"] == old) else {
+            return false;
+        };
+        // What a run displaced stays displaced once the run is retried, but
+        // not what came after the last retry of its chain, or after the fresh
+        // run for that one: then the retried run was only delivered late.
+        let displaces = |by: &GateTest, n: usize| {
+            let id = text(&by.item["id"]);
+            if !retries.contains_key(id) {
+                return true;
+            }
+            let last = heir(retries, id);
+            let place = |t: &GateTest| t.item["id"] == last || t.replaces == last;
+            self.tests.iter().position(place).is_none_or(|at| at > n)
+        };
+        let back = self.tests.iter().enumerate().find(|(n, t)| {
+            t.stands
+                && t.same_slot(gone)
+                && !retries.contains_key(text(&t.item["id"]))
+                && !self.tests[n + 1..]
+                    .iter()
+                    .any(|by| by.takes(t) && displaces(by, *n))
+        });
+        let back = back.map(|(_, t)| t.item.clone());
+        let slot = self.items.iter().position(|i| {
+            ["work", "main", "platform"]
+                .iter()
+                .all(|k| i[k] == gone.item[k])
+        });
+        match (slot, back) {
+            (Some(n), Some(item)) if self.items[n] == item => return false,
+            (Some(n), Some(item)) => self.items[n] = item,
+            (Some(n), None) => {
+                self.items.remove(n);
+            }
+            (None, Some(item)) => self.items.push(item),
+            (None, None) => return false,
         }
-        let last = heir(retries, old);
-        let back = self
-            .displaced
-            .iter()
-            .position(|(by, i)| i["id"] == last && retries.contains_key(by));
-        if let Some(n) = back {
-            let (_, item) = self.displaced.remove(n);
-            self.items.insert(slot.unwrap_or(self.items.len()), item);
-        }
-        slot.is_some() || back.is_some()
+        true
     }
     fn result(&mut self, e: &Event) {
         let b = e.b;
@@ -845,17 +892,14 @@ impl Row {
         let work = if test { "test" } else { "build" };
         let same = |i: &Value| i["work"] == work && i["main"] == *main && i["platform"] == platform;
         let settled = |i: &Value| same(i) && (!test || i["build"] == b["build"]);
-        if test {
-            for (by, item) in &mut self.displaced {
-                if settled(item) {
-                    *by = id.clone();
-                }
-            }
-        }
         if !e.kind.ends_with("not_run") {
             if test {
-                let old = self.items.iter().filter(|i| settled(i));
-                self.displaced.extend(old.map(|i| (id.clone(), i.clone())));
+                self.tests.push(GateTest {
+                    item: json!({"id":id,"work":work,"main":main,"platform":platform,"build":b["build"]}),
+                    replaces: b["replaces"].clone(),
+                    not_run: false,
+                    stands: false,
+                });
             }
             self.items.retain(|i| !settled(i));
             return;
@@ -866,18 +910,23 @@ impl Row {
             .find(|v| v["main"] == *main)
             .map(|v| text(&v["since"]))
             .unwrap_or(&e.stamp);
-        let mut item = json!({"id":&id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
+        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
         if test {
             item["build"] = b["build"].clone();
         }
         if let Some(cause) = b.get("not_run_cause") {
             item["cause"] = cause.clone();
         }
+        if test {
+            self.tests.push(GateTest {
+                item: item.clone(),
+                replaces: b["replaces"].clone(),
+                not_run: true,
+                stands: true,
+            });
+        }
         if let Some(old) = self.items.iter_mut().find(|i| same(i)) {
-            let old = std::mem::replace(old, item);
-            if test {
-                self.displaced.push((id, old));
-            }
+            *old = item;
         } else {
             self.items.push(item);
         }

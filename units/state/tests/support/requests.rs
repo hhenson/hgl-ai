@@ -1325,3 +1325,97 @@ async fn a_fresh_stop_stands_once_the_verdict_that_it_replaces_retires_an_older_
         assert_replays(&c, &judged, 6).await;
     }
 }
+
+/// `v` as a run with this ID that names no other run.
+fn unlinked(v: &Value, id: &str) -> Value {
+    let mut v = v.clone();
+    let b = v["body"].as_object_mut().unwrap();
+    b.remove("retry_of");
+    b.remove("replaces");
+    b.insert("id".into(), json!(id));
+    v
+}
+
+#[tokio::test]
+async fn a_late_attempt_of_a_chain_does_not_undo_what_another_run_did_to_the_gate() {
+    let push = forge_pr_at("synchronized", &"b".repeat(40));
+    let [stop, judged] = gate_results(&push);
+    let [b, c, d] = &chain(&stop, None);
+    let [_, _, d_passed] = &chain(&stop, Some(&judged));
+    let passed = &unlinked(&judged, "20261220-120000-ce0000");
+    let other = &mut unlinked(&stop, "20261220-120100-ce0001");
+    let other_passed = &mut unlinked(&judged, "20261220-120200-ce0002");
+    for v in [&mut *other, &mut *other_passed] {
+        v["body"]["build"] = json!("20261220-115900-ab0009");
+    }
+    let (other, other_passed) = (&*other, &*other_passed);
+    let fresh = &mut unlinked(&stop, "20261220-120300-ce0003");
+    fresh["body"]["replaces"] = d["body"]["id"].clone();
+    let fresh = &*fresh;
+    let cases: [(&[&Value], Option<&Value>); 10] = [
+        (&[d, passed, b, c], None),
+        (&[d, b, passed, c], None),
+        (&[d, other, b, c], Some(other)),
+        (&[d, b, other, c], Some(other)),
+        (&[d_passed, other, b, c], Some(other)),
+        // The chain took the slot of an older run, in any order.
+        (&[other, b, d, c], Some(d)),
+        (&[other, b, d_passed, c], None),
+        // A pass of another build settles nothing of this one.
+        (&[d, b, other_passed, c], Some(d)),
+        // Fresh work for the last retry comes before that retry.
+        (&[fresh, c, d], Some(fresh)),
+        (&[c, fresh, d], Some(fresh)),
+    ];
+    for (n, (events, stands)) in cases.into_iter().enumerate() {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        apply(&p, &ctx, ready_for(17, &"a".repeat(40)), 1).await;
+        apply(&p, &ctx, push.clone(), 2).await;
+        let mut place = 2;
+        for v in events {
+            place += 1;
+            apply(&p, &ctx, (*v).clone(), place).await;
+        }
+        let waits = &get(&ctx, "pr.demo.18").await["waits"];
+        let ids: Vec<_> = waits["platforms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| &i["id"])
+            .collect();
+        let expected: Vec<_> = stands.iter().map(|v| &v["body"]["id"]).collect();
+        assert_eq!(ids, expected, "case {n}");
+        let state = &get(&ctx, "task.demo.17").await["state"]["name"];
+        let name = if stands.is_some() {
+            "WAITING"
+        } else {
+            "QUEUED"
+        };
+        assert_eq!(state, name, "case {n}");
+        assert_replays(&ctx, events[events.len() - 1], place).await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_attempt_of_a_custom_test_does_not_move_its_retry_over_a_newer_stop() {
+    let pass = built("ready-worker");
+    let mut stop = test_retry(&pass);
+    stop["body"]["kind"] = json!("custom");
+    let [b, c, d] = &chain(&stop, None);
+    let newer = &unlinked(&stop, "20261220-120000-ce0000");
+    let cases: [&[&Value]; 3] = [&[c, newer, b], &[d, newer, b, c], &[d, b, newer, c]];
+    for (n, events) in cases.into_iter().enumerate() {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        apply(&p, &ctx, seat(&pass), 1).await;
+        let mut place = 1;
+        for v in events {
+            place += 1;
+            apply(&p, &ctx, (*v).clone(), place).await;
+        }
+        let waits = &get(&ctx, "seat.worker.impl.demo.7").await["waits"];
+        assert_eq!(waits["run_id"], newer["body"]["id"], "case {n}");
+        assert_replays(&ctx, events[events.len() - 1], place).await;
+    }
+}

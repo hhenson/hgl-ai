@@ -47,7 +47,7 @@ fn kept(memory: &MemoryHub) -> Vec<String> {
 }
 
 /// Run `work` while the clock goes on by the wait between two tries.
-async fn with_time<T>(clock: &ScriptedClock, work: impl Future<Output = T>) -> T {
+pub(super) async fn with_time<T>(clock: &ScriptedClock, work: impl Future<Output = T>) -> T {
     let time = async {
         loop {
             tokio::task::yield_now().await;
