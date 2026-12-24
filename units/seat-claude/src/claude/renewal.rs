@@ -18,6 +18,8 @@
 //! - [`settle`] does so with each offer, renews a login that ends within `renew_before`,
 //!   before the CLI of any worker would ([`CLI_RENEWS`]), and gives the login's file to
 //!   every binding. A running CLI reads its file again before each request (2.1.354).
+//! - A person signs in in a directory apart ([`Staged`]), and [`signed_in`] makes that the
+//!   login's, with its account, under the lock (hgl-ai#4670).
 //!
 //! All of it is under one lock per login. The commands outside a run's sandbox do it:
 //! `where`, `usage` (which the bridge calls every `usage_every`) and `forget`.
@@ -55,6 +57,10 @@ const OFFER: &str = "renewal.offer";
 const ACCOUNT: &str = ".renewal.account";
 /// The hashes of the refresh tokens that the vendor refused, of the copies still there.
 const REFUSED: &str = ".renewal.refused";
+/// The start of the name of a directory where a person signs in ([`Staged`]).
+const STAGED: &str = "sign-in.";
+/// Held while such a directory is made.
+const STAGING_LOCK: &str = ".sign-in.lock";
 /// The end that a copy is given to be renewed at once.
 const ENDED: i64 = 1;
 
@@ -163,12 +169,7 @@ pub struct Held<'a> {
 impl<'a> Held<'a> {
     /// Wait for the lock. In a run's sandbox it cannot be opened (`PermissionDenied`).
     pub fn lock(login: &'a Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(login.join(LOCK))?;
+        let file = lock_file(&login.join(LOCK), true)?;
         file.lock()?;
         Ok(Held { login, _lock: file })
     }
@@ -459,20 +460,103 @@ pub fn give(login: &Path) -> io::Result<()> {
     Held::lock(login)?.give().map(drop)
 }
 
-/// After a sign-in by a person: it goes to every binding, whatever that one holds, and the
-/// login is bound to its account, also where that is another one.
-pub fn signed_in(login: &Path) -> io::Result<()> {
-    // Before the lock: it is what the person's CLI has just written.
-    let new = SignIn::copy(&login.join(FILE)).ok_or(io::ErrorKind::InvalidData)?;
-    let account = auth::account(login);
-    let held = Held::lock(login)?;
-    held.bind(account.as_deref())?;
-    remove(&login.join(OFFER))?;
-    for dir in held.bindings()?.iter().map(PathBuf::as_path).chain([login]) {
-        put(dir, &new)?;
-        remove(&dir.join(PART))?;
+/// Where a person signs in: a directory of its own in the login's, so that no renewal can
+/// replace what the CLI writes there (hgl-ai#4670). It goes when this is dropped.
+pub struct Staged {
+    dir: PathBuf,
+    /// Held for as long as the sign-in goes on: without it the directory is a leftover.
+    _lock: File,
+}
+
+impl Staged {
+    /// Make one, and remove those that a stopped command left.
+    pub fn new(login: &Path) -> io::Result<Self> {
+        // So that nobody takes a directory for a leftover before its own lock is held.
+        let making = lock_file(&login.join(STAGING_LOCK), true)?;
+        making.lock()?;
+        for entry in std::fs::read_dir(login)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.as_encoded_bytes().starts_with(STAGED.as_bytes()) {
+                continue;
+            }
+            let path = entry.path();
+            let in_use = lock_file(&path.join(LOCK), false).is_ok_and(|f| f.try_lock().is_err());
+            if !in_use && let Err(e) = remove(&path) {
+                tracing::warn!("what a stopped sign-in left: {e}");
+            }
+        }
+        let dir = login.join(format!("{STAGED}{}", uuid::Uuid::new_v4()));
+        private_dir(&dir)?;
+        let lock = lock_file(&dir.join(LOCK), true)?;
+        lock.lock()?;
+        Ok(Staged { dir, _lock: lock })
     }
-    remove(&login.join(RENEWAL))
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Err(e) = remove(&self.dir) {
+            tracing::warn!("removing the directory of a sign-in: {e}");
+        }
+    }
+}
+
+/// After a sign-in by a person in `staged`: it becomes the login's, which is bound to its
+/// account, also where that is another one, and it goes to every binding, whatever that one
+/// holds. A renewal that runs is waited for. An error: the login did not get all of it.
+pub fn signed_in(login: &Path, staged: &Staged) -> io::Result<()> {
+    let held = Held::lock(login)?;
+    let new = SignIn::copy(&staged.dir.join(FILE))
+        .filter(SignIn::present)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let account = auth::account(&staged.dir);
+    // What a stopped command left is of the old sign-in, and may end later than the new.
+    held.recover()?;
+    remove(&login.join(OFFER))?;
+    // Stopped between any two of these, the login has no account yet, never a wrong one.
+    note_account(login, None)?;
+    held.bind(None)?;
+    // No exchange: nothing of the old sign-in stays beside the new.
+    let part = login.join(PART);
+    write_new(&part, &new.bytes)?;
+    std::fs::rename(part, login.join(FILE))?;
+    held.bind(account.as_deref())?;
+    note_account(login, Some(&staged.dir))?;
+    // It is the login's by now. A binding that fails gets it at the next `give`.
+    let dirs = held.bindings().unwrap_or_else(|e| {
+        tracing::warn!("giving the bindings the new sign-in: {e}");
+        Vec::new()
+    });
+    for dir in dirs {
+        if let Err(e) = put(&dir, &new).and_then(|()| remove(&dir.join(PART))) {
+            tracing::warn!("a binding's copy of the new sign-in: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Put the account that the CLI noted in `from` in the login's own notes, or none. The rest
+/// of the notes stays.
+fn note_account(login: &Path, from: Option<&Path>) -> io::Result<()> {
+    const KEY: &str = "oauthAccount";
+    let theirs = from.and_then(auth::notes);
+    let account = theirs.as_ref().and_then(|n| n.get(KEY)).cloned();
+    let Some(mut notes) = auth::notes(login).or(theirs) else {
+        return Ok(());
+    };
+    match account {
+        Some(account) => notes.insert(KEY.into(), account),
+        None => notes.remove(KEY),
+    };
+    let part = login.join(format!("{}.hgl", auth::NOTES));
+    remove(&part)?;
+    write_new(&part, &serde_json::to_vec(&notes)?)?;
+    std::fs::rename(part, login.join(auth::NOTES))
 }
 
 /// The time that [`settle`] takes.
@@ -511,6 +595,16 @@ fn put(dir: &Path, new: &SignIn) -> io::Result<()> {
     }
 }
 
+/// Open a file to lock it.
+fn lock_file(path: &Path, create: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .create(create)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// A file that was not there, for this user alone, and on the disk before it is used.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
@@ -539,6 +633,96 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn text(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn notes(account: &str) -> Value {
+        json!({"oauthAccount": {"organizationUuid": "org", "accountUuid": account}})
+    }
+
+    /// A login of the account `ours`, with a binding, and a stopped renewal of it that ends
+    /// later than any other sign-in here.
+    fn login_of_ours(login: &Path) -> PathBuf {
+        let ours = |n: i64| {
+            json!({"claudeAiOauth": {"accessToken": format!("a{n}"),
+                "refreshToken": format!("r{n}"), "expiresAt": n}})
+            .to_string()
+        };
+        let binding = login.join("sessions/one");
+        for dir in [&binding, &login.join(RENEWAL), &login.join(OFFER)] {
+            private_dir(dir).unwrap();
+        }
+        std::fs::write(login.join(FILE), ours(5)).unwrap();
+        std::fs::write(binding.join(FILE), ours(6)).unwrap();
+        std::fs::write(login.join(RENEWAL).join(FILE), ours(1000)).unwrap();
+        let mut noted = notes("ours");
+        noted["theme"] = "dark".into();
+        std::fs::write(login.join(auth::NOTES), noted.to_string()).unwrap();
+        Held::lock(login).unwrap().account().unwrap().unwrap();
+        binding
+    }
+
+    /// hgl-ai#4670: the tokens and the account of a sign-in arrive together, and nothing of
+    /// the old one is left to come back.
+    #[test]
+    fn a_staged_sign_in_becomes_the_logins_with_its_account() {
+        for named in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let login = d.path();
+            let binding = login_of_ours(login);
+            let staged = Staged::new(login).unwrap();
+            let new = r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s","expiresAt":9}}"#;
+            std::fs::write(staged.dir().join(FILE), new).unwrap();
+            if named {
+                let theirs = notes("theirs").to_string();
+                std::fs::write(staged.dir().join(auth::NOTES), theirs).unwrap();
+            }
+            let account = auth::account(staged.dir());
+            assert_eq!(account.is_some(), named);
+            signed_in(login, &staged).unwrap();
+            assert_eq!(text(&login.join(FILE)), new);
+            assert_eq!(text(&binding.join(FILE)), new);
+            // With no name, the old account's is not taken for it.
+            assert_eq!(auth::account(login), account);
+            assert_eq!(Held::lock(login).unwrap().account().unwrap(), account);
+            assert_eq!(auth::notes(login).unwrap()["theme"], "dark");
+            for gone in [RENEWAL, OFFER, PART] {
+                assert!(!login.join(gone).exists(), "{gone}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_staged_sign_in_without_tokens_changes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        login_of_ours(login);
+        let before = [FILE, ACCOUNT, auth::NOTES].map(|f| text(&login.join(f)));
+        let staged = Staged::new(login).unwrap();
+        assert!(signed_in(login, &staged).is_err());
+        std::fs::write(staged.dir().join(FILE), r#"{"claudeAiOauth":{}}"#).unwrap();
+        assert!(signed_in(login, &staged).is_err());
+        let after = [FILE, ACCOUNT, auth::NOTES].map(|f| text(&login.join(f)));
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_stopped_sign_in_is_removed_and_a_running_one_is_not() {
+        let d = tempfile::tempdir().unwrap();
+        let left = d.path().join(format!("{STAGED}left"));
+        private_dir(&left).unwrap();
+        std::fs::write(left.join(LOCK), "").unwrap();
+        std::fs::write(left.join(FILE), "a sign-in").unwrap();
+        let one = Staged::new(d.path()).unwrap();
+        assert!(!left.exists());
+        let two = Staged::new(d.path()).unwrap();
+        assert!(one.dir().is_dir() && two.dir().is_dir());
+        let dir = one.dir().to_path_buf();
+        drop(one);
+        assert!(!dir.exists() && two.dir().is_dir());
+    }
 
     /// hgl-ai#3826: nothing else that a worker writes reaches a CLI outside its sandbox.
     #[test]

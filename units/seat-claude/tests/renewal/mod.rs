@@ -361,6 +361,70 @@ fn a_new_sign_in_goes_to_every_binding() {
     assert!(!login.join("renewal.offer").exists());
 }
 
+/// hgl-ai#4670: a person signs in as another account while the login's own sign-in is being
+/// renewed. The renewal ends first, and then the new sign-in is the login's, whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sign_in_during_a_renewal_keeps_its_tokens_and_its_account() {
+    use std::io::Write as _;
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    let [renewing, go, written] =
+        ["renewing", "go", "signed-in"].map(|f| h.root.join("vendor").join(f));
+    for f in [&renewing, &go, &written] {
+        super::fifo(f);
+    }
+    let start = |verb: &str, request: Value| {
+        let file = h.root.join(format!("{verb}.json"));
+        std::fs::write(&file, request.to_string()).unwrap();
+        Command::new(support::binary())
+            .args([verb, "--json", "--request"])
+            .arg(&file)
+            .arg("--host-file")
+            .arg(&h.host_file)
+            .env("HOME", &h.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let renewal = start(
+        "where",
+        json!({"account": "claude-a", "binding": binding(1)}),
+    );
+    assert_eq!(std::fs::read_to_string(&renewing).unwrap(), "started\n");
+    let ours = account(&login);
+    vendor_names(&h, "another");
+    let mut person = start("login", json!({"account": "claude-a", "by": "pasted"}));
+    let mut code = person.stdin.take().unwrap();
+    code.write_all(b"good-code\n").unwrap();
+    drop(code);
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "done\n");
+    let during = (copy(&login), account(&login));
+    // Both programs end before anything is said of them.
+    std::fs::write(&go, "\n").unwrap();
+    let renewal = renewal.wait_with_output().unwrap();
+    let person = person.wait_with_output().unwrap();
+    assert!(renewal.status.success(), "{renewal:?}");
+    assert!(person.status.success(), "{person:?}");
+    let old = sign_in("access-0", "refresh-0", ENDED);
+    assert_eq!(during, (old, ours.clone()), "the renewal has the login");
+    assert_eq!(vendor(&h), ["renewed"]);
+    let said: Value = serde_json::from_slice(&renewal.stdout).unwrap();
+    let one = PathBuf::from(said["dir"].as_str().unwrap());
+    for dir in [&login, &one] {
+        let tokens = &copy(dir)["claudeAiOauth"];
+        assert_eq!(tokens["accessToken"], "stand-in-access");
+        assert_eq!(tokens["refreshToken"], "stand-in-refresh");
+    }
+    assert_ne!(account(&login), ours);
+    let notes = std::fs::read_to_string(login.join(".claude.json")).unwrap();
+    let notes: Value = serde_json::from_str(&notes).unwrap();
+    assert_eq!(notes["oauthAccount"]["accountUuid"], "another");
+    assert!(!super::sign_in_left(&login));
+}
+
 /// hgl-ai#3826: a host that stopped left the login's file empty or cut off.
 #[test]
 fn a_login_file_that_cannot_be_read_comes_back_from_a_binding() {

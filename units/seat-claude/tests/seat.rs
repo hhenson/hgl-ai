@@ -772,6 +772,15 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
     );
 }
 
+/// Whether the directory of a sign-in is still in the login's.
+#[cfg(target_os = "linux")]
+fn sign_in_left(login: &Path) -> bool {
+    std::fs::read_dir(login).unwrap().any(|e| {
+        let name = e.unwrap().file_name();
+        name.to_str().unwrap().starts_with("sign-in.")
+    })
+}
+
 fn fifo(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -1187,6 +1196,7 @@ async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
         assert!(!alive(pid(&dir.join("login.pid"))), "the CLI is gone");
         assert!(!alive(pid(&dir.join("helper.pid"))), "its group is gone");
         assert!(!dir.join(".credentials.json").exists());
+        assert!(!sign_in_left(&dir));
     }
 }
 

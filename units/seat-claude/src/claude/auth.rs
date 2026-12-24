@@ -16,7 +16,7 @@ use serde_json::Value;
 /// The CLI's saved login in its configuration directory.
 pub(super) const FILE: &str = ".credentials.json";
 /// The CLI's own settings and notes there.
-const NOTES: &str = ".claude.json";
+pub(super) const NOTES: &str = ".claude.json";
 
 /// Whether the login's directory holds a saved Claude login.
 pub fn present(dir: &Path) -> bool {
@@ -33,15 +33,21 @@ fn token(v: &Value) -> bool {
 /// and write its answer there; `claude auth status` only reads it (2.1.354). The ids are
 /// the vendor's, so another email address of the account changes nothing.
 pub(super) fn account(dir: &Path) -> Option<String> {
-    const LIMIT: u64 = 16 << 20;
-    let bytes = read_most(&dir.join(NOTES), libc::O_NOFOLLOW, LIMIT)?;
-    let notes: Value = serde_json::from_slice(&bytes).ok()?;
+    let notes = notes(dir)?;
+    let named = notes.get("oauthAccount")?;
     let id = |key: &str| {
-        let id = &notes["oauthAccount"][key];
+        let id = &named[key];
         token(id).then(|| id.as_str().unwrap_or_default().trim().to_owned())
     };
     let (organization, account) = (id("organizationUuid")?, id("accountUuid")?);
     Some(account_fingerprint(&format!("{organization}/{account}")))
+}
+
+/// The CLI's notes in `dir`, where they are there and can be read.
+pub(super) fn notes(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    const LIMIT: u64 = 16 << 20;
+    let bytes = read_most(&dir.join(NOTES), libc::O_NOFOLLOW, LIMIT)?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn json(path: &Path) -> Value {
