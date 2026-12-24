@@ -106,6 +106,12 @@ async fn wrong_primary_cannot_erase_a_lost_success_or_publish_the_owed_event() -
         .await?;
     let correct = a.restart().await?;
     assert!(next.recover(&correct).await?.is_some());
+    // The second host is brought up apart from that, and never from another primary.
+    let merge = &a.staged.merge;
+    b.remote.mirror_main(merge, &a.receiver).await?;
+    let shown = b.remote.ws.remote_ref(&b.remote.mirror, MAIN).await?;
+    assert_eq!(shown, None);
+    correct.mirror_main(merge, &a.receiver).await?;
     assert_eq!(
         correct.ws.remote_ref(&correct.mirror, MAIN).await?,
         Some(a.staged.merge.clone())

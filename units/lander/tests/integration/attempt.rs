@@ -338,6 +338,58 @@ async fn a_branch_that_left_and_came_back_unannounced_needs_a_new_review() -> Re
     Ok(())
 }
 
+/// How often the receiver was asked about this pull request.
+fn questions(fleet: &Fleet, pr: u64) -> usize {
+    let file = fleet.rig.primary.path().join("hooks/questions");
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines().filter(|l| *l == pr.to_string()).count()
+}
+
+/// #3359: a pull request onto another branch, which nobody asks to land.
+#[tokio::test]
+async fn a_refused_question_is_not_asked_at_the_next_look() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let tell = async |kind: &str, id: &str| {
+        let event = Draft::new("evt.forge.pr", json!({"kind":kind}));
+        let event = event.id(id).about(About {
+            repo: Some("demo".into()),
+            pr: Some(36),
+            ..Default::default()
+        });
+        fleet.hub("forge").publish(event).await
+    };
+    let refused = |hub: &MemoryHub, at: u64| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == VISITS);
+        last.is_some_and(|w| w.value["refused"]["36"]["told"] == at)
+    };
+    let opened = tell("pull-request-opened", "opened-36").await?.place.seq;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| refused(hub, opened)).await;
+    // Many looks, with the visits read again from the hub.
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, landed).await;
+    assert_eq!(questions(&fleet, 36), 1);
+    let shown = health(&fleet, "landing").await?.to_string();
+    assert!(shown.contains("no landing deferred"), "{shown}");
+    let pushed = tell("pull-request-synchronized", "pushed-36").await?;
+    until(&lander, &hub, |hub| refused(hub, pushed.place.seq)).await;
+    assert_eq!(questions(&fleet, 36), 2);
+    // Once an ask names it, the health check does too.
+    let ask = fleet.landing_of("land-36", 36, &"b".repeat(40));
+    fleet.ask("coordinator", ask).await?;
+    let _ = futures::FutureExt::now_or_never(idle.notified());
+    tokio::select! {
+        biased;
+        () = idle.notified() => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let shown = health(&fleet, "landing").await?.to_string();
+    assert!(shown.contains("the visit of #36 is not known"), "{shown}");
+    running.stop().await?;
+    Ok(())
+}
+
 /// The bucket is made again after the lander asked when it was made, and
 /// before it read the document for the last time.
 #[tokio::test]

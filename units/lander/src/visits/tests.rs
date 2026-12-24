@@ -236,3 +236,50 @@ async fn lost_visits_hold_up_no_new_pull_request_in_an_evt_made_again() -> Resul
     assert_eq!((visits.began(12), visits.began(13)), (Some(2), Some(0)));
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_question_is_kept_until_forge_tells_of_the_head_again() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    event(&hub, 12, "pull-request-opened").await?;
+    let evt = visits.evt().await?;
+    assert!(!visits.refused(12, 1, &evt));
+    visits.refuse(12, 1, &evt).await?;
+    let mut visits = Visits::load(lander.clone(), "demo").await?;
+    assert!(visits.refused(12, 1, &evt) && !visits.refused(12, 2, &evt));
+    assert!(!visits.knows(12, 1, &evt));
+    assert_eq!((visits.pulls(), visits.began(12)), (vec![12], None));
+    // An ask got an answer. No other visit was known before.
+    visits.note(12, "a", 0).await?;
+    assert!(!visits.refused(12, 1, &evt));
+    assert_eq!(visits.began(12), Some(0));
+    visits.refuse(13, 1, &evt).await?;
+    visits.forget(|pr| pr == 13).await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    assert_eq!(visits.pulls(), [12]);
+    // In an EVT made again the place is another.
+    visits.refuse(12, 1, &evt).await?;
+    hub.remake_stream("EVT");
+    assert!(!visits.refused(12, 1, &visits.evt().await?));
+    Ok(())
+}
+
+/// Its row can have been one of those that were lost.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_hide_that_visits_were_lost() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let lander: Arc<dyn Hub> = Arc::new(hub.connect("lander"));
+    event(&hub, 12, "pull-request-opened").await?;
+    lander
+        .doc_create("doc.lander.visits.demo", json!({"seen":1}))
+        .await?;
+    let mut visits = Visits::load(lander, "demo").await?;
+    let evt = visits.evt().await?;
+    visits.refuse(12, 1, &evt).await?;
+    visits.sure(1).await?;
+    assert!(visits.unsure.is_none());
+    visits.note(12, "a", 2).await?;
+    assert_eq!(visits.began(12), Some(2));
+    Ok(())
+}

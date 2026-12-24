@@ -46,8 +46,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    be the one that it states (#3839).
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
-   and the mark together, mirror, publish `evt.lander.landed`, clear the entry, delete
-   the staged ref on the second host.
+   and the mark together, publish `evt.lander.landed`, clear the entry, delete
+   the staged ref on the second host and bring its `main` up. The landing does not wait
+   for the second host: while that is down, the health check `landing` says that it lacks
+   the last landing, and each look tries again.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
@@ -94,8 +96,13 @@ again from EVT, or is missing, while the head names its page
 is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
-The place of the lander's own status event stands for the EVT tail
-until the kit reads it (#2649).
+What was read is compared with the newest place that this run knows of: of an own
+event, or of the EVT tail, which each check of an attempt reads.
+
+A fact that names no change is news for every ask only where its kind can change a
+judgement so: an issue, a comment, a review, a build, a verdict or work that was not run.
+Of the other kinds, such as the turn of a control seat, the judge takes only what names the
+change, and one that names none wakes no loop (#4511).
 
 ### Ways out
 
@@ -191,7 +198,7 @@ hgl-ai land override set-aside REPO#PR HEAD --at REVISION --ask-id LAND_ID \
 2. Run it as line 1 has it. An attempt that is over is set aside at once. For one that is not
    over the answer is a refusal that says whether `main` holds its landing.
 3. Then run it again with `--outcome`. `landed` needs `main` to hold it, and the lander
-   states the landing. The second host gets it with the next one. `missed` is taken
+   states the landing. The second host gets it after that. `missed` is taken
    whatever `main` shows: if `main` does hold it, no `evt.lander.landed` tells of it. Either
    way the mark moves first, so no late push of the attempt can land. The kit's reply to a
    way that is done has no text, so what `main` showed is in `evt.lander.override` alone.
@@ -534,7 +541,8 @@ document shows its removal by the owner of the pull request's repository.
 - A moved issue counts under every name that the document gives it: for a
   `risk-high` once seen, for owner questions and for its events.
 - Before each attempt the lander sends one `req.forge.refresh-risk` under
-  its lease, with a new ID. Both checks of the attempt need the document of that
+  its lease, with a new ID. It takes other requests and events while it waits, and a `drop`
+  then ends the attempt before it begins. Both checks of the attempt need the document of that
   answer, at that revision, for this head and this stay at it. Its revision is
   the last thing read from the hub before the push. A retry or a restart
   before the push asks again. Recovery after a push does not.
@@ -619,13 +627,20 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
   also says whether it is the first visit that the lander saw. So a branch that left a head and came back needs its evidence again, also
   if no event told of it. Lines 2, 3 and 5 of the status then name the review, sign-off
   or build that is from before the branch's present visit, and the visit's place.
+- **No answer.** The receiver refuses a question about a PR that is not open onto `main`,
+  that was pushed to `refs/for/`, or whose source branch or its history is gone. The record
+  keeps that with the place that told of the head, and the log has what the push said. The
+  lander asks again once Forge tells of the head again, or at each look while an ask names
+  the PR. Only then does the health check `landing` name it.
 - **Issues.** The question names each issue of the risk document in the PR's own
   repository. If the refreshed document names one more,
   there is no attempt and the next look asks again.
 - **Count.** The first attempts of each repository are kept by outcome: landed,
   refused by the hub (with the place), refused for another reason, or unknown. An
-  unknown one counts as a hub refusal, since a refusal under the receiver's locks
-  may not reach the lander. The forge's log has its reason under the nonce. The
+  unknown one was pushed and counts as a hub refusal, since a refusal under the receiver's
+  locks may not reach the lander. The forge's log has its reason under the nonce. An
+  attempt that did not land, and whose lander stopped or lost its lease, is `not known
+  whether pushed`. It is one of those counted and no hub refusal. The
   health check `attempts` shows the count and warns above the share. Then ask
   the architect (#2410).
 
@@ -652,8 +667,11 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.override_wait_seconds` | 5 | how long an override that merges keeps the lander from other requests and events, below 300 |
 | `figures.override_judge_seconds` | 60 | limit of one judgement of such an override. Each of its three tries has its own |
 | `figures.override_late_seconds` | 600 | how long its answer is kept in memory for the kit to ask again, at least 60. The time that the lander waits for other overrides does not count. An older one goes when another is kept |
-| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted, at most 200 |
+| `figures.attempts_counted` | 20 | how many first attempts of a repository are counted. With their reasons they take at most half of the hub's limit for a document: this times (6 x `attempts_reason_chars` + 512) bytes |
+| `figures.attempts_reason_chars` | 200 | characters kept of the forge's reason for refusing one of them |
 | `figures.attempts_hub_percent` | 10 | more hub refusals than this share of them is a warning |
+| `figures.overdue_seconds` | 1800 | age at which `pending` calls an ask overdue |
+| `figures.override_request_seconds` | 300 | how long the command `override` waits for its answer |
 | `figures.review_search_limit` | 100000 | stage assignments the review judge tries on one path, 1 to 10000000. Past it the review is `missing` and the line names the limit. A change counts from the next look. Keep it the same as `review_search_limit` in `[coordinator.tuning]`: a path that one judge proves within its limit can be missing in the other |
 | `figures.review_value_bytes` | 128 | bytes of a seat, model or other value, or a list of them, in the judge's text, 16 to 16384 |
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
@@ -663,7 +681,8 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
-lease. `hub` needs a restart.
+lease. `hub` needs a restart. The commands `pending` and `override` read `figures` at each
+run. They have no last good value: with a bad one they go by the defaults and say so.
 
 The two `figures.review_*_bytes` and the two `figures.policy_*_bytes` bound only the text
 shown. For refused review rows a `policy_*_bytes` figure cuts before `review_reason_bytes`.
@@ -873,10 +892,14 @@ both refs before the next holder reconciles the missed push.
   the risk again: after an event, at a reconciliation or for another asker.
 - A change on the forge that is neither published to the hub nor among the
   receiver's facts, and that came before the question, is not seen.
-- A PR that was open before the lander first ran needs its evidence again: nothing
-  shows how long its branch has been at this visit.
-- A push that failed before a restart is counted as unknown, though its reason may
-  have been shown.
+- Evidence for a head counts only if it was stored after the receiver first answered the
+  lander about it. What is older has to be made again, the review too: nothing shows how long
+  the branch has been at this visit. That is so for a PR that was open before the lander
+  first ran, and for each head whose evidence came while the lander was stopped or behind,
+  or while the receiver gave no answer.
+- A push that failed before a restart is counted as not known whether pushed, though its
+  reason may have been shown. A lander from before #4511 does not read a journal with such
+  an attempt in its count.
 - The hub keeps the documents of each spent ask, pull request and dropped head, every
   evidence page and the index. Their number grows, but no document does. An interrupted
   write can leave parts of the index that nothing names.
@@ -935,5 +958,5 @@ both refs before the next holder reconciles the missed push.
   Where the saved time of the bridge's stream is lost with it, or facts are lost or given up and
   EVT no longer has the places from before that time was saved, nothing lands past the loss but by
   `merge`.
-- Nothing writes the risk document yet (#3275). Until then every ask waits at
-  line 1.
+- The forge adaptor writes the risk document (`units/forge`). Where it does not run, or has
+  not read a pull request yet, that ask waits at line 1.

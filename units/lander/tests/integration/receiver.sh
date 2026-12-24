@@ -5,7 +5,8 @@
 # Files beside it: `id`, its identity; `facts`, the digest of the forge's facts;
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
 # ends the next landing with no reason; while `no-fence` is there, no mark is taken
-# without a landing; `attempts` keeps what each landing stated.
+# without a landing; `attempts` keeps what each landing stated, and `questions` the pull
+# request of each question about one.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -43,6 +44,7 @@ if [ -n "$probe" ]; then
   done
   source=
   if [ -n "$pr" ]; then
+    echo "$pr" >>"$here/questions"
     head=$(source_of "$pr")
     [ "$head" != none ] || refuse "the source branch is gone"
     source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
