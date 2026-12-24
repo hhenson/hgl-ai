@@ -217,6 +217,10 @@ pub struct Record {
     /// it: a restart or a failed read. It can be given again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted: Option<String>,
+    /// The order that is refused or interrupted, with its reason, while the marker of
+    /// deploy's own roll is still to be removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelling: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,
