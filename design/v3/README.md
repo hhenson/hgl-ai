@@ -235,10 +235,10 @@ the owner any that should be the owner's.
    One exception: a task that waits for the owner's answer, with nothing else of it going
    on, gives up its place until a turn takes the answer (the owner, 2026-12-24,
    hgl-ai#4401).
-   The rest is read from that answer, by the architect (hgl-ai#2452, comment 86988). A
-   limit of an account, which can be set for one model on an account, counts the workers
-   that are bound to it, each from its binding until its task is over: "one Claude on the
-   Agy account at a time" is one task on that account until it lands. The limits carry
+   The rest is read from the answer of 2026-12-19, by the architect (hgl-ai#2452, comment
+   86988). A limit of an account, which can be set for one model on an account, counts the
+   workers that are bound to it, each from its binding until its task is over: "one Claude
+   on the Agy account at a time" is one task on that account until it lands. The limits carry
    what the owner expects of the workers, so no second count, of workers for the fleet, is
    added. Should one be wanted, it is one more row of the rules. A control seat counts
    against the limit of its account and not against N. The cap of open pull requests for a
@@ -251,7 +251,7 @@ the owner any that should be the owner's.
    needs an account, and there room goes first to the work nearest a landing: a final
    review, a review, an ask of a debugger or a test writer, and then a new task. That
    order is among the limits. A new task starts only while N has room for it, and while
-   every review of the tasks already started, and its own, can still be bound: an account
+   every review of the tasks with a place of N, and its own, can still be bound: an account
    of a family that wrote none of that task, inside its limit, for each stage that the
    rules ask. Room in N does not show that. Two implementors can hold the only accounts
    of two families, each of which the other's review needs, and then neither change
