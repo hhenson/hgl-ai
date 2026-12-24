@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.release, v2 (hgl-ai#4344, the design on hgl-ai#4341, section 5): the ways of req.release.override, the body of the request: `override.v2` (contracts/common), by `$ref`, with what each way names. `publish REPO COMMIT` (override a constraint): the question to the owner goes out though a proof, a review or a rehearsal is missing or failed, or a blocker stays, and it names each one. The owner's yes is still needed, and no way out stands in for it. `settle REPO STEP` (bypass a control): sets aside one check after publication that cannot be done, such as PyPI that does not answer, and the record names it (`evt.release.published`, `set_aside`). It names a `check-` step only: never the tag, never the yes. `skip MESSAGE` and `unskip MESSAGE` are the kit's and name the message by its envelope id. Commands: `hgl-ai release override publish REPO COMMIT`, `settle REPO STEP`, each with `--reason R [--thread ID] [--id ID]`. From v1: `settle` is new, which a closed list takes only with the next number; `publish` asks the owner in the place of his tag; the bounds are override.v2's; and `history` (from v2's `PublishArgs`, crates/hgl-ai/src/cmd/gh/release_back.rs) is left out, since the tag is on the cut itself and there is one history. No unit.toml named v1, so its files moved here.",
+  "$ref": "../common/override.v2.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {
+      "type": "string",
+      "enum": [
+        "publish",
+        "settle",
+        "skip",
+        "unskip"
+      ]
+    },
+    "item": {
+      "description": "publish: `repo` and `head`, the commit of `main`. settle: `repo` and `step`, and `id` where the sender names the run that it read. skip, unskip: `id`, the message's envelope id.",
+      "type": "object"
+    },
+    "thread": {
+      "description": "The thread of the owner's direction, where there is one.",
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "`publish REPO COMMIT`.",
+      "properties": {
+        "way": {
+          "const": "publish"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "head"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`settle REPO STEP`.",
+      "properties": {
+        "way": {
+          "const": "settle"
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "repo",
+            "step"
+          ],
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+            },
+            "step": {
+              "description": "The check, by its name in the `steps` of `doc.release.run`, as `hgl-ai release status` shows it.",
+              "type": "string",
+              "pattern": "^check-[A-Za-z0-9][A-Za-z0-9._-]{0,93}$"
+            },
+            "id": {
+              "description": "The `id` of the run that the sender read. Where the repository has another run by now, the request is refused.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: the kit's.",
+      "properties": {
+        "way": {
+          "enum": [
+            "skip",
+            "unskip"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "required": [
+            "id"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

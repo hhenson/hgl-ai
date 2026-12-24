@@ -166,7 +166,7 @@ impl Dispatch {
         let notes = b["notes"].as_array().into_iter().flatten();
         let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
-        if notes.is_empty() || row.in_hand(b["end_head"].as_str()) {
+        if notes.is_empty() || row.in_hand(row.end_head(b)) {
             return Ok(false);
         }
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {

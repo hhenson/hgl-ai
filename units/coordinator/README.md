@@ -645,6 +645,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
 | `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
+| `evt.bridge.turn` ended, outcome `prep-failed` (#4419) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
@@ -731,6 +732,18 @@ its binding is no longer in force, if the implementor's Ready is in hand or
 another turn has followed, if the reviewer owes no receipt, or if the worker is
 a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
 its own way and counts as no failure.
+
+A turn that ended `prep-failed` did not run: the role could not prepare it, for
+example its checkout (#4419). It is treated as a failed turn, but the second one
+in a row gives the escalation, with the turn's `error`, and no further try. With
+`failed_turn_tries` 0 the first one does. A clean turn that took in a note sets
+this count back, and so does a turn that failed in another way. Until then each
+further `prep-failed` turn is told at once.
+
+The way out: repair the cause, then start the worker again. The escalation names
+the command: `hgl-ai coordinator override step REPO#N assign --reason TEXT` for
+an implementor, the step `review` for a review that is still owed. A note to the
+worker starts it too.
 
 A turn that a person or the controller ended (`controller-ended`) is settled, as
 one that a bind displaced is (#4254). It is told at once and not run again.
