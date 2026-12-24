@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub const PREFIX: &str = "doc.notifier.item.";
+pub(crate) const QUESTION: &str = "evt.roles.question";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,6 +35,23 @@ pub struct Source {
     pub seq: Option<u64>,
 }
 
+/// The thread of a question, and the seat that wrote there, as the owner unit writes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Asked {
+    pub ask: String,
+    pub seat: String,
+}
+
+impl Asked {
+    /// `None` where `msg` lacks one of them: the owner unit refuses such a message.
+    pub fn of(msg: &Message) -> Option<Self> {
+        Some(Self {
+            ask: msg.env.about.as_ref()?.ask.clone()?,
+            seat: msg.env.from_seat()?.written(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Failed {
     pub kind: String,
@@ -48,6 +66,9 @@ pub struct Item {
     pub link: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// Of a question: kept here, since its event can expire before a channel takes the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
     pub state: ItemState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -89,6 +110,7 @@ impl Item {
                 id: msg.env.id.clone(),
                 seq: Some(msg.place.seq),
             }),
+            asked: Asked::of(msg).filter(|_| msg.env.kind == QUESTION),
             state: ItemState::Unsent,
             channel: None,
             failures: Vec::new(),

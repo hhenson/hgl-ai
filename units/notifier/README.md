@@ -64,7 +64,9 @@ unless it is set otherwise. Where they would have more, the parts are cut shorte
    A new item goes before those that failed.
 4. Where only the record of a delivery fails, the record is written again and the message is
    not sent again. A process killed between the two sends it once more after its restart.
-5. A question that is withdrawn before a channel took it is `dropped`.
+5. A question that its own seat withdraws before a channel took it is `dropped`. Another
+   seat's withdrawal drops nothing, as the owner unit refuses it. The item keeps the thread
+   and the seat in `asked`, since the question's event can expire first.
 
 With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
 why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
@@ -101,6 +103,10 @@ line of its message as the title.
 - `doc.notifier.wakes`, this unit's own, holds the counts and what still gathers, so a
   restart loses and repeats nothing. A process killed after a note and before its record
   sends the note again under its id, which the hub stores once within its duplicate window.
+- That record has at most 1 MiB, as the hub refuses a larger one. Where it would have more,
+  the counts stay and gatherings end early, those whose note still waits last; a log line
+  says how many. A later event of such a subject counts as a new wake. Only where that is not
+  enough are the oldest days dropped.
 - `hgl-ai notifier wakes` shows each day by row, for `keep_days`. The health check `wakes`
   shows today and seven days. A row at another stage is counted as another row.
 

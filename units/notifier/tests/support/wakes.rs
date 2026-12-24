@@ -1,7 +1,7 @@
 //! What wakes the deputy: each stage of the rules' `wakes`, on the played clock.
 
 use super::*;
-use hgl_ai_kit::Message;
+use hgl_ai_kit::{Message, hub::nats::MAX_MESSAGE_BYTES};
 use hgl_ai_notifier::{schema, wake};
 
 const BACK: &str = "evt.deploy.rolled_back";
@@ -105,6 +105,35 @@ async fn the_stage_count_starts_nothing() {
     assert_eq!(done.value["days"][0]["rows"][0]["wakes"], 3);
     assert!(notes_of(&fleet.bus).is_empty());
     assert_eq!(fleet.item("e1").await.unwrap().get("wake"), None);
+}
+
+/// More gathers than one document of the hub can hold: the next event is still counted.
+#[tokio::test]
+async fn an_oversized_record_counts_on() {
+    let rows = json!([{ "event": BACK, "stage": "count" }]);
+    let fleet = Fleet::waking(rows, 1440).await;
+    let gathering = |n: u64| {
+        json!({ "row": { "event": BACK }, "stage": "count", "subject": format!("unit u-{n}"),
+            "first": { "kind": BACK, "id": format!("e-{n}"), "title": "t".repeat(1000),
+                "link": "l" },
+            "more": 0, "at": "20261218T000000Z", "until": "20261219T000000Z",
+            "note": format!("n-{n}"), "post": "none" })
+    };
+    let open: Vec<_> = (0..1200).map(gathering).collect();
+    let counted = json!([{ "event": BACK, "stage": "count", "wakes": 1200, "events": 1200,
+        "notes": 0 }]);
+    let record = json!({ "days": { "20261218": counted }, "open": open, "seen": [] });
+    assert!(record.to_string().len() > MAX_MESSAGE_BYTES);
+    let hub = fleet.notifier();
+    hub.doc_create(wake::RECORD, record).await.unwrap();
+    let mut up = fleet.start().await;
+    // One joins a wake that is there, and one is a new wake.
+    fleet.rolled_back("e1", "u-7").await;
+    fleet.rolled_back("e2", "bridge").await;
+    assert_eq!(handled(&mut up, "e2").await, Handled::Done);
+    assert_eq!(fleet.counted("20261218", 0).await, [1201, 1202, 0]);
+    let record = hub.doc_get(wake::RECORD).await.unwrap().unwrap().value;
+    assert!(record.to_string().len() <= MAX_MESSAGE_BYTES);
 }
 
 #[tokio::test]

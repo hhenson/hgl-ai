@@ -158,12 +158,26 @@ impl Fleet {
     }
 
     async fn question(&self, id: &str, ask: &str, body: Value) {
+        self.question_of("seat-a", id, ask, body).await;
+    }
+
+    async fn question_of(&self, seat: &str, id: &str, ask: &str, body: Value) {
         let about = About {
             ask: Some(ask.into()),
             ..About::default()
         };
-        self.publish("bridge.host-a", "evt.roles.question", id, about, body)
-            .await;
+        let draft = Draft::new("evt.roles.question", body).id(id);
+        let draft = draft.about(about).from_seat(seat, "implementor");
+        let bridge = self.bus.connect("bridge.host-a");
+        bridge.publish(draft).await.unwrap();
+    }
+
+    /// The hub no longer holds the event `id`.
+    fn expired(&self, id: &str) {
+        let stored = self.bus.stored().into_iter();
+        let mut events = stored.filter(|s| s.subject.starts_with("evt."));
+        let event = events.find(|s| s.decode().unwrap().env.id == id);
+        self.bus.remove(&event.unwrap().place);
     }
 
     async fn item(&self, id: &str) -> Option<Value> {
@@ -733,6 +747,72 @@ async fn a_withdrawn_question_is_not_tried_again() {
     assert_eq!(sent.title, "p1 question: Two");
     fleet.settled("ask-2", "sent", "").await;
     assert!(fleet.attempts.try_recv().is_err());
+}
+
+/// The owner unit refuses the withdrawal of a seat that did not ask, so the question is open.
+#[tokio::test]
+async fn another_seats_withdrawal_drops_nothing() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    let ask = ask("p1", "One");
+    fleet.question("ask-1", "q-00000001", ask).await;
+    fleet.attempts.recv().await.unwrap();
+    fleet.settled("ask-1", "unsent", "down").await;
+    let gone = json!({ "type": "withdraw", "reason": "" });
+    let thread = "q-00000001";
+    fleet.question_of("seat-b", "gone-1", thread, gone).await;
+    assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+    assert_eq!(fleet.item("ask-1").await.unwrap()["state"], "unsent");
+    fleet.after(30);
+    let sent = fleet.attempts.recv().await.unwrap();
+    assert_eq!(sent.title, "p1 question: One");
+    fleet.settled("ask-1", "sent", "").await;
+}
+
+/// The channels were down for longer than the hub keeps an event.
+#[tokio::test]
+async fn a_question_is_withdrawn_after_its_event_has_expired() {
+    let mut fleet = Fleet::new(&[Some("down")]).await;
+    let mut up = fleet.start().await;
+    let ask = ask("p1", "One");
+    fleet.question("ask-1", "q-00000001", ask).await;
+    fleet.attempts.recv().await.unwrap();
+    let item = fleet.settled("ask-1", "unsent", "down").await;
+    assert_eq!(
+        item["asked"],
+        json!({ "ask": "q-00000001", "seat": "seat-a" })
+    );
+    fleet.expired("ask-1");
+    let gone = json!({ "type": "withdraw", "reason": "" });
+    fleet.question("gone-1", "q-00000001", gone).await;
+    assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+    assert_eq!(fleet.item("ask-1").await.unwrap()["state"], "dropped");
+}
+
+/// An item of an earlier version does not say whose question it is. Its event does, and
+/// where that has expired too, the withdrawal holds nothing back.
+#[tokio::test]
+async fn a_withdrawal_reads_the_event_of_an_older_item() {
+    for (expired, state) in [(false, "dropped"), (true, "unsent")] {
+        let mut fleet = Fleet::new(&[Some("down")]).await;
+        let mut up = fleet.start().await;
+        let ask = ask("p1", "One");
+        fleet.question("ask-1", "q-00000001", ask).await;
+        fleet.attempts.recv().await.unwrap();
+        fleet.settled("ask-1", "unsent", "down").await;
+        let (hub, name) = (fleet.notifier(), "doc.notifier.item.ask-1");
+        let mut doc = hub.doc_get(name).await.unwrap().unwrap();
+        doc.value.as_object_mut().unwrap().remove("asked").unwrap();
+        let written = hub.doc_update(name, doc.value, doc.revision).await;
+        written.unwrap();
+        if expired {
+            fleet.expired("ask-1");
+        }
+        let gone = json!({ "type": "withdraw", "reason": "" });
+        fleet.question("gone-1", "q-00000001", gone).await;
+        assert_eq!(handled(&mut up, "gone-1").await, Handled::Done);
+        assert_eq!(fleet.item("ask-1").await.unwrap()["state"], state);
+    }
 }
 
 /// It is withdrawn while a channel has it: the record says what happened.
