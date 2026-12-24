@@ -1936,6 +1936,7 @@ impl Trees {
             changed.retain(|p| own.contains(p));
         }
         let (mut hygiene, mut size) = (Hits::default(), Named::default());
+        let mut oversize = std::collections::BTreeSet::new();
         for p in &changed {
             let name = String::from_utf8_lossy(p);
             if let Some(rule) = rules.files.iter().find(|r| r.finds.is_match(&name)) {
@@ -1949,6 +1950,7 @@ impl Trees {
             {
                 excluded.insert(p.clone());
                 size.push(&format!("{name} ({} bytes)", m.len()));
+                oversize.insert(p.clone());
             }
         }
         // Every file section of the patch, in its order: section `i` is `names[i]`.
@@ -2005,7 +2007,9 @@ impl Trees {
         }
         if merging {
             // Git merges the text of a `-diff` path too, and a worker can move the file: every
-            // changed path that a patch hides is read, conflicted or not.
+            // changed path that a patch hides is read, conflicted or not. One over the size
+            // limit is refused already, and can be more than the memory holds.
+            shown.append(&mut oversize);
             let hidden: Vec<_> = changed.difference(&shown).cloned().collect();
             for (path, line) in self.new_markers(src, base, theirs, &hidden, env)? {
                 markers.push(&format!("{}:{line}", String::from_utf8_lossy(&path)));

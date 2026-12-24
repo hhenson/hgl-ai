@@ -2680,6 +2680,35 @@ fn no_merge_begins_over_the_directory_of_a_submodule_that_main_removed() {
     assert!(e.src().join("dep/.git").is_dir() && e.src().join("dep/s.txt").is_file());
 }
 
+/// hgl-ai#4921: a file over the limit can be more than the memory holds.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_s_mark_check_reads_a_hidden_file_but_none_over_the_size_limit() {
+    let e = env();
+    commit(&e.git, &e.seed, "more.txt", "more\n", "main moved");
+    let base = e.land(&[]);
+    e.shown(&base);
+    let read = e.root.join("read");
+    e.at("cat-file", &format!(": >'{}'\n", read.display()));
+    e.write("big.bin", &"\0".repeat(65));
+    match e.turn_end().unwrap_err() {
+        Refused::Size(n) => assert_eq!(n.items, ["big.bin (65 bytes)"]),
+        other => panic!("{other:?}"),
+    }
+    let (rules, until) = (rules(), Until::BeforeRepair);
+    let step = e.trees.work_step(&e.dir, &e.file, None, &rules, until);
+    assert_eq!(step.now().unwrap().unwrap().commit, None);
+    assert!(!read.exists());
+
+    std::fs::remove_file(e.src().join("big.bin")).unwrap();
+    e.write("small.bin", "\0\n<<<<<<< lost\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["small.bin:2"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(read.exists());
+}
+
 /// hgl-ai#4661: only the directory may differ from the head, and not the index.
 #[cfg(feature = "integration")]
 #[test]
