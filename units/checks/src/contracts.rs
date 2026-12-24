@@ -23,6 +23,7 @@ use hgl_ai_kit::command::{Ctx, Done};
 use serde_json::{Value, json};
 
 use crate::{
+    callers::{Callers, Tree},
     diff::Diff,
     finding::{Finding, Report},
     options::Options,
@@ -72,7 +73,7 @@ fn base_has_links(input: &Input) -> Result<bool> {
         return Ok(false);
     };
     let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
-    Ok(nul_fields(&entries).any(|entry| entry.starts_with("120000 ")))
+    Ok(has_links(&entries))
 }
 
 /// The same for the head, whose links can redirect a base reference: a link in the index
@@ -82,7 +83,7 @@ fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
         return Ok(false);
     };
     let entries = git(root, &["ls-files", "-s", "-z", "--", DIR])?;
-    if nul_fields(&entries).any(|entry| entry.starts_with("120000 ")) {
+    if has_links(&entries) {
         return Ok(true);
     }
     let places: BTreeSet<&Path> = paths
@@ -91,6 +92,42 @@ fn head_has_links(input: &Input, paths: &[String]) -> Result<bool> {
         .filter(|place| !place.as_os_str().is_empty())
         .collect();
     Ok(places.iter().any(|place| root.join(place).is_symlink()))
+}
+
+fn has_links(entries: &str) -> bool {
+    nul_fields(entries).any(|entry| entry.starts_with("120000 "))
+}
+
+/// The files of any suffix that `schemas` lead to and do not hold, or `None` where the
+/// paths of the tree do not suffice to follow each reference.
+fn aliases(
+    tree: &dyn Source,
+    paths: &BTreeSet<&str>,
+    schemas: &BTreeMap<&str, &Value>,
+) -> Result<Option<Vec<(String, Value)>>> {
+    let mut pending = Vec::new();
+    for (path, schema) in schemas {
+        schema::referenced_files(path, schema, &mut pending);
+    }
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !paths.contains(path.as_str()) {
+            return Ok(None);
+        }
+        if schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(value) = tree
+            .read(&path)?
+            .and_then(|text| serde_json::from_str(&text).ok())
+        else {
+            return Ok(None);
+        };
+        schema::referenced_files(&path, &value, &mut pending);
+        found.push((path, value));
+    }
+    Ok(Some(found))
 }
 
 /// What is in the first list and not in the second, what is in the second and not in the
@@ -268,45 +305,41 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         .chain(&before)
         .map(|(&path, schema)| (path, schema))
         .collect();
-    // Follow references through files of any suffix when the base tree's
-    // paths are sufficient to resolve them.
-    let mut unresolved = base_has_links(input)? || head_has_links(input, &head_paths)?;
-    let mut pending = Vec::new();
-    if !unresolved {
-        for (path, schema) in &old_schemas {
-            schema::referenced_files(path, schema, &mut pending);
-        }
-    }
-    let mut aliases = Vec::new();
-    let mut seen = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if !was.contains(path.as_str()) {
-            unresolved = true;
-            break;
-        }
-        if old_schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
-            continue;
-        }
-        let Some(value) = base
-            .read(&path)?
-            .and_then(|text| serde_json::from_str(&text).ok())
-        else {
-            unresolved = true;
-            break;
-        };
-        schema::referenced_files(&path, &value, &mut pending);
-        aliases.push((path, value));
-    }
-    // No comparison reads an alias. One that changed can lead an old caller to another
-    // target, which knows less than the caller did of its fields.
-    for (path, was) in &aliases {
+    // Follow references through files of any suffix, in each tree by its own paths.
+    let base_aliases = if base_has_links(input)? {
+        None
+    } else {
+        aliases(base.as_ref(), &was, &old_schemas)?
+    };
+    let mut new_schemas: BTreeMap<&str, &Value> = head_schemas
+        .iter()
+        .map(|(&path, schema)| (path, schema))
+        .collect();
+    let head_aliases = if head_has_links(input, &head_paths)? {
+        None
+    } else {
+        aliases(head, &present, &new_schemas)?
+    };
+    let mut unresolved = base_aliases.is_none() || head_aliases.is_none();
+    for (path, value) in base_aliases.iter().flatten() {
+        // No comparison reads an alias. One that changed can lead a caller that knew a
+        // field by it to a target that never did.
         let now = head
             .read(path)?
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        unresolved |= now.as_ref() != Some(was);
+        unresolved |= now.as_ref() != Some(value);
+        old_schemas.insert(path, value);
     }
-    old_schemas.extend(aliases.iter().map(|(path, value)| (path.as_str(), value)));
-    let shared = schema::shared_targets(&old_schemas);
+    for (path, value) in head_aliases.iter().flatten() {
+        new_schemas.insert(path, value);
+    }
+    // A caller can start to constrain its target in this change.
+    let mut shared = schema::shared_targets(&old_schemas);
+    shared.extend(schema::shared_targets(&new_schemas));
+    let callers = (!unresolved).then(|| Callers {
+        old: Tree::new(&old_schemas),
+        new: Tree::new(&new_schemas),
+    });
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
             continue;
@@ -321,8 +354,8 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
                 && old != new
             {
                 // An unresolved or redirected edge could lead to any target.
-                let found =
-                    schema::compare_in_context(old, new, unresolved || shared.contains(path));
+                let shared = unresolved || shared.contains(path);
+                let found = schema::compare_in_context(old, new, shared, callers.as_ref());
                 changed_schema(&mut report, found, path, &id, &new_examples);
             }
         } else if base.read(path)? != head.read(path)? {
@@ -702,6 +735,295 @@ mod tests {
             ));
             assert_eq!(rules(head, Some(base)), expected, "{caller}");
         }
+    }
+
+    /// The target is shared only once the change makes a caller say more, or leaves one
+    /// whose reference cannot be followed.
+    #[test]
+    fn a_caller_that_starts_to_name_the_new_field_makes_it_known() {
+        let path = "contracts/other/caller.v1";
+        let target = "../demo/evt.demo.done.v1.schema.json";
+        let tree = |schema: &Value, caller: &Value| {
+            let mut files = contract(&schema.to_string());
+            let other = contract(&caller.to_string()).into_iter();
+            files.extend(other.map(|(p, text)| (p.replace(ID, path), text)));
+            files
+        };
+        let plain = json!({"type": "object", "properties": {"a": {}}});
+        let mut choice = plain.clone();
+        choice["oneOf"] = json!([{}]);
+        for old in [plain, choice] {
+            let mut new = old.clone();
+            new["properties"]["b"] = json!({});
+            new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+            for (caller, refused) in [
+                (json!({"$ref": target}), false),
+                (json!({"$ref": target, "properties": {"a": {}}}), false),
+                (json!({"$ref": target, "properties": {"b": {}}}), true),
+                (json!({"$ref": "gone.json"}), true),
+            ] {
+                let base = tree(&old, &json!({"$ref": target}));
+                let two = format!("{ID}.examples/ok/two.json");
+                let head = with(tree(&new, &caller), &two, r#"{"b":"y"}"#);
+                let rules: Vec<String> = found(head, Some(base))
+                    .into_iter()
+                    .filter(|(_, file)| file.starts_with(ID))
+                    .map(|(rule, _)| rule)
+                    .collect();
+                let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+                assert_eq!(rules, expected, "{old} {caller}");
+            }
+        }
+    }
+
+    /// What a caller says of a part counts for the schema that the part goes through.
+    #[test]
+    fn a_map_and_a_list_are_judged_by_their_own_parts() {
+        let old = json!({"type": "object", "properties": {"a": {}}});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({});
+        new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        let value = json!({"$ref": "../demo/evt.demo.done.v1.schema.json", "type": "object"});
+        let names = json!({"required": ["b"]});
+        for (caller, refused) in [
+            // The map declares `fixed`, which so never goes through the target.
+            (
+                json!({"properties": {"fixed": names}, "additionalProperties": value}),
+                false,
+            ),
+            (
+                json!({"additionalProperties": value,
+                    "enum": [{"k": {"a": "x"}}, {"fixed": {"b": "y"}}],
+                    "properties": {"fixed": {}}}),
+                false,
+            ),
+            // A branch beside the map speaks of a name that the map does not declare.
+            (
+                json!({"additionalProperties": value,
+                    "oneOf": [{"properties": {"k": names}}]}),
+                true,
+            ),
+            (
+                json!({"additionalProperties": value, "const": {"k": {"b": "y"}}}),
+                true,
+            ),
+            (
+                json!({"items": value, "enum": [[{"a": "x"}], ["b"]]}),
+                false,
+            ),
+            (json!({"items": value, "enum": [[{"b": "y"}]]}), true),
+        ] {
+            let tree = |schema: &Value| {
+                let mut files = contract(&schema.to_string());
+                let other = contract(&caller.to_string()).into_iter();
+                files.extend(other.map(|(p, text)| (p.replace(ID, "contracts/other/c.v1"), text)));
+                files
+            };
+            let two = format!("{ID}.examples/ok/two.json");
+            let head = with(tree(&new), &two, r#"{"b":"y"}"#);
+            let expected: &[&str] = if refused { &["stricter"] } else { &[] };
+            assert_eq!(rules(head, Some(tree(&old))), expected, "{caller}");
+        }
+    }
+
+    const ENVELOPE: &str = "contracts/common/envelope.v1";
+
+    fn envelope() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../contracts/common/envelope.v1.schema.json"
+        ))
+        .unwrap()
+    }
+
+    /// `envelope.v1` with what refers to it: `aside.v1` as it is, and a record that holds
+    /// `env` as `doc.builder.build.v2` does, under a choice in a file with a reference.
+    fn callers(envelope: &Value, env: &Value, request: &Value) -> Vec<(String, String)> {
+        let mut holds = json!({"type": "object", "properties": {"env": env}});
+        let words = request.as_object().unwrap().clone();
+        holds.as_object_mut().unwrap().extend(words);
+        let record = json!({
+            "$ref": "summary.v1.schema.json",
+            "type": "object",
+            "properties": {"asked": {
+                "type": "object",
+                "properties": {"request": holds, "event": {}},
+                "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+            }}
+        });
+        let aside = include_str!("../../../contracts/common/aside.v1.schema.json");
+        [
+            (ENVELOPE, envelope.to_string()),
+            ("contracts/common/aside.v1", aside.to_owned()),
+            ("contracts/demo/record.v1", record.to_string()),
+            ("contracts/demo/summary.v1", schema("")),
+        ]
+        .into_iter()
+        .flat_map(|(id, text)| {
+            [
+                (format!("{id}.schema.json"), text),
+                (format!("{id}.examples/ok/one.json"), "{}".to_owned()),
+                (format!("{id}.examples/bad/one.json"), "1".to_owned()),
+            ]
+        })
+        .collect()
+    }
+
+    /// The rules that refuse the envelope's change, with an example that carries it.
+    fn refused(
+        base: Vec<(String, String)>,
+        head: Vec<(String, String)>,
+        example: &str,
+    ) -> Vec<String> {
+        let head = with(head, &format!("{ENVELOPE}.examples/ok/new.json"), example);
+        let mut rules: Vec<String> = found(head, Some(base))
+            .into_iter()
+            .filter(|(_, file)| file.starts_with(ENVELOPE))
+            .map(|(rule, _)| rule)
+            .collect();
+        rules.sort();
+        rules
+    }
+
+    /// The change of hgl-ai#2768: `host`, and the branch that allows it on a request only.
+    #[test]
+    fn the_envelope_gains_an_exclusion_for_a_property_that_no_caller_names() {
+        let mut new = envelope();
+        let branches = new["oneOf"].as_array_mut().unwrap();
+        let host = branches
+            .iter()
+            .position(|b| b["required"] == json!(["host"]))
+            .unwrap();
+        branches.truncate(host + 1);
+        let mut old = new.clone();
+        old["oneOf"].as_array_mut().unwrap().truncate(host);
+        old["properties"].as_object_mut().unwrap().remove("host");
+        let example = include_str!(
+            "../../../contracts/common/envelope.v1.examples/ok/request-with-host.json"
+        );
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let beside = |words: Value| {
+            let mut env = target.clone();
+            let words = words.as_object().unwrap().clone();
+            env.as_object_mut().unwrap().extend(words);
+            env
+        };
+        let none = json!({});
+        let bare = |schema: &Value| callers(schema, &target, &none);
+        assert!(refused(bare(&old), bare(&new), example).is_empty());
+        // Words that do not name it.
+        for words in [
+            json!({"properties": {"kind": {}}, "required": ["about"]}),
+            json!({"oneOf": [{"required": ["seat"]}, {"required": ["to"]}]}),
+            json!({"enum": [{"kind": "req.demo.run"}]}),
+        ] {
+            let env = beside(words);
+            let [old, new] = [&old, &new].map(|schema| callers(schema, &env, &none));
+            assert!(refused(old, new, example).is_empty(), "{env}");
+        }
+        for request in [
+            json!({"enum": [{"env": {"kind": "req.demo.run"}}, {"host": "a"}, 1]}),
+            json!({"const": {"env": {"about": {"host": "a"}}}}),
+        ] {
+            let [old, new] = [&old, &new].map(|schema| callers(schema, &target, &request));
+            assert!(refused(old, new, example).is_empty(), "{request}");
+        }
+        let mut naming = vec![];
+        for words in [
+            json!({"properties": {"host": {"type": "string"}}}),
+            json!({"required": ["host"]}),
+            json!({"additionalProperties": {"type": "string"}}),
+            json!({"const": {"host": "a"}}),
+            json!({"enum": [{"kind": "a"}, {"host": "a"}]}),
+            json!({"oneOf": [{}, {"required": ["host"]}]}),
+            // No word of a contract.
+            json!({"dependentRequired": {"about": ["host"]}}),
+        ] {
+            naming.push((beside(words), none.clone()));
+        }
+        // What encloses the reference says it.
+        for words in [
+            json!({"oneOf": [{"properties": {"env": {"required": ["host"]}}}]}),
+            json!({"enum": [{"env": {"host": "a"}}]}),
+            json!({"allOf": [{"properties": {"env": target}}]}),
+        ] {
+            naming.push((target.clone(), words));
+        }
+        for (env, request) in naming {
+            let named = |schema: &Value| callers(schema, &env, &request);
+            // In both trees, in the old one, and first in this change.
+            for (old, new) in [
+                (named(&old), named(&new)),
+                (named(&old), bare(&new)),
+                (bare(&old), named(&new)),
+            ] {
+                assert_eq!(refused(old, new, example), ["stricter"], "{env} {request}");
+            }
+        }
+        // A caller whose reference cannot be followed.
+        let lost = callers(&old, &json!({"$ref": "gone.json"}), &none);
+        assert_eq!(refused(lost, bare(&new), example), ["stricter"]);
+    }
+
+    /// `seat_parts` refers to `to_parts`, and a branch of the envelope constrains it.
+    #[test]
+    fn a_pointer_target_is_judged_with_what_its_callers_say() {
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let tree = |schema: &Value| callers(schema, &target, &json!({}));
+        let grow = |old: &Value| {
+            let mut new = old.clone();
+            let parts = &mut new["properties"]["to_parts"];
+            parts["properties"]["pool"] = json!({"type": "string"});
+            let branches = parts["oneOf"].as_array_mut().unwrap();
+            branches.push(json!({"required": ["pool"]}));
+            new
+        };
+        let example = r#"{"to_parts":{"pool":"a"},"seat_parts":{"pool":"a"}}"#;
+        // No branch there matches everything, so the list grows. No old value matches twice.
+        let old = envelope();
+        let rules = refused(tree(&old), tree(&grow(&old)), example);
+        assert_eq!(rules, ["closed-list"]);
+        // A property of that name on the envelope is another instance's.
+        let mut other = old.clone();
+        other["properties"]["pool"] = json!({});
+        let rules = refused(tree(&other), tree(&grow(&other)), example);
+        assert_eq!(rules, ["closed-list"]);
+        let mut beside = old.clone();
+        beside["properties"]["seat_parts"]["properties"] = json!({"pool": {}});
+        let mut branch = old.clone();
+        let constrains = branch["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find_map(|b| b.get_mut("properties")?.get_mut("seat_parts"))
+            .unwrap();
+        constrains["properties"]["pool"] = json!({});
+        for named in [beside, branch] {
+            for (old, new) in [(&named, grow(&named)), (&old, grow(&named))] {
+                let rules = refused(tree(old), tree(&new), example);
+                assert_eq!(rules, ["closed-list", "stricter"], "{old}");
+            }
+        }
+    }
+
+    /// `about` stands beside the envelope's choice, which says nothing of it.
+    #[test]
+    fn a_new_choice_in_a_shared_schema_is_judged_with_its_holder() {
+        let target = json!({"$ref": "../common/envelope.v1.schema.json"});
+        let tree = |schema: &Value| callers(schema, &target, &json!({}));
+        let grow = |old: &Value| {
+            let mut new = old.clone();
+            let about = &mut new["properties"]["about"];
+            about["properties"]["pool"] = json!({"type": "string"});
+            about["oneOf"] = json!([{}, {"required": ["pool", "pr"]}]);
+            new
+        };
+        let example = r#"{"about":{"pool":"a"}}"#;
+        let mut old = envelope();
+        assert!(refused(tree(&old), tree(&grow(&old)), example).is_empty());
+        let says = json!({"required": ["about"], "properties": {"about": {"required": ["pool"]}}});
+        old["oneOf"].as_array_mut().unwrap().push(says);
+        let rules = refused(tree(&old), tree(&grow(&old)), example);
+        assert_eq!(rules, ["stricter"]);
     }
 
     #[test]

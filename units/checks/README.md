@@ -22,6 +22,12 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
+Such a branch must ask for a property that is new. In a schema that others refer to, one is
+new where the schema did not name it before the change, and no caller names it before or
+after: beside the reference, or in a choice or reference around it (`src/callers.rs`,
+hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
+every property.
+
 `recipe` also refuses the recipe of a unit with the feature `integration` where no step of a
 pull request runs `cargo clippy --all-targets --all-features --locked -- -D warnings`: a lint
 error in the integration tests would land (hgl-ai#4320).
