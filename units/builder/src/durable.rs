@@ -1,8 +1,10 @@
 //! Directory entries that a power loss does not take back.
+#[cfg(target_os = "linux")]
+use rustix::fs::syncfs;
 use rustix::fs::{Access, access};
 use std::{
     fs::File,
-    io::{Error, ErrorKind, Result},
+    io::{ErrorKind, Result},
     os::unix::fs::MetadataExt as _,
     path::Path,
 };
@@ -13,8 +15,9 @@ pub(crate) fn sync(dir: &Path) -> Result<()> {
 }
 
 /// Make `dir`, and put it on the disk with each directory above it on its file system. One
-/// that is there already may have been made a moment ago, so it counts too. An error if one
-/// of them cannot be synced though this user can make entries in it.
+/// that is there already may have been made a moment ago, so it counts too. One where
+/// this user can make entries but not read them, as some hosts have `/tmp`, cannot be synced
+/// by itself: on Linux the whole file system is, elsewhere that is an error.
 pub(crate) fn make_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let dir = dir.canonicalize()?;
@@ -27,8 +30,14 @@ pub(crate) fn make_dir(dir: &Path) -> Result<()> {
         match sync(above) {
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 if access(above, Access::WRITE_OK | Access::EXEC_OK).is_ok() {
-                    let text = format!("{} needs read permission to be synced", above.display());
-                    return Err(Error::new(e.kind(), text));
+                    #[cfg(target_os = "linux")]
+                    return Ok(syncfs(File::open(&dir)?)?);
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let text =
+                            format!("{} needs read permission to be synced", above.display());
+                        return Err(std::io::Error::new(e.kind(), text));
+                    }
                 }
             }
             synced => synced?,
@@ -55,7 +64,7 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_cannot_be_synced_is_refused_where_this_user_can_write() {
+    fn a_parent_that_cannot_be_read_does_not_go_unsynced() {
         let place = tempfile::tempdir().unwrap();
         let above = place.path().join("above");
         std::fs::create_dir(&above).unwrap();
@@ -70,7 +79,7 @@ mod tests {
         for _ in 0..2 {
             let (made, readable) = make(0o300, "dir");
             // Root reads it all the same.
-            assert_eq!(made, readable);
+            assert_eq!(made, readable || cfg!(target_os = "linux"));
         }
         assert!(make(0o100, "dir").0);
     }
