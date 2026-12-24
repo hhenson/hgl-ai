@@ -6,7 +6,7 @@
 //! credential in the adaptor's environment (v2 `ProbeCredentials::login`).
 
 use std::fs::OpenOptions;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
@@ -33,7 +33,7 @@ fn token(v: &Value) -> bool {
 /// and write its answer there; `claude auth status` only reads it (2.1.354). The ids are
 /// the vendor's, so another email address of the account changes nothing.
 pub(super) fn account(dir: &Path) -> Option<String> {
-    let notes = notes(dir)?;
+    let notes = notes(dir).ok()??;
     let named = notes.get("oauthAccount")?;
     let id = |key: &str| {
         let id = &named[key];
@@ -43,11 +43,19 @@ pub(super) fn account(dir: &Path) -> Option<String> {
     Some(account_fingerprint(&format!("{organization}/{account}")))
 }
 
-/// The CLI's notes in `dir`, where they are there and can be read.
-pub(super) fn notes(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+/// The CLI's notes in `dir`; `None` where there are none. Notes that are there and cannot be
+/// read are an error: they may name an account.
+pub(super) fn notes(dir: &Path) -> io::Result<Option<serde_json::Map<String, Value>>> {
     const LIMIT: u64 = 16 << 20;
-    let bytes = read_most(&dir.join(NOTES), libc::O_NOFOLLOW, LIMIT)?;
-    serde_json::from_slice(&bytes).ok()
+    let path = dir.join(NOTES);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        there => there?,
+    };
+    read_most(&path, libc::O_NOFOLLOW, LIMIT)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(Some)
+        .ok_or_else(|| io::Error::other(format!("{NOTES} is there and cannot be read")))
 }
 
 fn json(path: &Path) -> Value {

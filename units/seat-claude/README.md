@@ -67,6 +67,7 @@ until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
 
 - `where`, `usage` and `forget` do it under one lock per login, and so does `run` where it
   is not in a sandbox. They give the login's file to every binding, each in one step.
+  `usage` holds the lock until its CLI has ended, since that runs in the login's directory.
 - A binding's copy is only an offer: a worker can write anything there, also a far end
   (hgl-ai#3826). One that says it is newer is renewed by the vendor first, outside the
   sandbox, and what comes of that is the login's. A refused one changes nothing and is
@@ -84,7 +85,8 @@ until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
 - `seat-claude login` signs in in `<login>/sign-in.<id>` and, under the same lock, makes the
   tokens and the account the login's together (hgl-ai#4670). A renewal that runs is waited
   for. The new sign-in goes to every binding, whatever it holds. The next login removes the
-  directory that a stopped one left.
+  directory that a stopped one left. A `.claude.json` in the login's directory that cannot
+  be read fails the login before anything changes: correct it, or move it away.
 - A login is bound to the account of its sign-in (hgl-ai#3835): `.renewal.account` in its
   directory, which no worker can write, holds a fingerprint of the vendor's two ids
   (`organizationUuid`, `accountUuid`).

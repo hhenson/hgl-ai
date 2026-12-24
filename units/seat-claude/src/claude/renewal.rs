@@ -26,7 +26,8 @@
 //! No message here holds anything of a sign-in.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ const OFFER: &str = "renewal.offer";
 const ACCOUNT: &str = ".renewal.account";
 /// The hashes of the refresh tokens that the vendor refused, of the copies still there.
 const REFUSED: &str = ".renewal.refused";
+/// Where the CLI's notes hold the account that the vendor named.
+const ACCOUNT_NOTE: &str = "oauthAccount";
 /// The start of the name of a directory where a person signs in ([`Staged`]).
 const STAGED: &str = "sign-in.";
 /// Held while such a directory is made.
@@ -476,13 +479,10 @@ impl Staged {
         making.lock()?;
         for entry in std::fs::read_dir(login)? {
             let entry = entry?;
-            let name = entry.file_name();
-            if !name.as_encoded_bytes().starts_with(STAGED.as_bytes()) {
-                continue;
-            }
-            let path = entry.path();
-            let in_use = lock_file(&path.join(LOCK), false).is_ok_and(|f| f.try_lock().is_err());
-            if !in_use && let Err(e) = remove(&path) {
+            if entry.file_type()?.is_dir()
+                && staged_name(&entry.file_name())
+                && let Err(e) = remove_left(&entry.path())
+            {
                 tracing::warn!("what a stopped sign-in left: {e}");
             }
         }
@@ -495,6 +495,28 @@ impl Staged {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+/// Whether [`Staged::new`] gives such a name. Anything else beside it is not ours.
+fn staged_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|n| n.strip_prefix(STAGED))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id))
+}
+
+/// Remove the directory of a sign-in that nobody holds. The caller holds [`STAGING_LOCK`],
+/// so one without its lock file is not being made: it was stopped before that was there, or
+/// while it was removed. Any other error says nothing, and the directory stays.
+fn remove_left(dir: &Path) -> io::Result<()> {
+    let lock = match lock_file(&dir.join(LOCK), false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        file => Some(file?),
+    };
+    match lock.as_ref().map(File::try_lock) {
+        Some(Err(TryLockError::WouldBlock)) => Ok(()),
+        Some(Err(TryLockError::Error(e))) => Err(e),
+        None | Some(Ok(())) => remove(dir),
     }
 }
 
@@ -515,18 +537,25 @@ pub fn signed_in(login: &Path, staged: &Staged) -> io::Result<()> {
         .filter(SignIn::present)
         .ok_or(io::ErrorKind::InvalidData)?;
     let account = auth::account(&staged.dir);
+    // Before anything changes: notes that cannot be read could name the old account later.
+    let (ours, theirs) = (auth::notes(login)?, auth::notes(&staged.dir)?);
+    let named = theirs.as_ref().and_then(|n| n.get(ACCOUNT_NOTE)).cloned();
     // What a stopped command left is of the old sign-in, and may end later than the new.
     held.recover()?;
     remove(&login.join(OFFER))?;
     // Stopped between any two of these, the login has no account yet, never a wrong one.
-    note_account(login, None)?;
+    if let Some(ours) = &ours {
+        note_account(login, ours.clone(), None)?;
+    }
     held.bind(None)?;
     // No exchange: nothing of the old sign-in stays beside the new.
     let part = login.join(PART);
     write_new(&part, &new.bytes)?;
     std::fs::rename(part, login.join(FILE))?;
     held.bind(account.as_deref())?;
-    note_account(login, Some(&staged.dir))?;
+    if let Some(named) = named {
+        note_account(login, ours.or(theirs).unwrap_or_default(), Some(named))?;
+    }
     // It is the login's by now. A binding that fails gets it at the next `give`.
     let dirs = held.bindings().unwrap_or_else(|e| {
         tracing::warn!("giving the bindings the new sign-in: {e}");
@@ -540,18 +569,15 @@ pub fn signed_in(login: &Path, staged: &Staged) -> io::Result<()> {
     Ok(())
 }
 
-/// Put the account that the CLI noted in `from` in the login's own notes, or none. The rest
-/// of the notes stays.
-fn note_account(login: &Path, from: Option<&Path>) -> io::Result<()> {
-    const KEY: &str = "oauthAccount";
-    let theirs = from.and_then(auth::notes);
-    let account = theirs.as_ref().and_then(|n| n.get(KEY)).cloned();
-    let Some(mut notes) = auth::notes(login).or(theirs) else {
-        return Ok(());
-    };
+/// Write `notes` as the login's, with `account` as the one that the vendor named, or none.
+fn note_account(
+    login: &Path,
+    mut notes: serde_json::Map<String, Value>,
+    account: Option<Value>,
+) -> io::Result<()> {
     match account {
-        Some(account) => notes.insert(KEY.into(), account),
-        None => notes.remove(KEY),
+        Some(account) => notes.insert(ACCOUNT_NOTE.into(), account),
+        None => notes.remove(ACCOUNT_NOTE),
     };
     let part = login.join(format!("{}.hgl", auth::NOTES));
     remove(&part)?;
@@ -687,7 +713,7 @@ mod tests {
             // With no name, the old account's is not taken for it.
             assert_eq!(auth::account(login), account);
             assert_eq!(Held::lock(login).unwrap().account().unwrap(), account);
-            assert_eq!(auth::notes(login).unwrap()["theme"], "dark");
+            assert_eq!(auth::notes(login).unwrap().unwrap()["theme"], "dark");
             for gone in [RENEWAL, OFFER, PART] {
                 assert!(!login.join(gone).exists(), "{gone}");
             }
@@ -708,15 +734,56 @@ mod tests {
         assert_eq!(after, before);
     }
 
+    /// Notes that cannot be read now could name the old account later, or hold settings.
+    #[test]
+    fn a_sign_in_beside_notes_that_cannot_be_read_changes_nothing() {
+        for named in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let login = d.path();
+            login_of_ours(login);
+            std::fs::write(login.join(auth::NOTES), "{\"theme\": ").unwrap();
+            let staged = Staged::new(login).unwrap();
+            let new = r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s"}}"#;
+            std::fs::write(staged.dir().join(FILE), new).unwrap();
+            if named {
+                let theirs = notes("theirs").to_string();
+                std::fs::write(staged.dir().join(auth::NOTES), theirs).unwrap();
+            }
+            let files = [FILE, ACCOUNT, auth::NOTES];
+            let before = files.map(|f| text(&login.join(f)));
+            let e = signed_in(login, &staged).unwrap_err();
+            assert!(e.to_string().contains(auth::NOTES), "{e}");
+            assert_eq!(files.map(|f| text(&login.join(f))), before);
+            assert!(login.join(RENEWAL).join(FILE).exists());
+            assert!(login.join(OFFER).exists());
+        }
+    }
+
     #[test]
     fn a_stopped_sign_in_is_removed_and_a_running_one_is_not() {
         let d = tempfile::tempdir().unwrap();
-        let left = d.path().join(format!("{STAGED}left"));
-        private_dir(&left).unwrap();
+        let make = |id: &str| {
+            let dir = d.path().join(format!("{STAGED}{id}"));
+            private_dir(&dir).unwrap();
+            std::fs::write(dir.join(FILE), "a sign-in").unwrap();
+            dir
+        };
+        let left = make("00000000-0000-4000-8000-000000000001");
         std::fs::write(left.join(LOCK), "").unwrap();
-        std::fs::write(left.join(FILE), "a sign-in").unwrap();
+        // Stopped while it was removed.
+        let half = make("00000000-0000-4000-8000-000000000002");
+        // Its lock cannot be opened, which says nothing of who holds it.
+        let odd = make("00000000-0000-4000-8000-000000000003");
+        std::fs::create_dir(odd.join(LOCK)).unwrap();
+        // A person's own, by names that are not ours.
+        let backup = make("backup");
+        let file = d.path().join(format!("{STAGED}notes"));
+        std::fs::write(&file, "").unwrap();
         let one = Staged::new(d.path()).unwrap();
-        assert!(!left.exists());
+        assert!(!left.exists() && !half.exists());
+        for kept in [&odd, &backup, &file] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
         let two = Staged::new(d.path()).unwrap();
         assert!(one.dir().is_dir() && two.dir().is_dir());
         let dir = one.dir().to_path_buf();
