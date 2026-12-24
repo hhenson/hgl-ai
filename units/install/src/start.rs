@@ -82,6 +82,14 @@ pub async fn run(
     wait: Duration,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<()> {
+    for name in names {
+        ensure!(
+            host.apart(name)?.is_none(),
+            "{name} has a login of its own here, and its service is the host's. As root: \
+             systemctl start {}, or install {name} FILE",
+            crate::console::service(name)
+        );
+    }
     let settings = host.settings()?;
     for name in names {
         ensure!(

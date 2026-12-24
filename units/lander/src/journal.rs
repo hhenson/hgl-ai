@@ -3,9 +3,9 @@
 use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
-    landing::{Remotes, Staged},
+    landing::{Allowed, Remotes, Staged},
     overrides::{Aside, Outcome as Said, SET_ASIDE},
-    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal, in_part},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     risk::Proof,
@@ -14,8 +14,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, HubError, Lease, LeaseError, Message, Revision, Time, fenced_write, hub,
-    lock_acquire, lock_get,
+    Draft, Hub, HubError, Lease, LeaseError, LockRecord, Message, Revision, Time, fenced_write,
+    hub, lock_acquire, lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -404,6 +404,7 @@ impl Proving {
 pub struct Journal {
     hub: Arc<dyn Hub>,
     lease: Lease,
+    ttl: chrono::Duration,
     repo: String,
     kept: Kept,
     published: bool,
@@ -439,7 +440,15 @@ async fn state_once(hub: &dyn Hub, event: Draft) -> Result<()> {
     Ok(())
 }
 
+/// A field of a saved document, if it has it.
+fn part<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
+    let read = value.get(name).map(T::deserialize).transpose();
+    in_part(name, read.map_err(Into::into))
+}
+
 impl Journal {
+    /// Take the lease. A document that cannot be read is left as it is, at its revision
+    /// (hgl-ai#4371): the error names both, and the part at fault.
     pub async fn acquire(
         hub: Arc<dyn Hub>,
         repo: &str,
@@ -447,17 +456,21 @@ impl Journal {
         ttl: chrono::Duration,
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        Self::readable(hub.as_ref(), &name, repo).await?;
         let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
         let kept = match Self::restore(repo, lease.value()) {
             Ok(kept) => kept,
+            // Written since it was read.
             Err(err) => {
                 lease.release().await?;
+                Self::readable(hub.as_ref(), &name, repo).await?;
                 return Err(err);
             }
         };
         let mut journal = Self {
             hub,
             lease,
+            ttl,
             repo: repo.into(),
             kept,
             published: false,
@@ -470,6 +483,25 @@ impl Journal {
             return Err(err);
         }
         Ok(journal)
+    }
+
+    /// Whether the saved document can be read, without its lease.
+    async fn readable(hub: &dyn Hub, name: &str, repo: &str) -> Result<()> {
+        let Some(mut doc) = hub.doc_get(name).await? else {
+            return Ok(());
+        };
+        // The kit keeps the lease in this field, and gives the others without it.
+        let lease = doc.value.as_object_mut().and_then(|v| v.remove("_lease"));
+        let lease = lease.map(serde_json::from_value::<LockRecord>).transpose();
+        let read = in_part("_lease", lease.map_err(Into::into))
+            .and_then(|_| Self::restore(repo, &doc.value));
+        match read {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let at = doc.revision.0;
+                anyhow::bail!("{name} at revision {at} cannot be read: {e:#}")
+            }
+        }
     }
 
     /// When the lease that another holder has now ends.
@@ -532,6 +564,31 @@ impl Journal {
             });
         }
         let queue = Queue::restore(repo, value)?;
+        let attempt = in_part("attempt", Self::saved_attempt(repo, value, &queue))?;
+        let refusal = part::<Option<Refusal>>(value, "refusal")?.flatten();
+        if let Some(r) = &refusal {
+            in_part("refusal", queue.refusable(&r.ask))?;
+        }
+        let drops = match part(value, "drops")? {
+            Some(drops) => drops,
+            // Saved when only the last one was kept.
+            None => part::<Option<Dropped>>(value, "dropped")?
+                .flatten()
+                .into_iter()
+                .collect(),
+        };
+        Ok(Kept {
+            queue,
+            attempt,
+            drops,
+            ends: part(value, "ends")?.unwrap_or_default(),
+            fences: part(value, "fences")?.unwrap_or_default(),
+            refusal,
+            counted: part(value, "counted")?.unwrap_or_default(),
+        })
+    }
+
+    fn saved_attempt(repo: &str, value: &Value, queue: &Queue) -> Result<Option<Record>> {
         let raw = value.get("attempt").context("missing dispatch state")?;
         let attempt: Option<Record> = serde_json::from_value(raw.clone())?;
         ensure!(
@@ -541,37 +598,8 @@ impl Journal {
         if let Some(record) = &attempt {
             record.validate(repo)?;
         }
-        Self::check_front(&queue, attempt.as_ref())?;
-        let part = |name: &str| value.get(name).cloned().unwrap_or_default();
-        let refusal: Option<Refusal> = serde_json::from_value(part("refusal"))?;
-        if let Some(r) = &refusal {
-            queue.refusable(&r.ask).context("invalid saved refusal")?;
-        }
-        let drops = match value.get("drops") {
-            Some(drops) => serde_json::from_value(drops.clone())?,
-            // Saved when only the last one was kept.
-            None => serde_json::from_value::<Option<Dropped>>(part("dropped"))?
-                .into_iter()
-                .collect(),
-        };
-        Ok(Kept {
-            queue,
-            attempt,
-            drops,
-            ends: match value.get("ends") {
-                Some(ends) => serde_json::from_value(ends.clone())?,
-                None => BTreeMap::new(),
-            },
-            fences: match value.get("fences") {
-                Some(fences) => serde_json::from_value(fences.clone())?,
-                None => Vec::new(),
-            },
-            refusal,
-            counted: match value.get("counted") {
-                Some(counted) => serde_json::from_value(counted.clone())?,
-                None => Counted::default(),
-            },
-        })
+        Self::check_front(queue, attempt.as_ref())?;
+        Ok(attempt)
     }
 
     fn check_front(queue: &Queue, attempt: Option<&Record>) -> Result<()> {
@@ -813,6 +841,50 @@ impl Journal {
     }
 
     async fn save(&mut self, mut kept: Kept) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let token = self.lease.revision();
+        fenced_write(&mut self.lease, token, value).await?;
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
+    }
+
+    /// [Self::save], where `allowed` is asked last before the journal is written. The kit's
+    /// fenced write confirms the lease by a read of the hub, and the settings can change
+    /// during that. So the lease is confirmed here, before `allowed`. Then one write at its
+    /// revision saves and gives up the lease, which is taken again after it. What the hub's
+    /// own update reads first, and the way of the write, still come after `allowed`.
+    async fn save_if(&mut self, mut kept: Kept, allowed: &Allowed<'_>) -> Result<()> {
+        let value = self.document(&mut kept).await?;
+        let name = self.lease.name().to_owned();
+        let record = self.lease.record().clone();
+        let lost = || LeaseError::LeaseLost { name: name.clone() };
+        let token = self.lease.revision();
+        // The revision alone does not show the lease: in a bucket that was made again another
+        // holder's can have the same one.
+        let mut held = self.lease.value().clone();
+        held["_lease"] = json!(record);
+        let doc = self.hub.doc_get(&name).await?;
+        if doc.is_none_or(|doc| doc.revision != token || doc.value != held)
+            || self.hub.clock().now() >= record.until
+        {
+            return Err(lost().into());
+        }
+        allowed()?;
+        self.hub.doc_update(&name, value.clone(), token).await?;
+        // After an error here it is saved, and the next request finds its answer.
+        self.lease = lock_acquire(self.hub.clone(), &name, &record.holder, self.ttl).await?;
+        if self.lease.value() != &value {
+            // Another holder came between.
+            return Err(lost().into());
+        }
+        self.kept = kept;
+        self.published = false;
+        self.publish_queue().await
+    }
+
+    /// What a save of `kept` writes. What is moved out of it before that holds already.
+    async fn document(&self, kept: &mut Kept) -> Result<Value> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
         let spent = kept.queue.compact(&self.kept.queue, MOVED);
         self.archive(&spent).await?;
@@ -859,11 +931,7 @@ impl Journal {
         if !kept.counted.is_empty() {
             value["counted"] = json!(kept.counted);
         }
-        let token = self.lease.revision();
-        fenced_write(&mut self.lease, token, value).await?;
-        self.kept = kept;
-        self.published = false;
-        self.publish_queue().await
+        Ok(value)
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
@@ -896,15 +964,22 @@ impl Journal {
         Ok(action)
     }
 
+    /// [Self::dropped] under the lease.
+    pub async fn dropped_by(&self, by: &str) -> Result<Option<(LandAsk, Value)>> {
+        let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by).await?;
+        Ok(done.map(|d| d.after(self.queue())))
+    }
+
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
-    /// `tail`: EVT as it was before this drop.
+    /// `tail`: EVT as it was before this drop. `allowed` is asked last before the save.
     pub async fn drop_ask(
         &mut self,
         by: &str,
         item: &Value,
         tail: &hub::StreamState,
+        allowed: &Allowed<'_>,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
         let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
         if let Some(done) = done.await? {
@@ -924,7 +999,7 @@ impl Journal {
             aside: None,
         });
         kept.fence(&ask, tail);
-        self.save(kept).await?;
+        self.save_if(kept, allowed).await?;
         Ok(Some((ask, action)))
     }
 
@@ -947,7 +1022,8 @@ impl Journal {
     /// Set the last attempt aside for the override `by`, so that it holds up no
     /// other. Its own ask leaves the queue. The operator vouches that the forge is
     /// no copy, and for an attempt that is not over also says what became of it.
-    /// The answer has that ask, and what was set aside.
+    /// The answer has that ask, and what was set aside. `allowed` is asked last before
+    /// the mark moves, and again before the save.
     pub async fn set_aside(
         &mut self,
         by: &str,
@@ -955,6 +1031,7 @@ impl Journal {
         tail: &hub::StreamState,
         remote: &Remotes,
         named: &Aside,
+        allowed: &Allowed<'_>,
     ) -> Result<(LandAsk, Value)> {
         let done = self.kept.dropped(self.hub.as_ref(), &self.repo, by);
         if let Some(done) = done.await? {
@@ -979,7 +1056,7 @@ impl Journal {
         );
         // Before main is read: no push of it can land after this.
         let mark = match named.outcome {
-            Some(_) => Some(remote.advance_mark().await?),
+            Some(_) => Some(remote.advance_mark_if(allowed).await?),
             None => None,
         };
         // An override has no entry to take out, and its head no ask to fence.
@@ -1056,7 +1133,7 @@ impl Journal {
             ask: ask.clone(),
             aside: Some(set_aside.clone()),
         });
-        self.save(kept).await?;
+        self.save_if(kept, allowed).await?;
         Ok((ask, set_aside))
     }
 
@@ -1287,7 +1364,9 @@ impl Journal {
     /// else: the receiver, the head, the base, the visit and the mark are checked as
     /// in [Self::dispatch], and it is settled in the same way. `ask` names the
     /// override's request, and `answered` the receiver and the visit. `allowed` is asked
-    /// last before the push: whether the settings still allow it.
+    /// last before the push. An attempt that stops before its push is saved as missed:
+    /// with nothing on its way there is nothing to fence, so no mark moves for it. Where
+    /// that cannot be saved, it is settled as one that may have been pushed.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_over(
         &mut self,
@@ -1297,7 +1376,7 @@ impl Journal {
         mark: String,
         answered: (&str, &str),
         over: Over,
-        allowed: &dyn Fn() -> Result<()>,
+        allowed: &Allowed<'_>,
     ) -> Result<()> {
         ensure!(!self.outstanding(), UNSETTLED);
         self.sent = Sent::No;
@@ -1330,20 +1409,37 @@ impl Journal {
         let mut kept = self.kept.clone();
         kept.attempt = Some(record.clone());
         self.save(kept).await?;
-        remote.ready(&record.staged, &record.mark).await?;
-        let land = Land {
-            pr: record.staged.pr,
-            base: record.staged.main.clone(),
-            head: record.staged.head.clone(),
-            visit: visit.into(),
-            by: By::Override,
-            evidence: None,
-        };
-        let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
-        let next = remote.mark(&record.mark, &attempt).await?;
-        self.refresh().await?;
-        allowed()?;
-        self.push(remote, &record, &next).await
+        let next = async {
+            remote.ready(&record.staged, &record.mark).await?;
+            let land = Land {
+                pr: record.staged.pr,
+                base: record.staged.main.clone(),
+                head: record.staged.head.clone(),
+                visit: visit.into(),
+                by: By::Override,
+                evidence: None,
+            };
+            let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
+            let next = remote.mark(&record.mark, &attempt).await?;
+            self.refresh().await?;
+            allowed()?;
+            Ok::<_, anyhow::Error>(next)
+        }
+        .await;
+        match next {
+            Ok(next) => self.push(remote, &record, &next).await,
+            // Nothing can be saved now. The next holder settles it.
+            Err(e) if e.is::<LeaseError>() || e.is::<HubError>() => Err(e),
+            Err(e) => {
+                let mut kept = self.kept.clone();
+                kept.attempt = Some(Record {
+                    state: State::Missed,
+                    ..record
+                });
+                self.save(kept).await?;
+                Err(e)
+            }
+        }
     }
 
     /// Push an attempt that is saved, once.

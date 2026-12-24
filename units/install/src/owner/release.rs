@@ -402,6 +402,8 @@ mod tests {
             } else if line == "getent passwd own" {
                 let home = self.home.get();
                 Output::success(format!("own:x:{}:{}::{home}:/bin/false\n", me.0, me.1))
+            } else if line == "getent shadow own" {
+                Output::success("own:!*:20000::::::\n")
             } else if line.starts_with("id -G ") {
                 Output::success(format!("{}{}\n", me.1, self.groups.get()))
             } else if line.starts_with("sudo ") {

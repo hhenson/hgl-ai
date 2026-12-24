@@ -24,6 +24,8 @@ pub(super) struct Record {
     repo: u64,
     moves: BTreeMap<String, Move>,
     push: u32,
+    /// The file cannot be parsed and is still in place, so it refuses every push.
+    unread: bool,
     _one: File,
 }
 
@@ -89,42 +91,40 @@ impl Record {
             repo,
             moves,
             push: place.push,
+            unread: false,
             _one,
         })
     }
 
-    /// As [`Self::open`], for `renew` alone. A record that cannot be parsed is put beside
-    /// and an empty one is given: it would lock `renew` too, which is the way past it.
+    /// As [`Self::open`], for `renew` alone. For a record that cannot be parsed an empty
+    /// one is given: it would lock `renew` too, which is the way past it. The file stays
+    /// in place until [`Self::forget`], so an interrupted `renew` lets no push pass.
     pub fn open_to_renew(place: &Place, repo: u64) -> Result<Self> {
+        let _one = place.lock(&format!("{repo}.lock"))?;
         let file = Self::file(place, repo);
+        let moves = match std::fs::read(&file) {
+            Ok(text) => serde_json::from_slice(&text).ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(BTreeMap::new()),
+            Err(err) => return Err(err.into()),
+        };
+        // It cannot say which push is open. A landing's holder still can.
+        if moves.is_none()
+            && let Some(push) = hold::any(place)?
         {
-            let _one = place.lock(&format!("{repo}.lock"))?;
-            let text = match std::fs::read(&file) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-                text => Some(text?),
-            };
-            let read = |text: &Vec<u8>| serde_json::from_slice::<BTreeMap<String, Move>>(text);
-            if text.is_some_and(|text| read(&text).is_err()) {
-                // It cannot say which push is open. A landing's holder still can.
-                if let Some(push) = hold::any(place)? {
-                    anyhow::bail!(
-                        "the record is not readable, and process {push} may be a push that was \
-                         accepted. Run this again once it has ended. If it is no push, remove \
-                         {push}.wait in the state directory"
-                    );
-                }
-                std::fs::rename(&file, file.with_extension("refs.unread"))?;
-                report::note(
-                    place,
-                    &format!(
-                        "the record of repository {repo} was not readable: it is kept beside. A \
-                         fence or an owner's merge that was accepted and has not ended cannot be \
-                         seen without it, and can still move a ref: see that no push runs there"
-                    ),
-                );
-            }
+            anyhow::bail!(
+                "the record is not readable, and process {push} may be a push that was \
+                 accepted. Run this again once it has ended. If it is no push, remove \
+                 {push}.wait in the state directory"
+            );
         }
-        Self::open(place, repo)
+        Ok(Self {
+            file,
+            repo,
+            unread: moves.is_none(),
+            moves: moves.unwrap_or_default(),
+            push: place.push,
+            _one,
+        })
     }
 
     /// The record in one line, for the log.
@@ -380,8 +380,22 @@ impl Record {
         Ok(None)
     }
 
-    /// The next moves start a new record.
-    pub fn forget(self) -> Result<()> {
+    /// The next moves start a new record. Only once the new identity is durable: the
+    /// old one's attempts pass without the record.
+    pub fn forget(self, place: &Place) -> Result<()> {
+        if self.unread {
+            std::fs::rename(&self.file, self.file.with_extension("refs.unread"))?;
+            report::note(
+                place,
+                &format!(
+                    "the record of repository {} was not readable: it is kept beside. A \
+                     fence or an owner's merge that was accepted and has not ended cannot be \
+                     seen without it, and can still move a ref: see that no push runs there",
+                    self.repo
+                ),
+            );
+            return Ok(());
+        }
         match std::fs::remove_file(&self.file) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
             _ => Ok(()),
@@ -748,7 +762,14 @@ mod tests {
         std::fs::remove_file(&wait).unwrap();
         let r = Record::open_to_renew(&place, 7).unwrap();
         assert!(r.moves.is_empty());
+        // Until it is forgotten the file refuses every push.
         drop(r);
+        assert!(Record::open(&place, 7).is_err());
+        let r = Record::open_to_renew(&place, 7).unwrap();
+        // The lock that it was read under is still held.
+        let lock = File::open(dir.path().join("7.lock")).unwrap();
+        assert!(lock.try_lock().is_err());
+        r.forget(&place).unwrap();
         assert!(Record::open(&place, 7).is_ok());
         let kept = std::fs::read_to_string(dir.path().join("7.refs.unread"));
         assert_eq!(kept.unwrap(), "{");

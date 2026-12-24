@@ -10,6 +10,7 @@ identity = "coordinator"
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
+# Also `report` (note.report.v3), its refusal of an ask for a helper (hgl-ai#4336).
 
 # Page 3, "Who may ask what". The operator has `override step TASK assign`.
 [[request]]

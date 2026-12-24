@@ -167,10 +167,24 @@ impl Script {
     fn claims(&self) {
         std::fs::write(self.0.join("claims"), "").unwrap();
     }
-    /// The reply to what run N prepared.
+    /// The reply to what run N prepared, once that run has ended.
     fn reply(&self, run: usize) -> Value {
         let reply = std::fs::read_to_string(self.0.join(format!("reply.{run}"))).unwrap();
         serde_json::from_str(&reply).unwrap()
+    }
+    /// Run N's reply goes into a pipe, for [`Self::replied`].
+    fn pipes_reply(&self, run: usize) {
+        let path = self.0.join(format!("reply.{run}"));
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    /// The reply to what run N prepared, while that run still goes on: this waits until the
+    /// run has written it. Opening the pipe waits for the run, so another thread does it.
+    async fn replied(&self, run: usize) -> Value {
+        let script = Self(self.0.clone());
+        let read = tokio::task::spawn_blocking(move || script.reply(run));
+        read.await.unwrap()
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
@@ -1408,9 +1422,13 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     w.check();
 }
 
+/// The place in EVT at which the task's issue was opened again.
+const LIFE: u64 = 118204;
+
 /// The bind that starts the worker's next life.
 fn again(mut body: Value) -> Value {
     body["again"] = json!(true);
+    body["life"] = json!(LIFE);
     body
 }
 
@@ -1467,6 +1485,9 @@ async fn opened_again(restart: bool) {
     let request = &runs[2];
     assert_eq!(request["binding"]["number"], 2);
     assert_eq!(request["binding"]["level"], "task-only");
+    // Tree makes the task's place again only for its new life.
+    assert_eq!(request["life"], LIFE);
+    assert!(runs[..2].iter().all(|r| r.get("life").is_none()));
     assert!(request["thread"].is_object());
     assert!(request["binding"].get("session").is_none());
     for key in ["handoff", "history", "owed"] {
@@ -1480,6 +1501,9 @@ async fn opened_again(restart: bool) {
         .live_and_clear(again(here("impl", 2)), "closed-again")
         .await;
     assert_eq!(doc["bindings"][1]["released"], true);
+    assert_eq!(doc["bindings"][1]["life"], LIFE);
+    // The closing turn takes the place too.
+    assert_eq!(w.roles.runs().last().unwrap()["life"], LIFE);
     let numbers = |state: &str| -> Vec<_> {
         let of = |s: Value| s["binding"]["number"].clone();
         w.seats(state).into_iter().map(of).collect()

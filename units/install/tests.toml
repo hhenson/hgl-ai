@@ -23,16 +23,17 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs::"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures --skip mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs::"
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
 
-# The built program beside a file that root keeps, in a mount namespace, which only Linux has.
+# A hub on a filesystem of its own, and the built program beside a file that root keeps, in a
+# mount namespace, which only Linux has.
 [[step]]
 name = "integration-podman"
-run = "cd units/install && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration kept::"
+run = "cd units/install && tests/unit mounted:: && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration kept::"
 platforms = ["linux"]
-needs = ["step:contracts", "tool:podman"]
+needs = ["step:contracts", "tool:podman", "tool:nats-server"]
 time = "10m"
 
 # A real Forgejo, which no Mac host has.

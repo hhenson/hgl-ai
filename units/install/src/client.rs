@@ -2,6 +2,7 @@
 //! reviewed entry point is an input, never a command line from the profile.
 pub(crate) mod build_home;
 mod launch;
+mod load;
 pub(crate) mod mac;
 mod pins;
 mod program;
@@ -81,6 +82,8 @@ pub struct Stage {
     contracts: Option<Policy>,
     /// What doctor looks for in a Mac's build home.
     build_home: Option<build_home::BuildHome>,
+    /// The volumes that the bridge reports.
+    load: Option<load::Load>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force. All but
 /// the first are written only where staged, so that an installer from before them reads the
@@ -1028,8 +1031,9 @@ impl Host {
             !s.program.is_empty()
                 || !s.manifests.is_empty()
                 || s.limits.is_some_and(Figures::any)
-                || s.build_home.as_ref().is_some_and(|b| !b.is_default()),
-            "no reviewed programs, manifests, limits or build_home"
+                || s.build_home.as_ref().is_some_and(|b| !b.is_default())
+                || s.load.is_some(),
+            "no reviewed programs, manifests, limits, load or build_home"
         );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
@@ -1068,6 +1072,10 @@ impl Host {
         }
         if let Some(given) = s.build_home.clone() {
             settings.build_home = given.over(settings.build_home)?;
+        }
+        // Without one the table that is there stays, as each save keeps every table.
+        if let Some(load) = &s.load {
+            self.tables.insert("load".into(), load.table()?);
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -1379,6 +1387,10 @@ impl Host {
         }
         for name in alone {
             report!("{name}: the command alone is staged. Its service is install {name} FILE");
+        }
+        if let Some(load) = &s.load {
+            let shown = load.shown();
+            report!("load.volumes: {shown}. The bridge takes them at its next sample");
         }
         // The operator can add a tool later, so a missing one refuses nothing.
         if self.role == Role::Build {

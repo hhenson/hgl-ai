@@ -1,0 +1,41 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "codex-a",
+      "model": "gpt-6.2-sol",
+      "session": "gpt-6.2-sol-[impl-demo#12]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0471-7c1e",
+      "step": "route-121100",
+      "request": "req-0470-7c1e",
+      "released": true
+    },
+    {
+      "number": 2,
+      "host": "host-b",
+      "account": "codex-b",
+      "model": "gpt-6.2-sol",
+      "session": "gpt-6.2-sol-[impl-demo#12]",
+      "level": "task-only",
+      "proven": true,
+      "proven_by": "evt-0481-7c1e",
+      "step": "route-121300",
+      "request": "req-0480-7c1e",
+      "released": false,
+      "level_reason": "the task was opened again: no session of its last life",
+      "life": 0
+    }
+  ]
+}

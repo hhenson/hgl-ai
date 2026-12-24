@@ -489,11 +489,6 @@ impl Plan {
         ] {
             managed.destination(dest)?;
         }
-        ensure!(
-            managed.dir(root)?.metadata()?.dev()
-                == managed.dir(root.parent().unwrap())?.metadata()?.dev(),
-            "admin staging and NATS root require the same filesystem"
-        );
         let marker = root.join("admin.cred");
         let binding = format!(
             "# hgl-v3 {} {} {} {} {} {} {} {}\n",
@@ -525,10 +520,23 @@ impl Plan {
             );
             key
         } else {
+            let empty = fs::read_dir(root)?.next().is_none();
             ensure!(
-                fs::read_dir(root)?.next().is_none(),
-                "refusing existing data"
+                !empty || !present(&paths.unit(HUB))?,
+                "{} is empty, and this login has a hub's service. If the folder is a filesystem \
+                 of its own, mount it first",
+                root.display()
             );
+            // The first key is staged beside the folder, so that a torn write leaves it empty.
+            // No file moves from one filesystem to another in one step.
+            let base = root.parent().unwrap();
+            ensure!(
+                managed.dir(root)?.metadata()?.dev() == managed.dir(base)?.metadata()?.dev(),
+                "{} is a filesystem of its own, and a new hub cannot begin there. Unmount it, run \
+                 install apply, and move the hub's folder there then, as the README says",
+                root.display()
+            );
+            ensure!(empty, "refusing existing data");
             let admin = Credential::generate("admin")?;
             files.push((marker, binding + &admin.render()));
             admin
@@ -715,7 +723,15 @@ impl Plan {
                 }
                 key
             } else {
-                ensure!(prior.is_empty(), "missing issued key, restore it");
+                // Root took it away again (hgl-ai#4193). Such a key asks nothing.
+                let back = hub::APART.contains(&&*principal);
+                ensure!(prior.is_empty() || back, "missing issued key, restore it");
+                if !prior.is_empty() {
+                    report!(
+                        "{principal} has no key here, and root keeps none for this hub: it gets \
+                         a new one of this login. The earlier key ends"
+                    );
+                }
                 let c = Credential::generate(&id)?;
                 files.push((file, format!("{origin}{}", c.render())));
                 c

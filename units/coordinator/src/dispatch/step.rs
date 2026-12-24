@@ -530,14 +530,14 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
+        let mut s = j.taken(hub).await?;
+        if let Some(unread) = j.unread(&s) {
+            return refused(unread.to_string());
+        }
         if let Some(seat) = &j.row.work.control
             && ask.review.is_none()
         {
             return refused(format!("the control seat {seat} works this task"));
-        }
-        let mut s = j.taken(hub).await?;
-        if let Some(unread) = j.unread(&s) {
-            return refused(unread.to_string());
         }
         let tasks = Self::slots(hub, &mut s).await?;
         let Some((_, state)) = tasks.into_iter().find(|(t, _)| t == task) else {

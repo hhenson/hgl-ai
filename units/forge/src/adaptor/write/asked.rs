@@ -31,6 +31,11 @@ pub(super) enum Op {
         on: (String, u64),
         set: bool,
     },
+    /// The reason goes on the issue as a comment, and then it is closed.
+    Close {
+        number: u64,
+        comment: String,
+    },
 }
 
 pub(super) struct Asked {
@@ -38,6 +43,8 @@ pub(super) struct Asked {
     pub request: String,
     /// As the hub proved it.
     pub sender: String,
+    /// As the bridge stamped it.
+    role: Option<String>,
     pub op: Op,
     pub key: String,
     /// Where it is written.
@@ -76,8 +83,8 @@ fn label_name(label: &str) -> Result<String, String> {
 impl Asked {
     pub fn read(msg: &Message) -> Result<Self, String> {
         let (env, body) = (&msg.env, &msg.body);
-        if !matches!(env.v, 1 | 2) {
-            return Err(format!("{} is read here in version 1 and 2 only", env.kind));
+        if !matches!(env.v, 1..=3) {
+            return Err(format!("{} is read here in version 1 to 3 only", env.kind));
         }
         if !crate::schema::accepts(&format!("{}.v{}", super::KIND, env.v), body) {
             return Err(format!("not a valid {} of version {}", env.kind, env.v));
@@ -114,6 +121,10 @@ impl Asked {
                 from: name("from")?,
                 to: name("to")?,
             },
+            "close_issue" => Op::Close {
+                number: number(&body["number"]),
+                comment: redact(&text(&body["comment"])),
+            },
             op => {
                 let (issue, on) = (&body["issue"], &body["waits_on"]);
                 repo = text(&issue["repo"]);
@@ -136,6 +147,7 @@ impl Asked {
         Ok(Self {
             request: env.id.clone(),
             sender: env.sender.clone(),
+            role: env.role.clone(),
             op,
             key: text(&body["key"]),
             repo,
@@ -155,6 +167,15 @@ impl Asked {
         if matches!(self.op, Op::Wait { .. }) && sender != "operator" {
             return Err(format!(
                 "only the operator sets or removes a dependency, and not {sender}"
+            ));
+        }
+        if matches!(self.op, Op::Close { .. })
+            && sender != "operator"
+            && !(bridge && self.role.as_deref() == Some("triage"))
+        {
+            return Err(format!(
+                "only the operator, and a bridge for its role triage, closes an issue, and not {sender} for {}",
+                self.role.as_deref().unwrap_or("no role")
             ));
         }
         if sender == "owner" {
@@ -185,7 +206,7 @@ impl Asked {
                 }
                 Ok(())
             }
-            Op::Comment { .. } | Op::Wait { .. } => Ok(()),
+            Op::Comment { .. } | Op::Wait { .. } | Op::Close { .. } => Ok(()),
         }
     }
 
@@ -213,7 +234,10 @@ impl Asked {
         match &self.op {
             Op::Issue { .. } => format!("{} {}", self.repo, self.document()),
             Op::Rename { .. } => format!("{} labels", self.repo),
-            Op::Comment { number, .. } | Op::Label { number, .. } | Op::Wait { number, .. } => {
+            Op::Comment { number, .. }
+            | Op::Label { number, .. }
+            | Op::Wait { number, .. }
+            | Op::Close { number, .. } => {
                 format!("{}#{number}", self.repo)
             }
         }
@@ -247,7 +271,7 @@ impl Asked {
         }
     }
 
-    /// `forge-write-result.v1`, with what is of this op.
+    /// `forge-write-result.v1`, or v2, which differs only in the close, with what is of this op.
     pub fn value(&self, own: &Value) -> Value {
         let mut value = json!({"op":self.op_name(),"key":self.key});
         for (field, own) in own.as_object().into_iter().flatten() {
