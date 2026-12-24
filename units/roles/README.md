@@ -556,7 +556,8 @@ that a worker's handoff held for a context layer. The note names no task, so the
 turn has no topic, tree, round end or handoff, and its usage and record name no
 task. It runs as an escalation does, in an empty directory and the `seat`
 profile, always in a new session. The seat adaptor needs a number to keep the
-session under: it is always 1. The bridge does not have the session forgotten yet.
+session under: it is the note's `seq`, so each note has a directory of its own
+and a run finds nothing of another's. The bridge does not have it forgotten yet.
 
 | Layer | Its repository |
 | --- | --- |
@@ -571,8 +572,17 @@ The prompt has `skills/distil.md` and the note. The run proposes a change with
 `hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
 repository, without a label, and puts its origin above the text. It refuses every
 other write. `note send` and `ask` are refused. The turn changes no file: the
-change is made under the task that it opened. No session is given the text of
-the layers yet, so the prompt says that it is not at hand.
+change is made under the task that it opened.
+
+The prompt starts with the base: the core, the project's `AGENTS.md` where the
+note names a repository, and the architect's layer, then the layer that the
+lines are for, then the seat's open `topics`. Each is read from the forge at its
+commit in the request's `layers`, else at the tip of `main`. The address is
+`clone_url` of `[tree]` in the host file. The result's `layers` has the commits
+of the base that were read. A layer that the rules do not place is left out. One
+that has a place and cannot be read is named in the prompt with the reason, and
+the run goes on, since the note does not come again. No other turn loads the
+layers yet.
 
 ## End of a task
 

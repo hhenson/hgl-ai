@@ -416,7 +416,29 @@ pub fn distil(j: &Job, limits: &Limits) -> String {
         },
         None => "a place that is not known".into(),
     };
-    let mut s = format!(
+    let mut s = String::new();
+    // The base comes before all else, with the same bytes in every session of its versions.
+    for layer in j.base.get().into_iter().flatten() {
+        let (name, file, repo) = (&layer.name, layer.place.file(), &layer.place.repo);
+        let _ = match &layer.read {
+            Ok((commit, text)) => {
+                let text = text.trim_end();
+                writeln!(
+                    s,
+                    "Context: {name}, `{file}` in {repo} at {commit}\n{text}\n"
+                )
+            }
+            Err(why) => writeln!(s, "The text of {name} is not at hand: {why}\n"),
+        };
+    }
+    if let Some(topics) = j.topics.as_ref().filter(|t| !t.is_empty()) {
+        s.push_str("Your open topics\n");
+        for topic in topics {
+            let _ = writeln!(s, "{topic}");
+        }
+    }
+    let _ = write!(
+        s,
         "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nA worker's task is over, and its handoff had lines for {}, which is {place}. Decide whether the layer should change. This turn belongs to no task and has no checkout: the current directory is empty and read-only. Do not build, test or push.\n{}",
         j.serves(),
         b.host,

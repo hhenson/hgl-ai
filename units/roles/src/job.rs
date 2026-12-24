@@ -72,6 +72,14 @@ pub struct Job {
     /// Where the layer of a `note.distil` is, once the turn has found it.
     #[serde(skip)]
     pub layer: std::cell::OnceCell<crate::distil::Place>,
+    /// The layers that its session starts from.
+    #[serde(skip)]
+    pub base: std::cell::OnceCell<Vec<crate::base::Layer>>,
+    /// The versions of the base layers to read. Without one it is `main`'s.
+    #[serde(default)]
+    pub layers: Value,
+    /// A control seat's open topics.
+    pub topics: Option<Vec<Value>>,
     pub create: Option<Value>,
     /// The EVT place at which the task's issue was opened again. Absent: its first life.
     pub life: Option<u64>,
@@ -350,7 +358,9 @@ impl Job {
             self.in_own_inbox() && v["topic"].is_null() && self.binding.number == 0,
             "expected the control seat's own turn, without a topic"
         );
-        self.binding.number = crate::distil::NUMBER;
+        // The seat adaptor keeps each session in a directory by this number, which the run can
+        // read and write. A note's place in its stream gives each note one of its own.
+        self.binding.number = self.items().first().map_or(0, |i| i.seq);
         self.seat = json!({"kind":"control","name":self.seat["name"]});
         Ok(())
     }

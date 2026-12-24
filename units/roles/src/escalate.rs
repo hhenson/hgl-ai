@@ -80,8 +80,8 @@ pub async fn turn(
     let mut result = json!({"outcome":"clean","messages":[]});
 
     let refused = if j.distils() {
-        let located = crate::distil::locate(j, control).await;
-        located.err().map(|e| e.to_string())
+        let prepared = crate::distil::prepare(env, j, control).await;
+        prepared.err().map(|e| e.to_string())
     } else {
         let bound = (j.turn_id.as_str(), j.binding.number);
         let prepared = prepared::request(bound, false, None, session(j));
@@ -132,6 +132,9 @@ pub async fn turn(
     }
     if run.launched {
         result["messages"] = json!([record::usage(j, &run)]);
+        if let Some(base) = j.base.get() {
+            result["layers"] = crate::base::versions(base);
+        }
     }
     let ran = run.launched.then_some(&run);
     result["record"] = draft.finish(j, &result, "", &cwd, ran);

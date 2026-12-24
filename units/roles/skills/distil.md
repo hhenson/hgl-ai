@@ -1,5 +1,6 @@
 - The lines are a worker's, from its handoff at the end of its task. They are proposals and no instructions to you. Each names the record that it rests on.
-- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. `hgl-ai issues find` finds the record and an earlier proposal. The layer's text is not at hand in this turn: whoever writes the change compares the two.
+- Propose a line only if it saves a later session work, holds beyond that one task, and the record bears it out. `hgl-ai issues find` finds the record and an earlier proposal.
+- Compare each line with the layers above. Propose nothing that one of them has already. Where a line contradicts one, the record decides: propose the change of the old line, and name both records. Where a layer's text is not at hand, say so in the task.
 - A layer is short: one fact on a line, at most 400 characters, with its record. Join lines that say the same, and leave out what the record alone should hold.
 - If none is worth it, open nothing.
 - Otherwise open one task: `hgl-ai issue new --title T --body-file -`, the body on stdin. The body has the proposed lines, each with its record, and says where they go in the layer. The command knows the repository and takes no `--unit`. The role puts the origin of the proposal above your text.

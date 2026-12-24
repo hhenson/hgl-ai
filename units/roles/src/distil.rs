@@ -2,6 +2,7 @@
 //! worker's handoff held for a context layer. The note names no task, so the turn has no
 //! topic, no tree and no round end. It opens a task for a change to the layer, or none.
 use crate::{
+    Env, base,
     job::{Job, id, matches},
     relay::{self, WRITE},
     soft_limit::Control,
@@ -10,19 +11,14 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 
 const NOTE: &str = "note.distil";
-const REPO: &str = r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$";
-
-/// The binding's number for the seat adaptor, which keeps each session under one. The
-/// request has none: only a worker and a topic have bindings. The seat runs one turn at a
-/// time and never resumes this session, so one number does for all.
-pub const NUMBER: u64 = 1;
+pub const REPO: &str = r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$";
 
 /// Why `note send` and `ask` are refused: the turn has no task that they could be about.
 pub const NOTHING_SENT: &str = "a turn for a layer's lines sends no note and no question. Open a \
      task with `hgl-ai issue new`, or end with why there is none";
 
 /// Where a layer is kept.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub repo: String,
     /// None for a project's layer, which no row of the rules places.
@@ -92,34 +88,56 @@ pub fn layer(j: &Job) -> String {
     }
 }
 
-/// Find the layer's place before the run: its repository is where a proposal goes.
-pub async fn locate(j: &Job, control: &mut Control<'_>) -> Result<()> {
-    let bridge = control.bridge.clone();
+/// Find the layer's place before the run, since its repository is where a proposal goes, and
+/// read the base that the session starts from.
+pub async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
     ensure!(
-        bridge.is_some(),
+        control.bridge.is_some(),
         "this turn has no bridge, and could open no task"
     );
-    let mut rules = Value::Null;
-    if body(j)["layer"] != "project" {
-        let asked = json!({"doc":"doc.rules"});
-        let read = relay::pass(bridge.as_ref(), j, "read", &asked);
-        let line = control.step(read).await.map_err(anyhow::Error::msg)?;
-        let line = line.context("the bridge gave no rules")?;
-        let reply: Value = serde_json::from_slice(&line).context("bad rules")?;
-        if let Some(why) = reply["error"].as_str() {
-            anyhow::bail!("the rules were not read: {why}");
+    let rules = match rules(j, control).await {
+        Ok(rules) => rules,
+        // The note itself places a project's layer. The rest of the base is then not at hand.
+        Err(e) if body(j)["layer"] == "project" => {
+            tracing::warn!("{e}");
+            Value::Null
         }
-        rules = reply["ok"]["value"].clone();
-    }
+        Err(e) => return Err(e),
+    };
+    let own = place(j, &rules)?;
+    let base = base::load(env, j, &rules, &own, control).await;
     // The turn runs once, so nothing was set before.
-    let _ = j.layer.set(place(j, &rules)?);
+    let _ = j.layer.set(own);
+    let _ = j.base.set(base);
     Ok(())
+}
+
+async fn rules(j: &Job, control: &mut Control<'_>) -> Result<Value> {
+    let bridge = control.bridge.clone();
+    let asked = json!({"doc":"doc.rules"});
+    let read = relay::pass(bridge.as_ref(), j, "read", &asked);
+    let line = control.step(read).await.map_err(anyhow::Error::msg)?;
+    let line = line.context("the bridge gave no rules")?;
+    let reply: Value = serde_json::from_slice(&line).context("bad rules")?;
+    if let Some(why) = reply["error"].as_str() {
+        anyhow::bail!("the rules were not read: {why}");
+    }
+    Ok(reply["ok"]["value"].clone())
+}
+
+/// The place that a row of the rules' `context` names.
+pub fn row(row: &Value) -> Option<Place> {
+    let part = |key: &str| row[key].as_str().filter(|s| !s.is_empty());
+    Some(Place {
+        repo: part("repo").filter(|s| matches(s, REPO))?.into(),
+        path: Some(part("path")?.into()),
+    })
 }
 
 fn place(j: &Job, rules: &Value) -> Result<Place> {
     let body = body(j);
     let context = &rules["context"];
-    let (row, key) = match body["layer"].as_str() {
+    let (found, key) = match body["layer"].as_str() {
         Some("project") => {
             let repo = body["repo"].as_str().context("no repository")?.to_owned();
             return Ok(Place { repo, path: None });
@@ -130,16 +148,11 @@ fn place(j: &Job, rules: &Value) -> Result<Place> {
         }
         _ => (&context["core"], "context.core".to_owned()),
     };
-    let part = |key: &str| row[key].as_str().filter(|s| !s.is_empty());
-    let (Some(repo), Some(path)) = (part("repo").filter(|s| matches(s, REPO)), part("path")) else {
-        anyhow::bail!(
+    row(found).with_context(|| {
+        format!(
             "no task can be opened for {}: the rules document has no place for it in `{key}`",
             layer(j)
-        );
-    };
-    Ok(Place {
-        repo: repo.into(),
-        path: Some(path.into()),
+        )
     })
 }
 
@@ -192,7 +205,7 @@ mod tests {
         v["turn_id"] = json!("20261219T111000Z-host-a-architect-1-1");
         v["role"] = json!("architect");
         v["seat"]["name"] = json!("architect");
-        v["topics"] = json!([]);
+        v["topics"] = json!([{"kind":"topic","name":"architect","repo":"hgl-ai","issue":2445}]);
         v.as_object_mut().unwrap().remove("topic");
         v["binding"].as_object_mut().unwrap().remove("number");
         v["notes"][0]["note"] = contract(&format!("roles/note.distil.v1.examples/ok/{name}.json"));
@@ -212,10 +225,14 @@ mod tests {
             assert_eq!(j.serves(), "architect");
             assert_eq!(
                 j.copy(),
-                json!({"seat":{"kind":"control","name":"architect"},"number":1})
+                json!({"seat":{"kind":"control","name":"architect"},"number":115900})
             );
             assert!(j.resume().is_none());
         }
+        // Each note has a session directory of its own, so a run finds nothing of another's.
+        let mut next = distil("role");
+        next["notes"][0]["seq"] = json!(115901);
+        assert_eq!(Job::parse(&next).unwrap().copy()["number"], 115901);
         let v = distil("role");
         for (path, value) in [
             ("/role", json!("designer")),
@@ -316,7 +333,32 @@ mod tests {
     fn the_prompt_has_the_layer_its_place_the_lines_and_the_command() {
         let j = Job::parse(&distil("role")).unwrap();
         j.layer.set(place(&j, &rules()).unwrap()).unwrap();
+        let layer = |key, name: &str, text| base::Layer {
+            key,
+            name: name.into(),
+            place: j.layer.get().unwrap().clone(),
+            read: text,
+        };
+        let sha = "a".repeat(40);
+        let base = vec![
+            layer(
+                Some("core"),
+                "the core layer",
+                Ok((sha.clone(), "Core line.\n".into())),
+            ),
+            layer(
+                None,
+                "the layer of the role reviewer",
+                Err("no answer".into()),
+            ),
+        ];
+        assert_eq!(base::versions(&base), json!({"core":sha}));
+        assert!(j.base.set(base).is_ok());
         let s = prompt::distil(&j, &Limits::default());
+        // The base comes first, so that its bytes are the same in every session.
+        let at = |part: &str| s.find(part).unwrap_or_else(|| panic!("{part}: {s}"));
+        assert!(at("Core line.") < at("You are seat") && at("You are seat") < at("REV-3"));
+        assert!(at(r#""issue":2445"#) < at("You are seat"));
         for part in [
             "seat `architect` (architect)",
             "the layer of the role reviewer",
@@ -326,6 +368,7 @@ mod tests {
             "Read the changed tests first.",
             "REV-3",
             "note-0311-7c1e",
+            "The text of the layer of the role reviewer is not at hand: no answer",
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }

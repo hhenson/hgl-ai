@@ -5,7 +5,6 @@ use std::net::TcpListener;
 
 /// The bridge gives a turn without a binding's number no `--prepared-v1`.
 const ARGS: [&str; 3] = ["--request", "request", "--json"];
-const SESSION: &str = "sessions/control.architect.1";
 const TITLE: &str = "Add a line to the reviewer's layer";
 const TEXT: &str = "Read the changed tests first. (REV-3)";
 const PROPOSED: [&str; 5] = ["--title", TITLE, "--body", TEXT, "--json"];
@@ -15,25 +14,59 @@ impl Fixture {
         let f = Self::new();
         script(
             &f.root.join("bin/seat-claude"),
-            &format!(
-                r#"
+            r#"
 if [ "$1" = where ]; then
-    mkdir -p {SESSION}
-    location/program "$@" | sed "s|sessions/impl-demo-12.2|{SESSION}|"
+    # As an adaptor does: a directory for the binding of the request.
+    number=$(sed 's/.*"number":\([0-9]*\).*/\1/' "$3")
+    session=sessions/control.architect.$number
+    mkdir -p "$session"
+    location/program "$@" | sed "s|sessions/impl-demo-12.2|$session|"
     exit
 fi
 [ "$HGL_AI_ROLE" = architect ] && [ "$HGL_AI_SEAT" = architect ]
-[ -z "${{HGL_AI_NOTE_ROUTES_READY:-}}" ]
+[ -z "${HGL_AI_NOTE_ROUTES_READY:-}" ]
 [ "$1" = run ] && [ "$6" = --binding ] && [ "$8" = --cwd ]
 [ -z "$(ls -A "$9")" ]
 cp "$7" actual-binding
 cat >prompt
 if [ -f before ]; then sh before; fi
 exec run/program "$@"
-"#
-            ),
+"#,
         );
         f
+    }
+
+    /// The only directories that run `i` could write.
+    fn grants(&self, i: usize) -> Vec<Value> {
+        let cap = self.cap.runs();
+        let args = cap[i]["args"].as_array().unwrap();
+        let grants = args.windows(2).filter(|w| w[0] == "--writable");
+        grants.map(|w| w[1].clone()).collect()
+    }
+
+    /// A repository of the forge that `clone_url` names, with `file` in two commits.
+    fn layer(&self, repo: &str, file: &str, texts: [&str; 2]) -> [String; 2] {
+        let work = self.root.join("layers").join(repo);
+        fs::create_dir_all(work.join(file).parent().unwrap()).unwrap();
+        self.git.run(&work, ["init", "-q", "-b", "main"]).unwrap();
+        let commits = texts.map(|text| {
+            fs::write(work.join(file), text).unwrap();
+            self.git.run(&work, ["add", "."]).unwrap();
+            self.git
+                .run(&work, ["commit", "-q", "-m", "layer"])
+                .unwrap();
+            let head = self.git.run(&work, ["rev-parse", "HEAD"]).unwrap();
+            head.trim().to_owned()
+        });
+        let url = format!("{}/layers/{{repo}}", self.root.display());
+        self.host_file(&format!("[tree]\nclone_url = '{url}'\n"));
+        commits
+    }
+
+    fn host_file(&self, text: &str) {
+        let config = self.root.join("config/hgl-ai");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("host.toml"), text).unwrap();
     }
 
     fn distilled(
@@ -68,6 +101,11 @@ fn rules(bridge: &TcpListener, context: &Value) {
     assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
     let reply = json!({"ok":{"revision":7,"value":{"context":context}}});
     taken.answer(&reply.to_string());
+}
+
+/// The rules place no layer.
+fn no_rules(bridge: &TcpListener) {
+    rules(bridge, &json!({}));
 }
 
 /// No tree, no round end, no handoff, and nothing that names a task.
@@ -160,7 +198,7 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
     assert_eq!(r["run"]["session"], "claude-opus-5-5-[architect]");
     assert_eq!(
         read(f.root.join("actual-binding")),
-        json!({"seat":{"kind":"control","name":"architect"},"number":1})
+        json!({"seat":{"kind":"control","name":"architect"},"number":115923})
     );
     let runs = f.run.runs();
     let args = runs[0]["args"].as_array().unwrap();
@@ -169,9 +207,6 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
     let cap = f.cap.runs();
     let args = cap[0]["args"].as_array().unwrap();
     assert!(args.windows(2).any(|w| w == ["--profile", "seat"]));
-    let grants = args.windows(2).filter(|w| w[0] == "--writable");
-    let grants: Vec<_> = grants.map(|w| w[1].clone()).collect();
-    assert_eq!(grants, vec![json!(f.root.join(SESSION))]);
     let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
     for part in [
         "Read the changed tests first.",
@@ -183,12 +218,77 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
 }
 
 #[test]
-fn a_project_s_lines_need_no_rules_and_the_turn_can_propose_nothing() {
+fn a_project_s_lines_need_no_place_in_the_rules_and_the_turn_can_propose_nothing() {
     let f = Fixture::distiller();
+    f.host_file("[roles]\n");
     let env = |held: Held| assert!(held.env.contains("HGL_AI_TURN_REPO=demo\n"), "{}", held.env);
-    let r = f.distilled(&distil("project"), |_| (), env);
+    let r = f.distilled(&distil("project"), no_rules, env);
     assert_eq!(r["outcome"], "clean", "{r}");
     names_no_task(&f, &r, &["evt.roles.run"]);
+    // Without a forge in the host file the run goes on, and is told so.
+    assert_eq!(r["layers"], json!({}));
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("The text of the project layer is not at hand"));
+}
+
+#[test]
+fn the_prompt_starts_with_the_layers_at_their_versions_and_the_open_topics() {
+    let f = Fixture::distiller();
+    let core = f.layer("wrapper", "docs/core.md", ["Core, old.", "Core, new."]);
+    let project = f.layer("demo", "AGENTS.md", ["Project, old.", "Project, new."]);
+    let architect = f.layer(
+        "arch",
+        "architect.md",
+        ["Architect, old.", "Architect, new."],
+    );
+    f.layer("rev", "reviewer.md", ["Reviewer, old.", "Reviewer, new."]);
+    let context = json!({"core":{"repo":"wrapper","path":"docs/core.md"},"layers":{
+        "architect":{"repo":"arch","path":"architect.md"},
+        "reviewer":{"repo":"rev","path":"reviewer.md"}}});
+    let mut req = distil("role");
+    // The request pins two. The third is read at the tip of main, as is the note's own.
+    req["layers"] = json!({"core":core[0],"project":project[0]});
+    req["topics"] = json!([{"kind":"topic","name":"architect","repo":"demo","issue":2445}]);
+    let r = f.distilled(&req, |bridge| rules(bridge, &context), |_| ());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    names_no_task(&f, &r, &["evt.roles.run"]);
+    assert_eq!(
+        r["layers"],
+        json!({"core":core[0],"project":project[0],"role":architect[1]})
+    );
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    let order = [
+        "Core, old.",
+        "Project, old.",
+        "Architect, new.",
+        "Reviewer, new.",
+        "\"issue\":2445",
+        "You are seat `architect`",
+        "Read the changed tests first.",
+    ];
+    let at = order.map(|part| {
+        prompt
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {prompt}"))
+    });
+    assert!(at.is_sorted(), "{at:?} {prompt}");
+    assert!(!prompt.contains("Core, new.") && !prompt.contains("The text of the"));
+}
+
+#[test]
+fn two_notes_after_each_other_have_separate_writable_directories() {
+    let f = Fixture::distiller();
+    let mut req = distil("project");
+    for (i, seq) in [115923, 115924].into_iter().enumerate() {
+        req["notes"][0]["seq"] = json!(seq);
+        let r = f.distilled(&req, no_rules, |_| ());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let session = format!("sessions/control.architect.{seq}");
+        assert_eq!(f.grants(i), [json!(f.root.join(session))]);
+        for name in ["held", "go"] {
+            fs::remove_file(f.root.join(name)).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -219,7 +319,7 @@ fn a_layer_without_a_place_or_a_turn_without_a_bridge_runs_no_model() {
 fn a_run_that_cannot_start_fails_the_turn_without_a_task() {
     let f = Fixture::distiller();
     f.run.answer("cannot-start.json").unwrap();
-    let r = f.distilled(&distil("project"), |_| (), |_| ());
+    let r = f.distilled(&distil("project"), no_rules, |_| ());
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
     names_no_task(&f, &r, &[]);
@@ -228,15 +328,11 @@ fn a_run_that_cannot_start_fails_the_turn_without_a_task() {
 #[test]
 fn the_turn_sends_no_note_and_no_question() {
     let f = Fixture::distiller();
-    let r = f.distilled(
-        &distil("project"),
-        |_| (),
-        |held| {
-            let note = json!({"draft":{"kind":"blocked","body":"stuck"}});
-            let why = error(held.ask(note));
-            assert!(why.contains("sends no note"), "{why}");
-        },
-    );
+    let r = f.distilled(&distil("project"), no_rules, |held| {
+        let note = json!({"draft":{"kind":"blocked","body":"stuck"}});
+        let why = error(held.ask(note));
+        assert!(why.contains("sends no note"), "{why}");
+    });
     assert_eq!(r["outcome"], "clean", "{r}");
     names_no_task(&f, &r, &["evt.roles.run"]);
 }

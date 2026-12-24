@@ -12,6 +12,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub(crate) deadline: Option<Instant>,
     output_limit: u64,
+    exit_poll: Duration,
 }
 
 impl Cmd {
@@ -22,6 +23,7 @@ impl Cmd {
             env: Vec::new(),
             deadline: None,
             output_limit: u64::MAX,
+            exit_poll: crate::limits::Limits::default().exit_poll(),
         }
     }
     pub fn arg(mut self, a: impl Into<String>) -> Self {
@@ -43,6 +45,11 @@ impl Cmd {
     /// Maximum stdout and stderr retained per pipe.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
+        self
+    }
+    /// How often to look whether the child has ended, once its output has.
+    pub fn exit_poll(mut self, every: Duration) -> Self {
+        self.exit_poll = every;
         self
     }
     /// Absolute completion limit for a noninteractive helper, including
@@ -82,9 +89,9 @@ pub fn run_deadline_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
 }
 
 pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
-    let Some(deadline) = cmd.deadline else {
-        return exec(cmd, None);
-    };
+    let deadline = cmd
+        .deadline
+        .ok_or_else(|| io::Error::other("missing command deadline"))?;
     if Instant::now() >= deadline {
         return Ok(Output::expired());
     }
@@ -129,7 +136,7 @@ fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<O
     let (tx, rx) = mpsc::channel();
     let cmd = cmd.clone();
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(exec(&cmd, input));
+        let _ = tx.send(exec(&cmd, input, deadline));
     })?;
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) if Instant::now() < deadline => result,
@@ -140,7 +147,7 @@ fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<O
     }
 }
 
-fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
+fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
     let mut c = std::process::Command::new(&cmd.program);
     c.args(&cmd.args)
         .stdin(input.unwrap_or_else(Stdio::null))
@@ -153,7 +160,7 @@ fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
     }
-    if cmd.deadline.is_some_and(|end| Instant::now() >= end) {
+    if Instant::now() >= end {
         return Ok(Output::expired());
     }
     let mut child = c.spawn()?;
@@ -184,9 +191,8 @@ fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
             .take()
             .map(|s| Box::new(s) as Box<dyn io::Read + Send>),
     );
-    // For a hard deadline, collect before reaping the group leader. A
-    // descendant may retain both pipes after that leader exits. The unreaped
-    // leader keeps the process group ID reserved until cancellation.
+    // Collect before reaping the group leader. A descendant may retain
+    // both pipes after that leader exits. The unreaped leader keeps the process group ID reserved until cancellation.
     let expire = |mut child: std::process::Child| {
         #[cfg(unix)]
         {
@@ -197,51 +203,31 @@ fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
         let _ = child.wait();
         Ok(Output::expired())
     };
-    let captured = if let Some(end) = cmd.deadline {
-        let read = |rx: &mpsc::Receiver<Vec<u8>>| {
-            rx.recv_timeout(end.saturating_duration_since(Instant::now()))
-        };
-        let Ok(out) = read(&out_rx) else {
-            return expire(child);
-        };
-        let Ok(err) = read(&err_rx) else {
-            return expire(child);
-        };
-        Some((out, err))
-    } else {
-        None
+    let read = |rx: &mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+    };
+    let Ok(out) = read(&out_rx) else {
+        return expire(child);
+    };
+    let Ok(err) = read(&err_rx) else {
+        return expire(child);
     };
     let status = loop {
-        let mut wait = Duration::from_millis(20);
-        if let Some(end) = cmd.deadline {
-            wait = wait.min(end.saturating_duration_since(Instant::now()));
-            if wait.is_zero() {
-                return expire(child);
-            }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return expire(child);
         }
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
-        std::thread::sleep(wait);
+        std::thread::sleep(cmd.exit_poll.min(left));
     };
-    let (out, err) = captured.unwrap_or_else(|| {
-        // Ordinary commands keep their existing post-exit pipe grace.
-        let grace = if status.is_some() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(200)
-        };
-        (
-            out_rx.recv_timeout(grace).unwrap_or_default(),
-            err_rx.recv_timeout(grace).unwrap_or_default(),
-        )
-    });
     let stdout_invalid = std::str::from_utf8(&out).is_err();
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let stderr = String::from_utf8_lossy(&err).into_owned();
     Ok(Output {
-        code: status.and_then(|s| s.code()),
-        timed_out: status.is_none(),
+        code: status.code(),
+        timed_out: false,
         stdout,
         stdout_invalid,
         stderr,

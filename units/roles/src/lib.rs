@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 mod ask;
+mod base;
 mod child;
 mod close;
 mod distil;
