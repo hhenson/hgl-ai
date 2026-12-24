@@ -200,6 +200,15 @@ fn artifact_host(build: &Value) -> Result<&str> {
     }
 }
 
+/// Why nothing may be stated of the build `b`, if its work is replaced.
+pub(crate) fn replaced(b: &Value) -> Option<String> {
+    let id = b["id"].as_str().unwrap_or_default();
+    (!b["replaced"].is_null()).then(|| match b["replaced"]["by"].as_str() {
+        Some(by) => format!("build replaced: {by} is in place of {id}"),
+        None => format!("build replaced: {id}"),
+    })
+}
+
 /// Reads the artifacts of one build, one piece after the other.
 struct Pieces<'a> {
     hub: &'a dyn Hub,
@@ -532,6 +541,40 @@ impl Lane {
         ensure!(doc.value["status"] == "pass", "build did not pass");
         Ok(doc.value)
     }
+    /// Refuse a build whose work is replaced: its own, or that of the build it reuses. That
+    /// one must be of the same unit and platform too, as `b` alone says whose work it is.
+    pub(crate) async fn in_force(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        if let Some(why) = replaced(b) {
+            bail!(why);
+        }
+        let Some(from) = b["reused"]["from"].as_str() else {
+            return Ok(());
+        };
+        let maker = self.build(h, from).await?;
+        ensure!(
+            ["repo", "unit", "platform", "arch"]
+                .iter()
+                .all(|k| maker[k] == b[k]),
+            "build reuses the work of another unit or platform"
+        );
+        match replaced(&maker) {
+            Some(why) => bail!(why),
+            None => Ok(()),
+        }
+    }
+    /// The build under test of the run `r`, where that is not the one with its tests.
+    async fn under_test(&self, h: &dyn Hub, r: &Value) -> Result<Option<Value>> {
+        let Some(id) = r["for"].as_str() else {
+            return Ok(None);
+        };
+        let source = self.build(h, id).await?;
+        ensure!(
+            source["unit"] == r["unit"] && source["repo"] == r["repo"],
+            "wrong artifact under test"
+        );
+        self.in_force(h, &source).await?;
+        Ok(Some(source))
+    }
     fn task_root(&self, t: &Value) -> Result<PathBuf> {
         let repo = field(t, "repo")?;
         crate::build::check_repo(repo)?;
@@ -786,6 +829,8 @@ impl Lane {
         crate::asker::check_build(r, &b)?;
         crate::plan::same_plan(r, &b)?;
         crate::plan::check_plan(r, &b)?;
+        self.in_force(h, &b).await?;
+        let under_test = self.under_test(h, r).await?;
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;
@@ -794,12 +839,7 @@ impl Lane {
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
             ("HGL_AI_RUN_ID".into(), id.into()),
         ];
-        if let Some(other) = r["for"].as_str() {
-            let source = self.build(h, other).await?;
-            ensure!(
-                source["unit"] == r["unit"] && source["repo"] == r["repo"],
-                "wrong artifact under test"
-            );
+        if let Some(source) = under_test {
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
             fetch(h, &source, &under, &mut inputs, cancel, self).await?;

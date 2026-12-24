@@ -410,6 +410,7 @@ mod gone;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
+mod in_force;
 mod line;
 mod nightly;
 mod progress;
@@ -942,7 +943,7 @@ impl Worker {
             "different build"
         );
         crate::asker::check_build(r, &b)?;
-        ensure!(b["replaced"].is_null(), "build replaced");
+        self.lane.in_force(h, &b).await?;
         Ok(b)
     }
     /// `begun` is set before the record says that the run runs.
@@ -1097,6 +1098,15 @@ impl Worker {
         if !pending(&r) || !self.owns(&r) {
             return Ok(true);
         }
+        // What it tested can be replaced since it was read, also while the tester was down.
+        let replaced = match result {
+            Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
+                let from = json!(s.reused.as_ref().map(|reused| &reused.from));
+                in_force::why(h, &r, &from).await?
+            }
+            _ => None,
+        };
+        let replaced = replaced.map(anyhow::Error::msg);
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -1115,7 +1125,11 @@ impl Worker {
         // What it waited for is no reason of its end.
         line::clear(&mut r);
         let ended = anyhow::anyhow!("ended");
-        let result = if cancelled {
+        let void = match cancelled {
+            true => Some(&ended),
+            false => replaced.as_ref(),
+        };
+        let result = if let Some(why) = void {
             if let Ok(summary) = result {
                 let bounded = crate::summary::shared(summary, &self.lane.roots());
                 r["tests"] = json!(bounded.tests);
@@ -1123,7 +1137,7 @@ impl Worker {
                 r["errors"] = json!(bounded.errors);
                 r["errors_total"] = json!(bounded.errors_total);
             }
-            Err(&ended)
+            Err(why)
         } else {
             result.as_ref()
         };
@@ -1207,6 +1221,7 @@ impl Worker {
                 publish::mark(h, id, "freed").await?;
             }
         }
+        let r = in_force::recheck(h, r).await?;
         let prune = task(&r).is_none() && r["status"] == "pass" && r["taking"] == true;
         announce(h, r).await?;
         if prune {

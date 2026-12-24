@@ -121,6 +121,15 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+A build that is replaced gives no verdict and no note, pass or fail (hgl-ai#2694). That
+goes for the build of the run, the one whose work that build reuses, and the build under
+test (`for`) with the one that it reuses. A run looks at each when it is taken up or
+before it fetches anything, and again before its result is saved and before it is
+sent, also after a restart. It then ends as not run, with a reason that names the build. So
+does one that reuses the result of a run that `fresh` has replaced since. The build whose
+work is reused must be a pass of the same repository, unit, platform and processor. Once
+the end of a run was told, a later replacement is for readers to see in the records.
+
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
 has its task and a place on this host, or another run's result. `reason` says
 in words which of these it waits for. `queue_position` counts from 1 among the
