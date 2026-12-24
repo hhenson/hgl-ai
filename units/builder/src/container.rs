@@ -277,7 +277,7 @@ mod tests {
             .spawn()
             .unwrap();
         let sid = child.id();
-        let token = Process::open(sid).unwrap().start_token().unwrap();
+        let token = crate::exec::launch::leader_token(sid).unwrap();
         assert!(!leader_gone(sid, token) && !shows_exit(sid, token, None));
         drop(child.stdin.take());
         // Its exit, without reaping it.

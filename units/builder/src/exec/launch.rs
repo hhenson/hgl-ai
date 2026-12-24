@@ -1433,7 +1433,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
 /// The start token of a session's leader that waits behind its gate. macOS can answer
 /// `ESRCH` for a child in the moment after it started (seen on a builder): the gate
 /// cannot exit before it is released, so the read is tried again for a short while.
-fn leader_token(pid: u32) -> io::Result<u64> {
+pub(crate) fn leader_token(pid: u32) -> io::Result<u64> {
     let mut tries = 0;
     loop {
         match crate::procs::Process::open(pid).and_then(|p| p.start_token()) {
