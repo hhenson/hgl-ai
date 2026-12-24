@@ -9,7 +9,7 @@ fn landing() -> Value {
     let gate = json!({"review_receipt":true,"tier3_paths":[],"units":{"contracts":row,"tree":row,"release":row}});
     json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}})
 }
-fn reads() -> Dispatch {
+pub(super) fn reads() -> Dispatch {
     Dispatch {
         landing: serde_json::from_value(landing()).unwrap(),
         ..played(false)
@@ -44,7 +44,7 @@ async fn change(day: u8, files: Value) -> (Player, UnitToml, Ctx, Message) {
     give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
     (p, unit, ctx, ready(7, HEAD, Some(40)))
 }
-async fn contract(day: u8) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn contract(day: u8) -> (Player, UnitToml, Ctx, Message) {
     change(day, json!(["contracts/demo/a.json"])).await
 }
 

@@ -12,7 +12,11 @@
 //! (#4570). A question that another seat asks is no event of the task either, so
 //! the watcher publishes one decision for each hold of a task with a worker. The
 //! coordinator then offers the room.
-use crate::{Task, Worker, wake};
+use crate::{
+    Task, Worker,
+    dispatch::{Reading, Text},
+    wake,
+};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{About, Doc, Draft, Hub, HubError, Message, Place, Revision};
@@ -94,10 +98,14 @@ fn text_key(task: &Task) -> String {
 }
 
 /// The text of the task's issue, as state holds it.
-async fn text(hub: &dyn Hub, task: &Task) -> Result<String> {
+pub(crate) async fn text(hub: &dyn Hub, task: &Task) -> Result<Text> {
     let doc = hub.doc_get(&text_key(task)).await?;
-    let body = doc.and_then(|d| d.value["issue_text"]["body"].as_str().map(str::to_owned));
-    Ok(body.unwrap_or_default())
+    let doc = doc.map(|d| d.value).unwrap_or_default();
+    let body = doc["issue_text"]["body"].as_str().unwrap_or_default();
+    Ok(Text {
+        body: body.to_owned(),
+        edit: edit(&doc),
+    })
 }
 
 /// Every open question to the owner, as its thread.
@@ -117,6 +125,7 @@ pub(crate) async fn all(hub: &dyn Hub) -> Result<Vec<Value>> {
 /// these are.
 pub(crate) async fn of(
     hub: &dyn Hub,
+    reading: &Reading,
     open: &[Value],
     task: &Task,
     pulls: &[u64],
@@ -136,8 +145,8 @@ pub(crate) async fn of(
         }
     }
     if !others.is_empty() {
-        let text = text(hub, task).await?;
-        let named = others.into_iter().filter(|id| mentions(&text, id));
+        let text = reading.text(hub, task).await?;
+        let named = others.into_iter().filter(|id| mentions(&text.body, id));
         found.extend(named.map(|id| Question { id, text: true }));
     }
     found.sort();
@@ -231,11 +240,12 @@ impl List {
 /// Record which open questions hold this task, or that none does.
 pub(crate) async fn set(
     hub: &dyn Hub,
+    reading: &Reading,
     task: &Task,
     trigger: u64,
     questions: &[Question],
 ) -> Result<()> {
-    let edit = edit_of(hub, task, questions).await?;
+    let edit = edit_of(hub, reading, task, questions).await?;
     loop {
         let (before, revision) = List::read(hub).await?;
         let mut list = before.clone();
@@ -280,7 +290,7 @@ async fn moved(hub: &dyn Hub, held: &Held) -> Result<bool> {
         if !thread.is_some_and(|d| is_open(&d.value)) {
             return Ok(true);
         }
-        if q.text && !mentions(&text(hub, &held.task).await?, &q.id) {
+        if q.text && !mentions(&text(hub, &held.task).await?.body, &q.id) {
             return Ok(true);
         }
     }
@@ -340,12 +350,16 @@ fn edit(thread: &Value) -> String {
 }
 
 /// The same for the text of this task, if it names one of these questions.
-async fn edit_of(hub: &dyn Hub, task: &Task, questions: &[Question]) -> Result<Option<String>> {
+async fn edit_of(
+    hub: &dyn Hub,
+    reading: &Reading,
+    task: &Task,
+    questions: &[Question],
+) -> Result<Option<String>> {
     if !questions.iter().any(|q| q.text) {
         return Ok(None);
     }
-    let thread = hub.doc_get(&text_key(task)).await?;
-    Ok(Some(edit(&thread.map(|d| d.value).unwrap_or_default())))
+    Ok(Some(reading.text(hub, task).await?.edit.clone()))
 }
 
 /// The documents that say why this question holds the task, for an event's ID.
@@ -378,7 +392,7 @@ async fn tell_asked(hub: &dyn Hub, list: &List, told: &mut BTreeSet<String>) -> 
         // An entry of before #4570 does not say when its hold began.
         let held = list.held.iter().find(|h| h.task == task);
         let held = held.and_then(|h| Some((h, h.since?)));
-        let edit = edit_of(hub, &task, &questions).await?;
+        let edit = edit_of(hub, &Reading::default(), &task, &questions).await?;
         let mut due = Vec::new();
         for q in &questions {
             let listed = held.is_some_and(|(h, _)| {
