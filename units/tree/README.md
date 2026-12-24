@@ -112,6 +112,13 @@ separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
 Git cleanup and leaves a mark for the task.
 
+Asked again after that, `remove KEY` answers `gone`. With `--salvage` the error also has
+the receipt of the removal that took the place, `salvage` included, for a service that
+lost the first answer (hgl-ai#4950). A task's mark keeps it, and `.main/.gone-<repo>`
+that of a main tree. Where no removal is on record, `--salvage` answers `no-place`. A
+plain remove says `gone` there too: at a task's end no place is what the caller wants.
+Either form still marks a task whose place was never made.
+
 Files directly in the place, or directly in a task, test or debug tree beside
 `src`, are in no Git. A removal copies them to `salvage/files-<task>-*` unless
 the task's work landed, that is, `main` on the forge has both the commit that
@@ -154,7 +161,7 @@ on the host (hgl-ai#4780). An error that asking again may not end names the way.
 | `reopen KEY --reason TEXT` | on the host |
 
 `remove KEY --salvage` refuses a place with a user (`in-use`), one whose user's
-record cannot be read (`user-unknown`), one that is gone, and one whose
+record cannot be read (`user-unknown`), one that is not there (`gone`, `no-place`), and one whose
 repository's forge does not answer. Where the work fits in no patch, or tree cannot
 judge the place, the whole place moves to `salvage/kept-<place>-*`: work in a
 submodule, a submodule whose own forge does not answer, an ignored file, a merge or

@@ -76,7 +76,7 @@ impl Trees {
                     p.keep_number(0)?;
                 }
             }
-            return Err(TreeError::Refused("gone", format!("{key} is gone")));
+            return Err(self.gone(p, salvage));
         }
         for tree in p.every(self)? {
             tree.check_user(None)?;
@@ -99,6 +99,58 @@ impl Trees {
             return self.finish_or_keep(p, false);
         }
         self.finish_plain(p)
+    }
+
+    /// Why there is nothing to remove. A plain request comes at a task's end, where it is
+    /// enough that no place is there. The operator's can be one whose first answer was lost:
+    /// it hears what that removal did, or that none is known.
+    fn gone(&self, p: &Place, salvage: bool) -> TreeError {
+        let key = &p.key;
+        let gone = || TreeError::Refused("gone", format!("{key} is gone"));
+        if !salvage {
+            return gone();
+        }
+        let record: Value = read_record(&p.receipt_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let receipt = &record["result"];
+        if receipt["key"] == *key && record["superseded"] != true {
+            // From the work root: a home path is masked in an error.
+            let saved: Vec<_> = ["salvage", "rest"]
+                .iter()
+                .filter_map(|name| receipt[*name].as_str().map(Path::new))
+                .map(|path| path.strip_prefix(self.layout.root()).unwrap_or(path))
+                .map(|path| path.display().to_string())
+                .collect();
+            let what = if saved.is_empty() {
+                "saved no work".to_owned()
+            } else {
+                format!("saved its work in {}", saved.join(" and "))
+            };
+            let why = format!("{key} is gone: an earlier removal took it and {what}");
+            return TreeError::Gone(why, Box::new(receipt.clone()));
+        }
+        // A removal of a place that was never made marks the task too, with no receipt.
+        if receipt.is_object() || p.life().map_or(true, |life| life.unknown) {
+            return gone();
+        }
+        TreeError::Refused(
+            "no-place",
+            format!("there is no place {key}, and no record that one was removed"),
+        )
+    }
+
+    /// Keep what the finished removal answers, as `receipt` has it now.
+    pub(crate) fn keep_receipt(&self, p: &Place, journal: &mut Value, receipt: &Value) {
+        if journal["result"] == *receipt {
+            return;
+        }
+        journal["result"] = receipt.clone();
+        // The place is gone, and the record from before the cleanup names the saved work.
+        if let Err(e) = publish(&p.receipt_path(), journal) {
+            tracing::warn!(key = %p.key, "the receipt of a removal is not up to date: {e}");
+        }
     }
 
     /// [`Trees::finish_place`] for a plain request, which hears of no saved mark. The mark
@@ -464,11 +516,16 @@ impl Trees {
                 }
             }
         }
+        if p.task.is_none() {
+            // Main's journal goes with the cleanup.
+            publish(&p.receipt_path(), &journal)?;
+        }
         if keep {
             receipt["freed_bytes"] = self.set_aside(p, &clone, &journal)?.into();
         } else {
             self.remove_dir(&retired)?;
         }
+        self.keep_receipt(p, &mut journal, &receipt);
         if p.task.is_none() {
             std::fs::remove_file(&marker).map_err(|e| TreeError::io(&marker, e))?;
         }
