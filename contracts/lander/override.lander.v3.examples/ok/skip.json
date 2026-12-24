@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "ov-20261224-008",
+    "kind": "req.lander.override",
+    "v": 3,
+    "time": "20261224T080000Z",
+    "sender": "operator",
+    "until": "20261224T080500Z",
+    "reply": "_INBOX.operator.ov-20261224-008"
+  },
+  "body": {
+    "way": "skip",
+    "item": {
+      "id": "01JFX437300000000000000001"
+    },
+    "reason": "the message cannot be read"
+  }
+}

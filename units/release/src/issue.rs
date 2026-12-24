@@ -1,6 +1,6 @@
-//! Asking the forge adaptor for an issue (`req.forge.write`, `create_issue`).
+//! Asking the forge adaptor for an issue, or for a comment on one (`req.forge.write`).
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use chrono::{Duration, SecondsFormat};
 use hgl_ai_kit::{Draft, Hub, Time};
 use serde_json::json;
@@ -37,4 +37,26 @@ pub async fn file(hub: &dyn Hub, issue: &Issue<'_>, wait: Duration) -> Result<u6
     number
         .filter(|_| value["op"] == "create_issue" && value["key"] == issue.key.as_str())
         .context("the forge adaptor's reply does not name the issue")
+}
+
+/// Comment on an issue, once for the key.
+pub async fn comment(
+    hub: &dyn Hub,
+    repo: &str,
+    number: u64,
+    key: &str,
+    body: &str,
+    wait: Duration,
+) -> Result<()> {
+    let body = json!({
+        "op": "post_comment", "key": key, "repo": repo, "number": number, "body": body,
+    });
+    let request = Draft::new("req.forge.write", body).v(2);
+    let value = ask(hub, "forge", request, wait).await?;
+    // Also one that the forge declined: asking again changes nothing.
+    ensure!(
+        value["op"] == "post_comment" && value["key"] == key,
+        "the forge adaptor's reply does not name the comment"
+    );
+    Ok(())
 }

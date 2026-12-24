@@ -127,7 +127,13 @@ impl World {
         let on = repo.line.iter().find(|c| c.landing.commit == commit);
         let tree = on.unwrap().landing.tree.clone();
         let commit = commit.into();
-        repo.public.insert(tag.into(), Tagged { commit, tree, at });
+        let tagged = Tagged {
+            commit,
+            tree,
+            at,
+            parents: Vec::new(),
+        };
+        repo.public.insert(tag.into(), tagged);
     }
 
     /// The forge never had the commit.
@@ -143,6 +149,23 @@ impl World {
         let mut state = self.lock();
         let public = &mut state.repos.get_mut(repo).unwrap().public;
         public.get_mut(tag).unwrap().commit = "f".repeat(40);
+    }
+
+    /// The commit that the tag is on names these parents.
+    pub fn parents(&self, repo: &str, tag: &str, parents: &[&str]) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        let parents = parents.iter().map(|p| (*p).to_owned()).collect();
+        public.get_mut(tag).unwrap().parents = parents;
+    }
+
+    /// The last landing has the tree of `of`, as a revert to it has.
+    pub fn like(&self, repo: &str, of: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        let tree = line.iter().find(|c| c.landing.commit == of);
+        let tree = tree.unwrap().landing.tree.clone();
+        line.last_mut().unwrap().landing.tree = tree;
     }
 
     /// The forge gets the tag: the release is out.
@@ -338,11 +361,16 @@ impl Github for World {
 
 /// The forge adaptor: it makes one issue for a key, as `req.forge.write.v2` says.
 #[derive(Clone, Default)]
-pub struct Issues(Arc<Mutex<Vec<Value>>>);
+pub struct Issues(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>);
 
 impl Issues {
     pub fn all(&self) -> Vec<Value> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// The comments, each as it was asked.
+    pub fn comments(&self) -> Vec<Value> {
+        self.1.lock().unwrap().clone()
     }
 }
 
@@ -355,6 +383,10 @@ pub struct Board {
     pub statuses: BTreeMap<String, Vec<Value>>,
     /// The statuses cannot be read, while this holds.
     pub no_statuses: bool,
+    /// No comment is answered with what came of it, while this holds.
+    pub no_comments: bool,
+    /// An issue is filed and the reply is lost, while this holds.
+    pub no_number: bool,
     /// The labels that the repository does not have.
     pub no_label: Vec<String>,
 }
@@ -401,6 +433,15 @@ impl Unit for Adaptor {
         if msg.env.kind == "req.forge.read" {
             return self.read(&msg.body);
         }
+        if msg.body["op"] == "post_comment" {
+            if self.2.lock().unwrap().no_comments {
+                return Reply::accepted();
+            }
+            self.0.1.lock().unwrap().push(msg.body.clone());
+            return Reply::value(json!({
+                "op": "post_comment", "key": msg.body["key"], "outcome": "posted",
+            }));
+        }
         let mut issues = self.0.0.lock().unwrap();
         let known = issues.iter().position(|i| i["key"] == msg.body["key"]);
         let at = known.unwrap_or_else(|| {
@@ -409,6 +450,9 @@ impl Unit for Adaptor {
         });
         if msg.env.v != 2 || issues[at] != msg.body {
             return Reply::refused("the key names another write");
+        }
+        if self.2.lock().unwrap().no_number {
+            return Reply::accepted();
         }
         Reply::value(json!({
             "op": "create_issue", "key": msg.body["key"], "number": 800 + at,

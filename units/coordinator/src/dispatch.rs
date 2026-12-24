@@ -7,10 +7,12 @@ use crate::{
     again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
+    question::AHEAD,
     wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt};
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
     Unit,
@@ -24,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod closing;
 mod landing;
 mod routing;
+mod seats;
 mod step;
 mod triage;
 use closing::Lands;
@@ -416,11 +419,19 @@ impl Row {
         }
     }
 
-    /// The task's newest saved row, which the pool can still hold.
+    /// The task's row outside the pool. This only reads: the parts that a cut
+    /// left are collected where the row is loaded for a change.
+    async fn look(hub: &dyn Hub, task: &Task) -> Result<Self> {
+        let saved = beside::<Archive>(hub, &Self::key(task)).await?;
+        Ok(saved.map_or_else(|| Self::new(task), |saved| saved.row))
+    }
+
+    /// The task's newest saved row, which the pool can still hold. This only
+    /// reads too.
     async fn newest(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        match crate::evidence::recover::<Journal>(hub, KEY).await? {
-            Some((journal, _)) if journal.row.task == *task => Ok(journal.row),
-            _ => Self::read(hub, task).await,
+        match beside::<Journal>(hub, KEY).await? {
+            Some(journal) if journal.row.task == *task => Ok(journal.row),
+            _ => Self::look(hub, task).await,
         }
     }
 
@@ -506,17 +517,19 @@ impl Journal {
             return Ok(s);
         }
         let bound = s.workers.iter().filter(|(_, h)| !h.cleared);
-        let tasks: BTreeSet<_> = bound.map(|(w, _)| w.task.clone()).collect();
-        for task in tasks {
-            let held = if task == self.row.task {
-                self.row.asks_of(hub, &open).await?
-            } else {
-                let row = Box::pin(Row::read(hub, &task)).await?;
-                row.asks_of(hub, &open).await?
-            };
-            if !held.is_empty() {
-                s.asked.insert(task);
-            }
+        let mut tasks: BTreeSet<_> = bound.map(|(w, _)| w.task.clone()).collect();
+        if tasks.remove(&self.row.task) && !self.row.asks_of(hub, &open).await?.is_empty() {
+            s.asked.insert(self.row.task.clone());
+        }
+        let open = open.as_slice();
+        let mut others = futures::stream::iter(tasks)
+            .map(|task| async move {
+                let held = Row::look(hub, &task).await?.asks_of(hub, open).await?;
+                anyhow::Ok((!held.is_empty()).then_some(task))
+            })
+            .buffered(AHEAD);
+        while let Some(held) = others.next().await {
+            s.asked.extend(held?);
         }
         Ok(s)
     }
@@ -596,6 +609,7 @@ async fn unread_worker(hub: &dyn Hub, w: &Worker) -> Result<Option<Unreadable>> 
 async fn unread_by(hub: &dyn Hub, m: &Message) -> Result<Option<Unreadable>> {
     let seat = match &m.env.seat_parts {
         Some(parts) if m.env.kind == "evt.roles.blocked" => serde_json::to_value(&parts.seat)?,
+        _ if m.env.kind == "evt.builder.not_run" => m.body["notify_parts"].clone(),
         _ => m.body["seat"].clone(),
     };
     match serde_json::from_value::<Worker>(seat) {
@@ -610,13 +624,16 @@ async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
 }
 
 async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
-    let mut docs = Vec::new();
-    for name in hub.doc_keys(prefix).await? {
-        let doc = hub.doc_get(&name).await?;
-        let value = doc.context("document moved during admission")?.value;
-        docs.push((name, value));
-    }
-    Ok(docs)
+    // One after the other, each would cost a round trip to the hub (#4679).
+    futures::stream::iter(hub.doc_keys(prefix).await?)
+        .map(|name| async move {
+            let doc = hub.doc_get(&name).await?;
+            let value = doc.context("document moved during admission")?.value;
+            anyhow::Ok((name, value))
+        })
+        .buffered(AHEAD)
+        .try_collect()
+        .await
 }
 
 pub(crate) async fn rules(hub: &dyn Hub) -> Result<Rules> {
@@ -772,8 +789,7 @@ pub(crate) async fn holding(
         let questions = match &pool {
             Some(row) if row.task == task => row.asks_of(hub, open).await?,
             _ => {
-                let saved = beside::<Archive>(hub, &Row::key(&task)).await?;
-                let row = saved.map_or_else(|| Row::new(&task), |saved| saved.row);
+                let row = Row::look(hub, &task).await?;
                 row.asks_of(hub, open).await?
             }
         };
@@ -1056,6 +1072,12 @@ impl Dispatch {
                 observed.seat(d.value)?;
             }
             row.proofs.seat(m, &w, observed.workers.get(&w));
+            return Ok(());
+        }
+        if m.env.kind == "evt.builder.not_run" {
+            if let Fact::NotRun(work) = fact(m)? {
+                Box::pin(self.not_run(hub, row, m.place.seq, *work)).await?;
+            }
             return Ok(());
         }
         self.halted(hub, row, m).await?;
@@ -1507,17 +1529,20 @@ impl Dispatch {
             .chain(&s.slots)
             .cloned()
             .collect();
-        for task in tasks {
-            if task != *current {
-                let mut row = Row::read(hub, &task).await?;
-                if let Some(history) = s.tasks.remove(&task) {
-                    row.work.writers.extend(history.writers);
-                }
-                s.set_aside(&task, &row.work.prior, row.reopened());
-                row.work.control = row.control(s);
-                ends.insert(task.clone(), row.closing);
-                s.tasks.insert(task, row.work);
+        let others = tasks.into_iter().filter(|task| task != current);
+        let mut rows = futures::stream::iter(others)
+            .map(|task| async move { Row::look(hub, &task).await })
+            .buffered(AHEAD);
+        while let Some(row) = rows.next().await {
+            let mut row = row?;
+            let task = row.task.clone();
+            if let Some(history) = s.tasks.remove(&task) {
+                row.work.writers.extend(history.writers);
             }
+            s.set_aside(&task, &row.work.prior, row.reopened());
+            row.work.control = row.control(s);
+            ends.insert(task.clone(), row.closing);
+            s.tasks.insert(task, row.work);
         }
         for pr in documents(hub, "doc.state.pr.").await? {
             if pr["closed"] == true || pr.get("landed").is_some() {
@@ -2489,6 +2514,11 @@ impl Dispatch {
                 self.judge_or_keep(hub, row, m).await?;
                 false
             }
+            // It goes back to its worker, whose document has to show it bound.
+            Fact::NotRun(work) if work.refused_change() => {
+                self.judge_or_keep(hub, row, m).await?;
+                false
+            }
             Fact::NotRun(work) => {
                 Box::pin(self.not_run(hub, row, trigger, *work)).await?;
                 false
@@ -2696,6 +2726,11 @@ impl Unit for Dispatch {
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
         let hub = ctx.hub.as_ref();
+        match seats::repeated(hub, m, self.tuning.get().seat_repeat_s).await {
+            Ok(false) => (),
+            Ok(true) => return Handled::Done,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        }
         let facts = match self.read(hub, m).await {
             Ok(facts) => facts,
             Err(outcome) => return outcome,
@@ -2712,6 +2747,9 @@ impl Unit for Dispatch {
                     if (left || moved(&m))
                         && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq, left)).await
                     {
+                        return Handled::Stuck(e.to_string());
+                    }
+                    if let Err(e) = seats::taken_up(hub, &m).await {
                         return Handled::Stuck(e.to_string());
                     }
                 }

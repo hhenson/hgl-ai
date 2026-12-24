@@ -3414,40 +3414,25 @@ mod tests {
         with_rustup(&mut f);
         let real_cargo = crate::exec::local::find_on_path("cargo").expect("cargo on PATH");
         let reg_name = "index.crates.io-1949cf8c6b5b557f";
-        // The crate and its index entry are the test's own: a release test has no Cargo
-        // home of the host.
-        let made = f.dir.path().join("made");
-        fs::create_dir_all(made.join("itoa-1.0.19/src")).unwrap();
+        // A crate and its index entry of the test's own: a step of the tester has no
+        // registry cache of its host.
+        let own = f.dir.path().join("itoa-1.0.19");
+        fs::create_dir_all(own.join("src")).unwrap();
+        fs::write(own.join("src/lib.rs"), "").unwrap();
         fs::write(
-            made.join("itoa-1.0.19/Cargo.toml"),
+            own.join("Cargo.toml"),
             "[package]\nname = \"itoa\"\nversion = \"1.0.19\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        fs::write(made.join("itoa-1.0.19/src/lib.rs"), "").unwrap();
         let good_copy = f.dir.path().join("good-itoa.crate");
         let packed = Command::new("tar")
             .arg("-czf")
             .arg(&good_copy)
             .arg("-C")
-            .arg(&made)
-            .arg("itoa-1.0.19")
-            .output()
-            .unwrap();
-        assert!(
-            packed.status.success(),
-            "{}",
-            String::from_utf8_lossy(&packed.stderr)
-        );
+            .args([f.dir.path(), Path::new("itoa-1.0.19")])
+            .status();
+        assert!(packed.unwrap().success());
         let good_bytes = fs::read(&good_copy).unwrap();
-        // Cargo's index cache: its version 3, the index's version 2 in four bytes, what the
-        // server said of the file, then each version and its line, all ended by a zero.
-        let line = serde_json::json!({"name":"itoa","vers":"1.0.19","deps":[],
-            "cksum":sum(&good_bytes),"features":{},"yanked":false});
-        let mut index = vec![3u8, 2, 0, 0, 0];
-        for part in ["etag: \"made\"", "1.0.19", &line.to_string()] {
-            index.extend(part.bytes());
-            index.push(0);
-        }
 
         // Seed the fetch Cargo home with the index cache, unpacked src (so real `cargo
         // fetch` exits 0 even with a damaged `.crate`), and a damaged `.crate`.
@@ -3455,6 +3440,12 @@ mod tests {
         let dst_index_dir = fetch_cargo.join("registry/index").join(reg_name);
         let dst_index = dst_index_dir.join(".cache/it/oa/itoa");
         fs::create_dir_all(dst_index.parent().unwrap()).unwrap();
+        // Cargo's index cache: its version 3, the index's version 2, then text that ends
+        // with NUL: the server's tag, and each release with its entry.
+        let entry = serde_json::json!({"name":"itoa","vers":"1.0.19","deps":[],
+            "cksum":sum(&good_bytes),"features":{},"yanked":false});
+        let mut index = b"\x03\x02\0\0\0".to_vec();
+        index.extend(format!("etag: \"own\"\01.0.19\0{entry}\0").bytes());
         fs::write(&dst_index, index).unwrap();
         fs::write(
             dst_index_dir.join("config.json"),

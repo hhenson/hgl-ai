@@ -10,6 +10,7 @@ identity = "coordinator"
 [[access]]
 target = { kind = "subjects", subject = "note.>" }
 access = "w"
+# Also `report` (note.report.v3), its refusal of an ask for a helper (hgl-ai#4336).
 
 # Page 3, "Who may ask what". The operator has `override step TASK assign`.
 [[request]]
@@ -17,3 +18,8 @@ name = "req.coordinator.again"
 senders = ["bridge"]
 roles = ["controller"]
 note = "one more turn for a worker, once for each escalation (hgl-ai#3654)"
+
+[[request]]
+name = "req.coordinator.review"
+senders = ["release"]
+note = "the review of a head that landed without one, for the issue that the release unit filed (hgl-ai#4637); the reply's value is review-answer.v1"

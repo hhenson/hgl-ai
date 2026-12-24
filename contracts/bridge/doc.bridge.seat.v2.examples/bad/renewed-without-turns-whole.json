@@ -1,0 +1,43 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "repo": "demo",
+  "issue": 12,
+  "bindings": [
+    {
+      "number": 2,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[impl-demo#12]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0101-7c1e",
+      "step": "dec-0007-7c1e",
+      "request": "req-0008-7c1e",
+      "void": true
+    }
+  ],
+  "voided": [
+    1,
+    3
+  ],
+  "asks": [],
+  "turns": [],
+  "renewed": [
+    {
+      "request": "ov-20261224-101",
+      "revision": 118,
+      "lost": [
+        "bindings[0]",
+        "bindings[2]",
+        "turns[0]"
+      ]
+    }
+  ]
+}

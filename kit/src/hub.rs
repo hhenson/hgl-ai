@@ -1068,6 +1068,15 @@ pub trait Hub: Send + Sync {
     /// is `contracts/common/reply.v1`.
     async fn answer(&self, request: &Message, body: Value) -> Result<()>;
 
+    /// [`Self::answer`] only where the reply subject holds no reply yet, decided at the hub
+    /// in the one step that stores it: a refusal that came late, from a delivery held
+    /// while the request was asked again, must not replace the answer of the later record.
+    /// `false`: a reply is there, and it is kept. A hub with no such step answers as
+    /// [`Self::answer`] does.
+    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
+        self.answer(request, body).await.map(|()| true)
+    }
+
     /// Consume the events and notes that match `filters` (`evt.builder.>`, `note.w1`),
     /// from the start of their streams, under the durable name `durable`: what was
     /// acknowledged is not given again to that name.

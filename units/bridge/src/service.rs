@@ -103,13 +103,9 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     Ok(if msg.body["void"] == true {
         list("voided").contains(&msg.body["number"])
     } else {
-        // As the bind itself decides a step done (`bindings::bind`).
-        list("bindings").iter().any(|b| {
-            b["step"] == msg.body["step"]
-                && ["number", "host", "account", "model"]
-                    .iter()
-                    .all(|key| b[*key] == msg.body[*key])
-        })
+        list("bindings")
+            .iter()
+            .any(|b| b["step"] == msg.body["step"] && bindings::asked(b, &msg.body))
     })
 }
 
@@ -628,7 +624,7 @@ mod tests {
             "step":"dec-1","request":"r"});
         let doc = json!({"seat":worker,"repo":"demo","issue":12,"bindings":[binding]});
         bus.hub
-            .doc_create("doc.bridge.seat.worker.impl.demo.12", doc)
+            .doc_create("doc.bridge.seat.worker.impl.demo.12", doc.clone())
             .await
             .unwrap();
         let ask = |body: Value| {
@@ -647,6 +643,23 @@ mod tests {
             let mut body = same.clone();
             body[key] = json!(other);
             assert!(!bind_written(&bus, &ask(body)).await.unwrap(), "{key}");
+        }
+        // The life counts as where the bind is decided: none is asked of any.
+        let mut later = doc.clone();
+        later["seat"]["issue"] = json!(13);
+        later["issue"] = json!(13);
+        later["bindings"][0]["life"] = json!(118204);
+        bus.hub
+            .doc_create("doc.bridge.seat.worker.impl.demo.13", later)
+            .await
+            .unwrap();
+        for (issue, life, done) in [(12, 118204, false), (13, 118204, true), (13, 118205, false)] {
+            let mut body = same.clone();
+            body["worker"]["issue"] = json!(issue);
+            assert!(bind_written(&bus, &ask(body.clone())).await.unwrap());
+            body["life"] = json!(life);
+            let written = bind_written(&bus, &ask(body)).await.unwrap();
+            assert_eq!(written, done, "{issue} {life}");
         }
     }
 

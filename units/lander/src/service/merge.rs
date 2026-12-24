@@ -218,10 +218,6 @@ impl Lander {
             Ok(allowed) => allowed,
             Err(e) => return self.barred(req, ov, e).await,
         };
-        ensure!(
-            file["github"]["gate"][repo].is_object(),
-            "no landing settings for this repository"
-        );
         let named = follow::Named {
             pr: ov.item.pr.context("missing pull request")?,
             event: ov.item.id.as_deref().context("missing merge event")?,
@@ -270,14 +266,10 @@ impl Lander {
         // It goes, unless this repeat settles nothing either.
         let earlier = ov.item.repo.as_deref().and_then(|repo| held.remove(repo));
         let s = self.settings.current();
-        let (file, repo) = match permitted(&s, req, ov) {
+        let (_, repo) = match permitted(&s, req, ov) {
             Ok(allowed) => allowed,
             Err(e) => return self.barred(req, ov, e).await,
         };
-        ensure!(
-            file["github"]["gate"].get(repo).is_some(),
-            "no landing settings for this repository"
-        );
         let named = Named {
             repo,
             pr: ov.item.pr.context("missing pull request")?,
@@ -497,12 +489,13 @@ impl Lander {
         ensure!(!journal.outstanding(), "an earlier landing is not settled");
         slot.fenced = false;
         let journal = slot.journal.as_mut().context("no journal")?;
-        let mark = remotes.advance_mark().await?;
-        let answered = (plan.receiver.as_str(), plan.visit.as_str());
+        // Asked last before the mark moves, and again before `main` does.
         let allowed = || {
             let s = self.settings.current();
             permitted(&s, named.request, named.over).map(drop)
         };
+        let mark = remotes.advance_mark_if(&allowed).await?;
+        let answered = (plan.receiver.as_str(), plan.visit.as_str());
         let (ask, staged, over) = (plan.ask, plan.staged, plan.over);
         let sent = journal
             .dispatch_over(remotes, ask, staged, mark, answered, over, &allowed)

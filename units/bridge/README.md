@@ -199,7 +199,7 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 No host file can set `played`, which answers a test's readings of a login in place
 of that program, `played_tree`, which answers for `hgl-ai tree`, or `tree`, a test's contracts directory in place of the built-in ones.
 `[bridge.tuning]` sets these figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10), `state_beats` (20),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1, at most 300, the hub's acknowledgement wait), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
@@ -210,6 +210,10 @@ read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
+A worker or a topic that is bound here states what it does now at once when that
+changes, and again after `state_beats` beats without a change (hgl-ai#4679). No reader
+takes the repeat for a lease: a binding is in force by `doc.bridge.seat.<seat>`. A
+control seat states its own at each beat.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -466,6 +470,11 @@ here that came for the old life are dropped. The write takes away `cleared`,
 (`bindings::life`): the first session is given no note, handoff or debt from
 before it, and a push pays none. Old copies of a session are still released, each
 by its host. Each life has a clearing event of its own.
+
+A bind's `life` (#4465) is the task's, not the worker's: the place in EVT at which
+its issue was opened again. It stays in the binding, and each turn under that binding
+gives it to roles, so that tree makes the task's place again. Absent: the first life.
+The same step with another `life` is refused.
 
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role

@@ -40,6 +40,10 @@ names its copy in `[release] list`. The service compares that file with the list
 in, comments left out, at each `health`: the check `list` fails if they differ or the file
 cannot be read, and warns if none is named. Program and list have to be of one commit.
 
+A repository that is new to `release` has no earlier release, so no range of landings: at its
+first release the step `reviews` holds and nothing of its history is looked at. Whoever adds
+the row answers for that history.
+
 There are no `platform` and `package` rows. GitHub's workflows build what is published until
 v3 has replaced v2 (hgl-ai#4358), and the builder packs each unit that a row names into this
 unit's artifact.
@@ -54,7 +58,7 @@ has one run at a time.
 
 | Step | What is done |
 | --- | --- |
-| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the last landing with its tree. Nothing new: no run |
+| New | The landings after the last tag on GitHub, by first parent. A tag on a commit that only GitHub has, as v2 made them, stands for the landing with its tree: the one that is a parent of that commit, or the only one. If several have the tree, no run starts. Nothing new: no run |
 | Version | The next number after every tag there and on the forge, every abandoned one, and the one on `main`. One that is on `main` and not released is the one to release |
 | Cut, `next = "tag"` | `main` as it is |
 | Cut, `version-landing` | The first landing at which each version file has the number and the note is there |
@@ -78,40 +82,57 @@ Once the needs are there, all three are looked at together, at each event and ev
 | Step | Holds when |
 | --- | --- |
 | `proof` | On each platform of `gate.REPO` and each that the list adds, a release build of the cut and its whole tests passed. The unit asks for the build; the tester runs the tests by itself. Where the list names a commit status in its place, the cut has it with `success`, set by a login of `status_by` |
-| `reviews` | Each landing since the last release landed on its review, or the newest receipt for the head that landed is clean, or a later landing mended what that receipt found. A first release has no such range |
+| `reviews` | Each landing since the last release came in by the rules, or by an override of neither `receipt` nor `findings`. Any other has an issue that asks for its review, and the newest receipt for that issue and the head that landed is clean, or a later landing mended what it found. A first release has no such range |
 | `blockers` | No issue of the repository is open with the label `release-blocker`, nor one with the label `bug` whose title starts with `P1` or `[P1]` |
 
 - **What is built** is the unit `repository`, for hgl-ai too: its units come with hgl-ai#4358.
 - **A pass counts only whole.** One with a step that changed paths chose or left out, that was
   not run, or that was not made from the commit alone is a failure here (hgl-ai#4295). A step
   that its recipe keeps from every release is not missing. Work that was replaced proves
-  nothing: the row goes on with the later build or run, or asks for a new build.
+  nothing: the row goes on with the other build of the same request or the other run of the
+  build, by what the records name (`replaced`, `replaces`, `reused`, `retry_of`) and by the
+  times in their ids only where that leaves two level, or asks for a new build.
 - **What is missing gets one issue** in that repository, by the key
   `CAUSE:REPO:START:N`, with at most `max_issues` open: a proof that failed, a commit status
   that failed or is missing after `status_wait`, a landing without a review. Where an open P1
-  bug names the commit status in its title, that is the issue. A build or a run that was *not
-  run* gets none, but its command in `status`.
-- **The same cut goes on** when what was missing is there, when a blocker loses its label, or
-  when an issue is closed with no change. Closing one sets no check aside: a failed build is
-  made again, and a commit status that is still missing after `status_wait` gets another issue.
-- **A landing without a review has one issue** in a run, also once that is closed. A clean
-  receipt for its head passes it. So does a receipt with findings and then a landing with that
+  bug names the commit status in its title, that is the issue, also when it comes later and
+  none was filed yet. A build or a run that was *not run* gets none, but its command in
+  `status`. Once what an issue asks for is there, the unit says so on it, once, and closes
+  nothing: the forge adaptor closes none for it. The run does not wait for that comment.
+- **The same cut goes on** when what was missing is there, when an issue is no blocker any
+  more though it is open (its label is off, or its title is no P1 now), when a blocker is
+  closed and nothing has landed since the cut, or when an issue of the unit's own is closed
+  with no change. Closing one of those sets no check aside: a failed build is made again, and
+  a commit status that is still missing after `status_wait` gets another issue, unless the
+  first is opened again before.
+- **A landing without a review has one issue,** also once that is closed and in a later run. A
+  clean receipt for its head, with that issue as its task, passes it; one for any other task
+  does not, whenever it came. So does such a receipt with findings and then a landing with that
   issue as its task, which is reviewed as any other. The head is the lander's, or without its
-  word, as of a landing from before the unit kept its rows, the merge's second parent. A
-  landing with no pull request, or with neither, can have no receipt: its issue and `status`
-  say that only `override publish` passes it.
+  word, as of a landing from before the unit kept its rows, the merge's second parent; the
+  lander has `landed_wait` from the cut on to say it before an issue is filed. A landing with no
+  pull request, or with neither, can have no receipt: its issue and `status` say that only
+  `override publish` passes it.
 - **A new cut** comes when a landing after the cut closed the issue, which is the landing's
   task. It is at that landing, or with a version file at the first one from there that has the
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
   If it is not known what a landing closed, because another than the lander merged it or the
   lander has not said within `landed_wait`, it counts as the change.
+- **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once: its
+  fix may have landed as the task of another issue, and nothing records that. So does one that
+  was still open, or open again, once the landing that closed it was on `main`. One that is
+  gone from the forge's answer with no event that says why within `landed_wait` counts as
+  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the
+  label off (of a P1 bug: `bug`, or the P1 in its title), and close the issue once `status`
+  names it no more. If the unit sees both at once, it counts as closed.
 - **What cannot be read is not "none".** A label that the repository does not have holds the
   run, and `status` names it.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
-own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as
-and the newest receipt of each head; and `doc.release.waits.REPO`, the causes of the run with
-their issues. The start of a run takes away the rows of what is out.
+own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
+the newest receipt of each head for each task, and the issue that asks for its review, from
+before it is filed; and `doc.release.waits.REPO`, the causes of the run with their issues. The
+start of a run takes away the rows of what is out.
 
 ### Settings
 
@@ -139,7 +160,7 @@ says why, with every value in force.
 | `gate.REPO` | none | The platforms of its gate, such as `["linux-x86_64"]`, as the landing settings have them; those are the lander's alone to read. Without it nothing is proven, and `status` says so |
 | `status_by` | none | The forge logins whose commit status is a proof |
 | `status_wait` | `3h` | How long a commit status may be missing |
-| `landed_wait` | `15m` | How long the lander has to say what a landing was |
+| `landed_wait` | `15m` | How long the lander has to say what a landing was, and the forge why a blocker is gone |
 | `max_issues` | 10 | Issues of one run for what is missing, open at once, at most 1000 |
 | `keep_receipts` | `30d` | A receipt whose pull request has not landed |
 
@@ -239,7 +260,7 @@ step, as `[release.prepare]` is; the check `public` shows what is in force.
 | `min_life`, `clock_skew` | `1m`, `5m` | A new token is taken with at least `min_life` left, and at most an hour and `clock_skew`, which is what the two clocks may differ. Each at most `30m` |
 | `poll_every`, `run_wait` | `10s`, `15m` | Looking at a workflow, and for how long the proof waits |
 | `page_size`, `max_pages` | 100, 100 | Of a list; one that is longer is an error |
-| `max_bytes` | 16777216 | One answer, and all pages of a list |
+| `max_bytes` | 16777216 | One answer, and all pages of a list; of the releases, each page |
 | `max_message` | 300 | Characters of GitHub's words in an error or a proof |
 | `max_tag_depth` | 8 | Objects looked at under a ref to find its commit, since a tag can be of a tag; at most 100 |
 

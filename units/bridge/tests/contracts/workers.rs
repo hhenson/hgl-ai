@@ -1422,9 +1422,13 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     w.check();
 }
 
+/// The place in EVT at which the task's issue was opened again.
+const LIFE: u64 = 118204;
+
 /// The bind that starts the worker's next life.
 fn again(mut body: Value) -> Value {
     body["again"] = json!(true);
+    body["life"] = json!(LIFE);
     body
 }
 
@@ -1481,6 +1485,9 @@ async fn opened_again(restart: bool) {
     let request = &runs[2];
     assert_eq!(request["binding"]["number"], 2);
     assert_eq!(request["binding"]["level"], "task-only");
+    // Tree makes the task's place again only for its new life.
+    assert_eq!(request["life"], LIFE);
+    assert!(runs[..2].iter().all(|r| r.get("life").is_none()));
     assert!(request["thread"].is_object());
     assert!(request["binding"].get("session").is_none());
     for key in ["handoff", "history", "owed"] {
@@ -1494,6 +1501,9 @@ async fn opened_again(restart: bool) {
         .live_and_clear(again(here("impl", 2)), "closed-again")
         .await;
     assert_eq!(doc["bindings"][1]["released"], true);
+    assert_eq!(doc["bindings"][1]["life"], LIFE);
+    // The closing turn takes the place too.
+    assert_eq!(w.roles.runs().last().unwrap()["life"], LIFE);
     let numbers = |state: &str| -> Vec<_> {
         let of = |s: Value| s["binding"]["number"].clone();
         w.seats(state).into_iter().map(of).collect()
@@ -3023,6 +3033,49 @@ async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     assert_eq!(w.roles.runs().len(), 1);
     running.stop().await.unwrap();
     second.stop().await.unwrap();
+    w.check();
+}
+
+/// Each statement costs every reader of it (hgl-ai#4679).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_worker_states_a_change_at_once_and_repeats_it_only_after_its_beats() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let said = |w: &W, state: &str| {
+        let mut seats = w.seats(state);
+        seats.retain(|b| b["seat"] == json!(worker("impl")));
+        seats.len()
+    };
+    w.beats(15).await;
+    assert_eq!(said(&w, "idle"), 1);
+    w.beats(10).await;
+    assert_eq!(said(&w, "idle"), 2);
+    // A hold is stated with no beat, and its own beats count from there.
+    let held = |hub: &MemoryHub| {
+        messages(hub, "evt.bridge.seat")
+            .iter()
+            .any(|e| e.body["state"] == "held" && e.body["seat"] == json!(worker("impl")))
+    };
+    let mut rules = worker_rules();
+    rules["dispatch_hold"] = json!({"holds":[{"id":7,"by":"operator","reason":"maintenance",
+        "at":"20261219T120000Z","host":PLAYED_HOST}]});
+    w.h.change(rules).await;
+    w.h.p.hub.until(held).await;
+    w.beats(15).await;
+    assert_eq!((said(&w, "idle"), said(&w, "held")), (2, 1));
+    w.beats(10).await;
+    assert_eq!((said(&w, "idle"), said(&w, "held")), (2, 2));
+    running.stop().await.unwrap();
+    // The host's file can set another number.
+    let mut opts = w.h.opts.clone();
+    opts.tuning.state_beats = 3;
+    let running = w.start_as(opts).await;
+    w.beats(10).await;
+    let again = said(&w, "held") - 2;
+    assert!((3..=4).contains(&again), "{again}");
+    running.stop().await.unwrap();
     w.check();
 }
 

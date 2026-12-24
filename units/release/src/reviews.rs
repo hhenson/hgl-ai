@@ -1,6 +1,7 @@
 //! Which landings are reviewed (hgl-ai#4352): one row for each pull request of a released
-//! repository, `doc.release.landing.<repo>.<pr>`, from the lander's events and the
-//! reviewers' receipts. The hub keeps events for 14 days, and a release can be older, so
+//! repository, `doc.release.landing.<repo>.<pr>`, from the lander's events, the reviewers'
+//! receipts, and the issue that this unit files for a landing without a review. A landing with
+//! no pull request has a row by its commit, for that issue alone. The hub keeps events for 14 days, and a release can be older, so
 //! the rows are written as the events come. No other unit reads them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,7 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{run::Change, sources::Landing};
+use crate::{run::Change, sources::Landing, waits};
 
 const PREFIX: &str = "doc.release.landing.";
 
@@ -23,9 +24,32 @@ const PREFIX: &str = "doc.release.landing.";
 struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landed: Option<Landed>,
-    /// The newest receipt of each head.
+    /// The newest receipt of each head for each task, by [`of_task`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     receipts: BTreeMap<String, Receipt>,
+    /// The landing has no second issue, whatever becomes of this one and of the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<Asked>,
+    /// The issue is being filed, and no number of it is known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filing: Option<Filing>,
+}
+
+/// The issue of a landing as it was first asked of the forge adaptor. Its reply can be lost
+/// and the run withdrawn: another run then has to make the same write, not a second issue.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Filing {
+    pub commit: String,
+    pub issue: waits::Asked,
+    /// When the run that asked first had started.
+    pub first: String,
+}
+
+/// The issue of this unit that asks for the review of a landing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Asked {
+    commit: String,
+    issue: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -37,7 +61,7 @@ struct Landed {
     head: String,
     /// The task, which is the one issue that a landing by the lander closes.
     issue: Option<u64>,
-    /// It landed on its review.
+    /// It landed on its review, or by rules that ask for none.
     reviewed: bool,
     /// The lander merged it. Of another's merge it is not known what it closed.
     ours: bool,
@@ -51,8 +75,9 @@ struct Receipt {
     at: String,
 }
 
-/// The review of a landing: the one that it landed on, or else the newest receipt for the
-/// head that landed.
+/// The review of a landing: the one that it landed on, or else the newest receipt for its head
+/// and for the issue that asks for it. That issue is filed after the landing, so no receipt
+/// from before counts (the ruling of 24 December on hgl-ai#4524).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Review {
     Clean,
@@ -64,7 +89,27 @@ pub enum Review {
     Never,
 }
 
+/// What the row of a landing says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reviewed {
+    pub review: Review,
+    /// The issue that asks for it.
+    pub issue: Option<u64>,
+    /// The lander has said what the landing was, or never will: it has no pull request.
+    pub heard: bool,
+}
+
+/// A receipt is for one head and one task.
+fn of_task(head: &str, issue: u64) -> String {
+    format!("{head} {issue}")
+}
+
 impl Row {
+    fn issue(&self, landing: &Landing) -> Option<u64> {
+        let asked = self.asked.as_ref();
+        Some(asked.filter(|a| a.commit == landing.commit)?.issue)
+    }
+
     fn review(&self, landing: &Landing) -> Review {
         let landed = self.landed.as_ref();
         let landed = landed.filter(|l| l.commit == landing.commit);
@@ -77,7 +122,8 @@ impl Row {
         let Some(head) = head else {
             return Review::Never;
         };
-        match self.receipts.get(head) {
+        let receipt = self.issue(landing).map(|issue| of_task(head, issue));
+        match receipt.and_then(|of| self.receipts.get(&of)) {
             None => Review::Missing(head.clone()),
             Some(receipt) if receipt.clean => Review::Clean,
             Some(receipt) => Review::Findings(head.clone(), receipt.seq),
@@ -90,8 +136,16 @@ fn prefix(repo: &str) -> Result<String> {
     Ok(format!("{PREFIX}{repo}."))
 }
 
-fn key(repo: &str, pr: u64) -> Result<String> {
-    Ok(format!("{}{pr}", prefix(repo)?))
+fn key(repo: &str, row: impl std::fmt::Display) -> Result<String> {
+    Ok(format!("{}{row}", prefix(repo)?))
+}
+
+/// The key of the row of a landing.
+fn key_of(repo: &str, pr: Option<u64>, commit: &str) -> Result<String> {
+    match pr {
+        Some(pr) => key(repo, pr),
+        None => key(repo, commit),
+    }
 }
 
 async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
@@ -104,8 +158,7 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
 
 /// Change a row by its revision. Another writer's change is an error, and the event comes
 /// again.
-async fn change(hub: &dyn Hub, repo: &str, pr: u64, with: impl FnOnce(&mut Row)) -> Result<()> {
-    let key = key(repo, pr)?;
+async fn change(hub: &dyn Hub, key: String, with: impl FnOnce(&mut Row)) -> Result<()> {
     let (old, revision) = read(hub, &key).await?.unzip();
     let mut row = old.clone().unwrap_or_default();
     with(&mut row);
@@ -138,22 +191,54 @@ pub async fn landed(hub: &dyn Hub, msg: &Message) -> Result<()> {
         head: head.clone(),
         issue: about.issue,
         reviewed: match mark {
-            "rules" => body["review"].is_object(),
+            // Also where the settings ask for no review of it.
+            "rules" => true,
             "override" => unmet.is_some_and(|unmet| !unmet.iter().any(open)),
             _ => false,
         },
         ours: matches!(mark, "rules" | "override"),
     };
-    change(hub, repo, pr, |row| row.landed = Some(landed)).await
+    change(hub, key(repo, pr)?, |row| row.landed = Some(landed)).await
 }
 
-/// Keep a receipt that a bridge took from a reviewer. Any other says nothing.
+/// Keep what is to be filed for a landing, before it is asked. What an earlier try kept stays:
+/// that one is to be asked.
+pub async fn filing(hub: &dyn Hub, repo: &str, pr: Option<u64>, new: Filing) -> Result<Filing> {
+    let key = key_of(repo, pr, &new.commit)?;
+    let kept = read(hub, &key).await?.and_then(|(row, _)| row.filing);
+    if let Some(kept) = kept.filter(|kept| kept.commit == new.commit) {
+        return Ok(kept);
+    }
+    change(hub, key, |row| row.filing = Some(new.clone())).await?;
+    Ok(new)
+}
+
+/// Keep the issue that asks for the review of a landing.
+pub async fn asked(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: Option<u64>,
+    commit: &str,
+    issue: u64,
+) -> Result<()> {
+    let commit = commit.to_owned();
+    let key = key_of(repo, pr, &commit)?;
+    change(hub, key, |row| {
+        (row.asked, row.filing) = (Some(Asked { commit, issue }), None);
+    })
+    .await
+}
+
+/// Keep a receipt that a bridge took from a reviewer, for a task. Any other says nothing.
 pub async fn receipt(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let (env, body) = (&msg.env, &msg.body);
     let Some(about) = &env.about else {
         return Ok(());
     };
     let (Some(repo), Some(pr), Some(head)) = (&about.repo, about.pr, &about.head) else {
+        return Ok(());
+    };
+    let Some(issue) = about.issue else {
         return Ok(());
     };
     let by_bridge = env.sender.strip_prefix("bridge.").is_some_and(is_host);
@@ -173,10 +258,10 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message) -> Result<()> {
         clean: body["verdict"] == "clean",
         at: utc_stamp(env.time),
     };
-    change(hub, repo, pr, |row| {
-        let old = row.receipts.get(head);
-        if old.is_none_or(|old| old.seq < new.seq) {
-            row.receipts.insert(head.clone(), new);
+    change(hub, key(repo, pr)?, |row| {
+        let of = of_task(head, issue);
+        if row.receipts.get(&of).is_none_or(|old| old.seq < new.seq) {
+            row.receipts.insert(of, new);
         }
     })
     .await
@@ -188,12 +273,18 @@ pub async fn review(
     repo: &str,
     pr: Option<u64>,
     landing: &Landing,
-) -> Result<Review> {
-    let Some(pr) = pr else {
-        return Ok(Review::Never);
-    };
-    let row = read(hub, &key(repo, pr)?).await?;
-    Ok(row.map(|(row, _)| row).unwrap_or_default().review(landing))
+) -> Result<Reviewed> {
+    let row = read(hub, &key_of(repo, pr, &landing.commit)?).await?;
+    let row = row.map(|(row, _)| row).unwrap_or_default();
+    let landed = row.landed.as_ref();
+    Ok(Reviewed {
+        review: match pr {
+            Some(_) => row.review(landing),
+            None => Review::Never,
+        },
+        issue: row.issue(landing),
+        heard: pr.is_none() || landed.is_some_and(|l| l.commit == landing.commit),
+    })
 }
 
 /// Whether one of the landings mended what a review found: by the lander's word it closed
@@ -257,8 +348,11 @@ pub async fn prune(hub: &dyn Hub, repo: &str, out: &BTreeSet<&str>, before: Time
             continue;
         };
         let old = |r: &Receipt| parse_stamp(&r.at).is_none_or(|at| at < before);
-        let gone = match &row.landed {
-            Some(landed) => out.contains(landed.commit.as_str()),
+        let landed = row.landed.as_ref().map(|landed| &landed.commit);
+        let asked = row.asked.as_ref().map(|asked| &asked.commit);
+        let filing = row.filing.as_ref().map(|filing| &filing.commit);
+        let gone = match landed.or(asked).or(filing) {
+            Some(commit) => out.contains(commit.as_str()),
             None => row.receipts.values().all(old),
         };
         if gone {
