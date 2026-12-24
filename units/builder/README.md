@@ -497,10 +497,11 @@ recipe activation and `override recipe` on a per-host installation.
 
 - `override end ID` ends a pending build as not run. That is also one that no job runs
   any more, since its last write failed or a start could not settle it.
-- A build of a builder that will not come back is ended by any other. That is a builder
-  that is retired (`builder retire --host HOST`) or, with one hub identity for each
-  builder, one that is no longer in the host file, once its sign of life is too old.
-  `again` then places the build anew. So it does a build that such a builder had not run.
+- Any other builder ends a build of one that will not come back: one that is retired
+  (`builder retire --host HOST`) or, with one hub identity for each builder, one that is
+  no longer in the host file. Its sign of life must be too old. For a removed one name
+  the builder that is to act: `override end ID --host HOST`. `again` then places the
+  build anew, as it does one that such a builder had ended as not run.
 - A landed artifact that no builder has taken yet, such as a release that waits for its
   packages, has no build record. `build list` and `build status` show it all the same,
   and `override end` ends it. `again` places it anew.

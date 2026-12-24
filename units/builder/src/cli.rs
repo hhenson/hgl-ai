@@ -294,7 +294,8 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
 }
 /// `build override` alone. `skip` and `unskip` are the kit's.
 const WAYS: &str = "\
-end BUILD                              end it as not run
+end BUILD [--host HOST]                end it as not run; HOST: a builder that acts for
+                                       one that is no longer in the host file
 fresh BUILD                            build it again and replace its result
 without BUILD STEP                     build a landed artifact again without one step
 recipe UNIT [--repo REPO] [--host HOST]  take the unit's recipe from main now
@@ -302,12 +303,19 @@ tree-remove PLACE                      save what is not on the forge and remove 
 skip MESSAGE                           set aside a message that the builder cannot get past
 unskip MESSAGE                         give it to the builder again
 Each takes --reason TEXT [--thread ID] [--id ID].";
-/// The body of an override, and the id of its request if it is asked again.
-fn override_body(args: &[String]) -> Result<(Value, Option<String>)> {
+/// What the operator says of the request of an override, beside its body.
+#[derive(Debug, Default, PartialEq)]
+struct Asked {
+    /// The id of the request that is asked again.
+    id: Option<String>,
+    /// The builder that is to act for the build's own.
+    host: Option<String>,
+}
+fn override_body(args: &[String]) -> Result<(Value, Asked)> {
     let [way, id, rest @ ..] = args else {
         bail!("override WAY ITEM --reason REASON\n{WAYS}")
     };
-    let mut request = None;
+    let mut asked = Asked::default();
     let mut b = json!({"way":way,"item":{"id":id}});
     if way == "tree-remove" {
         b["item"]["host"] = id.split_once('=').context("expected place key")?.0.into();
@@ -324,11 +332,15 @@ fn override_body(args: &[String]) -> Result<(Value, Option<String>)> {
         match flag.as_str() {
             "--host" if way == "recipe" => b["item"]["host"] = value.clone().into(),
             "--repo" if way == "recipe" => b["item"]["repo"] = value.clone().into(),
+            "--host" if way == "end" => {
+                ensure!(hgl_ai_kit::hub::is_host(value), "invalid override host");
+                asked.host = Some(value.clone());
+            }
             "--reason" => b["reason"] = value.clone().into(),
             "--thread" => b["thread"] = value.clone().into(),
             "--id" => {
                 ensure!(hgl_ai_kit::hub::is_id(value), "--id is not a request id");
-                request = Some(value.clone());
+                asked.id = Some(value.clone());
             }
             "--value" => b["value"] = value.clone().into(),
             _ => bail!("unexpected option {flag}"),
@@ -339,7 +351,7 @@ fn override_body(args: &[String]) -> Result<(Value, Option<String>)> {
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
-    Ok((b, request))
+    Ok((b, asked))
 }
 /// Whether the operator retired the builder of `host`. It takes no request any more.
 async fn is_retired(h: &dyn Hub, host: &str) -> Result<bool> {
@@ -404,7 +416,7 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
     Ok(Some(host))
 }
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
-    let mut request_id = None;
+    let mut asked = Asked::default();
     let (cmd, request) = if cmd == "recipe" {
         const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
         let [activate, unit, rest @ ..] = args else {
@@ -422,12 +434,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
         }
         ("override", Some(body))
     } else if cmd == "override" && !args.is_empty() {
-        let (body, id) = override_body(args)?;
-        request_id = id;
+        let (body, of) = override_body(args)?;
+        asked = of;
         ("override", Some(body))
     } else if cmd == "override" && request.is_none() {
-        let ways: Vec<_> = WAYS.lines().filter_map(|l| l.split(' ').next()).collect();
-        let ways: Vec<_> = ways.into_iter().filter(|w| *w != "Each").collect();
+        let names = WAYS.lines().filter_map(|l| l.split(' ').next());
+        let ways: Vec<_> = names.filter(|w| !matches!(*w, "" | "Each")).collect();
         return Ok(Done::new(json!(ways), WAYS));
     } else {
         (cmd, request)
@@ -562,7 +574,10 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             {
                 draft = draft.host(host);
             }
-            if let Some(id) = request_id {
+            if let Some(host) = asked.host {
+                draft = draft.host(host);
+            }
+            if let Some(id) = asked.id {
                 draft = draft.id(id);
             }
             let reply = match h
@@ -783,6 +798,11 @@ mod tests {
             ("override", vec!["end", copy, "--reason", "stop"], "host-b"),
             (
                 "override",
+                vec!["end", copy, "--host", "host-a", "--reason", "removed"],
+                "host-a",
+            ),
+            (
+                "override",
                 vec!["fresh", copy, "--reason", "rerun"],
                 "host-a",
             ),
@@ -879,8 +899,12 @@ mod tests {
             "--thread",
             "c-1",
         ];
-        let (b, id) = parse(&[&again[..], &["--id", "o-1"]].concat()).unwrap();
-        assert_eq!((&b["thread"], id.as_deref()), (&json!("c-1"), Some("o-1")));
+        let more = ["--id", "o-1", "--host", "host-b"];
+        let (b, asked) = parse(&[&again[..], &more].concat()).unwrap();
+        assert_eq!(b["thread"], "c-1");
+        assert_eq!(b["item"], json!({"id":"20261218-160000-7a6b5c"}));
+        let (id, host) = (Some("o-1".into()), Some("host-b".into()));
+        assert_eq!(asked, Asked { id, host });
         assert!(b["id"].is_null());
         assert!(parse(&[&again[..], &["--id", "o 1"]].concat()).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c", "--repo", "hgl_std"]).is_err());
