@@ -154,7 +154,7 @@ fn privileged(call: Call) -> Result<u8> {
     let place = Place {
         base: program.parent().context("no directory")?.into(),
         root: "/".into(),
-        boot: "/Library/LaunchDaemons".into(),
+        boot: Path::new("/Library").join("LaunchDaemons"),
         owner: 0,
     };
     place.trusted(&program, false)?;

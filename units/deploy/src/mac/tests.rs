@@ -805,7 +805,7 @@ fn a_pair_that_is_not_settled_is_not_rolled() {
     f.sys.reboot();
     let before = f.sys.disabled.replace(format!("\t\"{B}\" => disabled\n"));
     refused("is disabled in launchd");
-    f.sys.disabled.replace(before);
+    *f.sys.disabled.borrow_mut() = before;
     fs::write(f.boot(), f.plist(B)).unwrap();
     refused("does not hold the definition");
     fs::write(f.boot(), f.plist(A)).unwrap();

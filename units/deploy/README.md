@@ -517,7 +517,7 @@ others, also on each parent directory:
 | `DIR/service-user` | 0644 | `ROLE UID`: not root, and not in `admin` or `wheel` |
 | `DIR/a.plist`, `DIR/b.plist` | 0644 | the definitions of the two slots |
 | `DIR/manager_seconds` | 0644 | optional, as for a user pair |
-| `/Library/LaunchDaemons/LABEL-A.pair.plist` | 0644 | at first a copy of `DIR/a.plist` |
+| `LABEL-A.pair.plist` in `LaunchDaemons` of `/Library` | 0644 | at first a copy of `DIR/a.plist` |
 
 Each definition has its
 own `Label`, `UserName` the role, `ProgramArguments` that begin with `binary`, `RunAtLoad`
