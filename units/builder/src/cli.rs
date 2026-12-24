@@ -148,7 +148,12 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) -> Result<Done> {
+pub(crate) async fn administer(
+    h: Arc<dyn Hub>,
+    cfg: Settings,
+    cmd: &str,
+    args: &[String],
+) -> Result<Done> {
     if cmd == "shell" {
         let id = args.first().context("shell BUILD")?;
         check_build_id(id)?;

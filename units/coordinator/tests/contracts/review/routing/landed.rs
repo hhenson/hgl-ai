@@ -9,12 +9,12 @@ use crate::{
 use hgl_ai_kit::{State, hub::memory::Stored};
 use sha2::{Digest, Sha256};
 
-const U: u64 = 73;
+pub(super) const U: u64 = 73;
 const CLOSED_AT: &str = "2026-12-20T09:00:00Z";
 
 /// demo#40 of the task demo#12 has landed at HEAD, and U is open. A family of
 /// gpt wrote the change.
-async fn setup_landed() -> (Player, UnitToml, Ctx) {
+pub(super) async fn setup_landed() -> (Player, UnitToml, Ctx) {
     setup_with(14, Vec::new()).await
 }
 
@@ -86,7 +86,7 @@ fn turn_between(id: &str, start: &str, end: &str) -> Message {
 }
 
 /// Take a model from those that the rules offer for a review.
-async fn withdraw(p: &Player, model: &str) {
+pub(super) async fn withdraw(p: &Player, model: &str) {
     revise(p, "rules", "doc.rules.rules", |r| {
         let models = r["mix"][0]["models"].as_array_mut().unwrap();
         models.retain(|m| m["model"] != model);
@@ -108,7 +108,7 @@ async fn unanswered<T>(p: &Player, work: impl Future<Output = T>) -> (T, Message
 }
 
 /// The forge's word on U.
-fn issue(p: &Player, kind: &str) -> Message {
+pub(super) fn issue(p: &Player, kind: &str) -> Message {
     issue_of(p, U, kind)
 }
 
@@ -124,7 +124,7 @@ fn issue_of(p: &Player, number: u64, kind: &str) -> Message {
     m
 }
 
-fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
+pub(super) fn wanted(id: &str, edit: impl FnOnce(&mut Value)) -> Message {
     let mut e = json!({
         "env":{"id":id,"kind":"req.coordinator.review","v":1,"time":"20261224T130000Z",
             "sender":"release","until":"20261224T130100Z",
@@ -140,7 +140,7 @@ async fn reply(ctx: &Ctx, m: &Message) -> Reply {
 }
 
 /// The decision that asks for the review.
-async fn accepted(ctx: &Ctx, id: &str) -> String {
+pub(super) async fn accepted(ctx: &Ctx, id: &str) -> String {
     of_accepted(&reply(ctx, &wanted(id, |_| ())).await)
 }
 
@@ -185,7 +185,7 @@ fn answers_other(p: &Player, note: &Message) -> Message {
 }
 
 /// A turn of U's reviewer on this note.
-fn turn_of(p: &Player, example: &str, id: &str, note: &Message) -> Message {
+pub(super) fn turn_of(p: &Player, example: &str, id: &str, note: &Message) -> Message {
     reviewer_turn(p, example, id, note, |m| {
         m.env.about.as_mut().unwrap().issue = Some(U);
         m.body["task"]["issue"] = json!(U);
@@ -544,6 +544,42 @@ async fn a_failed_review_waits_until_a_reviewer_can_be_picked_again() {
     play(&ctx, &rules).await;
     assert_eq!(asks(&p).len(), 2);
     assert!(answering.findings().is_empty());
+}
+
+/// The one place that a reviewer could have goes to another task after the seats
+/// were read, or the owner is asked after the questions were.
+#[tokio::test]
+async fn a_landed_change_is_picked_for_by_a_new_reading() {
+    let mut bind = Value::Null;
+    for since in ["nothing", "a place", "a question"] {
+        let (p, unit, mut ctx) = setup_landed().await;
+        let answering = p.answer_requests(&unit).await;
+        accepted(&ctx, "rel-1").await;
+        bridge_wrote(&p, &binds(&p)[0]).await;
+        let ran_out = reviewer_turn(&p, "failed", "quota-1", &asks(&p)[0], |m| {
+            m.env.about.as_mut().unwrap().issue = Some(U);
+            m.body["task"]["issue"] = json!(U);
+            quota::on_quota(m, "codex-b");
+        });
+        play(&ctx, &ran_out).await;
+        assert_eq!(asks(&p).len(), 1);
+        quota::another_reviewer(&p, &ctx).await;
+        let known = binds(&p).len();
+        let end = quota::end_of_another(&p);
+        if since == "a place" {
+            let own = |name: &str, _: &Value| name == "doc.bridge.seat.worker.review.demo.73";
+            ctx = quota::taken_at(&p, &ctx, &bind, own).await;
+        } else if since == "a question" {
+            ctx = quota::asked_at_pick(&p, &ctx, U);
+        }
+        play(&ctx, &end).await;
+        assert_eq!(binds(&p).len(), known + usize::from(since == "nothing"));
+        assert_eq!(asks(&p).len(), 1 + usize::from(since == "nothing"));
+        bind = binds(&p).pop().unwrap().body;
+        let waits = quota::held(&ctx).await;
+        assert_eq!(!waits.is_empty(), since == "a question");
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]

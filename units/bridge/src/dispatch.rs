@@ -678,8 +678,7 @@ impl SeatRt {
         } else if state.stopped {
             "stopped"
         } else if state.invalid {
-            body["held"] =
-                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            body["held"] = json!({"reason":passed::UNREAD,"queued":self.pending.len()});
             "held"
         } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
             self.pending
@@ -830,13 +829,7 @@ impl SeatRt {
             };
             break (key, at, note, found);
         };
-        let mut d = self.pending.remove(i).unwrap();
-        let msg = d.message.as_ref().unwrap();
-        let Some(whole) = held::whole(bus, msg).await? else {
-            tracing::warn!("a note of {} is gone from the hub", self.cfg.name);
-            return Ok(d.term().await?);
-        };
-        d.message = Ok(whole);
+        let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
         let mut job = Job::new(
             &self.cfg,

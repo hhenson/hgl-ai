@@ -4329,6 +4329,11 @@ fn a_retired_place_with_a_file_that_cannot_go_stands_aside() {
     assert!(!p.retired().exists() && !e.root.join("work/salvage").exists());
     assert!(p.removed().unwrap());
     assert_eq!(p.life().unwrap().life, 7);
+    // Asked again (hgl-ai#4950).
+    let Err(TreeError::Gone(_, again)) = e.trees.remove_place(&p.key, true) else {
+        panic!("not gone")
+    };
+    assert_eq!(*again, done);
 }
 
 /// hgl-ai#4780: only the journal of this removal deletes a place. The mark of an earlier

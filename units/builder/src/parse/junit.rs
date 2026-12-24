@@ -12,12 +12,42 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let from = find(xml, b"<?xml")
         .or_else(|| find(xml, b"<testsuite"))
         .unwrap_or(xml.len());
-    let mut r = Reader { b: xml, pos: from };
+    let mut r = Reader {
+        b: xml,
+        pos: from,
+        cut: false,
+    };
+    // The report's own elements that are open, and whether it has any element.
+    let mut open: Vec<String> = Vec::new();
+    let mut any = false;
+    // The input ended inside the start tag of one of them.
+    let mut began = false;
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
     let mut in_result: Option<(Outcome, String, String, String)> = None;
     while let Some(tok) = r.next() {
+        // The input ended inside this tag, so it says nothing certain.
+        if r.cut && !matches!(tok, Tok::Text(_)) {
+            began = matches!(&tok, Tok::Open { name, .. } if report_element(name));
+            break;
+        }
+        match &tok {
+            Tok::Open { name, empty, .. } => {
+                any = true;
+                if !empty && report_element(name) {
+                    open.push(name.clone());
+                }
+            }
+            Tok::Close { name, .. } => {
+                // Only the innermost one can end. Wrong nesting leaves elements open, which
+                // is told as an incomplete report.
+                if open.last() == Some(name) {
+                    open.pop();
+                }
+            }
+            Tok::Text(_) => {}
+        }
         match tok {
             Tok::Open {
                 name,
@@ -100,8 +130,29 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         let mut f = Found::new(Severity::Error, "the report is not JUnit XML", 0, 0);
         f.source = source.map(String::from);
         p.errors.push(f);
+    } else if began || !open.is_empty() || (source.is_some() && (r.cut || !any)) {
+        // The writer died or was stopped. What came before still counts.
+        if let Some((outcome, msg, kind, text)) = in_result.take() {
+            apply(case.as_mut(), outcome, &msg, &kind, &text);
+        }
+        let mut why = String::from("the JUnit report is incomplete");
+        let mut start = from as u64;
+        if let Some(c) = case {
+            start = c.start;
+            why.push_str(&format!(": it ends in the test {}", c.name));
+            if c.outcome == Outcome::Fail && !c.message.is_empty() {
+                why.push_str(&format!(", which failed: {}", c.message));
+            }
+        }
+        let mut f = Found::new(Severity::Error, why, start, xml.len() as u64);
+        f.source = source.map(String::from);
+        p.errors.push(f);
     }
     p
+}
+
+fn report_element(name: &str) -> bool {
+    matches!(name, "testsuites" | "testsuite" | "testcase")
 }
 
 struct Case {
@@ -182,6 +233,8 @@ enum Tok {
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
+    /// The input ended inside a tag, a comment or CDATA.
+    cut: bool,
 }
 
 impl Reader<'_> {
@@ -197,7 +250,7 @@ impl Reader<'_> {
             }
             if rest.starts_with(b"<![CDATA[") {
                 let s = self.pos + 9;
-                let e = find(&self.b[s..], b"]]>").map_or(self.b.len(), |i| s + i);
+                let e = self.end_from(s, b"]]>");
                 self.pos = (e + 3).min(self.b.len());
                 return Some(Tok::Text(
                     String::from_utf8_lossy(&self.b[s..e]).into_owned(),
@@ -209,7 +262,7 @@ impl Reader<'_> {
             }
             if rest.starts_with(b"</") {
                 let s = self.pos + 2;
-                let e = find(&self.b[s..], b">").map_or(self.b.len(), |i| s + i);
+                let e = self.end_from(s, b">");
                 let name = String::from_utf8_lossy(&self.b[s..e]).trim().to_string();
                 self.pos = (e + 1).min(self.b.len());
                 return Some(Tok::Close {
@@ -220,6 +273,7 @@ impl Reader<'_> {
             if rest.starts_with(b"<") {
                 let start = self.pos as u64;
                 let e = self.tag_end(self.pos + 1);
+                self.cut |= e == self.b.len();
                 let inner = &self.b[self.pos + 1..e];
                 self.pos = (e + 1).min(self.b.len());
                 let empty = inner.ends_with(b"/");
@@ -262,8 +316,14 @@ impl Reader<'_> {
     }
 
     fn skip_past(&mut self, end: &[u8]) {
-        self.pos =
-            find(&self.b[self.pos..], end).map_or(self.b.len(), |i| self.pos + i + end.len());
+        self.pos = (self.end_from(self.pos, end) + end.len()).min(self.b.len());
+    }
+
+    /// Where `end` is next, else the end of the input, which cut it off.
+    fn end_from(&mut self, from: usize, end: &[u8]) -> usize {
+        let at = find(&self.b[from..], end);
+        self.cut |= at.is_none();
+        at.map_or(self.b.len(), |i| from + i)
     }
 }
 

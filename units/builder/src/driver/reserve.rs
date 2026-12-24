@@ -82,6 +82,21 @@ fn a_step_reserves_its_highest_measured_peak_and_the_margin() {
     }
 }
 
+/// hgl-ai#3068: the page cache of a step is no growth that is still to come.
+#[test]
+fn a_step_reserves_what_it_held_without_its_page_cache() {
+    let host = pool();
+    let unit = step("unit", "");
+    let mut row = StepSummary::new("unit", StepStatus::Pass);
+    (row.peak_bytes, row.held_bytes) = (Some(14 * GIB), Some(GIB));
+    row.peak_at_us = Some(1);
+    host.record("gate", "b01", &row);
+    assert_eq!(reserved(&host, "gate", &unit), GIB + (256 << 20));
+    // A run that was not sampled counts with its whole peak.
+    ended(&host, 2, StepStatus::Pass, 10 * GIB);
+    assert_eq!(reserved(&host, "gate", &unit), 11 * GIB);
+}
+
 #[test]
 fn a_high_peak_drops_out_after_the_set_number_of_runs() {
     let host = pool();

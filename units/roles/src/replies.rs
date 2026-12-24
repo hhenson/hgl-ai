@@ -95,9 +95,10 @@ fn check_in(
         _ => false,
     };
     ensure!(to, "the reply is addressed to another seat");
-    // The bridge's own word that no report came is the second version of that kind.
-    let unreported = kind == "note.report" && env["v"] == 2;
-    ensure!(unreported || env["v"] == 1, "a reply of an unknown version");
+    // In the later versions of a report no helper speaks: the bridge says that none came,
+    // or the coordinator that none starts.
+    let no_helper = kind == "note.report" && (env["v"] == 2 || env["v"] == 3);
+    ensure!(no_helper || env["v"] == 1, "a reply of an unknown version");
     ensure!(
         asked.is_none_or(|a| a.as_array().is_some_and(|ids| ids.contains(id))),
         "the handoff does not list the ask that the reply answers"
@@ -112,7 +113,7 @@ fn check_in(
             );
             scope(wait, body)
         }
-        (Some(of @ ("debug" | "tests")), "note.report") if unreported => no_report(of, wait, note),
+        (Some(of @ ("debug" | "tests")), "note.report") if no_helper => no_report(of, wait, note),
         (Some(of @ ("debug" | "tests")), "note.report") => helped(of, wait, note),
         _ => bail!("{kind} does not answer this ask"),
     }
@@ -184,16 +185,20 @@ fn from_bridge(env: &Value) -> bool {
         .is_some_and(|s| matches(s, r"^bridge\.[a-z0-9][a-z0-9-]{0,31}$"))
 }
 
-/// The bridge's word that no report came in time (note.report.v2, hgl-ai#4217). No helper
-/// speaks, and the work is stated only where the bridge knows it.
+/// The bridge's word that no report came in time (note.report.v2, hgl-ai#4217), or the
+/// coordinator's that it refuses the ask (note.report.v3, hgl-ai#4338). No helper speaks,
+/// and the work need not be stated.
 fn no_report(of: &str, wait: &Value, note: &Value) -> Result<()> {
     let (env, body) = (&note["env"], &note["body"]);
-    ensure!(
+    let own = if env["v"] == 3 {
+        env["sender"] == "coordinator"
+    } else {
         from_bridge(env)
-            && ["role", "seat", "seat_parts"]
-                .iter()
-                .all(|key| env.get(*key).is_none()),
-        "the word that no report came is not the bridge's own"
+    };
+    let has = |key: &str| env.get(key).is_some();
+    ensure!(
+        own && !has("role") && !has("seat") && !has("seat_parts"),
+        "the word that no report comes is not its sender's own"
     );
     ensure!(
         body["of"] == of && body["ask"] == wait["id"],
@@ -402,6 +407,63 @@ mod tests {
             assert!(ok(&report, &wait), "{name}");
             report["env"]["v"] = json!(2);
             assert!(!ok(&report, &wait), "{name}");
+        }
+    }
+
+    /// hgl-ai#4338: the request of a turn that the coordinator's refusal starts.
+    #[test]
+    fn the_coordinators_refusal_of_an_ask_ends_the_wait() {
+        for (name, example) in [
+            ("matched-debug-report", "debug"),
+            ("matched-tests-report", "tests"),
+        ] {
+            let mut turn = crate::job::example(name);
+            let item = &mut turn["notes"][0];
+            let (wait, helper) = (item["matched"].clone(), item["note"].clone());
+            let mut word =
+                crate::job::contract(&format!("roles/note.report.v3.examples/ok/{example}.json"));
+            word["env"]["about"] = helper["env"]["about"].clone();
+            word["env"]["to_parts"] = helper["env"]["to_parts"].clone();
+            word["body"]["ask"] = wait["id"].clone();
+            let work = wait["ref_kind"].as_str().unwrap_or("build");
+            word["body"][work] = wait["ref"].clone();
+            item["note"] = word.clone();
+            // The handoff lists the ask, and the turn that goes on waits for it no longer.
+            let job = crate::job::Job::parse(&turn).unwrap();
+            assert_eq!(job.asked(), [wait["id"].clone()], "{name}");
+            assert!(job.waits().is_empty() && !job.takes_main(), "{name}");
+
+            let seat = turn["seat"].clone();
+            let ok = |note: &Value, wait: &Value| check(&seat, None, note, Some(wait)).is_ok();
+            assert!(ok(&word, &wait), "{name}");
+            let mut unstated = word.clone();
+            unstated["body"].as_object_mut().unwrap().remove(work);
+            assert!(ok(&unstated, &wait), "{name}");
+            for (part, key, value) in [
+                ("env", "v", json!(1)),
+                ("env", "v", json!(2)),
+                ("env", "v", json!(4)),
+                ("env", "sender", json!("bridge.host-a")),
+                ("env", "sender", json!("coordinator.host-a")),
+                ("env", "sender", json!("builder")),
+                ("env", "role", helper["env"]["role"].clone()),
+                ("env", "seat_parts", helper["env"]["seat_parts"].clone()),
+                ("env", "to_parts", helper["env"]["seat_parts"].clone()),
+                ("env", "about", json!({"ask":"another"})),
+                ("body", "of", json!("review")),
+                ("body", "ask", json!("another")),
+                ("body", "build", json!("20261220-020100-ab9999")),
+                ("body", "run", json!("20261220-020100-ab9999")),
+            ] {
+                let mut bad = word.clone();
+                bad[part][key] = value;
+                assert!(!ok(&bad, &wait), "{name}: {part}.{key}");
+            }
+            for kind in ["build", "test"] {
+                let mut other = wait.clone();
+                other["kind"] = json!(kind);
+                assert!(!ok(&word, &other), "{name}: {kind}");
+            }
         }
     }
 

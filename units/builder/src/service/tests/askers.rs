@@ -1,7 +1,10 @@
 //! hgl-ai#2652: who asked for a build. `bridge-asks.json` has the requests that the
 //! bridge's own `Handler::send` put on a scripted hub, with only the build ids set here.
-use super::hosts::examples::Examples;
 use super::*;
+use super::{
+    faulty::{Fault, Faulty},
+    hosts::examples::Examples,
+};
 
 /// An implementor, the review of final-x, the final review of x, and a topic.
 fn asks() -> Vec<Value> {
@@ -69,10 +72,16 @@ async fn after_a_restart_each_result_goes_to_the_exact_seat_that_asked() {
     }
     // The builder stops at each boundary of the first one's publication.
     let first = &docs[0].name;
-    for point in ["evt.builder.built", first] {
-        memory.cut(point, 0);
+    let note = format!("note.{}", seat(&asks[0]).key().unwrap());
+    for (call, point, stored) in [
+        ("publish", "evt.builder.built", 0),
+        ("note", note.as_str(), 1),
+        ("put", first.as_str(), 2),
+    ] {
+        let away = Faulty::at(&h, call, point, Fault::Away, 1);
         let saved = h.doc_get(first).await.unwrap().unwrap().value;
-        assert!(publish(h.as_ref(), &saved).await.is_err(), "{point}");
+        assert!(publish(away.as_ref(), &saved).await.is_err(), "{point}");
+        assert_eq!(memory.stored().len(), stored, "{point}");
     }
     for _ in 0..2 {
         let next = worker(root.path()).await;
@@ -169,6 +178,20 @@ fn only_the_bridge_s_stamp_names_the_seat() {
     refused(
         &|a| drop(a["env"].as_object_mut().unwrap().remove("seat_parts")),
         "no asking seat",
+    );
+    for (part, other) in [("repo", json!("other")), ("issue", json!(8))] {
+        refused(
+            &|a| a["env"]["seat_parts"][part] = other.clone(),
+            "the asking seat has another task",
+        );
+    }
+    let topic = asks().pop().unwrap();
+    assert_eq!(check(&topic), Ok(()));
+    let mut other = topic.clone();
+    other["env"]["seat_parts"]["issue"] = 8.into();
+    assert_eq!(
+        check(&other),
+        Err("the asking seat has another task".into())
     );
     refused(
         &|a| a["env"]["sender"] = "operator".into(),

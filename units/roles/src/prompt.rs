@@ -35,8 +35,8 @@ pub enum Merge {
     Waits(String, Vec<Conflict>, Vec<String>),
     /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
-    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
-    Without(String, Vec<Conflict>),
+    /// Not the one that brings the branch up to date (hgl-ai#3793), and why.
+    Without(String),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -130,8 +130,10 @@ pub fn build(c: Context<'_>) -> String {
 /// What a worker can ask of the builder, the tester and the helpers. It comes with the
 /// role, so nothing is read from a home and v2's skill is not needed.
 fn skills(s: &mut String, ready: &Ask, relay: bool) {
-    let issues = if relay {
+    let hub = if relay {
         concat!(
+            "Read the log of a build or a test run\n",
+            include_str!("../skills/logs.md"),
             "Look up and propose issues\n",
             include_str!("../skills/issues.md")
         )
@@ -140,7 +142,7 @@ fn skills(s: &mut String, ready: &Ask, relay: bool) {
     };
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{issues}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}{hub}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
@@ -157,14 +159,10 @@ pub fn conflict_line(c: &Conflict) -> String {
 }
 
 fn merging(s: &mut String, merge: &Merge) {
-    const MAX: usize = 200;
     let (base, conflicts, both) = match merge {
         Merge::Waits(base, conflicts, both) => (base, conflicts, both),
-        Merge::Without(why, conflicts) => {
+        Merge::Without(why) => {
             let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
-            for c in conflicts {
-                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
-            }
             return;
         }
         Merge::Failed(base, why) => {
@@ -192,11 +190,9 @@ fn merging(s: &mut String, merge: &Merge) {
         return;
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
-    for c in conflicts.iter().take(MAX) {
+    // All of them: the author has no Git to find one that is left out.
+    for c in conflicts {
         let _ = writeln!(s, "{}", conflict_line(c));
-    }
-    if conflicts.len() > MAX {
-        let _ = writeln!(s, "- and {} more", conflicts.len() - MAX);
     }
 }
 
@@ -640,7 +636,7 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             if !both.is_empty() {
                 s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
                 for path in both {
-                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                    let _ = writeln!(s, "- {}", single_line(path, usize::MAX));
                 }
             }
         }
@@ -908,7 +904,22 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_is_told_of_the_issue_commands_where_its_run_has_a_relay() {
+    fn every_conflicted_file_is_named() {
+        let conflict = |n| Conflict {
+            path: format!("file-{n}"),
+            kind: "both changed it",
+            marked: false,
+            pin: false,
+        };
+        let merge = Merge::Waits("main".into(), (0..300).map(conflict).collect(), vec![]);
+        let mut s = String::new();
+        merging(&mut s, &merge);
+        assert_eq!(s.matches("both changed it, no markers\n").count(), 300);
+        assert!(s.contains("- file-299: "), "{s}");
+    }
+
+    #[test]
+    fn a_worker_is_told_of_the_log_and_issue_commands_where_its_run_has_a_relay() {
         let told = |relay: bool| {
             build(Context {
                 job: &Job::parse(&example("assign")).unwrap(),
@@ -922,13 +933,23 @@ mod tests {
             })
         };
         let (with, without) = (told(true), told(false));
-        for command in ["hgl-ai issues find WORDS", "hgl-ai issue new --title"] {
+        for command in [
+            "hgl-ai build log BUILD",
+            "hgl-ai test log RUN",
+            "hgl-ai issues find WORDS",
+            "hgl-ai issue new --title",
+        ] {
             assert!(with.contains(command) && !without.contains(command));
         }
         // They come before the text that says that there are no others.
         let at = |part: &str| with.find(part).unwrap();
+        assert!(at("hgl-ai test log") < at("The only helper commands are the ones above"));
         assert!(at("hgl-ai issue new") < at("The only helper commands are the ones above"));
         assert!(!with.contains("neither does any write to the forge"));
+        // The help needs no hub, so it works without a relay too.
+        for command in ["hgl-ai build --help", "hgl-ai test --help"] {
+            assert!(with.contains(command) && without.contains(command));
+        }
     }
 
     #[test]

@@ -20,6 +20,13 @@ mod macos;
 
 const INDEX_LIMIT: u64 = 16 << 20;
 
+/// Take a lock of the store, or fail at once when another has it. The build holds its place
+/// here, and a seed or a candidate is optional: it goes on without one.
+fn lock(path: &Path) -> io::Result<FileLock> {
+    FileLock::try_lock(path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "the C++ cache store is in use"))
+}
+
 pub struct CxxStore {
     root: PathBuf,
     repo: String,
@@ -79,7 +86,7 @@ impl Local {
     // Neither the checkout nor its refs are evidence of landing. Keep this
     // bare mirror outside the step grants, using only the lane's transport.
     fn main_history(&self, mirror: &Path, url: &str, cancel: &Cancel) -> io::Result<String> {
-        let _lock = FileLock::lock(&mirror.with_extension("lock"))?;
+        let _lock = lock(&mirror.with_extension("lock"))?;
         fs::create_dir_all(mirror)?;
         let query = |args: &[&str]| {
             let cmd = self.git_command(mirror, args);
@@ -142,7 +149,7 @@ impl CxxStore {
         if !self.root.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("invalid C++ cache root"));
         }
-        let guard = FileLock::lock(&self.root.join("store.lock"))?;
+        let guard = lock(&self.root.join("store.lock"))?;
         let mut records: Vec<Record> = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

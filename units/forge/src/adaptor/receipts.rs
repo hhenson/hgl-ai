@@ -9,8 +9,8 @@ use super::{
     landings,
     missed::Missed,
 };
-use crate::{MAX_JSON, fact::digest, redact::redact};
-use hgl_ai_kit::{Check, Handled, Hub, HubError, Message};
+use crate::{MAX_JSON, fact::digest};
+use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, redact::redact};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

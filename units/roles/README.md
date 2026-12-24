@@ -19,15 +19,18 @@ cannot release the active turn's claim. Beside it is a second lock that
 only the capped run holds, by inheritance. It outlives a killed role, so
 the next turn ends what is left of that run before it asks for the tree.
 A turn commits only once its own run is gone. Where a process survives,
-a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
-the commit and push facts and restores the previous waits.
+a new turn answers `in-use` and a round end stays owed. On macOS the
+process groups of such a run are kept beside the lock for the next try.
+If release fails, the role keeps the commit and push facts and restores
+the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
-`comment_bytes`, which a prompt shows where it cuts, and `clone_url`.
+`comment_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
+`git_busy_tries`, `diagnostic_bytes` and `clone_url`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -44,6 +47,9 @@ the message of what a wait ended names the value. All are durations but
 | `bundle_least` | `4` | 2 to 50, at most `bundle_most` | the smallest usual size of a bundle, in issues |
 | `bundle_most` | `8` | 2 to 50 | the largest size of a bundle, in issues |
 | `comment_bytes` | `65536` | 1024 to 8388608 | the bytes of a task's comments that one prompt has at most |
+| `run_poll_ms` | `50` | 10 to 1000 | the milliseconds between two looks at whether a run that outlived its role is gone |
+| `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
+| `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
 
 A journal beside the checkout records the writer and starting head before
@@ -55,8 +61,9 @@ If that checkpoint fails, the role keeps the earlier writer's journal and
 refuses to launch the replacement.
 A Git command that reaches the forge ends after `forge_answer` without an
 answer. A turn-level `end` also applies outside the model's run: it stops
-the forge command, `tree make` or `tree free` that waits, with its whole
-process group, and the turn fails as `controller-ended`. A push stopped
+the forge command, `tree make`, `tree free` or the adaptor's `where` that
+waits, with its whole process group, and the turn fails as
+`controller-ended`. A push stopped
 that way stays owed, and the next round end asks the forge first.
 Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
@@ -175,8 +182,8 @@ which cap does not grant. For a conflict that a `note.sendback` names in
 `conflict.base`, the role checks that the commit is on origin's `main` and
 merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
-makes the merge commit. It refuses while a conflict marker is left. A
-conflict without markers takes the file as it stands, or its deletion.
+makes the merge commit. It refuses while a conflict marker is left, also in a
+file that `.gitattributes` keeps out of the diff, under any name. A conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
@@ -216,16 +223,23 @@ The role also brings the branch up to date with the tip of origin's `main`
   commit of the work and the push. The build, the Ready and the review are
   then at one head.
 
-No other turn does it: a build or a review can be running at the head. Only
-a clean merge stays. Otherwise the branch goes on without it, and at a
-start the prompt gives the reason and the conflicted files. `merge_main =
-false` turns this off, and the prompt says so. A conflict that was sent back
-is merged all the same.
+No other turn does it: a build or a review can be running at the head.
+A merge that conflicts at a start stays in the checkout, with its markers, and
+the worker settles it as one that was sent back (#4921). While a marker is left
+the round end is refused, and the next turn has both the merge and the other
+work. Before a Ready build only a clean merge stays, as no model comes after it:
+the head goes without `main`, the log names the files, and the next turn that
+takes `main`, or the send-back for the conflict, has the merge. Where `main` is
+not merged at a start, the prompt gives the reason. `merge_main = false` turns
+this off, and the prompt says so. A conflict that was sent back is merged all
+the same.
 
 No merge replaces an untracked local file. Git would overwrite an ignored
 one silently, so the role looks first and names what is in the way. Nor does
 a merge of its own stay where `main` stops ignoring a file that is there:
-the round end would commit it.
+the round end would commit it. Where the merge conflicts, the journal keeps
+what was ignored before it. The round end is refused, with the names, while
+the settled `.gitignore` bares any of that, and a checkpoint leaves it out.
 
 ## Asking for a Ready build
 
@@ -347,7 +361,10 @@ back unchanged. The bridge checks the role again.
 | triage | yes | `req.builder.log`, `req.tester.log`, `req.forge.find`, and `req.forge.write` with `create_issue`, `post_comment`, `add_label`, `remove_label` or `close_issue` in the repository of its pass |
 | any other control seat | yes | `req.builder.log`, `req.tester.log`, `req.forge.find` |
 | the architect, for a layer's lines | yes | the same, and `req.forge.write` for a new issue in the layer's repository |
-| a worker | no | `req.forge.find`, `req.forge.write` |
+| a worker | no | `req.builder.log`, `req.tester.log`, `req.forge.find`, `req.forge.write` |
+
+The builder and the tester give a worker the logs of its own task alone (#4334).
+Its seat and task are on the request from the bridge.
 
 Anything else is refused here with its reason. Events go out with
 `hgl-ai note send`, and none from a controller's turn. The prompt names the
@@ -395,8 +412,9 @@ The run has the turn in `HGL_AI_TURN_ID` and the repository in
 | 1 | refused, with the reason whole. It can say that the issue was made without its label |
 | 10 | no answer: the same command again is safe |
 
-The implementor's prompt names this and `hgl-ai issues find` where the run has
-a relay. A reviewer names follow-ups in the receipt, and its prompt has neither.
+The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` and
+`hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
+receipt, and its prompt has none of them.
 
 ## Instructions
 
@@ -450,7 +468,9 @@ platform and arch, and the kind of test. A mismatch refuses the request. A
 build or test note must also come from the builder or the tester, by the
 identities in `contracts/{builder,tester}/hub.toml` that were compiled in.
 Where those are per host, the sender's host must be the one the note
-states. A note without a match is news and ends nothing.
+states. A note without a match is news and ends nothing. Two versions of
+`note.report` come from no helper and end the wait too: the bridge's word that
+no report came (v2) and the coordinator's that none starts (v3, #4338).
 
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names

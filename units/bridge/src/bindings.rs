@@ -38,6 +38,31 @@ pub(super) fn of_life(turn: &Value, life: u64) -> bool {
     life == 0 || turn["body"]["binding"].as_u64() >= Some(life)
 }
 
+/// The task's life that the next turn is of: a worker's binding names it, and a
+/// topic's document, as no bind writes that. None: the first.
+pub(super) fn task_life(value: &Value) -> Option<u64> {
+    in_force(value)
+        .and_then(|b| b["life"].as_u64())
+        .or_else(|| value["life"].as_u64())
+}
+
+/// Take away what ended the life before, and its asks, which would hold the notes
+/// of the next one.
+pub(super) fn reopen(value: &mut Value) -> Result<()> {
+    let fields = value.as_object_mut().context("invalid seat")?;
+    for key in [
+        "cleared",
+        "cleared_by",
+        "ended",
+        "closing",
+        "handoff",
+        "asks",
+    ] {
+        fields.remove(key);
+    }
+    Ok(())
+}
+
 pub(super) fn host(value: &Value) -> Option<&str> {
     in_force(value)?["host"].as_str()
 }
@@ -249,18 +274,9 @@ pub(super) fn bind(
     let mut binding = json!({"number":number,"host":host,"step":request["step"],"request":id});
     if again {
         binding["again"] = json!(true);
-        let fields = next.as_object_mut().context("invalid seat")?;
-        // An ask of the life before would hold the notes of this one.
-        for key in [
-            "cleared",
-            "cleared_by",
-            "ended",
-            "closing",
-            "handoff",
-            "asks",
-        ] {
-            fields.remove(key);
-        }
+        // An override of the life before is not of this one.
+        ways::refuse_ready(&mut next, ways::OVER);
+        reopen(&mut next)?;
     }
     if let Some(turn) = old.get("turn") {
         let runs_on = turn["start"]["host"].as_str().or(self::host(old));

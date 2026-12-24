@@ -5,6 +5,11 @@ impl Fixture {
     /// A task whose branch conflicts with main in `both`, and in `gone`, which it deleted.
     /// The checkout is a linked worktree. Returns main.
     pub fn conflicting(&self) -> String {
+        self.conflicting_with(&[])
+    }
+
+    /// The same with more files that the branch deleted and main changed.
+    fn conflicting_with(&self, more: &[String]) -> String {
         let shared = self.root.join("clone");
         fs::rename(&self.src, &shared).unwrap();
         let clone = |args: &[&str]| self.git.run(&shared, args).unwrap();
@@ -15,8 +20,17 @@ impl Fixture {
             clone(&["add", "--all"]);
             clone(&["commit", "-qm", "change"]);
         };
+        let put = |text: &str| {
+            for name in more {
+                let path = shared.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+        };
+        put("base\n");
         commit(&[("both", "base\n"), ("gone", "base\n")]);
         clone(&["checkout", "-q", "-B", "main"]);
+        put("main\n");
         // Main's own content is not for the author's checks to refuse.
         commit(&[
             ("both", "main\n"),
@@ -27,6 +41,9 @@ impl Fixture {
         clone(&["push", "-q", "origin", "main"]);
         clone(&["checkout", "-q", "q12-fix"]);
         fs::remove_file(shared.join("gone")).unwrap();
+        for name in more {
+            fs::remove_file(shared.join(name)).unwrap();
+        }
         commit(&[("both", "task\n")]);
         clone(&["push", "-q", "origin", "q12-fix"]);
         clone(&["checkout", "-q", "--detach"]);
@@ -101,6 +118,25 @@ fn a_model_that_only_edits_files_settles_a_conflict_with_main() {
     f.pushed(&f.turn(&again));
     assert!(f.rev("HEAD^2").is_none());
     assert!(!f.prompt().contains("merged main at"));
+}
+
+/// hgl-ai#4880: the model has no Git to tell apart two names that are cut.
+#[test]
+fn long_names_of_conflicted_files_are_told_whole() {
+    let f = Fixture::new();
+    let long = "long/".repeat(50);
+    let more = ["a", "b"].map(|end| format!("{long}{end}"));
+    let main = f.conflicting_with(&more);
+    f.model("echo settled >both; rm -r gone long");
+    let r = f.turn(&sent_back(&main));
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    let prompt = f.prompt();
+    for name in &more {
+        let line =
+            format!("- {name}: deleted or renamed on this branch, changed on main, no markers\n");
+        assert!(prompt.contains(&line), "{line}: {prompt}");
+    }
 }
 
 #[test]
@@ -286,21 +322,29 @@ fn a_conflict_that_no_edit_settles_is_not_merged_and_the_prompt_says_why() {
     };
     pin("2");
     git(&["push", "-q", "origin", "q12-fix"]);
-    let before = f.head();
     git(&["checkout", "-q", "--detach", "origin/main"]);
     pin("3");
     git(&["push", "-q", "origin", "HEAD:main"]);
     let main = f.head();
     git(&["checkout", "-q", "q12-fix"]);
-    f.model("echo note >own");
-    let r = f.turn(&sent_back(&main));
-    f.pushed(&r);
-    assert_eq!(f.rev("HEAD^1"), Some(before));
-    assert!(f.rev("HEAD^2").is_none());
-    let prompt = f.prompt();
-    assert!(prompt.contains("could not merge main"), "{prompt}");
-    assert!(
-        prompt.contains("both sides moved the submodule dep"),
-        "{prompt}"
-    );
+    // Sent back, and met by a turn that takes main of itself.
+    let mut own = main_moved::findings();
+    own["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    for (req, said) in [
+        (sent_back(&main), "could not merge main"),
+        (own, "goes on without the newest main"),
+    ] {
+        let before = f.head();
+        f.model("echo note >>own");
+        let r = f.turn(&req);
+        f.pushed(&r);
+        assert_eq!(f.rev("HEAD^1"), Some(before));
+        assert!(f.rev("HEAD^2").is_none());
+        let prompt = f.prompt();
+        assert!(prompt.contains(said), "{prompt}");
+        assert!(
+            prompt.contains("both sides moved the submodule dep"),
+            "{prompt}"
+        );
+    }
 }

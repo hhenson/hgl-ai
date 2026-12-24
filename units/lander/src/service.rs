@@ -11,10 +11,13 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact, is_news},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Saved, Stuck, Works, left},
+    journal::{
+        Asked, Gate, GateUnit, Journal, NotRenewed, Renewal, Renewed, Saved, Stuck, Unread, Works,
+        left,
+    },
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::{Aside, SET_ASIDE, SKIP_MERGE},
+    overrides::{self, Aside, QUEUE_RENEW, SET_ASIDE, SKIP_MERGE},
     past::{AskedOn, Past},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Queue, public_key},
@@ -32,7 +35,7 @@ use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::Futur
 use hgl_ai_kit::{
     Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
     Place, Reply, Revision, Running, Service, State as Said, Time, Unit, WayOutcome, hub,
-    way::Check,
+    way::{At, Check},
 };
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -116,6 +119,10 @@ struct Lane {
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
     mirrored: Option<String>,
+    /// The `main`s that Forge has told of.
+    mains: follow::Mains,
+    /// They are not all read. The next round reads on at once.
+    unread: bool,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -136,13 +143,37 @@ impl Lane {
             untaken: BTreeSet::new(),
             owed: None,
             mirrored: None,
+            mains: follow::Mains::default(),
+            unread: false,
             served: false,
         }
+    }
+
+    /// Each commit that a merge is known to have left as `main`. Forge tells of this
+    /// lander's last landing a little later.
+    fn known_mains(&self) -> BTreeSet<&str> {
+        let own = self.owed.iter().map(|(merge, _)| merge);
+        let own = own.chain(&self.mirrored).map(String::as_str);
+        self.mains.known().chain(own).collect()
     }
 }
 
 /// In the health check, before the reason.
 const UNRECORDED: &str = "a merge by hand is not recorded";
+/// Line 1 where the head merged a newer `main` than the one that the forge gave (#4815).
+fn older_main(main: &str, newer: &str) -> String {
+    format!(
+        "the head holds {newer}, which a merge left as main, and main was read at {main}, which \
+         lacks it: main is read again"
+    )
+}
+
+/// How often a head is compared in one turn before a refusal, where each time another merge
+/// came meanwhile.
+const COMPARISONS: usize = 3;
+/// Line 1 while a merge that Forge has told of can still be unread (#4815).
+const UNREAD: &str = "the merges that Forge has told of are still read: the change is judged \
+                      against main once they are";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The reason can be another at each look, so the
@@ -155,6 +186,8 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start.
 struct Judged {
     standing: Standing,
     main: Option<String>,
+    /// The change was judged against `main`, and both are in the workspace.
+    fetched: bool,
     /// All that the change has to prove, the changed target first.
     targets: Vec<GateUnit>,
     staged: Option<Staged>,
@@ -348,6 +381,35 @@ fn dropped(ask: &LandAsk, after: Value) -> Changed {
     }
 }
 
+/// The answer to a `queue-renew` that is done.
+fn renewed(done: Renewed) -> Changed {
+    Changed {
+        set_aside: done.set_aside,
+        before: done.before,
+        ..Default::default()
+    }
+}
+
+/// Where the saved queue cannot be read: why, with the operator's whole command past it.
+async fn renewable(repo: &str, remotes: &Remotes, e: anyhow::Error) -> anyhow::Error {
+    let Some(at) = e.downcast_ref::<Unread>().map(|unread| unread.at) else {
+        return e;
+    };
+    let why = cut(&format!("{e:#}"), LINE);
+    let (receiver, then) = match remotes.identity().await {
+        Ok(now) => (now, String::new()),
+        Err(e) => {
+            let e = cut(&format!("{e:#}"), 100);
+            (
+                "ID".into(),
+                format!(" (the receiver's ID is not known: {e})"),
+            )
+        }
+    };
+    let command = overrides::renewal(repo, at, &receiver);
+    anyhow::anyhow!("{why}. If the forge is no copy, renew the queue: {command}{then}")
+}
+
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
 }
@@ -408,8 +470,8 @@ impl Lander {
     pub async fn start(self: &Arc<Self>, service: Service) -> hub::Result<Running> {
         service
             .consume(&["evt.>"])
-            .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE])
-            .override_versions(&[1, 2])
+            .ways(&["merge", "drop", SET_ASIDE, SKIP_MERGE, QUEUE_RENEW])
+            .override_versions(&[1, 2, 3])
             .start(Front(self.clone()))
             .await
     }
@@ -809,6 +871,96 @@ impl Lander {
         Ok(Some(dropped(&ask, after)))
     }
 
+    /// The way `queue-renew` (hgl-ai#4581). `None`: another lander's lease is in force, or
+    /// something is written and the rest is not. The kit asks again. An error is the refusal.
+    async fn queue_renew(&self, req: &Message, ov: &Override) -> Result<Option<Changed>> {
+        let id = req.env.id.as_str();
+        let s = self.settings.current();
+        let hub = self.hub.as_ref();
+        let file = match permitted(&s, req, ov) {
+            Ok((file, _)) => file,
+            Err(no) => {
+                let Some(repo) = ov.item.repo.as_deref() else {
+                    return Err(no);
+                };
+                // It can be done by now, whatever changed since.
+                return match Journal::renewed(hub, repo, id).await {
+                    Ok(Some(done)) => {
+                        self.poke(Some(repo));
+                        Ok(Some(renewed(done)))
+                    }
+                    Err(e) if lease_lost(&e) => Ok(None),
+                    _ => Err(no),
+                };
+            }
+        };
+        let repo = ov.item.repo.as_deref().context("missing repository")?;
+        let Some(At::Revision(at)) = ov.item.at else {
+            anyhow::bail!("name the revision of the document");
+        };
+        let receiver = ov.item.extra.get("receiver").and_then(Value::as_str);
+        let receiver = receiver.context("name the forge's receiver")?;
+        let mut began = match Journal::renewal_began(hub, repo, id).await {
+            Ok(began) => began,
+            // Not known, so this is no refusal.
+            Err(e) if passes(&e) => {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        // The settings can have changed during the waits.
+        let allowed = || match permitted(&self.settings.current(), req, ov) {
+            Ok(_) => Ok(()),
+            Err(no) => Err(anyhow::Error::msg(NotRenewed(format!("{no:#}")))),
+        };
+        let r = self.repo(repo);
+        let tried = async {
+            let remotes = self.own_remotes(repo, &s, None).await?;
+            let mut slot = r.slot.lock().await;
+            // One that this run still has is of a document that is gone.
+            if slot.journal.is_some() && Journal::is_unread(hub, repo).await? {
+                self.let_go(repo, &mut slot).await;
+            }
+            let renewal = Renewal {
+                by: id,
+                at,
+                receiver,
+                sender: &req.env.sender,
+                over: ov,
+                remotes: &remotes,
+                file: &file,
+                history: &self.history,
+                figures: &s.figures,
+                holder: &self.holder,
+                allowed: &allowed,
+            };
+            let done = Journal::renew(self.hub.clone(), repo, &renewal, &mut began).await;
+            // The mark can have moved.
+            slot.fenced = false;
+            let done = done?;
+            // A try that stopped after its save left the public queue as it was. Taking the
+            // journal writes that. Another holder has written it already.
+            match self.journal(&mut slot, repo, &s.figures).await {
+                Err(e) if !matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => Err(e),
+                _ => Ok(done),
+            }
+        }
+        .await;
+        match tried {
+            Ok(done) => {
+                r.news.send_modify(|n| *n += 1);
+                Ok(Some(renewed(done)))
+            }
+            Err(e) if e.is::<NotRenewed>() => Err(e),
+            Err(e) if began || matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {
+                self.note(repo, Some(format!("override {id}: {e:#}")));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The kit asks for this `drop` or `set-aside` again.
     fn drop_later(&self, repo: &str, id: &str, why: &anyhow::Error) {
         self.note(repo, Some(format!("override {id}: {why:#}")));
@@ -1021,6 +1173,7 @@ impl Lander {
         }
         let mut trouble = None;
         lane.stuck = None;
+        lane.unread = false;
         let (asks, refusing, stated) = {
             {
                 let mut slot = r.slot.lock().await;
@@ -1029,7 +1182,10 @@ impl Lander {
                     self.let_go(&lane.repo, &mut slot).await;
                 }
             }
-            let mut slot = self.open_slot(&r, &lane.repo, &s.figures).await?;
+            let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
+                Ok(slot) => slot,
+                Err(e) => return Err(renewable(&lane.repo, remotes, e).await),
+            };
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
             let show = |j: &Journal| self.show_count(&lane.repo, j);
             let settled = settle(journal, remotes, show).await;
@@ -1188,6 +1344,11 @@ impl Lander {
             (Some(why), Some(merge)) => Some(beside(&why, &merge)),
             (why, merge) => why.or(merge),
         };
+        // The asks wait for it, whatever else is wrong. Each round reads on, so this ends.
+        if lane.unread {
+            self.note(&lane.repo, trouble.clone());
+            return Ok((true, trouble));
+        }
         // After an error the rest is read at the next look.
         let more = more && trouble.is_none();
         if more {
@@ -1376,9 +1537,48 @@ impl Lander {
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
+        let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+        Box::pin(read).await?;
+        lane.unread |= !lane.mains.whole();
         let said = asked.as_ref().map_err(String::as_str);
         let judged = self.judge(lane, s, ask, said, &view, task).await?;
         Ok((asked, view, judged))
+    }
+
+    /// Why this judgement cannot end the ask: it was made against an older `main` than the
+    /// head merged, or that is not known yet. Forge can have told of the merge since.
+    async fn unsure(
+        &self,
+        lane: &mut Lane,
+        ask: &LandAsk,
+        judged: &Judged,
+    ) -> Result<Option<String>> {
+        if !judged.fetched || judged.standing.end().is_none() {
+            return Ok(None);
+        }
+        let main = judged.main.as_deref().context("missing main")?;
+        let mut compared: Option<BTreeSet<String>> = None;
+        for _ in 0..COMPARISONS {
+            let read = lane.mains.read(self.hub.as_ref(), &lane.repo, &self.mended);
+            Box::pin(read).await?;
+            if !lane.mains.whole() {
+                break;
+            }
+            // Only a merge that came since the comparison calls for another, so other
+            // events hold up nothing.
+            let known = lane.known_mains();
+            let is_old = |of: &BTreeSet<String>| known.iter().all(|main| of.contains(*main));
+            if compared.as_ref().is_some_and(is_old) {
+                return Ok(None);
+            }
+            let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+            if let Some(newer) = remotes.newer_main(main, &ask.head, &known).await? {
+                return Ok(Some(older_main(main, &newer)));
+            }
+            compared = Some(known.into_iter().map(str::to_owned).collect());
+        }
+        lane.unread = true;
+        Ok(Some(UNREAD.into()))
     }
 
     async fn consider(
@@ -1392,6 +1592,13 @@ impl Lander {
     ) -> Result<Next> {
         self.same_evt().await?;
         let (asked, mut view, mut judged) = self.look(lane, s, ask).await?;
+        if let Some(why) = self.unsure(lane, ask, &judged).await? {
+            judged = Judged {
+                main: judged.main.take(),
+                ..Default::default()
+            };
+            judged.standing.take::<()>(1, Err(on(1, why)));
+        }
         let asked = asked.as_ref().map_err(String::as_str);
         judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
@@ -1461,6 +1668,11 @@ impl Lander {
         let through = self.newest().await?;
         if view.extend(self.hub.as_ref(), through).await? {
             // Saving that fact wakes this loop.
+            return Ok(Next::Waits);
+        }
+        // The other asks have their turn first. The next round follows at once and says why.
+        if self.unsure(lane, ask, &judged).await?.is_some() {
+            lane.unread = true;
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
@@ -1592,7 +1804,30 @@ impl Lander {
             j.standing.take::<()>(1, Err(e));
             return Ok(j);
         }
-        let staged = match remotes.stage(ask.pr, &main, &ask.head, self.now()).await {
+        let ends = remotes.fetch_ends(ask.pr, &main, &ask.head).await;
+        if ends.is_ok() {
+            j.fetched = true;
+            // Against an older `main` its own landings would count as the change's (#4815).
+            let known = lane.known_mains();
+            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+                let why = older_main(&main, &newer);
+                j.standing.take::<()>(1, Err(on(1, why)));
+                return Ok(j);
+            }
+            // Nor is a gate asked for or a merge staged on one that can be older.
+            if !lane.mains.whole() {
+                j.standing.take::<()>(1, Err(on(1, UNREAD)));
+                return Ok(j);
+            }
+        }
+        let staged = match ends {
+            Ok(()) => {
+                let now = self.now();
+                remotes.stage_fetched(ask.pr, &main, &ask.head, now).await
+            }
+            Err(e) => Err(e),
+        };
+        let staged = match staged {
             Ok(staged) => staged,
             Err(e) if e.is::<Unmet>() => {
                 j.standing.take::<()>(6, Err(e));
@@ -2385,6 +2620,12 @@ impl Unit for Front {
         let refused = |why: String| Some(WayOutcome::Refused(redact(&why)));
         if ov.way == "merge" || ov.way == SKIP_MERGE {
             return match self.0.hand_over(req, ov).await {
+                Ok(changed) => changed.map(WayOutcome::Done),
+                Err(e) => refused(format!("{e:#}")),
+            };
+        }
+        if ov.way == QUEUE_RENEW {
+            return match self.0.queue_renew(req, ov).await {
                 Ok(changed) => changed.map(WayOutcome::Done),
                 Err(e) => refused(format!("{e:#}")),
             };

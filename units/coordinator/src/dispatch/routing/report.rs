@@ -466,7 +466,7 @@ pub(super) fn id(task: &Task, trigger: u64) -> String {
     format!("halted-{trigger}-{}", crate::review::scope(task))
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Keep what the controller has to know of this event of a worker, if it
     /// is anything. The caller saves the row.
     pub(in crate::dispatch) async fn halted(
