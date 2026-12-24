@@ -13,7 +13,7 @@ const ASKED = "doc.owner.thread.";
 const LOAD = "doc.bridge.load.";
 const OPEN = "doc.coordinator.accounts";
 const CARDS = "doc.owner.acts";
-const SEAT = "doc.usage.seat.";
+const SEAT = "doc.usage.seat.control.";
 
 /** The documents under a prefix, each with the rest of its name. */
 export const under = (docs, prefix) =>
@@ -575,19 +575,26 @@ function cost(rows, locale) {
   };
 }
 
+/** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
+const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+
+const notes = (r) => `Sends the deputy a note for each wake, at most ${some(r.per_day, "note")} a day.`;
+
 /** What a row of `wakes` does with its event. */
 const WAKES = {
-  count: () => "Counted only: it starts nothing.",
-  beside: (r) => `Wakes the deputy, at most ${some(r.per_day, "time")} a day. You get the event as without this row.`,
-  instead: (r) => `Wakes the deputy, at most ${some(r.per_day, "time")} a day. An event that goes to you waits up to ${r.minutes} min for its message.`,
+  count: () => "Counts its wakes only: it starts nothing.",
+  beside: (r) => `${notes(r)} You get the event as without this row.`,
+  instead: (r) => `${notes(r)} An event that goes to you then waits up to ${r.minutes} min for its message, but one of priority P1 never waits.`,
 };
 
 /**
  * What the deputy may do, act by act, with how its cards did; its turns of each day, the newest
- * first; and what wakes it. `powers`: whether there is a table at all.
+ * first; and what wakes it. `powers`: whether there is a table at all. `there`: whether the rules
+ * have a deputy. `asks`: whether it can propose a change of the table when the owner asks.
  */
 export function deputy(docs, locale = []) {
-  const { powers, wakes, deputy: { name = "deputy", limits = {} } = {} } = docs[RULES] ?? {};
+  const { powers, wakes, deputy: section } = docs[RULES] ?? {};
+  const { name = "deputy", limits = {} } = section ?? {};
   const counted = docs[CARDS]?.rows;
   const acts = [...new Set([...Object.keys(POWERS), ...Object.keys(powers ?? {})])].map((act) => {
     const [row, cards] = [powers?.[act], counted?.find((r) => r.act === act)];
@@ -597,17 +604,22 @@ export function deputy(docs, locale = []) {
       act, asked, alone,
       says: POWERS[act] ?? act,
       cards: counted ? did(cards) : "not counted yet",
-      // Unit owner does not look at the table: a row that is at once already needs no offer.
-      ready: Boolean(cards?.offer) && columns.includes("tap"),
+      // Unit owner does not look at the table. The offer is of what the deputy does unasked: not
+      // where that is at once already or never, nor where the limit of a day lets none through.
+      ready: Boolean(cards?.offer) && row?.alone === "tap" && limits[act] !== 0,
+      sample: cards?.cards ?? 0,
       // Unit rules knows which.
       note: act === "rule" && columns.includes("at_once") ? "Some rules always wait for your tap." : "",
     };
   });
-  const rows = docs[SEAT + name]?.days ?? [];
+  const rows = docs[SEAT + token(name)]?.days ?? [];
   const turns = (some) => some.reduce((n, r) => n + r.turns, 0);
   return {
     acts,
     powers: Boolean(powers),
+    there: Boolean(section),
+    asks: Boolean(section) && ["at_once", "tap"].includes(powers?.rule?.asked),
+    gather: wakes?.gather_minutes ?? 5,
     days: [...new Set(rows.map((r) => r.day))].sort((a, b) => text(b, a)).map((day) => {
       const its = rows.filter((r) => r.day === day);
       const [said, woken, all] = [turns(its.filter((r) => r.for === "said")), turns(its.filter((r) => r.for === "wake")), turns(its)];

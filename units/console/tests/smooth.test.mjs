@@ -531,6 +531,19 @@ test("a row with enough says so until it is at once, and there is no button that
   }
 });
 
+test("without a table of powers the cards still show, and the page does not send the owner to the deputy", options, async (t) => {
+  const page = await theDeputy(t);
+  const part = (name) => page.run((n) => document.querySelector(`[data-part="${n}"]`).textContent, name);
+  assert.match(await part("powers"), /ask the deputy for it.*each of its last 20 cards unchanged/);
+  assert.match(await part("wakes"), /within 5 min are one wake/);
+  const docs = deputy();
+  delete docs["doc.rules.rules"].powers;
+  page.say(update(docs));
+  await page.run(() => until(() => act("task").includes("nevernever")));
+  assert.match(await page.run(() => act("task")), /20 cards: 20 taken unchanged$/);
+  assert.match(await part("powers"), /no table of powers.*cannot propose a change.*operator can change it/);
+});
+
 test("the page of the deputy fits in light, in dark and on a phone", options, async (t) => {
   for (const [name, scheme, width] of [["light", "light", 1280], ["dark", "dark", 1280], ["phone", "light", 390]]) {
     const page = await theDeputy(t, { width, height: 1800, media: [{ name: "prefers-color-scheme", value: scheme }] });

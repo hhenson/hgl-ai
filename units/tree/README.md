@@ -26,6 +26,12 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+The `base` of a build's merge can be a commit that no branch holds, such as a staged
+merge that the lander keeps under a ref of its own (#4867). It counts if the forge hands
+it over by its id to an empty repository. One that only the clone has is refused as
+`not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
+that stopped before its record was written also passes at a commit that the forge serves.
+
 Git keeps one stash for all worktrees of a clone, so one task could take the
 entry of another. Before a user has a tree, `make` and `copy` see to it that
 the shared clone has a `reference-transaction` hook that refuses every stash
@@ -85,8 +91,8 @@ first, or clean the tree, and ask again.
 
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
-when both recorded parents are pushed. An unchanged clean head needs no
-forge lookup unless the local branch points elsewhere. Edits or a failed
+when its recorded head is pushed and its base is pushed or served by its id.
+An unchanged clean head needs no forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
 loses its branch during a review, test or debug turn can still go. The
@@ -97,7 +103,8 @@ follows a rebased branch. A build still needs its commit on the forge.
 in each worker tree as `not-on-forge`. It accepts the exact head kept by
 `free` even after branch deletion. It still checks for edits and verifies
 any separate local branch tip against the forge. A failed forge lookup
-returns `not-clean` so the caller can retry. For an override,
+returns `not-clean` so the caller can retry, also one for a commit by its id:
+only the forge's refusal of that id counts as work not on the forge. For an override,
 `remove KEY --salvage` saves work missing from the forge now, outside the
 place, even for a kept head. The result's `salvage` is null,
 a patch path, or a JSON file mapping each affected key to its patch.

@@ -85,6 +85,8 @@ const SOURCES: [Source; 13] = [
             "ways",
             "powers",
             "wakes",
+            // It is there wherever there is a deputy.
+            "deputy.host",
             "deputy.name",
             "deputy.limits",
         ],

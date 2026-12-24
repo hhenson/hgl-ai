@@ -342,17 +342,21 @@ takes one out, each with one tap.
 - **The table of powers** in words, from `powers` in `doc.rules` with the limits of a day: each act,
   whether it is done at once, on a tap or never, and how its last cards did (`doc.owner.acts`). A way
   of working always waits for a tap, so the page says that whatever the row has.
-- **"Enough to let it do this by itself"** stands on a row with unit owner's `offer`, where a column
-  still waits for a tap.
+  Without `powers` each act is never done, and the counts of the cards stay.
+- **"Enough to let it do this by itself"** stands on a row with unit owner's `offer`, where the act
+  still waits for a tap when the deputy does it unasked (`alone`) and its limit of a day is not 0.
 - **No button for it, nor to take it back.** The plain act of `req.owner.answer.v2` has no field for
   the value that the page showed: `shown` is for `accept` alone. So unit owner refuses each plain act
   for a rule. Until then the owner asks the deputy, whose card for a key of `powers` takes the new
-  touch ("The owner's tap").
-- **Its turns by day,** in UTC, from `days` of `doc.usage.seat.<deputy.name>`: for messages (`said`),
-  for events (`wake`) and for all else, with what is known of the cost. "At least" stands where a
-  turn has no full figure or no price.
+  touch ("The owner's tap"). Where the rules have no deputy, or `powers.rule` is never done when
+  asked, no card can come, and the page names the operator's command.
+- **Its turns by day,** in UTC, from `days` of `doc.usage.seat.control.<name>`: for messages (`said`),
+  for events (`wake`) and for all else, with what is known of the cost. The name is written as the
+  kit writes a seat in a key: `aide_1` is `aide_5f1`. "At least" stands where a turn has no full
+  figure or no price.
 - **What wakes it:** each row of `wakes` in words. Not how often it counted: that is in
-  `doc.notifier.wakes`, which has no contract. `hgl-ai notifier wakes` shows it.
+  `doc.notifier.wakes`, which has no contract, so the hub gives the console no right to read it.
+  `hgl-ai notifier wakes` shows it.
 
 ## The owner's tap
 

@@ -65,7 +65,7 @@ export const ways = (lines) => ({ "doc.rules.rules": { ways: lines } });
  *  figures are invented. */
 export const deputy = (more = {}) => ({
   "doc.rules.rules": {
-    deputy: { name: "aide", limits: { task: 20 } },
+    deputy: { host: "host-a", name: "aide_1", limits: { task: 20 } },
     powers: {
       task: { asked: "at_once", alone: "tap" }, pass: { asked: "at_once", alone: "at_once" }, decision: { asked: "at_once", alone: "never" },
       priority: { asked: "tap", alone: "tap" }, rule: { asked: "tap", alone: "tap" }, way: { asked: "tap", alone: "tap" },
@@ -80,7 +80,7 @@ export const deputy = (more = {}) => ({
     { act: "task", cards: 20, unchanged: 20, declined: 0, replaced: 0, undone: 0, offer: true },
     { act: "rule", cards: 7, unchanged: 4, declined: 2, replaced: 1, undone: 1, offer: false },
   ] },
-  "doc.usage.seat.aide": { days: range(1, 16).flatMap((n) => {
+  "doc.usage.seat.control.aide_5f1": { days: range(1, 16).flatMap((n) => {
     const day = `2026-12-${String(24 - n).padStart(2, "0")}`;
     return [
       { day, for: "said", model: "model-a", turns: n, cost: { input_tokens: 41_000 * n, output_tokens: 920 * n, cost: 0.5 * n, currency: "USD" } },

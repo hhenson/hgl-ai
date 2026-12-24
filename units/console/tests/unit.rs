@@ -142,10 +142,10 @@ async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
     for part in ["powers", "wakes"] {
         all[part] = example(&format!("{ok}/{part}.json"))[part].take();
     }
-    all["deputy"]["name"] = json!("aide");
+    all["deputy"]["name"] = json!("aide_1");
     let acts = example("owner/doc.owner.acts.v1.examples/ok/two-acts.json");
     let seat = example("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
-    let (cards, turns) = ("doc.owner.acts", "doc.usage.seat.aide");
+    let (cards, turns) = ("doc.owner.acts", "doc.usage.seat.control.aide_5f1");
     for (unit, name, doc) in [
         ("rules", RULES, &all),
         ("owner", cards, &acts),
@@ -161,7 +161,7 @@ async fn the_page_has_what_the_deputy_may_do_and_its_turns() {
         // Not the accounts of its models, nor its last turn.
         let limits = &all["deputy"]["limits"];
         let rules = json!({ "powers": all["powers"], "wakes": all["wakes"],
-            "deputy": { "name": "aide", "limits": limits } });
+            "deputy": { "host": "host-a", "name": "aide_1", "limits": limits } });
         let turned = json!({ "days": seat["days"] });
         assert_eq!(
             whole["docs"],

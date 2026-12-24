@@ -528,25 +528,42 @@ const dayRow = (d) =>
 
 const dayTable = (days) => table(["Day", "For your messages", "For events", "For other things", "Turns in all", "Cost"], days.map(dayRow), "turns");
 
+/** How the table is changed, where it can be, and what makes a row have enough. */
+const changing = ({ acts, there, asks }) => {
+  const ready = acts.find((r) => r.ready);
+  return h("p", { class: "quiet" },
+    asks ? "To change a row, or to take a change back, ask the deputy for it and tap the card that comes. That tap needs a new touch of your passkey."
+      : `${there ? "The deputy cannot propose a change of this table: it may never change a rule when you ask for it." : "The rules have no deputy, so none can propose a change of this table."} The operator can change it by command.`,
+    ready ? ` A row has enough when you took each of its last ${ready.sample} cards unchanged, none was undone within a week, and what came of each is known.` : "");
+};
+
+/** What one wake is, which the rows count and the notes are for. */
+const wakeSays = ({ gather, there }) => h("p", { class: "quiet" },
+  gather ? `Events of one subject within ${gather} min are one wake of a row.` : "Each event is a wake of its own.",
+  " A row goes on counting when its notes of the day are used up; the events then go out as without it.",
+  there ? "" : " The rules have no deputy, so no note is sent and no event waits.");
+
 /** It has no button. To let an act through at once is a change of `powers`, and the plain act of
  *  `req.owner.answer.v2` has no field for the value that the page showed, so unit owner refuses it
  *  for a rule. A card of the deputy's does the same, with the touch of the passkey (tap.js). */
 function deputyView() {
   const { status } = state;
   const wrong = status.sources[RULES] || (status.refused.includes(RULES) && "they are not what their contract says");
-  const { acts, powers, days, wakes } = model.deputy(state.docs);
+  const all = model.deputy(state.docs);
+  const { acts, powers, days, wakes } = all;
   const unread = () => h("p", { class: "empty card" }, `The rules cannot be shown: ${wrong}`);
   return [
     h("section", { "data-part": "powers" }, h("h2", null, "What the deputy may do"),
-      wrong ? unread() : !powers ? h("p", { class: "empty card" }, "There is no table of powers yet, so the deputy may do none of its acts.") : [
+      wrong ? unread() : [
+        powers ? null : h("p", null, "The rules have no table of powers, so the deputy may do none of its acts."),
         table(["Act", "When you asked for it", "By itself", "Its last cards"], acts.map(powerRow), "powers"),
-        h("p", { class: "quiet" }, "To change a row, or to take a change back, ask the deputy for it and tap the card that comes. That tap needs a new touch of your passkey.",
-          acts.some((r) => r.ready) ? " A row has enough when you took all of its last cards unchanged and none was undone within a week." : "")]),
+        changing(all)]),
     h("section", { "data-part": "turns" }, h("h2", null, "What it costs ", h("small", null, "turns of the deputy, by day in UTC")),
       days.length ? [dayTable(days.slice(0, DAYS)), days.length > DAYS ? fold("deputy days", some(days.length - DAYS, "older day"), dayTable(days.slice(DAYS))) : null]
         : h("p", { class: "empty card" }, "No turn of the deputy is counted yet.")),
     h("section", { class: "cards", "data-part": "wakes" }, h("h2", null, "What wakes it"),
       wrong ? unread() : !wakes.length ? h("p", { class: "empty card" }, "No event does.") : [
+        wakeSays(all),
         h("ul", { class: "card list wakes" }, wakes.map((w) =>
           h("li", { "data-row": w.key }, h("code", null, w.event), w.when ? ` where ${w.when}` : "", h("small", null, w.does)))),
         h("p", { class: "quiet" }, "How often each row counted is in no document that this page may read. The command ", h("code", null, "hgl-ai notifier wakes"), " shows it.")]),
