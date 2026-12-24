@@ -38,6 +38,7 @@ const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect
  *  gives a status and a body, or a promise of them. */
 async function serve(web, session, find) {
   const streams = new Set();
+  const taps = [];
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
     if (path === "/api/live") {
@@ -73,6 +74,18 @@ async function serve(web, session, find) {
       response.end(JSON.stringify({ error: "It is not recorded yet" }));
       return;
     }
+    // Unit owner has recorded the tap. Its document comes over the stream.
+    if (/^\/api\/threads\/[^/]+\/proposals\/[^/]+\/[a-z]+$/.test(path)) {
+      let said = "";
+      request.setEncoding("utf8");
+      request.on("data", (more) => { said += more; });
+      request.on("end", () => {
+        taps.push({ path, said: JSON.parse(said) });
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end("{}");
+      });
+      return;
+    }
     const name = path === "/" ? "index.html" : path.slice(1);
     if (!/^[a-z]+\.(html|css|js)$/.test(name)) return response.writeHead(404).end();
     response.writeHead(200, { "Content-Type": KINDS[name.split(".")[1]], "Content-Security-Policy": POLICY });
@@ -80,6 +93,7 @@ async function serve(web, session, find) {
   });
   await new Promise((listening) => { server.listen(0, "127.0.0.1", listening); });
   return {
+    taps,
     url: `http://127.0.0.1:${server.address().port}/`,
     reader: () => new Promise((there) => { server.once("reader", there); }),
     /** The updates, in one piece: they reach the page together. */
@@ -208,6 +222,7 @@ async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
   return {
     run, errors, call,
     say: site.say,
+    taps: site.taps,
     type: (text) => call("Input.insertText", { text }),
     pointer: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
     wheel: (x, y, deltaY) => call("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }),

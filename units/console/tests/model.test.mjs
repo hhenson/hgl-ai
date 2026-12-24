@@ -619,3 +619,89 @@ test("the hub's store has the level that its machine states, and stays, as old, 
   const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
   assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
 });
+
+const proposed = (id, act, more) => ({ id, act, at: "20261223T100000Z", sentence: `Do ${id}.`, note: "n-1", state: "waiting", ...more });
+const talk = (id, proposals, more) => ({ [`doc.owner.thread.${id}`]: {
+  id, kind: "conversation", title: id, state: "open", seat: "deputy", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", proposals, ...more,
+} });
+const ruled = (id, now, then, more) => proposed(id, "rule", { shows: { key: "tasks_in_hand", now, then }, request: { kind: "req.rules.set", body: { key: "tasks_in_hand", value: then } }, ...more });
+const ended = (at, more) => ({ state: "done", by: "tap", ended_at: at, ...more });
+const said = (card) => card.facts.map((f) => [f.name, f.says]);
+
+test("a card has the sentence, and what unit owner read itself", () => {
+  const forge = (body) => ({ request: { kind: "req.forge.write", body: { repo: "demo", ...body } } });
+  const all = talk("c-1", [
+    ruled("rule", 6, 8),
+    proposed("map", "rule", { shows: { key: "powers.task", now: null, then: { asked: "tap", alone: "never" } } }),
+    proposed("task", "task", { ...forge({ op: "create_issue" }), shows: { title: "Keep the log", text: "It is gone." } }),
+    proposed("words", "task", { ...forge({ op: "post_comment", number: 12 }), shows: { text: "More." } }),
+    proposed("land", "land", { shows: { repo: "demo", pr: 16, head: "1f0d3c4b5a69788796a5b4c3d2e1f00112233445", title: "The new day" } }),
+    proposed("first", "priority", { ...forge({ op: "add_label", number: 12 }), shows: { now: false } }),
+    proposed("last", "priority", forge({ op: "remove_label", number: 12 })),
+    proposed("stop", "end_run", { request: { kind: "req.bridge.run", body: { turn: "t-1", decision: { action: "end" } } } }),
+    proposed("on", "end_run", { request: { kind: "req.bridge.run", body: { turn: "t-1", decision: { action: "go-on", after_secs: 600 } } } }),
+    proposed("unread", "rule", { request: { kind: "req.rules.set", body: { key: "k", value: 5 } } }),
+    proposed("pass", "pass", { to: "architect", message: "m-1" }),
+  ], { messages: [{ id: "m-1", sender: "owner", at: "20261223T100000Z", body: "Has it a zone?" }] });
+  const { open } = model.proposals(all, STATUS, NOW);
+  const by = Object.fromEntries(open.map((p) => [p.id, p]));
+  assert.deepEqual([by.rule.sentence, said(by.rule)], ["Do rule.", [["Key", "tasks_in_hand"], ["Now", "6"], ["Then", "8"]]]);
+  assert.deepEqual(said(by.map), [["Key", "powers.task"], ["Now", "not set"], ["Then", '{\n  "asked": "tap",\n  "alone": "never"\n}']]);
+  assert.deepEqual(said(by.task), [["In", "demo"], ["Title", "Keep the log"], ["Text", "It is gone."]]);
+  assert.deepEqual(said(by.words), [["Added to", "demo#12"], ["Text", "More."]]);
+  assert.deepEqual(said(by.land), [["Pull request", "demo#16"], ["Title", "The new day"], ["Commit", "1f0d3c4b5a"]]);
+  assert.equal(by.land.facts[0].url, "https://forge.example/o/demo/pulls/16");
+  assert.deepEqual(said(by.first), [["Task", "demo#12"], ["Now", "no priority"], ["Then", "has priority"]]);
+  // Which way it goes is there also where unit owner knows nothing of the issue.
+  assert.deepEqual(said(by.last), [["Task", "demo#12"], ["Now", "not stated"], ["Then", "no priority"]]);
+  assert.deepEqual(said(by.stop), [["Of", "t-1"], ["Then", "the run ends"]]);
+  assert.deepEqual(said(by.on), [["Of", "t-1"], ["Then", "goes on, with the next limit in 600 s"]]);
+  assert.deepEqual(said(by.unread), [["Key", "k"], ["Now", "not stated"], ["Then", "5"]]);
+  assert.deepEqual(said(by.pass), [["To", "architect"], ["Your words", "Has it a zone?"]]);
+  // Only the table of powers asks for a new touch.
+  assert.deepEqual(open.filter((p) => p.touch).map((p) => p.id), ["map"]);
+});
+
+test("a card says what became of it, and leaves the first screen after a day", () => {
+  const all = { ...talk("c-1", [
+    ruled("wait", 6, 8, { at: "20261223T110000Z" }), ruled("older", 6, 8),
+    proposed("goes", "again", { state: "doing" }),
+    proposed("filed", "task", ended("20261223T110000Z", { by: "table", change: "chg-1" })),
+    proposed("asked", "pass", ended("20261223T105000Z", { by: "table", to: "architect", message: "m", taken_by: "architect" })),
+    proposed("no", "land", { state: "refused", by: "tap", reason: "Its build failed.", ended_at: "20261223T104000Z" }),
+    proposed("left", "deploy", { state: "declined", ended_at: "20261223T103000Z" }),
+    proposed("newer", "priority", { state: "replaced", ended_at: "20261223T102000Z" }),
+    proposed("shut", "end_run", { state: "closed", ended_at: "20261223T101000Z" }),
+    proposed("long ago", "land", ended("20261222T115900Z")),
+  ], { changes: [{ id: "chg-1", at: "20261223T110000Z", kind: "task", what: "Filed demo#20", by: "table", repo: "demo", issue: 20 }] }), ...asks("q-1") };
+  const { open, doing, over } = model.proposals(all, STATUS, NOW);
+  assert.deepEqual([open, doing].map((rows) => rows.map((p) => p.id)), [["older", "wait"], ["goes"]]);
+  assert.deepEqual(over.map((p) => [p.id, p.became.says]), [
+    ["filed", "✓ Done"], ["asked", "✓ Done, taken by architect"], ["no", "✕ Refused: Its build failed."],
+    ["left", "Left as it is"], ["newer", "Not done: a newer proposal took its place"], ["shut", "Not done: its conversation was closed"],
+  ]);
+  assert.deepEqual(over[0].became.did, { says: "Filed demo#20", url: "https://forge.example/o/demo/issues/20" });
+  assert.equal(over[0].by, "table");
+  const waits = (docs) => model.calls(model.forPerson(docs, [], model.questions(docs, STATUS).open, open));
+  assert.equal(waits(all), "1 question and 2 proposals wait for you.");
+});
+
+test("only the last change of a rule is taken back", () => {
+  const back = (...proposals) => model.proposals(talk("c-1", proposals), STATUS, NOW).over.filter((p) => p.back).map((p) => p.id);
+  const [one, two] = [ruled("one", 6, 8, ended("20261223T100000Z")), ruled("two", 8, 6, ended("20261223T110000Z", { by: "table" }))];
+  assert.deepEqual(back(one), ["one"]);
+  assert.deepEqual(back(one, two), ["two"]);
+  assert.deepEqual(back(one, ruled("three", 8, 9, { state: "doing" })), []);
+  // A section and a key in it change each other.
+  const of = (id, key, at) => ruled(id, 1, 2, ended(at, { shows: { key, now: 1, then: 2 }, request: { kind: "req.rules.set", body: { key, value: 2 } } }));
+  assert.deepEqual(back(of("part", "powers.task", "20261223T100000Z"), of("whole", "powers", "20261223T110000Z")), ["whole"]);
+  assert.deepEqual(back(of("whole", "powers", "20261223T100000Z"), of("part", "powers.task", "20261223T110000Z")), ["part"]);
+  assert.deepEqual(back(of("one", "ways.a", "20261223T100000Z"), of("other", "ways.ab", "20261223T110000Z")), ["other", "one"]);
+  // One that was refused changed nothing, and one that did not say the value before has none.
+  assert.deepEqual(back(one, ruled("four", 8, 9, ended("20261223T113000Z", { state: "refused" }))), ["one"]);
+  assert.deepEqual(back(proposed("five", "rule", ended("20261223T100000Z", { shows: { key: "k", then: 1 } }))), []);
+  // What comes of the change back makes the card another one, so its button is on again.
+  const marks = (...more) => model.proposals(talk("c-1", [one, ...more]), STATUS, NOW).over.find((p) => p.id === "one").mark;
+  assert.notEqual(marks(), marks(ruled("back", 8, 6, ended("20261223T113000Z", { state: "refused" }))));
+  assert.deepEqual(back(proposed("six", "task", ended("20261223T100000Z", { shows: { title: "t" } }))), []);
+});
