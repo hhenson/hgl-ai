@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::{
     attempt::{Answer, Attempt, Land, question},
@@ -134,6 +135,22 @@ impl Remotes {
             .collect())
     }
 
+    /// The newest of these `main`s that `head` holds and `main` lacks: the
+    /// head merged a newer `main` than this one. Call it after [Self::fetch_ends].
+    pub(crate) async fn newer_main(
+        &self,
+        main: &str,
+        head: &str,
+        known: &BTreeSet<&str>,
+    ) -> Result<Option<String>> {
+        ensure!(full_head(main) && full_head(head), "not a full commit");
+        let range = format!("{main}..{head}");
+        let args = ["rev-list", "--topo-order", &range];
+        let own = self.ws.run_checked(&args, None, None).await?;
+        let newest = own.lines().find(|commit| known.contains(commit));
+        Ok(newest.map(str::to_owned))
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.
@@ -189,6 +206,12 @@ impl Remotes {
     }
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
+        self.fetch_ends(pr, main, head).await?;
+        self.stage_fetched(pr, main, head, now).await
+    }
+
+    /// Fetch `main` and the pull request's head, which have to be these.
+    pub(crate) async fn fetch_ends(&self, pr: u64, main: &str, head: &str) -> Result<()> {
         ensure!(
             pr > 0 && full_head(main) && full_head(head),
             "invalid target"
@@ -208,6 +231,17 @@ impl Remotes {
             at_main.as_deref() == Some(main) && at_head.as_deref() == Some(head),
             "head or main moved"
         );
+        Ok(())
+    }
+
+    /// Merge the ends that [Self::fetch_ends] fetched, on the second host.
+    pub(crate) async fn stage_fetched(
+        &self,
+        pr: u64,
+        main: &str,
+        head: &str,
+        now: Time,
+    ) -> Result<Staged> {
         if self.ws.is_ancestor(head, main).await? {
             return Err(gone("BLOCKED", "already on main"));
         }

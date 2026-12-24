@@ -410,6 +410,7 @@ mod gone;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
+mod in_force;
 mod line;
 mod nightly;
 mod progress;
@@ -941,8 +942,9 @@ impl Worker {
                 && self.lane.here.runs(&b),
             "different build"
         );
+        lane::check_version(r, &b)?;
         crate::asker::check_build(r, &b)?;
-        ensure!(b["replaced"].is_null(), "build replaced");
+        self.lane.in_force(h, &b).await?;
         Ok(b)
     }
     /// `begun` is set before the record says that the run runs.
@@ -962,6 +964,7 @@ impl Worker {
         // Here, so that it does not wait, and again after each wait.
         replaced::check(h.as_ref(), r, &b).await?;
         // Before admission, so that no reused verdict answers for a bad plan.
+        plan::same_plan(r, &b)?;
         plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
         ensure!(
@@ -1091,6 +1094,15 @@ impl Worker {
         if !pending(&r) || !self.owns(&r) {
             return Ok(true);
         }
+        // What it tested can be replaced since it was read, also while the tester was down.
+        let replaced = match result {
+            Ok(s) if matches!(s.status, BuildStatus::Pass | BuildStatus::Fail) => {
+                let from = json!(s.reused.as_ref().map(|reused| &reused.from));
+                in_force::why(h, &r, &from).await?
+            }
+            _ => None,
+        };
+        let replaced = replaced.map(anyhow::Error::msg);
         // Order a pending outcome against the coordinator's tombstone.
         // A restarted or retrying run may no longer have a cancellation hook.
         let (_guard, was_closed) = if let Some(t) = task(&r) {
@@ -1109,7 +1121,11 @@ impl Worker {
         // What it waited for is no reason of its end.
         line::clear(&mut r);
         let ended = anyhow::anyhow!("ended");
-        let result = if cancelled {
+        let void = match cancelled {
+            true => Some(&ended),
+            false => replaced.as_ref(),
+        };
+        let result = if let Some(why) = void {
             if let Ok(summary) = result {
                 let bounded = crate::summary::shared(summary, &self.lane.roots());
                 r["tests"] = json!(bounded.tests);
@@ -1117,7 +1133,7 @@ impl Worker {
                 r["errors"] = json!(bounded.errors);
                 r["errors_total"] = json!(bounded.errors_total);
             }
-            Err(&ended)
+            Err(why)
         } else {
             result.as_ref()
         };

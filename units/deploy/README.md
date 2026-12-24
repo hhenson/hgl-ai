@@ -40,7 +40,8 @@ rolls independently. A unit needs a complete artifact and full release-test
 pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
-in `stalled` while other units roll. A unit whose order ended before the
+in `stalled` while other units roll, and `ways` has the command that gets a unit past
+what holds it, where there is one. A unit whose order ended before the
 install, such as one whose builder is offline, is there too. It gets its next
 order after every other unit that can roll. A new build of it does not wait.
 
@@ -97,8 +98,9 @@ before it can use dependent evidence. A new input cannot repair an old
 package or verdict. When the parent is still in force, deploy waits for a
 new package or release verdict. In deploy status, `waiting` maps the held
 build or run to the retry that caused the wait. An ID mapped to itself
-records a permanent still-in-force refusal. Other units can roll meanwhile, and a
-request for one goes before an ordinary request whose version has no proof yet.
+records a refusal because the work is still in force, whatever command the producer
+adds to it. Other units can roll meanwhile, and a request for one goes before an
+ordinary request whose version has no proof yet.
 
 After the dependency passes, the operator can run
 `hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
@@ -128,14 +130,18 @@ the bridge publishes it. To move a contract to another unit, use
 `hgl-ai deploy override roll`.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
-`hgl-ai restart HOST`. Restart waits for the agent's decision, which
+`hgl-ai restart HOST`. `restarts` in deploy status has the `hgl-ai hold clear` for each
+restart that is not done, also of a host without a report. The `hgl-ai restart` that waits
+for a hold which is cleared goes on waiting where the bridge of the host has answered, as the restart then
+still comes. Else it ends with an error, and `restarts` of the host shows whether one came. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
 marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
-host has the build. It ends when a host joins on a platform that it has no
+host has the build. One that cannot go, such as one whose build was replaced, lets the
+other overrides go first. It ends when a host joins on a platform that it has no
 build for, when only hosts that get no order now are left, and when no host runs
 the unit any longer. `closed` then has the reason.
 
@@ -165,6 +171,33 @@ the order's ID in `flight` of deploy status. There are two such cases:
   A broken unit whose version nobody can tell then holds another roll only by the
   contracts of the two versions of that order and of the prior one in the report.
 
+An install that is still under way after twice `helper_seconds`, 20 minutes by default,
+makes its unit `broken`, too. Once the helper is done or gone, the flight can be ended. Until then `end` is refused, whatever version is there.
+
+An order that the agent cannot begin ends by itself, with nothing installed, and the
+other units go first: its signer is not in the host's `keys.install`, its confirmation
+through `req.deploy.roll` was refused, or the helper gave no status for `inspect_seconds`.
+Where a refused confirmation finds a switch half done, the unit is `broken` instead.
+
+Where rules refuse the pin of a roll-back, the flight stays open and the agent asks
+again. `ways` has the `hgl-ai rules set pins.UNIT` that sets the pin by hand. The agent
+then goes on with that one.
+
+After the set was restored, a host can have a unit in the middle of an order that the set
+no longer has. The report has that order (`order`), and the service puts it in `ended`: the
+agent takes it back, or waits for the repair of a broken unit, and the host then gets orders
+again. The other hosts do meanwhile. A flight in that set which its host has finished before
+is dropped, and its request ends for the other hosts, too. An agent that sees the set
+before the service does so changes nothing until its own order is there. A report from
+an older agent does not have the order.
+That host gets none, and `stalled` names the host and unit.
+
+An order in a host's report that is newer than each order of the set also shows that the set
+was restored. Its overrides can have been carried out since, and rolled back, so they end
+with that reason in `closed`. Ask again for one that was not. Its flight ends in the same
+way, unless the host is in the middle of it. An agent begins no order that is older than
+one that any host has had, and none while a host's report is unreadable.
+
 Any other flight is refused. The request is in `ends` of deploy status until a
 tick decides it, at the latest after `wait`. The command shows `pending` and the
 request's ID after `ask_seconds`. Give the same `--id` again for the outcome.
@@ -180,6 +213,32 @@ override was taken, or a later roll. So is what a signed order rolled, once
 each host with the unit has that version. A signed order is for one host: while
 another one has a different version and that is wanted, it ends with a reason
 in `closed`, unless the rules pin the unit at the order's version.
+
+### Rights on the hub
+
+A new version can need rights on the hub that the one before did not have. Last of all
+before each order the service runs `install rights` (units/install) on the hub's host. It
+names the unit's versions in use: wanted, installed and kept on any host, and the one to
+order. It gives the files from their build records. A right goes with the last version in
+use that has it.
+
+`installer` in `[deploy]` of the service's host file is the path of `hgl-ai-install` of the
+same login, read at the start. Left out, it is where install stages that command,
+`.local/bin/v3/units/install/bin/hgl-ai-install` in the login's home. Health warns with
+`rights` where no file is there.
+
+- The unit waits while there is no installer or it fails, and while the hub lacks a right
+  of the unit's own that this version needs. `stalled` in deploy status has the reason.
+  Each tick asks again, so after `install apply` the roll goes on by itself. Other units go
+  on, unless the unit has the version on one host already.
+- It also waits if no build record has the version's files, as nobody knows its rights
+  then. That holds for a version that the host has or kept, too: while the unit was not in
+  the agent's settings, a right that only this version has can have gone.
+- A left-out right of the operator's or of the hub's settings holds nothing.
+- An override asks too, and rolls whatever the answer. `stalled` then has what is missing.
+  It is the way on, also for a rollback, while the installer cannot run.
+- A unit that a host's agent no longer has does not count for that host. A version that
+  runs there by hand can lose a right that no other version in use has.
 
 ## Limits
 
@@ -208,12 +267,13 @@ is a setting in `[deploy.limits]` of the host file:
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. The larger of the service's figure and the one in the host's report counts. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 | `helper_seconds` | 600 | One call of the helper, an install too. Keep it above `manager_seconds` of a user pair. |
-| `inspect_seconds` | 150 | For an inspection after an install or a roll-back, with its retries. |
+| `inspect_seconds` | 150 | For an inspection before or after an install or after a roll-back, with its retries. They share this one deadline: the agent then stops waiting and the command is cancelled, but its process can take a little longer to be gone. |
 | `inspect_every_seconds`, `inspect_once_seconds` | 5, 15 | Between two of those retries, and the most for one inspection. |
 | `ready_seconds` | 120 | A daemon that started and is not ready for so long has failed. `health_seconds` if that is less. |
 | `ask_seconds` | 30 | One request to another unit, a health question too. A command takes the figure of the set. |
 | `command_health_seconds` | 30 | The health command of a unit that is no service. It also ends with what is left of `health_seconds`. |
 | `reboot_seconds` | 30 | The reboot helper. |
+| `rights_seconds` | 120 | One `install rights` before an order. Keep it above `reload_seconds` of the hub's profile. |
 | `behind_seconds` | 3600 | Health has `behind` for a host that lacks a wanted version for longer. |
 | `binary_every_seconds` | 30 | Between two looks of the service and the agent for their own new program. They end at the second look that shows it. A change counts at once, from the last look. |
 | `exit_poll_milliseconds` | 20 | Between two looks whether a helper has ended, once its output has. |
@@ -229,6 +289,7 @@ checked together: `0 < rest < retire < warn < pressure <= 0.926`,
 `0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
 `own_end_seconds`, `authorisation_seconds`, `inspect_seconds`, `ask_seconds`,
 `command_health_seconds` and `reboot_seconds` at most `helper_seconds`,
+`rights_seconds` at most `missing_round_seconds`,
 `inspect_every_seconds` and `inspect_once_seconds` at most `inspect_seconds`,
 `2 * binary_every_seconds <= max(own_end_seconds, health_seconds)`,
 `max(helper_seconds, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,

@@ -5,6 +5,7 @@ use hgl_ai_deploy::{
     Deploy, Host, Options, Plan, Record, Schemas,
     local::{Helper, Image, Inspection, Report, Settled},
     proto::HostKeys,
+    rights::{Given, Installer},
     round::Store,
 };
 use hgl_ai_kit::{
@@ -66,6 +67,8 @@ mod restarts;
 mod restores;
 #[path = "roll/retries.rs"]
 mod retries;
+#[path = "roll/rights.rs"]
+mod rights;
 #[path = "roll/supervised.rs"]
 #[cfg(feature = "integration")]
 mod supervised;
@@ -73,6 +76,8 @@ mod supervised;
 mod units;
 #[path = "roll/versions.rs"]
 mod versions;
+#[path = "roll/ways.rs"]
+mod ways;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -134,6 +139,7 @@ impl Fleet {
             hub: String::new(),
             credential: PathBuf::new(),
             signer: None,
+            installer: None,
             agent: None,
             file: Some(file),
         };
@@ -161,6 +167,7 @@ impl Fleet {
             credential: PathBuf::new(),
             agent: None,
             signer: None,
+            installer: None,
             file: self.opts.file.clone(),
         }
     }
@@ -335,19 +342,37 @@ impl Fleet {
             .unwrap()
             .value
     }
+    /// Those that are staged for its landing.
+    fn add_files(&self, doc: &mut Value) {
+        let (unit, head) = (doc["unit"].as_str().unwrap(), doc["head"].as_str().unwrap());
+        let staged = self.dir.path().join(head).join(unit);
+        let mut files = json!({});
+        for name in ["unit.toml", "release.toml"] {
+            if let Ok(text) = std::fs::read_to_string(staged.join(name)) {
+                files[format!("units/{unit}/{name}")] = json!(text);
+            }
+        }
+        doc["files"] = files;
+    }
     async fn result(&self, mut doc: Value) {
         let (unit, event, kind, schema) = if doc["kind"] == "release" {
             ("tester", "verdict", "run", "doc.tester.run.v1")
         } else {
             ("builder", "built", "build", "doc.builder.build.v2")
         };
+        // The program goes by the files of the record. The played installer needs none.
+        if self.memory.is_none() && doc["purpose"] == "artifact" && unit == "builder" {
+            self.add_files(&mut doc);
+        }
         self.check(schema, &doc);
         let id = doc["id"].as_str().unwrap();
         self.hub(unit)
             .doc_create(&format!("doc.{unit}.{kind}.{id}"), doc.clone())
             .await
             .unwrap();
-        doc.as_object_mut().unwrap().remove("asked");
+        for key in ["asked", "files"] {
+            doc.as_object_mut().unwrap().remove(key);
+        }
         if unit == "tester" {
             doc["word"] = doc["status"].clone();
         }
@@ -555,6 +580,8 @@ struct Fake {
     authorised: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
+    // It ends after this many more looks.
+    busy_looks: Mutex<usize>,
     unavailable: Mutex<(usize, bool)>,
     // The agent still runs the program that this helper replaced.
     replaced: bool,
@@ -572,6 +599,10 @@ struct Fake {
     pending: Mutex<usize>,
     // The process that the drain has to keep.
     proved: Mutex<Option<u32>>,
+    // The helper gives no status before an install.
+    mute: bool,
+    // When each inspection with a deadline began, and that deadline.
+    looks: Mutex<Vec<[tokio::time::Instant; 2]>>,
     // The health command of MAIN: it was asked, and it answers.
     answer: Option<[tokio::sync::Notify; 2]>,
 }
@@ -597,6 +628,7 @@ impl Fake {
             authorised: None,
             stop: None,
             busy: false,
+            busy_looks: Mutex::new(0),
             unavailable: Mutex::new((0, false)),
             replaced: false,
             unsynced: Mutex::new(vec![]),
@@ -606,6 +638,8 @@ impl Fake {
             alone: false,
             pending: Mutex::new(0),
             proved: Mutex::new(None),
+            mute: false,
+            looks: Mutex::new(vec![]),
             answer: None,
         }
     }
@@ -615,16 +649,22 @@ impl Fake {
 }
 #[async_trait::async_trait]
 impl Helper for Fake {
-    async fn inspect_before(&self, _: tokio::time::Instant) -> Result<Inspection> {
-        let restored = self.calls.lock().unwrap().contains(&"rollback");
+    async fn inspect_before(&self, deadline: tokio::time::Instant) -> Result<Inspection> {
+        let look = [tokio::time::Instant::now(), deadline];
+        self.looks.lock().unwrap().push(look);
+        anyhow::ensure!(!self.mute, "no status");
+        let done = |what| self.calls.lock().unwrap().contains(&what);
+        let (installed, restored) = (done("install"), done("rollback"));
         let mut probe = self.unavailable.lock().unwrap();
-        if probe.1 == restored && probe.0 > 0 {
+        // The look before an install does not count.
+        if installed && probe.1 == restored && probe.0 > 0 {
             probe.0 -= 1;
             anyhow::bail!("busy");
         }
         Ok(self.image.lock().unwrap().clone())
     }
     async fn inspect(&self) -> Result<Inspection> {
+        anyhow::ensure!(!self.mute, "no status");
         Ok(self.image.lock().unwrap().clone())
     }
     async fn check(
@@ -684,6 +724,11 @@ impl Helper for Fake {
         Ok(())
     }
     fn install_in_flight(&self) -> Result<bool> {
+        let mut looks = self.busy_looks.lock().unwrap();
+        if *looks > 0 {
+            *looks -= 1;
+            return Ok(true);
+        }
         Ok(self.busy)
     }
     fn runs_here(&self) -> bool {
@@ -772,6 +817,24 @@ impl Helper for Fake {
     }
 }
 
+/// An installer that has the files of each version, and gives every right.
+struct Generous;
+#[async_trait::async_trait]
+impl Installer for Generous {
+    async fn give(&self, request: &Value, _: &hgl_ai_deploy::limits::Limits) -> Result<Given> {
+        let units = request["in_use"].as_object().unwrap().values();
+        let versions = units.flat_map(|v| v.as_array().unwrap());
+        Ok(Given {
+            read: versions.map(|v| v.as_str().unwrap().into()).collect(),
+            ..Default::default()
+        })
+    }
+}
+fn deploy(opts: Options, key: &Credential) -> Deploy {
+    let deploy = Deploy::new(opts, key.keypair()).unwrap();
+    deploy.with_installer(Arc::new(Generous))
+}
+
 async fn memory() -> (Fleet, hgl_ai_kit::Running) {
     signed_memory(&Credential::generate("signer").unwrap()).await
 }
@@ -798,8 +861,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     );
     f.memory = Some((hub, clock));
     let opts = f.opts();
-    let running = Deploy::new(opts, key.keypair())
-        .unwrap()
+    let running = deploy(opts, key)
         .start(
             f.clients["deploy"].clone(),
             parse_stamp(BOOT).unwrap(),
@@ -1106,7 +1168,12 @@ async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&F
     let dir = f.dir.path();
     std::fs::write(dir.join("conn"), hub.credential("deploy").render()).unwrap();
     std::fs::write(dir.join("sign"), key.render()).unwrap();
-    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url()}});
+    let said = r#"{"ok":true,"messages":[],"left_out":[]}"#;
+    let text = format!("#!/bin/sh\ncat > /dev/null\necho '{said}'\n");
+    std::fs::write(dir.join("installer"), text).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(dir.join("installer"), mode).unwrap();
+    let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"manifests":dir,"taken":f.opts.taken,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url(),"installer":dir.join("installer")}});
     let path = dir.join("host.toml");
     std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
     if let Some(set) = set {
@@ -1377,6 +1444,8 @@ async fn provider_waits_for_both_installed_and_kept_consumers() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains("still consumes"));
+    let way = format!("hgl-ai deploy override roll builder@{MAIN} --reason TEXT");
+    assert_eq!(p.ways["builder"], way);
     running.stop().await.unwrap();
 }
 
@@ -2807,7 +2876,9 @@ async fn still_in_force_retires_only_the_refused_attempt() {
         f.reply(
             "tester",
             "req.tester.again",
-            Reply::refused("run is still in force"),
+            Reply::refused(format!(
+                "run is still in force: `hgl-ai test override fresh {RUN} --reason TEXT`"
+            )),
         )
     };
     let (p, retry) = tokio::join!(f.tick(), refuse());
@@ -3474,6 +3545,11 @@ async fn packed_maker_requires_a_gate_with_base_or_ready_without_base() {
 #[tokio::test(start_paused = true)]
 async fn replaced_packed_maker_retries_the_landed_ask_and_waits_for_repacking() {
     check_signed_repack(Reply::refused("build is still in force")).await;
+    // As the builder says it now.
+    let why = format!(
+        "build is still in force; `hgl-ai build override fresh {PACKAGE} --reason TEXT` replaces it"
+    );
+    check_signed_repack(Reply::refused(why)).await;
     check_signed_repack(Reply::value(json!({"id":"20261218-191002-abcdef"}))).await;
 }
 
@@ -4313,6 +4389,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         hub: String::new(),
         credential: PathBuf::new(),
         signer: None,
+        installer: None,
         agent: Some(hgl_ai_deploy::local::Config {
             platform: "linux-x86_64".into(),
             units: Default::default(),
