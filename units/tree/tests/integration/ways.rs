@@ -276,8 +276,8 @@ fn a_removal_that_lost_a_patch() {
     }
 }
 
-/// A directory in place of the mark moves before the next mark is there. A stop between the
-/// two leaves the way to it.
+/// A directory in place of the mark moves before the next mark is there. A stop on either
+/// side of the next mark leaves the way to it, also after a plain request.
 #[test]
 fn a_renewal_of_a_mark_that_was_cut_short() {
     for plain in [false, true] {
@@ -291,39 +291,81 @@ fn a_renewal_of_a_mark_that_was_cut_short() {
         fs::create_dir_all(&moved).unwrap();
         fs::write(moved.join("held"), "held").unwrap();
         fs::remove_file(&mark).unwrap();
-        let number = json!({"life":70,"moving":moved});
-        fs::write(places.join(".life-demo#12"), number.to_string()).unwrap();
+        let number = json!({"life":70,"moving":[moved]}).to_string();
+        let numbered = places.join(".life-demo#12");
+        fs::write(&numbered, &number).unwrap();
         stalled(&f, &["make"], of(70), REMOVE);
         if plain {
             f.err(&["remove", KEY], Value::Null, "gone");
-        } else {
-            let gone = f.ok(&SALVAGE, Value::Null);
-            assert_eq!(gone["salvage"], json!(moved));
+            f.err(&["remove", KEY], Value::Null, "gone");
         }
+        let gone = f.ok(&SALVAGE, Value::Null);
+        assert_eq!(gone["salvage"], json!(moved));
+        f.err(&SALVAGE, Value::Null, "gone");
+        // The next mark is there, and the renewal is not over.
+        let renewed = fs::read(&mark).unwrap();
+        fs::write(&numbered, &number).unwrap();
+        if plain {
+            f.err(&["remove", KEY], Value::Null, "gone");
+        }
+        assert_eq!(f.ok(&SALVAGE, Value::Null), gone);
+        assert_eq!(fs::read(&mark).unwrap(), renewed);
+        f.err(&SALVAGE, Value::Null, "gone");
         opened_by_hand(&f, &moved);
     }
 }
 
-/// The same while a removal is being finished: its receipt names the directory.
+/// A damaged mark that is a file is linked first, and saved once.
+#[test]
+fn a_renewal_that_stopped_before_the_next_mark() {
+    let f = Fixture::new();
+    f.ok(&["make"], of(70));
+    f.free(KEY, turn("impl"));
+    f.ok(&["remove", KEY], Value::Null);
+    let places = f.root.join("work/.tasks");
+    let mark = places.join(".removed-demo#12");
+    fs::write(&mark, "{").unwrap();
+    let saved = f.root.join("work/salvage/mark-demo#12-abc123/mark.json");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::hard_link(&mark, &saved).unwrap();
+    let number = json!({"life":70,"moving":[saved]});
+    fs::write(places.join(".life-demo#12"), number.to_string()).unwrap();
+    let gone = f.ok(&SALVAGE, Value::Null);
+    assert_eq!(gone["salvage"], json!(saved));
+    assert_eq!(fs::read_to_string(&saved).unwrap(), "{");
+    opened_by_hand(&f, &saved);
+}
+
+/// The same while a removal is being finished. Only the operator's receipt names the
+/// directory, and `reopen` waits for it after either.
 #[test]
 fn a_directory_in_place_of_the_mark_of_a_stopped_removal() {
-    let f = Fixture::new();
-    f.ok(&["make"], make());
-    f.free(KEY, turn("impl"));
-    let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
-    fs::write(&lock, "held").unwrap();
-    f.err(&["remove", KEY], Value::Null, "tree");
-    let mark = f.root.join("work/.tasks/.removed-demo#12");
-    fs::remove_file(&mark).unwrap();
-    fs::create_dir(&mark).unwrap();
-    fs::write(mark.join("held"), "held").unwrap();
-    f.err(&["remove", KEY], Value::Null, "tree");
-    fs::remove_file(&lock).unwrap();
-    let gone = f.ok(&["remove", KEY], Value::Null);
-    let moved = Path::new(gone["mark"].as_str().unwrap());
-    assert!(moved.join("held").is_file() && mark.is_file());
-    stalled(&f, &REOPEN, Value::Null, "unsaved work in salvage/");
-    goes_on(&f, 70);
+    for plain in [false, true] {
+        let f = Fixture::new();
+        f.ok(&["make"], make());
+        f.free(KEY, turn("impl"));
+        let lock = f.root.join("work/clones/demo/refs/heads/q12-fix.lock");
+        fs::write(&lock, "held").unwrap();
+        f.err(&["remove", KEY], Value::Null, "tree");
+        let mark = f.root.join("work/.tasks/.removed-demo#12");
+        fs::remove_file(&mark).unwrap();
+        fs::create_dir(&mark).unwrap();
+        fs::write(mark.join("held"), "held").unwrap();
+        f.err(&["remove", KEY], Value::Null, "tree");
+        fs::remove_file(&lock).unwrap();
+        let new: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
+        let moved = &new["result"]["mark"];
+        assert!(Path::new(moved.as_str().unwrap()).join("held").is_file());
+        let gone = if plain {
+            f.ok(&["remove", KEY], Value::Null)
+        } else {
+            f.ok(&SALVAGE, Value::Null)
+        };
+        assert!(gone["salvage"].is_null(), "{gone}");
+        assert_eq!(gone.get("mark"), (!plain).then_some(moved));
+        stalled(&f, &REOPEN, Value::Null, "unsaved work in salvage/");
+        goes_on(&f, 70);
+    }
 }
 
 /// The first request of the next life can be for a copy.

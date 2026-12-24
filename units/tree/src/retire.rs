@@ -38,7 +38,7 @@ impl Trees {
             if salvage {
                 return self.finish_or_keep(p, true);
             }
-            let receipt = self.finish_place(p)?;
+            let receipt = self.finish_plain(p)?;
             // A plain request may finish an earlier salvage's cleanup, but
             // only the salvage command can return that saved work's path.
             if !receipt["salvage"].is_null() {
@@ -52,24 +52,29 @@ impl Trees {
             let _ = std::fs::remove_dir(&p.root);
         }
         if !real_dir(&p.root)? {
-            if p.task.is_some() && !removed {
-                mkdir(p.root.parent().unwrap())?;
-                if p.moving().is_some() {
-                    // A renewal of the mark stopped halfway. Only the operator hears where.
-                    let receipt = self.renew_mark(p)?;
-                    if salvage {
-                        return Ok(receipt);
-                    }
-                    return Err(TreeError::Refused("gone", format!("{key} is gone")));
+            let moved = !p.moving().is_empty();
+            if p.task.is_some()
+                && (moved && !removed || salvage && (moved || removed && p.life().is_err()))
+            {
+                // A mark that cannot be read, or a renewal of it that stopped halfway, also
+                // after the new mark was there. It is over once the operator hears where the
+                // old one is.
+                let receipt = match p.renewed() {
+                    Some(receipt) => receipt,
+                    None => self.renew_mark(p)?,
+                };
+                if salvage {
+                    p.end_renewal()?;
+                    return Ok(receipt);
                 }
+            } else if p.task.is_some() && !removed {
+                mkdir(p.root.parent().unwrap())?;
                 // With the number of a life left behind, the mark was lost.
                 let lost = p.numbered().symlink_metadata().is_ok();
                 publish(&p.mark(), &json!({"key":key,"life":0,"unknown":lost}))?;
                 if !lost {
                     p.keep_number(0)?;
                 }
-            } else if salvage && p.task.is_some() && p.life().is_err() {
-                return self.renew_mark(p);
             }
             return Err(TreeError::Refused("gone", format!("{key} is gone")));
         }
@@ -92,7 +97,17 @@ impl Trees {
         if salvage {
             return self.finish_or_keep(p, false);
         }
-        self.finish_place(p)
+        self.finish_plain(p)
+    }
+
+    /// [`Trees::finish_place`] for a plain request, which hears of no saved mark. The mark
+    /// of this removal names it, for `reopen`.
+    fn finish_plain(&self, p: &Place) -> Result<Value> {
+        let mut receipt = self.finish_place(p)?;
+        if let Some(receipt) = receipt.as_object_mut() {
+            receipt.remove("mark");
+        }
+        Ok(receipt)
     }
 
     /// Whether the forge has the place's repository now. Asked apart from the clone, which

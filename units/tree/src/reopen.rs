@@ -6,6 +6,7 @@ use crate::place::{Place, User, invalid, publish, real_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 
 const LIFE: &str = "life.json";
 /// The longest reason, as the override contract has it (override.v2).
@@ -107,11 +108,26 @@ impl Place {
         ))
     }
 
-    /// Where a renewal that stopped had already moved the place's mark.
-    pub fn moving(&self) -> Option<PathBuf> {
-        let number = read(&self.numbered()).ok().flatten()?;
-        let to = PathBuf::from(number["moving"].as_str()?);
-        there(&to).then_some(to)
+    /// Where a renewal that is not over saved the place's mark, more than once if it stopped.
+    pub fn moving(&self) -> Vec<PathBuf> {
+        let number = read(&self.numbered()).ok().flatten().unwrap_or_default();
+        let saved = number["moving"].as_array().into_iter().flatten();
+        let saved = saved.filter_map(|to| to.as_str().map(PathBuf::from));
+        saved.filter(|to| there(to)).collect()
+    }
+
+    /// The receipt in the new mark of a renewal that is not over.
+    pub fn renewed(&self) -> Option<Value> {
+        self.life().ok()?;
+        let mut mark = read(&self.mark()).ok().flatten()?;
+        let receipt = mark["result"].take();
+        (!self.moving().is_empty() && receipt["salvage"].is_string()).then_some(receipt)
+    }
+
+    pub fn end_renewal(&self) -> Result<()> {
+        let mut number = read(&self.numbered())?.unwrap_or_default();
+        number["moving"] = Value::Null;
+        publish(&self.numbered(), &number)
     }
 
     /// Whether the retired place does not contradict the life in its removal's journal.
@@ -267,7 +283,8 @@ impl Trees {
 
     /// The mark of a place that is gone cannot be read, so no life gets past it. For the
     /// operator: save it, and mark the place anew. A reopening by hand waits until someone
-    /// dealt with what is saved, since it may name unsaved work.
+    /// dealt with what is saved, since it may name unsaved work. The renewal is over with
+    /// [`Place::end_renewal`].
     pub(crate) fn renew_mark(&self, p: &Place) -> Result<Value> {
         let mark = p.mark();
         let life = p.life_left();
@@ -276,22 +293,23 @@ impl Trees {
             .filter(|number| number["life"].is_u64())
             .unwrap_or_else(|| json!({"life":life.life}));
         // Each has a directory of its own: none takes the name of another.
-        let mut saved: Vec<_> = p.moving().into_iter().collect();
-        if there(&mark) {
-            let to = self.mark_dir(p)?;
-            if mark.is_dir() {
-                // No file replaces it. The number names its new place before it moves, and
-                // keeps the task's place shut until the next mark.
-                number["moving"] = json!(to);
-                publish(&p.numbered(), &number)?;
-            }
+        let mut saved = p.moving();
+        // A file that an earlier try linked is saved.
+        let id = |path: &Path| path.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+        if there(&mark) && !saved.iter().any(|to| id(to) == id(&mark)) {
+            saved.push(self.mark_dir(p)?);
+            // Named before it is there. This also keeps the task's place shut until the
+            // next mark.
+            number["moving"] = json!(saved);
+            publish(&p.numbered(), &number)?;
+            let to = &saved[saved.len() - 1];
+            // No file replaces a directory.
             let moved = if mark.is_dir() {
-                std::fs::rename(&mark, &to)
+                std::fs::rename(&mark, to)
             } else {
-                std::fs::hard_link(&mark, &to)
+                std::fs::hard_link(&mark, to)
             };
             moved.map_err(|e| TreeError::io(&mark, e))?;
-            saved.push(to);
         }
         let salvage = match saved.as_slice() {
             [only] => only.clone(),
@@ -311,8 +329,6 @@ impl Trees {
             &json!({"result":receipt,"old":null,"life":life.life,"unknown":life.unknown,
                 "opened":life.opened,"saved":[salvage]}),
         )?;
-        number["moving"] = Value::Null;
-        publish(&p.numbered(), &number)?;
         Ok(receipt)
     }
 
