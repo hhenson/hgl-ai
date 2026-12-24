@@ -13,7 +13,7 @@ use crate::{
     journal::{Asked, Gate, GateUnit, Journal, Stuck, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     loss::{self, Lost},
-    overrides::Aside,
+    overrides::{Aside, SKIP_MERGE},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
@@ -197,7 +197,7 @@ pub struct Lander {
     /// The first landing attempts of each repository.
     counted: std::sync::Mutex<BTreeMap<String, Counted>>,
     started: Time,
-    /// Each `merge` from the front to [Self::merges], which holds the other end.
+    /// Each `merge` and `skip-merge` from the front to [Self::merges], which holds the other end.
     jobs: mpsc::UnboundedSender<merge::Job>,
     merging: Mutex<mpsc::UnboundedReceiver<merge::Job>>,
     late: std::sync::Mutex<merge::Late>,
@@ -215,7 +215,8 @@ fn landing_file(s: &Settings) -> Result<Value> {
     Ok(file)
 }
 
-/// Whether the sender may override in this repository. The settings and its name.
+/// Whether the sender may override in this repository. The settings and its name. Only
+/// `skip-merge` moves nothing on the forge, so it is for a followed one too.
 fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value, &'a str)> {
     let file = landing_file(s)?;
     ensure!(
@@ -225,11 +226,14 @@ fn permitted<'a>(s: &Settings, req: &Message, ov: &'a Override) -> Result<(Value
         "the landing settings do not name this sender as one that may override"
     );
     ensure!(
-        schema::accepts("override.lander.v1", &req.body),
+        schema::accepts(&format!("override.lander.v{}", req.env.v), &req.body),
         "invalid override request"
     );
     let repo = ov.item.repo.as_deref().context("missing repository")?;
-    ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
+    ensure!(
+        ov.way == SKIP_MERGE || !follow::is_followed(&file, repo),
+        follow::REFUSED
+    );
     Ok((file, repo))
 }
 
@@ -323,7 +327,8 @@ impl Lander {
     pub async fn start(self: &Arc<Self>, service: Service) -> hub::Result<Running> {
         service
             .consume(&["evt.>"])
-            .ways(&["merge", "drop"])
+            .ways(&["merge", "drop", SKIP_MERGE])
+            .override_versions(&[1, 2])
             .start(Front(self.clone()))
             .await
     }
@@ -755,11 +760,10 @@ impl Lander {
         if followed {
             let file = file?;
             lane.served = false;
-            {
-                let mut slot = r.slot.lock().await;
-                if slot.journal.is_some() {
-                    self.let_go(&lane.repo, &mut slot).await;
-                }
+            // Held during the look, so that no merge event is set aside in the middle of it.
+            let mut slot = r.slot.lock().await;
+            if slot.journal.is_some() {
+                self.let_go(&lane.repo, &mut slot).await;
             }
             // No question to the receiver and no mark either: both are pushes.
             let by = follow::By::Followed;
@@ -1905,7 +1909,7 @@ impl Unit for Front {
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let refused = |why: String| Some(WayOutcome::Refused(redact(&why)));
-        if ov.way == "merge" {
+        if ov.way == "merge" || ov.way == SKIP_MERGE {
             return match self.0.hand_over(req, ov).await {
                 Ok(changed) => changed.map(WayOutcome::Done),
                 Err(e) => refused(format!("{e:#}")),

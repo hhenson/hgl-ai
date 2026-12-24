@@ -14,6 +14,17 @@ pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
 const PROBE: &str = "refs/lander/probe/";
 
+/// A read of the forge failed or showed no such ref. It says nothing of a merge, and
+/// passes by itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unread;
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the forge could not be read")
+    }
+}
+
 pub struct Remotes {
     pub ws: GitWorkspace,
     pub forge: GitEndpoint,
@@ -117,7 +128,7 @@ impl Remotes {
         let [base, head] = parents.as_slice() else {
             return Ok(Vec::new());
         };
-        let Some(mark) = self.current_mark().await? else {
+        let Some(mark) = self.current_mark().await.context(Unread)? else {
             return Ok(Vec::new());
         };
         let of = format!("--grep={head}");

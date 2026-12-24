@@ -5,6 +5,7 @@ commands = ["land"]
 provides = [
   "req.lander.land.v1", "doc.lander.queue.v1", "evt.lander.status.v1",
   "evt.lander.landed.v1", "evt.lander.refused.v1", "override.lander.v1",
+  "override.lander.v2",
   "cmd.lander.pending.v1", "file.lander.landing.v1", "landing-attempt.v1",
   "receiver-question.v1"
 ]
