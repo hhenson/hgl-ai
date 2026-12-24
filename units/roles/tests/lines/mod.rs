@@ -189,8 +189,8 @@ fn a_proposal_opens_one_task_in_the_layer_s_repository() {
                     (&json!("wrapper"), &json!(TITLE))
                 );
                 let text = body["body"].as_str().unwrap();
-                let first = "<!-- hgl-ai:layer-change -->\nProposed by the architect for the layer of the role";
-                assert!(text.starts_with(first), "{text}");
+                let opening = "<!-- hgl-ai:layer-change -->\nProposed by the architect for the layer of the role";
+                assert!(text.starts_with(opening), "{text}");
                 assert!(
                     text.contains("note-0311-7c1e") && text.ends_with(TEXT),
                     "{text}"
