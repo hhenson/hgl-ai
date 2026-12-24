@@ -190,6 +190,11 @@ pub fn fold_reading(
     }
     next.exhaustion
         .retain(|e| !window_gone(reading, &e.scope, &e.window));
+    // The plan that a carried exhaustion was spent under stays known through a reading
+    // that names none, for the comparison with the next plan.
+    if next.plan.is_none() && !next.exhaustion.is_empty() {
+        next.plan = prev.and_then(|p| p.plan.clone());
+    }
     merge_reading_exhaustion(&mut next, &reading.exhaustion);
     if let Some(op) = &next.operator {
         next.exhaustion.retain(|e| !op.holds(&e.scope, &e.window));
@@ -205,15 +210,16 @@ fn plan_changed(prev: Option<&UsageRecord>, reading: &AccountReading) -> bool {
     matches!((old, &reading.plan), (Some(old), Some(new)) if old != new)
 }
 
-/// The account no longer has this window: a complete reading does not name it. One with
-/// no window, or with a line that did not parse, may only have missed it.
+/// The account no longer has this window: a complete reading covers its scope and does
+/// not name it. A reading can be of one scope alone (a codex limit with a name), which
+/// says nothing of another; one with a line that did not parse may only have missed it.
 fn window_gone(reading: &AccountReading, scope: &str, window: &str) -> bool {
-    !reading.buckets.is_empty()
-        && reading.unparsed.is_empty()
-        && !reading
-            .buckets
-            .iter()
-            .any(|b| b.scope == scope && b.window == window)
+    let mut of_scope = reading
+        .buckets
+        .iter()
+        .filter(|b| b.scope == scope)
+        .peekable();
+    reading.unparsed.is_empty() && of_scope.peek().is_some() && of_scope.all(|b| b.window != window)
 }
 
 fn active_hold(op: &OperatorHold, reading_obs: hgl_ai_kit::Time) -> Option<OperatorHold> {

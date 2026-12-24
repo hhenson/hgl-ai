@@ -2901,3 +2901,79 @@ fn exhaustion_ends_with_the_plan_or_the_window_it_was_of() {
     let after = fold(&record_from(&both, 1), &next, 2);
     assert_eq!(after.exhaustion, next.exhaustion);
 }
+
+/// hgl-ai#4622: a codex reading is of one limit, so of one scope. Readings of another
+/// scope in between do not end an exhaustion; one of its own scope without the window does.
+#[test]
+fn a_reading_of_another_scope_ends_no_exhaustion() {
+    let bucket = |scope: &str, window: &str, used_pct: f64| UsageBucket {
+        scope: scope.into(),
+        window: window.into(),
+        used_pct,
+        resets_at: Some("20261218T200000Z".into()),
+    };
+    let mut rec: Option<UsageRecord> = None;
+    let steps = [
+        ("20261218T160000Z", bucket("all", "5h", 100.0), vec![]),
+        (
+            "20261218T160500Z",
+            bucket("spark", "week", 100.0),
+            vec!["all"],
+        ),
+        (
+            "20261218T161000Z",
+            bucket("all", "5h", 10.0),
+            vec!["all", "spark"],
+        ),
+        (
+            "20261218T161500Z",
+            bucket("spark", "week", 5.0),
+            vec!["all", "spark"],
+        ),
+        (
+            "20261218T162000Z",
+            bucket("all", "week", 5.0),
+            vec!["spark"],
+        ),
+        ("20261218T162500Z", bucket("spark", "5h", 5.0), vec![]),
+    ];
+    for (place, (at, bucket, spent)) in (1..).zip(steps) {
+        let mut next = reading("host-1", "scopes", at);
+        next.buckets = vec![bucket];
+        let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
+            FoldOutcome::Write(rec) => *rec,
+            other => panic!("{other:?}"),
+        };
+        let scopes: Vec<_> = after.exhaustion.iter().map(|e| e.scope.as_str()).collect();
+        assert_eq!(scopes, spent, "{at}");
+        rec = Some(after);
+    }
+}
+
+/// hgl-ai#4622: readings that name no plan do not hide that it changed.
+#[test]
+fn a_plan_change_is_seen_through_readings_without_a_plan() {
+    for (last, stands) in [("max", false), ("pro", true)] {
+        let mut rec: Option<UsageRecord> = None;
+        let steps = [
+            ("20261218T160000Z", Some("pro"), 100.0, Some("pro"), false),
+            ("20261218T160500Z", None, 10.0, Some("pro"), true),
+            ("20261218T161000Z", None, 10.0, Some("pro"), true),
+            ("20261218T161500Z", Some(last), 10.0, Some(last), stands),
+            // With nothing carried over, the plan is as the reading has it.
+            ("20261218T200000Z", None, 10.0, None, false),
+        ];
+        for (place, (at, plan, used_pct, kept, spent)) in (1..).zip(steps) {
+            let mut next = reading("host-1", "plans", at);
+            next.plan = plan.map(Into::into);
+            next.buckets[0].used_pct = used_pct;
+            let after = match fold_reading(rec.as_ref(), &next, place, None).unwrap() {
+                FoldOutcome::Write(rec) => *rec,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(after.plan.as_deref(), kept, "{last}, {at}");
+            assert_eq!(after.exhaustion.len(), usize::from(spent), "{last}, {at}");
+            rec = Some(after);
+        }
+    }
+}

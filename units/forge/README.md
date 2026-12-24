@@ -915,6 +915,8 @@ comes first and refuses both refs, or follows both.
   `STATE/N.refs.unread` and starts a new one. If a landing may still be under way,
   it refuses and names the process. It cannot see a fence or an owner's merge that
   was accepted and has not ended: see that no push runs before you renew.
+  The file stays in place until the new identity is stored. If `renew` is
+  interrupted, run it again.
 - **Renewal:** `renew N` and the check of an attempt take turns. An attempt that
   the hook has not accepted yet is then refused, because it names the old
   identity. One that it has accepted can still commit, and Git cannot be told

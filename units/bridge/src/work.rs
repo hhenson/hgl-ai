@@ -309,6 +309,10 @@ impl Order<'_> {
         }
         let mut request = json!({"turn_id":id,"seat":seat,"role":cfg.role,"binding":cfg.binding,
             "target":target});
+        // Without it tree refuses the place of a task that was opened again.
+        if let Some(life) = bindings::in_force(value).and_then(|b| b.get("life")) {
+            request["life"] = life.clone();
+        }
         let mut turn = json!({"id":id,"started_at":at,"notes":[],"end_id":new_id(),"task":task,
             "binding":cfg.binding["number"]});
         if let Some((msg, delivered)) = self.note {
