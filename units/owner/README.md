@@ -192,24 +192,30 @@ last `acts_cards` of them. It is written at the start and after each write of a 
 nothing: the page may offer a row, and the owner taps.
 
 - **A card** is a proposal that waited for a tap and got the owner's word. What the table did at
-  once is none, nor a plain button, a proposal refused before its tap, or one closed with its thread.
+  once is none, also where the owner then ended the wait for its event; nor a plain button, a
+  proposal refused before its tap, or one closed with its thread. Of one second, the revision of
+  `doc.owner.ended` says which came last.
 - **`unchanged`:** accepted, whatever came of the request then. **`replaced`:** by a better proposal
   of the deputy; the unit's own new card for a moved head does not count.
-- **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after its end.
+- **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after the
+  change. What the events say is written on the proposal, also while its act is on its way.
 
   | Act | Taken back by |
   | --- | --- |
-  | `rule`, `way` | The key has its earlier value again, by whomever (`evt.rules.changed`). So a hold that is cleared early counts, and one that ends in its time does not |
+  | `rule`, `way` | The first later revision in which the key has its earlier value, by whomever (`evt.rules.changed`). So a hold that is cleared early counts, and one that ends in its time does not |
   | `decision` | Its strike |
   | `priority` | A later proposal or button. A label changed on the forge is not seen |
-  | `deploy` | The version before is there again (`evt.deploy.rolled`, `evt.deploy.rolled_back`) |
+  | `deploy` | One of its hosts has again the version that the roll replaced there (`evt.deploy.rolled`, `evt.deploy.rolled_back`), also where its health failed at once |
   | The others | Nothing: no record of this unit says it |
 
-- **`offer`:** the last `acts_cards` were all taken and none was undone. Never for `way`.
-- **A key that always needs a tap** does not count for `rule`: `powers`, and each key of which unit
-  rules has said so. It says so only where the table let the change through, so until then the
-  cards of such a key count. An offer that is taken lets none of them through: unit rules asks for
-  the tap all the same.
+- **`offer`:** the last `acts_cards` were all taken and none was undone. Never for `way`, nor where
+  one of those cards has something that is not known: a revision of the rules that the hub no longer
+  has, or whether a rule needed its tap.
+- **A change that always needs a tap** does not count for `rule`: `powers`, and each one of which
+  unit rules says so, change by change. It says so only of a request without a tap. So before a
+  tapped rule goes out, unit rules is asked for the same change without `tapped`, at a revision that
+  is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`, so
+  nothing is written. With no such answer the rule goes out all the same.
 - The document does not say whether the row is at once already: that is in `powers`.
 
 ## Search
@@ -378,8 +384,9 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
-| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; whether its key needs a tap, and when it was taken back; its last state once the record has dropped it |
+| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
+| `doc.owner.ended.<thread>.<proposal>` | Nothing: its revision is the place of that end among all others |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the

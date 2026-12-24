@@ -63,7 +63,7 @@ impl Gate {
         Self::with(Live::default()).await
     }
 
-    async fn with(live: Live) -> Self {
+    pub(super) async fn with(live: Live) -> Self {
         let fleet = Fleet::new().await;
         fleet.give_deputy(None, &["quick"]).await;
         fleet.table(powers()).await;
@@ -1014,7 +1014,7 @@ pub(super) fn commit(c: char) -> String {
     c.to_string().repeat(40)
 }
 
-fn land(id: &str, head: &str) -> Value {
+pub(super) fn land(id: &str, head: &str) -> Value {
     // The builds are evidence, which a tap is not.
     json!({ "id": id, "act": "land", "sentence": "Land demo#16.",
         "request": { "kind": LAND, "body": { "thread": "c-ffffffff", "builds": ["7f3a01"] },
@@ -1069,7 +1069,7 @@ impl Gate {
     }
 
     /// demo#16 of the task demo#12 has this head.
-    async fn head(&self, head: &str) {
+    pub(super) async fn head(&self, head: &str) {
         let pull = json!({ "repo": "demo", "number": 16, "head": head,
             "task": { "repo": "demo", "issue": 12 } });
         self.writes_doc("state", "doc.state.pr.demo.16", pull).await;

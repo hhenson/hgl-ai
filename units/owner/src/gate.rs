@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
+    acts::Since,
     ask::{self, Asked, Heard},
     event::{Body, Event, Refused, Sender, passed_text, refuse},
     index::{Index, Noted},
@@ -57,11 +58,16 @@ pub(crate) const PROPOSED: &str = "doc.owner.proposed.";
 const DOING: &str = "doc.owner.doing.";
 /// `<act>`: what was done at once today ([`Count`]).
 const COUNT: &str = "doc.owner.count.";
+/// `<thread>.<proposal>`, written once, as the proposal gets its end: its revision is the place
+/// of that end among all others, which their times in whole seconds do not give.
+const ENDED: &str = "doc.owner.ended.";
 const TASK: &str = "doc.state.task.";
 const WRITE: &str = "req.forge.write";
 const WRITE_V: u32 = 2;
 const SET: &str = "req.rules.set";
 const SET_V: u32 = 1;
+/// Ends the id of a request that only asks whether a change needs a tap ([`without_a_tap`]).
+const UNTAPPED: &str = "-untapped";
 
 /// A proposal as it came, and what the rules made of it then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +91,7 @@ pub(crate) struct Proposed {
     page: Option<String>,
     /// The request of the owner's tap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tap: Option<String>,
+    pub tap: Option<String>,
     /// The requests of taps after which the card was shown again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spent: Vec<String>,
@@ -98,12 +104,9 @@ pub(crate) struct Proposed {
     /// The owner pressed a plain button, and the deputy proposed nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub button: bool,
-    /// Unit rules said that its key needs a tap, whatever the table says.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub needs_tap: bool,
-    /// When it was taken back, where that was within a week ([`crate::acts`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub undone: Option<String>,
+    /// What its cards are counted by ([`crate::acts`]).
+    #[serde(default, skip_serializing_if = "is_nothing")]
+    pub since: Since,
     /// As the record had it last, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Proposal>,
@@ -122,6 +125,10 @@ struct Doing {
     #[serde(default, skip_serializing_if = "is_none_yet")]
     tries: u32,
     out: Out,
+}
+
+fn is_nothing(since: &Since) -> bool {
+    *since == Since::default()
 }
 
 fn is_none_yet(tries: &u32) -> bool {
@@ -229,6 +236,10 @@ struct Came<'a> {
 
 fn proposed_name(thread: &str, id: &str) -> String {
     format!("{PROPOSED}{thread}.{id}")
+}
+
+pub(crate) fn ended_name(thread: &str, id: &str) -> String {
+    format!("{ENDED}{thread}.{id}")
 }
 
 fn doing_name(thread: &str, id: &str) -> String {
@@ -385,6 +396,10 @@ async fn step(
         {
             older.state = ProposalState::Replaced;
             older.ended_at = Some(p.at.clone());
+            create(hub, &ended_name(thread, &older.id), &json!({})).await?;
+        }
+        if matches!(step, Step::End(_)) {
+            create(hub, &ended_name(thread, id), &json!({})).await?;
         }
         match at {
             Some(at) => t.proposals[at] = p.clone(),
@@ -594,8 +609,7 @@ async fn weigh(
         tries: 0,
         dropped: None,
         button: came.button,
-        needs_tap: false,
-        undone: None,
+        since: Since::default(),
         last: None,
     };
     // The one that it replaces makes room for it.
@@ -1056,6 +1070,12 @@ async fn begin(
             }
         }
     };
+    if let Out::Ask(a) = &doing.out
+        && !a.before.is_empty()
+    {
+        // Before the request goes out, so that each of its events finds them.
+        mark(hub, thread, id, |s| s.since.goes_to(&a.before)).await?;
+    }
     let made = match &doing.out {
         Out::Decision { decision, .. } => Some(decision),
         _ => None,
@@ -1944,6 +1964,12 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         }
     };
     let rule = matches!(doing.out, Out::Rule { .. });
+    let tapped = doing.by == Leave::Tap && s.proposal.act == Act::Rule;
+    if tapped && s.since.free != Some(false) {
+        let until = hub.clock().now() + tuning.act_wait();
+        let free = without_a_tap(hub, &doing, body, until).await?;
+        mark(hub, thread, id, |s| s.since.free = free).await?;
+    }
     let draft = draft.id(doing.request());
     let until = hub.clock().now() + tuning.act_wait();
     let answer = hub.request(draft, until).await?;
@@ -1970,7 +1996,7 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
         State::Accepted => return Ok(Sent::Later("accepted, and not done yet".into())),
         // Which keys always need a tap, unit rules alone knows.
         State::Refused if rule && doing.by == Leave::Table && value["needs"] == "tap" => {
-            mark(hub, thread, id, |s| s.needs_tap = true).await?;
+            mark(hub, thread, id, |s| s.since.free = Some(false)).await?;
             let (rules, _) = rules(hub).await?;
             let now = value_of(&rules, key(body));
             again(hub, thread, id, now, Some(doing.tries), limits).await?;
@@ -2000,6 +2026,39 @@ async fn send(hub: &dyn Hub, thread: &str, id: &str, live: &Live) -> Result<Sent
     };
     end(hub, thread, id, &doing, how, limits).await?;
     Ok(Sent::Ended)
+}
+
+/// Whether unit rules would take the change `body` without the owner's tap; `None` where it does
+/// not say. It alone knows, and says so only of a request without one. So it is asked for the
+/// same change without the tap, on a revision that is over: it looks at the rights first, and
+/// then writes nothing, as the revision is stale.
+async fn without_a_tap(
+    hub: &dyn Hub,
+    doing: &Doing,
+    body: &Value,
+    until: Time,
+) -> Result<Option<bool>> {
+    let over = body["if_revision"].as_u64().and_then(|n| n.checked_sub(1));
+    let Some(over) = over else { return Ok(None) };
+    let mut body = body.clone();
+    body["if_revision"] = json!(over);
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("tapped");
+    }
+    let id = format!("{}{UNTAPPED}", doing.request());
+    let draft = Draft::new(SET, body).v(SET_V).id(id);
+    let Answer::Reply(m) = hub.request(draft, until).await? else {
+        return Ok(None);
+    };
+    let Some((_, reply)) = Reply::of(&m.body) else {
+        return Ok(None);
+    };
+    let value = reply.value.unwrap_or_default();
+    Ok(match reply.state {
+        State::Refused if value["needs"] == "tap" => Some(false),
+        State::Done if value["state"] == "stale" => Some(true),
+        _ => None,
+    })
 }
 
 /// Go on with the request `a` of `doing` after its answer; why it has no end yet. With no answer

@@ -3,8 +3,9 @@
 //! and changes nothing.
 //!
 //! The proposals of a thread are read at the start, and again once the thread was written
-//! ([`crate::index::Noted`]). That a rule or a roll was taken back is known only while its
-//! event is read, so it is written on the proposal then ([`Acts::heard`]).
+//! ([`crate::index::Noted`]). What the events say of a rule or a roll is known only while they are
+//! read, so it is written on the proposal then, also before the act has its end
+//! ([`Acts::heard`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +17,7 @@ use hgl_ai_kit::{
     Check, Hub, HubError, Message, Revision,
     clock::{parse_stamp, utc_stamp},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -44,6 +46,204 @@ const ROWS: [Act; 10] = [
     Act::Deploy,
 ];
 
+/// What is known of an act beyond its proposal: whether it needed its tap, and whether it was
+/// taken back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Since {
+    /// A change of the rules: whether unit rules takes it without a tap. None: it did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<bool>,
+    /// The revision of the rules that has the change, and when it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set: Option<Mark>,
+    /// The hosts of a roll.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hosts: BTreeMap<String, Host>,
+    /// A hold that came to its end in its time: nobody took it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    over: bool,
+    /// The key was changed within the week, and the hub no longer has that revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsure: bool,
+    /// When it was taken back, within a week.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undone: Option<String>,
+}
+
+/// A change by its place: a revision of the rules, or the place of an event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Mark {
+    n: u64,
+    at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Host {
+    /// The version that it had before.
+    before: String,
+    /// When it got the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rolled: Option<Mark>,
+}
+
+impl Since {
+    /// The roll goes to these hosts, each with the version that it has. Once.
+    pub(crate) fn goes_to(&mut self, hosts: &BTreeMap<String, String>) {
+        if self.hosts.is_empty() {
+            let host = |before: &String| Host {
+                before: before.clone(),
+                rolled: None,
+            };
+            let hosts = hosts.iter().map(|(name, has)| (name.clone(), host(has)));
+            self.hosts = hosts.collect();
+        }
+    }
+}
+
+/// Whether `later` is at most a week after `at`.
+fn within_a_week(at: &str, later: &str) -> bool {
+    let (Some(at), Some(later)) = (parse_stamp(at), parse_stamp(later)) else {
+        return false;
+    };
+    later - at <= Duration::days(7)
+}
+
+/// Whether a change of the key `changed` can change what `key` has.
+fn touches(changed: &str, key: &str) -> bool {
+    let inside = |key: &str, of: &str| {
+        key.strip_prefix(of)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    inside(changed, key) || inside(key, changed)
+}
+
+/// What an event says that can be of an act.
+enum News<'a> {
+    Rolled {
+        unit: &'a str,
+        host: &'a str,
+        version: &'a str,
+        prior: Option<&'a str>,
+        place: u64,
+    },
+    RolledBack {
+        unit: &'a str,
+        host: &'a str,
+        version: &'a str,
+        prior: &'a str,
+    },
+    Rules {
+        request: Option<&'a str>,
+        revision: u64,
+        keys: Vec<&'a str>,
+        by_rules: bool,
+        /// The rules at that revision, where the hub still has it.
+        rules: Option<Value>,
+    },
+}
+
+impl News<'_> {
+    /// Write down on `s` what this says of it; `own` is the id of its act, and `at` the time of
+    /// the change. The events of one unit come in their order, so the first one after the change
+    /// that leaves the earlier value is the one that took it back.
+    fn tell(&self, own: &str, at: &str, s: &mut Proposed) {
+        let Proposed {
+            proposal, since, ..
+        } = s;
+        if since.undone.is_some() || since.over || since.unsure {
+            return;
+        }
+        let null = Value::Null;
+        let body = proposal.request.as_ref().map_or(&null, |r| &r["body"]);
+        match self {
+            News::Rolled {
+                unit,
+                host,
+                version,
+                prior,
+                place,
+            } if body["unit"] == **unit => {
+                let Some(h) = since.hosts.get_mut(*host) else {
+                    return;
+                };
+                match &h.rolled {
+                    None if body["version"] == **version => {
+                        // It can have changed since the request went out.
+                        if let Some(prior) = prior.filter(|prior| prior != version) {
+                            h.before = prior.to_owned();
+                        }
+                        h.rolled = Some(Mark {
+                            n: *place,
+                            at: at.to_owned(),
+                        });
+                    }
+                    Some(rolled)
+                        if *place > rolled.n
+                            && h.before == *version
+                            && within_a_week(&rolled.at, at) =>
+                    {
+                        since.undone = Some(at.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            News::RolledBack {
+                unit,
+                host,
+                version,
+                prior,
+            } if body["unit"] == **unit && body["version"] == **version => {
+                let back = since.hosts.get(*host).is_some_and(|h| match &h.rolled {
+                    None => true,
+                    Some(rolled) => h.before == *prior && within_a_week(&rolled.at, at),
+                });
+                if back {
+                    since.undone = Some(at.to_owned());
+                }
+            }
+            News::Rules {
+                request,
+                revision,
+                keys,
+                by_rules,
+                rules,
+            } => {
+                let Some(set) = &since.set else {
+                    // A later try has a number behind the id.
+                    let rest = request.and_then(|request| request.strip_prefix(own));
+                    if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-')) {
+                        since.set = Some(Mark {
+                            n: *revision,
+                            at: at.to_owned(),
+                        });
+                    }
+                    return;
+                };
+                let key = body["key"].as_str().unwrap_or_default();
+                if *revision <= set.n
+                    || !within_a_week(&set.at, at)
+                    || !keys.iter().any(|changed| touches(changed, key))
+                {
+                    return;
+                }
+                if *by_rules && store::is_hold(key) && keys.contains(&key) {
+                    since.over = true;
+                    return;
+                }
+                let before = proposal.shows.as_ref().map_or(&null, |shows| &shows["now"]);
+                match rules {
+                    None => since.unsure = true,
+                    Some(rules) if schema::same(&gate::value_of(rules, key), before) => {
+                        since.undone = Some(at.to_owned());
+                    }
+                    Some(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// What the owner did with a card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Word {
@@ -52,29 +252,20 @@ enum Word {
     Replaced,
 }
 
-/// What an act changed, and the value that takes it back.
-#[derive(Debug, Clone, PartialEq)]
-enum Was {
-    /// A key of the rules, its value before, and the revision that has the new one.
-    Rule(String, Value, u64),
-    /// A unit, and its version before.
-    Version(String, String),
-    /// An issue, and whether it had the priority before.
-    Priority(String, bool),
-}
+/// When something ended: its time, and the place of its end among those of one second.
+type End = (String, u64);
 
 /// A card that has had its word.
 #[derive(Debug, Clone)]
 struct Card {
-    thread: String,
-    id: String,
     act: Act,
     word: Word,
-    at: String,
-    /// The key of the rules that it is for.
-    key: Option<String>,
-    was: Option<Was>,
+    end: End,
+    /// The issue of a priority that it changed, and whether it had it before.
+    issue: Option<(String, bool)>,
     undone: bool,
+    /// Something is not known that could speak against an offer.
+    unsure: bool,
 }
 
 /// The priority of an issue was set or taken off, by a card or not.
@@ -82,7 +273,7 @@ struct Card {
 struct Move {
     issue: String,
     on: bool,
-    at: String,
+    end: End,
 }
 
 /// What the proposals of one thread give.
@@ -90,16 +281,8 @@ struct Move {
 struct Cards {
     cards: Vec<Card>,
     moves: Vec<Move>,
-    /// The keys of which unit rules said that they need a tap.
-    told: BTreeSet<String>,
-}
-
-/// Whether `later` is not before `at`, and at most a week after it.
-fn within_a_week(at: &str, later: &str) -> bool {
-    let (Some(at), Some(later)) = (parse_stamp(at), parse_stamp(later)) else {
-        return false;
-    };
-    (Duration::zero()..=Duration::days(7)).contains(&(later - at))
+    /// The rules and the rolls that the owner let through, whose events are listened to.
+    tracked: Vec<Proposed>,
 }
 
 /// The issue of a write of the priority, and whether it sets it.
@@ -109,18 +292,24 @@ fn priority(s: &Proposed) -> Option<(String, bool)> {
     Some((issue, body["op"] == "add_label"))
 }
 
+/// Whether unit rules, or this unit for the table of powers, wants a tap for the change `s`
+/// whatever the table says. Such a card says nothing of its row.
+fn always_a_tap(s: &Proposed) -> bool {
+    let body = s.proposal.request.as_ref().map(|r| &r["body"]);
+    let key = body.and_then(|body| body["key"].as_str());
+    s.proposal.act == Act::Rule
+        && (s.since.free == Some(false) || key.is_some_and(|key| gate::section(key) == "powers"))
+}
+
 impl Cards {
-    fn of(t: &Thread, all: &[Proposed]) -> Self {
+    /// `all` are the proposals of `t`, each with the place of its end.
+    fn of(t: &Thread, all: &[(Proposed, u64)]) -> Self {
         let mut found = Self::default();
-        for s in all {
+        for (s, place) in all {
             let first = &s.proposal;
-            let body = first.request.as_ref().map_or(&Value::Null, |r| &r["body"]);
-            let key = match first.act {
-                Act::Rule | Act::Way => body["key"].as_str().map(str::to_owned),
-                _ => None,
-            };
-            if s.needs_tap {
-                found.told.extend(key.clone());
+            let tracked = matches!(first.act, Act::Rule | Act::Way | Act::Deploy);
+            if tracked && s.tap.is_some() && !s.button {
+                found.tracked.push(s.clone());
             }
             let Some(p) = t.proposal(&first.id).or(s.last.as_ref()) else {
                 continue;
@@ -128,28 +317,32 @@ impl Cards {
             let Some(at) = p.ended_at.clone() else {
                 continue;
             };
-            let done = p.state == ProposalState::Done;
-            if done
-                && first.act == Act::Priority
-                && let Some((issue, on)) = priority(s)
-            {
-                let at = at.clone();
-                found.moves.push(Move { issue, on, at });
+            let end = (at, *place);
+            let moved = priority(s)
+                .filter(|_| first.act == Act::Priority && p.state == ProposalState::Done);
+            if let Some((issue, on)) = moved.clone() {
+                let end = end.clone();
+                found.moves.push(Move { issue, on, end });
             }
             // What the table did had no card, and a button is the owner's own.
-            if s.button || p.by == Some(Leave::Table) {
+            if s.button || p.by == Some(Leave::Table) || always_a_tap(s) {
                 continue;
             }
             // The unit itself showed the card of a landing again with a new head.
-            let shown_again =
-                |n: &Proposed| n.replaces.as_ref() == Some(&first.id) && n.event == s.event;
+            let shown_again = |(n, _): &(Proposed, u64)| {
+                n.replaces.as_ref() == Some(&first.id) && n.event == s.event
+            };
             let word = match p.state {
                 // Taken as it was, whatever came of the request then.
                 ProposalState::Done | ProposalState::Refused if p.by == Some(Leave::Tap) => {
                     Word::Taken
                 }
-                // It was taken, and the owner ended the wait for its event.
-                ProposalState::Declined if s.dropped.is_some() => Word::Taken,
+                // The owner ended the wait for its event. It was taken where it had its tap, and
+                // else the table let it through.
+                ProposalState::Declined if s.dropped.is_some() => match s.tap {
+                    Some(_) => Word::Taken,
+                    None => continue,
+                },
                 ProposalState::Declined => Word::Declined,
                 ProposalState::Replaced if !all.iter().any(shown_again) => Word::Replaced,
                 // The owner gave no word on it.
@@ -158,82 +351,54 @@ impl Cards {
             let struck = || {
                 let id = decision_id(&gate::act_id(&t.id, &first.id));
                 let struck = t.decision(&id).and_then(|d| d.struck_at.as_deref());
-                struck.is_some_and(|struck| within_a_week(&at, struck))
+                struck.is_some_and(|struck| within_a_week(&end.0, struck))
             };
-            let undone = s.undone.is_some() || (first.act == Act::Decision && struck());
-            let change = p.change.as_ref();
-            let change = change.and_then(|id| t.changes.iter().find(|c| c.id == *id));
-            let revision = change.and_then(|c| c.revision);
+            let undone = s.since.undone.is_some() || (first.act == Act::Decision && struck());
+            let unasked =
+                first.act == Act::Rule && word == Word::Taken && s.since.free != Some(true);
+            let issue = moved.and_then(|(issue, on)| {
+                let shows = first.shows.as_ref();
+                let before = shows.and_then(|shows| shows["now"].as_bool());
+                let before = before.unwrap_or(!on);
+                (before != on).then_some((issue, before))
+            });
             found.cards.push(Card {
-                thread: t.id.clone(),
-                id: first.id.clone(),
                 act: first.act,
                 word,
-                was: done.then(|| was(s, key.as_deref(), revision)).flatten(),
-                at,
-                key,
+                end,
+                issue,
                 undone,
+                unsure: s.since.unsure || unasked,
             });
         }
         found
     }
 }
 
-/// What takes the act of `s` back, where the records can say that it was: none where it
-/// changed nothing.
-fn was(s: &Proposed, key: Option<&str>, revision: Option<u64>) -> Option<Was> {
-    let shows = s.proposal.shows.as_ref();
-    match s.proposal.act {
-        Act::Rule | Act::Way => {
-            let (now, then) = (&shows?["now"], &shows?["then"]);
-            let changed = !schema::same(now, then);
-            changed.then_some(Was::Rule(key?.to_owned(), now.clone(), revision?))
-        }
-        Act::Deploy => {
-            let shows = shows?;
-            // Where the hosts differed there is no one version to go back to.
-            let (unit, now) = (shows["unit"].as_str()?, shows["now"].as_str()?);
-            Some(Was::Version(unit.to_owned(), now.to_owned()))
-        }
-        Act::Priority => {
-            let (issue, on) = priority(s)?;
-            let before = shows.and_then(|shows| shows["now"].as_bool());
-            let before = before.unwrap_or(!on);
-            (before != on).then_some(Was::Priority(issue, before))
-        }
-        _ => None,
-    }
-}
-
 /// `doc.owner.acts`, from the last `most` cards of each act.
 fn measure(threads: &BTreeMap<String, Cards>, most: usize) -> Value {
-    let told: BTreeSet<&String> = threads.values().flat_map(|t| &t.told).collect();
     let moves: Vec<&Move> = threads.values().flat_map(|t| &t.moves).collect();
-    // Such a card comes whatever the row says, so it says nothing of the row.
-    let always = |card: &Card| {
-        let key = card.key.as_ref().filter(|_| card.act == Act::Rule);
-        key.is_some_and(|key| gate::section(key) == "powers" || told.contains(key))
-    };
-    let undone = |card: &Card| match &card.was {
+    let undone = |card: &Card| match &card.issue {
         _ if card.undone => true,
-        Some(Was::Priority(issue, before)) => moves.iter().any(|m| {
-            let back = m.issue == *issue && m.on == *before && m.at > card.at;
-            back && within_a_week(&card.at, &m.at)
+        Some((issue, before)) => moves.iter().any(|m| {
+            let back = m.issue == *issue && m.on == *before && m.end > card.end;
+            back && within_a_week(&card.end.0, &m.end.0)
         }),
-        _ => false,
+        None => false,
     };
     let mut rows = Vec::new();
     for act in ROWS {
         let all = threads.values().flat_map(|t| &t.cards);
-        let mut cards: Vec<&Card> = all.filter(|c| c.act == act && !always(c)).collect();
+        let mut cards: Vec<&Card> = all.filter(|c| c.act == act).collect();
         if cards.is_empty() {
             continue;
         }
-        cards.sort_by(|a, b| (&b.at, &b.thread, &b.id).cmp(&(&a.at, &a.thread, &a.id)));
+        cards.sort_by(|a, b| b.end.cmp(&a.end));
         cards.truncate(most);
         let count = |word: Word| cards.iter().filter(|c| c.word == word).count();
         let taken = count(Word::Taken);
         let back = cards.iter().filter(|c| undone(c)).count();
+        let sure = cards.iter().all(|c| !c.unsure);
         rows.push(json!({
             "act": act,
             "cards": cards.len(),
@@ -242,7 +407,7 @@ fn measure(threads: &BTreeMap<String, Cards>, most: usize) -> Value {
             "replaced": count(Word::Replaced),
             "undone": back,
             // A way of working always waits for a tap.
-            "offer": act != Act::Way && taken == most && back == 0,
+            "offer": act != Act::Way && taken == most && back == 0 && sure,
         }));
     }
     json!({ "rows": rows })
@@ -312,67 +477,69 @@ impl Acts {
         }
     }
 
-    /// Mark each card that the event `msg`, whose body its contract accepts, takes back within
-    /// a week.
+    /// Write down what the event `msg`, whose body its contract accepts, says of the rules and
+    /// the rolls that the owner let through, on their way or done.
     pub(crate) async fn heard(&self, hub: &dyn Hub, msg: &Message) -> Result<()> {
         let b = &msg.body;
         let text = |field: &str| b[field].as_str().unwrap_or_default();
         let kind = msg.env.kind.as_str();
         let roll = [ROLLED, ROLLED_BACK].contains(&kind);
-        // A hold that ends in its time is not taken back by anybody.
-        if !roll && b["by"] == "rules" {
+        self.catch_up(hub).await?;
+        let tracked: Vec<(String, Proposed)> = {
+            let held = self.held();
+            let all = held.threads.iter();
+            let all = all.flat_map(|(id, t)| t.tracked.iter().map(move |s| (id, s)));
+            all.filter(|(_, s)| (s.proposal.act == Act::Deploy) == roll)
+                .map(|(id, s)| (id.clone(), s.clone()))
+                .collect()
+        };
+        if tracked.is_empty() {
             return Ok(());
         }
-        self.catch_up(hub).await?;
+        let (unit, host, version) = (text("unit"), text("host"), text("version"));
+        let news = match kind {
+            ROLLED => News::Rolled {
+                unit,
+                host,
+                version,
+                prior: b["prior"].as_str(),
+                place: msg.place.seq,
+            },
+            ROLLED_BACK => News::RolledBack {
+                unit,
+                host,
+                version,
+                prior: text("prior"),
+            },
+            _ => {
+                let revision = b["revision"].as_u64().unwrap_or_default();
+                // Never the rules of now: they do not say what this change made of a key.
+                let doc = match tracked.iter().any(|(_, s)| s.since.set.is_some()) {
+                    true => hub.doc_get_at(RULES, Revision(revision)).await?,
+                    false => None,
+                };
+                let keys = b["keys"].as_array().into_iter().flatten();
+                News::Rules {
+                    request: b["request"].as_str(),
+                    revision,
+                    keys: keys.filter_map(Value::as_str).collect(),
+                    by_rules: text("by") == "rules",
+                    rules: doc.map(|doc| doc.value),
+                }
+            }
+        };
         let at = match roll {
             true => utc_stamp(msg.env.time),
             false => text("stamp").to_owned(),
         };
-        let version = text(if kind == ROLLED { "version" } else { "prior" });
-        let keys = b["keys"].as_array().into_iter().flatten();
-        let sections: BTreeSet<&str> = keys.filter_map(Value::as_str).map(gate::section).collect();
-        let revision = b["revision"].as_u64().unwrap_or_default();
-        let about = |card: &&Card| {
-            !card.undone
-                && within_a_week(&card.at, &at)
-                && match &card.was {
-                    Some(Was::Rule(key, _, since)) => {
-                        !roll && revision > *since && sections.contains(gate::section(key))
-                    }
-                    Some(Was::Version(unit, before)) => {
-                        roll && at > card.at && unit == text("unit") && before == version
-                    }
-                    _ => false,
-                }
-        };
-        let found: Vec<Card> = {
-            let held = self.held();
-            let all = held.threads.values().flat_map(|t| &t.cards);
-            all.filter(about).cloned().collect()
-        };
-        if found.is_empty() {
-            return Ok(());
-        }
-        let rules = match roll {
-            true => Value::Null,
-            // The hub can have dropped that revision.
-            false => match hub.doc_get_at(RULES, Revision(revision)).await? {
-                Some(doc) => doc.value,
-                None => hub
-                    .doc_get(RULES)
-                    .await?
-                    .map(|d| d.value)
-                    .unwrap_or_default(),
-            },
-        };
-        for card in found {
-            if let Some(Was::Rule(key, before, _)) = &card.was
-                && !schema::same(&gate::value_of(&rules, key), before)
-            {
-                continue;
+        for (thread, s) in tracked {
+            let id = &s.proposal.id;
+            let own = gate::act_id(&thread, id);
+            let mut next = s.clone();
+            news.tell(&own, &at, &mut next);
+            if next != s {
+                gate::mark(hub, &thread, id, |s| news.tell(&own, &at, s)).await?;
             }
-            let undone = |s: &mut Proposed| s.undone = Some(at.clone());
-            gate::mark(hub, &card.thread, &card.id, undone).await?;
         }
         Ok(())
     }
@@ -439,7 +606,12 @@ async fn cards(hub: &dyn Hub, id: &str) -> Result<Cards> {
     }
     let mut all = Vec::new();
     for name in names {
-        all.extend(store::read::<Proposed>(hub, &name).await?);
+        let Some(s) = store::read::<Proposed>(hub, &name).await? else {
+            continue;
+        };
+        // It is written once, so its revision is its place among all ends.
+        let ended = hub.doc_get(&gate::ended_name(id, &s.proposal.id)).await?;
+        all.push((s, ended.map_or(0, |doc| doc.revision.0)));
     }
     // After them: a proposal that the record drops meanwhile touches the thread again.
     let thread = store::show_full(hub, id).await?;
@@ -452,22 +624,19 @@ mod tests {
 
     fn card(n: usize, act: Act, word: Word) -> Card {
         Card {
-            thread: "c-00000001".into(),
-            id: format!("p-{n:03}"),
             act,
             word,
-            at: format!("202612{:02}T{:02}0000Z", 1 + n / 24, n % 24),
-            key: None,
-            was: None,
+            end: (format!("202612{:02}T{:02}0000Z", 1 + n / 24, n % 24), 1),
+            issue: None,
             undone: false,
+            unsure: false,
         }
     }
 
-    fn row(cards: Vec<Card>, told: &[&str]) -> Value {
+    fn row(cards: Vec<Card>) -> Value {
         let cards = Cards {
             cards,
-            moves: Vec::new(),
-            told: told.iter().map(|key| (*key).to_owned()).collect(),
+            ..Cards::default()
         };
         let value = measure(&BTreeMap::from([("c-00000001".into(), cards)]), 20);
         assert!(schema::accepts("doc.owner.acts.v1", &value), "{value}");
@@ -480,9 +649,9 @@ mod tests {
 
     #[test]
     fn enough_is_twenty_cards_taken_unchanged() {
-        assert_eq!(row(taken(Act::Task, 19), &[])["offer"], false);
+        assert_eq!(row(taken(Act::Task, 19))["offer"], false);
         assert_eq!(
-            row(taken(Act::Task, 20), &[]),
+            row(taken(Act::Task, 20)),
             json!({ "act": "task", "cards": 20, "unchanged": 20, "declined": 0, "replaced": 0,
                 "undone": 0, "offer": true })
         );
@@ -490,45 +659,50 @@ mod tests {
             // The oldest is no longer among the last 20.
             let mut cards = taken(Act::Task, 20);
             cards.push(card(0, Act::Task, word));
-            assert_eq!(row(cards, &[])["offer"], true);
+            assert_eq!(row(cards)["offer"], true);
             let mut cards = taken(Act::Task, 20);
             cards.push(card(21, Act::Task, word));
-            let row = row(cards, &[]);
+            let row = row(cards);
             assert_eq!((&row["unchanged"], &row[field]), (&json!(19), &json!(1)));
             assert_eq!((&row["cards"], &row["offer"]), (&json!(20), &json!(false)));
         }
         let mut cards = taken(Act::Task, 20);
         cards[3].undone = true;
-        let row = row(cards, &[]);
+        let row = row(cards);
         assert_eq!((&row["unchanged"], &row["undone"]), (&json!(20), &json!(1)));
         assert_eq!(row["offer"], false);
     }
 
+    /// Of one second, the place says which came last.
     #[test]
-    fn what_always_needs_a_tap_is_never_offered() {
-        let way = row(taken(Act::Way, 20), &[]);
-        assert_eq!((&way["cards"], &way["offer"]), (&json!(20), &json!(false)));
-        let rules = |key: &str| {
-            let mut cards = taken(Act::Rule, 20);
-            cards[0].key = Some(key.into());
-            for card in &mut cards[1..] {
-                card.key = Some("tasks_in_hand".into());
-            }
-            cards
-        };
-        assert_eq!(row(rules("fleet.open_prs.demo"), &[])["offer"], true);
-        let none: &[&str] = &[];
-        for (key, told) in [("powers.task", none), ("review", &["review"])] {
-            let row = row(rules(key), told);
-            assert_eq!((&row["cards"], &row["offer"]), (&json!(19), &json!(false)));
+    fn the_last_cards_of_one_second_go_by_their_place() {
+        for (place, offer) in [(0, true), (2, false)] {
+            let mut cards = vec![card(1, Act::Task, Word::Taken); 20];
+            let mut declined = card(1, Act::Task, Word::Declined);
+            declined.end.1 = place;
+            cards.insert(0, declined);
+            assert_eq!(row(cards)["offer"], offer, "{place}");
         }
+    }
+
+    #[test]
+    fn what_needs_a_tap_or_is_not_known_is_not_offered() {
+        let way = row(taken(Act::Way, 20));
+        assert_eq!((&way["cards"], &way["offer"]), (&json!(20), &json!(false)));
+        let mut cards = taken(Act::Rule, 20);
+        assert_eq!(row(cards.clone())["offer"], true);
+        cards[7].unsure = true;
+        let row = row(cards);
+        assert_eq!(
+            (&row["unchanged"], &row["offer"]),
+            (&json!(20), &json!(false))
+        );
     }
 
     #[test]
     fn a_week_has_seven_days() {
         let at = "20261201T100000Z";
         for (later, is) in [
-            ("20261201T095959Z", false),
             (at, true),
             ("20261207T120000Z", true),
             ("20261208T100000Z", true),
@@ -536,6 +710,19 @@ mod tests {
             ("20261209T090000Z", false),
         ] {
             assert_eq!(within_a_week(at, later), is, "{later}");
+        }
+    }
+
+    #[test]
+    fn a_change_touches_what_is_inside_it_and_around_it() {
+        for (changed, key, is) in [
+            ("fleet", "fleet.open_prs.demo", true),
+            ("fleet.open_prs.demo", "fleet", true),
+            ("dispatch_hold", "dispatch_hold.1", true),
+            ("dispatch_hold.2", "dispatch_hold.1", false),
+            ("dispatch_hold.1", "dispatch_hold.12", false),
+        ] {
+            assert_eq!(touches(changed, key), is, "{changed} {key}");
         }
     }
 }
