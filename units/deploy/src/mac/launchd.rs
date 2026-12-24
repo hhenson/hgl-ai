@@ -207,6 +207,10 @@ impl<'a> Pair<'a> {
         }))
     }
 
+    pub(super) fn idle(&self, slot: Slot) -> Result<bool> {
+        Ok(self.look(slot)?.is_none())
+    }
+
     pub(super) fn pid(&self, slot: Slot) -> Result<Option<i32>> {
         Ok(self.look(slot)?.and_then(|job| job.pid))
     }
@@ -305,7 +309,11 @@ impl<'a> Pair<'a> {
     pub(super) fn start(&self, slot: Slot) -> Result<()> {
         let started = self.up(slot);
         if started.is_err() {
-            let _ = self.end(slot);
+            // Only the new version is there to start from.
+            let _ = match self.hands_over {
+                true => self.end(slot, |_| Ok(Some(true))),
+                false => self.stop(slot),
+            };
         }
         started
     }
@@ -323,25 +331,45 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// End the slot, which gets no time for its work where the unit hands over: the version
-    /// is taken back.
-    pub(super) fn end(&self, slot: Slot) -> Result<()> {
-        if !self.hands_over {
-            return self.stop(slot);
-        }
-        if self.pid(slot)?.is_some() {
-            self.kill(slot)?;
-        }
+    /// End the slot of a unit that hands over. A process gets no time for its work if
+    /// `rejected` says that it runs the version taken back. One of the version put back can
+    /// have started right before the stop: that finishes its work, and this waits.
+    ///
+    /// launchd signals a label, not one process. But it starts no other one for a service
+    /// that it was told to unload. So the stop comes first, and then only the process that
+    /// was looked at can get the SIGKILL.
+    pub(super) fn end(
+        &self,
+        slot: Slot,
+        rejected: impl Fn(i32) -> Result<Option<bool>>,
+    ) -> Result<()> {
         self.ask_to_stop(slot)?;
-        self.gone(slot, true)
+        let mut killed = None;
+        while let Some(job) = self.look(slot)? {
+            if let Some(pid) = job.pid.filter(|pid| killed != Some(*pid)) {
+                match rejected(pid)? {
+                    Some(false) => {}
+                    Some(true) => {
+                        let target = self.target(slot);
+                        if self.change(&["kill", "SIGKILL", &target], REQUEST)?.ok() {
+                            killed = Some(pid);
+                        }
+                    }
+                    None => self.changed(slot, pid)?,
+                }
+            }
+            self.sys.pause();
+        }
+        Ok(())
     }
 
-    /// SIGKILL to the process that launchd has under the label at this moment. By the label
-    /// and not by a PID, which can be another program's by now. The status says little: the
-    /// process can have ended.
-    fn kill(&self, slot: Slot) -> Result<()> {
-        let target = self.target(slot);
-        self.change(&["kill", "SIGKILL", &target], REQUEST)?;
+    /// `pid` could not be judged. That is right only if it has ended.
+    fn changed(&self, slot: Slot, pid: i32) -> Result<()> {
+        ensure!(
+            self.pid(slot)? != Some(pid),
+            "{} runs neither the version put back nor the one taken back",
+            self.label(slot)
+        );
         Ok(())
     }
 
@@ -352,13 +380,13 @@ impl<'a> Pair<'a> {
     }
 
     /// SIGTERM, and the end of all its processes. launchd starts none of them again.
-    fn stop(&self, slot: Slot) -> Result<()> {
+    pub(super) fn stop(&self, slot: Slot) -> Result<()> {
         if self.look(slot)?.is_none() {
             return Ok(());
         }
         // Its status says little: it can fail for a service that is ending already.
         self.change(&["bootout", &self.target(slot)], Duration::MAX)?;
-        self.gone(slot, false)
+        self.gone(slot)
     }
 
     /// The same without a wait for the end.
@@ -386,50 +414,36 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    fn gone(&self, slot: Slot, kill: bool) -> Result<()> {
-        while let Some(job) = self.look(slot)? {
-            if kill && job.pid.is_some() {
-                self.kill(slot)?;
-            }
+    fn gone(&self, slot: Slot) -> Result<()> {
+        while self.look(slot)?.is_some() {
             self.sys.pause();
         }
         Ok(())
     }
 
-    /// End the slot's process if it runs the version taken back. `rejected` tells by its
-    /// PID, or gives none for a program of neither version. The process can end meanwhile,
-    /// and launchd then starts another one, from the program put back: that one is looked
-    /// at in its turn. So the PID is compared once more right before the signal. launchd
-    /// takes that for a label only, not for one process of it: a process that starts between
-    /// the two would get it, and launchd then starts the next one.
-    pub(super) fn end_rejected(
+    /// Whether the slot's process runs the version taken back. `rejected` tells by its PID, or
+    /// gives none for a program of neither version. The process can end meanwhile, and
+    /// launchd then starts another one, which is looked at in its turn.
+    pub(super) fn runs_rejected(
         &self,
         slot: Slot,
         rejected: impl Fn(i32) -> Result<Option<bool>>,
-    ) -> Result<()> {
-        let label = self.label(slot);
+    ) -> Result<bool> {
         for _ in 0..3 {
             let Some(pid) = self.pid(slot)? else {
-                return Ok(());
+                return Ok(false);
             };
             match rejected(pid)? {
-                Some(false) => return Ok(()),
-                Some(true) => {
-                    if self.pid(slot)? != Some(pid) {
-                        continue;
-                    }
-                    self.kill(slot)?;
-                    while self.pid(slot)? == Some(pid) {
-                        self.sys.pause();
-                    }
-                }
-                None => ensure!(
-                    self.pid(slot)? != Some(pid),
-                    "{label} runs neither the version put back nor the one taken back"
-                ),
+                Some(false) => return Ok(false),
+                Some(true) if self.pid(slot)? == Some(pid) => return Ok(true),
+                Some(true) => {}
+                None => self.changed(slot, pid)?,
             }
         }
-        bail!("{label} did not stay the same while its program was looked at")
+        bail!(
+            "{} did not stay the same while its program was looked at",
+            self.label(slot)
+        )
     }
 
     /// Each program file of a process, by `files::identity`. Empty if it has ended.

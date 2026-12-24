@@ -203,7 +203,7 @@ fn run(place: &Place, sys: &dyn System, verb: Verb, reservation: Option<&File>) 
         Verb::Rollback => unit.rollback()?,
         Verb::Start(slot) => unit.start(slot)?,
         Verb::Drain => unit.drain()?,
-        Verb::Abandon => unit.abandon()?,
+        Verb::Abandon => return Ok(unit.abandon()?.into()),
     }
     Ok(String::new())
 }
@@ -619,6 +619,7 @@ impl<'a> Unit<'a> {
     }
 
     fn settled_slot(&self) -> Result<Slot> {
+        ensure!(self.ending()?.is_none(), "an abandon is not finished");
         match self.selection()?.1 {
             Selection::Active(slot) => Ok(slot),
             _ => bail!("standby busy"),
@@ -684,19 +685,24 @@ impl<'a> Unit<'a> {
         pid.filter(|pid| *pid > 1).context("invalid proof")
     }
 
-    fn abandon(&self) -> Result<()> {
+    /// `alone` if only the selected slot is loaded at the end. Its process can be the one from
+    /// before the roll, so the agent then needs no new start of it.
+    fn abandon(&self) -> Result<&'static str> {
         let pair = self.pair()?;
+        // One that was cut off here: launchd was told to unload this slot. It can still run,
+        // and nothing would start it again.
+        if let Some(slot) = self.ending()? {
+            self.end(&pair, slot)?;
+        }
         let slot = match self.selection()?.1 {
             Selection::Starting(incoming) => {
-                pair.end(incoming)?;
+                self.end(&pair, incoming)?;
                 self.select("", incoming.other())?;
                 incoming.other()
             }
             // A drain that was cut off. The old process can have ended already, so finish
-            // the switch. The new slot starts again below, from the version put back. The
-            // old one works on until its end, unless it has the version taken back.
+            // the switch. The new slot starts again below, from the version put back.
             Selection::Switching(incoming) => {
-                self.end_rejected(&pair, incoming.other())?;
                 pair.retire(incoming.other())?;
                 self.select("", incoming)?;
                 incoming
@@ -704,26 +710,65 @@ impl<'a> Unit<'a> {
             Selection::Active(slot) => slot,
             Selection::Legacy => bail!("bad selection"),
         };
-        if !self.profile.hands_over {
-            return pair.restart(slot);
+        if self.profile.hands_over {
+            // The old slot too, whose drain can be complete: it works on until its end, but
+            // not with the version taken back.
+            self.end_rejected(&pair, slot.other())?;
+            self.end_rejected(&pair, slot)?;
+            pair.up(slot)?;
+        } else {
+            pair.restart(slot)?;
         }
-        self.end_rejected(&pair, slot)?;
-        pair.up(slot)
+        Ok(if pair.idle(slot.other())? {
+            "alone\n"
+        } else {
+            ""
+        })
     }
 
     /// Of a unit that hands over: a process of the version taken back has to go, whether the
     /// switch or a crash of the old one started it. One of the version put back has work
     /// under way.
     fn end_rejected(&self, pair: &Pair, slot: Slot) -> Result<()> {
-        if !self.profile.hands_over || self.action != "rollback" {
-            return Ok(());
+        if self.action == "rollback" && pair.runs_rejected(slot, |pid| self.rejected(pair, pid))? {
+            self.end(pair, slot)?;
+        }
+        Ok(())
+    }
+
+    fn end(&self, pair: &Pair, slot: Slot) -> Result<()> {
+        if !self.profile.hands_over {
+            return pair.stop(slot);
+        }
+        let note = self.state.join("ending");
+        self.publish(&note, slot.letter().as_bytes(), 0o600)?;
+        pair.end(slot, |pid| self.rejected(pair, pid))?;
+        self.sys.step()?;
+        files::remove(&note)?;
+        sync_dir(&self.state)
+    }
+
+    /// The slot whose end was begun and is not known.
+    fn ending(&self) -> Result<Option<Slot>> {
+        let note = self.state.join("ending");
+        if note.symlink_metadata().is_err() {
+            return Ok(None);
+        }
+        let slot = Slot::parse(&text(&note)?).context("bad ending")?;
+        Ok(Some(slot))
+    }
+
+    /// Whether a process runs the version taken back. None: neither that nor the other one.
+    fn rejected(&self, pair: &Pair, pid: i32) -> Result<Option<bool>> {
+        if self.action != "rollback" {
+            return Ok(Some(true));
         }
         let good = self.program(&self.live.join("old"))?;
         let rejected = self.program(&self.live.join("new"))?;
-        pair.end_rejected(slot, |pid| match self.version_of(pair, pid)? {
-            Some(program) if program == good => Ok(Some(false)),
-            Some(program) if program == rejected => Ok(Some(true)),
-            _ => Ok(None),
+        Ok(match self.version_of(pair, pid)? {
+            Some(program) if program == good => Some(false),
+            Some(program) if program == rejected => Some(true),
+            _ => None,
         })
     }
 

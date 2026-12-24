@@ -50,6 +50,10 @@ struct Fake {
     print_fails: Cell<bool>,
     /// Another process has the slot after the next look at a program.
     crash: Cell<bool>,
+    /// The same right before the next request to stop is taken.
+    crash_at_stop: Cell<bool>,
+    /// The program of each process that got a SIGKILL.
+    kills: RefCell<Vec<Vec<u8>>>,
 }
 
 impl Fake {
@@ -148,16 +152,24 @@ impl Fake {
             ["bootout", target] => {
                 let mut jobs = self.jobs.borrow_mut();
                 let job = jobs.get_mut(&label(target)).unwrap();
+                if self.crash_at_stop.take() {
+                    self.spawn(job);
+                }
                 let again = std::mem::replace(&mut job.ending, true);
                 (if again { 37 } else { 0 }, String::new())
             }
             ["kill", "SIGKILL", target] => {
                 let label = label(target);
-                let ending = self.jobs.borrow().get(&label).map(|job| job.ending);
-                match ending {
-                    None => return (113, String::new()),
-                    Some(true) => drop(self.jobs.borrow_mut().remove(&label)),
-                    Some(false) => self.crash(&label),
+                let mut jobs = self.jobs.borrow_mut();
+                let Some(job) = jobs.get_mut(&label) else {
+                    return (113, String::new());
+                };
+                let killed = job.process.take().map(|process| process.program);
+                self.kills.borrow_mut().extend(killed);
+                if job.ending {
+                    jobs.remove(&label);
+                } else {
+                    self.spawn(job);
                 }
                 (0, String::new())
             }
@@ -308,6 +320,8 @@ impl Fixture {
             disabled: RefCell::new("disabled services = {\n\t\"other\" => disabled\n}\n".into()),
             print_fails: Cell::default(),
             crash: Cell::default(),
+            crash_at_stop: Cell::default(),
+            kills: RefCell::default(),
         };
         let f = Self {
             place,
@@ -364,6 +378,12 @@ impl Fixture {
         let active = self.sys.active().into_iter();
         let pids = active.filter(|(_, _, runs)| *runs == program);
         pids.map(|(_, pid, _)| pid).max()
+    }
+    /// The program of each process, also of those that were told to stop.
+    fn all(&self) -> Vec<Vec<u8>> {
+        let jobs = self.sys.jobs.borrow();
+        let programs = jobs.values().filter_map(|job| job.process.as_ref());
+        programs.map(|process| process.program.clone()).collect()
     }
     fn drain(&self, proved: &str) -> Result<String> {
         let path = self.sys.dir.join("stage/proved");
@@ -725,10 +745,13 @@ fn a_roll_that_is_cut_off_anywhere_ends_with_one_worker_and_can_be_followed() {
 
 #[test]
 fn a_roll_back_that_is_cut_off_anywhere_can_be_repeated() {
-    for reboot in [false, true] {
+    for (reboot, hands_over) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut cuts = 0;
         loop {
-            let f = Fixture::service();
+            let f = match hands_over {
+                true => Fixture::bridge(),
+                false => Fixture::service(),
+            };
             f.install("two", TWO, ONE);
             f.ok("start-b");
             f.sys.steps.set(Some(cuts));
@@ -1026,15 +1049,54 @@ fn an_interrupted_switch_leaves_no_process_of_the_version_taken_back() {
         }
         f.ok("rollback");
         f.sys.working.set(true);
-        f.ok("abandon");
-        for job in f.sys.jobs.borrow().values() {
-            assert_eq!(job.process.as_ref().unwrap().program, program("one"));
-        }
-        assert!(f.sys.jobs.borrow()[A].ending);
+        // Only a slot that runs alone needs no new start for its proof.
+        assert_eq!(f.ok("abandon"), if crash { "alone\n" } else { "" });
+        assert_eq!(f.all(), vec![program("one"); if crash { 1 } else { 2 }]);
         f.selected("b");
         f.sys.finish();
         f.runs(B, "one");
     }
+}
+
+/// The same after the drain, whose reply was lost: the agent asked again, found the new
+/// process failed and took the roll back.
+#[test]
+fn a_complete_switch_leaves_no_process_of_the_version_taken_back() {
+    let f = Fixture::bridge();
+    f.install("two", TWO, ONE);
+    f.ok("start-b");
+    let new = f.newest().unwrap();
+    f.sys.crash(A);
+    f.sys.working.set(true);
+    f.drain(&format!("{new}\n")).unwrap();
+    f.selected("b");
+    assert_eq!(f.all(), [program("two"), program("two")]);
+    f.ok("rollback");
+    assert_eq!(f.ok("abandon"), "alone\n");
+    assert_eq!(f.all(), [program("one")]);
+    f.runs(B, "one");
+}
+
+/// launchd starts a process of the version put back right before it takes the stop of the
+/// rejected one. That one ends in its own time, and then the slot starts again.
+#[test]
+fn a_process_of_the_version_put_back_is_never_killed() {
+    let f = Fixture::bridge();
+    f.install("two", TWO, ONE);
+    f.sys.crash(A);
+    f.ok("rollback");
+    f.sys.crash_at_stop.set(true);
+    f.sys.working.set(true);
+    for _ in 0..2 {
+        f.refused(&["abandon"], "no end within");
+        assert_eq!(f.all(), [program("one")]);
+        f.refused(&["verify"], "not finished");
+    }
+    assert!(f.sys.kills.borrow().is_empty());
+    f.sys.finish();
+    assert_eq!(f.ok("abandon"), "alone\n");
+    f.runs(A, "one");
+    f.ok("verify");
 }
 
 #[test]

@@ -70,25 +70,28 @@ fn guard(marker: &Path) -> Result<u8> {
         };
         let mut agent = Command::new(&program);
         agent.arg("agent");
-        run(agent, &program, &marker, &local, START, stop).await
+        let late = tokio::time::sleep(START);
+        run(agent, &program, &marker, &local, late, stop).await
     })
 }
 
 /// Run the agent to its end, and put the version before back if it failed. Its exit status:
-/// launchd starts the guard again after a failure.
+/// launchd starts the guard again after a failure, so an agent that ends before it is ready
+/// always counts as one. `late` is the end of its time to become ready.
 pub async fn run(
     agent: Command,
     program: &Path,
     marker: &Path,
     helper: &dyn Helper,
-    start: Duration,
+    late: impl Future<Output = ()>,
     stop: impl Future<Output = ()>,
 ) -> Result<u8> {
     let began = BinaryId::of(program).ok();
-    let code = match watch(agent, start, stop).await {
+    let code = match watch(agent, late, stop).await {
         Ok(End::Stopped(code)) => return Ok(code),
-        Ok(End::Itself(code)) if code == 0 || i32::from(code) == EXIT_RESTART => return Ok(code),
-        Ok(End::Itself(code)) => code,
+        Ok(End::Ready(code)) if code == 0 || i32::from(code) == EXIT_RESTART => return Ok(code),
+        Ok(End::Ready(code)) => code,
+        Ok(End::Early(code)) => code.max(1),
         Ok(End::Hung) => {
             eprintln!("deploy guard: the agent was not ready in time");
             1
@@ -108,13 +111,21 @@ pub async fn run(
 enum End {
     /// By a signal of launchd.
     Stopped(u8),
-    Itself(u8),
+    /// By itself, once it was ready.
+    Ready(u8),
+    /// By itself, before that.
+    Early(u8),
     Hung,
 }
 
-async fn watch(mut agent: Command, start: Duration, stop: impl Future<Output = ()>) -> Result<End> {
+async fn watch(
+    mut agent: Command,
+    late: impl Future<Output = ()>,
+    stop: impl Future<Output = ()>,
+) -> Result<End> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     ours.set_nonblocking(true)?;
+    let mut last = ours.try_clone()?;
     let mut ours = UnixStream::from_std(ours)?;
     agent
         .env(GUARDED, "1")
@@ -132,16 +143,22 @@ async fn watch(mut agent: Command, start: Duration, stop: impl Future<Output = (
     };
     tokio::select! {
         biased;
-        code = ended(&mut child) => return Ok(End::Itself(code?)),
+        code = ended(&mut child) => {
+            let code = code?;
+            // The notice can have come with the end.
+            let told = std::io::Read::read(&mut last, &mut [0]).is_ok_and(|n| n == 1);
+            return Ok(if told { End::Ready(code) } else { End::Early(code) });
+        }
         () = &mut stop => return stopped(&mut child).await,
-        ready = tokio::time::timeout(start, ready) => if ready.is_err() {
+        () = ready => {}
+        () = late => {
             child.kill().await?;
             return Ok(End::Hung);
-        },
+        }
     }
     tokio::select! {
         biased;
-        code = ended(&mut child) => Ok(End::Itself(code?)),
+        code = ended(&mut child) => Ok(End::Ready(code?)),
         () = &mut stop => stopped(&mut child).await,
     }
 }

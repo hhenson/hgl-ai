@@ -57,6 +57,9 @@ async fn apply(f: &Fleet, p: &Plan, local: &Fake, answers: &[Answer]) -> usize {
             match a.id {
                 Some("new") => health["running_commit"] = json!(MAIN),
                 Some("kept") => health["running_commit"] = json!(OLD),
+                Some("unstamped") => {
+                    health.as_object_mut().unwrap().remove("running_commit");
+                }
                 _ => {}
             }
             asked += 1;
@@ -151,24 +154,90 @@ async fn an_old_process_that_was_kept_proves_the_roll_back_without_a_new_start()
         let (f, running) = memory().await;
         up(&f, "kept", OLD).await;
         let (p, mut local) = verifying(&f).await;
-        local.undrained = true;
-        // The second one was on its way when that process was ended.
-        let answers = [says("new", false), says("new", true), says("kept", ok)];
+        local.alone = true;
+        // The two after the first were on their way when that process was ended. The second
+        // of them does not say what it runs, which is no proof.
+        let answers = [
+            says("new", false),
+            says("new", true),
+            says("unstamped", true),
+            says("kept", ok),
+        ];
         let play = apply(&f, &p, &local, &answers);
         if !ok {
-            assert_eq!(play.await, 3);
+            assert_eq!(play.await, 4);
             assert_eq!(state(&f).await, "broken");
             running.stop().await.unwrap();
             continue;
         }
         let pin = f.answer("rules", PIN, json!({"changed":1}));
         let (asked, pin) = tokio::join!(play, pin);
-        assert_eq!((asked, &pin.body["value"]["version"]), (3, &json!(OLD)));
+        assert_eq!((asked, &pin.body["value"]["version"]), (4, &json!(OLD)));
         assert_eq!(state(&f).await, "idle");
         assert_eq!(installed(&f).await, OLD);
         assert_eq!(*local.proved.lock().unwrap(), None);
         running.stop().await.unwrap();
     }
+}
+
+/// The first try to end the new process fails. What the helper sees counts once it is done,
+/// and the next version rolls over the process that was kept.
+#[tokio::test(start_paused = true)]
+async fn a_kept_process_is_proved_after_a_late_clean_up_and_can_be_rolled_again() {
+    let (f, running) = memory().await;
+    up(&f, "kept", OLD).await;
+    let (p, mut local) = verifying(&f).await;
+    local.alone = true;
+    *local.unsettled.lock().unwrap() = 1;
+    assert_eq!(apply(&f, &p, &local, &[says("new", false)]).await, 1);
+    assert_eq!(state(&f).await, "rolling_back");
+    let answers = [says("kept", true)];
+    let (asked, _) = tokio::join!(
+        apply(&f, &p, &local, &answers),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!((asked, state(&f).await.as_str()), (1, "idle"));
+    assert!(f.tick().await.flight.is_none());
+
+    let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
+    limits::land_next(&f, "builder", build, run).await;
+    let p = f.tick().await;
+    let op = p.flight.as_ref().expect("the next roll").op();
+    assert_eq!((op.build.as_str(), op.prior.as_str()), (build, OLD));
+    let next = op.version.clone();
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(&f).await, "verifying");
+    up(&f, "next", &next).await;
+    let p = f.tick().await;
+    // What was seen in the roll before says nothing here.
+    let answers = [says("kept", true), says("next", true)];
+    assert_eq!(apply(&f, &p, &local, &answers).await, 2);
+    assert_eq!(installed(&f).await, json!(next));
+    running.stop().await.unwrap();
+}
+
+/// The new process may still run, so the health of the old one ends nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_clean_up_leaves_the_repair_to_a_new_start() {
+    let (f, mut running) = memory().await;
+    up(&f, "kept", OLD).await;
+    let (p, mut local) = verifying(&f).await;
+    local.alone = true;
+    *local.unsettled.lock().unwrap() = usize::MAX;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    assert_eq!(state(&f).await, "rolling_back");
+    in_stage_for(&f, 300).await;
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(state(&f).await, "broken");
+    let flight = p.flight.as_ref().unwrap().id();
+    ends::asked(&f, &mut running, "e1", flight).await;
+    let p = f.tick().await;
+    assert_eq!(apply(&f, &p, &local, &[says("kept", true)]).await, 0);
+    f.tick().await;
+    let refused = ends::outcome(&f, &mut running, "e1", flight).await;
+    let why = refused["refusal"].as_str().unwrap();
+    assert!(why.contains("did not start since the switch"), "{why}");
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

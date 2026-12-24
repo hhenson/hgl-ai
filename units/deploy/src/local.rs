@@ -191,12 +191,10 @@ pub trait Helper: Send + Sync {
     async fn prove(&self, _pid: u32) -> Result<()> {
         Ok(())
     }
-    /// The drain of the old process has not begun. So once this roll is taken back, only
-    /// the old slot runs, and its process can be the one from before the roll.
-    async fn undrained(&self) -> Result<bool> {
-        Ok(false)
-    }
-    async fn settle(&self, success: bool) -> Result<()>;
+    /// End the hand-over, by the new version or by the one put back. True if the helper then
+    /// saw that only one process of the unit is left: that of the version put back, which
+    /// can be running since before the roll.
+    async fn settle(&self, success: bool) -> Result<bool>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -453,19 +451,14 @@ impl Helper for Local {
         }
         Ok(())
     }
-    async fn undrained(&self) -> Result<bool> {
-        Ok(self.service
-            && matches!(
-                self.selection().await?,
-                Selection::Active(_) | Selection::Starting(_)
-            ))
-    }
-    async fn settle(&self, success: bool) -> Result<()> {
-        if self.service {
-            self.helper(if success { "drain" } else { "abandon" })
-                .await?;
+    async fn settle(&self, success: bool) -> Result<bool> {
+        if !self.service {
+            return Ok(false);
         }
-        Ok(())
+        let verb = if success { "drain" } else { "abandon" };
+        let out = self.helper(verb).await?;
+        // Linux's helper does not say it, so there a new start is the only proof.
+        Ok(!success && out == "alone\n")
     }
     async fn command_health(&self) -> Result<Value> {
         let out = tokio::time::timeout(

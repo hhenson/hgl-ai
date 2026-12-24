@@ -488,10 +488,6 @@ two versions. A repeated `abandon` therefore does nothing. The program must be a
 file, not a script, as a script runs as its interpreter: `verify` and the install
 refuse another, also as the version to go back to.
 
-An old process that worked on through a roll-back publishes no second `up`. If the drain had
-not begun, the old slot runs alone then, so the agent takes the health answer of a process
-with the commit put back as the proof. After a drain began it wants a new `up`.
-
 Both services need a `TimeoutStopSec` as long as their work can take, as
 systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
 the stop signal also goes to what they started. The helper checks neither. The program must take SIGTERM as "finish, then end", and
@@ -558,9 +554,14 @@ refuses. Each proof serves one drain.
 version of a process by the file that it was started from (`lsof`), as `private/images`
 notes each installed file with its SHA-256. The program must be Mach-O. Replacing `binary`
 by hand makes the next install refuse, until the service has started from the new file.
-SIGKILL goes to a label (`launchctl kill`), never to a PID, so no other program can get it.
-launchd has no signal for one process of a label: one that starts between the last look and
-the signal gets it too, and launchd starts the next.
+SIGKILL goes to a label (`launchctl kill`), and only once launchd was told to unload it, as
+it then starts no other process there. So only a process that was seen to run the version
+taken back can get it. If one of the version put back started just before, `abandon` waits for
+its end, starts the slot again, and until then can be repeated (`private/ending`).
+
+An old process that worked on through a roll-back publishes no second `up`. `abandon` prints
+`alone` if at its end only the selected slot is loaded. The agent then takes a health answer
+with the commit put back as the proof. Without that word, as on Linux, it wants a new `up`.
 
 **Deploy itself.** The new agent runs as on Linux: the old one ends once it sees the new
 file. launchd has no `ExecStopPost`, so the agent's service starts a guard, which starts the
@@ -568,7 +569,8 @@ agent: `DIR/hgl-ai-deploy guard LOCK.rolling`, with `DIR` that of deploy and `LO
 of `[deploy.agent]`. It runs `binary agent`, passes SIGTERM on and ends with its status. It
 puts the version before back, by `rollback` of the same grant, if all of this holds:
 
-- the agent failed (not status 0 or 75, and not told to stop), or was not ready in 300 seconds;
+- the agent failed, or ended with any status before it was ready, or was not ready in 300
+  seconds. Told to stop, or status 0 or 75 once ready, is no failure;
 - `LOCK.rolling` names the version that the helper has now;
 - that run began with the program that is installed now.
 

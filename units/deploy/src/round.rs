@@ -680,6 +680,7 @@ impl Deployer<'_, '_> {
         self.record.seconds.clear();
         self.record.repair = None;
         self.record.withdrawn = false;
+        self.record.alone = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
         self.enter(State::Checking).await?;
@@ -877,23 +878,9 @@ impl Deployer<'_, '_> {
         }
     }
 
-    /// Whether the roll is taken back before the drain of the old process began. That one
-    /// can then work on, and publishes no second `up`. A helper that cannot say it leaves
-    /// the proof to a new start.
-    async fn undrained(&mut self) -> Result<bool> {
-        if !self.store.host.services.contains(&self.flight.op().unit) {
-            return Ok(false);
-        }
-        self.before_wait().await?;
-        Ok(self.local.undrained().await.unwrap_or(false))
-    }
-
-    /// Of a version put back: its process runs alone, since before the roll or not. No other
-    /// roll-back has 0 here, as the order for it is an event itself. So the report says it
-    /// also to an agent that starts again.
+    /// Of a version put back: its process runs alone, since before the roll or not.
     fn alone(&self, image: &Image) -> bool {
-        let service = self.store.host.services.contains(&self.flight.op().unit);
-        service && self.put_back(image) && self.record.switch_seq == 0
+        self.record.alone && self.put_back(image)
     }
 
     // A dying probe can retain the lock. Retry observations only, sharing
@@ -1053,10 +1040,7 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         if !already_restored {
             if self.record.state != State::RollingBack {
-                self.record.switch_seq = match self.undrained().await? {
-                    true => 0,
-                    false => Plan::load(self.proof.hub).await?.0.seq,
-                };
+                self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
                 // It stays failed where the roll-back breaks, too.
                 if !self.record.withdrawn {
                     self.mark_failed();
@@ -1088,14 +1072,17 @@ impl Deployer<'_, '_> {
             self.record.prior_without = self.flight.without.clone();
             self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
-            if let Err(e) = self.local.settle(false).await {
-                tracing::warn!(error = %e, "cannot restore the service");
-                if self.in_stage() < self.health_budget() {
-                    return self.save().await;
+            match self.local.settle(false).await {
+                Ok(alone) => self.record.alone = alone,
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot restore the service");
+                    if self.in_stage() < self.health_budget() {
+                        return self.save().await;
+                    }
+                    return self
+                        .halt("cannot restore the service on the previous version")
+                        .await;
                 }
-                return self
-                    .halt("cannot restore the service on the previous version")
-                    .await;
             }
             self.enter(State::Restoring).await?;
         }
@@ -1123,22 +1110,22 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
             self.store.host.boot().has(u)
-                && self.runs(p, image, u)
+                && (self.runs(p, image, u)
+                    // The version put back can be from before the stamp. It runs
+                    // alone, and the one that failed was proved to have a stamp.
+                    || (self.put_back(image) && u["running_commit"].is_null()))
                 && u["seq"]
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)
         })
     }
 
-    /// By the commit in an `up` or a health answer.
+    /// By the commit in an `up` or a health answer. None there is no proof.
     fn runs(&self, p: &Plan, image: &Image, v: &Value) -> bool {
         let commit = &v["running_commit"];
         *commit == image.version
             // A stamp names the commit that was built, or the version.
             || *commit == p.head(&self.flight.op().unit, &image.version)
-            // The version put back can be from before the stamp. It runs
-            // alone, and the one that failed was proved to have a stamp.
-            || (self.put_back(image) && commit.is_null())
     }
 
     // A roll never passes after its deadline. A version already put back

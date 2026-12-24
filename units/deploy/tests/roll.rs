@@ -566,8 +566,8 @@ struct Fake {
     halfway: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
-    // The roll is taken back before the old process was told to stop.
-    undrained: bool,
+    // The helper saw only the process of the version put back.
+    alone: bool,
     // The process that the drain has to keep.
     proved: Mutex<Option<u32>>,
     // The health command of MAIN: it was asked, and it answers.
@@ -601,7 +601,7 @@ impl Fake {
             killed: false,
             halfway: false,
             unsettled: Mutex::new(0),
-            undrained: false,
+            alone: false,
             proved: Mutex::new(None),
             answer: None,
         }
@@ -731,20 +731,17 @@ impl Helper for Fake {
         authority.permit()?;
         Ok(())
     }
-    async fn undrained(&self) -> Result<bool> {
-        Ok(self.undrained)
-    }
     async fn prove(&self, pid: u32) -> Result<()> {
         *self.proved.lock().unwrap() = Some(pid);
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<()> {
+    async fn settle(&self, success: bool) -> Result<bool> {
         let mut left = self.unsettled.lock().unwrap();
         if !success && *left > 0 {
             *left -= 1;
             anyhow::bail!("switch in progress");
         }
-        Ok(())
+        Ok(self.alone && !success)
     }
     async fn command_health(&self) -> Result<Value> {
         self.log("health");
