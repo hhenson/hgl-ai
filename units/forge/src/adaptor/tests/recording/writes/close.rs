@@ -161,6 +161,40 @@ async fn an_issue_that_somebody_opened_again_since_is_not_closed_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_timeline_too_long_for_one_answer_holds_no_close_back() {
+    let rig = Rig::new();
+    rig.board(|b| {
+        // The forge cannot give all of it at once.
+        b.down = Some("issues/12/timeline?page=0");
+        // This account closed it before, too, which is not the close of this key.
+        b.record(12, json!({"type":"close"}));
+        for _ in 0..120 {
+            b.record(12, json!({"type":"comment"}));
+        }
+        b.timeline.get_mut(&12).unwrap().push(Value::Null);
+        b.faults.extend([Fault::Fine, Fault::Lost, Fault::Done]);
+    });
+    let mut asked = rig.begin(rig.v3("a", &close("k")));
+    assert!(poll(&mut asked).is_none());
+    // The first close never arrived, and the old one is not taken for it.
+    for _ in 0..24 {
+        assert!(poll(&mut asked).is_none());
+        assert_eq!(rig.writes(), BOTH);
+        rig.clock.advance(chrono::Duration::seconds(5));
+    }
+    assert!(poll(&mut asked).is_none());
+    let writes = [BOTH[0], BOTH[1], BOTH[1]];
+    assert_eq!(rig.writes(), writes);
+    // The second did, on a later page. Somebody opened the issue again since.
+    rig.set_state("open");
+    assert!(is_closed(&rig.end(asked)));
+    assert_eq!(
+        (rig.writes(), rig.state()),
+        (writes.map(String::from).into(), json!("open"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_the_operator_and_a_bridge_for_triage_close_an_issue() {
     let rig = Rig::new();
     for (sender, role) in [

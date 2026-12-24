@@ -312,6 +312,15 @@ impl ForgejoForge {
         Ok(Some(rows))
     }
 
+    /// One page of the timeline, from 1 on, for a reader that does not need all of it at
+    /// once. Only an empty page is the end: hidden rows are left out after the pages are cut,
+    /// and the forge can have a smaller page. So a full page of hidden rows looks like the end.
+    async fn timeline_page(&self, issue: &str, page: usize) -> Result<Vec<Value>> {
+        let path = format!("{issue}/timeline?limit={PAGE_LIMIT}&page={page}");
+        let rows = self.timeline_rows(&path).await?;
+        rows.ok_or_else(|| not_found(TIMELINE))
+    }
+
     async fn timeline_rows(&self, relative: &str) -> Result<Option<Vec<Value>>> {
         match self.get_opt(TIMELINE, relative, MAX_LIST).await? {
             None => Ok(None),

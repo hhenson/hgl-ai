@@ -522,20 +522,42 @@ impl Target<'_> {
     }
 
     /// The last record in the issue's timeline, and whether it has this account's own of
-    /// the change since the write was sent.
+    /// the change since the write was sent. Where it has, the rest is not read.
+    ///
+    /// It is read in pages, and none is kept: a timeline has no greatest size, and one that
+    /// is too large for one answer would hold the write back for good.
     async fn recorded(
         &self,
         number: u64,
         sent: Option<&Sent>,
     ) -> std::result::Result<(u64, bool), Stop> {
-        let rows = self.timeline(number).await?;
-        let last = rows.iter().filter_map(|row| row["id"].as_u64()).max();
-        let made = sent.is_some_and(|sent| {
-            let later = |row: &&Value| row["id"].as_u64().is_some_and(|id| id > sent.after);
-            let mut later = rows.iter().filter(later);
-            later.any(|row| self.mine(row) && self.is_change(row))
-        });
-        Ok((last.unwrap_or(0), made))
+        let issue = format!("{}/issues/{number}", self.api()?);
+        let mut seen = BTreeSet::new();
+        for page in 1.. {
+            let rows = self.repo.timeline_page(&issue, page).await;
+            let rows = rows.map_err(unread)?;
+            if rows.is_empty() {
+                break;
+            }
+            let made = |row: &Value| {
+                let id = row["id"].as_u64();
+                sent.is_some_and(|sent| id.is_some_and(|id| id > sent.after))
+                    && self.mine(row)
+                    && self.is_change(row)
+            };
+            if rows.iter().any(made) {
+                return Ok((seen.last().copied().unwrap_or(0), true));
+            }
+            let before = seen.len();
+            let ids = rows.iter().filter_map(|row| row["id"].as_u64());
+            let ids = ids.collect::<Vec<_>>();
+            seen.extend(&ids);
+            // A forge that gives the same page again would never come to an end.
+            if !ids.is_empty() && seen.len() == before {
+                return Err(unread(Error::ListingChanged("issue timeline".into())));
+            }
+        }
+        Ok((seen.last().copied().unwrap_or(0), false))
     }
 
     fn is_change(&self, row: &Value) -> bool {
