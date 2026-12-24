@@ -1566,8 +1566,9 @@ impl Dispatch {
     }
 
     /// Offer the room that this event made to the tasks that were refused for
-    /// want of it, in owner priority, then label order. None of them has an
-    /// event of its own to try it again (#3407). One that `start_labels` holds
+    /// want of it: those labelled `priority` first, then by the owner's order of
+    /// repositories, then bundles, then in label order (#4552). None of them has
+    /// an event of its own to try it again (#3407). One that `start_labels` holds
     /// waits with them until other rules list its labels (#3612).
     ///
     /// `causes`: the event can have changed what the tasks wait for, so each is
@@ -1635,8 +1636,15 @@ impl Dispatch {
             // An open step holds its place already. Finish it before the full
             // room ends the search below.
             .map(|r| {
-                let priority = rules.priority(&r.task.repo);
-                (r.pending.is_none(), priority, r.work.labels_at, r.task)
+                let lacks = |name: &str| !crate::tier::has_label(r.review.labels(), name);
+                (
+                    r.pending.is_none(),
+                    lacks("priority"),
+                    rules.priority(&r.task.repo),
+                    lacks("bundle"),
+                    r.work.labels_at,
+                    r.task,
+                )
             })
             .collect();
         waiting.sort();
