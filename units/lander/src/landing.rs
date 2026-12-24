@@ -134,6 +134,18 @@ impl Remotes {
             .collect())
     }
 
+    /// The newest landing that `head` holds and `main` lacks. Each merge of a lander is
+    /// made for `main`, so `main` was read older than the one that the head merged.
+    pub(crate) async fn unread_landing(&self, main: &str, head: &str) -> Result<Option<String>> {
+        ensure!(full_head(main) && full_head(head), "not a full commit");
+        let by = format!("--committer=<{}>", lander_identity().email);
+        let range = format!("{main}..{head}");
+        let args = ["rev-list", "-1", "--merges", "--fixed-strings", &by, &range];
+        let found = self.ws.run_checked(&args, None, None).await?;
+        let found = found.trim();
+        Ok((!found.is_empty()).then(|| found.to_owned()))
+    }
+
     /// The first Git action on startup or takeover: no older push can land
     /// after it. Losing the CAS means the caller must stop and reacquire
     /// before attempting any recovery.

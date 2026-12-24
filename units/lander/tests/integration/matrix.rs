@@ -669,3 +669,62 @@ async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<
     }
     Ok(())
 }
+
+/// hgl-ai#4815: against the older `main`, the landing of `next` counts as the change's.
+#[tokio::test]
+async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Result<()> {
+    let mut rig = rig(&["units/demo/src/a"]).await?;
+    let ws = rig.primary.clone();
+    let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
+    let who = |name: &str, email: &str| CommitIdentity {
+        name: name.into(),
+        email: email.into(),
+    };
+    let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
+    let tree = ws.tree_of(&next).await?;
+    let lander = who("hgl-ai lander", "lander@hgl-ai.invalid");
+    let parents = [old.as_str(), &next];
+    let main = ws.commit_tree(&tree, &parents, "landing", &lander, Time::UNIX_EPOCH);
+    let main = main.await?;
+    let tree = ws.merge_tree(&own, &main).await?.unwrap();
+    let writer = who("test", "test@example.invalid");
+    let parents = [own.as_str(), &main];
+    let head = ws.commit_tree(&tree, &parents, "merge main", &writer, Time::UNIX_EPOCH);
+    let head = head.await?;
+    let set = async |name: &str, to: &str| {
+        let args = ["update-ref", name, to];
+        ws.run_checked(&args, None, None).await
+    };
+    for (name, to) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+        set(name, to).await?;
+    }
+    // Its evidence is of the newer main, which the forge does not show at first.
+    let staged = rig.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+    rig.staged = staged;
+    set(MAIN, &old).await?;
+
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    let why = format!("holds the landing {main}, and main was read at {old}");
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 1, &why)
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub));
+    let status = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&status, 1).0, "missing");
+    assert!(asked(&fleet).is_empty());
+
+    set(MAIN, &main).await?;
+    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    let event = &stated(&hub, LANDED)[0];
+    assert_eq!(event.body["units"][0]["unit"], "demo");
+    assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
+    for gate in fleet.gates.lock().unwrap().iter() {
+        assert_eq!(gate.body["base"], json!(main));
+    }
+    running.stop().await?;
+    Ok(())
+}

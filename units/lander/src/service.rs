@@ -1600,6 +1600,15 @@ impl Lander {
             }
             Err(e) => return Err(e),
         };
+        // Against an older `main` its own landings would count as the change's (#4815).
+        if let Some(landing) = remotes.unread_landing(&main, &ask.head).await? {
+            let why = format!(
+                "the head holds the landing {landing}, and main was read at {main}, which lacks \
+                 it: main is read again"
+            );
+            j.standing.take::<()>(1, Err(on(1, why)));
+            return Ok(j);
+        }
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
         let commits = ws.commit_messages(&main, &ask.head).await?;
