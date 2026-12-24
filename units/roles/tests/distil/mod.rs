@@ -231,7 +231,7 @@ fn unconfirmed(found: &Value) -> Value {
         let (r, prepared, sent) = f.closing(&again(run), |asked| answer(run, asked));
         assert_eq!(r["outcome"], "busy", "{run}: {r}");
         assert_eq!(prepared["session"], "none");
-        assert_eq!(&sent, &[write.clone()], "{run}");
+        assert_eq!(sent, std::slice::from_ref(write), "{run}");
         assert!(!f.settled());
     }
     let (r, _, sent) = f.closing(&again(10), |asked| answer(10, asked));
