@@ -1054,6 +1054,50 @@ async fn linked_gate_verifies_merge_with_read_only_objects() {
     assert_proofs(&gate, &["merge-tree", "write-tree"]);
 }
 
+/// hgl-ai#4451: tree makes a removed place again only for a request that names the later
+/// life, so every checkout of a task is asked for with the life of the build's request.
+#[tokio::test]
+async fn each_checkout_of_a_task_is_asked_for_with_the_life_of_the_request() {
+    let fixture = LinkedFixture::new().await;
+    let (root, head, parent) = (&fixture.root, &fixture.head, &fixture.empty);
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", head);
+    let task = "host-a=hgl-ai=12";
+    let test = "host-a=hgl-ai=12=test";
+    let gate = "host-a=hgl-ai=12=gate";
+    let worked = json!([{"host":"host-a","key":task,"path":src.parent().unwrap(),"kind":"task",
+        "user":null}]);
+    let none = json!([]);
+    let about = json!({"issue":12});
+    let probe = json!({"issue":12,"head":parent});
+    let merge = json!(head);
+    let null = Value::Null;
+    for (purpose, about, base, tree, rows, command, key) in [
+        ("ready", &about, &null, &null, &none, "make", task),
+        ("iterate", &about, &null, &json!(test), &none, "copy", test),
+        ("custom", &probe, &null, &null, &none, "copy", test),
+        ("gate", &about, &merge, &null, &none, "make", task),
+        ("gate", &about, &merge, &null, &worked, "copy", gate),
+    ] {
+        fs::write(root.join("list.json"), rows.to_string()).unwrap();
+        fixture.play(command, key, &src);
+        for life in [None, Some(118204)] {
+            let mut record = json!({"id":"20261218-163500-4c2a22","repo":"hgl-ai","issue":12,
+                "head":head,"base":base,"unit":"demo","purpose":purpose,
+                "asked":{"request":{"env":{"about":about},"body":{"tree":tree}}}});
+            if let Some(life) = life {
+                record["asked"]["request"]["body"]["life"] = life.into();
+            }
+            let (_, taken) = fixture.lane.take(&record, &Default::default()).unwrap();
+            assert_eq!(taken, key, "{purpose}");
+            let file = root.join(format!("{command}.json"));
+            let asked: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            fs::remove_file(file).unwrap();
+            // An absent life stays absent: tree's contract takes no null.
+            assert_eq!(asked.get("life"), life.map(Value::from).as_ref(), "{asked}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn linked_empty_commit_without_index_uses_private_objects() {
     let fixture = LinkedFixture::new().await;

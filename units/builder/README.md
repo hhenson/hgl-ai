@@ -584,6 +584,12 @@ Only the operator's `tree-remove` override passes `--salvage`. It records
 the path tree returns for saved work and finishes pending cleanup, keeping
 any artifacts still used by a successful build of main.
 
+The end leaves a mark with which tree refuses the task's place (`removed`). For a task
+whose issue was opened again the build request names the new life (`life`), and the
+builder gives it to each `tree make` and `tree copy` of the task. A request without it
+is still refused on a host whose place was removed. `again` and `shell` take the life of
+the build that they name.
+
 Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.
 These four controls use the builder's hub identity to update its private
