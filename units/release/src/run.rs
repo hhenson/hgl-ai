@@ -1,5 +1,5 @@
-//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it up to the needs; the
-//! pieces that prove and publish write the rest (hgl-ai#4352 and after).
+//! `doc.release.run.<repo>` as the unit reads it. `prepare` writes it up to the proofs; the
+//! pieces that publish write the rest (hgl-ai#4353 and after).
 
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::{Hub, hub::Revision, key_token, read_key_token};
@@ -72,7 +72,7 @@ pub struct Need {
     pub met: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofState {
     Open,
@@ -82,12 +82,20 @@ pub enum ProofState {
     Replaced,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Proof {
     pub platform: String,
     pub state: ProofState,
+    /// The release build at the cut, and the run of its whole tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// In the place of both: the commit status that the list names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

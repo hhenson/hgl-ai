@@ -61,6 +61,8 @@ impl std::error::Error for Foreign {}
 pub struct Landing {
     pub commit: String,
     pub tree: String,
+    /// The second parent of a merge: the head that was merged.
+    pub second: Option<String>,
     pub subject: String,
 }
 
