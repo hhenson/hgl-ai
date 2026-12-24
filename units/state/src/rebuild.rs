@@ -108,12 +108,6 @@ impl Repair {
             && self.change.after == decided.change.after
     }
 
-    // Whether the journal can be this with that copy: the same, or a later
-    // step of a rebuild in parts whose start the copy has.
-    fn follows(&self, copy: &Self) -> bool {
-        self == copy || (copy.pending() && self.change.before == copy.change.before)
-    }
-
     fn refused(key: &str, why: &anyhow::Error) -> Self {
         Self {
             key: key.into(),
@@ -289,15 +283,15 @@ impl Repair {
         } else {
             self.write_target(hub).await?;
         }
-        match hub.doc_update(name, serde_json::to_value(&self)?, at).await {
+        match hub.doc_update(name, sealed(&self)?, at).await {
             Ok(_) => Ok(self),
             Err(HubError::Conflict { .. }) => {
                 let winner = hub.doc_get(name).await?;
-                // None that can be read, or one that a claim wrote again and
-                // has not finished: the caller starts again.
+                // Only another finisher of this change can win. With any other
+                // journal, or an unfinished one, the caller starts again.
                 winner
-                    .and_then(|doc| readable(doc.value, Some(&self.key)))
-                    .filter(|winner| !winner.pending())
+                    .and_then(|doc| whole(doc.value, Some(&self.key)))
+                    .filter(|winner| !winner.pending() && winner.is_of(&self))
                     .ok_or_else(|| {
                         let (key, expected) = (name.into(), at.0);
                         HubError::Conflict { key, expected }.into()
@@ -308,66 +302,112 @@ impl Repair {
     }
 }
 
-// None: a fault left it, or it is of another key. One whose journal was lost
-// with no copy has no key, and is a refusal.
-fn readable(value: Value, key: Option<&str>) -> Option<Repair> {
+fn digest(value: &Value) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+// A record with its digest, so that a damaged one is told from an intact one.
+fn sealed(repair: &Repair) -> Result<Value> {
+    let mut value = serde_json::to_value(repair)?;
+    value["sum"] = json!(digest(&value)?);
+    Ok(value)
+}
+
+// A record of `key`, and whether its digest shows it as intact. An earlier build
+// wrote none. None: a fault left it, or it is of another key. One whose journal
+// was lost with no copy has no key, and is a refusal.
+fn readable(mut value: Value, key: Option<&str>) -> Option<(Repair, bool)> {
+    let sum = value.as_object_mut()?.remove("sum");
+    if let Some(sum) = &sum
+        && *sum != digest(&value).ok()?
+    {
+        return None;
+    }
     let repair = serde_json::from_value::<Repair>(value).ok()?;
     let keyed = key.is_none_or(|key| repair.key == key)
         || (repair.key.is_empty() && repair.refusal.is_some());
-    (keyed && repair.sound()).then_some(repair)
+    (keyed && repair.sound()).then_some((repair, sum.is_some()))
+}
+
+// Only one that its digest shows as intact.
+fn whole(value: Value, key: Option<&str>) -> Option<Repair> {
+    let (repair, intact) = readable(value, key)?;
+    intact.then_some(repair)
 }
 
 // A second record, for a journal that is lost before the kit has written the
-// answer. It is of the result, and for a rebuild in parts also of its start.
+// answer. Every answer has one before it is given, and a rebuild in parts also
+// has one of its start.
 fn copy_name(journal: &str) -> String {
     journal.replacen("doc.state.rebuild.", "doc.state.rebuild-copy.", 1)
 }
 
 async fn put(hub: &dyn Hub, name: &str, old: Option<Revision>, new: &Repair) -> Result<Revision> {
-    let value = serde_json::to_value(new)?;
+    let value = sealed(new)?;
     Ok(match old {
         Some(at) => hub.doc_update(name, value, at).await?,
         None => hub.doc_create(name, value).await?,
     })
 }
 
+// A copy of a result is never replaced. An attempt that is behind it, with only
+// the start, begins again and finds the result.
 async fn put_copy(hub: &dyn Hub, journal: &str, repair: &Repair) -> Result<()> {
     let name = copy_name(journal);
     let old = hub.doc_get(&name).await?;
-    let same = |doc: &Doc| readable(doc.value.clone(), None).is_some_and(|r| r == *repair);
-    if !old.as_ref().is_some_and(same) {
-        put(hub, &name, old.map(|doc| doc.revision), repair).await?;
+    let at = old.as_ref().map(|doc| doc.revision);
+    match old.and_then(|doc| whole(doc.value, None)) {
+        Some(copy) if !copy.pending() && repair.pending() => {
+            let expected = at.map_or(0, |at| at.0);
+            Err(HubError::Conflict {
+                key: name,
+                expected,
+            }
+            .into())
+        }
+        Some(copy) if !copy.pending() || copy == *repair => Ok(()),
+        _ => put(hub, &name, at, repair).await.map(drop),
     }
-    Ok(())
 }
 
 enum Journal {
     Known(Repair, Revision),
     Missing,
-    Unreadable,
+    Unreadable(Revision),
 }
 
-// The journal of `key`, written again from its copy where that is needed.
+// The journal of `key`, written again from its copy where that is needed. An
+// intact journal stands, unless only the copy has the result. One with no digest
+// is of an earlier build, or damaged where there is a copy.
 async fn read_journal(hub: &dyn Hub, name: &str, key: &str) -> Result<Journal> {
     let doc = hub.doc_get(name).await?;
     let copy = hub.doc_get(&copy_name(name)).await?;
-    let copy = copy.and_then(|doc| readable(doc.value, Some(key)));
+    let copy = copy.and_then(|doc| whole(doc.value, Some(key)));
     let old = doc.as_ref().map(|doc| doc.revision);
-    if let Some(doc) = doc
-        && let Some(repair) = readable(doc.value, Some(key))
-        && copy.as_ref().is_none_or(|copy| repair.follows(copy))
-    {
-        return Ok(Journal::Known(repair, doc.revision));
-    }
-    Ok(match (copy, old) {
-        (Some(copy), old) => {
+    let known = doc.and_then(|doc| readable(doc.value, Some(key)));
+    Ok(match (known, copy, old) {
+        (Some((repair, intact)), copy, Some(at))
+            if copy
+                .as_ref()
+                .is_none_or(|copy| intact && (copy.pending() || !repair.pending())) =>
+        {
+            Journal::Known(repair, at)
+        }
+        (_, Some(copy), old) => {
             tracing::warn!(%name, "a rebuild's journal is written again from its copy");
             let at = put(hub, name, old, &copy).await?;
             Journal::Known(copy, at)
         }
-        (None, Some(_)) => Journal::Unreadable,
-        (None, None) => Journal::Missing,
+        (_, None, Some(at)) => Journal::Unreadable(at),
+        (_, None, None) => Journal::Missing,
     })
+}
+
+// The request is spent, so that it never acts twice.
+async fn spend(hub: &dyn Hub, name: &str, key: &str, at: Revision) -> Result<Repair> {
+    let refusal = Repair::refused(key, &anyhow::anyhow!(LOST));
+    put(hub, name, Some(at), &refusal).await?;
+    Ok(refusal)
 }
 
 const TIMELINE: &str = "doc.state.timeline.";
@@ -487,7 +527,7 @@ async fn attempt_parts(
     let journal = match read_journal(hub, name, key).await? {
         Journal::Known(repair, _) if !repair.pending() => return Ok(repair),
         Journal::Known(repair, at) => Some((repair, at)),
-        Journal::Unreadable => anyhow::bail!(LOST),
+        Journal::Unreadable(at) => return spend(hub, name, key, at).await,
         Journal::Missing => {
             if let Some(why) = failure {
                 let refusal = Repair::refused(key, why);
@@ -516,9 +556,7 @@ async fn attempt_parts(
             if !owns(hub, writer.0).await? {
                 return Err(moved_on(writer));
             }
-            let at = hub
-                .doc_create(name, serde_json::to_value(&candidate)?)
-                .await?;
+            let at = put(hub, name, None, &candidate).await?;
             (candidate, at)
         }
     };
@@ -555,7 +593,6 @@ async fn attempt_parts(
     repair.change.after = Some(listed_docs(key, &after));
     repair.change.revision = after.values().next().map(|doc| doc.revision.0);
     put(hub, name, Some(at), &repair).await?;
-    put_copy(hub, name, &repair).await?;
     Ok(repair)
 }
 
@@ -586,14 +623,16 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     };
     let name = journal(id);
     let reject = writer.value["reject"] == true;
-    let decided = readable(writer.value["repair"].clone(), None);
+    let decided = whole(writer.value["repair"].clone(), None);
     let claimed = hub
         .doc_update(WRITER, writer.value, writer.revision)
         .await?;
     let saved = hub.doc_get(&name).await?;
     let known = saved.as_ref().and_then(|doc| {
-        let repair = readable(doc.value.clone(), None)?;
-        let sound = decided.as_ref().is_none_or(|decided| repair.is_of(decided));
+        let (repair, intact) = readable(doc.value.clone(), None)?;
+        let sound = decided
+            .as_ref()
+            .is_none_or(|decided| intact && repair.is_of(decided));
         sound.then_some((repair, doc.revision))
     });
     let (repair, at) = match known {
@@ -629,7 +668,13 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
         } else {
             attempt(hub, req, ov, key, &name, why).await
         };
-        match attempted {
+        // Each answer has its copy before the kit can have it, also a refusal and
+        // one found on a retry.
+        let kept = match attempted {
+            Ok(repair) => put_copy(hub, &name, &repair).await.map(|()| repair),
+            Err(err) => Err(err),
+        };
+        match kept {
             Ok(repair) => return repair.answer(),
             Err(err) => match err.downcast_ref::<HubError>() {
                 Some(HubError::Conflict { .. }) => continue,
@@ -657,7 +702,7 @@ async fn attempt(
     let named = writer.filter(|w| w.value["rebuild"] == req.env.id);
     let decided = named
         .as_ref()
-        .and_then(|w| readable(w.value["repair"].clone(), Some(key)));
+        .and_then(|w| whole(w.value["repair"].clone(), Some(key)));
     match journal {
         Journal::Known(repair, _)
             if !repair.pending()
@@ -687,7 +732,7 @@ async fn attempt(
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match read_journal(hub, name, key).await? {
         Journal::Known(repair, at) => (repair, at),
-        Journal::Unreadable => anyhow::bail!(LOST),
+        Journal::Unreadable(at) => return spend(hub, name, key, at).await,
         Journal::Missing => {
             let candidate = Repair::prepare(hub, req, ov, key, &picture)
                 .await
@@ -699,9 +744,7 @@ async fn attempt(
                 }
                 .into());
             }
-            let at = hub
-                .doc_create(name, serde_json::to_value(&candidate)?)
-                .await?;
+            let at = put(hub, name, None, &candidate).await?;
             (candidate, at)
         }
     };
@@ -717,9 +760,9 @@ async fn attempt(
         // Withdrawn, since no event gives it.
         None => after.is_none_or(|v| v["withdrawn"] != true),
     };
-    // With the change itself, in case the journal is lost. It is shorter than the
-    // record, whose size was checked.
-    let decision = json!({"rebuild": req.env.id, "reject": reject, "repair": &repair});
+    // With the change itself, in case the journal is lost. It is about as
+    // long as the record, which was checked to fit an event, below a document's limit.
+    let decision = json!({"rebuild": req.env.id, "reject": reject, "repair": sealed(&repair)?});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await
 }

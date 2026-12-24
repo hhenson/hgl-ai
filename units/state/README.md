@@ -312,10 +312,12 @@ document keeps the event that it named.
 
 The writer's document has a copy of the change while a rebuild is unfinished. If
 the journal is lost, cannot be read or is not of that change, the next claim writes
-it again from there and finishes it, so the request keeps its one answer. Before the
-writer's copy goes, the result is also written to `doc.state.rebuild-copy.<request>`.
-A rebuild of a thread or a timeline writes that document before its first part and
-again at its end. A redelivery takes a lost journal from it. With no copy, as from an
+it again from there and finishes it, so the request keeps its one answer. Each result,
+also a refusal, is in `doc.state.rebuild-copy.<request>` before the kit has it and
+before the writer's copy goes. A rebuild of a thread or a timeline writes that
+document before its first part too. A copy of a result is never replaced. A
+redelivery takes a lost or damaged journal from it. The journal and both copies
+have a digest, `sum`, that tells a damaged one. With no copy, as from an
 earlier build, a request that the writer names is refused as of unknown outcome and
 never acts again. Only the loss of both records lets the same ID start afresh.
 
