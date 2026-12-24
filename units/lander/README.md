@@ -867,7 +867,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   The TOML policy reader runs in tests only.
 - `build.rs` and `schema.rs` copy the rules unit's contract reader. The binary
   includes schemas from this tree and resolves their references without a checkout.
-- `redact.rs` has the masking rule and the shared cases of the other units (#3506), and the escape subset of the rules unit.
+- The masking rule, the escape and the cut of one line are the kit's `redact` module, imported in `lib.rs`.
 - `crates/forge/src/forge/{git,forgejo/land}.rs` supply the isolated Git workspace,
   merge and mirror staging. The mark takes the epoch pattern from
   `crates/release/src/release_back/git.rs`. Recovery fences before reading primary.
