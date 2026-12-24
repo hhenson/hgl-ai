@@ -258,7 +258,8 @@ fn listed(names: &[String]) -> String {
 fn fits(patch: u64, prompt: &str) -> Result<()> {
     ensure!(
         patch + prompt.len() as u64 <= 16 << 20,
-        "review prompt with diff is too large"
+        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
+         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
     );
     Ok(())
 }

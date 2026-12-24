@@ -39,6 +39,7 @@ mod soft_limit;
 mod target;
 mod triage;
 mod turn;
+mod way;
 pub mod work;
 pub use git::Git;
 
