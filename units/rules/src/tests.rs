@@ -355,6 +355,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("fleet", json!({"owner_only":actions})),
         ("builder.step_growth_percent.build-1", json!(50)),
         ("builder", json!({"step_growth_percent":{"build-1":25}})),
+        ("tester.step_pool_gib.test-1", json!(96)),
+        ("tester", json!({"step_pool_gib":{"test-1":48}})),
     ];
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
@@ -375,6 +377,8 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         ("fleet", json!({})),
         ("builder", json!({})),
         ("builder.step_growth_percent.build-1", Value::Null),
+        ("tester", json!({})),
+        ("tester.step_pool_gib.test-1", Value::Null),
     ] {
         refuse_intact(&ctx, &controller(set("clear", key, value))).await;
     }
@@ -386,6 +390,7 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
         "accounts",
         "fleet",
         "builder",
+        "tester",
     ] {
         let same = ok(&ctx, &set(&format!("same-{key}"), key, doc[key].clone())).await;
         assert_eq!(same["state"], "unchanged", "{key}");
@@ -408,22 +413,25 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
 }
 
 #[tokio::test]
-async fn the_controller_neither_sets_a_builder_figure_nor_reverts_past_one() {
-    let (_, ctx) = fixture();
-    let first = ok(&ctx, &controller(set("one", "tasks_in_hand", json!(1)))).await;
-    let figure = set("figure", "builder.step_pool_gib.build-1", json!(96));
-    let refused = Rules.request(&ctx, &controller(figure.clone())).await;
-    assert_eq!(refused.state, State::Refused);
-    let why = "only the owner and the operator may set builder.step_pool_gib.build-1";
-    assert!(format!("{refused:?}").contains(why), "{refused:?}");
-    ok(&ctx, &figure).await;
-    refuse_intact(&ctx, &controller(revert("undo", &first["revision"]))).await;
-    assert_eq!(
-        current(&ctx).await["builder"],
-        json!({"step_pool_gib":{"build-1":96}})
-    );
-    // Its own keys stay open beside the figure.
-    ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+async fn the_controller_neither_sets_a_step_figure_nor_reverts_past_one() {
+    for section in ["builder", "tester"] {
+        let (_, ctx) = fixture();
+        let first = ok(&ctx, &controller(set("one", "tasks_in_hand", json!(1)))).await;
+        let key = format!("{section}.step_pool_gib.host-a");
+        let figure = set("figure", &key, json!(96));
+        let refused = Rules.request(&ctx, &controller(figure.clone())).await;
+        assert_eq!(refused.state, State::Refused);
+        let why = format!("only the owner and the operator may set {key}");
+        assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+        ok(&ctx, &figure).await;
+        refuse_intact(&ctx, &controller(revert("undo", &first["revision"]))).await;
+        assert_eq!(
+            current(&ctx).await[section],
+            json!({"step_pool_gib":{"host-a":96}})
+        );
+        // Its own keys stay open beside the figure.
+        ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+    }
 }
 
 /// hgl-ai#3311: the edit of one host needs the figure's own words in the schema.
@@ -2016,8 +2024,10 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
     // From before the document had `models`. An example is never changed, readers still
     // accept its shape, and rules never infers a model's family (hgl-ai#3117).
     const WITHOUT_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds.json";
+    // The same document with them.
+    const WITH_MODELS: &str = "rules/doc.rules.v2.examples/ok/v3-mix-with-model-families.json";
     let mut old = None;
-    let mut passed = 0;
+    let mut passed = Vec::new();
     for (name, text) in inputs::CONTRACTS
         .iter()
         .filter(|(name, _)| name.starts_with("rules/doc.rules.v2.examples/ok/"))
@@ -2032,9 +2042,9 @@ fn every_mix_example_is_accepted_but_the_one_without_models() {
             continue;
         }
         validate::typed(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
-        passed += 1;
+        passed.push(name.as_str());
     }
-    assert!(passed > 0);
+    assert!(passed.contains(&WITH_MODELS), "{passed:?}");
 
     let mut old = old.expect(WITHOUT_MODELS);
     let refused = |doc: &Value| validate::typed(doc).unwrap_err().to_string();
