@@ -149,6 +149,50 @@
         "place",
         "id"
       ]
+    },
+    "days": {
+      "type": "array",
+      "description": "Added (hgl-ai#4479, hgl-ai#3991): the seat's turns by day, newest day first, one row for each day, cause and model. The newest 92 days, a setting of the unit; older ones stay in the sums above. A turn is known by its `id`: one that ran twice has two ids and counts as two.",
+      "items": {
+        "type": "object",
+        "required": [
+          "day",
+          "for",
+          "turns"
+        ],
+        "properties": {
+          "day": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+            "description": "YYYY-MM-DD, in UTC, by the hub's time of the turn's end, as in doc.state.day."
+          },
+          "for": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "description": "What the turn was for: the `kind` in `notes` of evt.bridge.turn.v2. Of several notes `said` wins, then `wake`, then the first one's kind; with no note or no kind it is `other`. Open list: `said`, `wake`; a reader takes any other as \"other\". `said` is the owner's message."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "The model that ran, as evt.bridge.turn names it. Absent: none ran, as in a turn that could not start."
+          },
+          "turns": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Turns that ended or failed."
+          },
+          "cost": {
+            "$ref": "./figure.v1.schema.json",
+            "description": "The sum of the known readings. Absent: none is known."
+          },
+          "unknown": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many of `turns` ran a model and have no full reading: no evt.roles.run names the turn (`turn`), or one has a null count. Never more than `turns`. Absent: none."
+          }
+        }
+      }
     }
   },
   "required": [
