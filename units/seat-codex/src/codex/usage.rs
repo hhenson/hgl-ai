@@ -540,8 +540,12 @@ mod tests {
                 .unwrap()
                 .join("sessions/2026/11/27");
             std::fs::create_dir_all(&day).unwrap();
-            let lines = [meta_line("acct-1"), rate_line(time, used)];
-            rollout(&day, &format!("rollout-{number}.jsonl"), &lines, time);
+            let meta = meta_line("acct-1").replace(
+                r#""payload":{"#,
+                &format!(r#""payload":{{"id":"s{number}","#),
+            );
+            let name = format!("rollout-2026-11-27T09-00-00-s{number}.jsonl");
+            rollout(&day, &name, &[meta, rate_line(time, used)], time);
             b
         };
         let used = || {
@@ -550,7 +554,13 @@ mod tests {
         };
         turn(1, 30.0, "2026-11-27T10:00:00Z");
         let newest = turn(2, 40.0, "2026-11-27T12:00:00Z");
-        assert!(session::forget(login, &newest, end).unwrap());
+        assert!(session::forget(login, &newest, true, end).unwrap());
+        assert!(
+            !session::prepare(login, &newest)
+                .unwrap()
+                .join("sessions")
+                .exists()
+        );
         assert_eq!(used(), 40.0);
         turn(3, 50.0, "2026-11-27T14:00:00Z");
         assert_eq!(used(), 50.0);

@@ -115,7 +115,8 @@ pub struct Settings {
 /// last good one keeps, and each command is a process of its own, so that one is in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
-    pub time: Duration,
+    /// `None`: the value before a bad one cannot be read, and nothing is deleted.
+    pub time: Option<Duration>,
     /// Why the value in force is not the one written.
     pub bad: Option<String>,
     last_good: PathBuf,
@@ -129,15 +130,23 @@ impl Kept {
         let last_good = logins.join(".keep_transcripts");
         let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
         let (time, bad) = match written {
-            None => (KEEP_TRANSCRIPTS, None),
+            None => (Some(KEEP_TRANSCRIPTS), None),
             Some(v) => match v.as_str().and_then(read) {
-                Some(time) => (time, None),
+                Some(time) => (Some(time), None),
                 None => {
-                    let last = std::fs::read_to_string(&last_good).ok();
-                    (
-                        last.and_then(|s| read(&s)).unwrap_or(KEEP_TRANSCRIPTS),
-                        Some(format!("keep_transcripts is not a duration (`14d`): {v}")),
-                    )
+                    let bad = format!("keep_transcripts is not a duration (`14d`): {v}");
+                    let last = match std::fs::read_to_string(&last_good) {
+                        Ok(s) => read(&s).ok_or_else(|| "it holds no duration".to_string()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KEEP_TRANSCRIPTS),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    match last {
+                        Ok(time) => (Some(time), Some(bad)),
+                        Err(e) => {
+                            let file = last_good.display();
+                            (None, Some(format!("{bad}; the last good one, {file}: {e}")))
+                        }
+                    }
                 }
             },
         };
@@ -150,10 +159,11 @@ impl Kept {
 
     /// Note a good value that comes into force.
     pub fn note(&self) -> std::io::Result<()> {
-        let text = format!("{}s", self.time.as_secs());
-        if self.bad.is_some()
-            || std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text)
-        {
+        let Some(time) = self.time.filter(|_| self.bad.is_none()) else {
+            return Ok(());
+        };
+        let text = format!("{}s", time.as_secs());
+        if std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text) {
             return Ok(());
         }
         let part = self
@@ -371,7 +381,7 @@ mod tests {
                 .unwrap()
                 .keep_transcripts;
             kept.note().unwrap();
-            (kept.time.as_secs() / 86_400, kept.bad.is_some())
+            (kept.time.map(|t| t.as_secs() / 86_400), kept.bad.is_some())
         };
         for (line, days, bad) in [
             ("keep_transcripts = \"soon\"", 14, true),
@@ -385,8 +395,18 @@ mod tests {
             ("keep_transcripts = \"-1d\"", 14, true),
             ("keep_transcripts = \"0d\"", 0, false),
         ] {
-            assert_eq!(read(line), (days, bad), "{line}");
+            assert_eq!(read(line), (Some(days), bad), "{line}");
         }
+        // The one before is not known: no other takes its place, until a good one comes.
+        let last = d.path().join(".keep_transcripts");
+        std::fs::write(&last, "x").unwrap();
+        assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        std::fs::remove_file(&last).unwrap();
+        std::fs::create_dir(&last).unwrap();
+        assert_eq!(read("keep_transcripts = \"soon\""), (None, true));
+        std::fs::remove_dir(&last).unwrap();
+        assert_eq!(read("keep_transcripts = \"30d\""), (Some(30), false));
+        assert_eq!(read("keep_transcripts = \"soon\""), (Some(30), true));
     }
 
     #[test]

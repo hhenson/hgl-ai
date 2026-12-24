@@ -404,9 +404,10 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 /// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
 fn expire(cfg: &Config, login: &Path) {
     let keep = &cfg.keep_transcripts;
-    let gone = keep
-        .note()
-        .and_then(|()| session::expire(login, keep.time, chrono::Utc::now()));
+    let gone = keep.note().and_then(|()| match keep.time {
+        Some(time) => session::expire(login, time, chrono::Utc::now()),
+        None => Ok(()),
+    });
     if let Err(e) = gone {
         tracing::warn!("deleting the old transcripts: {e}");
     }
@@ -522,7 +523,8 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
-    let forgotten = session::forget(&login, &b, chrono::Utc::now())
+    let kept = cfg.keep_transcripts.time != Some(std::time::Duration::ZERO);
+    let forgotten = session::forget(&login, &b, kept, chrono::Utc::now())
         .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     expire(cfg, &login);
     Ok(json!({ "forgotten": forgotten }))
@@ -556,13 +558,13 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         format!("{VARIABLE} places each login"),
     ));
     let kept = &cfg.keep_transcripts;
-    let time = kept.time.as_secs();
-    let time = match time {
-        t if t % 86_400 == 0 => format!("{}d", t / 86_400),
-        t if t % 3600 == 0 => format!("{}h", t / 3600),
-        t => format!("{t}s"),
+    let time = match kept.time.map(|t| t.as_secs()) {
+        None => "until the setting is corrected".to_string(),
+        Some(t) if t % 86_400 == 0 => format!("for {}d", t / 86_400),
+        Some(t) if t % 3600 == 0 => format!("for {}h", t / 3600),
+        Some(t) => format!("for {t}s"),
     };
-    let time = format!("the transcript of an ended task is kept for {time}");
+    let time = format!("the transcript of an ended task is kept {time}");
     out.push(match &kept.bad {
         None => Check::ok("transcripts", time),
         Some(bad) => Check::warn(

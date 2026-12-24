@@ -16,28 +16,164 @@ use serde::de::DeserializeOwned;
 /// Names the host file in place of the default.
 pub const HOST_FILE_ENV: &str = "HGL_AI_HOST_FILE";
 
-#[derive(Debug, thiserror::Error)]
+/// A settings error names the path, the kind of fault and, for the file's syntax, the line
+/// and column. It carries no text of the file, which can hold a secret. The `toml` error in
+/// `source` is not printed: neither `Display` nor [`std::error::Error::source`] reaches it.
+/// For a unit's own table the key at fault may be named, never its value.
 pub enum ConfigError {
-    #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("parsing {path}: {source}")]
     Parse {
         path: PathBuf,
         source: Box<toml::de::Error>,
+        /// Line and column, from 1; none where the parser gave no position.
+        at: Option<(usize, usize)>,
     },
-    #[error("[{unit}] of {path}: {source}")]
     Table {
         unit: String,
         path: PathBuf,
         source: Box<toml::de::Error>,
+        /// The kind of fault, with the key where it is known.
+        fault: String,
     },
-    #[error("invalid settings: {0}")]
     Invalid(String),
-    #[error("no home directory")]
     NoHome,
+}
+
+/// Debug is what `unwrap` and a returned error print: it leaves out `source` as well.
+impl std::fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, source } => f
+                .debug_struct("Read")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            Self::Parse { path, at, .. } => f
+                .debug_struct("Parse")
+                .field("path", path)
+                .field("at", at)
+                .finish_non_exhaustive(),
+            Self::Table {
+                unit, path, fault, ..
+            } => f
+                .debug_struct("Table")
+                .field("unit", unit)
+                .field("path", path)
+                .field("fault", fault)
+                .finish_non_exhaustive(),
+            Self::Invalid(why) => f.debug_tuple("Invalid").field(why).finish(),
+            Self::NoHome => f.write_str("NoHome"),
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, source } => write!(f, "reading {}: {source}", path.display()),
+            Self::Parse { path, source, at } => {
+                write!(
+                    f,
+                    "parsing {}: {}",
+                    path.display(),
+                    parse_kind(source.message())
+                )?;
+                match at {
+                    Some((line, column)) => write!(f, " at line {line}, column {column}"),
+                    None => Ok(()),
+                }
+            }
+            Self::Table {
+                unit, path, fault, ..
+            } => write!(f, "[{unit}] of {}: {fault}", path.display()),
+            Self::Invalid(why) => write!(f, "invalid settings: {why}"),
+            Self::NoHome => f.write_str("no home directory"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } => Some(source),
+            // The parser's own text quotes the file.
+            _ => None,
+        }
+    }
+}
+
+/// The kind of a syntax fault from the parser's message, in words of ours.
+fn parse_kind(message: &str) -> &'static str {
+    if message.starts_with("duplicate key") {
+        "duplicate key"
+    } else if message.contains("string") || message.contains("escape") {
+        "invalid string"
+    } else if ["number", "integer", "float"]
+        .iter()
+        .any(|w| message.contains(w))
+    {
+        "invalid number"
+    } else if message.starts_with("invalid") {
+        "invalid value"
+    } else {
+        "not valid TOML"
+    }
+}
+
+/// Line and column, from 1, of byte `at` of `text`; the column counts characters.
+fn position(text: &str, at: usize) -> (usize, usize) {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    (line, before[start..].chars().count() + 1)
+}
+
+/// A name of plain characters: all that is taken from the parser's text.
+fn plain(key: &str, most: usize, dots: bool) -> Option<&str> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (dots && c == '.');
+    (!key.is_empty() && key.len() <= most && key.chars().all(ok)).then_some(key)
+}
+
+/// The fault of a unit's own table, in words of ours. The `toml` error's text can hold the
+/// value, so the only things taken from it are a key, in the plain form that serde quotes
+/// it, and the path that it ends with (``in `a.b` ``).
+fn table_fault(error: &toml::de::Error) -> String {
+    let message = error.message();
+    let quoted = |after: &str| {
+        let key = message.strip_prefix(after)?.strip_prefix('`')?;
+        plain(key.split('`').next()?, 64, false)
+    };
+    let kind = if let Some(key) = quoted("unknown field ") {
+        format!("unknown key `{key}`")
+    } else if let Some(key) = quoted("missing field ") {
+        format!("missing key `{key}`")
+    } else if let Some(key) = quoted("duplicate field ") {
+        format!("duplicate key `{key}`")
+    } else if message.starts_with("invalid type") {
+        "a value of the wrong type".to_owned()
+    } else if message.starts_with("invalid value") || message.starts_with("invalid length") {
+        "a value out of range".to_owned()
+    } else {
+        "a value that is not accepted".to_owned()
+    };
+    let shown = error.to_string();
+    let at = shown
+        .trim_end()
+        .lines()
+        .last()
+        .and_then(|l| l.strip_prefix("in `")?.strip_suffix('`'))
+        .and_then(|k| plain(k, 128, true));
+    match at {
+        Some(key) => format!("{kind}, in `{key}`"),
+        None => kind,
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
@@ -91,6 +227,7 @@ pub fn load_from<T: DeserializeOwned>(path: &Path, unit: &str) -> Result<T> {
 pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Result<T> {
     let mut table: toml::Table = toml::from_str(text).map_err(|source| ConfigError::Parse {
         path: path.into(),
+        at: source.span().map(|s| position(text, s.start)),
         source: Box::new(source),
     })?;
     let own = match table.remove(unit) {
@@ -103,11 +240,13 @@ pub fn parse_at<T: DeserializeOwned>(text: &str, path: &Path, unit: &str) -> Res
         }
         None => toml::Table::new(),
     };
-    own.try_into().map_err(|source| ConfigError::Table {
-        unit: unit.to_owned(),
-        path: path.into(),
-        source: Box::new(source),
-    })
+    own.try_into()
+        .map_err(|source: toml::de::Error| ConfigError::Table {
+            unit: unit.to_owned(),
+            path: path.into(),
+            fault: table_fault(&source),
+            source: Box::new(source),
+        })
 }
 
 /// The table of the host file that the kit of every unit reads.
@@ -265,6 +404,89 @@ anything = ["is", "not", "read"]
         assert!(e.starts_with("[sample] of h.toml"), "{e}");
         assert!(parse_at::<Sample>("sample = 1", Path::new("h.toml"), "sample").is_err());
         assert!(parse_at::<Sample>("[x", Path::new("h.toml"), "sample").is_err());
+    }
+
+    /// Every way to print an error: its text, its debug form and its chain.
+    fn everything(e: &ConfigError) -> String {
+        let mut all = format!("{e} {e:?} {e:#}");
+        let mut next = std::error::Error::source(e);
+        while let Some(s) = next {
+            all += &format!(" {s} {s:?}");
+            next = s.source();
+        }
+        all
+    }
+
+    #[test]
+    fn a_syntax_error_names_the_line_and_column_and_no_text_of_the_file() {
+        for text in [
+            "[other]\nok = 1\nbroken line SECRETMARK\n",
+            "[other]\nkey = \"SECRETMARK\nnext = 1\n",
+            "[other]\nkey = 1\nkey = \"SECRETMARK\"\n",
+            "[other]\nn = 12SECRETMARK\n",
+            "\u{e9}\u{e9} = [SECRETMARK\n",
+        ] {
+            let e = parse_at::<Sample>(text, Path::new("h.toml"), "sample").unwrap_err();
+            let shown = everything(&e);
+            assert!(!shown.contains("SECRETMARK"), "{text:?}: {shown}");
+            let ConfigError::Parse { at, .. } = &e else {
+                panic!("{e:?}")
+            };
+            let (line, column) = at.expect("a position");
+            assert!(e.to_string().starts_with("parsing h.toml: "), "{e}");
+            assert!(
+                e.to_string()
+                    .ends_with(&format!("at line {line}, column {column}")),
+                "{e}"
+            );
+        }
+        let e = parse_at::<Sample>("[a]\nx = 1\ny y\n", Path::new("h.toml"), "sample");
+        let ConfigError::Parse { at, .. } = e.unwrap_err() else {
+            panic!()
+        };
+        assert_eq!(at.map(|(line, _)| line), Some(3));
+    }
+
+    #[test]
+    fn a_fault_of_its_own_table_names_the_key_and_never_the_value() {
+        let broken = |text: &str| {
+            let e = parse_at::<Sample>(text, Path::new("h.toml"), "sample").unwrap_err();
+            assert!(!everything(&e).contains("SECRETMARK"), "{text:?}: {e:?}");
+            e.to_string()
+        };
+        let shown = broken("[sample]\ngreeting = 7\n");
+        assert_eq!(
+            shown,
+            "[sample] of h.toml: a value of the wrong type, in `greeting`"
+        );
+        assert_eq!(
+            broken("[sample]\nhub = \"SECRETMARK\"\n"),
+            "[sample] of h.toml: a value of the wrong type, in `hub`"
+        );
+        assert_eq!(
+            broken("[sample.hub]\nurl = 1\ncredential = \"SECRETMARK\"\n"),
+            "[sample] of h.toml: a value of the wrong type, in `hub.url`"
+        );
+        assert_eq!(
+            broken("[sample.hub]\nurl = \"SECRETMARK\"\n"),
+            "[sample] of h.toml: missing key `credential`, in `hub`"
+        );
+        assert_eq!(
+            broken("[sample]\ngreting = \"SECRETMARK\"\n"),
+            "[sample] of h.toml: unknown key `greting`"
+        );
+    }
+
+    #[test]
+    fn the_wrong_value_of_a_mistyped_key_is_not_printed() {
+        // A key may be named; the value never.
+        let e = parse_at::<Sample>(
+            "[sample]\ngreeting = 4\n[sample.hub]\nurl = \"SECRETMARK\"\ncredential = 5\n",
+            Path::new("h.toml"),
+            "sample",
+        )
+        .unwrap_err();
+        assert!(!everything(&e).contains("SECRETMARK"), "{e}");
     }
 
     #[test]
