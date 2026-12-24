@@ -338,8 +338,9 @@ pub(crate) struct Current<'a> {
     /// head's first visit. History that comes late can set it, too.
     pub returned: u64,
     pub awaiting_push: bool,
-    /// The EVT place where the forge said last that this head does not merge.
-    pub unmergeable: Option<u64>,
+    /// Whether the head merges with `main`, as the forge said last, and the EVT
+    /// place that says so.
+    pub mergeable: Option<(u64, bool)>,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
     issue: Option<u64>,
@@ -361,7 +362,7 @@ impl Current<'_> {
             return;
         }
         self.awaiting_push = true;
-        self.unmergeable = None;
+        self.mergeable = None;
         self.comparison = None;
         self.read = None;
         self.labels = None;
@@ -719,7 +720,7 @@ impl Pull {
                         c.comparison = Some((at, stamp));
                     }
                     if let Some(merges) = stamp.mergeable {
-                        c.unmergeable = (!merges).then_some(at);
+                        c.mergeable = Some((at, merges));
                     }
                 }
                 Change::Read(_) => {
@@ -733,7 +734,7 @@ impl Pull {
                     // draft, so each edit needs a new read (#3738).
                     if !stamp.text_only {
                         c.comparison = None;
-                        c.unmergeable = None;
+                        c.mergeable = None;
                     }
                     c.read = None;
                 }

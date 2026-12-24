@@ -3,7 +3,25 @@
 use super::*;
 use crate::step::{assign, over, request, set_aside, take};
 
+const LATER: &str = "b2c3d4e5f60718293a4b5c6d7e8f901122334455";
 const LOST: &str = "missing complete head comparison";
+
+/// The service with a forge adaptor whose word on a conflict is final.
+fn trusting() -> (HostFile, Dispatch) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let file = HostFile::new(&format!("unmergeable-{n}"));
+    file.set("forge_conflicts = 1");
+    let d = file.start(service());
+    (file, d)
+}
+
+async fn play(ctx: &Ctx, m: &Message) {
+    let (_file, d) = trusting();
+    let done = d.handle(ctx, m).await;
+    assert_eq!(done, Handled::Done, "{} {}", m.env.kind, m.place.seq);
+}
 
 /// The forge's snapshot of the pull request, with no comparison.
 fn stated(seq: u64, mergeable: Value) -> Message {
@@ -84,7 +102,7 @@ async fn a_change_in_review_goes_back_and_asks_for_no_further_review() {
 async fn a_head_that_merges_a_draft_and_an_unknown_main_send_nothing_back() {
     for case in ["merges", "unknown", "merges again", "draft", "no main"] {
         let main = (case != "no main").then_some(MAIN);
-        let (p, unit, ctx, m) = setup_with_main(19, true, false, main).await;
+        let (p, unit, ctx, _) = setup_with_main(19, true, false, main).await;
         let answering = p.answer_requests(&unit).await;
         let mut events = match case {
             "merges" => vec![stated(8, json!(true))],
@@ -98,10 +116,7 @@ async fn a_head_that_merges_a_draft_and_an_unknown_main_send_nothing_back() {
             _ => vec![stated(8, json!(false))],
         };
         // The Ready comes last, so that only what stands then is judged.
-        let mut m = m;
-        m.place.seq = 10;
-        m.env.id = "event-10".into();
-        events.push(m);
+        events.push(ready(10, HEAD, Some(40)));
         for m in &events {
             play(&ctx, m).await;
         }
@@ -118,23 +133,67 @@ async fn a_head_that_stays_goes_back_once_for_each_newer_main_it_conflicts_with(
     play(&ctx, &ready(7, HEAD, Some(40))).await;
     play(&ctx, &stated(8, json!(false))).await;
     let (first, note) = sent_back(&p, ["note", "decision"]);
-    // The forge has not said yet that it conflicts with the newer one too.
+    // The forge can have checked the newer one, which is heard of only now. Its
+    // author still has the first note.
     play(&ctx, &status(9, NEXT)).await;
     play(&ctx, &changed(10)).await;
     assert_eq!(bases(&p), [MAIN]);
-    // Its author still has the first note.
-    play(&ctx, &stated(11, json!(false))).await;
-    assert_eq!(bases(&p), [MAIN]);
     over(&p, &note).await;
-    for m in [changed(12), stated(13, json!(false)), changed(14)] {
-        play(&ctx, &m).await;
+    for seq in [11, 12] {
+        play(&ctx, &changed(seq)).await;
         assert_eq!(bases(&p), [MAIN, NEXT]);
     }
+    // The same statement corrects the base once. The next one names it again.
+    over(&p, &all(&p, "note.sendback")[1]).await;
+    play(&ctx, &status(13, LATER)).await;
+    play(&ctx, &changed(14)).await;
+    assert_eq!(bases(&p), [MAIN, NEXT]);
+    for m in [stated(15, json!(false)), changed(16)] {
+        play(&ctx, &m).await;
+        assert_eq!(bases(&p), [MAIN, NEXT, LATER]);
+    }
     let said = decisions(&p, "sendback");
-    assert_eq!(said.len(), 2);
+    assert_eq!(said.len(), 3);
     assert_eq!(said[1].body["supersedes"], json!(first.env.id));
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_head_that_the_forge_had_not_checked_yet_goes_on_to_its_review() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    // Forgejo says false also while it checks, then true at the same head.
+    play(&ctx, &stated(7, json!(false))).await;
+    play(&ctx, &ready(8, HEAD, Some(40))).await;
+    sent_back(&p, ["note", "decision"]);
+    assert!(asks(&p).is_empty());
+    for m in [stated(9, json!(true)), changed(10)] {
+        play(&ctx, &m).await;
+        assert_eq!(asks(&p).len(), 1);
+    }
+    assert_eq!(bases(&p), [MAIN]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The adaptor of today passes on what the forge says while it still checks.
+#[tokio::test]
+async fn by_default_the_forges_word_alone_sends_nothing_back() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    super::play(&ctx, &m).await;
+    super::play(&ctx, &stated(8, json!(false))).await;
+    super::play(&ctx, &changed(9)).await;
+    assert!(all(&p, "note.sendback").is_empty());
+    assert_eq!(asks(&p).len(), 1);
+    // A Ready that the forge puts off waits, as before.
+    let (p, _, ctx) = put_off().await;
+    super::play(&ctx, &ready(7, HEAD, Some(40))).await;
+    super::play(&ctx, &stated(8, json!(false))).await;
+    assert_eq!(one(&ctx).await.choice.unwrap_err(), LOST);
+    assert!(all(&p, "note.sendback").is_empty());
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -150,7 +209,8 @@ async fn a_restart_after_each_write_sends_the_unconfirmed_ready_back_once() {
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &ready(7, HEAD, Some(40))).await;
         let conflict = stated(8, json!(false));
-        stopped(&p, &ctx, &conflict, point, after).await;
+        let (_file, d) = trusting();
+        stopped_by(d, &p, &ctx, &conflict, point, after).await;
         play(&ctx, &conflict).await;
         play(&ctx, &changed(9)).await;
         sent_back(&p, ["note", "decision"]);

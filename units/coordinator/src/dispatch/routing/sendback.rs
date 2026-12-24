@@ -17,6 +17,17 @@ use hgl_ai_kit::{Place, hub};
 /// The rule of a send-back for review findings.
 pub(super) const FINDINGS: &str = "receipt-findings";
 
+/// A conflict that the forge alone stated.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Clash {
+    /// The EVT place of that statement.
+    stated: u64,
+    /// The EVT place that named the `main` which the note gives.
+    main_at: u64,
+    /// Nothing else sends the head back.
+    alone: bool,
+}
+
 enum Author {
     /// The task's bound implementor, or the topic of the control seat that
     /// works the task itself.
@@ -301,9 +312,15 @@ pub(super) async fn correct(
     if intent.action == "sendback" {
         intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
         let mut newest = faults.iter().rev();
-        intent.conflict = newest
-            .find(|(_, fault)| *fault == Fault::Conflict)
-            .and_then(|(r, _)| r.main.clone());
+        if let Some((r, _)) = newest.find(|(_, fault)| *fault == Fault::Conflict) {
+            intent.conflict = r.main.clone();
+            let main = entry.0.filter(|_| r.request.is_empty());
+            intent.clash = main.map(|(main_at, _)| Clash {
+                stated: r.seq,
+                main_at,
+                alone: why.len() == 1,
+            });
+        }
     }
     Ok(Some(intent))
 }
@@ -323,7 +340,8 @@ impl Row {
                 found.push((r.clone(), fault));
             }
         }
-        if !found.iter().any(|(_, f)| *f == Fault::Conflict)
+        if self.forge_conflicts
+            && !found.iter().any(|(_, f)| *f == Fault::Conflict)
             && let Some(clash) = self.clash(main)
         {
             found.push((clash, Fault::Conflict));
@@ -357,22 +375,39 @@ impl Row {
         })
     }
 
-    /// Whether the forge says that a head which was sent back conflicts with a
-    /// newer `main`, which its author was not told of. One that still has its
-    /// last note to work on is told later, if the head stays.
+    /// Whether the forge says now that a head merges which went back for the
+    /// forge's word alone.
+    pub(super) fn withdrawn(&self, back: &Intent) -> bool {
+        let clash = back.clash.as_ref().filter(|c| c.alone);
+        clash.is_some_and(|c| self.review.merges_since(c.stated))
+    }
+
+    /// Whether a head that was sent back, and that the forge says conflicts, is
+    /// due a newer `main` than its author was told of. The forge can have meant
+    /// a `main` that the lander named only later, so each statement corrects the
+    /// base once by one that came after it. One that still has its last note to
+    /// work on is told later, if the head stays.
     pub(super) async fn conflicts_anew(
         &self,
         hub: &dyn Hub,
         main: Option<(u64, &str)>,
     ) -> Result<bool> {
         let order = self.routing.sendback.as_ref();
-        let (Some((at, base)), Some(order)) = (main, order.filter(|o| o.sent && self.visits(o)))
-        else {
+        let (Some((at, base)), Some(order), Some((_, stated))) = (
+            main,
+            order.filter(|o| o.sent && self.visits(o)),
+            self.review.unmergeable().filter(|_| self.forge_conflicts),
+        ) else {
             return Ok(false);
         };
-        let stated = self.review.unmergeable().is_some_and(|(_, seq)| seq > at);
+        let told = match &order.intent.clash {
+            Some(clash) => clash.main_at,
+            // The lander names the `main` that it tried itself.
+            None if order.intent.conflict.is_some() => u64::MAX,
+            None => 0,
+        };
         let step = self.stepped.as_ref();
-        if !stated
+        if (stated < at && stated < told)
             || self.clash(main).is_none()
             || order.intent.conflict.as_deref() == Some(base)
             || step.is_some_and(|s| s.gave(&order.intent.head, base))
@@ -445,6 +480,7 @@ impl Unbound {
         Intent {
             text: None,
             conflict: None,
+            clash: None,
             ..intent.clone()
         }
     }
@@ -557,6 +593,7 @@ impl Dispatch {
         let Some(order) = row.routing.sendback.as_ref().filter(|o| {
             o.intent.action == "sendback"
                 && row.visits(o)
+                && !row.withdrawn(&o.intent)
                 && head == Some(&o.intent.head)
                 && row.review.counts(pr, m.place.seq)
         }) else {

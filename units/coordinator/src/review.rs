@@ -209,9 +209,17 @@ impl History {
     pub fn unmergeable(&self) -> Option<(Visit, u64)> {
         let now = self.visit()?;
         let current = self.pull.as_ref()?.current();
-        let at = current.unmergeable?;
+        let (at, _) = current.mergeable.filter(|(_, merges)| !merges)?;
         let counts = !current.awaiting_push && current.draft() == Some(false);
         counts.then_some((now, at))
+    }
+
+    /// Whether the forge said after this EVT place that the open PR's head
+    /// merges with `main`, and nothing else since.
+    pub fn merges_since(&self, at: u64) -> bool {
+        let open = self.pull.as_ref().filter(|p| !p.closed);
+        let said = open.and_then(|p| p.current().mergeable);
+        said.is_some_and(|(seq, merges)| merges && seq > at)
     }
 
     /// A Ready at a head that does not merge. The forge may never confirm it,
