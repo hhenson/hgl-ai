@@ -8,9 +8,8 @@ use super::{
     later,
     read::{backoff, transient_lookup},
 };
-use crate::redact::redact;
 use futures::future::{BoxFuture, FutureExt};
-use hgl_ai_kit::{Check, Hub, HubError, Message, Reply, Time, hub::Revision};
+use hgl_ai_kit::{Check, Hub, HubError, Message, Reply, Time, hub::Revision, redact::redact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

@@ -10,12 +10,12 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     Check, Doc, Hub, HubError, Time,
     clock::{parse_stamp, utc_stamp},
+    redact::{redact, single_line},
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    redact::{redact, single_line},
     schema,
     settings::{Live, Settings},
 };

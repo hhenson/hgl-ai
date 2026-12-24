@@ -1,0 +1,407 @@
+//! What one message reads of the hub (#4854): each prefix once and at most
+//! twice more for each place that it gives, however many tasks wait. No place is
+//! given by what changed since it was read.
+use super::*;
+use review::routing::altered::{counted, during};
+use room::{assigned, end, label, roomy};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a message reads once for all its tasks, by prefix.
+const ONCE: [&str; 5] = [
+    "doc.bridge.seat.",
+    "doc.state.task.",
+    "doc.state.pr.",
+    "doc.owner.thread.",
+    "doc.usage.account.",
+];
+const TEXTS: &str = "doc.state.thread.";
+const ROWS: &str = "doc.coordinator.task.";
+const FIRST: u64 = 2385;
+const IN_HAND: u64 = 4;
+
+/// Each bridge writes the binds that it was asked for from the `from`th on.
+async fn written(p: &Player, from: usize) -> usize {
+    let binds = bind_requests(p);
+    for bind in &binds[from..] {
+        let mut binding = bind.body.clone();
+        let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        bound(p, bind.body["host"].as_str().unwrap(), &worker, binding).await;
+    }
+    binds.len()
+}
+
+/// The bridge of this host writes a first binding.
+async fn bound(p: &Player, host: &str, worker: &Value, binding: Value) {
+    let (repo, issue) = (&worker["repo"], &worker["issue"]);
+    let key = format!(
+        "doc.bridge.seat.worker.impl.{}.{issue}",
+        repo.as_str().unwrap()
+    );
+    let doc = json!({"seat":worker,"repo":repo,"issue":issue,"bindings":[binding]});
+    let bridge = p.connect(&format!("bridge.{host}"));
+    bridge.doc_create(&key, doc).await.unwrap();
+}
+
+/// How often each document was read, and how often each prefix was listed.
+fn reads(calls: &[String]) -> BTreeMap<&str, usize> {
+    let mut reads = BTreeMap::new();
+    for call in calls {
+        if let Some(("doc_get" | "doc_keys", of)) = call.split_once(' ') {
+            *reads.entry(of).or_default() += 1;
+        }
+    }
+    reads
+}
+
+/// How often each prefix was listed, by a message that gave this many places.
+fn lists(calls: &[String], places: usize) -> [usize; 5] {
+    let reads = reads(calls);
+    let most = 1 + 2 * places;
+    for (of, n) in &reads {
+        if of.starts_with(TEXTS) {
+            assert!(*n <= most, "{of}: read {n} times, not {most}");
+        }
+    }
+    ONCE.map(|prefix| {
+        let n = reads.get(prefix).copied().unwrap_or_default();
+        assert!(
+            (1..=most).contains(&n),
+            "{prefix}: listed {n} times, not {most}"
+        );
+        n
+    })
+}
+
+/// The tasks whose rows were read. The whole list was not.
+fn rows_read(calls: &[String]) -> BTreeSet<u64> {
+    let reads = reads(calls);
+    assert_eq!(reads.get(ROWS), None);
+    let rows = reads.into_keys().filter_map(|of| of.strip_prefix(ROWS));
+    rows.map(|key| key.rsplit('.').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// N is this from now on. Gives the event that says so.
+async fn room_for(p: &Player, n: u64, seq: u64) -> Message {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
+    })
+    .await;
+    let mut e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    e["env"]["id"] = json!(format!("rules-{seq}"));
+    let e = serde_json::to_vec(&e).unwrap();
+    Message::decode(&e, Place::new("EVT", seq)).unwrap()
+}
+
+/// What each prefix cost while this many tasks waited: rules that make room for
+/// two more, the end of a task, and rules that make no room.
+async fn costs(waiting: u64) -> [[usize; 5]; 3] {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, IN_HAND).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(999);
+        }
+    })
+    .await;
+    // An open question of another matter, so each task's text is looked at.
+    question::ask(&p, "q-0123abcd", Some("other#1")).await;
+    // Pull requests that are over, one that is open, and tasks that are done.
+    let state = p.connect("state");
+    for n in 0..5 {
+        let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+        pr["number"] = json!(9000 + n);
+        pr["task"]["issue"] = json!(8000 + n);
+        if n > 0 {
+            pr["closed"] = json!(true);
+        }
+        let key = format!("doc.state.pr.hgl-ai.{}", 9000 + n);
+        state.doc_create(&key, pr).await.unwrap();
+        let done = json!({"repo":"hgl-ai","issue":8000 + n,"landed":{"seq":1},
+            "folded":{"place":1,"id":"over"}});
+        let key = format!("doc.state.task.hgl-ai.{}", 8000 + n);
+        state.doc_create(&key, done).await.unwrap();
+    }
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    let mut known = written(&p, 0).await;
+    for n in 1..IN_HAND + waiting {
+        let m = label(&p, &m, 1 + n, ("hgl-ai", 100 + n)).await;
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        known = written(&p, known).await;
+    }
+    let in_hand: Vec<_> = [FIRST].into_iter().chain(101..100 + IN_HAND).collect();
+    assert_eq!(assigned(&p), in_hand);
+
+    // Each that waits is tried.
+    let changed = room_for(&p, IN_HAND + 2, 200).await;
+    let (counting, calls) = counted(&ctx);
+    assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
+    let next = [100 + IN_HAND, 101 + IN_HAND];
+    assert_eq!(assigned(&p)[in_hand.len()..], next);
+    let two = lists(&calls.lock().unwrap(), 2);
+    written(&p, known).await;
+
+    // The end of the first gives its place to the next in the same message. Only
+    // the rows of these, of the last one saved before, and of the one that finds
+    // no place are read.
+    let (counting, calls) = counted(&ctx);
+    let over = end(&m, 201, false);
+    assert_eq!(d.handle(&counting, &over).await, Handled::Done);
+    let next = 102 + IN_HAND;
+    assert_eq!(assigned(&p).last(), Some(&next));
+    let one = lists(&calls.lock().unwrap(), 1);
+    let changed = BTreeSet::from([FIRST, next - 1, next, next + 1]);
+    let read = rows_read(&calls.lock().unwrap());
+    assert!(read.is_subset(&changed), "{read:?}");
+
+    let given = assigned(&p);
+    let changed = room_for(&p, IN_HAND + 2, 202).await;
+    let (counting, calls) = counted(&ctx);
+    assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
+    assert_eq!(assigned(&p), given);
+    let none = lists(&calls.lock().unwrap(), 0);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    [two, one, none]
+}
+
+#[tokio::test]
+async fn a_message_reads_as_much_by_the_places_it_gives_and_not_by_the_tasks_that_wait() {
+    let (few, many) = tokio::join!(costs(20), costs(40));
+    assert_eq!(few, many);
+}
+
+/// The kept rows are good for one revision of the pool alone.
+#[tokio::test]
+async fn rows_that_another_instance_wrote_replace_the_kept_ones() {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    for (seq, issue) in [(2, 77), (3, 66)] {
+        let m = label(&p, &m, seq, ("hgl-ai", issue)).await;
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    }
+    // The end of one that never began reads every row, and changes none here.
+    let mut other = end(&m, 8, false);
+    other.body["number"] = json!(55);
+    assert_eq!(d.handle(&ctx, &other).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+
+    // Another instance takes in a new task, which finds no room.
+    let late = label(&p, &m, 9, ("hgl-ai", 88)).await;
+    assert_eq!(dispatch().handle(&ctx, &late).await, Handled::Done);
+
+    // Rules that make room for them all. The new one is among them.
+    let changed = room_for(&p, 9, 10).await;
+    let (counting, calls) = counted(&ctx);
+    assert_eq!(d.handle(&counting, &changed).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66, 88]);
+    assert_eq!(reads(&calls.lock().unwrap()).get(ROWS), Some(&1));
+    assert!(answering.findings().is_empty());
+}
+
+/// What another unit does while the coordinator tries the tasks that wait.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// The owner is asked a question that names task 66.
+    Asked,
+    /// The label `blocked` takes 66 out of the queue.
+    Blocked,
+    /// A PR opens in the last place that its repository has for one.
+    Pull,
+    /// No account has any allowance left.
+    Spent,
+    /// Another task's worker is bound in the last place.
+    Taken,
+}
+
+const CHANGES: [Change; 4] = [Change::Asked, Change::Blocked, Change::Pull, Change::Spent];
+
+async fn change(p: Arc<Player>, change: Change) {
+    match change {
+        Change::Asked => question::ask(&p, "q-0123abcd", Some("hgl-ai#66")).await,
+        Change::Blocked => {
+            revise(&p, "state", "doc.state.task.hgl-ai.66", |t| {
+                t.as_object_mut().unwrap().remove("queue");
+            })
+            .await;
+        }
+        Change::Pull => {
+            let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+            pr["number"] = json!(9000);
+            pr["task"]["issue"] = json!(8000);
+            let state = p.connect("state");
+            let key = "doc.state.pr.hgl-ai.9000";
+            state.doc_create(key, pr).await.unwrap();
+        }
+        Change::Spent => {
+            let usage = p.connect("usage");
+            for key in usage.doc_keys("doc.usage.account.").await.unwrap() {
+                revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+            }
+        }
+        Change::Taken => {
+            let worker = json!({"kind":"worker","role":"impl","repo":"hgl-ai","issue":88});
+            let mut binding = bind_requests(&p)[0].body.clone();
+            binding.as_object_mut().unwrap().remove("worker");
+            bound(&p, "host-a", &worker, binding).await;
+        }
+    }
+}
+
+/// Task 77 of `demo` and then 66 of `hgl-ai` wait. The rules make room for them
+/// both, but `demo` has this many places for a PR. The dispatcher has the rows, so
+/// it reads each only as its turn comes.
+async fn two_wait(demo: u64) -> (Arc<Player>, Ctx, Dispatch, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    for key in ctx.hub.doc_keys("doc.state.pr.").await.unwrap() {
+        revise(&p, "state", &key, |r| r["repo"] = json!("other")).await;
+    }
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    for (seq, repo, issue) in [(2, "demo", 77), (3, "hgl-ai", 66)] {
+        let m = label(&p, &m, seq, (repo, issue)).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    let d = dispatch();
+    let mut other = end(&m, 8, false);
+    other.body["number"] = json!(55);
+    assert_eq!(d.handle(&ctx, &other).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    drop(answering);
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["fleet"] = json!({"open_prs":{"demo":demo,"hgl-ai":2}});
+    })
+    .await;
+    let changed = room_for(&p, 3, 10).await;
+    (Arc::new(p), ctx, d, changed)
+}
+
+/// Handle the event while the bridges answer each bind. This happens while they
+/// hold the first.
+async fn answered(
+    p: &Player,
+    ctx: &Ctx,
+    d: &Dispatch,
+    m: &Message,
+    held: impl Future<Output = ()>,
+) -> Handled {
+    let from = bind_requests(p).len();
+    let answer = async |n: usize| {
+        let bind = bind_requests(p)[n].clone();
+        let bridge = format!("bridge.{}", bind.body["host"].as_str().unwrap());
+        let reply = Reply::done().body(&bind.env.id);
+        p.connect(&bridge).answer(&bind, reply).await.unwrap();
+    };
+    let asked = async |n: usize| p.hub.until(|_| bind_requests(p).len() > n).await;
+    let first = async {
+        asked(from).await;
+        held.await;
+        answer(from).await;
+        std::future::pending::<()>().await;
+    };
+    let others = async {
+        let mut n = from;
+        loop {
+            n += 1;
+            asked(n).await;
+            answer(n).await;
+        }
+    };
+    tokio::select! {
+        outcome = d.handle(ctx, m) => outcome,
+        ((), ()) = futures::future::join(first, others) => unreachable!(),
+    }
+}
+
+/// The turn of the second task that waits, once the first was refused.
+fn next_row(name: &str, _: &Value) -> bool {
+    name == "doc.coordinator.task.hgl-ai.66"
+}
+
+/// The first is refused, and what was read for it can refuse the second. It
+/// does not assign it.
+#[tokio::test]
+async fn a_change_after_a_refusal_holds_for_the_next_task() {
+    for now in [None].into_iter().chain(CHANGES.map(Some)) {
+        let (p, ctx, d, changed) = two_wait(0).await;
+        let event = now.map(|now| change(p.clone(), now));
+        let event = async move {
+            if let Some(event) = event {
+                event.await;
+            }
+        };
+        let ctx = during(&ctx, next_row, Box::pin(event));
+        let outcome = answered(&p, &ctx, &d, &changed, async {}).await;
+        assert_eq!(outcome, Handled::Done);
+        let want: &[u64] = if now.is_none() {
+            &[FIRST, 66]
+        } else {
+            &[FIRST]
+        };
+        assert_eq!(assigned(&p), want, "{now:?}");
+        assert_eq!(bind_requests(&p).len(), want.len(), "{now:?}");
+    }
+}
+
+/// The first is given a place, and the change comes while its bridge has the bind.
+#[tokio::test]
+async fn a_change_while_a_bind_waits_holds_for_the_next_task() {
+    let taken = [Some(Change::Taken), None];
+    for now in taken.into_iter().chain(CHANGES.map(Some)) {
+        let (p, ctx, d, changed) = two_wait(9).await;
+        let held = async {
+            if let Some(now) = now {
+                change(p.clone(), now).await;
+            }
+        };
+        let outcome = answered(&p, &ctx, &d, &changed, held).await;
+        assert_eq!(outcome, Handled::Done);
+        let all = [FIRST, 77, 66];
+        let want = &all[..if now.is_none() { 3 } else { 2 }];
+        assert_eq!(assigned(&p), want, "{now:?}");
+        assert_eq!(bind_requests(&p).len(), want.len(), "{now:?}");
+    }
+}
+
+/// Another instance gives the last place away between the two. Its bridge writes
+/// the bind, and the next save of the pool drops the reservation, so the place
+/// shows in the seats alone.
+#[tokio::test]
+async fn a_place_that_another_instance_gave_is_not_given_twice() {
+    let (p, ctx, d, _) = two_wait(0).await;
+    let changed = room_for(&p, 2, 11).await;
+    let other = {
+        let (p, ctx) = (p.clone(), ctx.clone());
+        async move {
+            let m = serde_json::to_vec(&labelled()).unwrap();
+            let m = Message::decode(&m, Place::new("EVT", 1)).unwrap();
+            let known = bind_requests(&p).len();
+            for (seq, issue) in [(12, 88), (13, 99)] {
+                let m = label(&p, &m, seq, ("other", issue)).await;
+                let d = dispatch();
+                let outcome = answered(&p, &ctx, &d, &m, async {}).await;
+                assert_eq!(outcome, Handled::Done);
+                if issue == 88 {
+                    written(&p, known).await;
+                }
+            }
+        }
+    };
+    // The first is on record as refused.
+    let refused = |name: &str, pool: &Value| {
+        let row = &pool["row"];
+        name == "doc.coordinator.pool" && row["task"]["issue"] == 77 && row["pending"].is_null()
+    };
+    // It has a stack of its own, as another process has.
+    let other = async { tokio::spawn(other).await.unwrap() };
+    let between = during(&ctx, refused, Box::pin(other));
+    let outcome = answered(&p, &between, &d, &changed, async {}).await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 88]);
+}

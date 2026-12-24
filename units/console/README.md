@@ -484,7 +484,7 @@ those files join. What is left is two tables, so the page is plain files with no
 and the unit's gate needs no npm. The pages of hgl-ai#2403 that take input can bring v2's
 React sources when they move.
 
-From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the shape of
+From units: `schema.rs` from state; `build.rs`, `way.rs` and the shape of
 `settings.rs` from the notifier.
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program

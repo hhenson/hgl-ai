@@ -161,7 +161,7 @@ fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
     let both = fs::File::options().read(true).write(true).open(&release);
     let mut both = both.unwrap();
     let installer = format!(
-        "$(echo installer > {}; read -r name < {}; echo \"$name\")",
+        "$(echo \"$HGL_AI_RECORD\" > {}; read -r name < {}; echo \"$name\")",
         started.display(),
         release.display()
     );
@@ -172,18 +172,21 @@ fn the_pool_charges_a_running_sdk_installer_what_it_holds_until_it_ends() {
     let recipe = crate::Recipe::parse(&recipe).unwrap();
     let compiler = Some(upstream.urls["hgl-compiler"].as_str());
     let cancel = Default::default();
-    let mut charged = 0;
+    let mut charged = None;
     let (line, made) = super::during(
         &started,
         || local.provision_hgraph_sdk(&ws, &recipe, &opts, compiler, &cancel, &mut |_| ()),
-        || {
-            charged = pool.charged();
+        |nonce| {
+            // Of this launch: the one that made the dependencies has the same permit.
+            if crate::container::valid_nonce(nonce) {
+                charged = pool.charged(Some(nonce));
+            }
             both.write_all(b"first\n").unwrap();
         },
     );
-    assert_eq!(line, "installer", "{made:?}");
+    assert!(crate::container::valid_nonce(&line), "{line} {made:?}");
     assert_eq!(made.unwrap().unwrap().0, TAG);
-    assert_eq!((charged, pool.charged()), (4 << 30, 0));
+    assert_eq!((charged, pool.charged(None)), (Some(4 << 30), Some(0)));
     let name = fs::read_to_string(sdk.join(format!("hgraph-sdk-{TAG}/installer")));
     assert_eq!(name.unwrap(), "first\n");
 }

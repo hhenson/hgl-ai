@@ -39,11 +39,11 @@ pub(crate) fn mkfifo(path: &Path) {
 }
 
 /// Do `work`, whose command writes a line to the new pipe `path` and then waits: `then`
-/// must let it end, and checks nothing before that. The line, and what `work` gave.
+/// gets the line and must let it end, and checks nothing before that. The line, and what `work` gave.
 pub(crate) fn during<T: std::fmt::Debug + Send>(
     path: &Path,
     work: impl FnOnce() -> T + Send,
-    then: impl FnOnce(),
+    then: impl FnOnce(&str),
 ) -> (String, T) {
     use std::io::{BufRead as _, Write as _};
     mkfifo(path);
@@ -64,8 +64,9 @@ pub(crate) fn during<T: std::fmt::Debug + Send>(
         std::io::BufReader::new(&events)
             .read_line(&mut line)
             .unwrap();
-        then();
-        (line.trim_end().to_owned(), work.join().unwrap())
+        line.truncate(line.trim_end().len());
+        then(&line);
+        (line, work.join().unwrap())
     })
 }
 

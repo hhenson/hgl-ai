@@ -5,7 +5,7 @@ use super::renew::{
 use super::repository::{change, set_up};
 use super::*;
 
-fn over(fleet: &Fleet, id: &str) -> Draft {
+pub(super) fn over(fleet: &Fleet, id: &str) -> Draft {
     over_of(id, 34, &fleet.rig.staged.head)
 }
 
@@ -105,7 +105,7 @@ async fn an_ask_that_waits_for_good_lands_by_the_command_of_its_status() -> Resu
 }
 
 /// Run `act` with the overrides served, and no landing loop.
-async fn serving<T>(lander: &Lander, act: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn serving<T>(lander: &Lander, act: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::select! {
         biased;
         done = act => done,

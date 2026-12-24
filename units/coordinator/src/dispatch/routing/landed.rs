@@ -482,7 +482,7 @@ impl Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// The kit takes one answer, for good, so try again here while the outcome
     /// is not known. A refusal with no value is not the coordinator's word: the
     /// sender then asks again under the same ID.
@@ -494,6 +494,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
+            self.reading.end();
             match Box::pin(self.review_asked(hub, &ask)).await {
                 Ok((said, before)) => return said.reply(before),
                 Err(e) => last = e.to_string(),
@@ -509,7 +510,8 @@ impl Dispatch {
     /// The word on this request, and whether it was given before.
     async fn review_asked(&self, hub: &dyn Hub, ask: &Ask) -> Result<(Said, bool)> {
         let tuning = self.tuning.get();
-        let load = async || Journal::load(hub, &ask.task, None, tuning.history_reads).await;
+        let load =
+            async || Journal::load(hub, &self.reading, &ask.task, None, tuning.history_reads).await;
         let (mut j, rev) = load().await?;
         if let Some(said) = j.row.landed_answers.get(&ask.request) {
             return Ok((said.clone(), true));
@@ -586,7 +588,7 @@ impl Dispatch {
                  it and open it again"
             ));
         }
-        let asks = crate::question::aside(&j.row.asks_owner(hub).await?);
+        let asks = crate::question::aside(&j.row.asks_owner(hub, &self.reading).await?);
         j.row.held = asks.is_some();
         // A cut one is finished, and an answered one is over.
         Box::pin(self.landed_step(hub, j, rev, at)).await?;
@@ -661,6 +663,28 @@ impl Dispatch {
         Ok(Said::Asked(id.context("the review is not out")?))
     }
 
+    /// The plan, whose pick is by a reading from after the journal was loaded. None
+    /// if a question to the owner holds the task by then.
+    async fn plan_now(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        at: u64,
+    ) -> Result<Option<Plan>> {
+        let plan = Box::pin(self.plan_landed(hub, j)).await?;
+        if plan.pick.is_err() || j.fresh() {
+            return Ok(Some(plan));
+        }
+        // The owner can have been asked since, too.
+        self.reading.end();
+        self.see_held(hub, j, rev, at).await?;
+        if j.row.held {
+            return Ok(None);
+        }
+        Ok(Some(Box::pin(self.plan_landed(hub, j)).await?))
+    }
+
     /// Pick the reviewer that the rules ask for first, of no family that wrote
     /// the change.
     async fn plan_landed(&self, hub: &dyn Hub, j: &mut Journal) -> Result<Plan> {
@@ -684,8 +708,8 @@ impl Dispatch {
         work.class = Some(landed.class.complexity);
         work.risk = Some(landed.class.risk);
         snapshot.tasks.insert(task.clone(), work);
-        Self::restore(hub, &task, &mut snapshot).await?;
-        let usage = Self::usage(hub).await?;
+        self.reading.restore(hub, &task, &mut snapshot).await?;
+        let usage = self.reading.usage(hub).await?;
         let signed_out = allowance::signed_out(hub).await?;
         let now = hub.clock().now();
         let doc = PolicyDoc::read(hub).await.map_err(anyhow::Error::msg)?;
@@ -801,7 +825,7 @@ impl Dispatch {
         revision: Revision,
     ) -> Result<Result<(), String>> {
         if bind && let Some((w, b)) = &intent.reviewer {
-            j.reservations.push((w.clone(), b.clone()));
+            j.reserve(w, b)?;
         }
         let routing = &mut j.row.routing;
         let old = routing.review.take().filter(|o| o.sent).map(|o| o.id);
@@ -873,8 +897,15 @@ impl Dispatch {
     }
 
     /// Whether the unsent request of the row still is what the rules ask for.
-    /// If not, its bind is settled and the row has no request.
-    async fn still_due(&self, hub: &dyn Hub, j: &mut Journal, rev: &mut Revision) -> Result<bool> {
+    /// If not, its bind is settled and the row has no request. One that a question
+    /// holds stays as it is.
+    async fn still_due(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        at: u64,
+    ) -> Result<bool> {
         let order = j.row.routing.review.clone().context("no review order")?;
         let landed = j.row.routing.landed.as_ref();
         if landed.is_some_and(|l| l.retired.as_ref() == Some(&order.id)) {
@@ -885,7 +916,9 @@ impl Dispatch {
         if order.revision == now || hub.fetch(&order.id).await?.is_some() {
             return Ok(true);
         }
-        let plan = Box::pin(self.plan_landed(hub, j)).await?;
+        let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
+            return Ok(true);
+        };
         if plan.pick.is_ok_and(|(want, _)| want == order.intent) {
             j.row.routing.review = Some(Order {
                 revision: plan.revision,
@@ -965,11 +998,16 @@ impl Dispatch {
         if (reviews && sent && !unread) || j.row.held {
             return Ok(true);
         }
-        let due = reviews && !sent && self.still_due(hub, j, rev).await?;
+        let due = reviews && !sent && self.still_due(hub, j, rev, at).await?;
         let done = if due {
+            if self.held_now(hub, j, rev, at).await? {
+                return Ok(true);
+            }
             self.send_landed(hub, j, rev, true).await?
         } else {
-            let plan = Box::pin(self.plan_landed(hub, j)).await?;
+            let Some(plan) = self.plan_now(hub, j, rev, at).await? else {
+                return Ok(true);
+            };
             let landed = j.row.routing.landed.as_ref();
             let none_out = landed.is_some_and(|l| l.asked.is_none());
             match plan.pick {

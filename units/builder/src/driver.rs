@@ -418,10 +418,8 @@ fn local_repo_root(git: &impl Fn(&str, &[&str]) -> Option<String>, path: &str) -
 }
 
 /// Whether an origin URL names a local path rather than a remote.
+/// A line feed belongs to a local path, as any other byte of it does.
 pub fn is_local_origin(url: &str) -> bool {
-    if url.lines().count() != 1 {
-        return false;
-    }
     if url.starts_with("file://") {
         return true;
     }
@@ -449,9 +447,6 @@ fn scp_like(url: &str) -> bool {
 /// The path of a local-path origin URL, resolved against the checkout's directory.
 /// Remote URLs, including scp-like `host:path`, are not local paths.
 fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
-    if url.lines().count() != 1 {
-        return None;
-    }
     if let Some(rest) = url.strip_prefix("file://") {
         let path = if rest.starts_with('/') {
             rest.to_owned()
@@ -1455,6 +1450,35 @@ mod tests {
                 Some("https://forge.example.test/owner/hgl_core.git"),
             );
         assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2266: any number of line feeds, in a path and in a `file://` URL.
+    #[test]
+    fn line_feeds_in_a_local_origin_path_are_preserved() {
+        for origin in [
+            "/work/core\n checkout\n\n\n",
+            "file:///work/core\n checkout\n\n\n",
+            "../core\n checkout\n\n\n",
+        ] {
+            let git = FakeGit::default()
+                .worktree("/work/review", Some(origin))
+                .worktree(
+                    "/work/core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                )
+                .worktree(
+                    "/work/review/../core\n checkout\n\n",
+                    Some("https://forge.example.test/owner/hgl_core.git\n"),
+                );
+            assert_eq!(
+                git.resolve("/work/review").as_deref(),
+                Some("hgl_core"),
+                "{origin:?}"
+            );
+        }
+        assert!(!is_local_origin(""));
+        assert!(!is_local_origin("https://forge.example.test/a\nb/demo"));
+        assert_eq!(repo_from_url("https://forge.example.test/a\nb/demo"), None);
     }
 
     /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.

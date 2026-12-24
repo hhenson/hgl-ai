@@ -2,8 +2,10 @@
 //! forge has them now (hgl-ai#4345). A release is decided by the answer, so it is whole or
 //! refused: what could not be read never looks like an empty list.
 use super::{Ingress, later, pulls::checks, sync::date};
-use crate::{Error, ForgejoForge, MAX_JSON, redact::redact, schema};
-use hgl_ai_kit::{Hub, Message, Reply, Time, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES};
+use crate::{Error, ForgejoForge, MAX_JSON, schema};
+use hgl_ai_kit::{
+    Hub, Message, Reply, Time, clock::utc_stamp, hub::nats::MAX_MESSAGE_BYTES, redact::redact,
+};
 use serde_json::{Value, json};
 
 pub(super) const REQUEST: &str = "req.forge.read";

@@ -104,14 +104,16 @@ impl Remote {
         ssh
     }
 
-    async fn lane(&self) -> Lane {
+    fn settings(&self) -> hgl_ai_builder::lane::Settings {
         let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"tree":"unused","checks":"unused","toolchain":"example","remote":{
                 "alias":self.root,"root":self.root,"platform":"linux","arch":"x86_64",
                 "dialect":"sh","ssh":support("session-ssh"),"tree":self.path("tree"),
                 "checks":self.path("checks"),"cap":self.path("cap")}});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap())
-            .await
-            .unwrap();
+        serde_json::from_value(cfg).unwrap()
+    }
+
+    async fn lane(&self) -> Lane {
+        let lane = Lane::new(self.settings()).await.unwrap();
         let write = |name: &str, value: Value| {
             fs::write(self.root.join(name), value.to_string()).unwrap();
         };
@@ -150,11 +152,21 @@ impl Remote {
     /// Each fetch of `src` waits for ever.
     fn block_fetch(&self, src: &Path) {
         let block = self.root.join("upload-pack");
-        fs::write(&block, format!("#!/bin/sh\n{}\n", self.blocked())).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        fs::set_permissions(&block, mode).unwrap();
+        executable(&block, &format!("#!/bin/sh\n{}\n", self.blocked()));
         let block = block.to_str().unwrap();
         git(src, &["config", "remote.origin.uploadpack", block]);
+    }
+
+    /// tree lists no checkout, and each make waits for ever.
+    fn block_make(&self) {
+        self.set("list.json", "[]");
+        self.unset("tree");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = make ]; then {}; fi\n. {}\n",
+            self.blocked(),
+            support("tree").display()
+        );
+        executable(&self.root.join("tree"), &script);
     }
 
     /// Do `work`, which lasts as long as its command. That names itself (see
@@ -326,6 +338,23 @@ fn support(name: &str) -> PathBuf {
         .join(name)
         .canonicalize()
         .unwrap()
+}
+
+/// Of this run alone: a kill by nonce looks at every process of the host.
+fn new_nonce() -> String {
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+    uuid.trim().replace('-', "")
+}
+
+/// A child writes it: one that another test forks could hold a writer of this process, and
+/// a program that is open for writing does not start (ETXTBSY).
+fn executable(path: &Path, script: &str) {
+    let write = r#"printf %s "$1" > "$2" && chmod 755 "$2""#;
+    let made = Command::new("/bin/sh")
+        .args(["-c", write, "sh", script])
+        .arg(path)
+        .status();
+    assert!(made.unwrap().success());
 }
 
 fn runs(nonce: &str) -> bool {
@@ -527,6 +556,162 @@ fn a_cancel_ends_the_remote_fetch_of_main() {
     assert!(ssh.git(src.to_str().unwrap(), &["status"]).unwrap().ok);
 }
 
+/// hgl-ai#3209: two worktrees of one clone write the same refs.
+#[test]
+fn a_lost_fetch_ends_before_another_worktree_of_its_clone_is_fetched() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    remote.repo();
+    let first = remote.place.join("src");
+    let second = remote.root.join("second");
+    let second = second.to_str().unwrap();
+    git(&first, &["worktree", "add", "--quiet", "--detach", second]);
+    let cancel = Cancel::default();
+    let fetch = |src: &str| ssh.fetch_main(src, "demo", &cancel);
+
+    remote.block_fetch(&first);
+    let (nonce, lost) = remote.during(|| fetch(second), |_, pid| kill_waiting_helper(pid));
+    assert!(lost.is_err() && runs(&nonce));
+    git(&first, &["config", "--unset", "remote.origin.uploadpack"]);
+    remote.set("kill-fails", "all\n");
+    // tree makes no checkout in the clone, so one of another repository does not wait.
+    remote.kills();
+    ssh.settle_outside(&[second.to_owned()]).unwrap();
+    assert_eq!(remote.kills(), 0);
+    let first = first.to_str().unwrap();
+    let refused = fetch(first);
+    assert!(refused.is_err() && runs(&nonce), "{refused:?}");
+    remote.unset("kill-fails");
+    fetch(first).unwrap();
+    assert!(!runs(&nonce));
+}
+
+/// hgl-ai#3209: the builder and a `build shell` are two processes with one proxy root.
+#[test]
+fn a_fetch_that_the_builder_or_a_shell_lost_ends_before_the_other_fetches() {
+    let remote = Remote::new();
+    remote.repo();
+    let src = remote.place.join("src");
+    let at = src.to_str().unwrap();
+    let noted = || {
+        let journal = remote.root.join("proxy/remote-commands");
+        remote.unowned().with_journal(journal)
+    };
+    assert!(noted().following().is_err(), "no builder yet");
+    let builder = Remote::owned(noted(), 1);
+    let cancel = Cancel::default();
+    for shell_loses in [true, false] {
+        let shell = noted().following().unwrap();
+        let (loser, other) = match shell_loses {
+            true => (&shell, &builder),
+            false => (&builder, &shell),
+        };
+        remote.block_fetch(&src);
+        let (nonce, lost) = remote.during(
+            || loser.fetch_main(at, "demo", &cancel),
+            |_, pid| {
+                // It is no lost one while its process waits for it.
+                assert!(!other.unsettled());
+                kill_waiting_helper(pid);
+            },
+        );
+        assert!(lost.is_err() && runs(&nonce));
+        git(&src, &["config", "--unset", "remote.origin.uploadpack"]);
+        remote.set("kill-fails", "all\n");
+        assert!(other.fetch_main(at, "demo", &cancel).is_err() && runs(&nonce));
+        remote.unset("kill-fails");
+        other.fetch_main(at, "demo", &cancel).unwrap();
+        assert!(!runs(&nonce) && !other.unsettled());
+        loser.settle(None).unwrap();
+    }
+    // One that a former builder left is ended under the marker of the next.
+    remote.block_fetch(&src);
+    let (nonce, _) = remote.during(
+        || builder.fetch_main(at, "demo", &cancel),
+        |_, pid| kill_waiting_helper(pid),
+    );
+    let next = noted();
+    next.set_owner(2, 1).unwrap();
+    next.take_over(&cancel).unwrap();
+    assert!(!runs(&nonce) && next.unsettled());
+    next.settle(None).unwrap();
+    assert!(!next.unsettled());
+}
+
+/// hgl-ai#3209: a new owner has its marker, and has not yet ended what the former one left.
+#[test]
+fn a_lost_fetch_stays_noted_until_a_takeover_has_ended_it() {
+    let remote = Remote::new();
+    remote.repo();
+    let src = remote.place.join("src");
+    let at = src.to_str().unwrap();
+    let noted = || {
+        let journal = remote.root.join("proxy/remote-commands");
+        remote.unowned().with_journal(journal)
+    };
+    let old = Remote::owned(noted(), 1);
+    let shell = noted().following().unwrap();
+    let cancel = Cancel::default();
+    remote.block_fetch(&src);
+    let (nonce, _) = remote.during(
+        || old.fetch_main(at, "demo", &cancel),
+        |_, pid| kill_waiting_helper(pid),
+    );
+    git(&src, &["config", "--unset", "remote.origin.uploadpack"]);
+    remote.set("owner/2.1", "a start that stalls\n");
+    for former in [&old, &shell] {
+        assert!(former.settle(None).is_err() && former.superseded());
+        assert!(former.unsettled() && runs(&nonce));
+    }
+    assert!(noted().following().is_err());
+
+    // A directory that cannot be read, or not be searched, says nothing of its records.
+    for dir in ["records", "records/1.1"] {
+        let allow = |mode: u32| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(remote.root.join(dir), mode).unwrap();
+        };
+        for mode in [0o000, 0o400, 0o100] {
+            allow(mode);
+            let refused = old.settle(None).is_err() && noted().following().is_err();
+            allow(0o700);
+            assert!(refused && old.unsettled(), "{dir} {mode:o}");
+        }
+    }
+
+    let _next = Remote::owned(noted(), 3);
+    assert!(!runs(&nonce));
+    let late = noted().following().unwrap();
+    assert!(late.unsettled());
+    late.fetch_main(at, "demo", &cancel).unwrap();
+    assert!(!late.unsettled());
+    old.settle(None).unwrap();
+}
+
+/// hgl-ai#3209: a command that ends by itself leaves nothing in another session.
+#[test]
+fn a_process_that_left_the_session_ends_with_its_command() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let apart = remote.root.join("apart");
+    executable(&apart, &format!("#!/bin/sh\n{}\n", remote.blocked()));
+    mkfifo(&remote.root.join("go"));
+    // The command itself ends once the other one runs.
+    let alias = format!(
+        "alias.leave=!setsid {} < /dev/null > /dev/null 2>&1 & read -r _ < {}; :",
+        apart.display(),
+        remote.path("go")
+    );
+    let (nonce, out) = remote.during(
+        || ssh.git(remote.place.to_str().unwrap(), &["-c", &alias, "leave"]),
+        |_, _| fs::write(remote.root.join("go"), "\n").unwrap(),
+    );
+    let left = runs(&nonce);
+    hgl_ai_builder::container::kill_carriers(&nonce);
+    assert!(out.unwrap().ok && !left);
+    ssh.settle(None).unwrap();
+}
+
 #[test]
 fn a_newer_owner_ends_the_tracking_and_the_command() {
     let remote = Remote::new();
@@ -683,6 +868,97 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     worker.reconcile_runs(hub.clone()).await.unwrap();
     let row = hub.doc_get(&name).await.unwrap().unwrap().value;
     assert!(row["taking_tree"].is_null() && !runs(&nonce) && remote.freed());
+    worker.shutdown_remote().await;
+}
+
+/// hgl-ai#3209: tree lists the checkout only after the reply was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_make_ends_before_its_build_counts_as_without_a_checkout() {
+    let remote = Remote::new();
+    let head = remote.repo();
+    let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    remote.block_make();
+    let record = build(&head);
+    let take = || lane.take(&record, &Cancel::default()).map(|_| ());
+    let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
+    taken.unwrap_err();
+    remote.set("kill-fails", "all\n");
+    assert!(!lane.free_owned(ID).unwrap() && runs(&nonce));
+    remote.unset("kill-fails");
+    assert!(lane.free_owned(ID).unwrap() && !runs(&nonce));
+    lane.disconnect().await;
+}
+
+/// hgl-ai#3209: the shell has ended, and only its marker and its lost make are left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_builder_keeps_the_marker_of_a_shell_until_its_lost_make_has_ended() {
+    let remote = Remote::new();
+    let head = remote.repo();
+    let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    let shell = Lane::for_shell(remote.settings()).await.unwrap();
+    remote.block_make();
+    let (marker, held) = shell.hold_shell_marker(ID).unwrap();
+    let record = build(&head);
+    let take = || shell.take(&record, &Cancel::default()).map(|_| ());
+    let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
+    taken.unwrap_err();
+    remote.set("kill-fails", "all\n");
+    assert!(!shell.free_owned(ID).unwrap());
+    drop((shell, held));
+    lane.reclaim_shells(None).unwrap();
+    assert!(marker.exists() && runs(&nonce));
+    remote.unset("kill-fails");
+    lane.reclaim_shells(None).unwrap();
+    assert!(!marker.exists() && !runs(&nonce));
+    lane.disconnect().await;
+}
+
+/// hgl-ai#3209: a restart has only the row of the ended build. On one thread, so that the
+/// yield below lets the started worker reach its waits.
+#[tokio::test]
+async fn a_restarted_builder_frees_a_kept_checkout_when_its_retry_is_due() {
+    use futures::StreamExt as _;
+    let remote = Remote::new();
+    let head = remote.repo();
+    let old = remote.ssh(1);
+    let (nonce, _) = remote.step(&old, |_, pid, _| kill_waiting_helper(pid));
+    assert!(runs(&nonce));
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let mut record = build(&head);
+    record["asked"]["request"]["body"]["repo"] = "demo".into();
+    record["status"] = "not-run".into();
+    record["reason"] = "ended".into();
+    record["not_run_cause"] = "ended".into();
+    record["ended_at"] = "20261222T120100Z".into();
+    record["published"] = true.into();
+    let name = format!("doc.builder.build.{ID}");
+    hub.doc_create(&name, record).await.unwrap();
+
+    let worker = Worker::new(remote.lane().await);
+    let free = fs::read_to_string(remote.root.join("free.json")).unwrap();
+    remote.set("free.json", &json!({"error":"busy"}).to_string());
+    remote.set("free.exit", "1");
+    let running = worker.start(hub.clone()).await.unwrap();
+    // The takeover has ended the command, but tree has not taken the checkout back.
+    let row = hub.doc_get(&name).await.unwrap().unwrap().value;
+    assert!(!runs(&nonce) && row["taking_tree"] == true && remote.freed());
+
+    remote.unset("free.exit");
+    remote.set("free.json", &free);
+    remote.unset("freed");
+    let mut rows = hub.doc_watch(&name).await.unwrap();
+    tokio::task::yield_now().await;
+    assert!(!remote.freed());
+    player.clock.advance(chrono::Duration::seconds(30));
+    while !rows.next().await.unwrap().unwrap().value["taking_tree"].is_null() {}
+    assert!(remote.freed());
+    running.abort();
     worker.shutdown_remote().await;
 }
 
@@ -869,13 +1145,12 @@ async fn a_checkout_is_cleaned_once_before_the_next_build_has_it() {
         let (_, first) = remote.during(
             || lane.free(KEY, ID),
             |_, _| {
-                let (calls, called) = std::sync::mpsc::channel();
+                let (waits, waiting) = std::sync::mpsc::channel();
                 let lane = &lane;
-                second = Some(s.spawn(move || {
-                    calls.send(()).unwrap();
-                    lane.free(KEY, ID)
-                }));
-                called.recv().unwrap();
+                second =
+                    Some(s.spawn(move || lane.free_told(KEY, ID, move || waits.send(()).unwrap())));
+                // It has found the checkout held by the first.
+                waiting.recv().unwrap();
                 let early = remote.freed();
                 fs::remove_file(&held).unwrap();
                 drop(hold);
@@ -915,14 +1190,11 @@ fn a_command_that_does_not_name_itself_is_ended() {
 fn a_result_left_in_a_held_pipe_is_not_the_next_commands() {
     let remote = Remote::new();
     let mut held = vec![];
-    for nonce in [
-        "0123456789abcdef0123456789abcdef",
-        "f123456789abcdef0123456789abcdef",
-    ] {
+    for nonce in [new_nonce(), new_nonce()] {
         let live = || {
             let mut live = Command::new("/bin/sh");
             live.args(["-c", &remote.blocked()]);
-            live.env("HGL_AI_RECORD", nonce).status().unwrap()
+            live.env("HGL_AI_RECORD", &nonce).status().unwrap()
         };
         let (named, _) = remote.during(live, |nonce, _| {
             let mut both = fs::File::options();
@@ -938,10 +1210,11 @@ fn a_result_left_in_a_held_pipe_is_not_the_next_commands() {
 #[should_panic(expected = "a failed check")]
 fn a_failed_check_ends_the_command_that_its_test_waits_for() {
     let remote = Remote::new();
+    let nonce = new_nonce();
     let live = || {
         let mut live = Command::new("/bin/sh");
         live.args(["-c", &remote.blocked()]);
-        live.env("HGL_AI_RECORD", "e123456789abcdef0123456789abcdef");
+        live.env("HGL_AI_RECORD", &nonce);
         live.status()
     };
     let _ = remote.during(live, |_, _| panic!("a failed check"));
@@ -975,6 +1248,25 @@ async fn a_start_after_the_clock_went_back_takes_the_remote_over() {
     second.shutdown_remote().await;
 }
 
+/// hgl-ai#3209: the hub has lost the owner's record too, so only the remote knows its epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_on_a_rebuilt_hub_takes_over_from_an_owner_ahead_of_the_clock() {
+    let remote = Remote::new();
+    let examples = examples::Examples::new();
+    let player = hgl_ai_kit::testing::player::Player::new(&examples.roots()).unwrap();
+    let hub = player.connect("builder");
+    let ahead = player.clock.now() + chrono::Duration::hours(2);
+    let ahead = ahead.timestamp_nanos_opt().unwrap();
+    let old = remote.ssh(ahead.into());
+    let worker = Worker::new(remote.lane().await);
+    let running = worker.start(hub.clone()).await.unwrap();
+    let owner = hub.doc_get("doc.builder.owner.host-a").await.unwrap();
+    assert_eq!(owner.unwrap().value["epoch"], ahead + 1);
+    assert!(old.clean_all(&Default::default()).is_err());
+    running.abort();
+    worker.shutdown_remote().await;
+}
+
 /// hgl-ai#3016: what a power loss can leave of a former owner's record.
 #[test]
 fn a_start_drains_a_record_that_is_empty_or_cut_off() {
@@ -982,11 +1274,8 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     drop(remote.ssh(1));
     let dir = remote.root.join("records/1.1");
     fs::create_dir_all(&dir).unwrap();
-    let empty = "0123456789abcdef0123456789abcdef";
-    // Of this run alone: the kill looks at every process of the host.
-    let cut = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
-    let cut = cut.trim().replace('-', "");
-    let cut = cut.as_str();
+    let (empty, cut) = (new_nonce(), new_nonce());
+    let (empty, cut) = (empty.as_str(), cut.as_str());
     let record = |nonce: &str| dir.join(format!("{nonce}.json"));
     fs::write(record(empty), "").unwrap();
     fs::write(record(cut), "{\"nonce\":\"f123").unwrap();

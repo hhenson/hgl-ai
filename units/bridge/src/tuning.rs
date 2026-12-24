@@ -341,11 +341,15 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: service::Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
-                .await
-                .unwrap(),
+            drain: service::Drain::load(
+                &bus,
+                PLAYED_HOST,
+                &service::Boot::new(bus.hub.clock().now(), None),
+            )
+            .await
+            .unwrap(),
             opts,
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: service::Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: Default::default(),
             bound: BTreeMap::new(),

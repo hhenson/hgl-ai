@@ -364,6 +364,18 @@ impl Place {
             self.root.file_name().unwrap().to_string_lossy()
         ))
     }
+    /// The record that keeps the receipt of the last removal for one that asks again. A
+    /// task's mark has it. Main can be made again at once, so its record stands apart from the
+    /// journal and refuses nothing.
+    pub fn receipt_path(&self) -> PathBuf {
+        if self.task.is_some() {
+            return self.mark();
+        }
+        self.root.with_file_name(format!(
+            ".gone-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
     /// Main's journal is only binding while the retired directory exists.
     /// A stop before rename or after cleanup leaves a stale journal.
     pub fn removed(&self) -> Result<bool> {
