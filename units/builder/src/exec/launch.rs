@@ -55,6 +55,8 @@ const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
 const PIPED_LOG_BYTES: u64 = 64 << 20;
+/// More than any pipe holds.
+const PIPE_BYTES: usize = 1 << 20;
 
 /// A captured command's memory: Git's, with no time limit (as before it was recorded).
 const CAPTURE_MEM: u64 = 8 << 30;
@@ -626,12 +628,38 @@ impl Launch {
         self.capped(cmd, spec, file.into(), Box::new(err), cancel, r)
     }
 
+    /// [`Launch::run`] for a step of a macOS profile (hgl-ai#4609): a program that looks at
+    /// its stdout (`cat`) or opens `/dev/fd/1` may do so with a pipe, and not with the
+    /// log, which no profile grants. The log holds everything, as with [`Launch::run`]: the
+    /// builder reads Cargo's messages from it.
+    pub(super) fn run_whole(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        self.piped(cmd, spec, log, cancel, u64::MAX)
+    }
+
     /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
     /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        self.piped(cmd, spec, log, cancel, PIPED_LOG_BYTES)
+    }
+
+    /// The log keeps at most `most` bytes. A log that cannot be written is an error.
+    fn piped(
+        self,
+        cmd: &Command,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+        most: u64,
+    ) -> StepRun {
         use std::io::{Read as _, Write as _};
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
@@ -649,18 +677,18 @@ impl Launch {
         let (mut reader, writer) = match std::io::pipe() {
             Ok(p) => p,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
         if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            r.error = Some(format!("a pipe for the output: {e}"));
             return r;
         }
         let err = match writer.try_clone() {
             Ok(w) => w,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the output: {e}"));
                 return r;
             }
         };
@@ -670,20 +698,24 @@ impl Launch {
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 64 << 10];
                 let mut kept = 0u64;
+                let mut late = 0;
+                let mut written = Ok(());
                 loop {
                     // Once the child has ended, a descendant flooding the pipe cannot
-                    // keep the copier alive after the log's byte cap is reached.
-                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= PIPED_LOG_BYTES
-                    {
-                        break;
+                    // keep the copier alive: what the child wrote fits in the pipe.
+                    if finish.load(std::sync::atomic::Ordering::Acquire) {
+                        if late >= PIPE_BYTES {
+                            break;
+                        }
+                        late += buf.len();
                     }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
-                            if room > 0 {
-                                let _ = file.write_all(&buf[..n.min(room)]);
-                                kept += n.min(room) as u64;
+                            let room = most.saturating_sub(kept).min(n as u64);
+                            if room > 0 && written.is_ok() {
+                                written = file.write_all(&buf[..room as usize]);
+                                kept += room;
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -697,14 +729,19 @@ impl Launch {
                         Err(_) => break,
                     }
                 }
+                written
             })
         };
         // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
-        let r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
+        let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
         finish.store(true, std::sync::atomic::Ordering::Release);
         copier.thread().unpark();
-        let _ = copier.join();
+        if let Ok(Err(e)) = copier.join()
+            && r.error.is_none()
+        {
+            r.error = Some(format!("the log is not whole: {}: {e}", log.display()));
+        }
         r
     }
 
@@ -1671,6 +1708,49 @@ mod tests {
             5,
             "shell is allowed in local.rs only"
         );
+    }
+
+    /// hgl-ai#4609: a macOS step writes a pipe. Its log is still whole, however long; a
+    /// process that the step leaves with the pipe open holds up nothing; and a log that
+    /// could not be written is an error of a step that passed.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_piped_step_has_its_whole_log_and_waits_for_no_descendant() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("step.log");
+        let (never, hold) = fifo(dir.path(), "never");
+        let run = |script: &str, log: &Path| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let launch = Launcher::unrecorded().start("step", &[], &[]).unwrap();
+            launch.run_whole(&cmd, CapSpec::new(1 << 30), log, &Cancel::default())
+        };
+        let long = PIPED_LOG_BYTES + 5;
+        let ran = run(&format!("head -c {long} /dev/zero; echo end"), &log);
+        assert_eq!((ran.exit, ran.error), (Some(0), None));
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), long + 4);
+
+        for left in [format!("read -r _ < {never}"), "yes".into()] {
+            let ran = run(
+                &format!("({left}) & echo out > /dev/fd/1; echo err >&2"),
+                &log,
+            );
+            assert_eq!((ran.exit, ran.error), (Some(0), None), "{left}");
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(text.contains("out\n") && text.contains("err\n"), "{left}");
+        }
+        drop(hold);
+
+        #[cfg(target_os = "linux")]
+        {
+            let ran = run("echo lost", Path::new("/dev/full"));
+            assert_eq!(ran.exit, Some(0));
+            let why = ran.error.unwrap();
+            assert!(
+                why.starts_with("the log is not whole: /dev/full: "),
+                "{why}"
+            );
+        }
     }
 
     /// hgl-ai#3165: a process that the first command left holds up the cleanup after it,

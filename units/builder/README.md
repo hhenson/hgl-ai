@@ -266,6 +266,14 @@ of the dependency fetch.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution
   instead: the directory above its `bin`, if it holds `lib/rustlib`, and never the home
   or a directory above it.
+- On macOS a step has the real compiler of Xcode or the Command Line Tools, whichever
+  `xcode-select -p` names, right before `/usr/bin` on its PATH, and `SDKROOT`. Apple's
+  `/usr/bin/cc` needs the account's own temporary directory, which no step has. So does a
+  recipe that names `/usr/bin/clang` by its path. The builder looks once, and again if
+  the compiler is gone: restart it after another choice. Without one, `builder health`
+  has a failed `compiler` check, and a build is not run and says why.
+- A macOS step writes its output into a pipe, and the builder all of it into the log. A
+  step can open `/dev/fd/1`, but not `/dev/stdout`: cap does not grant that link.
 - A Git query reads a tree checkout and its clone, and writes neither.
 - The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
   has the network and writes the new dependency directory. It needs `micromamba` on the
@@ -288,7 +296,8 @@ file that needs the home does not work. A step gets
 ## The Rust of a checkout
 
 On macOS, before the dependency fetch, the builder reads the channel of the checkout's
-`rust-toolchain.toml` (or `rust-toolchain`). With rustup it installs that channel.
+`rust-toolchain.toml` (or `rust-toolchain`): the unit's own, else the one at the root.
+With rustup it installs that channel.
 Without rustup, as in a Mac build home (`packaging/v3-macos`), it compares the channel
 with the `rustc` on its `PATH`. `1.100` allows each release `1.100.N`; `stable`, `beta`
 and `nightly` allow their own kind. A dated channel needs rustup, as `rustc` does not
