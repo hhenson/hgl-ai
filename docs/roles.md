@@ -35,8 +35,8 @@ resources".
 2. **A worker that meets such a question** stops there, sends the question (short, with
    options and a recommendation) and ends its turn: no branch for each option, no
    reviews, no builds. The part of the task that does not depend on it may go on.
-3. **What an earlier ruling or the specification settles** is not a question to the
-   owner: settle it, and say from what.
+3. **What an earlier ruling of the owner, a principle that the owner has set, or the
+   specification settles** is not a question to the owner: settle it, and say from what.
 
 The architect's practice for this, not the owner's words:
 
