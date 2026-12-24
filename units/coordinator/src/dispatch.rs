@@ -1199,7 +1199,8 @@ impl Dispatch {
             journal.row.wants_room = false;
             journal.row.awaits = None;
             journal.row.short = None;
-            journal.row.spent = None;
+            let spent = journal.row.spent.take();
+            journal.row.spent = spent.filter(|s| s.refused_build());
         }
         journal.row.pending = None;
         journal.row.deferred = None;

@@ -3,14 +3,19 @@
 //! the tester for the same work again, as `unrun` sets the waits and the
 //! tries, and then tells the controller once, as `report` does.
 //!
+//! A Ready that the builder refuses for the change itself goes back to its
+//! implementor (#4507), kept and sent as a repeated request is (quota.rs).
+//!
 //! What to do is saved in the task's row with the event. The request's ID
 //! comes from the build or the run that it repeats, so that a stop between
 //! two steps, or the same event again, starts nothing twice.
-use super::report::{Decides, Halted};
+use super::report::{self, Decides, Halted};
+use super::sendback::{Item, fit};
 use super::*;
 use crate::{
     again::{self, Later, RUN},
-    events::NotRun,
+    events::{NotRun, Resent},
+    redact::quoted,
 };
 use hgl_ai_kit::Time;
 
@@ -41,7 +46,7 @@ enum Next {
     Due(Time),
     /// It runs again, by our request or by another's.
     Runs,
-    /// The controller has it.
+    /// The controller has it, or the implementor its refusal.
     Told,
 }
 
@@ -134,7 +139,7 @@ impl Dispatch {
             if r.id == work.id || r.trigger >= trigger {
                 return Ok(());
             }
-            // After the last word to the controller, only a hand began it.
+            // After the last word on it, only a hand began it.
             if !matches!(r.next, Next::Told) {
                 // It can end again before its late start was seen.
                 done = r.tries();
@@ -157,7 +162,12 @@ impl Dispatch {
             next: Next::Told,
             ask: work.ask,
         };
-        let why = if work.cause.as_deref() == Some("invalid-request") {
+        let invalid = work.cause.as_deref() == Some("invalid-request");
+        if invalid && work.ready && self.ready_back(hub, row, &rerun).await? {
+            row.reruns.push(rerun);
+            return Ok(());
+        }
+        let why = if invalid {
             // The same request would be refused again.
             Err("since its request is invalid".to_owned())
         } else if rerun.ask.is_none() {
@@ -177,6 +187,70 @@ impl Dispatch {
         }
         row.reruns.push(rerun);
         Ok(())
+    }
+
+    /// Keep the builder's refusal of this Ready for its implementor. False if
+    /// none is bound to put the change right. The caller saves the row.
+    async fn ready_back(&self, hub: &dyn Hub, row: &mut Row, r: &Rerun) -> Result<bool> {
+        if r.worker != row.task.worker("impl") {
+            return Ok(false);
+        }
+        let Some(doc) = closing::worker_doc(hub, &r.worker).await? else {
+            return Ok(false);
+        };
+        if doc.get("ended").is_some() {
+            return Ok(false);
+        }
+        let mut seats = Snapshot::default();
+        seats.seat(doc)?;
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
+        let history = seats.workers.get(&r.worker);
+        if history.is_none_or(|h| h.cleared || h.current.is_none()) {
+            return Ok(false);
+        }
+        // A cut repeat before it still owes its decision.
+        self.finish_repeat(hub, row).await?;
+        let Task { repo, issue } = &row.task;
+        let at = r.head.as_ref().map(|h| format!(" at {h}"));
+        let title = format!(
+            "[coord] Assign {repo}#{issue}: the builder refused your Ready{}, so its build {} \
+             did not run. It stays refused: put the change right and send a new Ready.\n",
+            at.unwrap_or_default(),
+            r.id
+        );
+        let item = Item {
+            seq: r.trigger,
+            head: format!("\nThe builder's words at EVT {}:\n", r.trigger),
+            parts: vec![format!("\n{}", quoted(&r.reason, usize::MAX))],
+        };
+        let text = fit(title, &[item], self.tuning.get().sendback_note_bytes);
+        let request = Resent {
+            at: r.trigger,
+            // The bridge holds every other note behind the wait for the build.
+            kind: "note.assign".into(),
+            body: json!({"text":text}),
+            pr: None,
+            head: None,
+            supersedes: None,
+            again: None,
+            refused: false,
+            build: Some(r.id.clone()),
+        };
+        // A row that was made anew does not know that it is out.
+        if hub.fetch(&request.id(&row.task)).await?.is_none()
+            && hub
+                .fetch(&report::id(&row.task, r.trigger))
+                .await?
+                .is_none()
+        {
+            row.spent = Some(Box::new(Spent {
+                request,
+                notes: Vec::new(),
+                tried: 0,
+                short: None,
+            }));
+        }
+        Ok(true)
     }
 
     /// Ask again for each work whose time has come, and list the next time.

@@ -38,6 +38,13 @@ pub(in crate::dispatch) struct Spent {
     pub(in crate::dispatch) short: Option<Short>,
 }
 
+impl Spent {
+    /// Whether it is the builder's refusal of a Ready, which no other note says.
+    pub(in crate::dispatch) fn refused_build(&self) -> bool {
+        self.request.build.is_some()
+    }
+}
+
 fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
     (!spent.is_empty()).then_some(Short { at: trigger, spent })
 }
@@ -116,7 +123,7 @@ impl Dispatch {
             // Its session goes on by itself.
             // The round end that runs alone takes up no send-back.
             let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
-            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.refused && alone);
+            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.tells() && alone);
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
             }
@@ -161,6 +168,11 @@ impl Dispatch {
         m: &Message,
         again: Option<usize>,
     ) -> Result<bool> {
+        let refusal = row.spent.as_ref().filter(|s| s.refused_build());
+        if refusal.is_some_and(|s| s.request.at < m.place.seq) {
+            // The turn asked for that Ready. Its refusal goes out in place.
+            return Ok(true);
+        }
         let b = &m.body;
         let worker = row.task.worker("impl");
         let notes = b["notes"].as_array().into_iter().flatten();
@@ -197,6 +209,7 @@ impl Dispatch {
             supersedes: bound_by(&doc).map(str::to_owned),
             again,
             refused: false,
+            build: None,
         };
         match last {
             Some(note) => {
@@ -267,7 +280,9 @@ impl Dispatch {
         if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
             return Ok(());
         }
-        if let Some(id) = j.row.open_note(hub, &doc).await?
+        // Another note does not say why the builder refused the Ready.
+        if !spent.refused_build()
+            && let Some(id) = j.row.open_note(hub, &doc).await?
             && !spent.notes.contains(&id)
         {
             // A later note starts the next turn.
@@ -289,8 +304,8 @@ impl Dispatch {
         let own = current.account.clone().zip(current.model.clone());
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first. A failed
-        // turn or commit was not the account's fault, and binds no other.
-        let direct = spent.request.again.is_some() || spent.request.refused;
+        // turn, commit or Ready was not the account's fault, and binds no other.
+        let direct = spent.request.again.is_some() || spent.request.tells();
         if direct || own.is_some_and(|o| rules.usable(&o, &usage, &signed_out, now)) {
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
@@ -391,12 +406,17 @@ impl Dispatch {
             .read_at(&Place::new(NOTES, seq))
             .await?
             .context("the repeated note is unavailable")?;
-        let reason = match request.again {
+        let reason = match (&request.build, request.again) {
+            (Some(build), _) => {
+                format!("the builder refused its Ready build {build}: back to the worker it has")
+            }
             _ if request.refused => {
                 "the commit of its turn was refused: back to the worker it has".into()
             }
-            Some(n) => format!("its turn failed: the same request to the worker it has, try {n}"),
-            None => "its allowance is back: the same request to the worker it has".into(),
+            (None, Some(n)) => {
+                format!("its turn failed: the same request to the worker it has, try {n}")
+            }
+            (None, None) => "its allowance is back: the same request to the worker it has".into(),
         };
         let action = if request.refused {
             "sendback"

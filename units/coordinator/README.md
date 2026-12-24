@@ -817,10 +817,27 @@ the records. The request's ID comes from the build or run, so a restart or the
 same event again starts nothing twice. Tries count by the worker's first ask,
 also one that starts after the wait for its reply is over.
 An invalid request, or one that the builder or the tester refuses, goes to the
-controller at once. Work of a control seat, a gate or a release is not the
+controller at once. A Ready that was refused for its change does not (below). Work of a control seat, a gate or a release is not the
 coordinator's to repeat. Nor is a build or run whose event came before the
 coordinator consumed these events: it needs `build again` or `test again` by
 hand.
+
+### A Ready that the builder refused
+
+A Ready build that ends as not run with the cause `invalid-request` was refused
+for the change itself: a Ready names no steps, so the cause is the check of its
+change, such as a second area, a protected file or a wrong title (#4507). It
+goes back to the implementor as a failed Ready does, each time:
+
+- one `note.assign` with the builder's words, and an `assign` decision with the
+  rule `build-refused`. The worker keeps its binding, and the turn is one of its
+  rounds. The bridge ends the wait for the build for an `assign` alone, so it is
+  no `note.sendback`;
+- it goes out once no turn runs, also beside another note, which does not say
+  why the Ready was refused.
+
+If no implementor is bound, the controller is told, as of any other cause that
+the worker cannot mend.
 
 ### Not ported
 

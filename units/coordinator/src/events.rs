@@ -46,6 +46,8 @@ pub(crate) struct NotRun {
     pub ask: Option<String>,
     pub head: Option<String>,
     pub cause: Option<String>,
+    /// A Ready build. It names no steps, so what is invalid in it is the change.
+    pub ready: bool,
     pub reason: String,
 }
 
@@ -645,6 +647,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 ask: a.ask.clone(),
                 head: a.head.clone(),
                 cause: text("not_run_cause"),
+                ready: !test && b["purpose"] == "ready",
                 reason: text("reason").unwrap_or_default(),
             })))
         }
@@ -725,11 +728,12 @@ pub(crate) struct Step {
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
-/// (#4135) or failed (#3645), or the send-back of a refused commit (#4243). Its
-/// IDs come from that event, so the request goes out once.
+/// (#4135) or failed (#3645), the send-back of a refused commit (#4243), or the
+/// refusal of a Ready build (#4507). Its IDs come from that event, so the request
+/// goes out once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Resent {
-    /// The EVT place of the turn's end, or of the commit's refusal.
+    /// The EVT place of the turn's end, or of the refusal.
     pub at: u64,
     pub kind: String,
     pub body: Value,
@@ -746,23 +750,36 @@ pub(crate) struct Resent {
     /// The send-back of a refused commit, and no repeat of a request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// The Ready build that the builder refused for the change, and no repeat of
+    /// a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 /// The rule of what follows a refused commit.
 pub(crate) const COMMIT_REFUSED: &str = "commit-refused";
+/// The rule of what follows a Ready build that the builder refused.
+const BUILD_REFUSED: &str = "build-refused";
 
 impl Resent {
     pub fn rule(&self) -> &'static str {
         match self.again {
             _ if self.refused => COMMIT_REFUSED,
+            _ if self.build.is_some() => BUILD_REFUSED,
             Some(_) => "failed-turn-again",
             None => "allowance-spent",
         }
     }
 
+    /// Whether it says something new, and repeats no request.
+    pub fn tells(&self) -> bool {
+        self.refused || self.build.is_some()
+    }
+
     fn key(&self, task: &Task) -> String {
         let cause = match self.again {
             _ if self.refused => "refused",
+            _ if self.build.is_some() => "unbuilt",
             Some(_) => "failed",
             None => "quota",
         };
