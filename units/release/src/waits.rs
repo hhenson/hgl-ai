@@ -28,10 +28,6 @@ pub struct Waits {
     pub causes: Vec<Cause>,
     /// How many issues each cause has had, by its key.
     pub filed: BTreeMap<String, u64>,
-    /// The issue of each landing that had no review, by the key of its cause. It has no
-    /// second one, whatever becomes of the first.
-    #[serde(default)]
-    pub reviews: BTreeMap<String, u64>,
     pub notes: Vec<Note>,
 }
 
@@ -50,18 +46,6 @@ pub struct Cause {
     pub asked: Option<Asked>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Ended>,
-    /// Of a blocker: what makes it one, by the last look and the events since.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holds: Option<Holds>,
-}
-
-/// What makes an open issue a blocker: the label `release-blocker`, or the label `bug` and
-/// the title of a P1.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Holds {
-    pub title: String,
-    pub blocker: bool,
-    pub bug: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

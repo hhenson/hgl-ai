@@ -243,25 +243,34 @@ fn first_ask(build: &Value) -> Option<&str> {
     build["asked"]["request"]["body"]["id"].as_str()
 }
 
-/// The record that is in force. One whose successor is there is not. Of the others, one that
-/// was not run stands back for any other, and one that was replaced for one that was not. Then
-/// one that took another's place goes first. Only what is still level goes by the ids, which
-/// are of the clocks of several hosts.
+/// The record that is in force: none that another took the place of, by `replaced.by`, by the
+/// work that the other `replaces`, which can be of a record outside of these, or as a retry of
+/// it. Of what is left, one that was not run stands back for any other, and one that was
+/// replaced for one that was not. Then one that replaces work goes first. Only what is still
+/// level goes by the ids, which are of the clocks of several hosts.
 fn in_force(records: Vec<Value>) -> Option<Value> {
-    let ids: BTreeSet<_> = records.iter().map(id_of).map(str::to_owned).collect();
-    let successors = records.iter().filter_map(replaced).map(str::to_owned);
-    let successors: BTreeSet<_> = successors.collect();
+    let ids: BTreeSet<_> = records.iter().map(id_of).collect();
+    let named = |key: &str| -> BTreeSet<_> {
+        let all = records.iter().filter_map(|d| d[key].as_str());
+        all.collect()
+    };
+    let (replaces, retried) = (named("replaces"), named("retry_of"));
+    let over = |d: &Value| {
+        replaced(d).is_some_and(|by| ids.contains(by))
+            || replaces.contains(d["reused"]["from"].as_str().unwrap_or(id_of(d)))
+            || retried.contains(id_of(d))
+    };
     let rank = |d: &Value| {
         let state = match d["status"].as_str() {
             Some("not-run" | "stopped") => 0,
             _ if replaced(d).is_some() => 1,
             _ => 2,
         };
-        (state, successors.contains(id_of(d)))
+        (state, d["replaces"].is_string())
     };
-    let left = records.into_iter();
-    let left = left.filter(|d| !replaced(d).is_some_and(|by| ids.contains(by)));
-    left.max_by(|a, b| (rank(a), id_of(a)).cmp(&(rank(b), id_of(b))))
+    let left = records.iter().filter(|d| !over(d));
+    let best = left.max_by(|a, b| (rank(a), id_of(a)).cmp(&(rank(b), id_of(b))));
+    best.cloned()
 }
 
 fn id_of(d: &Value) -> &str {

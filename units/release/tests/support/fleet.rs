@@ -103,7 +103,22 @@ impl Fleet {
             .await;
     }
 
-    /// Another build for the same asker, as `build again` and `fresh` make one.
+    /// `fresh` of a build that is judged: each names the other.
+    pub async fn fresh(&self, bench: &Bench, id: &str) -> String {
+        let new = self.again(bench, id).await;
+        let by = json!({ "by": new, "override": "fresh" });
+        self.change(&self.builder, &format!("doc.builder.build.{id}"), |old| {
+            old["replaced"] = by;
+        })
+        .await;
+        self.change(&self.builder, &format!("doc.builder.build.{new}"), |new| {
+            new["replaces"] = json!(id);
+        })
+        .await;
+        new
+    }
+
+    /// Another build for the same asker, as `build again` makes one.
     pub async fn again(&self, bench: &Bench, id: &str) -> String {
         let new = self.next(bench);
         let mut build = self.build(id).await;
@@ -145,9 +160,13 @@ impl Fleet {
     /// The run's record is changed, as `fresh` marks one.
     pub async fn change_run(&self, id: &str, with: impl FnOnce(&mut Value)) {
         let key = format!("doc.tester.run.{id}");
-        let mut run = self.tester.doc_get(&key).await.unwrap().unwrap().value;
-        with(&mut run);
-        self.put(&self.tester, &key, run).await;
+        self.change(&self.tester, &key, with).await;
+    }
+
+    async fn change(&self, hub: &MemoryClient, key: &str, with: impl FnOnce(&mut Value)) {
+        let mut record = hub.doc_get(key).await.unwrap().unwrap().value;
+        with(&mut record);
+        self.put(hub, key, record).await;
     }
 }
 
@@ -179,10 +198,11 @@ pub fn landed(pr: u64, commit: &str, issue: Option<u64>) -> Value {
     whole
 }
 
-/// A reviewer's receipt for a head.
-pub fn receipt(pr: u64, head: &str, verdict: &str) -> Value {
+/// A reviewer's receipt for the head of a pull request, for the task `issue`.
+pub fn receipt(pr: u64, issue: u64, verdict: &str) -> Value {
+    let head = head(pr);
     let mut whole = example("roles/evt.roles.receipt.v2.examples/ok/v3-effort-of-its-turn.json");
-    whole["env"]["about"] = json!({ "repo": "hgraph", "issue": 12, "pr": pr, "head": head });
+    whole["env"]["about"] = json!({ "repo": "hgraph", "issue": issue, "pr": pr, "head": head });
     whole["env"]["seat_parts"]["repo"] = json!("hgraph");
     let body = &mut whole["body"];
     body["reviewer"]["repo"] = json!("hgraph");

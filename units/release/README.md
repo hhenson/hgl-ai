@@ -82,7 +82,7 @@ Once the needs are there, all three are looked at together, at each event and ev
 | Step | Holds when |
 | --- | --- |
 | `proof` | On each platform of `gate.REPO` and each that the list adds, a release build of the cut and its whole tests passed. The unit asks for the build; the tester runs the tests by itself. Where the list names a commit status in its place, the cut has it with `success`, set by a login of `status_by` |
-| `reviews` | Each landing since the last release landed on its review, or the newest receipt for the head that landed is clean and came after the landing, or a later landing mended what that receipt found. A first release has no such range |
+| `reviews` | Each landing since the last release came in by the rules, or by an override of neither `receipt` nor `findings`. Any other has an issue that asks for its review, and the newest receipt for that issue and the head that landed is clean, or a later landing mended what it found. A first release has no such range |
 | `blockers` | No issue of the repository is open with the label `release-blocker`, nor one with the label `bug` whose title starts with `P1` or `[P1]` |
 
 - **What is built** is the unit `repository`, for hgl-ai too: its units come with hgl-ai#4358.
@@ -90,7 +90,8 @@ Once the needs are there, all three are looked at together, at each event and ev
   not run, or that was not made from the commit alone is a failure here (hgl-ai#4295). A step
   that its recipe keeps from every release is not missing. Work that was replaced proves
   nothing: the row goes on with the other build of the same request or the other run of the
-  build, by what the records name and not by the times in their ids, or asks for a new build.
+  build, by what the records name (`replaced`, `replaces`, `reused`, `retry_of`) and by the
+  times in their ids only where that leaves two level, or asks for a new build.
 - **What is missing gets one issue** in that repository, by the key
   `CAUSE:REPO:START:N`, with at most `max_issues` open: a proof that failed, a commit status
   that failed or is missing after `status_wait`, a landing without a review. Where an open P1
@@ -104,12 +105,14 @@ Once the needs are there, all three are looked at together, at each event and ev
   with no change. Closing one of those sets no check aside: a failed build is made again, and
   a commit status that is still missing after `status_wait` gets another issue, unless the
   first is opened again before.
-- **A landing without a review has one issue** in a run, also once that is closed. A clean
-  receipt for its head passes it. So does a receipt with findings and then a landing with that
+- **A landing without a review has one issue,** also once that is closed and in a later run. A
+  clean receipt for its head, with that issue as its task, passes it; one for any other task
+  does not, whenever it came. So does such a receipt with findings and then a landing with that
   issue as its task, which is reviewed as any other. The head is the lander's, or without its
-  word, as of a landing from before the unit kept its rows, the merge's second parent. A
-  landing with no pull request, or with neither, can have no receipt: its issue and `status`
-  say that only `override publish` passes it.
+  word, as of a landing from before the unit kept its rows, the merge's second parent; the
+  lander has `landed_wait` from the cut on to say it before an issue is filed. A landing with no
+  pull request, or with neither, can have no receipt: its issue and `status` say that only
+  `override publish` passes it.
 - **A new cut** comes when a landing after the cut closed the issue, which is the landing's
   task. It is at that landing, or with a version file at the first one from there that has the
   version whole; if there is none, an issue asks for the version. Everything is proven anew.
@@ -118,15 +121,15 @@ Once the needs are there, all three are looked at together, at each event and ev
 - **A blocker that is closed by hand** gives a new cut too, at the newest landing, at once:
   its fix may have landed as the task of another issue, and nothing records that. One that is
   gone from the forge's answer with no event that says why within `landed_wait` counts as
-  closed. To keep the cut, take the label off (of a P1 bug: `bug`, or the P1 in its title), and
+  closed; a bug that is there with a title that is no P1 is not gone. To keep the cut, take the label off (of a P1 bug: `bug`, or the P1 in its title), and
   close the issue once `status` names it no more. If the unit sees both at once, it counts as
   closed.
 - **What cannot be read is not "none".** A label that the repository does not have holds the
   run, and `status` names it.
 
 The hub keeps events for 14 days, so the unit keeps what it needs of them in documents of its
-own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as
-and the newest receipt of each head; and `doc.release.waits.REPO`, the causes of the run with
+own, which no other unit reads: `doc.release.landing.REPO.PR`, what a pull request landed as,
+the newest receipt of each head for each task, and the issue that asks for its review; and `doc.release.waits.REPO`, the causes of the run with
 their issues. The start of a run takes away the rows of what is out.
 
 ### Settings
