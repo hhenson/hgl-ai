@@ -17,6 +17,7 @@ pub mod layout;
 mod remove;
 mod restore;
 pub mod slug;
+mod submodule;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -61,6 +62,8 @@ pub enum TreeError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    #[error("submodule {path}: {why}")]
+    Submodule { path: String, why: String },
     #[error("a tree already exists at {0}")]
     Exists(PathBuf),
     #[error("commit {0} is not in the clone after fetching")]
@@ -1013,6 +1016,7 @@ impl Trees {
             let tips: Vec<String> = deleted.iter().map(|b| format!("refs/heads/{b}")).collect();
             if checkout && self.git.checkout_git_dir(&src)?.is_some() {
                 clear_stale_index_lock(&src);
+                self.keep_submodule_work(&src)?;
                 let made = file.as_ref().map(|f| f.start.as_str());
                 salvage =
                     self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
@@ -1654,10 +1658,19 @@ impl Trees {
             ],
             &[],
         )?;
-        let dirty = nul_paths(&status)
+        let mut dirty: Vec<_> = nul_paths(&status)
             .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty());
-        let (files, omitted_files) = colliding(dirty, &theirs);
+            .filter(|p| !p.is_empty())
+            .collect();
+        if self.has_modules(src)? {
+            // A submodule that waits for its pin is no edit: it follows after the merge.
+            dirty.retain(|path| {
+                !theirs.iter().any(|p| collides(path, p))
+                    || !std::str::from_utf8(path)
+                        .is_ok_and(|p| self.untouched(src, p.trim_end_matches('/')))
+            });
+        }
+        let (files, omitted_files) = colliding(dirty.into_iter(), &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!(

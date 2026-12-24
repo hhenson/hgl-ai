@@ -23,6 +23,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
 }
 
 use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
+use crate::submodule::Fill;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -214,6 +215,9 @@ impl Trees {
         if exists && !reused {
             self.recover_partial(&p)?;
         }
+        if reused && p.suffix != Some("gate") {
+            self.note_place(&p);
+        }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
             // A build or test run can be the first user on this host. Resolve
@@ -242,6 +246,7 @@ impl Trees {
                     self.check_worker_input(&p, &p.file(task)?)?;
                 }
                 let made = self.worker(&p, task, &ask, request, delivery)?;
+                self.fill_place(&p, Fill::Worker)?;
                 result["reused"] = made.reused.into();
                 if non_turn {
                     self.check_worker_input(&p, &made.file)?;
@@ -251,14 +256,36 @@ impl Trees {
                 }
                 made.file
             } else {
-                self.checkout(&p, task, &ask, reused)?
+                let file = self.checkout(&p, task, &ask, reused)?;
+                let gate = p.suffix == Some("gate");
+                self.fill_place(&p, if gate { Fill::Gate } else { Fill::Copy })?;
+                file
             };
             result["file"] = json!(file);
         } else {
             self.main_tree(&p, ask.at.as_deref(), reused)?;
+            self.fill_place(&p, Fill::Copy)?;
         }
         clean::write_fresh(dir, "user.json", &user)?;
         Ok(result)
+    }
+
+    /// After every checkout, before the user has the tree: a failure is tried again by the
+    /// next `make` or `copy`, which finds the tree recorded.
+    fn fill_place(&self, place: &Place, how: Fill) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        self.verify_checkout(&place.dir, &place.repo)?;
+        self.fill_submodules(&place.dir.join("src"), how)
+    }
+
+    /// What cannot be read here is only not noted. The checks that follow judge it.
+    fn note_place(&self, place: &Place) {
+        if let Err(e) = self
+            .verify_checkout(&place.dir, &place.repo)
+            .and_then(|()| self.note_submodules(&place.dir.join("src")))
+        {
+            tracing::warn!(key = %place.key, "reading the submodules: {e}");
+        }
     }
 
     fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {

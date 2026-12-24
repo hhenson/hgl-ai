@@ -57,6 +57,7 @@ impl Trees {
             }
             let Some(task) = &tree.task else {
                 self.clean_head(&tree.dir, &tree.repo)?;
+                self.keep_submodule_work(&tree.dir.join("src"))?;
                 continue;
             };
             let file = recorded.then(|| tree.file(task)).transpose()?;
@@ -98,16 +99,26 @@ impl Trees {
                 (None, false, _) => !self.partial_pushed(&src, &head, tips)?,
             };
             if !salvage {
-                let edits = self.checkout_is_clean(&src, &head).is_err();
-                let what = match (commits, edits) {
-                    (false, false) => continue,
-                    (true, false) => "commit",
-                    (false, true) => "edit",
-                    (true, true) => "commit and edit",
-                };
-                unpublished.push(format!("{} ({what})", tree.key));
+                let mut what = Vec::new();
+                if commits {
+                    what.push("commit".to_owned());
+                }
+                for path in self.submodule_commits(&src)? {
+                    what.push(format!("commit in submodule {path}"));
+                }
+                if let Err(why) = self.checkout_is_clean(&src, &head) {
+                    what.push(if why.starts_with("submodule ") {
+                        why
+                    } else {
+                        "edit".into()
+                    });
+                }
+                if !what.is_empty() {
+                    unpublished.push(format!("{} ({})", tree.key, what.join(" and ")));
+                }
                 continue;
             }
+            self.keep_submodule_work(&src)?;
             // A pristine replay merge needs no bundle. With edits, keep the
             // merge too so the patch has a recoverable base.
             let edits = self

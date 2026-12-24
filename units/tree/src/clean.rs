@@ -285,6 +285,10 @@ impl Trees {
                 return kept("unpushed HEAD");
             }
         }
+        let modules = self.has_modules(&src)?;
+        if modules && let Some(path) = self.submodule_commits(&src)?.first() {
+            return kept(format!("unpushed commit in submodule {path}"));
+        }
         // 4. The checkout last.
         if let Err(why) = self.checkout_is_clean(&src, &head) {
             return kept(why);
@@ -300,10 +304,15 @@ impl Trees {
         write_fresh(&dir, CLEANING_FILE, &c)?;
         let task_file = dir.join(TASK_FILE);
         std::fs::remove_file(&task_file).map_err(|e| TreeError::io(&task_file, e))?;
-        // The last gate: git's own refusal of anything it would lose.
-        let out = self
-            .git
-            .output(&clone, ["worktree", "remove", &src.to_string_lossy()]);
+        // The last gate: git's own refusal of anything it would lose. It refuses every
+        // checkout with submodules, so there the checks above are the last.
+        let src_text = src.to_string_lossy();
+        let mut args = vec!["worktree", "remove"];
+        if modules {
+            args.push("--force");
+        }
+        args.push(&src_text);
+        let out = self.git.output(&clone, args);
         let refused = match &out {
             Ok(o) if o.ok => None,
             Ok(o) => Some(first_line(&o.stderr)),
@@ -648,6 +657,15 @@ impl Trees {
                 Some(("!", path)) if is_build_output(src, path) => {}
                 Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
                 Some(("?", path)) if salvage && !path.ends_with('/') => edits = true,
+                // Of a submodule that the present commit no longer has.
+                Some(("?", path))
+                    if path
+                        .strip_suffix('/')
+                        .is_some_and(|path| self.untouched(src, path)) => {}
+                // An unstaged change of a submodule: judged below.
+                Some(("1", fields))
+                    if fields.starts_with('.')
+                        && fields.split(' ').nth(1).is_some_and(|s| s.starts_with('S')) => {}
                 Some(("1" | "2", fields))
                     if salvage && fields.split_whitespace().nth(1) == Some("N...") =>
                 {
@@ -658,6 +676,7 @@ impl Trees {
                 _ => return Err("uncommitted changes".into()),
             }
         }
+        self.submodules_clean(src)?;
         // Unchanged since it was read before checking the files.
         let now = self.head_and_state(src)?;
         if !now.eq_ignore_ascii_case(head) {

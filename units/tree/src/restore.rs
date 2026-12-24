@@ -22,10 +22,19 @@ impl Trees {
         repo: &str,
         branch: &str,
     ) -> Result<(String, Vec<String>)> {
-        let url = self.remote.clone_url_for(repo);
+        self.advertised(src, &self.remote.clone_url_for(repo), branch)
+    }
+
+    /// [`Trees::pushed_heads`] of the repository at `url`, an address or a remote's name.
+    pub(crate) fn advertised(
+        &self,
+        src: &Path,
+        url: &str,
+        branch: &str,
+    ) -> Result<(String, Vec<String>)> {
         let listed = self
             .git
-            .run_bytes_env(src, ["ls-remote", "--heads", "--", &url], &[])
+            .run_bytes_env(src, ["ls-remote", "--heads", "--", url], &[])
             .map_err(|_| blocked("could not list branches on origin"))?;
         let wanted = format!("refs/heads/{branch}");
         let mut target = None;
@@ -64,9 +73,10 @@ impl Trees {
             "--no-tags",
             "--no-prune",
             "--no-write-fetch-head",
+            "--no-recurse-submodules",
             "--refmap=",
             "--",
-            &url,
+            url,
         ];
         for batch in tips.chunks(TIPS_PER_COMMAND) {
             self.git

@@ -26,6 +26,20 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+After each checkout `make` and `copy` put every submodule, nested ones too, at
+its commit (#4597). The address is the one in `.gitmodules`. A login's Git
+configuration can rewrite it (`url.<base>.insteadOf`). A failed fetch is the
+error `tree` and names the submodule. The next `make` or `copy` finishes it.
+A first clone that was stopped is made anew.
+
+A submodule follows the pin while it stands where tree or a pushed pin left
+it. One that a worker changed stays as it is. A review, test, debug, main or
+build use of such a tree is refused as `not-clean`. A gate tree's submodules
+are reset. `remove` reports a submodule's edits, and its commits, branches and
+stash that its forge lacks, as `not-on-forge`. It asks that forge only about
+commits that tree did not place. `--salvage` saves nothing of a submodule: it
+refuses such work as `not-clean`. Push or drop it first.
+
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
 when both recorded parents are pushed. An unchanged clean head needs no
