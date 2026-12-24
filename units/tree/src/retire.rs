@@ -5,6 +5,9 @@ use crate::place::{Place, invalid, publish, real_dir};
 use serde_json::{Value, json};
 
 const JOURNAL: &str = ".removal.json";
+/// The longest list of files that a receipt has when it is told again. The bridge reads 1 MiB
+/// of an answer, and the names alone can be more than that.
+const TOLD_BYTES: usize = 64 << 10;
 
 impl Place {
     /// Where a removal's journal is, with the place at `root`. A task's moves with the
@@ -117,9 +120,10 @@ impl Trees {
         let receipt = &record["result"];
         if receipt["key"] == *key && record["superseded"] != true {
             // From the work root: a home path is masked in an error.
-            let saved: Vec<_> = ["salvage", "rest"]
-                .iter()
-                .filter_map(|name| receipt[*name].as_str().map(Path::new))
+            let kept = &receipt["kept"]["dir"];
+            let saved: Vec<_> = [&receipt["salvage"], &receipt["rest"], kept]
+                .into_iter()
+                .filter_map(|path| path.as_str().map(Path::new))
                 .map(|path| path.strip_prefix(self.layout.root()).unwrap_or(path))
                 .map(|path| path.display().to_string())
                 .collect();
@@ -129,7 +133,13 @@ impl Trees {
                 format!("saved its work in {}", saved.join(" and "))
             };
             let why = format!("{key} is gone: an earlier removal took it and {what}");
-            return TreeError::Gone(why, Box::new(receipt.clone()));
+            let mut told = receipt.clone();
+            if let Some(copies) = told.get_mut("kept").and_then(Value::as_object_mut)
+                && json!(copies).to_string().len() > TOLD_BYTES
+            {
+                copies.retain(|name, _| name == "dir");
+            }
+            return TreeError::Gone(why, Box::new(told));
         }
         // A removal of a place that was never made marks the task too, with no receipt.
         if receipt.is_object() || p.life().map_or(true, |life| life.unknown) {

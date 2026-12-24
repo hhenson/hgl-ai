@@ -151,6 +151,36 @@ fn an_end_while_tree_makes_the_place_starts_nothing_and_frees_it() {
     assert_eq!(f.turn(&assign())["outcome"], "clean");
 }
 
+/// hgl-ai#4880.
+#[test]
+fn an_end_while_the_adaptor_names_its_directory_starts_no_run() {
+    for reviews in [false, true] {
+        let (f, req) = if reviews {
+            let f = Fixture::reviewer();
+            let req = f.review("review", "clean");
+            (f, req)
+        } else {
+            (Fixture::new(), assign())
+        };
+        let seat = f.root.join("bin/seat-claude");
+        let text = fs::read_to_string(&seat).unwrap();
+        script(&seat, &format!("root='{}'{HOLD}\n{text}", f.root.display()));
+        let head = f.head();
+        let r = f.ended_at(&req, "where");
+        assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.head(), head);
+        if reviews {
+            // The reviewer's own look at the checkout, right before its run.
+            f.ended_at(&req, "--git-common-dir");
+            assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+        } else {
+            f.pushed(&r);
+            assert_eq!(f.turn(&req)["outcome"], "clean");
+        }
+    }
+}
+
 #[test]
 fn an_end_while_tree_frees_the_place_keeps_the_push_facts() {
     let f = Fixture::new();

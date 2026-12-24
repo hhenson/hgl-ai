@@ -34,11 +34,16 @@ fn asked_again(f: &Fixture, key: &str) -> Value {
     let receipt = v.as_object_mut().unwrap();
     assert_eq!(receipt.remove("code"), Some(json!("gone")));
     let why = receipt.remove("error").unwrap();
-    if let Some(salvage) = receipt["salvage"].as_str() {
-        let salvage = Path::new(salvage).strip_prefix(f.root.join("work"));
-        let salvage = salvage.unwrap().to_str().unwrap();
-        assert!(why.as_str().unwrap().contains(salvage), "{why}");
+    let mut named = 0;
+    for path in [&v["salvage"], &v["rest"], &v["kept"]["dir"]] {
+        let Some(path) = path.as_str() else { continue };
+        let path = Path::new(path).strip_prefix(f.root.join("work"));
+        let path = path.unwrap().to_str().unwrap();
+        assert!(why.as_str().unwrap().contains(path), "{why}");
+        named += 1;
     }
+    let none = why.as_str().unwrap().contains("saved no work");
+    assert_eq!(none, named == 0, "{why}");
     v
 }
 
@@ -101,6 +106,21 @@ fn a_lost_answer_is_told_again() {
         assert!(next["salvage"].is_null(), "{next}");
         assert_eq!(asked_again(&f, key), next);
     }
+}
+
+/// Copies of files beside a clean checkout are saved work too.
+#[test]
+fn a_lost_answer_with_copies_alone_names_them() {
+    let f = Fixture::new();
+    let tree = dir(&f.ok(&["make"], make()));
+    fs::write(tree.join("measured.txt"), "42 ms").unwrap();
+    f.free(KEY, turn("impl"));
+    unheard(&f, KEY);
+    let told = asked_again(&f, KEY);
+    assert!(told["salvage"].is_null(), "{told}");
+    assert_eq!(told["kept"]["files"], json!(["demo#12/measured.txt"]));
+    let copy = dir(&told["kept"]).join("demo#12/measured.txt");
+    assert_eq!(fs::read_to_string(copy).unwrap(), "42 ms");
 }
 
 /// The bridge stops before the command: the retry is the first that asks tree. Its mark
@@ -567,6 +587,12 @@ fn a_long_record_loses_no_saved_work() {
     assert_eq!(gone["kept"]["files"], json!(["demo#12/measured.txt"]));
     assert_eq!(gone["kept"]["left"].as_array().unwrap().len(), 800);
     assert!(gone.get("rest").is_none(), "the place was kept");
+    // Told again it names the same places, and fits in what the bridge reads of an answer.
+    let told = asked_again(&f, KEY);
+    assert!(told.to_string().len() < 64 << 10);
+    let mut short = gone.clone();
+    short["kept"] = json!({"dir":gone["kept"]["dir"]});
+    assert_eq!(told, short);
     let patch = Path::new(gone["salvage"].as_str().unwrap());
     let text = fs::read_to_string(patch).unwrap();
     let mut lines = text.lines();
