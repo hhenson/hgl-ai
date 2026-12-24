@@ -25,7 +25,10 @@ export function keepPageKey(key) {
   if (!key) throw new Error("the console's answer has no page key. Sign in again.");
   keep(KEY, key);
 }
-export const dropPageKey = () => localStorage.removeItem(KEY);
+/** Delete the page key `key`, of the session that was signed out, and never a newer one. */
+export function dropPageKey(key) {
+  if (pageKey() === key) localStorage.removeItem(KEY);
+}
 
 /** The page key, or null. It is read each time: another tab may have signed in anew. */
 export function pageKey() {

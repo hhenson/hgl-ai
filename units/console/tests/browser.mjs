@@ -50,7 +50,7 @@ async function serve(web, session, past, find) {
     }
     if (path === "/api/session") {
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify(session));
+      response.end(JSON.stringify(session.user ? { id: `console:${session.user}`, ...session } : session));
       return;
     }
     if (path === "/auth/signout") {

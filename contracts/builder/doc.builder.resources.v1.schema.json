@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.builder.resources.<host>: the figures of the step admission rules in force on a builder's host, and what was refused (hgl-ai#3237, hgl-ai#3128). The builder of that host writes it when it changes; `hgl-ai builder resources [HOST]` shows it, and after a restart with a bad set in the rules the builder takes the last good one from here. The figures and their meaning: doc.rules.v2 `builder`. An example is the document's value. No v2 source.",
+  "type": "object",
+  "required": [
+    "host",
+    "owner",
+    "in_force",
+    "refused",
+    "unknown",
+    "retry"
+  ],
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The builder's host, as in the key."
+    },
+    "owner": {
+      "type": "integer",
+      "description": "The epoch of the builder's start that wrote it. A former start writes it no more."
+    },
+    "in_force": {
+      "description": "The set in force. Null before the first.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "figures",
+            "pool_bytes",
+            "since",
+            "rules_revision",
+            "set"
+          ],
+          "properties": {
+            "figures": {
+              "type": "object",
+              "description": "Each figure by its name, with its value in force, from the host's own file, the rules or the default. On a lane without a step pool only `step_artifacts_mib`."
+            },
+            "pool_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "The size of the step pool. Null: the lane has none."
+            },
+            "since": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+              "description": "Since when, in UTC."
+            },
+            "rules_revision": {
+              "description": "The revision of doc.rules that it came from. Null: none.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "set": {
+              "type": "object",
+              "description": "What the rules set for this host, by figure. Empty: nothing."
+            }
+          }
+        }
+      ]
+    },
+    "refused": {
+      "description": "Why the rules' newest set is not in force; the last good one stays. Null: nothing is refused.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "rules_revision",
+            "error"
+          ],
+          "properties": {
+            "rules_revision": {
+              "description": "The revision of doc.rules that it came from. Null: none.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "error": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "unknown": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The names in the rules' section that this builder does not know."
+    },
+    "retry": {
+      "type": "string",
+      "pattern": "^[0-9]+s$",
+      "description": "How long the builder waits before it tries the rules or this row again, as in `30s`."
+    }
+  }
+}

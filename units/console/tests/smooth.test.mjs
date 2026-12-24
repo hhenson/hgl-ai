@@ -243,7 +243,20 @@ test("what was written stays while an answer is not recorded, and goes with a si
 
   await page.run(() => [...document.querySelectorAll("#who button")].find((b) => b.textContent === "Sign out").click());
   await page.run(() => until(() => !document.getElementById("send-q-1")));
-  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), ["{}", null]);
+  assert.deepEqual(await page.run(() => [sessionStorage.getItem("drafts"), document.querySelector(".failed")]), [null, null]);
+});
+
+test("what was written before the page was loaded is shown to its own user alone", options, async (t) => {
+  const session = { sign_in: true, user: "Owner" };
+  for (const [first, on] of [
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Owner", drafts: { "q-1": { choice: "option a" } } })), true],
+    [() => sessionStorage.setItem("drafts", JSON.stringify({ of: "console:Other", drafts: { "q-1": { choice: "option a" } } })), false],
+  ]) {
+    const page = await shown(t, { draw_ms: 0 }, { session, first });
+    page.say(update(question("q-1", 9)));
+    await page.run(() => until(() => document.getElementById("option-a-q-1")));
+    assert.deepEqual(await page.run(() => [document.getElementById("option-a-q-1").checked, sessionStorage.getItem("drafts") !== null]), [on, on]);
+  }
 });
 
 test("a browser that keeps no site data shows the page, and has what is written in memory", options, async (t) => {
