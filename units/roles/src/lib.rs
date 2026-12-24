@@ -34,6 +34,7 @@ mod scripted;
 mod service;
 mod soft_limit;
 mod target;
+mod triage;
 mod turn;
 pub mod work;
 pub use git::Git;
@@ -290,7 +291,12 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                     path.as_os_str().to_owned(),
                 );
             }
-            let bridge = bound.then(|| prepared::Bridge::new(&env)).transpose()?;
+            // The bridge gives its flag to a bound turn alone. A triage turn is not one, and
+            // prepares nothing, but all that it does goes through its bridge.
+            let relayed = j.as_ref().is_some_and(|j| j.triage.is_some());
+            let bridge = (bound || relayed)
+                .then(|| prepared::Bridge::new(&env))
+                .transpose()?;
             if let Some(c) = &closing {
                 // No model runs, but a turn-level end still applies.
                 let result = rt.block_on(async {

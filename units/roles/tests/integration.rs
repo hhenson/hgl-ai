@@ -26,6 +26,7 @@ mod platform;
 mod prepared;
 mod relay;
 mod review;
+mod triage;
 
 #[path = "support/inputs.rs"]
 mod inputs;

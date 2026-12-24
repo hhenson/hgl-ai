@@ -4,7 +4,7 @@
 use crate::{
     Env,
     job::Job,
-    limits::{BUNDLE_LEAST, BUNDLE_MOST, BUNDLE_NEW_ISSUES, BUNDLE_PASSES, Limits, RELAY_ANSWER},
+    limits::{BUNDLE_LEAST, BUNDLE_MOST, Limits, RELAY_ANSWER},
     prepared::{Bridge, exchange},
     redact::single_line,
 };
@@ -27,6 +27,16 @@ const CONTROLLER: [&str; 4] = [
     "req.tester.again",
     "req.coordinator.again",
 ];
+/// What triage may send as well, and the writes that it may ask for (hgl-ai#4555).
+const FIND: &str = "req.forge.find";
+const WRITE: &str = "req.forge.write";
+const WRITES: [&str; 5] = [
+    "create_issue",
+    "post_comment",
+    "add_label",
+    "remove_label",
+    "close_issue",
+];
 
 /// Why an operation does not pass, if it does not.
 fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<String> {
@@ -41,6 +51,14 @@ fn refusal(control: bool, role: &str, operation: &str, value: &Value) -> Option<
     let kind = value["kind"].as_str().unwrap_or_default();
     if ANY.contains(&kind) || (role == "controller" && CONTROLLER.contains(&kind)) {
         return None;
+    }
+    if role == "triage" && kind == FIND {
+        return None;
+    }
+    if role == "triage" && kind == WRITE {
+        let op = value["body"]["op"].as_str().unwrap_or("a write without op");
+        return (!WRITES.contains(&op))
+            .then(|| format!("the role {role} may not {op}: it may {}", WRITES.join(", ")));
     }
     let why = match kind.split('.').next() {
         Some("evt") if role == "controller" => ": its turn sends no event",
@@ -61,6 +79,9 @@ pub fn commands(role: &str, limits: &Limits) -> String {
     if role == "controller" {
         text += include_str!("../skills/controller.md");
     }
+    if role == "triage" {
+        text += include_str!("../skills/issues.md");
+    }
     text += include_str!("../skills/relay.md");
     if role == "triage" {
         text += &bundles(limits);
@@ -71,12 +92,7 @@ pub fn commands(role: &str, limits: &Limits) -> String {
 /// ROLE-28 of v2's `docs/roles.md`, with the figures in force.
 fn bundles(limits: &Limits) -> String {
     let mut text = include_str!("../skills/triage.md").to_owned();
-    for (place, count) in [
-        ("{passes}", &BUNDLE_PASSES),
-        ("{new}", &BUNDLE_NEW_ISSUES),
-        ("{least}", &BUNDLE_LEAST),
-        ("{most}", &BUNDLE_MOST),
-    ] {
+    for (place, count) in [("{least}", &BUNDLE_LEAST), ("{most}", &BUNDLE_MOST)] {
         text = text.replace(place, &limits.count(count).to_string());
     }
     let figures = limits.counts();
@@ -169,6 +185,11 @@ mod tests {
             for kind in [LOG, "req.tester.log"] {
                 assert_eq!(refused(true, role, kind), None);
             }
+            for kind in [FIND, WRITE] {
+                let send = json!({"kind":kind,"body":{"op":"close_issue"}});
+                let passes = refusal(true, role, "send", &send).is_none();
+                assert_eq!(passes, role == "triage", "{role} {kind}");
+            }
             for kind in only_controller {
                 let passes = refused(true, role, kind).is_none();
                 assert_eq!(passes, role == "controller", "{role} {kind}");
@@ -198,9 +219,30 @@ mod tests {
                 let got = refusal(false, role, operation, &json!({})).unwrap();
                 assert!(got.contains(&format!("{role} may not {operation}")));
             }
-            for kind in only_controller.into_iter().chain(ANY) {
+            for kind in only_controller.into_iter().chain(ANY).chain([FIND, WRITE]) {
                 assert!(refused(false, role, kind).is_some());
             }
+        }
+    }
+
+    #[test]
+    fn triage_asks_for_its_own_writes_alone() {
+        let asked =
+            |body: Value| refusal(true, "triage", "send", &json!({"kind":WRITE,"body":body}));
+        for op in WRITES {
+            assert_eq!(asked(json!({"op":op})), None);
+        }
+        for op in [
+            "rename_label",
+            "set_dependency",
+            "remove_dependency",
+            "merge",
+        ] {
+            let why = asked(json!({"op":op})).unwrap();
+            assert!(why.contains(&format!("may not {op}")), "{why}");
+        }
+        for body in [json!({}), json!({"op":["close_issue"]}), Value::Null] {
+            assert!(asked(body).unwrap().contains("a write without op"));
         }
     }
 
@@ -212,6 +254,7 @@ mod tests {
             for command in ["hgl-ai status", "hgl-ai build log", "hgl-ai test log"] {
                 assert!(text.contains(command), "{role}: {text}");
             }
+            assert!(!text.contains("hgl-ai issues"), "{role}: {text}");
             for command in ["rules set", "build again", "test again"] {
                 assert_eq!(text.contains(command), more, "{role}: {command}");
             }
@@ -226,7 +269,7 @@ mod tests {
             ("HGL_AI_HOST_FILE".into(), file.clone().into()),
             ("XDG_STATE_HOME".into(), state.path().into()),
         ]);
-        let told = |table: &str, figures: [&str; 4]| {
+        let told = |table: &str, figures: [&str; 2]| {
             std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
             let text = commands("triage", &Limits::read(&env));
             assert!(text.contains("hgl-ai status") && !text.contains("rules set"));
@@ -239,16 +282,12 @@ mod tests {
         told(
             "",
             [
-                "Passes a day for each repository: 1,",
-                "has 10 new open issues",
                 "Start with 4 to 8 issues",
                 "bundle_least is 4, bundle_most is 8.",
             ],
         );
-        let set = "bundle_passes = 2\nbundle_new_issues = 25\nbundle_least = 3\nbundle_most = 6";
+        let set = "bundle_least = 3\nbundle_most = 6";
         let figures = [
-            "Passes a day for each repository: 2,",
-            "has 25 new open issues",
             "Start with 3 to 6 issues",
             "bundle_least is 3, bundle_most is 6",
         ];
@@ -257,9 +296,14 @@ mod tests {
         for part in [
             "neither bundled nor given out alone: it waits",
             "A work place for the compiler takes one bundle",
+            "the bundles that landed since the last pass",
+            "loses the label `ready`",
+            "with no closing word",
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // The lander refuses a landing that closes a member (hgl-ai#4555).
+        assert!(!text.contains("Closes #"), "{text}");
         let kept = told("bundle_most = 0", figures);
         assert!(kept.contains("the last good value; the host file is refused: bundle_most"));
     }

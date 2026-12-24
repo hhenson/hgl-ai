@@ -256,6 +256,27 @@ fn new_id(prefix: &str) -> String {
 }
 
 impl TurnHandler<'_> {
+    /// The count that ends a triage pass. It names no task and no head.
+    fn count(&self, d: Draft) -> Result<Value> {
+        let (j, b) = (self.job, &self.job.binding);
+        ensure!(d.kind == "done", crate::triage::COUNT_ALONE);
+        check_target(&d, None)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.messages.is_empty(), "this pass has given its count");
+        let (kind, about) = ("evt.roles.done", j.about());
+        let body = json!({"text":d.body});
+        out.messages
+            .push(json!({"kind":kind,"body":body,"about":about}));
+        let env = json!({"id":new_id("evt"),"kind":kind,"v":2,"about":about,
+            "time":utc_now_stamp(),"sender":format!("bridge.{}",b.host),
+            "seat":j.seat["name"],"role":j.role});
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
+            "family":b.family,"model":b.model,"runtime":b.runtime,"comment_head":null,
+            "deferred":false}),
+        )
+    }
+
     pub fn send(&self, d: Draft) -> Result<Value, String> {
         self.publish_for_task(d).map_err(|e| e.to_string())
     }
@@ -263,6 +284,9 @@ impl TurnHandler<'_> {
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
         ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if j.triage.is_some() {
+            return self.count(d);
+        }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;

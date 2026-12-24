@@ -57,13 +57,13 @@ impl Bridge {
         let get = |key: &str| env.get(OsStr::new(key)).and_then(|v| v.to_str());
         let address: SocketAddr = get(ENDPOINT_ENV)
             .and_then(|a| a.parse().ok())
-            .with_context(|| format!("{FLAG} needs the bridge's endpoint"))?;
+            .context("the turn needs the bridge's endpoint")?;
         let token = get(TOKEN_ENV).unwrap_or_default();
         ensure!(
             address.ip().is_loopback(),
             "the bridge's endpoint is not loopback"
         );
-        ensure!(!token.is_empty(), "{FLAG} needs the turn's token");
+        ensure!(!token.is_empty(), "the turn needs its token");
         Ok(Self {
             address,
             token: token.into(),

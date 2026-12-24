@@ -113,20 +113,6 @@ pub struct Count {
     most: u64,
 }
 
-/// How often triage goes through a repository's open issues, in a day.
-pub const BUNDLE_PASSES: Count = Count {
-    name: "bundle_passes",
-    default: 1,
-    least: 1,
-    most: 24,
-};
-/// How many new open issues in one repository start a pass in between.
-pub const BUNDLE_NEW_ISSUES: Count = Count {
-    name: "bundle_new_issues",
-    default: 10,
-    least: 1,
-    most: 1000,
-};
 /// The size of a bundle, in issues.
 pub const BUNDLE_LEAST: Count = Count {
     name: "bundle_least",
@@ -141,12 +127,7 @@ pub const BUNDLE_MOST: Count = Count {
     most: 50,
 };
 /// The numbers of triage's rule on bundles (hgl-ai#4061).
-const BUNDLES: [&Count; 4] = [
-    &BUNDLE_PASSES,
-    &BUNDLE_NEW_ISSUES,
-    &BUNDLE_LEAST,
-    &BUNDLE_MOST,
-];
+const BUNDLES: [&Count; 2] = [&BUNDLE_LEAST, &BUNDLE_MOST];
 /// The bytes of a task's comments that one prompt has at most (hgl-ai#4107).
 pub const COMMENT_BYTES: Count = Count {
     name: "comment_bytes",
@@ -154,13 +135,7 @@ pub const COMMENT_BYTES: Count = Count {
     least: 1 << 10,
     most: 8 << 20,
 };
-const COUNTS: [&Count; 5] = [
-    &BUNDLE_PASSES,
-    &BUNDLE_NEW_ISSUES,
-    &BUNDLE_LEAST,
-    &BUNDLE_MOST,
-    &COMMENT_BYTES,
-];
+const COUNTS: [&Count; 3] = [&BUNDLE_LEAST, &BUNDLE_MOST, &COMMENT_BYTES];
 
 /// Something that is done unless the host file says no.
 pub struct Switch {
@@ -187,7 +162,7 @@ impl Limits {
             .and_then(Kept::open)
             .inspect_err(|e| tracing::warn!("the last good [roles] settings: {e}"))
             .ok();
-        match host_table(env).and_then(|t| of(&t)) {
+        match host_table(env, "roles").and_then(|t| of(&t)) {
             Ok(set) => {
                 if let Some(kept) = kept
                     && let Err(e) = kept.keep(&set)
@@ -267,12 +242,13 @@ fn sizes(set: &Set) -> Result<(), String> {
     Ok(())
 }
 
-fn host_table(env: &Env) -> Result<BTreeMap<String, Value>, String> {
+/// The table `[unit]` of the host file. It is empty where there is none.
+pub fn host_table(env: &Env, unit: &str) -> Result<BTreeMap<String, Value>, String> {
     let Ok(path) = settings::host_file_from(|key| env.get(OsStr::new(key)).cloned()) else {
         return Ok(BTreeMap::new());
     };
     let table = match read_file(&path) {
-        Ok(text) => settings::parse_at(&text, &path, "roles"),
+        Ok(text) => settings::parse_at(&text, &path, unit),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(source) => Err(ConfigError::Read { path, source }),
     };
@@ -446,28 +422,22 @@ mod tests {
             std::fs::write(&file, format!("[roles]\n{table}\n")).unwrap();
             Limits::read(&env).counts()
         };
-        let text = |passes, new, least, most| {
-            format!(
-                "[roles] bundle_passes is {passes}, bundle_new_issues is {new}, bundle_least is {least}, bundle_most is {most}"
-            )
-        };
-        assert_eq!(now(""), text(1, 10, 4, 8));
-        assert_eq!(now("bundle_least = 9\nbundle_most = 9"), text(1, 10, 9, 9));
-        let good = text(2, 25, 3, 6);
-        let set = "bundle_passes = 2\nbundle_new_issues = 25\nbundle_least = 3\nbundle_most = 6";
-        assert_eq!(now(set), good);
+        let text = |least, most| format!("[roles] bundle_least is {least}, bundle_most is {most}");
+        assert_eq!(now(""), text(4, 8));
+        assert_eq!(now("bundle_least = 9\nbundle_most = 9"), text(9, 9));
+        let good = text(3, 6);
+        assert_eq!(now("bundle_least = 3\nbundle_most = 6"), good);
         for (bad, why) in [
+            // The coordinator acts on these two, by the rules (hgl-ai#4555).
+            ("bundle_passes = 1", "it has a key that is not known"),
+            ("bundle_new_issues = 10", "it has a key that is not known"),
             (
-                "bundle_passes = 0",
-                "bundle_passes is not a number from 1 to 24",
+                "bundle_least = \"s3cret\"",
+                "bundle_least is not a number from 2 to 50",
             ),
             (
-                "bundle_passes = \"s3cret\"",
-                "bundle_passes is not a number from 1 to 24",
-            ),
-            (
-                "bundle_new_issues = -1",
-                "bundle_new_issues is not a number from 1 to 1000",
+                "bundle_least = -1",
+                "bundle_least is not a number from 2 to 50",
             ),
             (
                 "bundle_least = 1",
@@ -488,7 +458,7 @@ mod tests {
             let refused = format!("{good}, the last good value; the host file is refused: {why}");
             assert_eq!(now(bad), refused, "{bad}");
         }
-        assert_eq!(now("bundle_new_issues = 5"), text(1, 5, 4, 8));
+        assert_eq!(now("bundle_least = 5"), text(5, 8));
         for (set, bytes) in [
             ("", 65536),
             ("comment_bytes = 2048", 2048),

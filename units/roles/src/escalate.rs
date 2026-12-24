@@ -9,14 +9,14 @@ use crate::{
     note_send::TurnHandler,
     prepared, prompt, record,
     redact::single_line,
-    run_lock::RunLock,
+    run_lock::{Idle, RunLock},
     soft_limit::Control,
     turn::{claim_lock, fail, session},
     work::WorkRecord,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _};
+use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt as _, path::Path};
 
 /// Why `note send` and `ask` are refused. State would show a `blocked` in place of the
 /// escalation's reason, and the answer to a question comes to no turn of this seat.
@@ -91,20 +91,39 @@ pub async fn turn(
         return Ok(result);
     }
 
-    // The handler of every turn has a checkout. This one's is the empty directory, and no
-    // operation that would use it as one is open to the controller.
-    let trees = Trees::new(cwd.clone(), Git::default());
+    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
+    let (mut result, run, _) = run_apart(env, j, &cwd, prompt, idle, out, control).await;
+    let ran = run.launched.then_some(&run);
+    result["record"] = draft.finish(j, &result, "", &cwd, ran);
+    Ok(result)
+}
+
+/// The run of a turn that has no checkout, in the private directory `cwd`: the turn's
+/// result without its record, the run, and what the run gave to send.
+pub async fn run_apart(
+    env: &Env,
+    j: &Job,
+    cwd: &Path,
+    prompt: String,
+    idle: Idle,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> (Value, Run, Vec<Value>) {
+    let mut result = json!({"outcome":"clean","messages":[]});
+    // The handler of every turn has a checkout. This one's is the private directory, and no
+    // operation that would use it as one is open to these roles.
+    let trees = Trees::new(cwd.to_owned(), Git::default());
+    let kept = WorkRecord::default();
     let handler = TurnHandler {
         job: j,
         trees: &trees,
-        dir: &cwd,
+        dir: cwd,
         scope: None,
-        kept: &WorkRecord::default(),
+        kept: &kept,
         out: Default::default(),
     };
-    let prompt = prompt::escalate(j, &Limits::read(env), control.bridge.is_some());
     let mut run = Run::default();
-    let launched = launch::launch(env, &handler, &cwd, prompt, idle, out, control, &mut run);
+    let launched = launch::launch(env, &handler, cwd, prompt, idle, out, control, &mut run);
     if let Err(e) = launched.await {
         run.failed(e);
     }
@@ -120,9 +139,8 @@ pub async fn turn(
     if run.launched {
         result["messages"] = json!([record::usage(j, &run)]);
     }
-    let ran = run.launched.then_some(&run);
-    result["record"] = draft.finish(j, &result, "", &cwd, ran);
-    Ok(result)
+    let sent = handler.out.into_inner().messages;
+    (result, run, sent)
 }
 
 #[cfg(test)]

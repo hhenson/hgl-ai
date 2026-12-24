@@ -165,6 +165,21 @@ impl Git {
         }
     }
 
+    /// [`Git::run`] for a command that reaches the forge.
+    pub(crate) async fn run_remote<I, S>(&self, cwd: &Path, args: I, stop: &Stop) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        let out = Out::from(self.remote_env(cwd, &args, &[], stop).await?);
+        if out.ok {
+            Ok(out.stdout)
+        } else {
+            Err(failed(&args, out.code, &out.stderr))
+        }
+    }
+
     /// Run and return stdout bytes unchanged, including non-UTF-8 patch content.
     pub fn run_bytes_env<I, S>(
         &self,
