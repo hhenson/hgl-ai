@@ -247,8 +247,8 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
         unit: "tester".into(),
         hub: p.connect("tester"),
     };
-    // The primary and gate checkouts can both be occupied. No tree
-    // operation is available, even during restart and task cleanup.
+    // The installer still writes `tree`. The tester starts with it and
+    // never calls it, also at a restart and at task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
             "host":"test-a", "root":dir.path(),

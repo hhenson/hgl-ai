@@ -102,7 +102,7 @@ async fn architect_placement_and_resolved_tier_must_match_the_bridge() {
     for (tier, wrong) in [(true, false), (false, false), (true, true), (false, true)] {
         let (p, unit, ctx, m) = setup_route(19, true, true).await;
         revise(&p,"rules","doc.rules.rules",|r|{
-            r["seat"][1]=json!({"name":"arch","role":"architect","runtime":"claude","profile":"architect-profile","family":"family-0"});
+            r["seat"][1]=json!({"name":"arch","role":"architect","runtime":"claude","profile":"architect-profile","family":"claude"});
             if tier {r["seat"][1]["tier"]=json!("frontier")}else{r["seat"][1]["model"]=json!("claude-opus-5-5")}
             r["fleet"]["bridge_hosts"]=json!({"host-a":["arch"]});
         }).await;

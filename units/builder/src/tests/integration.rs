@@ -1285,7 +1285,9 @@ async fn a_former_command_below_a_linked_root_keeps_no_new_checkout() {
     assert!(why.starts_with("the checkout is not free"), "{why}");
     assert!(!root.join("make.json").exists());
     lane.exec.set_aside(&"b".repeat(32)).unwrap();
-    assert!(!lane.refuses());
+    // The other record is still kept, so only the next look (`waits.kept_retry`) tells.
+    lane.look_new();
+    assert!(lane.exec.unsettled() && !lane.refuses());
 }
 
 /// The cap of this tree, for the grants that the stub cannot apply. It has a build
