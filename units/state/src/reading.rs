@@ -123,7 +123,8 @@ impl Reading {
                     "not saved, so the next start reads more: the event at EVT place \
                      {place} is not finished"
                 ),
-                "see in the log why state did not finish that event",
+                "it is tried again when it comes again; one that state cannot get past is set \
+                 aside with `hgl-ai state override skip ID --reason TEXT`",
             ));
         }
         checks

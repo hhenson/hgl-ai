@@ -220,13 +220,8 @@ impl crate::plan::Manager for Host<'_> {
                 self.busy.borrow_mut().insert(role.to_owned());
             }
         }
-        let mut apart = vec![];
-        for app in crate::hub::APART {
-            if crate::hub::apart(&self.profile.home, app)?.is_some() {
-                apart.push(*app);
-            }
-        }
-        let apart = crate::components::busy_apart(&crate::sys::RealSystem, &apart)?;
+        let home = &self.profile.home;
+        let apart = crate::components::busy_beside(&crate::sys::RealSystem, home)?;
         self.busy.borrow_mut().extend(apart);
         let conf = paths.root.join("nats.conf");
         // Even a process that has not bound its sockets yet must not be duplicated.

@@ -861,8 +861,46 @@ mod tests {
             assert!(!out.limit_reached() && !out.stopped && !out.killed && !lost);
         }
 
+        /// As the builder waits: a loss pauses admission, and supervision goes on.
         #[test]
-        fn a_finished_step_that_is_never_proved_empty_keeps_its_reservation() {
+        fn a_finished_step_lost_after_its_exit_keeps_its_reservation_until_proved_empty() {
+            let (_dir, mut child) = exited_child();
+            child.exit_limit = Duration::ZERO;
+            let churn = 2 * MAX_INCOMPLETE + 2;
+            let counts = std::cell::Cell::new(0);
+            let mut paused_at = Vec::new();
+            let mut retired = 0;
+            let error = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |_, _| {
+                        counts.set(counts.get() + 1);
+                        if counts.get() > churn {
+                            Sample::new()
+                        } else {
+                            gap(Gap::Unpinned)
+                        }
+                    },
+                    || NO_LIMIT,
+                    Some(&mut |_| paused_at.push(counts.get())),
+                    || {
+                        // Neither the loss nor the gaps after it release the reservation.
+                        assert_eq!(counts.get(), churn + 1);
+                        retired += 1;
+                        true
+                    },
+                )
+                .unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+            // The first loss pauses admission, and eight more gaps repeat the pause.
+            assert_eq!(paused_at, [MAX_INCOMPLETE, 2 * MAX_INCOMPLETE]);
+            assert_eq!(retired, 1);
+        }
+
+        /// As the `cap` command waits, which has no reservation: the loss is its result.
+        #[test]
+        fn the_cap_command_refuses_a_finished_step_that_is_never_proved_empty() {
             let (_dir, mut child) = exited_child();
             child.exit_limit = Duration::ZERO;
             let error = child
@@ -872,7 +910,7 @@ mod tests {
                     |_, _| gap(Gap::Unpinned),
                     || NO_LIMIT,
                     None,
-                    || panic!("released without a complete, empty count"),
+                    || panic!("retired without a complete, empty count"),
                 )
                 .unwrap_err();
             assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
