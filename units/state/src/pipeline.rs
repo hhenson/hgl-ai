@@ -2,28 +2,39 @@
 //! A lander status supplies the gate's own lines. Never run a gate here.
 use super::*;
 use crate::redact::single_line;
+use serde::{Deserialize, Serialize};
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Table {
+    #[serde(with = "saved::pairs")]
     rows: BTreeMap<(String, u64), Row>,
     // Publish gate_replaced even before a live head is known. These
     // documents cannot participate in PR selection or task attribution.
+    #[serde(with = "saved::pairs")]
     replacement_only: BTreeMap<(String, u64), Row>,
+    #[serde(with = "saved::pairs")]
     links: BTreeMap<(String, u64), Task>,
+    #[serde(with = "saved::pairs")]
     history: BTreeMap<((String, u64), String), Task>,
+    #[serde(with = "saved::pairs")]
     pending_ready: BTreeMap<(String, u64), BTreeMap<String, ReadyCandidates>>,
+    #[serde(with = "saved::pairs")]
     first_link: BTreeMap<(String, u64), Task>,
+    #[serde(with = "saved::pairs")]
     first_head_link: BTreeMap<((String, u64), String), Task>,
+    #[serde(with = "saved::pairs")]
     review_tasks: BTreeMap<((String, u64), u64), Task>,
+    #[serde(with = "saved::pairs")]
     comment_tasks: BTreeMap<((String, u64), u64), Task>,
     heads: Heads,
+    #[serde(with = "saved::pairs")]
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
     unresolved_heads: BTreeSet<((String, u64), String)>,
 }
 // One PR head can have a pending Ready from each task that owned the PR
 // before Forge confirmed the push. The PR key already identifies the repo.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct ReadyCandidates {
     by_issue: BTreeMap<u64, PendingReady>,
 }
@@ -49,6 +60,7 @@ impl ReadyCandidates {
     }
 }
 // A PR can open and close before there is a live head to publish.
+#[derive(Serialize, Deserialize)]
 enum Lifecycle {
     Open(u64),
     // The old row still identifies the PR, but its head came from before
@@ -56,12 +68,14 @@ enum Lifecycle {
     Reopening(u64),
     Closed,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Row {
     doc: Value,
     authoritative: bool,
     items: Vec<Value>,
+    #[serde(with = "saved::one")]
     active: Option<Value>,
+    #[serde(with = "saved::one")]
     wait: Option<Value>,
     // The wait is a failed `holds` line: it goes before `items`.
     held: bool,
@@ -101,17 +115,20 @@ fn names_head(e: &Event) -> bool {
 
 // Forge can send the comparison separately for an opening or a push.
 // Follow the same head transitions during discovery and publication.
+#[derive(Serialize, Deserialize)]
 struct Head {
     sha: String,
     authoritative: bool,
     push: Option<u64>,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Heads {
     replaced: BTreeMap<String, Vec<Value>>,
+    #[serde(with = "saved::pairs")]
     current: BTreeMap<(String, u64), Head>,
     // Any displaced head rules out a delayed opening comparison. The
     // value records whether Forge confirmed it before a later Ready.
+    #[serde(with = "saved::pairs")]
     seen: BTreeMap<((String, u64), String), bool>,
     unmerged: BTreeSet<(String, u64)>,
     merged: BTreeSet<(String, u64)>,
@@ -667,7 +684,7 @@ pub(super) fn is_result(kind: &str) -> bool {
 
 // Restatements identify the original work. A test also depends on
 // the build that supplied its artifacts, even without a known base.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct ResultWork {
     pub id: String,
     build: Option<String>,

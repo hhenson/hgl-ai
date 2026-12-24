@@ -8,12 +8,12 @@ use crate::{
     usual::{Step, labelled_units},
 };
 use hgl_ai_kit::clock::parse_stamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // The coordinator's rule for work that was not run (hgl-ai#3908).
 const NOT_RUN: &str = "not-run";
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct LastNote {
     seq: u64,
     kind: String,
@@ -23,10 +23,40 @@ struct LastNote {
     #[serde(skip)]
     source: u8,
 }
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(from = "SavedNotes", into = "SavedNotes")]
 struct NotesIndex {
     by_task: Option<LastNote>,
     by_seat: BTreeMap<String, LastNote>,
+}
+// The documents leave `source` out, but the order of notes needs it.
+#[derive(Serialize, Deserialize)]
+struct SavedNotes {
+    by_task: Option<(LastNote, u8)>,
+    by_seat: BTreeMap<String, (LastNote, u8)>,
+}
+impl From<NotesIndex> for SavedNotes {
+    fn from(notes: NotesIndex) -> Self {
+        let with = |n: LastNote| {
+            let source = n.source;
+            (n, source)
+        };
+        let seats = notes.by_seat.into_iter();
+        Self {
+            by_task: notes.by_task.map(with),
+            by_seat: seats.map(|(seat, n)| (seat, with(n))).collect(),
+        }
+    }
+}
+impl From<SavedNotes> for NotesIndex {
+    fn from(saved: SavedNotes) -> Self {
+        let with = |(note, source): (LastNote, u8)| LastNote { source, ..note };
+        let seats = saved.by_seat.into_iter();
+        Self {
+            by_task: saved.by_task.map(with),
+            by_seat: seats.map(|(seat, n)| (seat, with(n))).collect(),
+        }
+    }
 }
 impl NotesIndex {
     fn add(&mut self, l: LastNote) {
@@ -56,7 +86,7 @@ impl NotesIndex {
 }
 // A restarted turn may have only an envelope id for an admitted
 // note. Keep its retirement even before its NOTE place becomes known.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct NoteEvidence {
     pub(super) coordinator: bool,
     seq: Option<u64>,
@@ -107,27 +137,29 @@ impl NoteEvidence {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Assignment {
     decided: bool,
     admitted: bool,
     ended: bool,
     row: Value,
 }
+#[derive(Serialize, Deserialize)]
 struct ActiveTurn {
     seat: String,
     legacy: Option<String>,
-    state: &'static str,
+    state: String,
     reported: Option<ReportedBlock>,
     // The role said that this turn's commit was refused (hgl-ai#4243).
     refused: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct ReportedBlock {
     ask: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct NoteTarget {
     ask: Option<String>,
     pr: Option<u64>,
@@ -155,6 +187,7 @@ impl NoteTarget {
 
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
+#[derive(Serialize, Deserialize)]
 enum NoteState {
     Pending {
         place: u64,
@@ -171,7 +204,7 @@ enum NoteState {
 
 // A wait for a seat holds its note address: the decision, the bridge and the
 // role's own event can each name one control seat in another form.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Wait {
     Note(String, String),
     Bound(String),
@@ -209,7 +242,7 @@ enum Wait {
     Landing,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Work {
     row: Value,
     notes: NotesIndex,
@@ -220,9 +253,11 @@ pub(super) struct Work {
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
     turns: BTreeMap<String, ActiveTurn>,
+    #[serde(with = "saved::pairs")]
     progress: BTreeMap<(String, String), Value>,
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
+    #[serde(with = "saved::pairs")]
     waiting: BTreeMap<Wait, (String, String)>,
     // The wait that each report of work that was not run began, by the
     // report's EVT place. The coordinator's decision names that place.
@@ -240,6 +275,7 @@ pub(super) struct Work {
     done: bool,
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
+    #[serde(with = "saved::one")]
     claimable: Option<Value>,
     // The units that the issue's labels name.
     units: BTreeSet<String>,
@@ -750,7 +786,7 @@ impl Work {
                     ActiveTurn {
                         seat,
                         legacy: e.msg.env.seat.clone(),
-                        state: name,
+                        state: name.into(),
                         reported: None,
                         refused: false,
                     },
