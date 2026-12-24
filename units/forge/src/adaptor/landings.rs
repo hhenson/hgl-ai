@@ -8,7 +8,7 @@ use super::{
     due::{Due, Job, Trouble},
     figures::Source,
     missed::Missed,
-    ready, risk, sync,
+    ready, receipts, risk, sync,
 };
 use crate::{
     MAX_JSON,
@@ -69,6 +69,10 @@ struct Landed {
     /// When the lander said so. None: the document is from before #3716.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at: Option<Time>,
+    /// What the comment says of an override, masked. None: it landed by no override, or
+    /// this is settled, and the forge has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    set_aside: Option<String>,
 }
 
 impl Landed {
@@ -107,7 +111,29 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         settled: false,
         left_open: false,
         at: Some(msg.env.time),
+        set_aside: (msg.body["mark"] == "override").then(|| set_aside(&msg.body["override"])),
     })
+}
+
+/// Who asked for an override, what did not hold and why it landed all the same, of a
+/// record that the schema accepts. The reason has no bound, so it is last: a cut takes
+/// none of the rest.
+fn set_aside(record: &Value) -> String {
+    let word = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_owned();
+    let unmet = record["unmet"].as_array().into_iter().flatten();
+    let unmet = unmet.map(|line| {
+        let [name, status, record] = ["name", "status", "record"].map(|key| word(line, key));
+        format!("- {name} ({status}): {record}")
+    });
+    let mut unmet = unmet.collect::<Vec<_>>().join("\n");
+    if unmet.is_empty() {
+        unmet = "(the record names nothing)".into();
+    }
+    receipts::block(&format!(
+        "Asked by: {}\n\nDid not hold:\n{unmet}\n\nReason:\n{}",
+        word(record, "by"),
+        word(record, "reason")
+    ))
 }
 
 /// The last settled landing of an issue.
@@ -371,6 +397,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
     }
     landed.settled = true;
+    landed.set_aside = None;
     // The document is written anew now, so keep the time that it had.
     landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
@@ -443,8 +470,8 @@ async fn close(
         return Err("the forge answered with another pull request".into());
     }
     let head = sha_at(&pull, "/head/sha").ok_or(PULL)?;
-    // One that the forge shows as merged has the commit already.
-    if !pull["merged"].as_bool().ok_or(PULL)? {
+    // One that the forge shows as merged has the commit already, but no mark of an override.
+    if !pull["merged"].as_bool().ok_or(PULL)? || landed.set_aside.is_some() {
         comment(repo, &api, writer, main, landed, head).await?;
     }
     if is_open(&pull).ok_or(PULL)? {
@@ -491,6 +518,9 @@ async fn comment(
     let mut text = format!("Landed on `{main}` as {merge}, from head {head}.");
     if live != head {
         text += &format!(" The branch has moved since: {live} has not landed.");
+    }
+    if let Some(set_aside) = &landed.set_aside {
+        text += &format!("\n\n**Landed by an override**, not by the landing rules.\n\n{set_aside}");
     }
     comment_once(repo, api, writer, landed.pr, &text, &landed.marker()).await
 }
