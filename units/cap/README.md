@@ -103,7 +103,8 @@ below `/dev/pts`, without listing it, and not `/dev/tty`. Landlock cannot limit 
 run's own terminal: **the run reaches every terminal of its account**, and can read what is
 typed there and write to it. So nobody should log in as the tester's account while such a
 step runs. Other accounts' terminals stay closed by their file mode. `source` and `fetch`
-refuse the flag. On macOS it changes no grant: the other profiles have terminals already.
+refuse the flag. On macOS it adds no terminal rights, since the other profiles have them
+already. Alone it selects the `seat` sandbox there too.
 
 On Linux a seat's explicit `--host-file` is the one host file granted, and the
 child gets `HGL_AI_HOST_FILE` naming it, so a command the seat runs reads the same

@@ -71,7 +71,8 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     sockets: Option<PathBuf>,
     /// Allow a sandboxed run on Linux pseudo-terminals. It then reaches every terminal of
-    /// its account. Refused for source and fetch. On macOS it changes nothing.
+    /// its account. Refused for source and fetch. On macOS it adds no terminal rights: the
+    /// other profiles have them. Alone it selects the seat sandbox, on both systems.
     #[arg(long)]
     terminal: bool,
     /// The command and its arguments.
