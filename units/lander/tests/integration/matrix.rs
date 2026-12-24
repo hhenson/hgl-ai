@@ -1,5 +1,6 @@
 //! The gate of the kit and of the contracts (hgl-ai#2695): each target on each
 //! platform, from real Git and the owner's rows, against played peers.
+use super::follow::{moved, recorded, told};
 use super::repository::{begin, set_up, with_text};
 use super::*;
 use std::collections::BTreeSet;
@@ -670,61 +671,105 @@ async fn a_read_asked_for_before_this_visit_was_seen_does_not_count() -> Result<
     Ok(())
 }
 
+fn who(name: &str, email: &str) -> CommitIdentity {
+    CommitIdentity {
+        name: name.into(),
+        email: email.into(),
+    }
+}
+
+/// The head of pull request 34 is this one, with its evidence, on this `main`.
+async fn on_main(rig: &mut Rig, main: &str, head: &str) -> Result<()> {
+    for (name, to) in [(MAIN, main), (SOURCE, head), ("refs/pull/34/head", head)] {
+        let args = ["update-ref", name, to];
+        rig.primary.run_checked(&args, None, None).await?;
+    }
+    let staged = rig.remote.stage(34, main, head, Time::UNIX_EPOCH).await?;
+    rig.staged = staged;
+    Ok(())
+}
+
 /// hgl-ai#4815: against the older `main`, the landing of `next` counts as the change's.
 #[tokio::test]
 async fn a_head_with_a_newer_main_than_the_one_read_waits_for_that_main() -> Result<()> {
+    let lander = || who("hgl-ai lander", "lander@hgl-ai.invalid");
+    let person = || who("owner", "owner@example.invalid");
+    for (by, squashed) in [(lander(), false), (person(), false), (person(), true)] {
+        let mut rig = rig(&["units/demo/src/a"]).await?;
+        let ws = rig.primary.clone();
+        let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
+        let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
+        let tree = ws.tree_of(&next).await?;
+        let parents = [old.as_str(), &next];
+        let parents = &parents[..if squashed { 1 } else { 2 }];
+        let main = ws.commit_tree(&tree, parents, "landing", &by, Time::UNIX_EPOCH);
+        let main = main.await?;
+        let tree = ws.merge_tree(&own, &main).await?.unwrap();
+        let writer = who("test", "test@example.invalid");
+        let parents = [own.as_str(), &main];
+        let head = ws.commit_tree(&tree, &parents, "merge main", &writer, Time::UNIX_EPOCH);
+        let head = head.await?;
+        // Its evidence is of the newer main, which the forge does not show at first.
+        on_main(&mut rig, &main, &head).await?;
+        let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+        moved(&fleet, &old).await?;
+        install_checks(&fleet)?;
+        told(&fleet, "pr-35", 35, &next, &main).await?;
+
+        let (lander, running) = begin(&fleet).await?;
+        let why = format!("holds {main}, which a merge left as main, and main was read at {old}");
+        until(&lander, &hub, |hub| {
+            landed(hub) || ended(hub) || says(hub, 1, &why)
+        })
+        .await;
+        assert!(!landed(&hub) && !ended(&hub));
+        let status = stated(&hub, STATUS).pop().unwrap();
+        assert_eq!(row(&status, 1).0, "missing");
+        assert!(asked(&fleet).is_empty());
+        // Nothing was merged with the older one.
+        let r = &fleet.rig;
+        let there = r.remote.ws.remote_ref(&r.remote.mirror, "refs/landing/34");
+        assert_eq!(there.await?.as_ref(), Some(&r.staged.merge));
+
+        moved(&fleet, &main).await?;
+        // The loops start again, and each begins with a look. The merge of 35 is recorded too.
+        let done = |hub: &MemoryHub| recorded(hub).contains(&34);
+        until(&lander, &hub, |hub| done(hub) || ended(hub)).await;
+        assert!(stated(&hub, REFUSED).is_empty());
+        let landings = stated(&hub, LANDED);
+        let of_34 = |m: &&Message| m.env.about.as_ref().unwrap().pr == Some(34);
+        let event = landings.iter().find(of_34).unwrap();
+        assert_eq!(event.body["units"][0]["unit"], "demo");
+        assert_eq!(event.body["merge"]["previous_main"], json!(main));
+        assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
+        for gate in fleet.gates.lock().unwrap().iter() {
+            assert_eq!(gate.body["base"], json!(main));
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// A merge by the lander's address that never was on `main`, as a staged one, is the
+/// change's own.
+#[tokio::test]
+async fn a_head_with_a_staged_merge_that_did_not_land_waits_for_no_main() -> Result<()> {
     let mut rig = rig(&["units/demo/src/a"]).await?;
     let ws = rig.primary.clone();
-    let (old, own) = (rig.staged.main.clone(), rig.staged.head.clone());
-    let who = |name: &str, email: &str| CommitIdentity {
-        name: name.into(),
-        email: email.into(),
-    };
-    let next = with_text(&ws, &old, "units/next/src/a", "3\n").await?;
-    let tree = ws.tree_of(&next).await?;
+    let staged = rig.staged.clone();
     let lander = who("hgl-ai lander", "lander@hgl-ai.invalid");
-    let parents = [old.as_str(), &next];
-    let main = ws.commit_tree(&tree, &parents, "landing", &lander, Time::UNIX_EPOCH);
-    let main = main.await?;
-    let tree = ws.merge_tree(&own, &main).await?.unwrap();
-    let writer = who("test", "test@example.invalid");
-    let parents = [own.as_str(), &main];
-    let head = ws.commit_tree(&tree, &parents, "merge main", &writer, Time::UNIX_EPOCH);
-    let head = head.await?;
-    let set = async |name: &str, to: &str| {
-        let args = ["update-ref", name, to];
-        ws.run_checked(&args, None, None).await
-    };
-    for (name, to) in [(MAIN, &main), (SOURCE, &head), ("refs/pull/34/head", &head)] {
-        set(name, to).await?;
-    }
-    // Its evidence is of the newer main, which the forge does not show at first.
-    let staged = rig.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
-    rig.staged = staged;
-    set(MAIN, &old).await?;
-
+    let parents = [staged.main.as_str(), &staged.head];
+    let merge = ws.commit_tree(&staged.tree, &parents, "staged", &lander, Time::UNIX_EPOCH);
+    let head = with_text(&ws, &merge.await?, "units/demo/src/b", "3\n").await?;
+    on_main(&mut rig, &staged.main, &head).await?;
     let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
     install_checks(&fleet)?;
     let (lander, running) = begin(&fleet).await?;
-    let why = format!("holds the landing {main}, and main was read at {old}");
     until(&lander, &hub, |hub| {
-        landed(hub) || ended(hub) || says(hub, 1, &why)
+        landed(hub) || ended(hub) || says(hub, 1, "which a merge left as main")
     })
     .await;
-    assert!(!landed(&hub) && !ended(&hub));
-    let status = stated(&hub, STATUS).pop().unwrap();
-    assert_eq!(row(&status, 1).0, "missing");
-    assert!(asked(&fleet).is_empty());
-
-    set(MAIN, &main).await?;
-    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
-    assert!(stated(&hub, REFUSED).is_empty());
-    let event = &stated(&hub, LANDED)[0];
-    assert_eq!(event.body["units"][0]["unit"], "demo");
-    assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
-    for gate in fleet.gates.lock().unwrap().iter() {
-        assert_eq!(gate.body["base"], json!(main));
-    }
+    assert!(landed(&hub));
     running.stop().await?;
     Ok(())
 }

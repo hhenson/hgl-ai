@@ -116,6 +116,8 @@ struct Lane {
     /// identity, and the last one that it has.
     owed: Option<(String, String)>,
     mirrored: Option<String>,
+    /// Each `main` that Forge has told of.
+    mains: Option<follow::Mains>,
     /// The last settings that could be read serve the repository.
     served: bool,
 }
@@ -136,6 +138,7 @@ impl Lane {
             untaken: BTreeSet::new(),
             owed: None,
             mirrored: None,
+            mains: None,
             served: false,
         }
     }
@@ -1376,6 +1379,10 @@ impl Lander {
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
+        // Last, so that it has what came while the rest was read.
+        let hub = self.hub.as_ref();
+        let read = follow::read_mains(hub, &lane.repo, &mut lane.mains, &self.mended);
+        Box::pin(read).await?;
         let said = asked.as_ref().map_err(String::as_str);
         let judged = self.judge(lane, s, ask, said, &view, task).await?;
         Ok((asked, view, judged))
@@ -1592,23 +1599,36 @@ impl Lander {
             j.standing.take::<()>(1, Err(e));
             return Ok(j);
         }
-        let staged = match remotes.stage(ask.pr, &main, &ask.head, self.now()).await {
+        let known = lane.mains.iter().flat_map(|mains| mains.known());
+        // Forge tells of this lander's last landing a little later.
+        let own = lane.owed.iter().map(|(merge, _)| merge);
+        let own = own.chain(&lane.mirrored).map(String::as_str);
+        let known: BTreeSet<_> = known.chain(own).collect();
+        let staged = async {
+            remotes.fetch_ends(ask.pr, &main, &ask.head).await?;
+            // Against an older `main` its own landings would count as the change's (#4815).
+            if let Some(newer) = remotes.newer_main(&main, &ask.head, &known).await? {
+                let why = format!(
+                    "the head holds {newer}, which a merge left as main, and main was read at \
+                     {main}, which lacks it: main is read again"
+                );
+                return Err(on(1, why));
+            }
+            let staged = remotes.stage_fetched(ask.pr, &main, &ask.head, self.now());
+            staged.await
+        };
+        let staged = match staged.await {
             Ok(staged) => staged,
             Err(e) if e.is::<Unmet>() => {
-                j.standing.take::<()>(6, Err(e));
+                let item = match e.downcast_ref::<Unmet>() {
+                    Some(unmet) if unmet.is_on(1) => 1,
+                    _ => 6,
+                };
+                j.standing.take::<()>(item, Err(e));
                 return Ok(j);
             }
             Err(e) => return Err(e),
         };
-        // Against an older `main` its own landings would count as the change's (#4815).
-        if let Some(landing) = remotes.unread_landing(&main, &ask.head).await? {
-            let why = format!(
-                "the head holds the landing {landing}, and main was read at {main}, which lacks \
-                 it: main is read again"
-            );
-            j.standing.take::<()>(1, Err(on(1, why)));
-            return Ok(j);
-        }
         // The push brings these commits to `main`, and the forge acts on their
         // closing keywords then.
         let commits = ws.commit_messages(&main, &ask.head).await?;

@@ -467,6 +467,75 @@ pub(crate) async fn look(
     Ok(more)
 }
 
+/// Each `main` that Forge has told of in a merge, whoever made that: the last recorded ones,
+/// and those of the events since. A merge that the forge does not show on `main` is among
+/// them, unlike in the record.
+pub(crate) struct Mains {
+    /// When the hub made the EVT of `through`.
+    made: Time,
+    through: u64,
+    recorded: Vec<String>,
+    /// Each with the ID of its event.
+    told: Vec<(String, String)>,
+    skips: Skips,
+}
+
+impl Mains {
+    /// Without those of events that the operator set aside.
+    pub(crate) fn known(&self) -> impl Iterator<Item = &str> {
+        let told = self.told.iter().filter(|(id, _)| !self.skips.has(id));
+        let told = told.map(|(_, main)| main.as_str());
+        self.recorded.iter().map(String::as_str).chain(told)
+    }
+}
+
+/// Read into `mains` what Forge has told of since the last call. It records nothing.
+pub(crate) async fn read_mains(
+    hub: &dyn Hub,
+    repo: &str,
+    mains: &mut Option<Mains>,
+    mended: &Mended,
+) -> Result<()> {
+    let evt = hub.stream_state("evt.>").await?;
+    let (skips, _) = read_skips(hub, repo, mended).await?;
+    let mut now = match mains.take().filter(|mains| mains.made == evt.created) {
+        Some(known) => Mains { skips, ..known },
+        None => {
+            let doc = hub.doc_get(&By::Owner.key(repo)?).await?;
+            // One that cannot be read is made anew by [look].
+            let saved = doc.and_then(|doc| serde_json::from_value(doc.value).ok());
+            let mut cursor: Cursor = saved.unwrap_or_else(|| Cursor::start(evt.created));
+            cursor.in_evt(evt.created);
+            Mains {
+                made: evt.created,
+                through: cursor.through,
+                recorded: cursor.mains,
+                told: Vec::new(),
+                skips,
+            }
+        }
+    };
+    let pulls = [PULLS.to_owned()];
+    let tail = Place::new(hub::EVENTS, evt.last);
+    let mut at = Place::new(hub::EVENTS, now.through);
+    loop {
+        let step = hub.event_next(&pulls, &at, &tail).await?;
+        let Some(place) = step.place().cloned() else {
+            break;
+        };
+        if let EventStep::Event(m) = step
+            && is_merge(&m, repo)
+            && let Some(main) = m.body["merge"]["resulting_main"].as_str()
+        {
+            now.told.push((m.env.id.clone(), main.into()));
+        }
+        at = place;
+    }
+    now.through = now.through.max(at.seq);
+    *mains = Some(now);
+    Ok(())
+}
+
 /// Forge tells only of merges into `main` this way.
 fn is_merge(m: &Message, repo: &str) -> bool {
     let of = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
