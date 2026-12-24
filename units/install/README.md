@@ -314,6 +314,7 @@ doctor on the hub's host can ask, since the operator's key is there alone.
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
 | console | It has a login of its own and a command of its own, see "The owner's page". | |
+| release | The same, see "The release". Stage refuses it, and deploy does not roll it. | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -495,11 +496,105 @@ proxy are yours to check before the command, which cannot see them (#4030):
   console, and nobody has to sign in again. After a failure run it again too.
 - For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
   the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
-- `install login` and `install root` refuse the console's login for an agent.
+- `install login` and `install root` refuse the login of the console, and of the release, for
+  an agent.
 
 **Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
 `tailscale funnel`. `install stage` still takes the console, under the hub's login and
 without `sign_in`, for a page that is only read.
+
+**The release.** The unit release publishes to GitHub (design on #4341, section 4). What it
+publishes with is in **a login of its own**, as for the console, and no login with agents may
+run anything as it. `install release FILE`, run as root on the hub's host, puts it there:
+
+```toml
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-release"            # the default: the unit's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # these five have the defaults of `install console`
+step_wait = "10m"
+restart_wait = "10s"
+reload_seconds = 30
+reload_check_ms = 100
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-release"
+sha256 = "..."
+manifest = "/reviewed/release/unit.toml"
+
+[list]                              # the reviewed release list
+path = "/reviewed/release/release.toml"
+sha256 = "..."
+
+[github]
+app_id = 123456                     # of the release App
+key_file = "github-app.pem"         # the default, in the home of the unit's login
+
+[forge]
+api_base = "https://forge.example/api/v1"
+owner = "OWNER"                     # the owner's user, whose repositories the list names
+user = "v3-release"                 # the default
+main = "main"                       # the default
+token_file = "forge.token"          # the default, there too; this command makes it
+service = "forgejo.service"         # the default
+# database: only where the forge's settings do not say it
+
+[limits]                            # as for `install landing`, with the same defaults
+[settings]                          # further ones of the unit; default none
+```
+
+The owner's steps before the first run, as root. `$dir` is the login's home, such as
+`hgl-v3-release` in `/var/lib`, and only root may write its parents:
+
+```sh
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-release
+own="-o hgl-v3-release -g hgl-v3-release"
+install -d -m 0700 $own "$dir"
+install -m 0600 $own APP_KEY.pem "$dir/github-app.pem"
+hgl-ai-install install release FILE
+```
+
+On GitHub the App needs contents, workflows, pull requests, actions and issues (write) and
+checks (read), on the listed repositories and the tap, and a place in the bypass list of each
+`main` rule. **The command does not ask GitHub, so it checks none of this**, and not that the
+key is this App's: the unit's own proof is #4349.
+
+- **It checks first**, as `install console` does: the login, its home, sudo, the App's key (a
+  0600 file of the login's own in PEM form; no message shows what it holds) and the hub. Then
+  it makes a temporary administrator on the forge, as `install landing` does, and checks there.
+  A refusal has changed nothing, and the last line says that the administrator is gone.
+- **Program and list must come from the same commit.** The unit has the list built in, and
+  nothing compares the two yet (#4438): with another file the rights on the forge would not be
+  those that the unit works by.
+- **The rights come from the release list.** Each `[[release]]` repository: the user may write,
+  and its release tags are protected. Each `[[sync]]` row with `from = "github"`, the tap: it
+  may push `main`. Each other `[[sync]]` row: it may read. A repository that left the list is
+  only read after the next run.
+- **Release tags:** on the forge only `user` and `owner` may make, move or delete a tag that
+  begins with a digit, with `v` and a digit, or with the list's own prefix and a digit. The
+  forge takes a tag if **one** matching rule allows it. So the command refuses another tag rule
+  that names someone else, unless its pattern begins with a letter that no release tag has. A
+  tag that v2 or a person pushes there must come from `owner` from then on.
+- **No other `main`:** the `main` of every repository where the user may write must be protected
+  with a push and a merge whitelist, and only the tap's names it. After the right to write the
+  command asks the forge, as this user, whether it could move `main`. If so it takes the right
+  away and stops.
+- **The keys.** The hub's key is made in the unit's login. The hub knows no release until root
+  keeps the public half, in `/etc/hgl-v3/release-key.toml`, and takes it by a reload. The
+  forge's token goes there through a pipe. One that lacks a right is made anew: remove the
+  earlier one on the forge.
+- **What the unit reads:** `[release]` in `host.toml` of its login, named by
+  `HGL_AI_HOST_FILE`: `hub` (`url`, `credential`), `list` (the installed copy of the reviewed
+  list), `github` (`app_id`, `key_file`), `forge` (`api_base`, `owner`, `user`, `main`,
+  `token_file`), and the owner's `settings` beside them.
+- **The service** is the host's own, `hgl-v3-release.service`. The program must serve: the
+  command ends once it reports its health. Doctor has the rows `release service` and
+  `release login`.
+- **Again** for a new program, list or setting, with the whole file, and after a failure. A new
+  version of the unit is always this step of the owner's: a roll by deploy could reach the key.
+- **To take it away:** `systemctl disable --now hgl-v3-release`, then delete the user
+  `v3-release` on the forge, and the App's key. The tag rules may stay.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
