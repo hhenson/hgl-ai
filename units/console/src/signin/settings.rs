@@ -5,11 +5,12 @@
 use std::{collections::BTreeMap, ops::RangeInclusive, path::PathBuf};
 
 use chrono::Duration;
+use hgl_ai_kit::redact::single_line;
 use serde::{Deserialize, de::DeserializeOwned};
 use toml::{Table, Value};
 use url::{Host, Url};
 
-use crate::{redact::single_line, settings::unknown};
+use crate::settings::unknown;
 
 /// The values in force.
 #[derive(Clone, Debug, Default, PartialEq)]

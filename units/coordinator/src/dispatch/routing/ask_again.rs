@@ -116,7 +116,7 @@ impl Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Whether the operator's step asks for a review that no request stands for
     /// yet, since a question to the owner held it back. Such a step that was cut
     /// is the same one again.
@@ -160,7 +160,7 @@ impl Dispatch {
         let tail = hub.events_tail().await?.seq;
         Box::pin(self.route(hub, &task, tail)).await?;
         let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+        let (mut j, rev) = Journal::load(hub, &self.reading, &task, None, reads).await?;
         match j.row.routing.review_by(&request) {
             Some(true) => return Ok(Ok(set_aside)),
             Some(false) => {
@@ -258,7 +258,7 @@ impl Dispatch {
         let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
         notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
-        let waits = crate::question::aside(&row.asks_owner(hub).await?);
+        let waits = crate::question::aside(&row.asks_owner(hub, &self.reading).await?);
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().chain(waits).collect(),

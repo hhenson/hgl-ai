@@ -36,13 +36,14 @@ pub(super) fn owner_doc(host: &str) -> String {
 /// Take the owner document. Its epoch, with the revision, is this start's marker on a
 /// remote, where the highest one owns it. So the epoch follows the clock but never goes
 /// back: a start after the clock was set back still comes after its predecessor. The
-/// revision alone would not do, as a rebuilt hub counts from the start again.
-pub(super) async fn claim(h: &dyn Hub, name: &str) -> Result<(i64, u64)> {
+/// revision alone would not do, as a rebuilt hub counts from the start again. Such a hub
+/// has no document either: `known` is then the last epoch that the remote knows.
+pub(super) async fn claim(h: &dyn Hub, name: &str, known: Option<i64>) -> Result<(i64, u64)> {
     loop {
         let old = h.doc_get(name).await?;
         let now = h.clock().now();
         let mut epoch = now.timestamp_nanos_opt().context("invalid builder start")?;
-        if let Some(last) = old.as_ref().and_then(|d| last_epoch(&d.value)) {
+        if let Some(last) = old.as_ref().map_or(known, |d| last_epoch(&d.value)) {
             epoch = epoch.max(last.checked_add(1).context("invalid owner epoch")?);
         }
         let v = json!({"started":utc_stamp(now),"epoch":epoch});
@@ -402,6 +403,18 @@ impl Worker {
         }
     }
 
+    /// The epoch of the last owner by the remote's own marker. One that no epoch can follow
+    /// is left out: the remote then refuses this start.
+    async fn remote_epoch(&self) -> Result<Option<i64>> {
+        let lane = self.lane.clone();
+        let last = tokio::task::spawn_blocking(move || lane.exec.last_owner())
+            .await?
+            .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))?;
+        Ok(last
+            .and_then(|locks| i64::try_from(locks).ok())
+            .filter(|epoch| *epoch < i64::MAX))
+    }
+
     pub async fn shutdown_remote(&self) {
         self.lane.disconnect().await;
     }
@@ -409,7 +422,11 @@ impl Worker {
         self.check_identity(h.as_ref())?;
         *self.own.lock().unwrap() = Some(h.clone());
         let owner = owner_doc(&self.lane.cfg.host);
-        let (epoch, generation) = claim(h.as_ref(), &owner).await?;
+        let known = match h.doc_get(&owner).await? {
+            Some(_) => None,
+            None => self.remote_epoch().await?,
+        };
+        let (epoch, generation) = claim(h.as_ref(), &owner, known).await?;
         self.generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.restore_waits(h.as_ref()).await?;
@@ -519,6 +536,10 @@ mod tests {
 
     const OWNER: &str = "doc.builder.owner.host-a";
 
+    async fn claim(h: &dyn Hub, name: &str) -> Result<(i64, u64)> {
+        super::claim(h, name, None).await
+    }
+
     #[tokio::test]
     async fn a_start_after_the_clock_went_back_has_the_higher_epoch() {
         let (memory, clock) = MemoryHub::scripted();
@@ -532,6 +553,13 @@ mod tests {
         clock.advance(chrono::Duration::hours(3));
         let (third, _) = claim(&h, OWNER).await.unwrap();
         assert_eq!(Some(third), clock.now().timestamp_nanos_opt());
+
+        // The hub was rebuilt while the clock was behind the remote's last marker.
+        let doc = h.doc_get(OWNER).await.unwrap().unwrap();
+        h.doc_delete(OWNER, doc.revision).await.unwrap();
+        let ahead = third + 7_200_000_000_000;
+        let (rebuilt, _) = super::claim(&h, OWNER, Some(ahead)).await.unwrap();
+        assert_eq!(rebuilt, ahead + 1);
 
         // A document without the field: its marker was in the second that it names.
         let started = utc_stamp(clock.now());

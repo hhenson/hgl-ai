@@ -260,7 +260,7 @@ struck in it as in any thread.
 - **`--left-out`** says that pasted text is missing. The words have "pasted text, left out" in
   its place; where they have it nowhere, it is put at their end. With no words at all it stands
   alone.
-- **Secrets** are masked as the roles unit masks them (`src/redact.rs`), by the command before it
+- **Secrets** are masked by the kit's rule (`kit/src/redact.rs`), by the command before it
   writes or sends anything, and by the unit again.
 - **Only the operator:** the unit refuses `record` from a face, and the command refuses a seat's
   turn.
@@ -483,7 +483,7 @@ Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
 | `fold_batch` of `crates/console/src/service.rs` | `src/service.rs` | The kit's service loop |
 | `thread list` and `show` of `crates/hgl-ai/src/cmd/owner.rs` | `src/command.rs` | Times are UTC |
 
-From units: `redact.rs` and its cases from roles, `schema.rs`, `build.rs` and the shape of
+From units: `schema.rs`, `build.rs` and the shape of
 `settings.rs` from the notifier, `way.rs` from usage.
 
 ## Left of hgl-ai#2397

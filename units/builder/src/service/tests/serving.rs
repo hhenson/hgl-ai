@@ -710,11 +710,10 @@ async fn a_retry_counts_only_the_reports_that_it_wrote() {
     // version to compare, or with another one, there is no report. Apple's `stat` has `-f`.
     assert_eq!(old.len(), new.len());
     let in_place = format!(
-        "version() {{ stat -c %i:%s:%y report.xml 2>/dev/null || stat -f %i:%z:%m report.xml; }}\n\
+        "version() {{ stat -c %i:%s:%y report.xml 2>/dev/null || stat -f %i:%z:%Fm report.xml; }}\n\
          v=$(version) && [ -n \"$v\" ] || {{ rm report.xml; exit 1; }}\n\
-         touch -r report.xml stamp\n\
-         printf '%s' '{new}' > report.xml; touch -r stamp report.xml\n\
-         [ \"$v\" = \"$(version)\" ] || rm report.xml\nexit 1"
+         touch -r report.xml stamp && printf '%s' '{new}' > report.xml &&\n\
+         touch -r stamp report.xml && [ \"$v\" = \"$(version)\" ] || rm report.xml\nexit 1"
     );
     // What the retry does, and what the build then reports.
     for (retry, status, passed, failing) in [

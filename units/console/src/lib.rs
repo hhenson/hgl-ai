@@ -5,7 +5,6 @@
 pub mod answer;
 pub mod feed;
 pub mod find;
-pub mod redact;
 pub mod schema;
 pub mod service;
 pub mod settings;

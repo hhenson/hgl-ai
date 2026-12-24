@@ -15,7 +15,7 @@ async fn coding() -> (Player, UnitToml, Ctx) {
 }
 
 /// The worker's Ready, stored on the hub and folded.
-async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
+pub(super) async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
     let mut m = ready(0, HEAD, None);
     m.env.id = id.into();
     inject(p, &mut m);
@@ -24,7 +24,7 @@ async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
 }
 
 /// The adaptor's refusal of it.
-fn refused(p: &Player, ready: &Message, to: &str) -> Message {
+pub(super) fn refused(p: &Player, ready: &Message, to: &str) -> Message {
     let name = match to {
         "worker" => "outside-to-the-worker",
         _ => "unbound-to-the-operator",
