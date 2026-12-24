@@ -102,7 +102,6 @@ impl Cut {
 
     /// Another writer changes `name` just before its update number `skip`,
     /// which then finds a newer revision.
-    #[cfg(feature = "integration")]
     pub fn compete(
         &self,
         name: &str,
@@ -112,7 +111,6 @@ impl Cut {
         *self.competing.lock().unwrap() = Some((name.into(), skip, Box::new(change)));
     }
 
-    #[cfg(feature = "integration")]
     pub fn competed(&self) -> bool {
         self.competing.lock().unwrap().is_none()
     }

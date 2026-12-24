@@ -22,6 +22,8 @@ const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 /// What a row keeps in a result that is too large: the outcome, and the word
 /// of the build's plan, which readers compare with it.
 const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
+/// What a row keeps beside it while there is room: a restart reserves by these.
+const MEASURED: [&str; 3] = ["jobs", "peak_bytes", "reserved_bytes"];
 
 /// Whether the run fits a message, if need be with only the kept part of its
 /// rows: every suite's identity and outcome, even for verbose recipes.
@@ -29,12 +31,17 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
         return Ok(true);
     }
-    for row in run["steps"].as_array_mut().into_iter().flatten() {
-        if let Some(row) = row.as_object_mut() {
-            row.retain(|k, _| KEPT.contains(&k.as_str()));
+    for more in [&MEASURED[..], &[]] {
+        for row in run["steps"].as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.retain(|k, _| KEPT.contains(&k.as_str()) || more.contains(&k.as_str()));
+            }
+        }
+        if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
+            return Ok(true);
         }
     }
-    Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
+    Ok(false)
 }
 
 /// Halve what the failed tests show of their output, but for the first line of each. False
@@ -411,7 +418,6 @@ mod publish;
 mod recovery_tests;
 mod request;
 mod standby;
-use closing::closed;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
@@ -1191,7 +1197,8 @@ impl Worker {
         }
         Ok(d)
     }
-    async fn fresh(&self, h: Bus, m: &Message, old: &Value) -> Result<Value> {
+    /// `gone`: this tester acts for the one of `old`.
+    async fn fresh(&self, h: Bus, m: &Message, old: &Value, gone: bool) -> Result<Value> {
         ensure!(
             judged(old) && old["kind"] == "release",
             "no verdict to replace{}",
@@ -1249,12 +1256,21 @@ impl Worker {
                         .await
                     }
                 };
+                // What won can be the tester of `old`, back again.
+                let still = match gone && leader.value["replaced"].is_null() {
+                    true => {
+                        let look = || self.acts_for(h.as_ref(), old, "fresh");
+                        retry_unreachable(h.as_ref(), &id, look).await
+                    }
+                    false => Ok(gone),
+                };
                 reserved = self.intake.lock().await;
                 reserved.remove(&id);
                 // A flag written in between is no reason to refuse.
                 if leader.value["replaced"].is_null() && !matches!(e, HubError::Conflict { .. }) {
                     return Err(e.into());
                 }
+                still?;
             }
         }
         ensure!(
@@ -1274,10 +1290,14 @@ impl Worker {
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
         let way = ov.way.as_str();
-        let (d, gone) = retry_unreachable(h.as_ref(), id, || async {
+        let (d, done, gone) = retry_unreachable(h.as_ref(), id, || async {
             let d = self.named(h.as_ref(), id, way).await?;
+            // Its own tester can be back since, and the kit may have no record of it.
+            if gone::committed(h.as_ref(), &d.value, &m.env.id, way).await? {
+                return Ok((d, true, false));
+            }
             let gone = self.acts_for(h.as_ref(), &d.value, way).await?;
-            Ok((d, gone))
+            Ok((d, false, gone))
         })
         .await?;
         let before = retry_unreachable(h.as_ref(), id, || {
@@ -1291,8 +1311,8 @@ impl Worker {
         match way {
             "end" => {
                 let ended = retry_unreachable(h.as_ref(), id, || async {
-                    match gone {
-                        true => self.end_of_gone(h.as_ref(), id).await,
+                    match gone || done {
+                        true => self.end_of_gone(h.as_ref(), id, &m.env.id).await,
                         false => self.end(h.as_ref(), id).await,
                     }
                 })
@@ -1313,7 +1333,7 @@ impl Worker {
                     "tester {} does not run these artifacts: name one that does with --host",
                     self.lane.cfg.host
                 );
-                change.after = Some(self.fresh(h, m, &d.value).await?);
+                change.after = Some(self.fresh(h, m, &d.value, gone).await?);
                 change.set_aside.push("reuse".into());
             }
             _ => bail!("unknown override"),
@@ -1401,6 +1421,11 @@ impl Worker {
                     {
                         self.complete(h, id).await?;
                     }
+                }
+                // Before the output goes: once the task is open again, this alone tells a
+                // run of its former life from one that has no output yet.
+                for id in &ids {
+                    publish::mark(h, id, "closed").await?;
                 }
                 if !ids.is_empty() {
                     ensure!(!self.lane.launcher.fenced(), RECOVERY);
@@ -1591,6 +1616,32 @@ mod tests {
             run["steps"][3999],
             json!({"name":"suite-3999","status":"skipped","selection":"unrelated"})
         );
+    }
+
+    /// hgl-ai#4461: a restart reads them, and reserves by them.
+    #[test]
+    fn a_run_that_is_too_large_keeps_what_its_steps_were_measured_to_use() {
+        let of = |rows: usize| {
+            let row = |i| {
+                json!({"name":format!("suite-{i}"),"status":"pass","jobs":4,
+                    "peak_bytes":3u64 << 30,"reserved_bytes":4u64 << 30,"reason":"x".repeat(300)})
+            };
+            let mut run = json!({"id":"r01","repo":"demo","unit":"demo","purpose":"gate",
+                "platform":"linux","arch":"x86_64","status":"pass",
+                "steps":(0..rows).map(row).collect::<Vec<_>>()});
+            assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+            fit_result(&mut run).unwrap();
+            assert_eq!(run["steps"].as_array().unwrap().len(), rows);
+            run
+        };
+        let run = of(4000);
+        let row = json!({"name":"suite-7","status":"pass","jobs":4,
+            "peak_bytes":3u64 << 30,"reserved_bytes":4u64 << 30});
+        assert_eq!(run["steps"][7], row);
+        // The outcomes come first where not even these fit.
+        let many = of(RUN_LIMIT / 70);
+        assert_eq!(many["steps"][7], json!({"name":"suite-7","status":"pass"}));
+        assert_eq!(many["status"], "pass");
     }
 
     #[test]
