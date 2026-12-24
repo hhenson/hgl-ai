@@ -17,7 +17,14 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{redact::redact, revoked::Revoked, run::Change, sources::Landing, waits};
+use crate::{
+    cut::headline,
+    redact::redact,
+    revoked::Revoked,
+    run::Change,
+    sources::{Landing, wrong},
+    waits,
+};
 
 mod request;
 
@@ -206,9 +213,13 @@ impl Row {
     }
 }
 
-fn asked_key(repo: &str, issue: u64) -> Result<String> {
+fn asked_prefix(repo: &str) -> Result<String> {
     let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-    Ok(format!("{ASKED}{repo}.{issue}"))
+    Ok(format!("{ASKED}{repo}."))
+}
+
+fn asked_key(repo: &str, issue: u64) -> Result<String> {
+    Ok(format!("{}{issue}", asked_prefix(repo)?))
 }
 
 fn prefix(repo: &str) -> Result<String> {
@@ -232,7 +243,8 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<Option<(Row, Revision)>> {
     let Some(doc) = hub.doc_get(key).await? else {
         return Ok(None);
     };
-    let row = serde_json::from_value(doc.value).with_context(|| format!("{key} is no row"))?;
+    let row = serde_json::from_value(doc.value)
+        .map_err(|_| wrong(format!("{key}, what is known of a landing, cannot be read")))?;
     Ok(Some((row, doc.revision)))
 }
 
@@ -579,6 +591,109 @@ pub async fn closed(
         Some(l) if l.ours => Closed::No,
         Some(_) => Closed::Unknown,
     })
+}
+
+/// Mend the rows that cannot be read, before a new run. What can be read of one is kept: above
+/// all the issue that asks for its review, since a landing has no second one. A landing
+/// without its receipts counts as one without a review, so nothing passes by this: it is asked
+/// for again. `line`: the landings of `main`.
+pub async fn clear(hub: &dyn Hub, repo: &str, line: &[Landing]) -> Result<()> {
+    let prefix = prefix(repo)?;
+    for key in hub.doc_keys(&prefix).await? {
+        let Some(doc) = hub.doc_get(&key).await? else {
+            continue;
+        };
+        if serde_json::from_value::<Row>(doc.value.clone()).is_ok() {
+            continue;
+        }
+        let mut row = Row::rest(&doc.value);
+        let of = landing_of(line, &key[prefix.len()..]);
+        row.asked = issue_of(hub, repo, &key, &doc.value["asked"], (&row, of)).await?;
+        if row.asked.is_some() {
+            row.filing = None;
+        }
+        match row == Row::default() {
+            true => {
+                tracing::warn!(%key, "it cannot be read, and is taken away");
+                hub.doc_delete(&key, doc.revision).await?;
+            }
+            false => {
+                tracing::warn!(%key, "it cannot be read, and what can be is kept");
+                hub.doc_update(&key, json!(row), doc.revision).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The landing whose row has this name: its pull request, or else its commit.
+fn landing_of<'a>(line: &'a [Landing], row: &str) -> Option<&'a Landing> {
+    let pr = row.parse::<u64>().ok();
+    line.iter().rfind(|landing| match pr {
+        Some(_) => headline(&landing.subject).1 == pr,
+        None => landing.commit == row,
+    })
+}
+
+impl Row {
+    /// What can be read of a row that as a whole cannot, but for its issue. No receipt is kept,
+    /// nor the request that waits for one: while the row could not be read none was added, so a
+    /// later one with findings can be missing, and an older clean one would pass the landing.
+    fn rest(raw: &Value) -> Self {
+        fn part<T: serde::de::DeserializeOwned>(raw: &Value) -> Option<T> {
+            serde_json::from_value(raw.clone()).ok()
+        }
+        Self {
+            landed: part(&raw["landed"]),
+            filing: part(&raw["filing"]),
+            closing: part(&raw["closing"]),
+            ..Self::default()
+        }
+    }
+}
+
+/// The issue that asks for the review of a landing whose row cannot be read, by the document
+/// that sends the issue's events to the row. What is left in the row, `raw`, only says which of
+/// several, and its commit and head: a receipt for any other task must not pass the landing.
+/// `None`: it is not known for sure, and another is filed. Those documents then are as the row.
+async fn issue_of(
+    hub: &dyn Hub,
+    repo: &str,
+    key: &str,
+    raw: &Value,
+    (row, of): (&Row, Option<&Landing>),
+) -> Result<Option<Asked>> {
+    let mut own = Vec::new();
+    let prefix = asked_prefix(repo)?;
+    for name in hub.doc_keys(&prefix).await? {
+        if let Ok(issue) = name[prefix.len()..].parse::<u64>()
+            && let Some(doc) = hub.doc_get(&name).await?
+            && doc.value["row"] == key
+        {
+            own.push((issue, name, doc.revision));
+        }
+    }
+    let said = serde_json::from_value::<Asked>(raw.clone()).ok();
+    let said = said.filter(|said| own.iter().any(|(issue, ..)| *issue == said.issue));
+    let asked = said.or_else(|| {
+        let [(issue, ..)] = own[..] else { return None };
+        let landed = row.landed.as_ref();
+        let filing = row.filing.as_ref().map(|filing| &filing.commit);
+        let commit = landed.map(|landed| &landed.commit).or(filing);
+        let commit = commit.or(of.map(|landing| &landing.commit))?;
+        let second = of.filter(|landing| landing.commit == *commit);
+        let second = second.and_then(|landing| landing.second.as_ref());
+        Some(Asked {
+            commit: commit.clone(),
+            issue,
+            head: landed.map(|landed| &landed.head).or(second).cloned(),
+        })
+    });
+    let kept = asked.as_ref().map(|asked| asked.issue);
+    for (_, name, revision) in own.iter().filter(|(issue, ..)| Some(*issue) != kept) {
+        hub.doc_delete(name, *revision).await?;
+    }
+    Ok(asked)
 }
 
 /// Take away the rows that no later release needs: of the landings that are `out`, and of
