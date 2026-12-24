@@ -532,8 +532,14 @@ pub async fn launch(
     let bridge = control.bridge.clone();
     if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
-        if !j.control() {
-            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, j.repo());
+        // Where the run may propose an issue: a control seat only for a layer.
+        let repo = if j.control() {
+            j.layer.get().map(|place| place.repo.as_str())
+        } else {
+            Some(j.repo())
+        };
+        if let Some(repo) = repo {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, repo);
         }
     }
     idle.give(&mut cmd)?;

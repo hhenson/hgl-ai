@@ -26,6 +26,12 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
+The `base` of a build's merge can be a commit that no branch holds, such as a staged
+merge that the lander keeps under a ref of its own (#4867). It counts if the forge hands
+it over by its id to an empty repository. One that only the clone has is refused as
+`not-clean`. `head` still needs its branch, and a replay a base on `main`. A checkout
+that stopped before its record was written also passes at a commit that the forge serves.
+
 Git keeps one stash for all worktrees of a clone, so one task could take the
 entry of another. Before a user has a tree, `make` and `copy` see to it that
 the shared clone has a `reference-transaction` hook that refuses every stash
@@ -78,15 +84,13 @@ commit keeps it until its reflog is cleared. The files are judged by the status 
 the tree itself, so an ignored one that is no build output keeps it. A
 repository of a submodule that Git cannot read does too.
 
-`--salvage` and the removal of a legacy tree save nothing of a submodule: they
-refuse such work as `not-clean`. A legacy tree with submodules must also have
-each at its commit and no ignored file but build output. Push or drop the work
-first, or clean the tree, and ask again.
+A patch holds nothing of a submodule. For such work `--salvage` and the removal
+of a legacy tree keep the place whole ([ways out](#ways-out)).
 
 `free` keeps a clean task, test or debug tree's verified head in
 `pushed-head.json` beside `user.json`. A gate merge or replay qualifies
-when both recorded parents are pushed. An unchanged clean head needs no
-forge lookup unless the local branch points elsewhere. Edits or a failed
+when its recorded head is pushed and its base is pushed or served by its id.
+An unchanged clean head needs no forge lookup unless the local branch points elsewhere. Edits or a failed
 proof clear the record and still free the tree. `make` and `copy` at a named
 commit keep that proved head too, so a tree whose pull request closes and
 loses its branch during a review, test or debug turn can still go. The
@@ -97,10 +101,12 @@ follows a rebased branch. A build still needs its commit on the forge.
 in each worker tree as `not-on-forge`. It accepts the exact head kept by
 `free` even after branch deletion. It still checks for edits and verifies
 any separate local branch tip against the forge. A failed forge lookup
-returns `not-clean` so the caller can retry. For an override,
+returns `not-clean` so the caller can retry, also one for a commit by its id:
+only the forge's refusal of that id counts as work not on the forge. For an override,
 `remove KEY --salvage` saves work missing from the forge now, outside the
 place, even for a kept head. The result's `salvage` is null,
-a patch path, or a JSON file mapping each affected key to its patch.
+a patch path, a JSON file mapping each affected key to its patch, or the
+directory of a place that was kept whole ([ways out](#ways-out)).
 A Git bundle beside a patch holds unpublished commits. A patch names a
 separate staged patch if the index has different edits. Gate copies are
 disposable. Renaming the whole place commits removal. A retry finishes
@@ -111,7 +117,8 @@ Files directly in the place, or directly in a task, test or debug tree beside
 the task's work landed, that is, `main` on the forge has both the commit that
 the task's tree stands at and its local branch as merged commits. Without an answer from the forge they are copied. The result's `kept`
 has the directory `dir`, the copied `files`, and those `left`: a file over
-10 MiB or past 50 MiB for the place, a link, or one that cannot be read. `kept`
+10 MiB or past 50 MiB for the place, a link, or one that cannot be read. Names of
+more than 4 MiB stop the removal, and `--salvage` keeps the place whole. `kept`
 is absent if there was no such file or the work landed. Everything else outside
 Git is lost with the place: files that are `left`, `tmp`, `build`, other
 directories and the gate tree. The removal of a legacy tree copies none.
@@ -133,6 +140,61 @@ each patch of an index, its bundle and its staged patch, or a branch tip that th
 forge lacks, also one that a later rebase replaced. Push that work,
 move the salvage files away and run it again. An earlier tip that the clone no
 longer has is passed over.
+
+## Ways out
+
+Tree is a command, so the operator reaches a way through the service that runs it
+on the host (hgl-ai#4780). An error that asking again may not end names the way.
+
+| Way | Command |
+| --- | --- |
+| `remove KEY --salvage` | `hgl-ai bridge override tree remove KEY --reason TEXT`, `hgl-ai build override tree-remove KEY --reason TEXT` |
+| `set-branch KEY BRANCH` | `hgl-ai bridge override tree set-branch KEY BRANCH --reason TEXT` |
+| a later `life` | close the issue and open it again |
+| `reopen KEY --reason TEXT` | on the host |
+
+`remove KEY --salvage` refuses a place with a user (`in-use`), one whose user's
+record cannot be read (`user-unknown`), one that is gone, and one whose
+repository's forge does not answer. Where the work fits in no patch, or tree cannot
+judge the place, the whole place moves to `salvage/kept-<place>-*`: work in a
+submodule, a submodule whose own forge does not answer, an ignored file, a merge or
+rebase that has not ended, a damaged checkout, a file that tree did not make, a
+main tree with changes, or a record that cannot be read. `kept-<place>-*.json`
+beside it says why. Each checkout stays a worktree of the shared clone, detached
+from its branch, so Git reads it, its index and its submodules there, and the task
+can have the branch again. A patch that was written before the salvage stopped holds
+part of the same work: `files` in that JSON file lists it, and `reopen` waits for it
+too. Delete all of them once the work is dealt with.
+
+Build output and the gate tree go. What cannot be deleted of them, or of a place
+whose work is saved, moves to `.left-<place>-*` beside the places, and the receipt
+counts only what is free. A place whose own files stay names it as `left`.
+
+A retired place is deleted only by the whole journal of its own removal, which says
+that the work is saved or on the forge, and while each patch and bundle that it
+names is there. Without that its contents are kept, also
+where an earlier version began the removal. Work that was saved before stays the
+receipt's `salvage`, as a new index where a file of it is lost, and `rest` names the directory with the other
+contents. `reopen` waits for both. A removal
+that has begun goes on without the forge. A submodule that is kept no longer names
+its checkout: `core.worktree` and includes leave its configuration, with a copy
+beside it. The
+first command reports a Git error, such as a locked branch. The next one clears a
+lock that no process has, and else leaves the branch in the clone.
+
+A removed place opens in a later life of its task. Where no record says which life
+ended, also where that record is gone, a late request could be of that one, so only `reopen` opens the place, after
+what was saved is dealt with. A removed place's damaged mark is saved in
+`salvage/mark-<place>-*/`. The receipt of `remove --salvage` names it as `salvage`,
+or as `mark` where it belongs to a removal that was being finished.
+
+A tree's `user.json` that cannot be read may be that of a running build. No command
+clears it, nor the claim of a turn that its bridge has lost: if neither the bridge,
+the builder nor the tester of the host runs anything in the tree, move the file
+away on the host.
+
+`remove SEAT REPO ISSUE` does the same for a tree that v2 made. A move that was cut
+short goes on to the same directory.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
