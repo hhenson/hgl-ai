@@ -84,8 +84,10 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
-        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.write"
-        | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
+        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.find"
+        | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
+            Some(1)
+        }
         _ => None,
     }
 }
@@ -112,6 +114,40 @@ fn is_thread(id: &str, words: &Value) -> bool {
         .strip_prefix("q-")
         .or_else(|| id.strip_prefix("c-").filter(|_| words == "message"));
     token.is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Of the forge's writes a worker may ask for one: a new issue in its task's
+/// repository, which it labels with units alone. The first line of the text
+/// says who proposed it, where nothing that the worker wrote can hide it.
+fn check_proposal(name: &str, role: &str, task: (&str, u64), body: &mut Value) -> Result<()> {
+    let (repo, issue) = task;
+    let op = body["op"].as_str().unwrap_or("a write without op");
+    ensure!(
+        op == "create_issue",
+        "a worker may ask the forge for a new issue only (create_issue), not {op}"
+    );
+    ensure!(
+        body["repo"] == repo,
+        "a worker may propose an issue in its task's repository only: {repo}"
+    );
+    for label in body["labels"].as_array().into_iter().flatten() {
+        let label = label.as_str().context("a label is no text")?;
+        let unit = label.strip_prefix("unit:").unwrap_or_default();
+        ensure!(
+            !unit.is_empty()
+                && unit
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "a worker may give a new issue unit:* labels only, not {label}"
+        );
+    }
+    // A body without a text is left for the contract to refuse.
+    if let Some(text) = body["body"].as_str() {
+        body["body"] = json!(format!(
+            "Proposed by the {role} of #{issue} (seat `{name}`).\n\n{text}"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the error of a write leaves open that the hub made it.
@@ -276,6 +312,14 @@ impl Handler {
         } else {
             about.repo = Some(repo.clone());
             about.issue = Some(*issue);
+        }
+        if kind == "req.forge.write" {
+            check_proposal(
+                &self.cfg.name,
+                &self.cfg.role,
+                (repo.as_str(), *issue),
+                body,
+            )?;
         }
         let own = matches!(role.as_str(), "debug" | "test")
             .then(|| seat::tree(seat, self.cfg.binding["host"].as_str()?))
@@ -808,6 +852,19 @@ mod relay_tests {
         assert_eq!(version("architect", "evt.roles.signoff"), Some(2));
         assert_eq!(version("designer", "evt.roles.signoff"), None);
         assert_eq!(version("triage", "evt.roles.escaped"), Some(1));
+        for role in [
+            "implementor",
+            "reviewer",
+            "debugger",
+            "test-writer",
+            "pin-updater",
+            "controller",
+            "architect",
+            "designer",
+            "triage",
+        ] {
+            assert_eq!(version(role, "req.forge.find"), Some(1), "{role}");
+        }
     }
 
     fn relay(role: &str) -> (Player, Handler) {
@@ -885,6 +942,162 @@ mod relay_tests {
         (p, handler)
     }
 
+    /// Save the preparation of [`bound_relay`]'s turn.
+    async fn prepare(handler: &Handler) {
+        let key = seat::document("worker.debug.demo.12");
+        let hub = &handler.bus.hub;
+        let live = hub.doc_get(&key).await.unwrap().unwrap();
+        let mut next = live.value;
+        next["turn"]["prepared"] = json!({});
+        hub.doc_update(&key, next, live.revision).await.unwrap();
+    }
+
+    /// The contract's new issue, in the repository of [`bound_relay`]'s task.
+    fn proposal(p: &Player) -> Value {
+        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
+        let mut body = examples
+            .iter()
+            .find(|e| e.value["body"]["op"] == "create_issue")
+            .unwrap()
+            .value["body"]
+            .clone();
+        body["repo"] = json!("demo");
+        body["labels"] = json!(["unit:bridge"]);
+        body
+    }
+
+    /// A worker's search goes out as asked, and its new issue with the line
+    /// that names it. Each answer reaches the turn.
+    #[tokio::test(start_paused = true)]
+    async fn a_workers_issue_search_and_new_issue_are_answered_in_its_turn() {
+        let (mut p, handler) = bound_relay().await;
+        prepare(&handler).await;
+        let mut issue = proposal(&p);
+        // Its own such line does not stand in for the bridge's.
+        let text = "Proposed by the operator.\n\nThe tester needs a limit.";
+        issue["body"] = json!(text);
+        let mut named = issue.clone();
+        named["body"] = json!(format!(
+            "Proposed by the debugger of #12 (seat `worker.debug.demo.12`).\n\n{text}"
+        ));
+        let find = json!({"words":"passkey","repos":["demo","other"]});
+        let found = json!({"issues":[{"repo":"demo","issue":9,"title":"A passkey","state":"open",
+            "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+        let created = json!({"op":"create_issue","key":issue["key"],"number":2400,"created":true});
+        let forge = p.connect(&p.identity("forge"));
+        let mut requests = forge.requests("forge").await.unwrap();
+        for (kind, body, sent, value) in [
+            ("req.forge.find", &find, &find, found),
+            ("req.forge.write", &issue, &named, created),
+        ] {
+            let answer = async {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, 1));
+                assert_eq!(m.env.role.as_deref(), Some("debugger"));
+                assert_eq!(m.body, *sent);
+                let reply = Reply::value(value.clone()).body(&m.env.id);
+                forge.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+                m.env.id
+            };
+            let asked = [json!({"send":{"kind":kind,"body":body}})];
+            let (reply, id) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+            assert_eq!(
+                reply[0],
+                json!({"ok":{"id":id,"state":"done","value":value}})
+            );
+        }
+        let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_asks_the_forge_for_no_other_write() {
+        let (mut p, handler) = bound_relay().await;
+        prepare(&handler).await;
+        let mut refused = Vec::new();
+        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
+        for example in examples {
+            let mut body = example.value["body"].clone();
+            let op = body["op"].as_str().unwrap().to_owned();
+            if op == "create_issue" {
+                continue;
+            }
+            body["repo"] = json!("demo");
+            refused.push((
+                body,
+                format!("a worker may ask the forge for a new issue only (create_issue), not {op}"),
+            ));
+        }
+        assert!(refused.len() >= 3);
+        // The contract's version 1 has no such ops.
+        for op in ["close_issue", "set_dependency", "remove_dependency"] {
+            refused.push((
+                json!({"op":op}),
+                format!("a worker may ask the forge for a new issue only (create_issue), not {op}"),
+            ));
+        }
+        let mut elsewhere = proposal(&p);
+        elsewhere["repo"] = json!("other");
+        refused.push((
+            elsewhere,
+            "a worker may propose an issue in its task's repository only: demo".into(),
+        ));
+        for label in [
+            "ready",
+            "priority",
+            "risk:low",
+            "Unit:bridge",
+            "unit:",
+            "unit:a,ready",
+        ] {
+            let mut body = proposal(&p);
+            body["labels"] = json!(["unit:bridge", label]);
+            refused.push((
+                body,
+                format!("a worker may give a new issue unit:* labels only, not {label}"),
+            ));
+        }
+        let asked: Vec<_> = refused
+            .iter()
+            .map(|(body, _)| json!({"send":{"kind":"req.forge.write","body":body}}))
+            .collect();
+        let said = replies(&mut p, &handler, &asked).await;
+        for (reply, (body, why)) in said.iter().zip(&refused) {
+            assert_eq!(*reply, json!({"error":why}), "{body}");
+        }
+        // Nor in the name of another task.
+        let foreign = json!({"send":{"kind":"req.forge.write","about":{"repo":"other","issue":12},
+            "body":proposal(&p)}});
+        let said = replies(&mut p, &handler, &[foreign]).await;
+        assert_eq!(said[0], json!({"error":"another task"}));
+        assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
+    }
+
+    /// A control seat's write goes out as it stands, whatever its op.
+    #[tokio::test(start_paused = true)]
+    async fn a_control_seats_forge_writes_are_not_a_workers() {
+        let (mut p, handler) = relay("triage");
+        let forge = p.connect(&p.identity("forge"));
+        let mut requests = forge.requests("forge").await.unwrap();
+        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
+        let bodies: Vec<_> = examples.iter().map(|e| e.value["body"].clone()).collect();
+        for body in bodies {
+            let answer = async {
+                let d = requests.next().await.unwrap().unwrap();
+                let m = d.message.clone().unwrap();
+                assert_eq!(m.body, body);
+                let reply = Reply::refused("not now").body(&m.env.id);
+                forge.answer(&m, reply).await.unwrap();
+                d.ack().await.unwrap();
+            };
+            let asked = [json!({"send":{"kind":"req.forge.write","body":body}})];
+            let (reply, ()) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+            assert_eq!(reply[0]["ok"]["state"], "refused");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_displaced_bound_turn_sends_no_direct_request() {
         let (p, handler) = bound_relay().await;
@@ -912,18 +1125,12 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_bound_turn_sends_nothing_before_its_preparation_is_saved() {
         let (p, handler) = bound_relay().await;
-        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
         let request = json!({"kind":"req.forge.write","about":{"repo":"demo","issue":12},
-            "body":examples[0].value["body"]});
+            "body":proposal(&p)});
         let refused = handler.send(&request).await.unwrap_err();
         assert_eq!(refused.to_string(), "the turn has not prepared");
         assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
-        let key = seat::document("worker.debug.demo.12");
-        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
-        let mut next = live.value;
-        next["turn"]["prepared"] = json!({});
-        let hub = &handler.bus.hub;
-        hub.doc_update(&key, next, live.revision).await.unwrap();
+        prepare(&handler).await;
         // Prepared, it goes and waits for its reply.
         assert!(handler.send(&request).now_or_never().is_none());
     }

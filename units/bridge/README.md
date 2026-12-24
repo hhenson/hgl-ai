@@ -554,6 +554,10 @@ uncertain outcome leaves the draft for recovery.
   these is refused. A document that is not there is answered `missing`.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
+- Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
+  only (`create_issue`), in its task's repository and with `unit:*` labels alone.
+  The bridge puts a first line in its text that names the role, task and seat
+  (#4455). A control seat's writes go as they are, and the forge unit checks them.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
 - A request with no answer gives `unknown` with its id. So does a build or test
