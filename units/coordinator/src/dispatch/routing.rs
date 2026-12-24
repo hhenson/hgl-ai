@@ -162,6 +162,9 @@ struct Intent {
     // The `main` that the head conflicts with, for a send-back's note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conflict: Option<String>,
+    // What that rests on, where the forge alone states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clash: Option<sendback::Clash>,
     stamp: Option<Value>,
     answered: Option<u64>,
     // The author's words that go with a later round's request. A second Ready
@@ -239,6 +242,7 @@ impl Intent {
             rule: None,
             text: None,
             conflict: None,
+            clash: None,
             stamp: None,
             answered: None,
             words: None,
@@ -536,6 +540,12 @@ fn known_main(doc: &Value) -> Option<(u64, &str)> {
     Some((known["at"].as_u64()?, known["main"].as_str()?))
 }
 
+pub(super) async fn newest_main(hub: &dyn Hub, repo: &str) -> Result<Option<(u64, String)>> {
+    let doc = hub.doc_get(&main_key(repo)?).await?;
+    let known = doc.as_ref().and_then(|d| known_main(&d.value));
+    Ok(known.map(|(at, main)| (at, main.to_owned())))
+}
+
 pub(super) async fn published(
     hub: &dyn Hub,
     draft: &Draft,
@@ -688,6 +698,7 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        j.row.forge_conflicts = tuning.forge_conflicts == 1;
         self.judge_kept(hub, &mut j, &mut rev).await?;
         // A repeated request takes its place before anything is judged by it.
         rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
@@ -778,12 +789,18 @@ impl Dispatch {
             .current(task, &rules, &self.landing)
             .and_then(|s| s.choice.ok())
             .filter(|_| !j.row.work.ended);
-        let ready_at = candidate.as_ref().map(|c| c.ready_at);
+        let stuck = (candidate.is_none() && !j.row.work.ended && j.row.forge_conflicts)
+            .then(|| j.row.review.stuck(task, &rules))
+            .flatten();
+        let ready = candidate.as_ref().or(stuck.as_ref());
+        let ready_at = ready.map(|c| c.ready_at);
         let visit = j.row.review.visit();
         let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
         let mut review = None;
         let mut sendback = self.standing(hub, &j.row).await?;
+        // The head merges after all, so the change goes on as it is.
+        sendback = sendback.filter(|back| !j.row.withdrawn(back));
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
         // The review that was asked for went out before the designer's read,
@@ -808,6 +825,19 @@ impl Dispatch {
             }
         }
         let newer = newer.as_deref();
+        if sendback.is_some()
+            && ready_at.is_some()
+            && Box::pin(j.row.conflicts_anew(hub, known)).await?
+        {
+            sendback = None;
+        }
+        if sendback.is_none()
+            && let Some(c) = &stuck
+        {
+            let by = (&rules, rules_doc.revision);
+            let back = Box::pin(self.unstick(hub, &mut j, c, by, (known, newer))).await?;
+            (sendback, snapshot) = back;
+        }
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
@@ -929,11 +959,8 @@ impl Dispatch {
                 let entry = (known, newer);
                 sendback =
                     sendback::correct(hub, &j.row, c, &pool, &objections, entry, &tuning).await?;
-                if let (Some(want), Some(old)) = (&sendback, &j.row.routing.unbound)
-                    && let Some(told) = old.instead(want, c, &rules, rules_doc.revision, &tuning)
-                {
-                    sendback = Some(told);
-                }
+                let at = rules_doc.revision;
+                sendback = j.row.or_told(sendback, c, &rules, at, &tuning);
             }
             let signed = c.assessment.bar != Some(Bar::Architect)
                 || checked.as_ref().is_ok_and(|v| v.signed);

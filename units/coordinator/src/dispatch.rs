@@ -202,6 +202,10 @@ struct Row {
     // Once they serve it, the next route takes it up (#3110).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     followed: bool,
+    // Whether the figures in force let the forge's word on a conflict send work
+    // back by itself. Set for each route, and never saved.
+    #[serde(skip)]
+    forge_conflicts: bool,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -278,6 +282,7 @@ impl Row {
             failures: BTreeMap::new(),
             refused_commit: None,
             followed: false,
+            forge_conflicts: false,
         }
     }
 
