@@ -239,6 +239,40 @@ async fn a_served_worker_is_held_while_its_document_cannot_be_read() {
     w.check_turns();
 }
 
+/// A report can have come while the worker's inbox was closed. Its asker is told that none
+/// came only once every note that came meanwhile must be here.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_was_held_is_not_told_at_once_that_no_report_came() {
+    let mut w = W::new().await;
+    w.h.opts.tuning.helper_report_s = 60;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    unreported::ask_for_a_debugger(&w, DOC).await;
+    let good = w.h.doc(DOC).await["asks"].clone();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = malformed()).await;
+    let bad = writer(&w.h).doc_get(DOC).await.unwrap().unwrap().revision;
+    w.beats(3).await;
+    assert_held(&held(&w.h).await, "worker.impl.demo.12", bad);
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = good).await;
+    w.beats(1).await;
+    // The turn of this note starts after that beat is over.
+    let plain = w.h.send("plain").await;
+    w.h.ack(&plain).await;
+    assert_none_held(&held(&w.h).await);
+    assert!(unreported::words(&w.h.p.hub).is_empty());
+    // Ten beats are longer than an acknowledgement wait, and none is missed.
+    w.beats(10).await;
+    w.h.p
+        .hub
+        .until(|hub| !unreported::words(hub).is_empty())
+        .await;
+    let sent = unreported::words(&w.h.p.hub).remove(0);
+    w.h.ack(&sent.place).await;
+    running.stop().await.unwrap();
+    check_but(&mut w.h, DOC, bad);
+}
+
 /// The document of a control seat that is served here goes bad under its bridge.
 #[tokio::test(start_paused = true)]
 async fn a_served_control_seat_is_held_alone_and_served_on() {
@@ -313,6 +347,11 @@ async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
         ("turn", undated),
         ("turn", foreign),
         ("asks", json!([ask])),
+        ("topics", json!([worker("impl")])),
+        (
+            "topics",
+            json!([{"kind":"topic","name":"other","repo":"demo","issue":12}]),
+        ),
         (
             "asks",
             json!([{"id":"req-0123abcd","kind":"build","request":{}}]),
@@ -351,7 +390,8 @@ async fn a_control_seat_that_no_start_could_recover_is_not_claimed() {
 }
 
 /// The contract takes these too. The turn of the first two was admitted and prepared
-/// nothing, so its start is stated with its end. The last holds another seat's start.
+/// nothing, so its start is stated with its end. Then a run alone with no start, and one
+/// of a turn that owes no round end. The last holds another seat's start.
 #[tokio::test(start_paused = true)]
 async fn a_topic_that_no_start_could_recover_is_held_alone() {
     let id = "20261219T120000Z-first-1";
@@ -362,12 +402,28 @@ async fn a_topic_that_no_start_could_recover_is_held_alone() {
     unstarted["start"] = json!("bad");
     let mut undated = turn.clone();
     undated["started_at"] = json!("20260230T120000Z");
+    let mut alone = json!({"id":"20261219T120000Z-first-2","started_at":"20261219T120000Z",
+        "notes":[],"end_id":"end-2","binding":1});
+    let mut half = turn.clone();
+    half["start"] = began(id, &to);
+    let mut unowed = half.clone();
+    half["round"] = json!(true);
+    half["first"] = alone.clone();
+    alone["start"] = began("20261219T120000Z-first-2", &to);
+    alone["start"]["notes"] = json!([]);
+    unowed["first"] = alone;
     let mut else_began = turn.clone();
     let other = json!({"kind":"topic","name":"other","repo":"demo","issue":12});
     else_began["start"] = began(id, &other);
     let row = json!([{"id":"end","body":cut(&began(id, &to)),"model_ran":false,
         "published":false,"began":else_began}]);
-    for (field, bad) in [("turn", unstarted), ("turn", undated), ("turns", row)] {
+    for (field, bad) in [
+        ("turn", unstarted),
+        ("turn", undated),
+        ("turn", half),
+        ("turn", unowed),
+        ("turns", row),
+    ] {
         let mut h = H::new(json!([])).await;
         let hub = writer(&h);
         let own = json!({"seat":desk(),"asks":[],"topics":[to]});
@@ -414,7 +470,7 @@ async fn an_end_that_a_repair_wrote_is_stated_before_the_note_goes() {
     w.end_turn(&good["turn"]["id"]).await;
     let plain = w.h.send("plain").await;
     w.h.ack(&plain).await;
-    assert!(!w.h.p.hub.events(&long).contains(&Ev::Ack));
+    assert_held(&held(&w.h).await, "topic.desk.demo.12", bad);
     let mut start = began(good["turn"]["id"].as_str().unwrap(), &good["seat"]);
     start["notes"][0]["id"] = json!("long");
     let end = json!({"id":good["turn"]["end_id"],"body":cut(&start),"model_ran":false,
@@ -425,7 +481,12 @@ async fn an_end_that_a_repair_wrote_is_stated_before_the_note_goes() {
         d["turns"] = json!([end]);
     })
     .await;
-    w.beats(1).await;
+    // The end is out, and its mark is not written yet.
+    let mark = w.h.p.hub.gate(&format!("put:{TOPIC}"));
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    mark.reached().await;
+    assert!(!w.h.p.hub.events(&long).contains(&Ev::Ack));
+    mark.open();
     w.h.ack(&long).await;
     let turns = w.h.events("evt.bridge.turn");
     let stated = turns.iter().filter(|e| good["turn"]["end_id"] == e.env.id);

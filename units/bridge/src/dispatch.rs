@@ -333,7 +333,7 @@ fn ids(value: &Value, of: impl Fn(&Value) -> bool) -> Value {
 
 /// Whether `msg` replies to a wait of its task's own topic of the seat
 /// `control`. Such a wait and an older one of the seat's own, for one task,
-/// would each hold the other's reply. One that cannot be read is the topic's to hold.
+/// would each hold the other's reply.
 async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
     if !held::reply(msg) {
         return Ok(false);
@@ -342,11 +342,8 @@ async fn for_topic(bus: &Bus, control: &str, msg: &Message) -> Result<bool> {
         return Ok(false);
     };
     let mut topic = Record::unknown(&name);
-    match seat::read(bus, &mut topic).await {
-        Ok(()) => Ok(replies_to(&bus.senders, &topic.value, msg)),
-        Err(error) if seat::Unread::of(&error).is_some() => Ok(true),
-        Err(error) => Err(error),
-    }
+    seat::read(bus, &mut topic).await?;
+    Ok(replies_to(&bus.senders, &topic.value, msg))
 }
 
 /// The ids of the asks of `value` that the closure `msg` ends.
@@ -751,11 +748,25 @@ impl SeatRt {
             if self.owed.holds(msg, bus.hub.clock().now())
                 || self.known.stays(msg)
                 || (kept && !self.known.delivers(msg))
-                || (waits(&bus.senders, &own, msg) && !for_topic(bus, &self.cfg.name, msg).await?)
                 || publishing(&bus.senders, &own, &seat_journal, msg)
             {
                 i += 1;
                 continue;
+            }
+            if waits(&bus.senders, &own, msg) {
+                // A topic that cannot be read is held. Whether the note is its reply is
+                // asked again once a beat has opened it.
+                let passes = match for_topic(bus, &self.cfg.name, msg).await {
+                    Ok(replies) => replies,
+                    Err(error) => {
+                        topics::hold(&mut self.unread, error)?;
+                        false
+                    }
+                };
+                if !passes {
+                    i += 1;
+                    continue;
+                }
             }
             if let Some(topic) = topic {
                 let passes = self.known.delivers(msg);

@@ -126,6 +126,8 @@ pub(super) fn check(bus: &Bus, name: &str, at: Option<Revision>, value: &Value) 
         "one of its events is malformed"
     } else if !stateable() {
         "one of its turns cannot be stated"
+    } else if !is_bound(name) && !topics::own(name, value) {
+        "one of its topics is not its own"
     } else if !is_bound(name) && !requests::readable(bus, name, value) {
         "one of its requests cannot be sent"
     } else {

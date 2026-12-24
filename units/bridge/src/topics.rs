@@ -55,6 +55,16 @@ pub(super) fn name(seat: &str, msg: &Message) -> Result<Option<String>> {
     Ok(Some(seat::key(&topic)?))
 }
 
+/// Whether each topic that the document of the control seat `control` lists is its own.
+/// A start ends the turn of each as cut short, so another seat's must never be opened.
+pub(super) fn own(control: &str, value: &Value) -> bool {
+    list(value, "topics").iter().all(|topic| {
+        serde_json::from_value::<Seat>(topic.clone()).is_ok_and(|seat| {
+            matches!(&seat, Seat::Topic { name, .. } if name == control) && seat::key(&seat).is_ok()
+        })
+    })
+}
+
 /// Bind the topic as the control seat's row has it now. None: it is so already.
 /// `cut`: what became of the turn that the document shows, whose bridge is gone.
 fn follow(
@@ -179,6 +189,17 @@ async fn rules_doc<'a>(bus: &Bus, rules: &'a mut Option<Doc>) -> Result<&'a Doc>
     Ok(rules.as_ref().unwrap())
 }
 
+/// Put the topic whose document cannot be read, by `error`, with the held ones.
+pub(super) fn hold(held: &mut BTreeMap<String, seat::Unread>, error: anyhow::Error) -> Result<()> {
+    let unread = error.downcast::<seat::Unread>()?;
+    if !seat::is_bound(&unread.name) {
+        return Err(unread.into());
+    }
+    tracing::warn!("{} is held: {unread}", unread.name);
+    held.insert(unread.name.clone(), unread);
+    Ok(())
+}
+
 impl SeatRt {
     /// Open the topics that the seat's document lists, and settle what the
     /// bridge before this one left in them.
@@ -211,13 +232,7 @@ impl SeatRt {
     /// Hold the topic whose document cannot be read, by the error of a step. Any other
     /// error is the control seat's.
     pub(super) fn hold_topic(&mut self, error: anyhow::Error) -> Result<()> {
-        let unread = error.downcast::<seat::Unread>()?;
-        if !seat::is_bound(&unread.name) {
-            return Err(unread.into());
-        }
-        tracing::warn!("{} is held: {unread}", unread.name);
-        self.unread.insert(unread.name.clone(), unread);
-        Ok(())
+        hold(&mut self.unread, error)
     }
 
     async fn try_open(&mut self, bus: &Bus, topic: &Seat, rules: &mut Option<Doc>) -> Result<()> {

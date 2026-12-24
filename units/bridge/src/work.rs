@@ -1485,9 +1485,20 @@ pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
                 }
             }
     };
-    // A run alone goes first under a turn of its own, whose end is written with this one's.
-    let first = value["turn"].get("first");
-    value.get("turn").into_iter().chain(first).all(ends)
+    // The run alone of a round end that the turn owes ([`first`]) has a turn of its own,
+    // with its start. Its end is written after this one's.
+    let turn = value.get("turn");
+    let alone = turn.and_then(|turn| turn.get("first")).is_none_or(|first| {
+        let turn = &value["turn"];
+        turn["round"] == true
+            && turn.get("start").is_some()
+            && first.get("start").is_some()
+            && first["end_id"].as_str().is_some_and(kit::hub::is_id)
+            && first["end_id"] != turn["end_id"]
+            && ends(first)
+    });
+    alone
+        && turn.is_none_or(ends)
         && list(value, "turns").iter().all(|end| {
             let began = end.get("began").filter(|_| end["published"] != true);
             began.is_none_or(|began| begun(value, end, began) && completion::startable(bus, began))

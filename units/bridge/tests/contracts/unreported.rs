@@ -5,7 +5,7 @@ const DEBUG: &str = "evt-0034-7c1e";
 const RUN: &str = "20261218-170500-9c2e41";
 
 /// The ask is on the hub, and its row in the document `name` of its asker.
-async fn ask_for_a_debugger(w: &W, name: &str) {
+pub(super) async fn ask_for_a_debugger(w: &W, name: &str) {
     let hub = w.h.p.connect(&w.h.p.identity("bridge"));
     let body = json!({"ask":"debug","run":RUN,"text":"Investigate"});
     let event = Draft::new("evt.roles.asked", body).id(DEBUG).about(demo());
@@ -17,7 +17,7 @@ async fn ask_for_a_debugger(w: &W, name: &str) {
     .await;
 }
 
-fn words(hub: &MemoryHub) -> Vec<Message> {
+pub(super) fn words(hub: &MemoryHub) -> Vec<Message> {
     let stored = hub.stored().into_iter().map(|s| s.decode().unwrap());
     stored.filter(|m| m.env.kind == "note.report").collect()
 }

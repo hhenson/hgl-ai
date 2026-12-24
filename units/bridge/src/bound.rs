@@ -49,6 +49,9 @@ pub(super) struct Bound {
     activity: Activity,
     /// What the open inbox had given before it opened.
     owed: held::Owed,
+    /// Its inbox was closed by a failure, or never opened for one: notes can have come
+    /// meanwhile that are not here.
+    aside: bool,
     pending: VecDeque<Delivery>,
     known: passed::Known,
     /// Why the seat was set aside, for health, until a step of it goes well.
@@ -322,6 +325,7 @@ impl Bound {
             _lock: None,
             activity: Activity::load(path, bus.hub.clock().now()),
             owed: Default::default(),
+            aside: false,
             pending: VecDeque::new(),
             known: Default::default(),
             wrong: None,
@@ -349,13 +353,14 @@ impl Bound {
     }
 
     /// The notes of a worker served here that wait for its turn, once all that
-    /// were given before a restart came again. None: another host's, or too soon.
+    /// were given before a restart, or came while it was set aside, are here. None:
+    /// another host's, or too soon.
     pub(super) fn asks_here(
         &self,
         host: &str,
         now: Time,
     ) -> Option<std::collections::vec_deque::Iter<'_, Delivery>> {
-        (self.worker() && self.serves(host) && !self.owed.out(now)).then(|| self.pending.iter())
+        (self.worker() && self.serves(host) && self.owed.current(now)).then(|| self.pending.iter())
     }
 
     fn cleared(&self) -> bool {
@@ -401,6 +406,7 @@ impl Bound {
             let _ = d.nak(std::time::Duration::ZERO).await;
         }
         self.inbox = None;
+        self.aside = true;
         self.watch = None;
         if self.running.is_none() {
             self._lock = None;
@@ -553,6 +559,9 @@ impl Bound {
         let durable = format!("seat-{:x}", Sha256::digest(&self.name));
         let inbox = bus.hub.note_inbox(&durable, &self.seat).await?;
         self.owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        if std::mem::take(&mut self.aside) {
+            self.owed.resumed(bus.hub.clock().now());
+        }
         self.inbox = Some(inbox.deliveries);
         self._lock = Some(lock);
         self.quiet = 0;
@@ -1417,7 +1426,7 @@ impl Bridge {
 
     async fn try_track(&mut self, name: &str) -> Result<()> {
         self.astray.remove(name);
-        self.state.unread.remove(name);
+        let was_held = self.state.unread.remove(name).is_some();
         if !self.bound.contains_key(name) {
             let worker = matches!(seat::parts(name)?, Seat::Worker { .. });
             let key = seat::document(name);
@@ -1432,7 +1441,8 @@ impl Bridge {
             // seat's.
             let ours = bindings::host(&seen).is_none_or(|host| host == self.opts.host);
             let held = worker && read.is_err() && ours;
-            let bound = Bound::open(&self.bus, name, seen, at, &self.opts);
+            let mut bound = Bound::open(&self.bus, name, seen, at, &self.opts);
+            bound.aside = was_held;
             if !held && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
             }

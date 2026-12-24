@@ -153,7 +153,18 @@ impl Bridge {
                 }
             }
             for doc in docs {
-                let value = doc.lock().await.value.clone();
+                let value = {
+                    let doc = doc.lock().await;
+                    // A topic's record is shared: another reader can have loaded a
+                    // revision that nobody can go by, and this seat not know it yet.
+                    let name = seat::name_of(&doc.name);
+                    if doc.revision.is_some()
+                        && seat::check(bus, name, doc.revision, &doc.value).is_err()
+                    {
+                        continue;
+                    }
+                    doc.value.clone()
+                };
                 if open(&value)
                     && let Err(error) = tell(bus, &value, seat.pending.iter(), limit, told).await
                 {

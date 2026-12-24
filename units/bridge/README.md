@@ -466,7 +466,9 @@ end can be written. A held control seat that another host has since taken, or wh
 document has another turn, is taken anew as at a start. One that is served on first states
 the ends and follows the topics that its document has now. The end that a repair wrote for a
 kept result is out before the note is acknowledged. No asker of a held seat is told that no
-report came, nor for one acknowledgement wait after. A document that is no JSON does not
+report came, nor, for a control seat or a worker, for one acknowledgement wait after: its
+inbox was not read. A held topic's notes come by its control seat's inbox, which is read on.
+A control seat's document lists topics of its own only. A document that is no JSON does not
 say whose it is, so each host that looks at it names it. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
