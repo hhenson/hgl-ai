@@ -73,7 +73,8 @@ pub const APART: &[&str] = &["console", "release"];
 
 /// Those of [`APART`] that never have a key in the hub's login, so no agent ever could have
 /// held one, and that the hub knows only once root keeps their public half: the release holds
-/// what publishes to GitHub (`install release`, hgl-ai#4347).
+/// what publishes to GitHub (`install release`, hgl-ai#4347). Stage puts their command alone
+/// into that login (hgl-ai#4444).
 pub const NEVER_HERE: &[&str] = &["release"];
 
 /// What root keeps of a key that is with a login of its own: the public half, and whose hub
