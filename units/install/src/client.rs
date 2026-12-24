@@ -52,7 +52,9 @@ pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Res
 pub fn secret(home: &Path, path: &Path) -> Result<String> {
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
-    managed.read(path)?.context("the secret file is gone")
+    let text = managed.read(path);
+    let text = text.map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    text.with_context(|| format!("{} is gone", path.display()))
 }
 
 #[derive(Deserialize)]
@@ -1502,7 +1504,7 @@ mod tests {
 
     #[test]
     fn a_secret_is_replaced_only_when_told_so() {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("secret").unwrap();
         let home = dir.path().canonicalize().unwrap().join("svc");
         std::fs::DirBuilder::new()
@@ -1518,6 +1520,16 @@ mod tests {
         keep_secret(&home, &path, "new\n", true).unwrap();
         assert_eq!(secret(&home, &path).unwrap(), "new\n");
         assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        // One that was put there by hand is named, with what is wrong.
+        let mode = |mode| std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o644);
+        let why = secret(&home, &path).unwrap_err().to_string();
+        let at = path.display();
+        assert_eq!(
+            why,
+            format!("{at}: unsafe managed file: its mode is 0644, not 0600")
+        );
+        mode(0o600);
         // A run that was stopped can have removed it.
         std::fs::remove_file(&path).unwrap();
         keep_secret(&home, &path, "again\n", true).unwrap();
