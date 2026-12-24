@@ -32,6 +32,7 @@ pub(crate) struct Cut {
     pub publish_stalled: Notify,
     competing: Mutex<Option<(String, usize, Change)>>,
     given_watch: Mutex<Option<Revisions>>,
+    expired: Mutex<Option<(String, Revision)>>,
 }
 
 type Change = Box<dyn Fn(&mut Value) + Send + Sync>;
@@ -60,12 +61,18 @@ impl Cut {
             publish_stalled: Notify::new(),
             competing: Mutex::default(),
             given_watch: Mutex::default(),
+            expired: Mutex::default(),
         })
     }
 
     /// The next watch is this one, whatever it is of.
     pub fn give_watch(&self, watch: Revisions) {
         *self.given_watch.lock().unwrap() = Some(watch);
+    }
+
+    /// The hub no longer has this revision, as after more writes than its history keeps.
+    pub fn expire(&self, name: &str, revision: Revision) {
+        *self.expired.lock().unwrap() = Some((name.into(), revision));
     }
 
     pub fn fail_next_read(&self, name: &str) {
@@ -248,6 +255,10 @@ impl Hub for Cut {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        let expired = self.expired.lock().unwrap().clone();
+        if expired.is_some_and(|(key, gone)| key == name && gone == revision) {
+            return Ok(None);
+        }
         self.hub.doc_get_at(name, revision).await
     }
     async fn stream_state(&self, of: &str) -> Result<StreamState> {

@@ -4,7 +4,7 @@
 //! `tester.lock` follows the document, so each host's row has one writer.
 use super::*;
 use crate::driver::figures;
-use hgl_ai_kit::Revisions;
+use hgl_ai_kit::{Revisions, hub::nats::HISTORY};
 use std::cmp::Ordering as Order;
 
 const RULES: &str = "doc.rules.rules";
@@ -69,8 +69,6 @@ enum Begins {
     After(Revisions),
     /// The document was deleted since.
     Deleted(Revisions),
-    /// The hub cannot tell which: read both anew.
-    Unclear,
 }
 
 /// Pass by what the watch still holds from before the document `at`. That one, or what came
@@ -96,14 +94,26 @@ async fn align(h: &dyn Hub, mut changes: Revisions, at: &Doc) -> Result<Begins> 
         match doc.created.cmp(&at.created) {
             Order::Less => {}
             Order::Greater => return Ok(Begins::Deleted(changes)),
-            // Had it come later, it would have taken `at` away.
             Order::Equal => {
-                if h.doc_get_at(RULES, at.revision).await?.is_none() {
-                    return Ok(Begins::Unclear);
+                if took_away(h, at).await? {
+                    return Ok(Begins::Deleted(changes));
                 }
             }
         }
     }
+}
+
+/// Whether a deletion of the same time as `at` came after it. That one takes `at` away, but
+/// so do [`HISTORY`] later writes. After that many it counts as the older one: the hub gave
+/// `at` as the newest, and its clock does not stand still between a write, a read and a
+/// deletion.
+async fn took_away(h: &dyn Hub, at: &Doc) -> Result<bool> {
+    if h.doc_get_at(RULES, at.revision).await?.is_some() {
+        return Ok(false);
+    }
+    // Asked second: with fewer writes now, there were no more before.
+    let last = h.stream_state(RULES).await?.last;
+    Ok(last < at.revision.0.saturating_add(HISTORY.unsigned_abs()))
 }
 
 impl Following {
@@ -137,22 +147,15 @@ impl Following {
     /// begins without a document may begin after a first one that is written meanwhile.
     async fn open(&mut self, h: &dyn Hub) -> Result<Revisions> {
         let mut bucket = h.stream_state(RULES).await.ok();
-        let (changes, now): (Result<Revisions>, _) = loop {
-            let changes = h.doc_watch(RULES).await;
-            let now = h.doc_get(RULES).await?;
-            let changes = match changes {
-                Ok(changes) => changes,
-                Err(error) => break (Err(error.into()), now),
-            };
-            let Some(at) = &now else {
-                break (Ok(changes), now);
-            };
-            match align(h, changes, at).await {
-                Ok(Begins::After(changes)) => break (Ok(changes), now),
-                Ok(Begins::Deleted(changes)) => break (Ok(changes), None),
-                Ok(Begins::Unclear) => {}
-                Err(error) => break (Err(error), now),
-            }
+        let changes = h.doc_watch(RULES).await;
+        let now = h.doc_get(RULES).await?;
+        let (changes, now): (Result<Revisions>, _) = match (changes, now) {
+            (Ok(changes), Some(at)) => match align(h, changes, &at).await {
+                Ok(Begins::After(changes)) => (Ok(changes), Some(at)),
+                Ok(Begins::Deleted(changes)) => (Ok(changes), None),
+                Err(error) => (Err(error), Some(at)),
+            },
+            (changes, now) => (changes.map_err(Into::into), now),
         };
         if bucket.is_none() {
             bucket = h.stream_state(RULES).await.ok();
@@ -668,6 +671,58 @@ mod tests {
                 (min_jobs(&first), min_jobs(&second)),
                 (&json!(5), &json!(6))
             );
+            w.shutdown().await;
+        }
+    }
+
+    /// The deletion, the good set and the bad ones are of one time. The good set was read,
+    /// and then either so many bad ones came that the hub no longer has it, or it was deleted.
+    #[tokio::test(start_paused = true)]
+    async fn a_good_set_that_left_the_history_counts_and_a_deleted_one_does_not() {
+        for deleted in [false, true] {
+            let site = Site::new();
+            site.set(json!({"step_min_jobs":{"test-a":4}})).await;
+            let w = site.start();
+            let cut = crate::cut::Cut::new(site.h.clone());
+            cut.give_watch(site.h.doc_watch(RULES).await.unwrap());
+            let former = site.rules.doc_get(RULES).await.unwrap().unwrap().revision;
+            site.rules.doc_delete(RULES, former).await.unwrap();
+            let good = site.set(json!({"step_min_jobs":{"test-a":5}})).await;
+            let h: &dyn Hub = cut.as_ref();
+            let mut rows = site.h.doc_watch(ROW).await.unwrap();
+            let mut following = Following::new(w.lane.clone());
+            let read = site.memory.gate("get:doc.rules.rules");
+            let (watch, bad) = tokio::join!(following.open(h), async {
+                read.reached().await;
+                let mut writes = HISTORY;
+                if deleted {
+                    site.rules.doc_delete(RULES, Revision(good)).await.unwrap();
+                    writes = 1;
+                } else {
+                    cut.expire(RULES, Revision(good));
+                }
+                let mut bad = 0;
+                for _ in 0..writes {
+                    let set = json!({"step_peak_margin_percent":{"test-a":1001}});
+                    bad = site.set(set).await;
+                }
+                read.open();
+                bad
+            });
+            let last = async {
+                loop {
+                    let row = rows.next().await.unwrap().unwrap().value;
+                    if row["refused"]["rules_revision"] == bad {
+                        break row;
+                    }
+                }
+            };
+            let row = tokio::select! {
+                error = following.follow(h, watch.unwrap()) => panic!("{error}"),
+                row = last => row,
+            };
+            // The host file has 2.
+            assert_eq!(*min_jobs(&row), if deleted { 2 } else { 5 }, "{row}");
             w.shutdown().await;
         }
     }
