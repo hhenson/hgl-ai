@@ -1,7 +1,7 @@
 //! A roll is judged by the files in the build's record, and later by deploy's copy of them.
 use super::*;
 
-fn manifest() -> String {
+pub(super) fn manifest() -> String {
     "name = 'builder'\njob = 'demo'\nplatforms = ['linux-x86_64']\n".into()
 }
 
@@ -14,7 +14,7 @@ fn taken(f: &Fleet, file: &str) -> PathBuf {
 }
 
 // The event has no files, so the record can get them after it.
-async fn record(f: &Fleet, build: &str, files: Value) {
+pub(super) async fn record(f: &Fleet, build: &str, files: Value) {
     let h = f.hub("builder");
     let key = format!("doc.builder.build.{build}");
     let mut d = h.doc_get(&key).await.unwrap().unwrap();
@@ -163,6 +163,22 @@ async fn a_package_is_checked_by_the_release_list_of_its_record() {
     let copy = std::fs::read_to_string(taken(&f, "release/release.toml")).unwrap();
     assert_eq!(files["units/release/release.toml"], copy);
     running.stop().await.unwrap();
+}
+
+#[test]
+fn the_installer_is_where_install_stages_it_unless_the_host_file_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let load = |more: &str| {
+        let text =
+            format!("[deploy]\nrepo = 'hgl-ai'\nhost = 'demo'\nhub = ''\ncredential = ''\n{more}");
+        std::fs::write(&file, text).unwrap();
+        Options::load(&file).unwrap().installer
+    };
+    let staged = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin/v3/units/install/bin/hgl-ai-install"));
+    assert_eq!(load(""), staged);
+    assert_eq!(load("installer = '/other'\n"), Some("/other".into()));
 }
 
 #[test]

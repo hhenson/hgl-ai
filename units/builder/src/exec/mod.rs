@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+mod memory;
 pub use local::ccache::CxxStore;
 pub mod record;
 pub use crate::cap::remote_helper;
@@ -333,6 +334,8 @@ pub struct StepRun {
     pub wall: Duration,
     pub cpu: Option<Duration>,
     pub peak: Option<u64>,
+    /// The most it was sampled to hold that the kernel cannot take back (`memory`).
+    pub held: Option<u64>,
     pub cap: Option<u64>,
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
