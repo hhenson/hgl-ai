@@ -110,7 +110,7 @@ impl Item {
             let (text, link) = release::message(msg, settings);
             (text, Priority::Normal, link)
         } else {
-            let title = shown(&title(msg), settings.tuning.title_chars as usize);
+            let title = title(msg, settings.tuning.title_chars as usize);
             let link = settings.link(msg.env.about.as_ref());
             (title, Priority::Urgent, link)
         };
@@ -289,11 +289,12 @@ pub fn subject(msg: &Message) -> String {
     }
 }
 
-fn title(msg: &Message) -> String {
+/// One masked line of at most `max` characters.
+fn title(msg: &Message, max: usize) -> String {
     let b = &msg.body;
     let text = |field: &str| b[field].as_str().unwrap_or_default();
     let on = about(msg.env.about.as_ref());
-    match msg.env.kind.as_str() {
+    let title = match msg.env.kind.as_str() {
         "evt.roles.question" => match text("type") {
             "ask" => format!("{} question: {}", text("priority"), text("title")),
             "message" => format!("{on}: a message to you: {}", text("text")),
@@ -312,6 +313,7 @@ fn title(msg: &Message) -> String {
         ),
         "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
         "evt.builder.fault" => format!("{on} {}: {}", text("step"), text("text")),
+        "evt.release.stopped" => return stopped(&on, b, max),
         // `evt.<unit>.override`.
         kind => {
             let unit = kind.split('.').nth(1).unwrap_or_default();
@@ -328,7 +330,41 @@ fn title(msg: &Message) -> String {
             let (way, reason) = (text("way"), text("reason"));
             format!("override {unit} {way}{item} {end}: {reason}")
         }
+    };
+    shown(&title, max)
+}
+
+/// What stopped, why, and the command that goes on. Where that is too long the reason is
+/// cut. A part of a command is none, so one that does not fit even without the reason is
+/// left out.
+fn stopped(on: &str, body: &Value, max: usize) -> String {
+    let text = |field: &str| body[field].as_str().unwrap_or_default();
+    let count = |s: &str| s.chars().count();
+    let what = match text("what") {
+        "sync" => "sync with GitHub",
+        _ => "release run",
+    };
+    let head = shown(&format!("{on}: the {what} stopped"), max);
+    let left = max - count(&head);
+    // Each part is masked by itself, so that no part's mask takes in the next.
+    let command = shown(text("command"), usize::MAX);
+    let mut end = String::new();
+    if !command.is_empty() {
+        end = format!("; to go on: {command}");
     }
+    if count(&end) > left {
+        end.clear();
+    }
+    let mut reason = shown(text("reason"), usize::MAX);
+    if !end.is_empty() {
+        reason.truncate(reason.trim_end_matches('.').len());
+    }
+    // Without the colon and the space before it.
+    let room = (left - count(&end)).saturating_sub(2);
+    if reason.is_empty() || room == 0 {
+        return head + &end;
+    }
+    format!("{head}: {}{end}", shown(&reason, room))
 }
 
 /// Fit to leave the fleet: known secrets and home paths masked, on one line, and at most
