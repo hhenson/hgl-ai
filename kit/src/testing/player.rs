@@ -584,11 +584,29 @@ fn address(seat: &str, env: &mut serde_json::Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A seat, as [`Player::seat`] names one, whose notes `filters` read: `own` where they
-/// read it, else one of any kind with the parts that a filter fixes. `None`: they read
-/// the notes of no seat.
-pub(super) fn seat_read(filters: &[String], own: &str) -> Option<String> {
-    if filters.iter().any(|f| matches(f, &format!("note.{own}"))) {
+/// The seat of a filter that names one exactly, `note.control.desk`: no wildcard, and a seat
+/// that [`Seat`] accepts.
+fn exact_seat(filter: &str) -> Option<&str> {
+    let seat = filter.strip_prefix("note.")?;
+    let exact = !seat.split('.').any(|t| t == "*" || t == ">");
+    (exact && seat_of(seat).is_ok()).then_some(seat)
+}
+
+/// A seat, as [`Player::seat`] names one, whose notes `filters` read. In this order: the
+/// `served` seat that a fixture named, where they read it; a seat that a filter names
+/// exactly, whatever the order of the filters (a wildcard beside it reads the notes of
+/// seats that the unit does not serve, for which the player makes one up); `own`, where
+/// they read it; else one of any kind with the parts that a filter fixes. `None`: they
+/// read the notes of no seat.
+pub(super) fn seat_read(filters: &[String], own: &str, served: Option<&str>) -> Option<String> {
+    let reads = |seat: &str| filters.iter().any(|f| matches(f, &format!("note.{seat}")));
+    if let Some(seat) = served.filter(|s| reads(s)) {
+        return Some(seat.to_owned());
+    }
+    if let Some(seat) = filters.iter().find_map(|f| exact_seat(f)) {
+        return Some(seat.to_owned());
+    }
+    if reads(own) {
         return Some(own.to_owned());
     }
     let models = [
@@ -626,6 +644,8 @@ pub struct Player {
     /// The documents and the replies that the unit's dependencies are given.
     pub fixtures: Fixtures,
     given: u64,
+    /// The seat that a fixture named in `seat`, which the unit serves: [`Player::serves`].
+    served: Option<String>,
 }
 
 impl Player {
@@ -648,7 +668,20 @@ impl Player {
             seat: PLAYED_SEAT.into(),
             fixtures: Fixtures::default(),
             given: 0,
+            served: None,
         })
+    }
+
+    /// Take what a fixture put in `seat` for the seat that the unit serves: its notes are
+    /// given to the inbox that reads them by a wildcard too, and the unit's own ending of
+    /// one is a finding there.
+    pub fn serves_the_seat_named(&mut self) {
+        self.served = (self.seat != PLAYED_SEAT).then(|| self.seat.clone());
+    }
+
+    /// The seat that a fixture named, which the unit serves.
+    pub fn served(&self) -> Option<&str> {
+        self.served.as_deref()
     }
 
     /// The identity that `unit` connects as, as its `hub.toml` declares it: on a host of
