@@ -7,6 +7,7 @@ use crate::{
     job::{check_handoff, id, matches, turn_id},
     prepared::{self, Answer, Bridge},
     redact::single_line,
+    way,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -413,10 +414,8 @@ pub async fn turn(
     // A closing note cannot erase an unpaid round end: the bridge runs the
     // owed round end alone first, and then this note again.
     if c.unpaid {
-        return c.failed(
-            "an owed round end must be paid before the place is removed",
-            None,
-        );
+        let why = "an owed round end must be paid before the place is removed";
+        return c.failed(&way::with(why, &way::renew(&key)), None);
     }
     // Never `--salvage`: work not on the forge keeps the place (#2609).
     // The place is the task's whole place, by its unsuffixed key.
@@ -444,7 +443,7 @@ pub async fn turn(
         .and_then(|(exit, v)| removal(&key, exit, &v))
     {
         Ok(()) => json!({"outcome":"clean","place_removed":true,"messages":c.distil()}),
-        Err(why) => c.failed(&why, None),
+        Err(why) => c.failed(&way::with(&why, &way::remove(&key)), None),
     }
 }
 

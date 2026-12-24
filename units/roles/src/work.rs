@@ -1093,6 +1093,21 @@ impl Trees {
             return Err(TreeError::Invalid("not an implementor tree".into()));
         };
         let src = &self.checkout;
+        if rec.branch.is_none() && rec.committing.is_none() {
+            // No step has run in this place: it was removed and made anew since the commit.
+            // Then only the forge can still have it, there or in what stands on it.
+            let known = format!("{head}^{{commit}}");
+            if let Some(tip) = self.origin_head(file, branch).await?
+                && self.git.output(src, ["cat-file", "-e", &known])?.ok
+                && self.holds(src, &tip, head)?
+            {
+                self.keep(src, local, None)?;
+                return Ok(Ok(false));
+            }
+            return Ok(Err(Refused::Blocked(format!(
+                "the tree was made anew, and the task's branch on the forge lacks {head}, which was committed for the owed round end"
+            ))));
+        }
         let at = self.rev(src, "HEAD")?;
         let why = match self.off_branch(src, local)? {
             Some(why) => Some(why),

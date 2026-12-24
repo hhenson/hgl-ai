@@ -60,6 +60,11 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+/// Tree's refusal of a place that was removed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Removed(String);
+
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
     env: &Env,
@@ -83,10 +88,11 @@ pub async fn request(
         if value["code"] == "in-use" {
             bail!("in-use");
         }
-        bail!(
-            "{}",
-            single_line(value["error"].as_str().unwrap_or("command failed"), 512)
-        );
+        let why = single_line(value["error"].as_str().unwrap_or("command failed"), 512);
+        if value["code"] == "removed" {
+            return Err(Removed(why).into());
+        }
+        bail!("{why}");
     }
     Ok(value)
 }

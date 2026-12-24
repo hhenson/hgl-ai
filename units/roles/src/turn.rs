@@ -14,6 +14,7 @@ use crate::{
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
+    way,
     work::{
         self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Unsent, Until,
         WorkRecord,
@@ -71,6 +72,7 @@ impl Trees {
 
 struct Checkout {
     _lock: File,
+    key: String,
     dir: PathBuf,
     trees: Trees,
     file: TaskFile,
@@ -86,6 +88,8 @@ enum Unmade {
     Refused(Hits),
     /// Another git held the checkout. The next round end can pass.
     Busy,
+    /// The checkout or its journal is not as a round end needs it, and no turn has Git.
+    Blocked,
 }
 
 impl Checkout {
@@ -106,7 +110,10 @@ impl Checkout {
         {
             ensure!(
                 create["branch"] == meta["branch"],
-                "wrong pull request branch"
+                way::with(
+                    "wrong pull request branch",
+                    &way::branch(&made["key"], create)
+                )
             );
         }
         let root = launch::task_dir(made)?.canonicalize()?;
@@ -149,6 +156,7 @@ impl Checkout {
         }
         Ok(Self {
             _lock: lock,
+            key: format!("{}={}={}", j.binding.host, j.repo(), j.issue()),
             dir,
             trees,
             file,
@@ -308,6 +316,7 @@ impl Checkout {
         self.unmade.replace(match result {
             Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
             Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
+            Ok(Err(Refused::Blocked(_))) => Some(Unmade::Blocked),
             _ => None,
         });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
@@ -320,6 +329,8 @@ impl Checkout {
             .trees
             .push_checkpoint(&self.dir, &self.file, committed)
             .await;
+        let blocked = matches!(pushed, Ok(Err(Refused::Blocked(_))));
+        self.unmade.replace(blocked.then_some(Unmade::Blocked));
         let refusal = match pushed {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -537,7 +548,7 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
     let outcome = match unmade {
         Some(Unmade::Refused(_)) => "blocked",
         Some(Unmade::Busy) => "busy",
-        None => return fail(j, result, why, None),
+        Some(Unmade::Blocked) | None => return fail(j, result, why, None),
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));
@@ -598,6 +609,9 @@ async fn execute(
         // An ended make can have taken the tree: free it below.
         _ if control.ended().is_some() => Err(anyhow::anyhow!("ended before the run")),
         Ok(made) => run_held(env, j, &made, (&runs, idle), out, control).await,
+        Err(e) if e.is::<launch::Removed>() => {
+            anyhow::bail!(way::with(&e.to_string(), &way::reopen(&key)))
+        }
         Err(e) => return Err(e),
     };
     let early = control.ended();
@@ -679,13 +693,16 @@ async fn run_held(
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
-    let prior = ck.reconcile(j)?;
+    let prior = ck.reconcile(j).map_err(|e| way::unread(e, &ck.key))?;
     let mut start = ck.trees.head()?;
     // A local writer id is not its bridge end envelope id. Leave the
     // durable journal alone until the bridge supplies the latter.
     ensure!(
         prior.active.is_none() || j.owed.is_some(),
-        "unfinished writer needs the bridge's owed.turn end id"
+        way::with(
+            "unfinished writer needs the bridge's owed.turn end id",
+            &way::renew(&ck.key)
+        )
     );
     // Nobody has seen a merge that a dead role left before its launch. One that it was
     // committing is its round end's.
@@ -702,7 +719,7 @@ async fn run_held(
             .trees
             .off_branch(&ck.trees.checkout, ck.file.local().unwrap())?
     {
-        anyhow::bail!("{reason}");
+        anyhow::bail!(way::with(&reason, &way::renew(&ck.key)));
     }
     let mut held = j
         .owed
@@ -726,7 +743,10 @@ async fn run_held(
         let kept = kept.map(|c| c.committed);
         ensure!(
             owed.committed.is_none() || kept.is_none() || owed.committed == kept,
-            "the owed round end has another commit in the journal than at the bridge"
+            way::with(
+                "the owed round end has another commit in the journal than at the bridge",
+                &way::renew(&ck.key)
+            )
         );
         ck.recover(j, &writer)?;
         let (mut end, mut committed) = match owed.committed.as_ref().or(kept.as_ref()) {
@@ -817,6 +837,9 @@ async fn run_held(
                     fail(j, &mut result, &format!("{left}: {reason}"), None);
                 } else if told.is_some() && bound {
                     fail(j, &mut result, &reason, None);
+                } else if matches!(unmade, Some(Unmade::Blocked)) {
+                    let why = way::with(&reason, &way::renew(&ck.key));
+                    fail(j, &mut result, &why, None);
                 } else {
                     unpaid_end(j, &mut result, &reason, unmade.as_ref());
                 }
@@ -903,7 +926,10 @@ async fn run_held(
             // Its head is checked, and an open question holds it as it does a pass. The
             // operator asked, so the turn says that no Ready went out.
             Cause::Override(..) if waiting.is_empty() => Ok(()),
-            Cause::Override(..) => Err(anyhow::anyhow!(ask::refusal(&waiting))),
+            Cause::Override(..) => {
+                let why = way::question(&waiting, j.repo(), j.issue());
+                Err(anyhow::anyhow!(why))
+            }
         };
         match (fits, &ck.file.branch) {
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
@@ -1215,7 +1241,7 @@ async fn review_turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let prior = work::read_work(&ck.dir)?;
+    let prior = work::read_work(&ck.dir).map_err(|e| way::unread(e.into(), &ck.key))?;
     ensure!(
         prior.active.is_none()
             && prior.held.is_none()

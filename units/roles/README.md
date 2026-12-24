@@ -407,6 +407,41 @@ earlier turn named one. Otherwise, or while a question to the owner holds the
 task, the turn fails with the reason. The Ready has the request in `override`,
 and its text says that no pass is stated. No bridge starts this turn yet.
 
+## Ways out
+
+Each state in which the unit refuses, waits or stops, against the card in
+`design/v3/3-contracts.md` (#4781). A role is a command and serves no way itself.
+`src/way.rs` has the texts that name one. `anew` stands for this, with KEY as
+`HOST=REPO=ISSUE`:
+
+1. `hgl-ai bridge override tree remove KEY --reason TEXT` saves the work on the host.
+2. Push what it saved to the task's branch, and move the saved file away.
+3. `hgl-ai tree reopen KEY --reason TEXT`. The next turn makes the place at the pushed head.
+
+| State | Way past it |
+| --- | --- |
+| A release test or a check at fault holds back the Ready | `hgl-ai bridge override ready REPO#N HEAD`. Roles runs that turn; the bridge refuses the way so far |
+| An open question to the owner holds the Ready, or that override | The answer. One that nothing will answer: `hgl-ai thread override close ID`, then `hgl-ai coordinator override step REPO#N assign` for a turn that withdraws it |
+| HEAD is off the task's branch, an operation of Git is in progress, or history was rewritten | The next writer's repair where it can, else `anew` |
+| The journal cannot be read, names a writer that the bridge does not, or has another commit than the bridge | `anew` |
+| An owed commit is not in a place that was made anew | Push it to the task's branch. The round end then finds it on the forge and is paid |
+| The forge refuses a push | It is tried again. Mend the cause at the forge, or `anew` with the work pushed by hand |
+| The forge can never take an owed commit | **None yet**: the bridge has to set the debt aside |
+| Hygiene or the size limit refuses a file that the change needs | **None yet**: it needs a way of the bridge and a field of the turn request |
+| Tree refuses a place that was removed while its task goes on | `hgl-ai tree reopen KEY` |
+| A pull request's branch is not the tree's | `hgl-ai bridge override tree set-branch KEY BRANCH` |
+| A closing turn cannot remove the place, or its round end is owed | `hgl-ai bridge override tree remove KEY`, or `anew` for the debt |
+| A merge of `main` was spoiled | The worker's own `hgl-ai roles merge-again` |
+| Another Git process, a held lock, or a tree in use | None is needed: it is tried again |
+| A process of an earlier run survives KILL (`in-use`) | None here: restart the host |
+| A run does not end, or fails | Its limits end it; `hgl-ai coordinator override step REPO#N assign`, or `review` |
+| A review, a sign-off or a contract read gives no answer, or its diff is over 16 MiB | `hgl-ai coordinator override step REPO#N review` for a review, else `hgl-ai land override merge REPO#PR HEAD` |
+| A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
+| A request that does not fit its contract | None here: `hgl-ai bridge override drop NOTE`, then `hgl-ai coordinator override step REPO#N assign` |
+
+The round end takes an owed commit as paid without a push only in a place with no
+journal of its own, and only where the task's branch on the forge holds that commit.
+
 ## Review
 
 A reviewer takes the task by issue at the head of one `note.review.v2`.

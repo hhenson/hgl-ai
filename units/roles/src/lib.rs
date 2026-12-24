@@ -35,6 +35,7 @@ mod service;
 mod soft_limit;
 mod target;
 mod turn;
+mod way;
 pub mod work;
 pub use git::Git;
 

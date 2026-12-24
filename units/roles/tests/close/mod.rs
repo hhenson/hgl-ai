@@ -129,6 +129,8 @@ fn a_refused_removal_keeps_the_place_and_returns_its_drafts_with_the_refusal() {
         assert_eq!(r["messages"], example()["result"]["messages"]);
         let why = r["failure"]["why"].as_str().unwrap();
         assert!(why.starts_with(&format!("tree remove {code}: ")), "{why}");
+        let way = "`hgl-ai bridge override tree remove host-a=demo=12 --reason TEXT`";
+        assert!(why.contains(way), "{why}");
     }
     // A replay after the holder removed the place is clean, the same drafts.
     f.remove.answer("already-gone.json").unwrap();
