@@ -256,10 +256,10 @@ async fn an_issue_with_more_text_than_one_answer_holds_comes_in_parts() {
     assert!(parts > 3, "{parts}");
     assert_eq!(texts.len(), 4);
     assert_eq!(texts[0]["text"], long.as_str());
-    for id in 1..=3 {
+    for (id, comment) in (1..).zip(&texts[1..]) {
         let text = format!("{id}{}", "x".repeat(100_000));
         assert_eq!(
-            (&texts[id]["comment"], &texts[id]["text"]),
+            (&comment["comment"], &comment["text"]),
             (&json!(id), &json!(text))
         );
     }
