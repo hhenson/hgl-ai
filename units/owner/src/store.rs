@@ -577,10 +577,12 @@ async fn at_hand(
     let Some(doc) = hub.doc_get(&format!("{THREAD}{}", ev.thread)).await? else {
         return Ok(None);
     };
-    let (t, broken) = match mend::readable(&doc.value, &ev.thread) {
+    let (mut t, mut broken) = match mend::readable(&doc.value, &ev.thread) {
         Some(t) => (t, false),
         None => (mend::mended(&ev.thread, &doc.value, opened, &ev.at)?, true),
     };
+    // Two under one id cannot both be kept beside the record, which would stop this close too.
+    broken |= mend::one_each(hub, &mut t).await?;
     let value = doc.value;
     Ok(Some((t, doc.revision, Some(Raw { value, broken }))))
 }

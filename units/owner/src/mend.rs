@@ -3,13 +3,15 @@
 //! still be read; the override's record has the one before. It does the same for what is kept
 //! beside a record, as one that cannot be read there stops each write that has to use it.
 
+use std::collections::BTreeSet;
+
 use hgl_ai_kit::{Hub, HubError, hub::nats::MAX_MESSAGE_BYTES};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::{
     gate::forget,
-    model::{Answer, Change, Decision, Message, Thread, ThreadKind, ThreadState},
+    model::{Answer, Change, Decision, Message, Thread, ThreadKind, ThreadState, derived},
     schema,
     store::{
         ANSWERED, CHANGE, DECISION, Dropped, ENVELOPE_ROOM, Opened, Result, WHOLE, Whole, encode,
@@ -72,6 +74,61 @@ pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -
     }
     readable(&value, id)
         .ok_or_else(|| HubError::Invalid(format!("the record of {id} cannot be mended")).into())
+}
+
+/// Give each message of `t` an id of its own. Where several have one id, it stays with the one that
+/// is kept whole beside the record by it, or with the first. Another keeps its words under a new
+/// id, and the same one again goes. Whether there was such an id.
+pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread) -> Result<bool> {
+    let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
+    for id in t.messages.iter().flat_map(|m| m.id.clone()) {
+        if !seen.insert(id.clone()) {
+            twice.insert(id);
+        }
+    }
+    for id in &twice {
+        let kept: Option<Message> = match hub.doc_get(&format!("{WHOLE}{}.{id}", t.id)).await {
+            Ok(doc) => {
+                doc.and_then(|doc| serde_json::from_value(doc.value["message"].clone()).ok())
+            }
+            Err(HubError::Invalid(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        part(t, id, kept.as_ref());
+    }
+    Ok(!twice.is_empty())
+}
+
+/// [`one_each`] for the messages with this `id`, of which `kept` is beside the record.
+fn part(t: &mut Thread, id: &str, kept: Option<&Message>) {
+    let all = t.messages.iter().enumerate();
+    let all = all.filter(|(_, m)| m.id.as_deref() == Some(id));
+    let of_kept = |m: &Message| kept.is_some_and(|kept| m.is_of(kept));
+    let own = all.clone().find(|(_, m)| of_kept(m)).or(all.clone().next());
+    let Some((own, holder)) = own.map(|(i, m)| (i, m.clone())) else {
+        return;
+    };
+    let others: Vec<_> = all.map(|(i, _)| i).filter(|i| *i != own).collect();
+    let (mut n, mut again) = (0u64, Vec::new());
+    let mut there = vec![holder];
+    for i in others {
+        if there.iter().any(|m| t.messages[i].is_of(m)) {
+            again.push(i);
+            continue;
+        }
+        there.push(t.messages[i].clone());
+        let new = loop {
+            let new = derived("message-again", &format!("{}.{id}.{n}", t.id));
+            n += 1;
+            if !t.has(&new) {
+                break new;
+            }
+        };
+        t.messages[i].id = Some(new);
+    }
+    for i in again.into_iter().rev() {
+        t.messages.remove(i);
+    }
 }
 
 // ---- Beside the record ----
@@ -354,6 +411,30 @@ mod tests {
         assert!(t.answer.is_none() && t.messages.is_empty() && t.title != "Another?");
     }
 
+    /// Two messages with one id: the one that is kept by it has it, the other one a new id. The
+    /// same one again is one.
+    #[test]
+    fn each_message_gets_its_own_id() {
+        let mut other = message("m-1");
+        other["body"] = json!("Other words.");
+        let raw = json!({ "messages": [message("m-1"), other, message("m-1"), message("m-2")] });
+        for (kept, own) in [
+            (None, "m-1"),
+            (Some(message("m-1")), "m-1"),
+            (Some(other), "Other words."),
+        ] {
+            let mut t = mended(ID, &raw, None, AT).unwrap();
+            let kept: Option<Message> = kept.map(|m| serde_json::from_value(m).unwrap());
+            part(&mut t, "m-1", kept.as_ref());
+            let ids: BTreeSet<_> = t.messages.iter().flat_map(|m| m.id.clone()).collect();
+            assert_eq!((ids.len(), t.messages.len()), (3, 3));
+            let has = t.messages.iter().find(|m| m.id.as_deref() == Some("m-1"));
+            assert_eq!(has.unwrap().body, own);
+            let said: BTreeSet<_> = t.messages.iter().map(|m| m.body.as_str()).collect();
+            assert_eq!(said, BTreeSet::from(["m-1", "m-2", "Other words."]));
+        }
+    }
+
     /// What is beside a record stays whole or not at all: no part of it says something else.
     #[test]
     fn what_is_beside_the_record_stays_whole_or_goes() {
@@ -378,6 +459,8 @@ mod tests {
         let by_decision = format!("{WHOLE}{ID}.{imported}");
         let imported = json!({ "id": imported, "sender": "owner", "at": AT,
             "body": "Decision dec-1: So.", "links": [{ "to": "demo#99" }] });
+        let mut signed = imported.clone();
+        signed["user"] = json!("github:o");
         let mut struck = line.clone();
         struck["struck_at"] = json!(3);
         for (name, value, new) in [
@@ -425,6 +508,12 @@ mod tests {
                 &by_decision,
                 json!({ "message": imported, "n": 3 }),
                 Mend::Good,
+            ),
+            // The owner said the same here, under the same id.
+            (
+                &by_decision,
+                json!({ "message": signed, "n": 3 }),
+                Mend::Removed,
             ),
             // One with no id, by the number that it was dropped with, also where that is the id of
             // another message by now.

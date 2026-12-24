@@ -249,7 +249,9 @@ Each state in which the unit refuses, waits or stops, against the card in
   still open in it, or mends its record. With neither it is refused.
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
   of the override has the one before. A record that names another thread gives nothing: the question
-  comes from `doc.owner.opened`, and no word of the owner is moved.
+  comes from `doc.owner.opened`, and no word of the owner is moved. Where two messages have one id,
+  the one that is kept beside the record by it has it, or else the first, and the other gets an id
+  of its own.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
   that is not what the record has or shortened, is removed too, and no other write takes words from

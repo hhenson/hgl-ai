@@ -879,6 +879,62 @@ async fn an_old_message_is_moved_once() {
     assert!(more.is_empty(), "{more:?}");
 }
 
+/// Two messages of the record have one id, and only one of them can be kept by it. The close gives
+/// the other its own, also where one is kept by then, and the thread goes on.
+#[tokio::test]
+async fn two_messages_with_one_id_both_stay() {
+    for broken in [true, false] {
+        for kept in [None, Some(0), Some(1)] {
+            let case = format!("{broken} {kept:?}");
+            let fleet = Fleet::new().await;
+            let one = Tuning {
+                messages_kept: 1,
+                ..Tuning::default()
+            };
+            let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+            let mut up = started.unwrap();
+            fleet.question(&mut up).await;
+            fleet.said("r-2", accept(Q)).await;
+            let owners = fleet.thread(Q).await["messages"][0].clone();
+            let other = json!({ "id": "r-2", "sender": "impl-demo#12", "at": owners["at"],
+                "body": "Not the owner's." });
+            let two = [owners, other];
+            let mut change = json!({ "messages": two });
+            if broken {
+                change["seq"] = json!("?");
+            }
+            fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
+            let hub = fleet.owner();
+            if let Some(kept) = kept {
+                let name = format!("doc.owner.whole.{Q}.r-2");
+                let whole: &Value = &two[kept];
+                let whole = json!({ "message": whole, "n": kept });
+                hub.doc_create(&name, whole).await.unwrap();
+            }
+            let damaged = fleet.thread(Q).await;
+
+            let done = fleet.closes("o-1", Q).await;
+            assert_eq!(done.state, State::Done, "{case}: {done:?}");
+            let t = fleet.thread(Q).await;
+            assert!(hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t));
+            let record = &fleet.sent("evt.owner.override")[0].2;
+            assert_eq!(record["before"], damaged, "{case}");
+            fleet.said("r-3", say(Q, "On.")).await;
+            let shown = fleet.show(&["show", Q]).await.unwrap().value;
+            let all = shown["messages"].as_array().unwrap();
+            assert_eq!(all.len(), 4, "{case}: {shown}");
+            for (now, was) in all.iter().zip(&two) {
+                for field in ["sender", "user", "body"] {
+                    assert_eq!(now[field], was[field], "{case}");
+                }
+            }
+            let own = kept.unwrap_or(0);
+            assert_eq!(all[own]["id"], "r-2", "{case}");
+            assert_ne!(all[1 - own]["id"], "r-2", "{case}");
+        }
+    }
+}
+
 /// The whole answer beside the record gives back what the record shortened, and never another
 /// choice.
 #[tokio::test]

@@ -746,7 +746,10 @@ impl Message {
             let (id, _) = self.body.strip_prefix(DECISION_LINE)?.split_once(": ")?;
             Some(self.id.as_deref()? == decision_message(id))
         };
-        ![OWNER, OPERATOR].contains(&self.sender.as_str()) || decision().unwrap_or_default()
+        // What is said here has its user, or the terminal that it came by. An import gives neither.
+        let imported = self.user.is_none() && self.via.is_none();
+        ![OWNER, OPERATOR].contains(&self.sender.as_str())
+            || imported && decision().unwrap_or_default()
     }
 }
 
