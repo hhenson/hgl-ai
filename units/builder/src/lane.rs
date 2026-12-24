@@ -346,10 +346,12 @@ impl Lane {
             )
             .with_cap(remote.cap.as_deref().context("missing remote cap")?)
             .with_waits(cfg.waits.clone())
+            .with_journal(cfg.root.join("remote-commands"))
             .with_checks(remote.checks.as_deref().context("missing remote checks")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
-                Arc::new(lane)
+                let lane = tokio::task::spawn_blocking(move || lane.following()).await?;
+                Arc::new(lane.map_err(|e| anyhow::anyhow!("{e:?}"))?)
             } else {
                 let lane = Arc::new(lane.recorded());
                 let (stop, rx) = tokio::sync::watch::channel(false);
@@ -407,6 +409,13 @@ impl Lane {
             conn.stop.send_replace(true);
             let _ = conn.task.await;
         }
+    }
+    /// A shell can outlast the builder that owned the remote at its start.
+    pub(crate) fn follow_owner(&self) -> Result<()> {
+        let Some(ssh) = &self.ssh else {
+            return Ok(());
+        };
+        ssh.follow_owner().map_err(|e| anyhow::anyhow!("{e:?}"))
     }
     pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
         crate::build::check_build_id(user)?;

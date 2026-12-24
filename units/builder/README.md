@@ -91,8 +91,14 @@ and its removal. The proxy stages requested inputs in remote scratch.
 A checkout stays with its build until every remote command that may write
 there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
-Not looked for after a normal end: a process that left its command's
-session (#3209).
+After a normal end the builder also ends each process that left its
+command's session, by the record's nonce in its environment. It finds
+none that has started with another environment or whose environment
+cannot be read, and on macOS none at all.
+A `build shell` records its commands under the marker of the builder that
+owns the remote. The proxy notes each command in `remote-commands` until
+its end is proven, so the builder and the shells end what any of them has
+lost. A shell needs a builder that has started on the remote.
 A restart applies the same rule to the records of the former builder. It
 stops each cap that still runs and, on Linux, all that it finds of the
 command. A checkout is free again once cap has reported its result
@@ -272,7 +278,8 @@ of the dependency fetch.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout. On a remote, a lost
-  fetch ends before the next fetch of the same clone starts, from whatever checkout.
+  fetch ends before the next fetch of the same clone starts, from whatever checkout and
+  also between the builder and a `build shell`.
 - On macOS the dependency fetch of a unit reads the whole checkout, but no `.git` in it,
   as the unit's manifest names packages beside the unit. It also reads the rustup home.
   Where the Cargo on `PATH` is no rustup proxy, it reads that Cargo's distribution

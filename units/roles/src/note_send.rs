@@ -290,6 +290,8 @@ impl TurnHandler<'_> {
         if let Some(why) = j.silent() {
             anyhow::bail!(why);
         }
+        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        ensure!(!j.owners_words(), crate::said::NO_NOTE);
         if j.triage.is_some() {
             return self.count(d);
         }
@@ -304,7 +306,10 @@ impl TurnHandler<'_> {
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
-            ensure!(out.messages.is_empty(), "already answered the request");
+            ensure!(
+                out.messages.iter().all(crate::ask::is_words),
+                "already answered the request"
+            );
             scope.check(self.trees, review)?;
             about = review.about.clone();
             if d.kind != "blocked" {
@@ -428,6 +433,23 @@ pub fn stamp_ready(
         body["override"] = json!(request);
     }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
+}
+
+/// The Ready of a pin updater's turn at `head`, which `branch` has on the forge. No model
+/// ran, so it names no account, model or family (hgl-ai#3081).
+pub fn pin_ready(job: &Job, branch: &str, head: &str) -> Value {
+    let mut about = job.task();
+    about["head"] = json!(head);
+    let (ready, number) = match job.pr() {
+        Some(pr) => {
+            about["pr"] = json!(pr);
+            ("Ready:", pr)
+        }
+        None => ("Ready for", job.issue()),
+    };
+    let (role, repo) = (&job.role, job.repo());
+    let text = format!("[{role}] {ready} {repo}#{number} at {head}.");
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]

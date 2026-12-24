@@ -104,14 +104,16 @@ impl Remote {
         ssh
     }
 
-    async fn lane(&self) -> Lane {
+    fn settings(&self) -> hgl_ai_builder::lane::Settings {
         let cfg = json!({"host":"host-a","root":self.root.join("proxy"),"tree":"unused","checks":"unused","toolchain":"example","remote":{
                 "alias":self.root,"root":self.root,"platform":"linux","arch":"x86_64",
                 "dialect":"sh","ssh":support("session-ssh"),"tree":self.path("tree"),
                 "checks":self.path("checks"),"cap":self.path("cap")}});
-        let lane = Lane::new(serde_json::from_value(cfg).unwrap())
-            .await
-            .unwrap();
+        serde_json::from_value(cfg).unwrap()
+    }
+
+    async fn lane(&self) -> Lane {
+        let lane = Lane::new(self.settings()).await.unwrap();
         let write = |name: &str, value: Value| {
             fs::write(self.root.join(name), value.to_string()).unwrap();
         };
@@ -153,6 +155,18 @@ impl Remote {
         executable(&block, &format!("#!/bin/sh\n{}\n", self.blocked()));
         let block = block.to_str().unwrap();
         git(src, &["config", "remote.origin.uploadpack", block]);
+    }
+
+    /// tree lists no checkout, and each make waits for ever.
+    fn block_make(&self) {
+        self.set("list.json", "[]");
+        self.unset("tree");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = make ]; then {}; fi\n. {}\n",
+            self.blocked(),
+            support("tree").display()
+        );
+        executable(&self.root.join("tree"), &script);
     }
 
     /// Do `work`, which lasts as long as its command. That names itself (see
@@ -518,18 +532,72 @@ fn a_lost_fetch_ends_before_another_worktree_of_its_clone_is_fetched() {
     let fetch = |src: &str| ssh.fetch_main(src, "demo", &cancel);
 
     remote.block_fetch(&first);
-    let (nonce, lost) = remote.during(
-        || fetch(first.to_str().unwrap()),
-        |_, pid| kill_waiting_helper(pid),
-    );
+    let (nonce, lost) = remote.during(|| fetch(second), |_, pid| kill_waiting_helper(pid));
     assert!(lost.is_err() && runs(&nonce));
     git(&first, &["config", "--unset", "remote.origin.uploadpack"]);
     remote.set("kill-fails", "all\n");
-    let refused = fetch(second);
+    // tree makes no checkout in the clone, so one of another repository does not wait.
+    remote.kills();
+    ssh.settle_outside(&[second.to_owned()]).unwrap();
+    assert_eq!(remote.kills(), 0);
+    let first = first.to_str().unwrap();
+    let refused = fetch(first);
     assert!(refused.is_err() && runs(&nonce), "{refused:?}");
     remote.unset("kill-fails");
-    fetch(second).unwrap();
+    fetch(first).unwrap();
     assert!(!runs(&nonce));
+}
+
+/// hgl-ai#3209: the builder and a `build shell` are two processes with one proxy root.
+#[test]
+fn a_fetch_that_the_builder_or_a_shell_lost_ends_before_the_other_fetches() {
+    let remote = Remote::new();
+    remote.repo();
+    let src = remote.place.join("src");
+    let at = src.to_str().unwrap();
+    let noted = || {
+        let journal = remote.root.join("proxy/remote-commands");
+        remote.unowned().with_journal(journal)
+    };
+    assert!(noted().following().is_err(), "no builder yet");
+    let builder = Remote::owned(noted(), 1);
+    let cancel = Cancel::default();
+    for shell_loses in [true, false] {
+        let shell = noted().following().unwrap();
+        let (loser, other) = match shell_loses {
+            true => (&shell, &builder),
+            false => (&builder, &shell),
+        };
+        remote.block_fetch(&src);
+        let (nonce, lost) = remote.during(
+            || loser.fetch_main(at, "demo", &cancel),
+            |_, pid| {
+                // It is no lost one while its process waits for it.
+                assert!(!other.unsettled());
+                kill_waiting_helper(pid);
+            },
+        );
+        assert!(lost.is_err() && runs(&nonce));
+        git(&src, &["config", "--unset", "remote.origin.uploadpack"]);
+        remote.set("kill-fails", "all\n");
+        assert!(other.fetch_main(at, "demo", &cancel).is_err() && runs(&nonce));
+        remote.unset("kill-fails");
+        other.fetch_main(at, "demo", &cancel).unwrap();
+        assert!(!runs(&nonce) && !other.unsettled());
+        loser.settle(None).unwrap();
+    }
+    // One that a former builder left is ended under the marker of the next.
+    remote.block_fetch(&src);
+    let (nonce, _) = remote.during(
+        || builder.fetch_main(at, "demo", &cancel),
+        |_, pid| kill_waiting_helper(pid),
+    );
+    let next = noted();
+    next.set_owner(2, 1).unwrap();
+    next.take_over(&cancel).unwrap();
+    assert!(!runs(&nonce) && next.unsettled());
+    next.settle(None).unwrap();
+    assert!(!next.unsettled());
 }
 
 /// hgl-ai#3209: a command that ends by itself leaves nothing in another session.
@@ -723,15 +791,7 @@ async fn a_lost_make_ends_before_its_build_counts_as_without_a_checkout() {
     let lane = remote.lane().await;
     lane.exec.set_owner(1, 1).unwrap();
     lane.exec.take_over(&Cancel::default()).unwrap();
-    remote.set("list.json", "[]");
-    // The real stand-in goes on once the make has waited.
-    remote.unset("tree");
-    let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = make ]; then {}; fi\n. {}\n",
-        remote.blocked(),
-        support("tree").display()
-    );
-    executable(&remote.root.join("tree"), &script);
+    remote.block_make();
     let record = build(&head);
     let take = || lane.take(&record, &Cancel::default()).map(|_| ());
     let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
@@ -740,6 +800,34 @@ async fn a_lost_make_ends_before_its_build_counts_as_without_a_checkout() {
     assert!(!lane.free_owned(ID).unwrap() && runs(&nonce));
     remote.unset("kill-fails");
     assert!(lane.free_owned(ID).unwrap() && !runs(&nonce));
+    lane.disconnect().await;
+}
+
+/// hgl-ai#3209: the shell has ended, and only its marker and its lost make are left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_builder_keeps_the_marker_of_a_shell_until_its_lost_make_has_ended() {
+    let remote = Remote::new();
+    let head = remote.repo();
+    let lane = remote.lane().await;
+    lane.exec.set_owner(1, 1).unwrap();
+    lane.exec.take_over(&Cancel::default()).unwrap();
+    let shell = Lane::for_shell(remote.settings()).await.unwrap();
+    remote.block_make();
+    let marker = shell.shell_marker(ID).unwrap();
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, "").unwrap();
+    let record = build(&head);
+    let take = || shell.take(&record, &Cancel::default()).map(|_| ());
+    let (nonce, taken) = remote.during(take, |_, pid| kill_waiting_helper(pid));
+    taken.unwrap_err();
+    remote.set("kill-fails", "all\n");
+    assert!(!shell.free_owned(ID).unwrap());
+    drop(shell);
+    lane.reclaim_shells(None).unwrap();
+    assert!(marker.exists() && runs(&nonce));
+    remote.unset("kill-fails");
+    lane.reclaim_shells(None).unwrap();
+    assert!(!marker.exists() && !runs(&nonce));
     lane.disconnect().await;
 }
 

@@ -9,6 +9,7 @@
 //! script passed as `-EncodedCommand`, so no quoting passes through `cmd.exe`), or POSIX
 //! `sh`. There is no memory cap on a remote.
 
+mod journal;
 mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -1460,11 +1461,14 @@ enum Orphan {
         nonce: String,
         /// What it may write; `None` for a tree command, which picks its checkout itself.
         roots: Option<Vec<String>>,
+        /// The shared clone whose refs it writes too. No checkout is made there.
+        clone: Option<String>,
     },
 }
 
 impl Orphan {
-    /// Whether it may write outside each of the directories `others`.
+    /// Whether it may write outside each of the directories `others`, where tree could make
+    /// a checkout.
     fn leaves(&self, others: &[String]) -> bool {
         let Self::Recorded {
             roots: Some(roots), ..
@@ -1480,7 +1484,9 @@ impl Orphan {
     fn touches(&self, dir: Option<&str>) -> bool {
         let (
             Self::Recorded {
-                roots: Some(roots), ..
+                roots: Some(roots),
+                clone,
+                ..
             },
             Some(dir),
         ) = (self, dir)
@@ -1489,6 +1495,7 @@ impl Orphan {
         };
         roots
             .iter()
+            .chain(clone)
             .any(|root| Path::new(root).starts_with(dir) || Path::new(dir).starts_with(root))
     }
 }
@@ -1498,11 +1505,16 @@ impl Orphan {
 struct Tracked<'a> {
     orphans: &'a Mutex<Vec<Orphan>>,
     orphan: Option<Orphan>,
+    /// Let go only after `orphan` is listed.
+    entry: Option<journal::Entry>,
 }
 
 impl Tracked<'_> {
     fn ended(&mut self) {
         self.orphan = None;
+        if let Some(entry) = self.entry.take() {
+            entry.ended();
+        }
     }
 
     /// The wrapper answered with the command's own status, after emptying its session.
@@ -1596,11 +1608,13 @@ pub struct ShellExecutor {
     kick: Arc<tokio::sync::Notify>,
     /// Commands not proven gone: killed by [`Executor::settle`], and kept until then.
     orphans: Mutex<Vec<Orphan>>,
+    /// The same for all processes that use this proxy root.
+    journal: journal::Journal,
     /// Each remote command is over its time limit (tests).
     expired: AtomicBool,
     /// Bytes of artifacts one step may bring back.
-    /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
-    /// and unrecorded callers.
+    /// `Some` for a builder service lane (BUILD-19) and for `build shell` (BUILD-14), which
+    /// follows the marker of that lane; `None` for unrecorded callers.
     recorded: Option<RemoteOwnership>,
     waits: crate::waits::Live,
     cap: String,
@@ -1641,6 +1655,7 @@ impl ShellExecutor {
             target: Target::Ssh(conn),
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            journal: Default::default(),
             expired: Default::default(),
             recorded: None,
             waits: Default::default(),
@@ -1650,7 +1665,7 @@ impl ShellExecutor {
     }
 
     /// Fence every mutating and kill command to the owner marker.
-    /// The interactive shell borrows the connection without taking ownership.
+    /// The interactive shell takes no ownership: see [`Ssh::following`].
     pub fn recorded(mut self) -> Self {
         let instance_id = super::launch::new_nonce().unwrap_or_else(|_| {
             format!(
@@ -1678,6 +1693,47 @@ impl ShellExecutor {
             *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
         }
         s
+    }
+
+    /// Share the lost commands with each process that names the same `dir`.
+    pub fn with_journal(mut self, dir: PathBuf) -> Self {
+        self.journal = journal::Journal(Some(dir));
+        self
+    }
+
+    /// Record commands under the marker of the builder that owns the remote now, without
+    /// taking it over: `build shell`. The next owner's takeover ends them too.
+    pub fn following(self) -> Result<Self, HostError> {
+        match self.highest_marker()? {
+            Some(marker) => Ok(self.with_owner(marker)),
+            None => Err(HostError::Failed(
+                "no builder has taken this remote yet: start it first".into(),
+            )),
+        }
+    }
+
+    /// Follow a later owner, which can have come since [`Ssh::following`].
+    pub(crate) fn follow_owner(&self) -> Result<(), HostError> {
+        let Some(rec) = &self.recorded else {
+            return Ok(());
+        };
+        let highest = self.highest_marker()?;
+        let mut owner = rec.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if highest > *owner {
+            *owner = highest;
+            rec.superseded.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn highest_marker(&self) -> Result<Option<OwnerMarker>, HostError> {
+        let step = "reading the last remote owner";
+        let cmd = remote_owner::highest_owner(self.dialect, &self.work_dir);
+        let out = self.exec_owner_step(step, cmd, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!("{step}: {}", failure(&out))));
+        }
+        Ok(OwnerMarker::parse(out.stdout.trim()))
     }
 
     /// The remote owner marker bound to this executor, when recorded and set.
@@ -1729,6 +1785,7 @@ impl ShellExecutor {
             target: Target::Container { digest },
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
+            journal: Default::default(),
             expired: Default::default(),
             recorded: None,
             waits: Default::default(),
@@ -1834,15 +1891,16 @@ impl ShellExecutor {
         script: &str,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        self.exec_until(what, roots, script, timeout, &Cancel::default())
+        self.exec_until(what, roots, None, script, timeout, &Cancel::default())
     }
 
     /// [`Self::exec_recorded`], which a cancel ends. The remote command may still run then:
-    /// [`Executor::settle`] ends it.
+    /// [`Executor::settle`] ends it. It may write in the shared clone `clone` too.
     fn exec_until(
         &self,
         what: &str,
         roots: &[String],
+        clone: Option<&str>,
         script: &str,
         timeout: Duration,
         cancel: &Cancel,
@@ -1855,6 +1913,7 @@ impl ShellExecutor {
         let helper = self.helper()?;
         let nonce = super::launch::new_nonce()
             .map_err(|e| HostError::Failed(format!("generating remote record nonce: {e}")))?;
+        let written: Vec<_> = roots.iter().cloned().chain(clone.map(Into::into)).collect();
         let cmd = remote_owner::recorded_command(
             self.dialect,
             &self.work_dir,
@@ -1862,13 +1921,23 @@ impl ShellExecutor {
             helper.as_deref(),
             &nonce,
             what,
-            roots,
+            &written,
             script,
             self.grace_secs(),
         )
         .map_err(HostError::Failed)?;
         let roots = (what != "tree").then(|| roots.to_vec());
-        let mut tracked = self.track(owner, &nonce, roots);
+        let mut tracked = self.track(owner, &nonce, roots, clone);
+        if let Some(orphan) = &tracked.orphan {
+            match self.journal.begin(orphan) {
+                Ok(entry) => tracked.entry = entry,
+                Err(e) => {
+                    tracked.ended();
+                    let why = format!("noting a remote command: {e}");
+                    return Err(HostError::Failed(why));
+                }
+            }
+        }
         let out = self.exec_raw(
             &cmd.cmdline,
             cmd.stdin.as_deref(),
@@ -1882,13 +1951,21 @@ impl ShellExecutor {
 
     /// Track a recorded command from its start. A PowerShell start has its own list,
     /// [`RemoteOwnership::cancelled_starts`].
-    fn track(&self, owner: OwnerMarker, nonce: &str, roots: Option<Vec<String>>) -> Tracked<'_> {
+    fn track(
+        &self,
+        owner: OwnerMarker,
+        nonce: &str,
+        roots: Option<Vec<String>>,
+        clone: Option<&str>,
+    ) -> Tracked<'_> {
         Tracked {
             orphans: &self.orphans,
+            entry: None,
             orphan: (self.dialect == Dialect::Posix).then(|| Orphan::Recorded {
                 owner,
                 nonce: nonce.into(),
                 roots,
+                clone: clone.map(Into::into),
             }),
         }
     }
@@ -2239,10 +2316,23 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         // They stay listed while they are killed: a second caller must not read an
         // empty list. A command still running here is not among them.
         let mut orphans = self.orphans().clone();
+        // A lost one is listed here before its file is let go, so none is missed.
+        for lost in self.lost()? {
+            if !orphans.contains(&lost) {
+                orphans.push(lost);
+            }
+        }
         orphans.retain(pick);
         for orphan in orphans {
             match self.kill_orphan(&orphan) {
-                Ok(()) => self.orphans().retain(|o| *o != orphan),
+                Ok(()) => {
+                    self.orphans().retain(|o| *o != orphan);
+                    if let Orphan::Recorded { nonce, .. } = &orphan
+                        && let Err(error) = self.journal.forget(nonce)
+                    {
+                        tracing::warn!(%nonce, %error, "an ended command stays noted as lost");
+                    }
+                }
                 Err(e) => {
                     unproven.get_or_insert(e);
                 }
@@ -2255,13 +2345,38 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         self.orphans.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The lost commands of every process that uses this proxy root.
+    fn lost(&self) -> Result<Vec<Orphan>, HostError> {
+        let lost = self.journal.lost();
+        lost.map_err(|e| HostError::Failed(format!("reading the lost remote commands: {e}")))
+    }
+
+    /// End a command of a former owner. It cannot start any more, but the takeover of
+    /// `mine` can still be at work when a `build shell` follows that marker.
+    fn kill_former(&self, mine: OwnerMarker, nonce: &str) -> Result<(), HostError> {
+        let helper = self.helper()?.unwrap_or_default();
+        let cmd = remote_owner::guarded_kill_nonce(&self.work_dir, mine, &helper, nonce)
+            .map_err(HostError::Failed)?;
+        let out = self.exec_guarded(&cmd, SHORT)?;
+        if out.ok && remote_owner::parse_kv_usize(&out.stdout, "left") == Some(0) {
+            return Ok(());
+        }
+        Err(HostError::Failed(format!(
+            "killing the former remote command {nonce}: {}",
+            failure(&out)
+        )))
+    }
+
     fn kill_orphan(&self, orphan: &Orphan) -> Result<(), HostError> {
         self.reachable()?;
         match orphan {
             Orphan::Pid(pid) => self
                 .exec_line(&self.dialect.kill_tree(*pid), SHORT)
                 .map(|_| ()),
-            Orphan::Recorded { owner, nonce, .. } => self.kill_recorded_nonce(*owner, nonce),
+            Orphan::Recorded { owner, nonce, .. } => match self.owner() {
+                Some(mine) if mine > *owner => self.kill_former(mine, nonce),
+                _ => self.kill_recorded_nonce(*owner, nonce),
+            },
         }
     }
 
@@ -2354,17 +2469,17 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         }
     }
 
-    /// Git in `cwd`, which may write `roots`, for as long as a fetch of main may take.
+    /// Git in `cwd` for as long as a fetch of main may take. It may write in `clone` too.
     fn fetch_until(
         &self,
         cwd: &str,
         args: &[&str],
-        roots: &[String],
+        clone: Option<&str>,
         cancel: &Cancel,
     ) -> Result<Out, HostError> {
         let script = self.dialect.git(cwd, args);
         let limit = self.waits.get().fetch_main;
-        let out = self.exec_until("git", roots, &script, limit, cancel);
+        let out = self.exec_until("git", &[cwd.to_owned()], clone, &script, limit, cancel);
         if cancel.is_cancelled() {
             // The caller can hold the lock of the fetch until this returns.
             self.settle(Some(cwd))?;
@@ -2490,7 +2605,7 @@ impl Executor for Ssh {
     }
 
     fn git_until(&self, cwd: &str, args: &[&str], cancel: &Cancel) -> Result<Out, HostError> {
-        self.fetch_until(cwd, args, &[cwd.to_owned()], cancel)
+        self.fetch_until(cwd, args, None, cancel)
     }
 
     fn fetch_main(&self, src: &str, _repo: &str, cancel: &Cancel) -> Result<(), HostError> {
@@ -2500,11 +2615,11 @@ impl Executor for Ssh {
         if !found.ok || clone.is_empty() {
             return Err(HostError::Failed("cannot find the shared clone".into()));
         }
-        // A lost fetch in another worktree writes the same refs, and its caller has given
-        // the lock of the fetch back.
+        // A lost fetch in another worktree, or of a `build shell`, writes the same refs, and
+        // its caller has given the lock of the fetch back.
         self.settle(Some(clone))?;
-        let roots = [src.to_owned(), clone.to_owned()];
-        if self.fetch_until(src, super::FETCH_MAIN, &roots, cancel)?.ok {
+        let fetched = self.fetch_until(src, super::FETCH_MAIN, Some(clone), cancel)?;
+        if fetched.ok {
             Ok(())
         } else {
             Err(HostError::Failed("cannot fetch origin/main".into()))
@@ -2702,7 +2817,7 @@ impl Executor for Ssh {
         };
         let mut tracked = recorded
             .as_ref()
-            .map(|(owner, nonce)| self.track(*owner, nonce, Some(step_roots)));
+            .map(|(owner, nonce)| self.track(*owner, nonce, Some(step_roots), None));
         let transport_started = Instant::now();
         if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
             std::thread::spawn(move || {
@@ -3102,7 +3217,7 @@ impl Executor for Ssh {
     }
 
     fn unsettled(&self) -> bool {
-        !self.orphans().is_empty()
+        !self.orphans().is_empty() || self.lost().map_or(true, |lost| !lost.is_empty())
     }
 
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
@@ -3120,13 +3235,7 @@ impl Executor for Ssh {
             return Ok(None);
         }
         self.reachable()?;
-        let step = "reading the last remote owner";
-        let cmd = remote_owner::highest_owner(self.dialect, &self.work_dir);
-        let out = self.exec_owner_step(step, cmd, SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!("{step}: {}", failure(&out))));
-        }
-        Ok(OwnerMarker::parse(out.stdout.trim()).map(|marker| marker.locks))
+        Ok(self.highest_marker()?.map(|marker| marker.locks))
     }
 
     fn superseded(&self) -> bool {
