@@ -55,8 +55,14 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
+/// Who gave an answer or said a message: the name of a login.
+pub(crate) const LOGIN: &[&str] = &["user", "handle"];
+
 /// Where the services of each unit say that they run.
 const ALIVE: &[&str] = include!(concat!(env!("OUT_DIR"), "/alive.rs"));
+
+/// The owner's threads: the questions, and what the deputy proposed.
+const ASKED: &str = "doc.owner.thread.";
 
 pub fn sources() -> impl Iterator<Item = Source> {
     let alive = ALIVE.iter().map(|of| all(of, "alive.v1", &[]));
@@ -121,8 +127,8 @@ const SOURCES: [Source; 11] = [
     // Its questions, and the answers with what came of them.
     // Not who gave them: reading needs no sign-in, and that is the name of a login.
     Source {
-        without: &["user", "handle"],
-        ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
+        without: LOGIN,
+        ..all(ASKED, "doc.owner.thread.v1", &[])
     },
     all(
         "doc.usage.account.",
@@ -202,18 +208,21 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
     out
 }
 
-fn leave_out(v: &mut Value, names: &[&str]) {
+/// What a proposal's card `shows` stays whole: a rule can have a field of such a name, and the
+/// owner sees all that a tap changes.
+pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     match v {
         Value::Object(m) => {
             m.retain(|name, _| !names.contains(&name.as_str()));
-            m.values_mut().for_each(|v| leave_out(v, names));
+            (m.iter_mut().filter(|(name, _)| *name != "shows"))
+                .for_each(|(_, v)| leave_out(v, names));
         }
         Value::Array(a) => a.iter_mut().for_each(|v| leave_out(v, names)),
         _ => {}
     }
 }
 
-fn mask(v: &mut Value) {
+pub(crate) fn mask(v: &mut Value) {
     match v {
         Value::Object(m) => m.values_mut().for_each(mask),
         Value::Array(a) => a.iter_mut().for_each(mask),
@@ -270,6 +279,11 @@ impl Default for Feed {
 impl Feed {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A document as the pages have it, with secrets masked.
+    pub(crate) fn doc(&self, name: &str) -> Option<Value> {
+        self.state().docs.get(name)?.value.clone()
     }
 
     pub fn changes(&self) -> watch::Receiver<u64> {
@@ -469,6 +483,19 @@ fn over(task: &Value, old: Time) -> bool {
         && (state["since"].as_str())
             .and_then(parse_stamp)
             .is_some_and(|at| at < old)
+}
+
+/// A thread of the owner's as the hub has it now, and the same as a page is given it.
+pub async fn thread(hub: &dyn Hub, id: &str) -> Result<Option<(Value, Value)>, HubError> {
+    let Some(doc) = hub.doc_get(&format!("{ASKED}{id}")).await? else {
+        return Ok(None);
+    };
+    let source = SOURCES
+        .into_iter()
+        .find(|s| s.of == ASKED)
+        .expect("a source");
+    let shown = source.read(doc.value.clone()).map_err(HubError::Invalid)?;
+    Ok(shown.map(|shown| (doc.value, shown)))
 }
 
 /// Read when a page asks for one, and not followed.

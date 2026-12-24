@@ -34,7 +34,7 @@ export function holding(main, pointer) {
   const under = pointer && document.elementFromPoint(pointer.x, pointer.y);
   const writes = document.activeElement?.matches("textarea") ? document.activeElement : null;
   const at = [under?.closest(ROW) ?? under?.closest(`:has(> ${ROW})`), writes?.closest(ROW)]
-    .filter((e) => e && main.contains(e) && !e.querySelector("[data-send]:disabled"));
+    .filter((e) => e && main.contains(e) && !e.querySelector(":is([data-send], [data-tap]):disabled"));
   const said = getSelection();
   const range = said.rangeCount && !said.isCollapsed ? said.getRangeAt(0) : null;
   const selects = range?.intersectsNode(main) ? range : null;
@@ -90,12 +90,17 @@ function attributes(old, next) {
   for (const { name } of [...old.attributes]) if (!next.hasAttribute(name)) old.removeAttribute(name);
   for (const { name, value } of next.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
   // What the reader has set is a property, which the attribute no longer changes.
-  if (old.matches("input[type=radio]")) old.checked = next.checked;
+  if (old.matches("input[type=radio], input[type=checkbox]")) old.checked = next.checked;
   else if (old.matches("input, textarea") && old.value !== next.value) old.value = next.value;
 }
 
 function same(old, next, hold, did) {
   if (old.isEqualNode(next)) return;
+  // Its buttons say what its text said, so with a part of it held none of it changes.
+  if (old.nodeType === Node.ELEMENT_NODE && old.matches("[data-whole]") && hold?.range?.intersectsNode(old)) {
+    did.owed = true;
+    return;
+  }
   if (old.nodeType === Node.ELEMENT_NODE) {
     attributes(old, next);
     children(old, next, hold, did);

@@ -1,6 +1,8 @@
+import * as threads from "./find.js";
 import * as model from "./model.js";
 import { change, holding, pace, released } from "./smooth.js";
-import { canSignIn, onSession, onSignOut, send, signedIn } from "./session.js";
+import { canSignIn, onSession, onSignOut, send, signedIn, touch } from "./session.js";
+import { tapping } from "./tap.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -25,7 +27,7 @@ function bar(used, pace, full) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
+const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "", box: "", thread: null, aim: null, listAt: 0 };
 const now = () => Date.now() + state.offset;
 const { list, some } = model;
 const timed = (ms, from) => model.clock(ms, from, state.status?.weekday_days ?? 6);
@@ -173,8 +175,8 @@ function landedSays(day, most = 5) {
 }
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
-function statusView({ active, queue }, day, open) {
-  const calls = model.forPerson(state.docs, active, open);
+function statusView({ active, queue }, day, open, proposed) {
+  const calls = model.forPerson(state.docs, active, open, proposed);
   const { signIns, tasks: persons } = calls;
   const waiting = active.filter((r) => !r.person && r.waits);
   const working = active.filter((r) => !r.person && !r.waits).length;
@@ -192,6 +194,7 @@ function statusView({ active, queue }, day, open) {
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
         // Last, so that nothing stands behind a time that counts.
         `The oldest was asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`) : null,
+      proposed.length ? fact("Proposals", `${some(proposed.length, "waits", "wait")} for your tap. The oldest came ${model.when(proposed[0].since, now())}.`) : null,
       signIns.length ? fact("Sign-in", signIns.map((s) => h("div", { "data-row": s.name }, `${s.act}.`))) : null,
       persons.length ? fact("For a person", persons.slice(0, 3).map((r) => h("div", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, r.act))), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null,
       silent.length ? fact("Silent", h("a", { href: "#health" }, some(silent.length, "service")), ": ",
@@ -261,8 +264,9 @@ async function reply(id) {
   }
 }
 
-/** One question as a card. A signed-in reader answers an open one on it. */
-function questionCard(q) {
+/** One question as a card. A signed-in reader answers an open one on it. `alone`: its thread
+ *  stands below it. */
+function questionCard(q, alone = false) {
   const mine = q.open && signedIn();
   const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
     o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
@@ -281,10 +285,56 @@ function questionCard(q) {
     q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
     q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
-    q.messages.length ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
-      q.older ? h("p", { class: "quiet" }, `${q.older} older not shown.`) : null,
+    q.messages.length && !alone ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
+      q.older ? h("p", null, threadLink(q.id, null, `${q.older} older, in the whole thread`)) : null,
       h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
     q.open ? answering(q) : null);
+}
+
+const cards = () => model.proposals(state.docs, state.status, now());
+const taps = tapping({
+  send, touch, signedIn, now, draw: () => draw(true),
+  find: (row) => { const { open, doing, over } = cards(); return [...open, ...doing, ...over].find((p) => p.row === row); },
+});
+
+const factView = (f) => [h("dt", null, f.name),
+  h("dd", null, f.long ? h("div", { class: "long", tabindex: "0" }, rich(f.says)) : f.block ? h("pre", null, f.says)
+    : f.code ? h("code", null, f.says) : f.url ? a(f.url, f.says) : prose(f.says))];
+
+/** The end of a proposal's card: its buttons, or how one gets them. */
+function deciding(p, { busy, off, why }) {
+  const failed = why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null;
+  const waits = p.state === "waiting";
+  if (!waits && !p.back) return failed;
+  if (!signedIn()) {
+    return h("div", { class: "answer quiet" }, failed, !waits ? null : canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to decide it here."]
+      : h("small", null, "This page cannot take a tap: no sign-in is set up."));
+  }
+  const face = taps.face(p);
+  const press = (what, kind, label) => h("button", { type: "button", class: kind, "data-tap": what, "data-card": p.row, "data-face": face, "aria-label": `${label}: ${p.sentence}`, disabled: off ? "" : null }, label);
+  return h("div", { class: "answer" },
+    h("div", { class: "press" }, waits ? [press("accept", null, busy || "Do it"), press("decline", "plain", "Leave it")] : press("back", "plain", busy || "Take it back")),
+    p.touch ? h("small", null, "It changes what the deputy may do, so you touch your passkey again first.") : null, failed);
+}
+
+/** What the deputy proposed or did, as a card. A signed-in reader decides one that waits. */
+function proposalCard(p) {
+  const waits = p.state === "waiting";
+  // Also without a sign-in: a card that changes under the reader says so.
+  taps.face(p);
+  const tap = taps.of(p);
+  const head = waits ? "● Proposal for you" : p.by === "table" && p.state === "done" ? "Done by the deputy itself" : p.deputy ? "Proposal of the deputy" : "Your change";
+  const tags = [p.act, waits && p.deputy && "by the deputy", `${p.deputy ? "proposed" : "asked"} ${model.when(p.since, now())}`].filter(Boolean).join(", ");
+  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row, "data-whole": "" },
+    h("p", { class: "tags" }, h("b", null, head), " ", h("small", null, tags)),
+    h("h3", null, prose(p.sentence)),
+    p.facts.length ? h("dl", { class: "shows" }, p.facts.map(factView)) : null,
+    tap.changed.length ? h("div", { class: "failed", role: "alert" }, h("b", null, "▲ It has changed since you first saw it"), h("ul", null, tap.changed.map((x) => h("li", null, x)))) : null,
+    p.state === "doing" ? h("p", null, h("b", null, tap.at ? `Still under way since your tap, ${clock(tap.at)}` : `Still under way, proposed ${clock(p.at)}`)) : null,
+    p.became ? h("p", { class: p.became.bad ? "bad" : null }, h("b", null, p.became.says), p.by === "tap" ? " after your tap" : "", " ", h("small", null, clock(p.became.at)),
+      p.became.did ? [". ", a(p.became.did.url, prose(p.became.did.says))] : null) : null,
+    (waits || p.back) && tap.off && !tap.busy ? h("p", { role: "status" }, "✓ Your tap is recorded.", waits ? "" : " What comes of it is on a card of its own.") : null,
+    deciding(p, tap));
 }
 
 /** An answered card leaves the first screen, so that says where it went. */
@@ -296,10 +346,10 @@ function questionsView() {
   const shown = model.found(over, state.words);
   return [
     h("section", { class: "cards" }, h("h2", null, "Open questions ", h("small", null, open.length ? `${open.length}, those that hold up a task first` : "")),
-      open.length ? open.map(questionCard) : h("p", { class: "empty card" }, "No question waits for you.")),
+      open.length ? open.map((q) => questionCard(q)) : h("p", { class: "empty card" }, "No question waits for you.")),
     h("section", { class: "cards" }, h("h2", null, "Answered and closed ", h("small", null, String(over.length))),
       over.length ? h("input", { id: "words", type: "search", placeholder: "Find by words", "aria-label": "Find by words", value: state.words }) : null,
-      shown.length ? shown.map(questionCard) : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
+      shown.length ? shown.map((q) => questionCard(q)) : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
   ];
 }
 
@@ -402,6 +452,8 @@ function loadView() {
 }
 
 const MOST = 5;
+/** The proposals that ended lately and stand open on the first screen. */
+const LATELY = 3;
 
 /** A build or test run that is going: what it is for, its time against the usual one, its step. */
 const runItem = (r) => {
@@ -432,11 +484,18 @@ function tasksView() {
   const [day] = model.days(all.landed, now());
   const { active, queue, unready } = all;
   const { open } = model.questions(state.docs, state.status);
-  const status = statusView(all, day, open);
+  const { open: proposed, doing, over } = cards();
+  const status = statusView(all, day, open, proposed);
+  // In one list, so that a card which goes on keeps its element.
+  const shown = [...proposed, ...doing, ...over.slice(0, LATELY)];
+  const older = over.slice(LATELY);
   return [
     answeredNote(),
-    h("div", { class: open.length ? "beside even" : null, "data-part": "status" }, status, open.length ? h("section", null, questionCard(open[0]),
-      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null) : null),
+    h("div", { class: open.length || shown.length ? "beside even" : null, "data-part": "status" }, status, open.length || shown.length ? h("section", null,
+      open.length ? questionCard(open[0]) : null,
+      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null,
+      h("div", { "data-part": "proposals" }, shown.map(proposalCard)),
+      older.length ? fold("proposals", `${some(older.length, "more proposal")} of the last day`, older.map(proposalCard)) : null) : null),
     h("div", { class: "beside", "data-part": "work" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
@@ -612,7 +671,267 @@ function accountsView() {
         : h("p", { class: "empty card" }, "No window is stated.")));
 }
 
+// ---- The threads ----------------------------------------------------------------------
+
+/** Ask unit owner, through the console: the result, or an Error with the reason. */
+async function ask(body) {
+  let answer;
+  try {
+    answer = await fetch("api/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error("The console did not reply.");
+  }
+  const said = await answer.json().catch(() => null);
+  if (answer.ok && said) return said;
+  const why = said?.error || `The console's answer cannot be read (HTTP ${answer.status}).`;
+  throw Object.assign(new Error(why), { refused: answer.status === 409 });
+}
+
+/** How many times in a row the list goes on by itself to fill the window. The many landings of
+ *  a day come one by one and are one row here. */
+const MOST_FILLS = 10;
+let fills = 0;
+
+const finding = threads.finder(ask, () => {
+  // To the line that was tapped without a glide, so that it is where the page scrolls to.
+  draw(true, state.aim ? 0 : undefined);
+  fill();
+}, () => ({ at: now(), newest: threads.newest(state.docs) }));
+
+/** How far down the page an element is, whatever moves just now. */
+const depth = (e) => (e ? e.offsetTop + depth(e.offsetParent) : 0);
+const inWindow = (e) => {
+  const top = depth(e) - scrollY;
+  return top < innerHeight && top + e.offsetHeight > 0;
+};
+
+/** Read on while the end of the list is in the window. Around a time the rows come on both
+ *  sides, so there the reader asks for them. */
+function fill() {
+  const end = document.querySelector("[data-more]");
+  if (drawn !== "#threads" || !end || finding.held.why || finding.held.shown.around || fills >= MOST_FILLS || !inWindow(end)) return;
+  fills += 1;
+  goOn();
+}
+
+function goOn() {
+  finding.more();
+  draw(true);
+}
+
+function search(wanted) {
+  fills = 0;
+  finding.search(wanted);
+  draw(true);
+}
+
+/** Take what is in the box: a time in it becomes a filter, and the rest stays as words. */
+function submit() {
+  const { words, from, to } = threads.parse(state.box, now());
+  state.box = words;
+  // It can be the text that the page was drawn with, and then drawing does not change it.
+  document.getElementById("box").value = words;
+  search({ ...finding.held.wanted, words, ...(from !== null && { from, to, around: null }) });
+}
+
+const hour = (ms) => h("time", { title: clock(ms) }, model.clock(ms, ms, 0));
+
+/** A hit in its sentence. One with a secret in it comes masked, with nothing to mark, or empty. */
+const sentence = (hit) => {
+  if (hit.before || hit.hit || hit.after) return [hit.before, hit.hit ? h("mark", null, hit.hit) : null, hit.after];
+  return hit.decision?.line ?? "Open the message. Its text is not shown here: it may have a secret in it, or could not be checked.";
+};
+
+const threadLink = (thread, message, ...text) => h("a", { href: threads.address(thread, message) }, ...text);
+
+/** What became of a decision: the newer one in its place, or that it was struck out. */
+function decisionNotes(d) {
+  const newer = d.replaced_by && threads.decision(state.docs, d.replaced_by);
+  return [
+    d.replaced_by ? h("small", { class: "warn" }, "▲ Replaced by a newer decision: ", threadLink(d.replaced_by.thread, newer?.message, newer?.line ?? "read it")) : null,
+    d.struck_at ? h("small", { class: "warn" }, `✕ Struck out ${clock(d.struck_at)}`) : null,
+  ];
+}
+
+const hitView = (t, hit) => {
+  const d = hit.decision;
+  return h("li", null,
+    d ? [h("b", null, "Decided: "), threadLink(t.id, d.message, sentence(hit))] : threadLink(t.id, hit.message, sentence(hit)),
+    " ", h("small", null, clock(d?.at ?? hit.at)), d ? decisionNotes(d) : null);
+};
+
+const about = (t) => [t.kind === "question" ? `Question, ${t.state}` : t.state === "open" ? "Conversation" : `Conversation, ${t.state}`, ...(t.projects ?? [])].join(", ");
+
+const threadRow = ({ key, kind, at, thread: t }) => {
+  const [hit] = t.hits ?? [];
+  return h("li", { "data-row": key }, hour(at), kind === "decision"
+    ? h("div", null, threadLink(t.id, hit.decision.message, sentence(hit)), decisionNotes(hit.decision), h("small", null, "In ", prose(t.title)))
+    : h("div", null, threadLink(t.id, null, prose(t.title)), h("small", null, about(t)),
+      t.hits?.length ? h("ul", { class: "hits" }, t.hits.map((x) => hitView(t, x))) : null));
+};
+
+const LINES = { release: "Release", landing: "Landed", deploy: "Deploy", rule: "Rule" };
+
+/** What stands behind a line of the day: its pull request, or the thread that a rule rests on. */
+function behind({ repo, pr, thread }) {
+  const url = pr && model.link(state.status?.pr_url, repo, pr);
+  if (url) return a(url, `${repo}#${pr}`);
+  return /^[qc]-[0-9a-f]{8}$/.test(thread ?? "") ? threadLink(thread, null, "its thread") : null;
+}
+
+const lineRow = ({ key, at, line }) =>
+  h("li", { class: finding.held.shown.around === line.at ? "event on" : "event", "data-row": key }, hour(at),
+    h("div", null, h("button", { type: "button", "data-around": line.at, "data-line": key, title: "Show the list around this time" }, `${LINES[line.kind] ?? line.kind}: `, prose(line.text)), " ", h("small", null, behind(line))));
+
+const listRow = (r) => {
+  if (r.kind === "line") return lineRow(r);
+  if (r.kind !== "landings") return threadRow(r);
+  return h("li", { class: "event", "data-row": r.key }, hour(r.at),
+    fold(r.key, some(r.lines.length, "landing"), h("ul", { class: "rows" }, r.lines.map(lineRow))));
+};
+
+const choice = (field, value, on, label) =>
+  h("label", null, h("input", { type: "checkbox", "data-filter": field, value, checked: on ? "" : null }), " ", label);
+
+function searchBox() {
+  const { wanted } = finding.held;
+  const repos = threads.projects(state.docs, wanted.projects);
+  const chosen = threads.filters(wanted, now(), clock);
+  return h("form", { id: "find", role: "search" },
+    h("div", { class: "box" },
+      h("input", { id: "box", type: "search", placeholder: "Words, “a phrase”, or a time: last week, 22 Dec", "aria-label": "Search the threads by words or a time", autocomplete: "off", value: state.box }),
+      h("button", { type: "submit" }, "Find")),
+    chosen.length ? h("p", { class: "chips" }, chosen.map((f) => h("button", { type: "button", "data-row": f.id, "data-drop": f.id, "aria-label": `Remove the filter: ${f.says}` }, f.says, " ✕"))) : null,
+    fold("filters", "Filters",
+      repos.length ? h("fieldset", { "data-part": "projects" }, h("legend", null, "Project"), repos.map((p) => choice("projects", p, wanted.projects.includes(p), p))) : null,
+      h("fieldset", { "data-part": "changes" }, h("legend", null, "What it changed"), Object.entries(threads.CHANGES).map(([kind, label]) => choice("changes", kind, wanted.changes.includes(kind), label))),
+      h("fieldset", { "data-part": "decided" }, h("legend", null, "Decisions"), choice("decided", "decided", wanted.decided, "Decisions only"))));
+}
+
+/** Whether a thread has changed since the list was read, and could be in it. */
+const isOld = ({ shown, mark }) => threads.newest(state.docs) > mark.newest && (shown.to === null || shown.to > mark.at);
+
+function threadsView() {
+  const { held } = finding;
+  if (!held.begun) finding.search();
+  const { shown, pages, busy, why, wanted } = held;
+  const days = shown ? threads.rows(pages, shown, state.docs, held.mark.at, now()) : [];
+  const other = shown && shown !== wanted;
+  const asked = shown ? threads.says(shown, now(), clock) : "";
+  return [
+    h("h2", null, "Threads ", h("small", null, "every question and conversation, the newest first")),
+    searchBox(),
+    why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", why, other ? " This is still the list of the search before. " : " ", h("button", { type: "button", "data-again": "" }, "Try again")) : null,
+    h("p", { class: "quiet busy", role: "status", "data-part": "busy" }, busy ? "Searching…" : ""),
+    shown && !busy && !why && isOld(held) ? h("p", { "data-part": "new" }, h("button", { type: "button", "data-again": "" }, "Something has changed since. Show it")) : null,
+    days.map((d) => h("section", { class: "day", "data-part": d.id }, h("h3", null, d.day), h("ol", { class: "card list rows" }, d.rows.map(listRow)))),
+    shown && !days.length ? h("p", { class: "empty card", "data-part": "none" }, asked ? `Nothing was found. Searched for: ${asked}.` : "There is no thread yet.") : null,
+    finding.goesOn() ? h("p", { "data-part": "more" }, h("button", { type: "button", "data-more": "", disabled: busy ? "" : null }, shown.around ? "Show more around it" : "Show more")) : null,
+  ];
+}
+
+const ownDoc = (id) => state.docs[`doc.owner.thread.${id}`];
+
+/** The thread that is open, with what was read of it beyond its document. */
+function opened(id, goal) {
+  if (state.thread?.id !== id || state.thread.goal !== goal) state.thread = { id, goal, read: null, busy: null, why: null, begun: false };
+  const t = state.thread;
+  if (drawn !== location.hash) {
+    state.aim = goal;
+    // Opened again, what could not be read is asked for again.
+    if (t.why && !t.read) Object.assign(t, { begun: false, why: null });
+  }
+  const doc = ownDoc(id);
+  const has = doc && !doc.cut && (!goal || doc.messages?.some((m) => m.id === goal));
+  // Its document has only the newest messages, and a long text in it can be cut.
+  const from = goal ?? (doc ? threads.edge(threads.joined(null, doc), "newer") : null);
+  if (!has && from && !t.begun) {
+    t.begun = true;
+    readPlace(t, from);
+  }
+  return { t, doc, shown: threads.joined(t.read, doc) };
+}
+
+/** Read the messages around `message`, or those on one side of it. */
+async function readPlace(t, message, way = null) {
+  Object.assign(t, { busy: way ?? "all", why: null, failed: null });
+  try {
+    const got = await ask(threads.place(t.id, message, way));
+    const before = threads.joined(t.read, ownDoc(t.id));
+    t.read = way ? threads.grown(before, got, message, way) : got;
+    if (way && t.read[way] && t.read.messages.length === before.messages.length) {
+      t.why = `The next message is too long to be shown here. The command hgl-ai thread show ${t.id} shows it.`;
+    }
+  } catch (e) {
+    t.why = String(e.message ?? e);
+    t.failed = [message, way];
+  }
+  t.busy = null;
+  if (state.thread !== t) return;
+  if (way === "older") drawAbove();
+  else draw(true, state.aim ? 0 : undefined);
+}
+
+function readOn(way) {
+  const t = state.thread;
+  const from = threads.edge(threads.joined(t.read, ownDoc(t.id)), way);
+  if (t.busy || !from) return;
+  readPlace(t, from, way);
+  draw(true);
+}
+
+/** Draw older messages above the first one, which stays where the reader has it. */
+function drawAbove() {
+  const first = document.querySelector("#messages > [data-row]");
+  const at = depth(first) - scrollY;
+  draw(true, 0);
+  if (first?.isConnected) scrollBy({ top: depth(first) - scrollY - at, behavior: "instant" });
+}
+
+/** Why a thread has no message here. That it is not there is said only where that is known. */
+function noMessage(t, doc) {
+  if (t.busy) return "Reading the thread…";
+  if (doc) return "It has no message.";
+  const { lost, sources } = state.status;
+  return t.why || lost || sources["doc.owner.thread."] ? "The thread could not be read." : "The hub has no such thread.";
+}
+
+const VIA = { page: "on this page", slack: "in Slack", terminal: "in the terminal" };
+
+const messageView = (m, goal) =>
+  h("li", { class: [m.sender === "owner" && "you", goal && m.id === goal && "goal"].filter(Boolean).join(" ") || null, "data-row": m.id ?? `${m.at} ${m.sender}` },
+    h("small", null, [m.sender === "owner" ? "You" : m.sender, m.model, VIA[m.via], clock(m.at)].filter(Boolean).join(", ")),
+    rich(m.body),
+    m.left_out ? h("small", null, "Pasted text was left out here.") : null,
+    m.links?.length ? h("small", null, "From: ", m.links.map((x, i) => [i ? ", " : "", a(threads.record(x.to, state.status), x.text || x.to)])) : null);
+
+const further = (t, shown, way) => {
+  if (!shown[way]) return null;
+  if (!threads.edge(shown, way)) return h("p", { class: "quiet", "data-part": way }, `${shown[way]} ${way} not shown.`);
+  return h("p", { "data-part": way }, h("button", { type: "button", "data-read": way, disabled: t.busy ? "" : null }, t.busy === way ? "Reading…" : `${some(shown[way], `${way} message`)}: show more`));
+};
+
+function threadView({ thread: id, message: goal }) {
+  const { t, doc, shown } = opened(id, goal);
+  const { open, over } = model.questions(state.docs, state.status);
+  const q = [...open, ...over].find((x) => x.id === id);
+  const decisions = doc?.decisions ?? [];
+  return [
+    h("p", null, h("a", { href: "#threads" }, "← Threads")),
+    q ? h("div", { class: "cards" }, questionCard(q, true)) : h("h2", { class: "title" }, doc ? prose(doc.title) : id, " ", h("small", null, doc ? about(doc) : "")),
+    decisions.length ? h("section", { class: "cards", "data-part": "decisions" }, h("h2", null, "Decided here"),
+      h("ul", { class: "card list" }, decisions.map((d) => h("li", { "data-row": `decision ${d.id}` }, d.message ? threadLink(id, d.message, d.line) : d.line, " ", h("small", null, clock(d.at)), decisionNotes(d))))) : null,
+    h("section", { class: "cards", "data-part": "messages" }, h("h2", null, "Messages"),
+      t.why ? h("p", { class: "failed", role: "alert", "data-part": "why" }, "▲ ", t.why, " ", t.failed ? h("button", { type: "button", "data-retry": "" }, "Try again") : null) : null,
+      further(t, shown, "older"),
+      shown.messages.length ? h("ol", { class: "thread", id: "messages" }, shown.messages.map((m) => messageView(m, goal)))
+        : h("p", { class: "empty card" }, noMessage(t, doc)),
+      further(t, shown, "newer")),
+  ];
+}
+
 const VIEWS = {
+  "#threads": threadsView,
   "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView,
 };
 
@@ -623,6 +942,8 @@ function view(hash) {
     readTimeline(decodeURIComponent(key));
     return taskView(decodeURIComponent(key));
   }
+  const place = threads.addressed(hash);
+  if (place) return threadView(place);
   return VIEWS[hash]?.() ?? tasksView();
 }
 
@@ -639,8 +960,27 @@ const drawing = pace(draw, () => state.status?.draw_ms ?? 1000);
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const glide = () => (still.matches ? 0 : state.status?.glide_ms ?? 300);
 
-/** Draw at once, and only what is not there already. `own`: the reader did it, and waits for it. */
-function draw(own = false) {
+/** To the row that the reader asked for, once it is there. */
+function aim() {
+  // Until its answer has come the list is still the one before.
+  if (!state.aim || (drawn === "#threads" && finding.held.busy)) return;
+  const row = document.getElementById("main").querySelector(`[data-row="${CSS.escape(state.aim)}"]`);
+  if (!row) return;
+  state.aim = null;
+  row.scrollIntoView({ block: "center", behavior: "instant" });
+  scrolled = scrollY;
+}
+
+/** Another view begins at its top, but the list of threads where the reader left it. */
+function begin() {
+  window.scrollTo(0, location.hash === "#threads" ? state.listAt : 0);
+  // The page did that: it is no step back of the reader.
+  scrolled = scrollY;
+}
+
+/** Draw at once, and only what is not there already. `own`: the reader did it, and waits for it.
+ *  `ms`: how long a movement takes. */
+function draw(own = false, ms = glide()) {
   // What is being composed with an input method would be lost.
   if (composing) return;
   const main = document.getElementById("main");
@@ -651,7 +991,8 @@ function draw(own = false) {
   const above = document.getElementById("alerts");
   const warned = above.textContent === wrong.join("");
   const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
-  const page = ["#questions", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+  const page = threads.addressed(location.hash) ? "#threads"
+    : ["#questions", "#threads", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -659,19 +1000,23 @@ function draw(own = false) {
   if (!next || drawn !== location.hash) {
     warn();
     if (next) {
+      const before = drawn;
       main.replaceChildren(...next.childNodes);
       [drawn, held] = [location.hash, null];
+      // A page that is loaded again keeps its place by the browser.
+      if (before !== null) begin();
     }
   } else if (said && warned) held = null;
   else {
-    document.documentElement.style.setProperty("--glide", `${glide()}ms`);
+    document.documentElement.style.setProperty("--glide", `${ms}ms`);
     const focus = document.activeElement;
     const hold = own ? null : holding(main, pointer);
-    held = change(main, next, hold, glide(), warn) ? hold : null;
+    held = change(main, next, hold, ms, warn) ? hold : null;
     // An element that had to be moved lost it.
     if (focus !== document.activeElement && focus?.isConnected) focus.focus({ preventScroll: true });
     if (pointer) read(pointer);
   }
+  aim();
   connection(wrong);
   document.dispatchEvent(new CustomEvent("drawn"));
 }
@@ -709,25 +1054,74 @@ document.addEventListener("input", (e) => {
     drafted(draft, { [field]: e.target.value });
     if (field === "choice") { tries.delete(draft); draw(true); }
   }
+  if (e.target.id === "box") {
+    state.box = e.target.value;
+    // Emptied, as by the browser's own button for that.
+    if (!state.box && finding.held.wanted.words) submit();
+  }
+  const { filter } = e.target.dataset;
+  if (filter) {
+    const { wanted } = finding.held;
+    const { value, checked } = e.target;
+    search({ ...wanted, [filter]: filter === "decided" ? checked : checked ? [...wanted[filter], value] : wanted[filter].filter((x) => x !== value) });
+  }
   if (e.target.id !== "words") return;
   state.words = e.target.value;
   draw(true);
 });
 document.addEventListener("click", (e) => {
-  const id = e.target.dataset?.send;
+  const { send: id, tap, card, face } = e.target.dataset ?? {};
   if (id) reply(id);
+  if (tap) taps.tap(tap, card, face);
+  const button = e.target.closest?.("button");
+  if (!button) return;
+  const { around, line, drop, again, more, retry, read: way } = button.dataset;
+  if (around) {
+    // All that happened then, so no other filter stays.
+    [state.box, state.aim] = ["", line];
+    document.getElementById("box").value = "";
+    search({ ...threads.ALL, around });
+  }
+  if (drop) search(threads.filters(finding.held.wanted, now(), clock).find((f) => f.id === drop).without);
+  if (again !== undefined) {
+    if (finding.held.why) finding.again();
+    else finding.search();
+    draw(true);
+  }
+  if (more !== undefined) goOn();
+  if (way) readOn(way);
+  if (retry !== undefined && state.thread.failed) {
+    readPlace(state.thread, ...state.thread.failed);
+    draw(true);
+  }
 });
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "find") return;
+  e.preventDefault();
+  submit();
+});
+let scrolled = 0;
+document.addEventListener("scroll", () => {
+  const [up, down] = [scrollY < scrolled, scrollY > scrolled];
+  scrolled = scrollY;
+  if (drawn === "#threads") state.listAt = scrollY;
+  if (down) {
+    fills = 0;
+    fill();
+  }
+  // Older messages come as the reader goes back.
+  const older = up && !state.thread?.why && document.querySelector('[data-read="older"]');
+  if (older && inWindow(older)) readOn("older");
+}, { passive: true });
 onSession(() => draw(true));
 onSignOut(() => {
   for (const id of Object.keys(drafts)) drafted(id);
   tries.clear();
+  taps.clear();
 });
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
 }
-window.addEventListener("hashchange", () => {
-  draw(true);
-  if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);
-});
+window.addEventListener("hashchange", () => draw(true));
 setInterval(listen, 1000);
 connect();

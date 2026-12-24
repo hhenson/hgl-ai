@@ -34,9 +34,11 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 // As src/web.rs has it: the page must do with it.
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-/** The page's files from `web`, and `api/live` as `say` writes it. */
-async function serve(web, session) {
+/** The page's files from `web`, and `api/live` as `say` writes it. `find` answers a search: it
+ *  gives a status and a body, or a promise of them. */
+async function serve(web, session, find) {
   const streams = new Set();
+  const taps = [];
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://page").pathname;
     if (path === "/api/live") {
@@ -56,10 +58,32 @@ async function serve(web, session) {
       response.end("{}");
       return;
     }
+    if (path === "/api/find") {
+      let body = "";
+      request.on("data", (more) => { body += more; });
+      request.on("end", async () => {
+        const [status, said] = await find(JSON.parse(body));
+        response.writeHead(status, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(said));
+      });
+      return;
+    }
     // Unit owner has it and has not recorded it, as src/answer.rs tells that.
     if (/^\/api\/threads\/[^/]+\/answer$/.test(path)) {
       response.writeHead(202, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "It is not recorded yet" }));
+      return;
+    }
+    // Unit owner has recorded the tap. Its document comes over the stream.
+    if (/^\/api\/threads\/[^/]+\/proposals\/[^/]+\/[a-z]+$/.test(path)) {
+      let said = "";
+      request.setEncoding("utf8");
+      request.on("data", (more) => { said += more; });
+      request.on("end", () => {
+        taps.push({ path, said: JSON.parse(said) });
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end("{}");
+      });
       return;
     }
     const name = path === "/" ? "index.html" : path.slice(1);
@@ -69,6 +93,7 @@ async function serve(web, session) {
   });
   await new Promise((listening) => { server.listen(0, "127.0.0.1", listening); });
   return {
+    taps,
     url: `http://127.0.0.1:${server.address().port}/`,
     reader: () => new Promise((there) => { server.once("reader", there); }),
     /** The updates, in one piece: they reach the page together. */
@@ -155,9 +180,9 @@ export function start(program) {
 }
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
- *  `session`: what `api/session` says of who is signed in. */
-export async function open(chrome, web, { session = { sign_in: false }, ...settings } = {}) {
-  const site = await serve(web, session);
+ *  `session`: what `api/session` says of who is signed in; `find`: what answers a search. */
+export async function open(chrome, web, { session = { sign_in: false }, find = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, find);
   try {
     return await show(chrome, site, settings);
   } catch (e) {
@@ -197,6 +222,7 @@ async function show(chrome, site, { width = 1280, height = 900, media = [] }) {
   return {
     run, errors, call,
     say: site.say,
+    taps: site.taps,
     type: (text) => call("Input.insertText", { text }),
     pointer: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
     wheel: (x, y, deltaY) => call("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }),

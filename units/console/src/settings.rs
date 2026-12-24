@@ -39,7 +39,7 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
-    /// Seconds for which unit owner's reply to an answer is awaited.
+    /// Seconds for which unit owner's reply to an answer or a search is awaited.
     pub answer_seconds: u32,
     /// Milliseconds for which the page gathers changes before it draws again.
     pub draw_ms: u32,
