@@ -29,8 +29,8 @@ fn marked(dir: &Path, value: &str) -> bool {
     read_file(&dir.join(MARKER), 4096).is_ok_and(|s| s == value)
 }
 
-/// The size of each file and link below `dir`, by its path there. No link is followed, and
-/// a name that is not UTF-8 is left out.
+/// The size of each file and link below `dir`, by its path there. No link is followed. A
+/// path that is not UTF-8 is an error: the list could not name it.
 fn sizes(dir: &Path) -> io::Result<BTreeMap<String, u64>> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![dir.to_path_buf()];
@@ -40,7 +40,10 @@ fn sizes(dir: &Path) -> io::Result<BTreeMap<String, u64>> {
             let meta = path.symlink_metadata()?;
             if meta.is_dir() {
                 dirs.push(path);
-            } else if let Some(name) = path.strip_prefix(dir).ok().and_then(Path::to_str) {
+            } else {
+                let name = path.strip_prefix(dir).ok().and_then(Path::to_str);
+                let name = name
+                    .ok_or_else(|| io::Error::other(format!("the path {path:?} is not UTF-8")))?;
                 found.insert(name.to_owned(), meta.len());
             }
         }
@@ -48,8 +51,12 @@ fn sizes(dir: &Path) -> io::Result<BTreeMap<String, u64>> {
     Ok(found)
 }
 
-fn write_list(dir: &Path) -> io::Result<()> {
+/// Write the list of `dir`, which a check must be able to read again: at most `limit` bytes.
+fn write_list(dir: &Path, limit: u64) -> io::Result<()> {
     let list = serde_json::to_vec(&sizes(dir)?)?;
+    if list.len() as u64 > limit {
+        return Err(io::Error::other("too many files"));
+    }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&list)?;
     file.persist(dir.join(FILES))?;
@@ -259,17 +266,20 @@ impl Cache {
     }
 
     /// Whether the installed SDK still has every file of its list. It reads the metadata
-    /// of each, so only a start and a selection ask; a heartbeat uses what they found.
+    /// of each, so only a start and a selection ask; a heartbeat uses what they found. One
+    /// that is whole again is offered again.
     pub fn whole(&self, tag: &str) -> bool {
         let dir = self.sdk(tag);
         let at = identity(&dir);
-        let Some(why) = damage(&dir) else {
+        let why = damage(&dir);
+        let damaged = self.adoption.damaged.lock();
+        let mut damaged = damaged.unwrap_or_else(|e| e.into_inner());
+        let Some(why) = why else {
+            damaged.remove(&dir);
             return true;
         };
         tracing::warn!(tag, "the installed SDK is damaged: {why}");
         if let Some(at) = at {
-            let damaged = self.adoption.damaged.lock();
-            let mut damaged = damaged.unwrap_or_else(|e| e.into_inner());
             damaged.insert(dir, at);
         }
         false
@@ -579,7 +589,8 @@ impl Cache {
                 }
                 mark(&self.deps, &self.deps.to_string_lossy()).map_err(|e| e.to_string())?;
             }
-            write_list(&sdk).map_err(|e| format!("listing the files of SDK {tag}: {e}"))?;
+            write_list(&sdk, FILES_LIMIT)
+                .map_err(|e| format!("listing the files of SDK {tag}: {e}"))?;
             mark(&sdk, &commit).map_err(|e| e.to_string())?;
             fs::rename(sdk, &dest).map_err(|e| format!("publishing SDK {tag}: {e}"))?;
             if !self.deps_ready() || self.complete(tag).as_ref() != Some(&commit) {
@@ -998,7 +1009,13 @@ mod tests {
         fs::write(&file, "arch").unwrap();
         let damaged = select();
         let offered = local.hgraph_inventory();
+        // Repaired in place: the next selection sees it, without a start.
+        fs::write(&file, "archive").unwrap();
+        let repaired = select();
+        let again = local.hgraph_inventory();
         fs::set_permissions(&staging, original).unwrap();
+        assert_eq!(repaired.unwrap(), Some((TAG.into(), SHA.into())));
+        assert!(again.unwrap().contains_key(TAG));
         assert_eq!(whole.unwrap(), Some((TAG.into(), SHA.into())));
         assert_eq!(
             damaged.unwrap_err(),
@@ -1006,7 +1023,15 @@ mod tests {
         );
         assert!(offered.is_none_or(|tags| tags.is_empty()));
 
+        // So does an install that finds nothing to do.
+        fs::write(&file, "arch").unwrap();
+        assert!(!c.whole(TAG) && !served(&c));
+        fs::write(&file, "archive").unwrap();
+        warm();
+        assert!(served(&c));
+
         // An install of before the list is served as it is.
+        fs::write(&file, "arch").unwrap();
         fs::remove_file(c.sdk(TAG).join(FILES)).unwrap();
         let next = Cache {
             root: c.root.clone(),
@@ -1015,6 +1040,28 @@ mod tests {
         };
         next.startup().unwrap();
         assert!(served(&next));
+    }
+
+    #[test]
+    fn a_list_that_no_check_could_use_is_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file"), "").unwrap();
+        let list = r#"{"file":0}"#;
+        assert!(write_list(tmp.path(), list.len() as u64 - 1).is_err());
+        assert!(!tmp.path().join(FILES).exists());
+        write_list(tmp.path(), list.len() as u64).unwrap();
+        assert_eq!(fs::read_to_string(tmp.path().join(FILES)).unwrap(), list);
+        assert_eq!(damage(tmp.path()), None);
+        // Apple's file system refuses such a name itself.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let name = std::ffi::OsStr::from_bytes(b"\xff");
+            fs::create_dir(tmp.path().join(name)).unwrap();
+            fs::write(tmp.path().join(name).join("inner"), "").unwrap();
+            let why = sizes(tmp.path()).unwrap_err().to_string();
+            assert!(why.contains("not UTF-8"), "{why}");
+        }
     }
 
     #[test]

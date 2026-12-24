@@ -42,44 +42,37 @@ fn disabled_and_foreground_runs_leave_the_store_alone() {
     assert!(!tmp.path().join("lane/fetch.1").exists());
 }
 
-/// hgl-ai#2189: the stop of a build ends its wait, whoever still has the lock.
+/// hgl-ai#2189: a build holds its place here, so it never waits for another's lock.
 #[test]
-fn a_stop_ends_the_wait_for_a_lock_that_another_still_holds() {
+fn a_taken_lock_is_an_answer_at_once_and_the_next_try_has_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let mut store = CxxStore::new(root, "demo", 1 << 20);
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
     let mirror = root.join("mirror.git");
-    let held = [store.root.join("store.lock"), root.join("mirror.lock")]
+    let held = [open().root.join("store.lock"), root.join("mirror.lock")]
         .map(|path| FileLock::lock(&path).unwrap());
     let local = Local::new(root.join("lane"), Default::default(), Default::default());
-    let cancel = Cancel::default();
-    store.cancel = cancel.clone();
-    let (waits, waiting) = std::sync::mpsc::channel();
-    let errors = std::thread::scope(|scope| {
-        let lookup = scope.spawn(|| {
-            waits.send(()).unwrap();
-            store.select("").err().unwrap()
-        });
-        let fetch = scope.spawn(|| {
-            waits.send(()).unwrap();
-            local.main_history(&mirror, "", &cancel).unwrap_err()
-        });
-        for _ in 0..2 {
-            waiting.recv().unwrap();
-        }
-        cancel.cancel();
-        [lookup.join().unwrap(), fetch.join().unwrap()]
-    });
-    for error in errors {
-        assert_eq!(error.to_string(), "stopped");
+    let ws = workspace(root);
+    // With a wait in any of the three, this thread, which holds the locks, stops here.
+    for error in [
+        open().select(&history).err().unwrap(),
+        open().publish(&ws, &tree, true).unwrap_err(),
+        local
+            .main_history(&mirror, "", &Cancel::default())
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
     }
     assert!(!mirror.exists(), "the fetch began without its lock");
-    // The stopped build publishes nothing, and its slot is still cleaned.
-    let ws = workspace(root);
-    let error = store.publish(&ws, &"a".repeat(40), true).unwrap_err();
-    assert_eq!(error.to_string(), "stopped");
     assert!(Path::new(&ws.build).join("ccache").exists());
     drop(held);
+    open().publish(&ws, &tree, true).unwrap();
+    let seed = open().select(&history).unwrap();
+    assert!(seed.is_some());
+    drop(seed);
+    discard(&open().root).unwrap();
 }
 
 #[test]

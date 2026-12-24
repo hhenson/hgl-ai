@@ -20,6 +20,8 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     // The report's own elements that are open, and whether it has any element.
     let mut open: Vec<String> = Vec::new();
     let mut any = false;
+    // The input ended inside the start tag of one of them.
+    let mut began = false;
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
@@ -27,6 +29,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     while let Some(tok) = r.next() {
         // The input ended inside this tag, so it says nothing certain.
         if r.cut && !matches!(tok, Tok::Text(_)) {
+            began = matches!(&tok, Tok::Open { name, .. } if report_element(name));
             break;
         }
         match &tok {
@@ -37,8 +40,10 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 }
             }
             Tok::Close { name, .. } => {
-                if let Some(at) = open.iter().rposition(|o| o == name) {
-                    open.truncate(at);
+                // Only the innermost one can end. Wrong nesting leaves elements open, which
+                // is told as an incomplete report.
+                if open.last() == Some(name) {
+                    open.pop();
                 }
             }
             Tok::Text(_) => {}
@@ -125,7 +130,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         let mut f = Found::new(Severity::Error, "the report is not JUnit XML", 0, 0);
         f.source = source.map(String::from);
         p.errors.push(f);
-    } else if !open.is_empty() || (source.is_some() && (r.cut || !any)) {
+    } else if began || !open.is_empty() || (source.is_some() && (r.cut || !any)) {
         // The writer died or was stopped. What came before still counts.
         if let Some((outcome, msg, kind, text)) = in_result.take() {
             apply(case.as_mut(), outcome, &msg, &kind, &text);

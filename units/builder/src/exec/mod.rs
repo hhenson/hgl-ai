@@ -157,13 +157,9 @@ pub(crate) struct ResourceWait {
 
 impl ResourceWait {
     pub fn new(cancel: &Cancel) -> Self {
-        Self::within("SDK preparation", crate::driver::SDK_WAIT, cancel)
-    }
-
-    pub fn within(what: &'static str, limit: Duration, cancel: &Cancel) -> Self {
         Self {
-            deadline: Some(std::time::Instant::now() + limit),
-            ..Self::unbounded(what, cancel)
+            deadline: Some(std::time::Instant::now() + crate::driver::SDK_WAIT),
+            ..Self::unbounded("SDK preparation", cancel)
         }
     }
 

@@ -274,10 +274,10 @@ pub(super) fn ensure(
     // The active recipe names the file, but the compiler mirror must always
     // belong to the job: it is the compiler whose runtime will load this SDK.
     let tag = read_tag(local, ws, active.unwrap_or(recipe), compiler, cancel)?;
+    // What `inspect` offers follows this check, also for one that was damaged before.
+    cache.whole(&tag);
     if let Some(mut sdk) = cache.inspect() {
-        if let Some(commit) = sdk.commits.remove(&tag)
-            && cache.whole(&tag)
-        {
+        if let Some(commit) = sdk.commits.remove(&tag) {
             return Ok(Some((tag, commit)));
         }
         if !sdk.can_provision {

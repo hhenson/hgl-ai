@@ -697,6 +697,16 @@ fn a_cut_off_junit_report_is_incomplete() {
     );
     let p = read(&format!("{whole}\nwarning: a < b\n"), false);
     assert!(p.errors.is_empty(), "{:?}", p.errors);
+    // A log that ends in the first start tag, and an element that another's end closes.
+    for xml in [
+        "running\n<testsuite name=\"s\"",
+        "<testsuite><testcase name=\"a\"></testsuite>",
+    ] {
+        let p = read(xml, false);
+        assert_eq!(p.errors.len(), 1, "{xml}");
+        assert!(p.errors[0].message.contains("incomplete"), "{xml}");
+        assert!(p.tests.is_empty(), "{xml}");
+    }
 }
 
 #[test]
