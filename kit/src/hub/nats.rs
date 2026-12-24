@@ -58,14 +58,16 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
-    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
-    check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    covers, event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
-    returns, stream_and_subject, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX,
+    Held, Hub, HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision,
+    Revisions, Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable,
+    check_event_filters, check_inbox_filters, check_kv_key, check_message_stream, check_name,
+    control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_sender,
+    is_token, matches, reply_kind, returns, stream_and_subject, unit_of,
 };
 use crate::settings::{self, Every};
+
+mod held;
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
 pub const API_PREFIX: &str = "JS.HUB.API";
@@ -2117,6 +2119,15 @@ impl Hub for NatsHub {
         Ok(revisions(reader, unit, &bucket))
     }
 
+    async fn doc_hold(&self, prefix: &str) -> Result<Held> {
+        let (unit, under) = check_under(prefix)?;
+        Ok(Held::new(held::Bucketed::new(
+            self.conn.clone(),
+            unit,
+            under,
+        )))
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let (unit, keys) = check_prefix(prefix)?;
         let bucket = bucket(unit);
@@ -2190,6 +2201,44 @@ mod tests {
         assert_eq!(watch.next().await.unwrap().unwrap().revision, restored);
         hub.doc_delete(name, restored).await.unwrap();
         assert!(watch.next().await.unwrap().unwrap().is_deleted());
+    }
+
+    /// What an administrator does to a bucket by hand is seen too: a raw delete, a document
+    /// that is not JSON, which is an error until it is mended, and a message taken out.
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_held_set_follows_what_is_done_by_hand() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout = Layout::read(&crate::testing::data::contracts()).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let held = hub.doc_hold("doc.state.by.").await.unwrap();
+        let names = async || {
+            let docs = held.newest().await?;
+            Ok::<_, HubError>(docs.keys().cloned().collect::<Vec<_>>())
+        };
+        for name in ["doc.state.by.a", "doc.state.by.b"] {
+            hub.doc_create(name, Value::from(1)).await.unwrap();
+        }
+        assert_eq!(names().await.unwrap(), ["doc.state.by.a", "doc.state.by.b"]);
+        store.delete("by.a").await.unwrap();
+        assert_eq!(names().await.unwrap(), ["doc.state.by.b"]);
+
+        store.put("by.a", "{".into()).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(names().await, Err(HubError::Invalid(_))));
+        }
+        let last = store.put("by.a", "1".into()).await.unwrap();
+        assert_eq!(names().await.unwrap(), ["doc.state.by.a", "doc.state.by.b"]);
+
+        let stream = server.admin().get_stream("KV_doc_state").await.unwrap();
+        stream.purge().filter("$KV.doc_state.by.a").await.unwrap();
+        assert!(stream.get_raw_message(last).await.is_err());
+        assert_eq!(names().await.unwrap(), ["doc.state.by.b"]);
     }
 
     #[test]

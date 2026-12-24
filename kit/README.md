@@ -55,6 +55,25 @@ its consumer lost, a watch goes on after the last revision that it gave.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
 
+`Hub::doc_hold("doc.state.task.")` holds a copy of those documents in memory, and
+`Held::newest()` is the only way to read it. **It returns only when the copy has everything
+that the hub held under the prefix when it was called.** So a unit that takes a wake finds
+what the wake was published for, where a plain watch can still be behind it.
+
+- A deleted document is not in it. Revisions that a later one replaced before they were read
+  hold nothing up.
+- It waits or gives an error, and never what it had before. After an error call it again. A
+  bucket made again, or put back from an older copy, is read anew.
+- With nothing new it costs one question, whose answer carries the last document written under
+  the prefix. Else it reads what was written since the call before; the first reads all.
+- The answer is a map by name that later calls do not change. A document not written since is
+  the same `Arc`: keep the last answer and compare with `Arc::ptr_eq` to parse only what changed.
+- One that the hub holds and that is not JSON is an error at each call, until it is mended.
+- The question is to the bucket and not to a consumer: the hub answers a write before it counts
+  it as pending for its consumers, and a reader of some keys has no right to a consumer's state.
+- In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no

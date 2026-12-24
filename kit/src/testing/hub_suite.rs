@@ -11,7 +11,9 @@ use serde_json::json;
 
 use crate::clock::utc_stamp;
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
+use crate::hub::{
+    Answer, Deliveries, Delivery, Doc, Draft, Held, Hub, HubError, Revision, SendReceipt,
+};
 use crate::{
     Clock, Ctx, EventStep, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service,
     Unit,
@@ -128,6 +130,9 @@ pub async fn run(f: &dyn Fixture) {
     watches_a_document(f).await;
     watches_a_set_of_documents(f).await;
     Box::pin(ends_a_watch_with_its_bucket(f)).await;
+    Box::pin(holds_a_set_of_documents(f)).await;
+    Box::pin(holds_what_was_written_before_it_was_asked(f)).await;
+    Box::pin(holds_a_bucket_made_again(f)).await;
     deletes_only_the_current_revision(f).await;
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
@@ -1765,6 +1770,145 @@ pub async fn ends_a_watch_with_its_bucket(f: &dyn Fixture) {
     }
     for revision in [first, next] {
         assert_eq!(fresh.next().await.unwrap().unwrap().revision, revision);
+    }
+}
+
+/// The names, values and revisions of a held set now.
+async fn newest(held: &Held) -> Vec<(String, serde_json::Value, Revision)> {
+    let docs = held.newest().await.unwrap();
+    assert!(docs.iter().all(|(name, doc)| *name == doc.name));
+    let row = |d: &Arc<Doc>| (d.name.clone(), d.value.clone(), d.revision);
+    docs.values().map(row).collect()
+}
+
+/// A held set is the documents under its prefix, as `doc_get` gives each: also after more
+/// writes than the hub keeps revisions, deletions, and more documents than one read has.
+pub async fn holds_a_set_of_documents(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let reader = f.connect("rights").await;
+    let (a, b, c) = ("doc.shelf.held.a", "doc.shelf.held.b.2", "doc.shelf.held.c");
+    let held = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&held).await, []);
+    hub.doc_create("doc.shelf.heldover", json!(0))
+        .await
+        .unwrap();
+    assert_eq!(newest(&held).await, []);
+
+    let mut ra = hub.doc_create(a, json!(0)).await.unwrap();
+    let rb = hub.doc_create(b, json!(1)).await.unwrap();
+    let rc = hub.doc_create(c, json!(null)).await.unwrap();
+    let was = held.newest().await.unwrap();
+    assert_eq!(*was[a], hub.doc_get(a).await.unwrap().unwrap());
+    assert_eq!(was[c].revision, rc, "a stored null is a document");
+
+    // Revisions that were not read before a later one, or a deletion, took their place.
+    for n in 1..=10 {
+        ra = hub.doc_update(a, json!(n), ra).await.unwrap();
+    }
+    hub.doc_delete(c, rc).await.unwrap();
+    let is = held.newest().await.unwrap();
+    assert_eq!(is.keys().collect::<Vec<_>>(), [a, b]);
+    assert_eq!((&is[a].value, is[a].revision), (&json!(10), ra));
+    // What was not written is the same value, and the answer before stays as it was.
+    assert!(Arc::ptr_eq(&was[b], &is[b]));
+    assert_eq!((was.len(), &was[a].value), (3, &json!(0)));
+
+    hub.doc_delete(b, rb).await.unwrap();
+    let rb = hub.doc_create(b, json!(2)).await.unwrap();
+    let rc = hub.doc_create(c, json!(3)).await.unwrap();
+    hub.doc_delete(c, rc).await.unwrap();
+    let want = [(a.into(), json!(10), ra), (b.into(), json!(2), rb)];
+    assert_eq!(newest(&held).await, want);
+    // Two that ask at once, and one that begins now.
+    let (one, two) = tokio::join!(newest(&held), newest(&held));
+    assert_eq!((&one[..], &two[..]), (&want[..], &want[..]));
+    let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&fresh).await, want);
+
+    hub.doc_delete(a, ra).await.unwrap();
+    hub.doc_delete(b, rb).await.unwrap();
+    assert_eq!(newest(&held).await, []);
+
+    // More than one read of them, by a set that has read some and by one that has not.
+    let mut many = Vec::new();
+    for n in 0..300 {
+        let name = format!("doc.shelf.held.n{n:03}");
+        let r = hub.doc_create(&name, json!(n)).await.unwrap();
+        many.push((name, json!(n), r));
+    }
+    assert_eq!(newest(&held).await, many);
+    let fresh = reader.doc_hold("doc.shelf.held.").await.unwrap();
+    assert_eq!(newest(&fresh).await, many);
+
+    for not in ["doc.shelf.held", "doc.shelf", "doc.", "", "evt.shelf."] {
+        let refused = hub.doc_hold(not).await.map(drop);
+        assert!(matches!(refused, Err(HubError::Invalid(_))), "{refused:?}");
+    }
+}
+
+/// `newest()` has each write that had its answer when it was called, on another connection
+/// too, while one goes on writing; a deletion likewise.
+pub async fn holds_what_was_written_before_it_was_asked(f: &dyn Fixture) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let hub = f.connect("shelf").await;
+    let held = f.connect("rights").await;
+    let held = held.doc_hold("doc.shelf.seen.").await.unwrap();
+    let (name, other) = ("doc.shelf.seen.a", "doc.shelf.seen.b");
+    let mut at = hub.doc_create(name, json!(0)).await.unwrap();
+    for n in 1..=100 {
+        at = hub.doc_update(name, json!(n), at).await.unwrap();
+        assert_eq!(held.newest().await.unwrap()[name].value, json!(n));
+        let r = hub.doc_create(other, json!(n)).await.unwrap();
+        assert_eq!(held.newest().await.unwrap()[other].revision, r);
+        hub.doc_delete(other, r).await.unwrap();
+        assert!(!held.newest().await.unwrap().contains_key(other));
+    }
+    let written = AtomicU64::new(100);
+    let write = async {
+        for n in 101..=300 {
+            at = hub.doc_update(name, json!(n), at).await.unwrap();
+            written.store(n, Ordering::SeqCst);
+        }
+    };
+    let read = async {
+        loop {
+            let before = written.load(Ordering::SeqCst);
+            let docs = held.newest().await.unwrap();
+            assert!(docs[name].value.as_u64().unwrap() >= before);
+            if before == 300 {
+                break;
+            }
+        }
+    };
+    tokio::join!(write, read);
+}
+
+/// A bucket made again has none of the documents of the old one, whether it ends before
+/// what the set has read, at the same revision or after it.
+pub async fn holds_a_bucket_made_again(f: &dyn Fixture) {
+    let hub = f.connect("shelf").await;
+    let (old, new) = ("doc.shelf.made.old", "doc.shelf.made.new");
+    for past in [None, Some(-1), Some(0), Some(1)] {
+        f.remake("KV_doc_shelf").await;
+        let held = hub.doc_hold("doc.shelf.made.").await.unwrap();
+        hub.doc_create("doc.shelf.made.older", json!(0))
+            .await
+            .unwrap();
+        hub.doc_create("doc.shelf.other", json!(0)).await.unwrap();
+        let last = hub.doc_create(old, json!("old")).await.unwrap();
+        assert_eq!(newest(&held).await.len(), 2);
+        f.remake("KV_doc_shelf").await;
+        let Some(past) = past else {
+            assert_eq!(newest(&held).await, []);
+            continue;
+        };
+        let mut at = hub.doc_create(new, json!(0)).await.unwrap();
+        while at.0 < last.0.saturating_add_signed(past) {
+            at = hub.doc_update(new, json!(at.0), at).await.unwrap();
+        }
+        let docs = newest(&held).await;
+        assert_eq!(docs.len(), 1, "{past}: {docs:?}");
+        assert_eq!((docs[0].0.as_str(), docs[0].2), (new, at), "{past}");
     }
 }
 

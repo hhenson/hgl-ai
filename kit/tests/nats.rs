@@ -969,6 +969,13 @@ async fn a_unit_reads_what_its_unit_toml_consumes() {
         let past = hgl_ai_kit::hub::Revision(second.0 + 1);
         assert_eq!(reader.doc_get_at(name, past).await.unwrap(), None);
         assert_eq!(reader.doc_keys(prefix).await.unwrap(), [name]);
+        let held = reader.doc_hold(prefix).await.unwrap();
+        for value in [2, 3] {
+            let docs = held.newest().await.unwrap();
+            assert_eq!(docs.keys().collect::<Vec<_>>(), [name]);
+            assert_eq!(docs[name].value, json!(value));
+            let _ = owner.doc_update(name, json!(3), second).await;
+        }
         assert!(reader.stream_state(&format!("{prefix}>")).await.is_ok());
     }
     // Its own names, which no unit.toml lists.
@@ -1033,6 +1040,10 @@ async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
         "doc.feed.",
     ] {
         refused(reader.doc_keys(prefix).await);
+        if prefix.ends_with('.') {
+            let held = reader.doc_hold(prefix).await.unwrap();
+            refused(held.newest().await);
+        }
     }
     // A unit that consumes nothing, and a sender of notes that may not read them back: it
     // is not told that its own note is not there.
