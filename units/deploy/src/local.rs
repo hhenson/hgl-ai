@@ -400,6 +400,11 @@ impl Helper for Local {
         }
         match self.selection().await? {
             Selection::Active(slot) => {
+                // One command deadline, taken before the save and the read of the set that
+                // follow, covers all three: nothing starts later than `HELPER_WAIT` after the
+                // save began, and no service round can end the flight for a report that
+                // has just been saved before then (hgl-ai#4658, ruling).
+                let until = Instant::now() + HELPER_WAIT;
                 report.before_start().await?;
                 // Its end goes with the request, and the start itself asks it again.
                 let authority = report.authority()?;
@@ -407,7 +412,6 @@ impl Helper for Local {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
                 };
-                let until = Instant::now() + HELPER_WAIT;
                 invoke(&self.helper, verb, None, until, Some(authority)).await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}

@@ -377,10 +377,16 @@ impl Report for Deployer<'_, '_> {
             Some(self.proof.hub.clock().now() + chrono::Duration::from_std(most)?);
         self.before_wait().await?;
         // The end of a flight changes no report, so only the set says so.
-        if self.ended_meanwhile().await? {
-            return Err(local::Withdrawn.into());
+        // A failed read says nothing of the flight: look again at the next pass, with no
+        // failure pin on the build.
+        match self.ended_meanwhile().await {
+            Ok(true) => Err(local::Withdrawn.into()),
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the set before the hand-over");
+                Err(local::Deferred.into())
+            }
         }
-        Ok(())
     }
     fn authority(&self) -> Result<local::Authority> {
         let until = self.authorised_until.context("no look at the set")?;

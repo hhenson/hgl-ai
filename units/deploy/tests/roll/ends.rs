@@ -502,6 +502,43 @@ async fn an_override_ends_where_only_a_gone_host_is_left() {
     running.stop().await.unwrap();
 }
 
+/// The read of the set before the hand-over fails once: that says nothing of the flight, so
+/// no build is marked failed, and the next pass starts the slot (hgl-ai#4658, ruling).
+#[tokio::test(start_paused = true)]
+async fn a_failed_read_of_the_set_before_the_hand_over_is_looked_at_again() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let hub = f.hub("deploy");
+    let mut local = Fake::new(false);
+    local.handing = Some(tokio::sync::Barrier::new(2));
+    let original = hub.doc_get("doc.deploy.set").await.unwrap().unwrap().value;
+    {
+        let stage = local.handing.as_ref().unwrap();
+        let apply = f.apply(&p, &local);
+        tokio::pin!(apply);
+        tokio::select! {
+            result = &mut apply => panic!("never reached the hand-over: {result:?}"),
+            _ = stage.wait() => {}
+        }
+        edit(&f, "doc.deploy.set", |v| *v = json!("unreadable")).await;
+        stage.wait().await;
+        apply.await.unwrap();
+    }
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+    let r = unit(&f).await;
+    assert_eq!(r["state"], "installing");
+    assert_eq!(r["failed_builds"], json!([]));
+    // The set reads again, and the next pass starts the slot.
+    edit(&f, "doc.deploy.set", |v| *v = original).await;
+    local.handing = None;
+    f.apply(&p, &local).await.unwrap();
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BUILD)));
+    assert_eq!(r["failed_builds"], json!([]));
+    running.stop().await.unwrap();
+}
+
 /// The look at the set has passed, and the start waits in a queue of the helper while the
 /// operator ends the flight (hgl-ai#4647). The start carries the end of its authorisation
 /// and asks it where it starts, after the wait: nothing starts, no build fails, and the
