@@ -54,8 +54,15 @@ impl command::Command for Program {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        if !(ctx.args.is_empty() || ctx.args == ["serve"]) {
-            return Err(command::Usage("bridge [serve] | bridge health".into()).into());
+        let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+        match args.strip_prefix(&["bridge"]).unwrap_or(&args) {
+            [] | ["serve"] => {}
+            ["override"] => return Ok(super::command::list()),
+            ["override", rest @ ..] if ctx.request.is_none() => return way_out(ctx, rest),
+            _ => {
+                let usage = "bridge [serve] | bridge health | bridge override [WAY ITEM ...]";
+                return Err(command::Usage(usage.into()).into());
+            }
         }
         let opts = Options::load_from(&ctx.host_file()?)?;
         let (url, credential) = credential(&opts)?;
@@ -84,6 +91,21 @@ impl command::Command for Program {
             })?;
         Ok(command::Done::new(Value::Null, ""))
     }
+}
+
+/// The hub takes an override from the operator alone, so it goes with the
+/// caller's own `[hub]`, never with the bridge's.
+fn way_out(ctx: &command::Ctx, words: &[&str]) -> Result<command::Done> {
+    let mut contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+    let order = super::command::parse(words, &mut contracts)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let settings = || Ok(kit::settings::load_from(&ctx.host_file()?, "hub")?);
+            let hub = command::hub(ctx, settings).await?;
+            order.send(&*hub).await
+        })
 }
 
 /// The hub's address and the bridge's credential file, which is there.

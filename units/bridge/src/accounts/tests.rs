@@ -453,6 +453,7 @@ fn another_users_adaptor_runs_through_installs_helper() {
         logins: Default::default(),
         file: None,
         played: None,
+        played_tree: None,
     };
     let of = |opts: &Options, own| Program::of(opts, &login("hgl"), own);
     assert_eq!(
