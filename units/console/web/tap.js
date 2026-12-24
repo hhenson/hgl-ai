@@ -23,7 +23,7 @@ export function tapping({ send, touch, signedIn, find, draw, now }) {
     const saw = t.saw ?? first;
     return {
       busy: t.busy ?? "",
-      off: Boolean(t.busy) || t.taken === card.state,
+      off: Boolean(t.busy) || t.taken === card.mark,
       at: t.at ?? null,
       // What nobody knew is settled once the record goes on.
       why: t.why && (t.stays || t.state === card.state) ? t.why : "",
@@ -63,7 +63,7 @@ export function tapping({ send, touch, signedIn, find, draw, now }) {
       // Taken and not recorded yet: it can still be refused.
       if (error) return say({ why: error });
       // The buttons stay off until the proposal's own record goes on.
-      say({ taken: card.state, at: what === "accept" ? now() : null });
+      say({ taken: card.mark, at: what === "accept" ? now() : null });
     } catch (e) {
       if (e.status === 401) say({ why: OUT });
       // A refusal is an end, whatever the card says by then.

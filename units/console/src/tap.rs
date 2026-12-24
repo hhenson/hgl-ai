@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use hgl_ai_kit::{clock::utc_stamp, hub::Draft};
+use hgl_ai_kit::{Hub, HubError, clock::utc_stamp, hub::Draft};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::PublicKeyCredential;
@@ -79,10 +79,64 @@ fn is_of_powers(p: &Value) -> bool {
         .any(|key| key == "powers" || key.starts_with("powers."))
 }
 
+const RULES: &str = "doc.rules.rules";
+
+/// What `key` has in the rules, found as unit rules finds it: null where it is not set.
+fn value_of<'a>(rules: &'a Value, key: &str) -> &'a Value {
+    let Some((section, sub)) = key.split_once('.') else {
+        return &rules[key];
+    };
+    if section == "dispatch_hold" {
+        let mut holds = rules[section]["holds"].as_array().into_iter().flatten();
+        return holds
+            .find(|hold| hold["id"].as_u64().is_some_and(|id| id.to_string() == sub))
+            .unwrap_or(&Value::Null);
+    }
+    let shape = &schema::of("doc.rules.v2")["properties"][section];
+    // The name of an entry can have a dot itself.
+    match sub.split_once('.') {
+        Some((field, name)) if shape.get("additionalProperties").is_none() => {
+            &rules[section][field][name]
+        }
+        _ => &rules[section][sub],
+    }
+}
+
+/// Have `request` count only while its key still has what the card says that it was given.
+/// `Err`: the value that it has now. The revision goes along, so a change between this look
+/// and the write is refused by unit rules, and so is a second tap.
+async fn only_as_set(
+    hub: &dyn Hub,
+    p: &Value,
+    request: &mut Value,
+) -> Result<Result<(), Value>, HubError> {
+    let doc = hub.doc_get(RULES).await?;
+    let (rules, revision) = doc.map_or((Value::Null, 0), |d| (d.value, d.revision.0));
+    let has = value_of(&rules, p["shows"]["key"].as_str().unwrap_or_default());
+    if !schema::same(has, &p["shows"]["then"]) {
+        return Ok(Err(has.clone()));
+    }
+    request["body"]["if_revision"] = json!(revision);
+    Ok(Ok(()))
+}
+
+/// A value of a rule in a sentence.
+fn said_short(v: &Value) -> String {
+    if v.is_null() {
+        return "not set".into();
+    }
+    let text = v.to_string().replace('"', "");
+    match text.char_indices().nth(60) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 /// The request that gives a rule's key its earlier value, never a revert of the whole.
 fn taking_back(p: &Value, thread: &str) -> Option<Value> {
     let shows = p["shows"].as_object()?;
     let (key, before) = (shows.get("key")?, shows.get("now")?);
+    shows.get("then")?;
     let id = p["id"].as_str()?;
     (is_rule(p) && p["state"] == "done").then(|| {
         json!({ "kind": "req.rules.set", "body": {
@@ -93,7 +147,8 @@ fn taking_back(p: &Value, thread: &str) -> Option<Value> {
 }
 
 /// `POST /api/threads/{id}/proposals/{proposal}/{accept, decline or back}`. Each try has an id
-/// of its own: unit owner takes one tap on a proposal, so a second never counts twice.
+/// of its own, and a second never counts twice: unit owner takes one tap on a proposal, and a
+/// rule is taken back only while it has what the proposal gave it.
 pub async fn tap(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -130,7 +185,7 @@ pub async fn tap(
         let why = "Nothing was done: the record no longer has this proposal";
         return fail(StatusCode::CONFLICT, why);
     };
-    let back = match what {
+    let mut back = match what {
         What::Back => match taking_back(p, &id) {
             Some(request) => Some(request),
             None => {
@@ -150,6 +205,24 @@ pub async fn tap(
         .any(|part| !schema::same(&said.seen[*part], &card[*part]))
     {
         return fail(StatusCode::CONFLICT, CHANGED);
+    }
+    if let Some(request) = &mut back {
+        match only_as_set(app.hub.as_ref(), p, request).await {
+            Ok(Ok(())) => {}
+            Ok(Err(has)) => {
+                let why = format!(
+                    "Nothing was done: the rule was changed since. It is {} now, and this card \
+                     had made it {}.",
+                    said_short(&has),
+                    said_short(&p["shows"]["then"])
+                );
+                return fail(StatusCode::CONFLICT, &why);
+            }
+            Err(e) => {
+                let why = format!("Nothing was done: the rules cannot be read. {e}");
+                return fail(StatusCode::SERVICE_UNAVAILABLE, &why);
+            }
+        }
     }
 
     let mut body = json!({
@@ -199,5 +272,33 @@ pub async fn tap(
             Json(json!({})).into_response()
         }
         Err(told) => told.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_found_as_unit_rules_finds_it() {
+        let rules = json!({
+            "tasks_in_hand": 8,
+            "powers": { "task": { "asked": "tap" } },
+            "fleet": { "open_prs": { "a.b": 3 } },
+            "pins": { "x.y": { "by": "deploy" } },
+            "dispatch_hold": { "next": 8, "holds": [{ "id": 7, "by": "owner" }] },
+        });
+        for (key, value) in [
+            ("tasks_in_hand", json!(8)),
+            ("powers.task", json!({ "asked": "tap" })),
+            ("powers.land", Value::Null),
+            ("fleet.open_prs.a.b", json!(3)),
+            ("pins.x.y", json!({ "by": "deploy" })),
+            ("dispatch_hold.7", json!({ "id": 7, "by": "owner" })),
+            ("dispatch_hold.6", Value::Null),
+            ("ways.short", Value::Null),
+        ] {
+            assert_eq!(value_of(&rules, key), &value, "{key}");
+        }
     }
 }

@@ -6,7 +6,7 @@ import { tapping } from "./tap.js";
 
 const RULE = { key: "tasks_in_hand", now: 6, then: 8 };
 const card = (more = {}) => ({
-  row: "c-1/p1", thread: "c-1", id: "p1", state: "waiting", back: false, touch: false, saw: { sentence: "Eight at once.", shows: RULE }, ...more,
+  row: "c-1/p1", thread: "c-1", id: "p1", state: "waiting", mark: more.state ?? "waiting", back: false, touch: false, saw: { sentence: "Eight at once.", shows: RULE }, ...more,
 });
 const failure = (status, message) => Object.assign(new Error(message), { status });
 
@@ -42,6 +42,9 @@ test("a tap says what the card had, and the card waits for its record", async ()
   await p.tap("back");
   assert.equal(p.asked.at(-1)[0], "api/threads/c-1/proposals/p1/back");
   assert.equal(p.says().off, true);
+  // The change back was refused, on a card of its own: this one can be taken back again.
+  p.card = card({ state: "done", back: true, mark: "done, c-1/p2 refused" });
+  assert.equal(p.says().off, false);
 });
 
 test("a double tap is one", async () => {

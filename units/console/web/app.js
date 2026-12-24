@@ -309,7 +309,7 @@ function deciding(p, { busy, off, why }) {
       : h("small", null, "This page cannot take a tap: no sign-in is set up."));
   }
   const face = taps.face(p);
-  const press = (what, kind, label) => h("button", { type: "button", class: kind, "data-tap": what, "data-card": p.row, "data-face": face, disabled: off ? "" : null }, label);
+  const press = (what, kind, label) => h("button", { type: "button", class: kind, "data-tap": what, "data-card": p.row, "data-face": face, "aria-label": `${label}: ${p.sentence}`, disabled: off ? "" : null }, label);
   return h("div", { class: "answer" },
     h("div", { class: "press" }, waits ? [press("accept", null, busy || "Do it"), press("decline", "plain", "Leave it")] : press("back", "plain", busy || "Take it back")),
     p.touch ? h("small", null, "It changes what the deputy may do, so you touch your passkey again first.") : null, failed);
@@ -323,7 +323,7 @@ function proposalCard(p) {
   const tap = taps.of(p);
   const head = waits ? "● Proposal for you" : p.by === "table" && p.state === "done" ? "Done by the deputy itself" : p.deputy ? "Proposal of the deputy" : "Your change";
   const tags = [p.act, waits && p.deputy && "by the deputy", `${p.deputy ? "proposed" : "asked"} ${model.when(p.since, now())}`].filter(Boolean).join(", ");
-  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row },
+  return h("article", { class: `card ask${waits ? " open" : ""}`, "data-row": p.row, "data-whole": "" },
     h("p", { class: "tags" }, h("b", null, head), " ", h("small", null, tags)),
     h("h3", null, prose(p.sentence)),
     p.facts.length ? h("dl", { class: "shows" }, p.facts.map(factView)) : null,
@@ -331,7 +331,7 @@ function proposalCard(p) {
     p.state === "doing" ? h("p", null, h("b", null, tap.at ? `Still under way since your tap, ${clock(tap.at)}` : `Still under way, proposed ${clock(p.at)}`)) : null,
     p.became ? h("p", { class: p.became.bad ? "bad" : null }, h("b", null, p.became.says), p.by === "tap" ? " after your tap" : "", " ", h("small", null, clock(p.became.at)),
       p.became.did ? [". ", a(p.became.did.url, prose(p.became.did.says))] : null) : null,
-    waits && tap.off && !tap.busy ? h("p", { role: "status" }, "✓ Your tap is recorded.") : null,
+    (waits || p.back) && tap.off && !tap.busy ? h("p", { role: "status" }, "✓ Your tap is recorded.", waits ? "" : " What comes of it is on a card of its own.") : null,
     deciding(p, tap));
 }
 

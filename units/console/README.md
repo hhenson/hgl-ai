@@ -275,8 +275,13 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   (`auth/passkey/touch/start`). Its proof goes with the tap, counts once and in that session
   alone, and gives `touched_at`. To leave such a card needs none.
 - **"Take it back"** is on a rule that was set, the last change of its key, within that day. It
-  sends `act` with the key's earlier value, never a `revert`. Unit owner refuses `act` until
-  hgl-ai#3974, and the card says so.
+  sends `act` with the key's earlier value, never a `revert`. The console looks into the rules
+  first: where the key no longer has what the card gave it, nothing is sent and the card says what
+  it has. The request names the revision that was read (`if_revision`), so a change in between, or
+  a second tap, is refused by unit rules. Unit owner refuses `act` until hgl-ai#3974, and the card
+  says so.
+- **A card with selected text** changes only as a whole, once the selection is over, so its
+  buttons never say more than its text (`data-whole`).
 - **Once:** the buttons are off from the tap until the record goes on, and unit owner takes one
   tap on a proposal.
 

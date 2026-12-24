@@ -96,6 +96,11 @@ function attributes(old, next) {
 
 function same(old, next, hold, did) {
   if (old.isEqualNode(next)) return;
+  // Its buttons say what its text said, so with a part of it held none of it changes.
+  if (old.nodeType === Node.ELEMENT_NODE && old.matches("[data-whole]") && hold?.range?.intersectsNode(old)) {
+    did.owed = true;
+    return;
+  }
   if (old.nodeType === Node.ELEMENT_NODE) {
     attributes(old, next);
     children(old, next, hold, did);

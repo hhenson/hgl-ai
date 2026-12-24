@@ -493,11 +493,31 @@ async fn a_rule_is_taken_back_by_its_own_key() {
         rule["ended_at"] = json!("20261223T160200Z");
     });
     let mut desk = Desk::with(&thread).await;
-    let post = desk.readers[0].post(
-        &tap_path("prop-3964-rule", "back"),
-        &seen(&thread, "prop-3964-rule"),
-    );
-    let (status, _, ask) = desk.asks(post, done()).await;
+    let owner = desk.readers[0].clone();
+    let post = || {
+        owner.post(
+            &tap_path("prop-3964-rule", "back"),
+            &seen(&thread, "prop-3964-rule"),
+        )
+    };
+    // No rule at all, and one that the operator changed since.
+    let (status, why) = desk.told(post()).await;
+    assert_eq!((status, why.contains("not set now")), (409, true), "{why}");
+    let rules = desk.hub.connect("rules");
+    let name = "doc.rules.rules";
+    let at = rules
+        .doc_create(name, json!({ "tasks_in_hand": 9 }))
+        .await
+        .unwrap();
+    let (status, why) = desk.told(post()).await;
+    let says = why.contains("It is 9 now, and this card had made it 8");
+    assert_eq!((status, says), (409, true), "{why}");
+
+    let at = rules
+        .doc_update(name, json!({ "tasks_in_hand": 8 }), at)
+        .await
+        .unwrap();
+    let (status, _, ask) = desk.asks(post(), done()).await;
     assert_eq!((status, ask.env.v), (200, 2));
     let session = desk.session();
     assert_eq!(
@@ -505,10 +525,16 @@ async fn a_rule_is_taken_back_by_its_own_key() {
         json!({ "type": "act", "id": TALK, "act": "rule",
             "request": { "kind": "req.rules.set", "body": {
                 "key": "tasks_in_hand", "value": 6, "by": "owner", "thread": TALK,
-                "reason": "The owner took back prop-3964-rule",
+                "reason": "The owner took back prop-3964-rule", "if_revision": at.0,
             } },
             "user": FIRST, "handle": "This Dude", "session": session })
     );
+    // Once it is taken back, the same tap does nothing.
+    rules
+        .doc_update(name, json!({ "tasks_in_hand": 6 }), at)
+        .await
+        .unwrap();
+    assert_eq!(desk.told(post()).await.0, 409);
 }
 
 #[tokio::test]

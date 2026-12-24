@@ -65,6 +65,11 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
     (target.is_object() || target.is_boolean()).then_some((root, target))
 }
 
+/// The whole schema of a contract; null for one that is not compiled in.
+pub(crate) fn of(id: &str) -> &'static Value {
+    &FILES[id]
+}
+
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }

@@ -484,9 +484,11 @@ function facts(p, t, docs, status) {
   if (p.act === "rule" || p.act === "way") {
     add("Key", shows.key ?? body.key, { code: true });
     if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+    else change({ says: "not stated" }, value(body.value));
   } else if (p.act === "deploy") {
     add("Unit", shows.unit ?? body.unit);
     if ("now" in shows || "then" in shows) change(value(shows.now), value(shows.then));
+    else change({ says: "not stated" }, value(body.version));
   } else if (p.act === "land") {
     const { repo, pr, head } = { ...p.request?.about, ...shows };
     if (repo && pr) add("Pull request", `${repo}#${pr}`, { url: link(status.pr_url, repo, pr) });
@@ -495,13 +497,14 @@ function facts(p, t, docs, status) {
   } else if (p.act === "task") {
     issue("Added to");
     if (!body.number) add("In", body.repo);
-    add("Title", shows.title);
-    add("Text", shows.text, { long: true });
+    add("Title", shows.title ?? body.title);
+    add("Text", shows.text ?? body.body, { long: true });
   } else if (p.act === "priority") {
     issue("Task");
     add("Title", shows.title || sentence(titled(docs, `${body.repo}.${body.number}`)).says);
-    const has = (first) => ({ says: first ? "has priority" : "no priority" });
-    if (typeof shows.now === "boolean") change(has(shows.now), has(body.op === "add_label"));
+    // The request alone says which way it goes, also where nothing is known of the issue.
+    const has = (first) => ({ says: first === undefined ? "not stated" : first ? "has priority" : "no priority" });
+    change(has(shows.now), has({ add_label: true, remove_label: false }[body.op]));
   } else if (p.act === "pass") {
     add("To", p.to);
     add("Your words", t.messages?.find((m) => m.id === p.message)?.body, { long: true });
@@ -510,7 +513,15 @@ function facts(p, t, docs, status) {
     const [repo, n] = (p.issue ?? "").split("#");
     add("About", p.issue, { url: link(status.issue_url, repo, n) });
     if (p.instead_of) add("Replaces", "an earlier decision");
-  } else add("Of", body.id ?? body.turn, { code: true });
+  } else if (p.act === "end_run") {
+    const { action, after_secs: secs } = body.decision ?? {};
+    const goes = action === "go-on" ? `goes on, with the next limit in ${secs} s` : action === "end" ? (body.wait ? "the wait ends" : "the run ends") : "not stated";
+    add("Of", body.turn ?? body.wait?.ask, { code: true });
+    add("Then", goes);
+  } else {
+    add("What", { "req.builder.again": "a build", "req.tester.again": "a test run" }[p.request?.kind]);
+    add("Of", body.id, { code: true });
+  }
   return out;
 }
 
@@ -559,16 +570,24 @@ export function proposals(docs, status, now) {
       // It changes what the deputy may do.
       touch: ofPowers(key),
       rule: p.act === "rule" || p.act === "way" ? key : null,
-      had: p.shows !== undefined && "key" in p.shows && "now" in p.shows,
+      had: ["key", "now", "then"].every((part) => part in (p.shows ?? {})),
+      back: false,
+      // It is another one once something came of a tap.
+      mark: p.state,
     };
   }));
-  // Only the last change of a key is taken back: before an older one it had another value.
-  const last = new Map();
-  for (const r of rows) {
-    const place = r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : null;
-    if (r.rule && place !== null && place >= (last.get(r.rule)?.place ?? -Infinity)) last.set(r.rule, { place, row: r.row });
+  // Only the last change of a key is taken back: before an older one it had another value. A
+  // section and a key in it change each other. What was not changed by a proposal is not known
+  // here: src/tap.rs looks into the rules themselves.
+  const rules = rows.filter((r) => r.rule);
+  const place = (r) => (r.state === "doing" ? Infinity : r.state === "done" ? r.ended ?? r.at : -Infinity);
+  const touches = (a, b) => a.rule === b.rule || a.rule.startsWith(`${b.rule}.`) || b.rule.startsWith(`${a.rule}.`);
+  for (const [i, r] of rules.entries()) {
+    const others = rules.filter((o) => o !== r && touches(o, r));
+    r.back = r.state === "done" && r.had && !others.some((o) => place(o) > place(r) || (place(o) === place(r) && rules.indexOf(o) > i));
+    // What became of the change back is on a card of its own.
+    if (r.state === "done") r.mark = [r.state, ...others.map((o) => `${o.row} ${o.state}`)].join(", ");
   }
-  for (const r of rows) r.back = r.state === "done" && r.had && last.get(r.rule)?.row === r.row;
   const old = (a, b) => a.at - b.at || text(a.row, b.row);
   return {
     open: rows.filter((r) => r.state === "waiting").sort(old),
@@ -604,7 +623,8 @@ const signIns = (docs) =>
 
 /**
  * What a person can act on now: the open questions, the `cards` that wait for a tap, the
- * sign-ins that ran out, and the tasks of `active` that stopped for a person. One that waits for an answer is told by its question.
+ * sign-ins that ran out, and the tasks of `active` that stopped for a person. One that waits
+ * for an answer is told by its question.
  * Beside them `blocked`, the tasks of which nobody knows here whether they need a person.
  */
 export function forPerson(docs, active, open, cards = []) {
