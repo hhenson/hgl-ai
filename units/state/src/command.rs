@@ -66,6 +66,14 @@ fn parts_differ(unit: &str) -> String {
     )
 }
 
+fn part_missing(root: &str) -> String {
+    format!(
+        "a part of {0} is missing: read again, and if that stays, \
+         `hgl-ai state override rebuild {0} --reason TEXT` has it folded again",
+        single_line(root, 256)
+    )
+}
+
 /// Why an ended task's timeline is no longer shown, in words for a person.
 /// `first` is the timeline's first part.
 pub(crate) async fn expired(hub: &dyn Hub, first: &Value) -> Result<Option<String>> {
@@ -119,25 +127,36 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
         ),
         "unknown state key"
     );
-    let doc = hub
-        .doc_get(&format!("doc.state.{name}"))
-        .await?
-        .filter(|d| d.value["withdrawn"] != true)
-        .context("no such document")?;
     let names = name.split('.').count();
-    let unit_part = name.starts_with("unit.") && names == 3;
-    let task_part = (name.starts_with("timeline.") || name.starts_with("thread.")) && names == 4;
+    let of_unit = name.starts_with("unit.");
+    let of_task = name.starts_with("timeline.") || name.starts_with("thread.");
+    let unit_part = of_unit && names == 3;
+    let task_part = of_task && names == 4;
+    let count = |first: &Value| first["parts"].as_u64().unwrap_or(1);
+    let stored = hub.doc_get(&format!("doc.state.{name}")).await?;
+    let absent = stored.is_none();
+    let Some(doc) = stored.filter(|d| d.value["withdrawn"] != true) else {
+        // Its other parts can tell that it should be there.
+        if (unit_part || task_part)
+            && let Some((root, n)) = name.rsplit_once('.')
+            && let Ok(n) = n.parse::<u64>()
+            && let Some(first) = hub.doc_get(&format!("doc.state.{root}")).await?
+        {
+            ensure!(!(2..=count(&first.value)).contains(&n), part_missing(root));
+        } else if absent && ((of_unit && names == 2) || (of_task && names == 3)) {
+            let later = hub.doc_keys(&format!("doc.state.{name}.")).await?;
+            ensure!(later.is_empty(), part_missing(name));
+        }
+        bail!("no such document")
+    };
     let root = if unit_part || task_part {
         let (root, n) = name.rsplit_once('.').unwrap();
         let first = hub
             .doc_get(&format!("doc.state.{root}"))
             .await?
-            .context("no first part")?;
+            .with_context(|| part_missing(root))?;
         let n = n.parse::<u64>()?;
-        ensure!(
-            (2..=first.value["parts"].as_u64().unwrap_or(1)).contains(&n),
-            "no such part"
-        );
+        ensure!((2..=count(&first.value)).contains(&n), "no such part");
         if unit_part {
             check_unit_part(&first.value, &doc.value, n)?;
         }
@@ -246,7 +265,8 @@ fn override_request(args: &[&str]) -> Result<Draft> {
     // The request has no such key yet, but any rebuild makes the next read a full one.
     let other = if id.starts_with("doc.state.usual.") || id.starts_with("doc.state.day.") {
         " by its key: `hgl-ai state override rebuild` of another document, such as a task's, \
-         has the next event fold this one again too, but no day that began more than 14 days ago"
+         has the next event fold this one again too, if events give it, but no day that began \
+         more than 14 days ago. One that no event gives stays (hgl-ai#4777)"
     } else {
         ""
     };

@@ -293,26 +293,38 @@ if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
 Such a refusal still has the next event, or start, fold every document again,
-and that corrects the target.
+and that corrects a target that events give. One that no event gives stays: it
+needs a larger record, or one that lists `before` by its digest, which is a change
+of the contract (hgl-ai#4777).
 
 A document that no event gives, and that a fault left, is withdrawn by `rebuild` of
 its key (hgl-ai#4777). If instead the index lost the events, the record's `before`
 has the only copy (for a thread or a timeline only its digest). A document can name
 a later event than state has. If the index has no such event, that is a fault: a
-`rebuild`, a start or the next event of that document replaces it, and the log says
-so. If the journal of an unfinished rebuild is lost, the next writer goes on
-without it and reads everything.
+`rebuild`, a full read or the next event of that document replaces it, and the log
+says so. A start from a saved picture writes only the documents that later events
+change: for a wrong one ask for its `rebuild`. With an empty index a withdrawn
+document keeps the event that it named.
+
+The writer's document has a copy of the change while a rebuild is unfinished. If
+the journal is lost or cannot be read, the next claim writes it again from there and
+finishes it, so the request keeps its one answer. With no copy, as from an earlier
+build, the request is refused as of unknown outcome and never acts again. A copy
+goes at the next claim, and a rebuild of a thread or a timeline has none. If such a
+journal is lost before the kit's record is written, the same ID starts afresh, and
+its `before` is of then.
 
 ### Ways past a stall
 
 | State | Way |
 | --- | --- |
 | An event that state cannot get past | `hgl-ai state override skip ID`, later `unskip ID` |
-| An `unskip` while state reads its history | the same command, once `picture` in health is ok |
+| An `unskip` that is refused | `unskip ID` as a new request, once its cause is gone |
 | A document that is behind, wrong, or that no event gives | `hgl-ai state override rebuild KEY` |
 | A `usual` or `day` document that is wrong | `rebuild` of any other key: the next event folds all |
-| A rebuild whose record is too large | none needed: the next event folds all |
-| Parts of a unit's document that do not fit together | `hgl-ai state override rebuild unit.UNIT` |
+| A rebuild whose record is too large, of a document that events give | none needed: the next event folds all |
+| The same, or a `usual` or `day`, that no event gives | no way yet: it stays, and holds nothing back (hgl-ai#4777) |
+| Parts of a unit's document that do not fit together, or a missing part | `rebuild` of the key without the part number |
 | An ended task's timeline that is not shown | `hgl-ai rules set timeline_kept VALUE` |
 | A rules document that state cannot read | `hgl-ai rules revert N` |
 | A build that cannot fold the history, so its start fails | `deploy` keeps or rolls back to the version before |

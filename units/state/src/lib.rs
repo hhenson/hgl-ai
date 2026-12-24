@@ -1537,13 +1537,25 @@ impl Projector {
     async fn take(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let done = self.apply(hub, msg).await;
         self.0.reading.folded();
-        done.unwrap_or_else(|e| {
-            Handled::Stuck(format!(
-                "{e}; it is tried again, and `hgl-ai state override skip {} --reason TEXT` \
-                 goes on without it",
-                msg.env.id
-            ))
-        })
+        let e = match done {
+            Ok(handled) => return handled,
+            Err(e) => e,
+        };
+        let id = &msg.env.id;
+        // The kit has a message aside while an `unskip` gives it, and answers
+        // that request once. The stream's own delivery is tried again.
+        let way = match hub.doc_get(&format!("doc.state.aside.{id}")).await {
+            Ok(Some(_)) => format!(
+                "it stays aside until a new request, \
+                 `hgl-ai state override unskip {id} --reason TEXT`, is done"
+            ),
+            Ok(None) => format!(
+                "it is tried again, and `hgl-ai state override skip {id} --reason TEXT` \
+                 goes on without it"
+            ),
+            Err(_) => "`hgl-ai state override` lists the ways past it".into(),
+        };
+        Handled::Stuck(format!("{e}; {way}"))
     }
 
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {

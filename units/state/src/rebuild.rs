@@ -7,10 +7,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const NO_EVENTS: &str = "no events for that key";
-// A rebuild drops the picture and the saved one, also where it refuses. So the
-// next event folds everything, and corrects a document too large for a record.
-const TOO_LARGE: &str = "so this document is left to the next event or start, \
+const LOST: &str = "the journal of this rebuild was lost, so whether it acted is not known: \
+    read the document, and ask again under a new ID";
+// What to do where the record is too large. A rebuild drops the picture and the
+// saved one, also where it refuses. So the next event folds everything.
+const FOLDED: &str = "so this document is left to the next event or start, \
     which folds every document again";
+const STRAY: &str = "and no event gives this document, so nothing else withdraws it: \
+    it needs a larger record (hgl-ai#4777)";
+const PARTS: &str = "so give a shorter reason";
 
 // Service::record writes the full before/after pair to KV and publishes
 // that same record inside an EVT envelope. Both must fit before the CAS.
@@ -19,6 +24,7 @@ fn check_rebuild_record(
     req: &Message,
     ov: &Override,
     changed: Changed,
+    too_large: &str,
 ) -> Result<Changed> {
     use hgl_ai_kit::{
         Draft,
@@ -39,7 +45,7 @@ fn check_rebuild_record(
     let body = serde_json::to_value(&record)?;
     ensure!(
         serde_json::to_vec(&body)?.len() <= MAX_DOC_BYTES,
-        "rebuild record exceeds the document limit, {TOO_LARGE}"
+        "rebuild record exceeds the document limit, {too_large}"
     );
     // The kit chooses the claim's event id. Reserve the full id allowed
     // by envelope.v1 and the widest possible revision.
@@ -54,7 +60,7 @@ fn check_rebuild_record(
     };
     ensure!(
         event.encode().len() <= MAX_MESSAGE_BYTES,
-        "rebuild record exceeds the event limit, {TOO_LARGE}"
+        "rebuild record exceeds the event limit, {too_large}"
     );
     Ok(record.changed)
 }
@@ -68,11 +74,32 @@ struct Repair {
     refusal: Option<String>,
 }
 
+// The mark of a document that is withdrawn since no event gives it. With an
+// empty index it keeps its own: the first event that gives it replaces it.
+fn marker(picture: &Picture, old: &Value) -> Result<Value> {
+    let own = &old["folded"];
+    let valid = own["place"].as_u64().is_some_and(|p| p > 0)
+        && own["id"].as_str().is_some_and(hgl_ai_kit::hub::is_id);
+    picture
+        .last()
+        .or_else(|| valid.then(|| pick(own, &["id", "place"])))
+        .context("state has folded no event yet: ask again under a new ID once it has")
+}
+
 fn journal(id: &str) -> String {
     format!("doc.state.rebuild.{id}")
 }
 
 impl Repair {
+    // One whose journal was lost can be without its key. It is a refusal.
+    fn of(self, key: &str) -> Result<Self> {
+        ensure!(
+            self.key == key || (self.key.is_empty() && self.refusal.is_some()),
+            "rebuild key changed"
+        );
+        Ok(self)
+    }
+
     fn refused(key: &str, why: &anyhow::Error) -> Self {
         Self {
             key: key.into(),
@@ -95,11 +122,12 @@ impl Repair {
             days::left_alone(key)
         );
         let old = hub.doc_get(key).await?;
-        let value = match (picture.docs.get(key), &old) {
-            (Some(v), _) => Value::clone(v),
+        let (value, too_large) = match (picture.docs.get(key), &old) {
+            (Some(v), _) => (Value::clone(v), FOLDED),
             // No event gives it, so a fault left it.
             (None, Some(old)) if old.value["withdrawn"] != true => {
-                withdrawn(kind(key), &old.value, picture.last().context(NO_EVENTS)?)
+                let folded = marker(picture, &old.value)?;
+                (withdrawn(kind(key), &old.value, folded), STRAY)
             }
             _ => anyhow::bail!(NO_EVENTS),
         };
@@ -120,6 +148,7 @@ impl Repair {
                 revision: Some(u64::MAX),
                 ..Default::default()
             },
+            too_large,
         )?;
         // An intact target already has its final revision.
         change.revision = if change.before == change.after {
@@ -167,6 +196,7 @@ impl Repair {
                 revision: Some(u64::MAX),
                 ..Default::default()
             },
+            PARTS,
         )?;
         change.after = None;
         change.revision = None;
@@ -241,11 +271,15 @@ impl Repair {
         match hub.doc_update(name, serde_json::to_value(&self)?, at).await {
             Ok(_) => Ok(self),
             Err(HubError::Conflict { .. }) => {
-                let winner = hub
-                    .doc_get(name)
-                    .await?
-                    .context("missing rebuild journal")?;
-                Ok(serde_json::from_value(winner.value)?)
+                let winner = hub.doc_get(name).await?;
+                // None can be read: the caller starts again, and the next
+                // claim takes it from the writer's copy.
+                winner
+                    .and_then(|doc| serde_json::from_value(doc.value).ok())
+                    .ok_or_else(|| {
+                        let (key, expected) = (name.into(), at.0);
+                        HubError::Conflict { key, expected }.into()
+                    })
             }
             Err(err) => Err(err.into()),
         }
@@ -319,7 +353,7 @@ fn folded_parts(
                 }
                 v
             }
-            None => withdrawn(kind(key), &doc.value, picture.last().context(NO_EVENTS)?),
+            None => withdrawn(kind(key), &doc.value, marker(picture, &doc.value)?),
         };
         parts.insert(n, (doc.name.clone(), v));
     }
@@ -368,8 +402,8 @@ async fn attempt_parts(
 ) -> Result<Repair> {
     let mut journal = None;
     if let Some(saved) = hub.doc_get(name).await? {
-        let repair: Repair = serde_json::from_value(saved.value)?;
-        ensure!(repair.key == key, "rebuild key changed");
+        let repair = serde_json::from_value::<Repair>(saved.value).ok();
+        let repair = repair.context(LOST)?.of(key)?;
         if !repair.pending() {
             return Ok(repair);
         }
@@ -467,18 +501,32 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
     };
     let name = journal(id);
     let reject = writer.value["reject"] == true;
+    let decided = serde_json::from_value::<Repair>(writer.value["repair"].clone()).ok();
     let claimed = hub
         .doc_update(WRITER, writer.value, writer.revision)
         .await?;
-    // It is written before the writer names it. If it is lost there is nothing
-    // to finish, and a full read corrects the document.
-    if let Some(saved) = hub.doc_get(&name).await? {
-        let repair: Repair = serde_json::from_value(saved.value)?;
-        repair.finish(hub, &name, saved.revision, reject).await?;
-    } else {
-        tracing::warn!(%name, "the journal of an unfinished rebuild is lost");
-        saved::discard(hub).await?;
-    }
+    let saved = hub.doc_get(&name).await?;
+    let known = saved.as_ref().and_then(|doc| {
+        let repair = serde_json::from_value::<Repair>(doc.value.clone()).ok()?;
+        Some((repair, doc.revision))
+    });
+    let (repair, at) = match known {
+        Some(known) => known,
+        // It is lost, or cannot be read. The writer's copy has the change as it
+        // was decided. An earlier build wrote none: then the request is spent,
+        // so that it never acts twice.
+        None => {
+            tracing::warn!(%name, copy = decided.is_some(), "a rebuild has lost its journal");
+            let repair = decided.unwrap_or_else(|| Repair::refused("", &anyhow::anyhow!(LOST)));
+            let value = serde_json::to_value(&repair)?;
+            let at = match saved {
+                Some(doc) => hub.doc_update(&name, value, doc.revision).await?,
+                None => hub.doc_create(&name, value).await?,
+            };
+            (repair, at)
+        }
+    };
+    repair.finish(hub, &name, at, reject).await?;
     Ok(hub.doc_update(WRITER, next, claimed).await?)
 }
 
@@ -521,12 +569,19 @@ async fn attempt(
     // The kit binds this id to the full request. Only a terminal answer
     // is safe to use without first taking over any in-flight target CAS.
     if let Some(saved) = hub.doc_get(name).await? {
-        let repair: Repair = serde_json::from_value(saved.value)?;
-        ensure!(repair.key == key, "rebuild key changed");
-        if !repair.pending() {
-            return Ok(repair);
+        // The claim below mends one that cannot be read, if the writer names it.
+        if let Ok(repair) = serde_json::from_value::<Repair>(saved.value) {
+            let repair = repair.of(key)?;
+            if !repair.pending() {
+                return Ok(repair);
+            }
         }
-    } else if let Some(why) = failure {
+    } else if let Some(why) = failure
+        && !hub
+            .doc_get(WRITER)
+            .await?
+            .is_some_and(|w| w.value["rebuild"] == req.env.id)
+    {
         let refusal = Repair::refused(key, why);
         hub.doc_create(name, serde_json::to_value(&refusal)?)
             .await?;
@@ -544,7 +599,10 @@ async fn attempt(
     // Even preflight refusals must win the same create as repairs.
     let (repair, at) = match hub.doc_get(name).await? {
         Some(saved) => (
-            serde_json::from_value::<Repair>(saved.value)?,
+            serde_json::from_value::<Repair>(saved.value)
+                .ok()
+                .context(LOST)?
+                .of(key)?,
             saved.revision,
         ),
         None => {
@@ -564,7 +622,6 @@ async fn attempt(
             (candidate, at)
         }
     };
-    ensure!(repair.key == key, "rebuild key changed");
     if !repair.pending() {
         return Ok(repair);
     }
@@ -577,7 +634,9 @@ async fn attempt(
         // Withdrawn, since no event gives it.
         None => after.is_none_or(|v| v["withdrawn"] != true),
     };
-    let decision = json!({"rebuild": req.env.id, "reject": reject});
+    // With the change itself, in case the journal is lost. It is shorter than the
+    // record, whose size was checked.
+    let decision = json!({"rebuild": req.env.id, "reject": reject, "repair": &repair});
     hub.doc_update(WRITER, decision, writer).await?;
     repair.finish(hub, name, at, reject).await
 }
