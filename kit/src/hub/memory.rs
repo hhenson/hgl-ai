@@ -519,9 +519,24 @@ impl MemoryHub {
     }
 
     /// Drop the record at `place`, as the hub does once it is past its age, or an
-    /// administrator who purges it: its place is given to no other.
+    /// administrator who purges it: its place is given to no other. A note that a consumer
+    /// still had pending is no longer pending for it, as one that the hub does not hold
+    /// cannot be given again; what a consumer settled stays settled.
     pub fn remove(&self, place: &Place) {
-        self.lock().messages.retain(|m| m.place != *place);
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let gone: Vec<u64> = (state.messages.iter())
+                .filter(|m| m.place == *place)
+                .map(|m| m.order)
+                .collect();
+            state.messages.retain(|m| m.place != *place);
+            for c in state.consumers.values_mut() {
+                for order in &gone {
+                    c.pending_notes.remove(order);
+                }
+            }
+        }
         self.bump();
     }
 
@@ -1715,6 +1730,48 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// hgl-ai#3256: a note that was given back and is removed before it is given again is no
+    /// longer pending, so it holds back neither the count of a reopened inbox nor the
+    /// settlement of the notes after it.
+    #[tokio::test]
+    async fn a_removed_pending_note_holds_back_no_later_ack() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let note = || Draft::new("note.note", json!({}));
+        let mut inbox = reader.note_inbox("desk", &seat).await.unwrap();
+        let first = reader.send_note_to(&seat, note()).await.unwrap().place;
+        let second = reader.send_note_to(&seat, note()).await.unwrap().place;
+        let one = inbox.deliveries.next().await.unwrap().unwrap();
+        let two = inbox.deliveries.next().await.unwrap().unwrap();
+        assert_eq!((one.place(), two.place()), (&first, &second));
+        one.nak(Duration::ZERO).await.unwrap();
+        two.ack().await.unwrap();
+        // Behind the first, which is still pending, the second is not settled.
+        assert!(!reader.settled("reader", "desk", &second).await.unwrap());
+        hub.remove(&first);
+        assert!(reader.settled("reader", "desk", &second).await.unwrap());
+        drop(inbox);
+        let reopened = reader.note_inbox("desk", &seat).await.unwrap();
+        assert_eq!(reopened.opened_pending, 0);
+        // What the first was given and settled as stays on record.
+        assert_eq!(hub.events(&first), [Ev::Nak(Duration::ZERO)]);
+        assert_eq!(hub.events(&second), [Ev::Ack]);
+        // A note after them is settled by its ack alone.
+        let third = reader.send_note_to(&seat, note()).await.unwrap().place;
+        let mut deliveries = reopened.deliveries;
+        deliveries
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .ack()
+            .await
+            .unwrap();
+        assert!(reader.settled("reader", "desk", &third).await.unwrap());
     }
 
     /// The filters are what a bounded read reads, as a consumer's are: the events that it
