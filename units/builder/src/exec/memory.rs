@@ -114,9 +114,13 @@ impl Groups {
         Some(sum)
     }
 
-    /// The highest of what it holds while there is a `next` reading.
-    fn highest(&mut self, next: impl FnMut() -> bool) -> Option<u64> {
-        let most = highest(next, || self.held());
+    /// The highest of what `read` finds that it holds while there is a `next` reading.
+    fn highest(
+        &mut self,
+        next: impl FnMut() -> bool,
+        mut read: impl FnMut(&mut Self) -> Option<u64>,
+    ) -> Option<u64> {
+        let most = highest(next, || read(self));
         most.filter(|_| !self.lost)
     }
 }
@@ -174,7 +178,7 @@ impl Sampler {
             .name("step-memory".into())
             .spawn(move || {
                 let next = || stopped.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout);
-                groups.highest(next)
+                groups.highest(next, Groups::held)
             });
         Some(Self {
             stop,
@@ -272,18 +276,32 @@ mod tests {
         }
     }
 
-    /// Readings from before it was lost do not count either.
+    /// The readings from before a cgroup was lost were enough for a peak.
     #[test]
     fn a_step_with_a_lost_cgroup_has_no_peak() {
-        let root = tempfile::tempdir().unwrap();
-        let mut step = step(root.path());
-        step.lost = true;
-        let mut left = 9;
-        let next = || {
-            left -= 1;
-            left > 0
-        };
-        assert_eq!(step.highest(next), None);
+        for unknown in [0, LOOKS] {
+            let root = tempfile::tempdir().unwrap();
+            let mut step = step(root.path());
+            group(root.path(), "run-2.scope", "11\n", 300, 0);
+            let mut readings = Vec::new();
+            let mut left = LEAST + unknown;
+            let next = || {
+                if left == unknown {
+                    group(root.path(), "run-1.scope", "10\n", 40, 2);
+                }
+                left = left.wrapping_sub(1);
+                left != u32::MAX
+            };
+            let peak = step.highest(next, |step| {
+                let held = step.held_by(|pid| if pid == 11 { Own } else { Unknown });
+                readings.push(held);
+                held
+            });
+            let mut expected = vec![Some(300); LEAST as usize];
+            expected.resize((LEAST + unknown) as usize, None);
+            assert_eq!(readings, expected);
+            assert_eq!(peak, (unknown == 0).then_some(300));
+        }
     }
 
     #[test]
