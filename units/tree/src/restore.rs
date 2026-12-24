@@ -7,7 +7,7 @@ use crate::{check_branch, check_head};
 use crate::{Result, TaskFile, TreeError, Trees};
 
 // Bound Git's argument list even for repositories with many published branches.
-const TIPS_PER_COMMAND: usize = 1024;
+pub(crate) const TIPS_PER_COMMAND: usize = 1024;
 
 fn blocked(why: &str) -> TreeError {
     TreeError::BranchBlocked(format!("detached checkout: {why}"))

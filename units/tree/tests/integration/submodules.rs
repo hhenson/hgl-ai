@@ -812,9 +812,10 @@ fn a_ref_of_any_name_is_no_proof() {
     let tree = f.topic();
     f.free(KEY, turn("impl"));
     let core = tree.join("src").join(CORE);
-    let start = rev(f, &core, "HEAD");
-    let mine = commit(&f.git, &core, "mine", "mine", "mine");
-    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    // No `HEAD` stands on it, whose reflog would name it too.
+    let mut args = testing::IDENTITY.to_vec();
+    args.extend(["commit-tree", "-p", "HEAD", "-m", "mine", "HEAD^{tree}"]);
+    let mine = f.git.run(&core, args).unwrap().trim().to_owned();
     // As the farm's forge does. A fetch in the submodule itself would find the commit.
     let forge = f.root.join("core.git");
     f.git
@@ -887,4 +888,53 @@ fn a_ref_of_any_name_is_no_proof() {
     fs::rename(&whole, &forge).unwrap();
     f.ok(&["remove", KEY], Value::Null);
     assert!(!tree.exists());
+}
+
+/// The architect's amendment on #4685: `refs/stash` names only the newest stash.
+#[test]
+fn an_older_stash_keeps_the_tree() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    f.free(KEY, turn("impl"));
+    let core = tree.join("src").join(CORE);
+    for text in ["older", "newest"] {
+        fs::write(core.join("README"), text).unwrap();
+        let mut stash = testing::IDENTITY.to_vec();
+        stash.push("stash");
+        f.git.run(&core, stash).unwrap();
+    }
+    let push = |stash: &str, branch: &str| {
+        let to = format!("{stash}:refs/heads/{branch}");
+        f.git.run(&core, ["push", "origin", &to]).unwrap();
+    };
+    push("stash@{0}", "newest");
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("commit in submodule spec/core"), "{why}");
+    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    assert_eq!(
+        f.git.run(&core, ["show", "stash@{1}:README"]).unwrap(),
+        "older"
+    );
+    push("stash@{1}", "older");
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+/// The architect's amendment on #4685: only the reflog of `HEAD` names such a commit.
+#[test]
+fn a_commit_that_a_detached_head_left_keeps_the_tree() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    f.free(KEY, turn("impl"));
+    let core = tree.join("src").join(CORE);
+    let start = rev(f, &core, "HEAD");
+    let mine = commit(&f.git, &core, "mine", "mine", "mine");
+    f.git.run(&core, ["checkout", "--detach", &start]).unwrap();
+    let why = w.error(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(why.contains("commit in submodule spec/core"), "{why}");
+    w.error(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    let to = format!("{mine}:refs/heads/mine");
+    f.git.run(&core, ["push", "origin", &to]).unwrap();
+    f.ok(&["remove", KEY], Value::Null);
 }

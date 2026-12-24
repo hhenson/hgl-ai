@@ -5,6 +5,7 @@
 //! follows the pin. An object that is only in the tree proves nothing.
 use super::*;
 use crate::place::{invalid, publish, real_dir};
+use crate::restore::TIPS_PER_COMMAND;
 use serde::{Deserialize, Serialize};
 use std::path::Component;
 
@@ -385,8 +386,8 @@ impl Trees {
     }
 
     /// Whether the submodule's repository `dir` has work that its forge lacks. Every ref
-    /// counts but tree's own records, whatever its name. The forge is asked only about
-    /// commits that no record covers.
+    /// counts but tree's own records, whatever its name, and every reflog: an older stash is
+    /// only there. The forge is asked only about commits that no record covers.
     fn unpublished(&self, src: &Path, dir: &Path) -> Result<bool> {
         let mut commits = std::collections::BTreeSet::new();
         let mut others = Vec::new();
@@ -405,13 +406,8 @@ impl Trees {
             }
         }
         commits.extend(self.commit_at(dir, "HEAD")?);
-        let records = self.records(dir)?;
-        let mut own = Vec::new();
-        for oid in commits {
-            if !self.is_pushed(dir, &oid, &records)? {
-                own.push(oid);
-            }
-        }
+        commits.extend(self.logged(dir)?);
+        let own = self.beyond(dir, commits.into_iter().collect(), &self.records(dir)?)?;
         if own.is_empty() && others.is_empty() {
             return Ok(false);
         }
@@ -419,13 +415,43 @@ impl Trees {
         if others.iter().any(|oid| !tips.contains(oid)) {
             return Ok(true);
         }
-        let mut asked = Vec::new();
-        for oid in own {
-            if !self.is_pushed(dir, &oid, &tips)? {
-                asked.push(oid);
-            }
-        }
+        let asked = self.beyond(dir, own, &tips)?;
         Ok(!asked.is_empty() && !self.served(src, dir, &asked)?)
+    }
+
+    /// The commits that a reflog of `dir` names, among others that a ref names.
+    fn logged(&self, dir: &Path) -> Result<Vec<String>> {
+        // Without `--all` Git fails where there is no reflog.
+        let args = ["rev-list", "--no-walk", "--all", "--reflog"];
+        let out = self.git.output(dir, args)?;
+        // Git passes over an entry whose commit it cannot read, with a warning.
+        if !out.ok || !out.stderr.trim().is_empty() {
+            return Err(TreeError::Git {
+                args: args.join(" "),
+                code: out.code,
+                stderr: out.stderr.trim().to_owned(),
+            });
+        }
+        Ok(out.stdout.lines().map(str::to_owned).collect())
+    }
+
+    /// Those of `commits` that none of `tips` reaches: [`Trees::is_pushed`] of many at once.
+    fn beyond(&self, dir: &Path, commits: Vec<String>, tips: &[String]) -> Result<Vec<String>> {
+        let mut left = commits;
+        for batch in tips.chunks(TIPS_PER_COMMAND) {
+            if left.is_empty() {
+                break;
+            }
+            let args = ["--no-replace-objects", "rev-list"].into_iter();
+            let args = args.chain(left.iter().map(String::as_str));
+            let args = args
+                .chain(["--not"])
+                .chain(batch.iter().map(String::as_str));
+            let out = self.git.run(dir, args)?;
+            let private: std::collections::HashSet<_> = out.lines().collect();
+            left.retain(|oid| private.contains(oid.as_str()));
+        }
+        Ok(left)
     }
 
     /// Whether the forge of `dir` hands over every one of `commits` by its id: it can have

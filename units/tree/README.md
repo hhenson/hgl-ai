@@ -40,12 +40,12 @@ worker changed stays as it is. A review, test, debug, main or build use of such
 a tree is refused as `not-clean`. A gate tree's submodules are reset.
 
 `remove` reports a submodule's work as `not-on-forge`: edits, staged changes,
-and commits of any of its refs or a `HEAD` that its forge lacks, also where its
-directory is gone or the present commit no longer has it. Only the forge proves
+and commits of any of its refs, reflogs or a `HEAD` that its forge lacks, also
+where its directory is gone or the present commit no longer has it. Only the forge proves
 a commit: by such a record, by a branch or tag that reaches it, or by handing
 it over by its id to an empty repository. The commit of a deleted branch passes
-while the forge still serves it. Without an answer the tree stays. A commit
-that only a reflog names is not reported. The files are judged by the status of
+while the forge still serves it. Without an answer the tree stays. An amended
+commit keeps it until its reflog is cleared. The files are judged by the status of
 the tree itself, so an ignored one that is no build output keeps it. A
 repository of a submodule that Git cannot read does too.
 
