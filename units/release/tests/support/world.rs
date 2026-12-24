@@ -338,11 +338,16 @@ impl Github for World {
 
 /// The forge adaptor: it makes one issue for a key, as `req.forge.write.v2` says.
 #[derive(Clone, Default)]
-pub struct Issues(Arc<Mutex<Vec<Value>>>);
+pub struct Issues(Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<Value>>>);
 
 impl Issues {
     pub fn all(&self) -> Vec<Value> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// The comments, each as it was asked.
+    pub fn comments(&self) -> Vec<Value> {
+        self.1.lock().unwrap().clone()
     }
 }
 
@@ -400,6 +405,12 @@ impl Unit for Adaptor {
         }
         if msg.env.kind == "req.forge.read" {
             return self.read(&msg.body);
+        }
+        if msg.body["op"] == "post_comment" {
+            self.0.1.lock().unwrap().push(msg.body.clone());
+            return Reply::value(json!({
+                "op": "post_comment", "key": msg.body["key"], "outcome": "posted",
+            }));
         }
         let mut issues = self.0.0.lock().unwrap();
         let known = issues.iter().position(|i| i["key"] == msg.body["key"]);

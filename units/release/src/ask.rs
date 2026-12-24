@@ -4,7 +4,9 @@
 
 use anyhow::{Context as _, Result, ensure};
 use chrono::Duration;
-use hgl_ai_kit::{Answer, Draft, Hub, HubError, Reply, clock::whole_second_up, way::State as Said};
+use hgl_ai_kit::{
+    Answer, Draft, Hub, HubError, Reply, clock::whole_second_up, hub::is_host, way::State as Said,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -77,6 +79,16 @@ async fn read(hub: &dyn Hub, body: Value, wait: Duration) -> Result<Value> {
     Ok(value)
 }
 
+/// Whether `sender` is the unit: a builder or a tester is one on its host, any other has
+/// the one name.
+pub fn is_unit(sender: &str, unit: &str) -> bool {
+    let host = sender.strip_prefix(unit).and_then(|s| s.strip_prefix('.'));
+    match unit {
+        "builder" | "tester" => sender == unit || host.is_some_and(is_host),
+        _ => sender == unit,
+    }
+}
+
 /// Send the request to `unit` and give the value of its reply. An error is [`Refused`] or
 /// the hub's where it is one, and else no answer.
 pub async fn ask(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> Result<Value> {
@@ -89,9 +101,8 @@ pub async fn ask(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> R
     let Answer::Reply(m) = answer else {
         anyhow::bail!("the unit {unit} did not answer");
     };
-    let of_unit = m.env.sender.strip_prefix(unit);
     ensure!(
-        of_unit.is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
+        is_unit(&m.env.sender, unit),
         "another unit answered for {unit}"
     );
     let reply = Reply::of(&m.body).with_context(|| format!("the reply of {unit} is no reply"));
@@ -100,4 +111,31 @@ pub async fn ask(hub: &dyn Hub, unit: &str, request: Draft, wait: Duration) -> R
         return Err(Refused(reply.reason.unwrap_or_default()).into());
     }
     Ok(reply.value.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_unit;
+
+    #[test]
+    fn only_a_builder_and_a_tester_have_a_host_in_their_name() {
+        for (sender, unit) in [
+            ("forge", "forge"),
+            ("builder", "builder"),
+            ("builder.build-a", "builder"),
+            ("tester.test-a", "tester"),
+        ] {
+            assert!(is_unit(sender, unit), "{sender}");
+        }
+        for (sender, unit) in [
+            ("forge.build-a", "forge"),
+            ("forgery", "forge"),
+            ("builder.", "builder"),
+            ("builder.a.b", "builder"),
+            ("builder.Not a host", "builder"),
+            ("tester.build-a", "builder"),
+        ] {
+            assert!(!is_unit(sender, unit), "{sender}");
+        }
+    }
 }

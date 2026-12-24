@@ -639,8 +639,60 @@ async fn an_old_closure_leaves_the_runs_of_a_task_that_was_given_out_since() {
     }
     decision["body"]["action"] = "closed".into();
     decision["body"].as_object_mut().unwrap().remove("note");
-    let handled = tester.handle(&ctx(&h), &at(&decision, 5)).await;
-    assert_eq!(handled, Handled::Done);
+    // It is known to be old without a listing of the runs.
+    let cut = crate::cut::Cut::new(h.clone());
+    cut.exhaust_next_listing(PREFIX);
+    for h in [&h, &(cut as Bus)] {
+        let handled = tester.handle(&ctx(h), &at(&decision, 5)).await;
+        assert_eq!(handled, Handled::Done);
+    }
     assert_eq!(get(h.as_ref(), OLD).await.unwrap().value, run);
     assert!(!closing::is_closed(h.as_ref(), &t).await.unwrap());
+}
+
+/// hgl-ai#4642: the task is given out again while its closure waits for an old run.
+#[tokio::test(start_paused = true)]
+async fn a_closure_removes_no_output_of_a_run_that_began_after_it() {
+    let mut two = Two::new();
+    let (h, tester) = two.tester("test-a", linux(), &[]);
+    two.row(OLD, "test-a", &linux(), |r| {
+        r["purpose"] = "gate".into();
+        r["about"]["issue"] = 12.into();
+        r["status"] = "running".into();
+        r["taking"] = true.into();
+        r["tester_owned"] = true.into();
+        r.as_object_mut().unwrap().remove("published");
+    })
+    .await;
+    let run = get(h.as_ref(), OLD).await.unwrap().value;
+    let t = task(&run).unwrap();
+    let lane = &tester.jobs.lane;
+    let old = lane.take(&run).unwrap();
+    let mut later = run.clone();
+    later["id"] = "20261219-080000-00000a".into();
+
+    let cancel = Cancel::default();
+    let called = Arc::new(tokio::sync::Notify::new());
+    let wake = called.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    let (ended, done) = tokio::sync::watch::channel(false);
+    let active = tester.jobs.active.clone();
+    active.lock().unwrap().insert(OLD.into(), (cancel, done));
+
+    let mut close = two.example("evt.coordinator.decision.v2", "assign.json");
+    close["env"]["about"] = t.clone();
+    close["body"]["action"] = "closed".into();
+    close["body"].as_object_mut().unwrap().remove("note");
+    let (ctx, close) = (ctx(&h), message(&close));
+    let (handled, new) = tokio::join!(tester.handle(&ctx, &close), async {
+        called.notified().await;
+        closing::open_again(h.as_ref(), &t, 8).await.unwrap();
+        let new = lane.take(&later).unwrap();
+        ended.send_replace(true);
+        new
+    });
+    assert_eq!(handled, Handled::Done);
+    assert!(!old.exists() && new.exists());
+    assert!(lane.has_output(field(&later, "id").unwrap()).unwrap());
+    assert_eq!(get(h.as_ref(), OLD).await.unwrap().value["gone"], true);
 }

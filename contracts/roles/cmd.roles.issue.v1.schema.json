@@ -88,7 +88,7 @@
           "required": [
             "error"
           ],
-          "description": "What went wrong, for a person and a reader. Exit 1: it was refused, and no issue was made by this try. Exit 10: no answer came, and whether the issue was made is not known; the same command again in the turn gives its number."
+          "description": "What went wrong, for a person and a reader. Exit 1: the forge adaptor refused, and `error` has its reason whole. That does not say that no issue was made: the reason can be that the issue was made without its label, and then names it, or that the write was not confirmed in time. Exit 10: no answer came, and whether the issue was made is not known. After either the same command again in the turn never makes a second issue, so do not file it again in other words."
         }
       }
     }

@@ -1400,13 +1400,17 @@ impl Worker {
             {
                 let t = closing::decided(m).context("no task")?;
                 let lock = self.intake.lock().await;
+                // One that is known to be old needs no listing, which can fail.
+                if closing::opened_since(h, &t, m.place.seq).await? {
+                    return Ok(());
+                }
                 let mut ids = Vec::new();
                 for r in records(h).await? {
                     if task(&r).as_ref() == Some(&t) && self.owns(&r) && r["gone"] != true {
                         ids.push(field(&r, "id")?.to_owned());
                     }
                 }
-                // After the listing: a run of a later life is saved after the decision
+                // Again after the listing: a run of a later life is saved after the decision
                 // that began that life, so where one was listed this read finds it.
                 if closing::opened_since(h, &t, m.place.seq).await? {
                     return Ok(());

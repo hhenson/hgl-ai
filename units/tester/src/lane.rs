@@ -105,6 +105,8 @@ impl Followed {
 pub struct Lane {
     pub cfg: Settings,
     pub launcher: Launcher,
+    /// Held while a run's directory is made, and while a task's empty one is removed.
+    task_dirs: Mutex<()>,
     pub live: Arc<Live>,
     /// What this host runs.
     pub(crate) here: Peer,
@@ -383,6 +385,7 @@ impl Lane {
             live: Live::new(&logs),
             here: Peer::here(),
             launcher: Launcher::recorded(records, method),
+            task_dirs: Mutex::default(),
             followed,
             cfg,
             admission,
@@ -510,6 +513,7 @@ impl Lane {
         } else {
             self.cfg.root.join("logs")
         };
+        let making = self.task_dirs.lock().unwrap();
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
@@ -517,6 +521,7 @@ impl Lane {
         );
         let dir = root.canonicalize()?.join(id);
         fs::create_dir(&dir)?;
+        drop(making);
         let index = self.cfg.root.join("index");
         fs::create_dir_all(&index)?;
         // A recovering owner must see either a complete directory name or
@@ -698,7 +703,20 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task(&self.task_root(t)?)?;
+        // The task can be open again by now, with output of new runs (hgl-ai#4642).
+        let root = self.task_root(t)?;
+        cleanup::runs(&root, ids)?;
+        {
+            let _making = self.task_dirs.lock().unwrap();
+            if let Err(e) = fs::remove_dir(&root)
+                && !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(e.into());
+            }
+        }
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -996,9 +1014,12 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::remove_file(index.join(&ids[0])).unwrap();
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
+    // A run that is not named keeps its output.
+    lane.remove(&task, &ids[..1], &[]).unwrap();
+    assert!(!dir.exists() && second.exists());
     for _ in 0..2 {
         lane.remove(&task, &ids, &[]).unwrap();
-        assert!(!dir.exists() && !second.exists());
+        assert!(!second.exists() && !second.parent().unwrap().exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
     }

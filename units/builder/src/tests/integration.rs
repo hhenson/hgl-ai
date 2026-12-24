@@ -1783,6 +1783,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\
          dependencies = [\n \"near\",\n]\n\n[[package]]\nname = \"near\"\nversion = \"0.1.0\"\n",
     );
+    put("units/demo/main.c", "int main(void) { return 0; }\n");
     put(".git/config", "secret");
     put("near/.git", "secret");
     fs::write(root.join("tree/beside"), "beside").unwrap();
@@ -1860,7 +1861,12 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             scratch: Some(crate::exec::step_tmp(&indices, 0)),
             cargo: None,
             name: "compile".into(),
-            script: "cargo build --locked --offline".into(),
+            // Apple's `cc` cannot link in one call without the account's own temporary
+            // directory, and `cat` looks at its stdout.
+            script: "set -e\ncargo build --locked --offline\n\
+                     cc main.c -o \"$CARGO_TARGET_DIR/main\"\n\"$CARGO_TARGET_DIR/main\"\n\
+                     cat main.c\necho opened > /dev/fd/1"
+                .into(),
             cwd: "units/demo".into(),
             env: vec![(
                 "CARGO_TARGET_DIR".into(),
@@ -1875,6 +1881,8 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
         let ran = local.run_step(&ws, &step, &log, &cancel);
         let text = fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(ran.exit, Some(0), "{ran:?}\n{text}");
+        assert!(text.ends_with("return 0; }\nopened\n"), "{text}");
+        assert!(!text.contains("xcrun"), "{text}");
     }
 }
 

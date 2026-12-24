@@ -411,7 +411,9 @@ Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes
-the task directory and its index entries. The hub keeps the results.
+their directories and index entries, and the task directory once it is empty.
+A run that began after the task was given out again keeps its output
+(hgl-ai#4642). The hub keeps the results.
 
 On upgrade, keep the `tree` executable setting until all tasks with old
 runs have closed or landed. Recovery retries a busy place lock and
