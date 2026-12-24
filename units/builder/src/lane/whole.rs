@@ -90,6 +90,13 @@ fn plan(
     }
 }
 
+fn tests_of(text: &str) -> Result<Recipe> {
+    Recipe::parse(text).map_err(|e| match e.told() {
+        RecipeError::Parse(place) => anyhow::anyhow!("tests.toml: {place}"),
+        e => anyhow::anyhow!("tests.toml: {e}"),
+    })
+}
+
 impl Lane {
     /// The plan of the prepared checkout by the `landed` recipe. `main` is the fetched
     /// one. A gate has a prepared base, and Ready starts from where its branch left main.
@@ -103,7 +110,7 @@ impl Lane {
     ) -> Result<Whole> {
         let text = self.git(&ws.src, &["show", "HEAD:tests.toml"]);
         let text = text.ok().context("no tests.toml at the root")?;
-        let tests = Recipe::parse(&text).map_err(|e| anyhow::anyhow!("tests.toml: {e}"))?;
+        let tests = tests_of(&text)?;
         ensure!(
             tests.repo == landed.repo
                 && tests
@@ -314,6 +321,20 @@ arch = ["aarch64"]
         assert_eq!(files(&build, &format!("{tests}paths=['a']\n")), input);
         let release = "[release]\npaths=['releases']\nsteps=['test']\n";
         assert_eq!(files(&build, &format!("{tests}{release}")), input);
+    }
+
+    #[test]
+    fn a_line_that_tests_toml_cannot_have_is_told_by_its_place() {
+        let text = "repo = 'demo'\n\n[env]\nSERVICE_URL = 'private-value' oops\n";
+        let error = format!("{:?}", tests_of(text).unwrap_err());
+        let place = error.lines().next().unwrap();
+        assert!(place.starts_with("tests.toml: TOML parse error at line 4, column "));
+        assert!(
+            !error.contains("private-value") && !error.contains("oops"),
+            "{error}"
+        );
+        let error = tests_of(&TESTS.replace("unit = \"repository\"", "unit = '../a'")).unwrap_err();
+        assert_eq!(error.to_string(), "tests.toml: recipe: invalid unit");
     }
 
     #[test]

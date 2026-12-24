@@ -2,18 +2,22 @@
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
 mod end;
+mod files;
 pub mod limits;
 pub mod local;
+pub mod mac;
 mod marker;
 mod proof;
 pub mod proto;
 mod prune;
 mod requests;
 mod restart;
+pub mod rights;
 pub mod round;
 mod service;
 pub mod slots;
 pub mod upgrade;
+mod ways;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
@@ -29,6 +33,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 const SET: &str = "doc.deploy.set";
 const RULES: &str = "doc.rules.rules";
@@ -86,21 +91,27 @@ fn passing(e: &anyhow::Error) -> bool {
     })
 }
 
-/// How long an ask waits for its answer.
-const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// `ask_seconds` for a command, which has no document of its own: that of the set.
+async fn ask_wait(h: &dyn Hub) -> Duration {
+    let set = h.doc_get(SET).await.ok().flatten();
+    let limits: Option<limits::InForce> =
+        set.and_then(|d| serde_json::from_value(d.value["limits"].clone()).ok());
+    limits.unwrap_or_default().ask_wait()
+}
 
-async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
+/// `wait` is `ask_seconds` of the limits in force.
+async fn request_reply(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
-    let Answer::Reply(msg) = h.request(draft, h.clock().now() + ASK_WAIT).await? else {
+    let Answer::Reply(msg) = h.request(draft, h.clock().now() + wait).await? else {
         return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
     Ok(reply)
 }
 
-async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
+async fn ask(h: &dyn Hub, wait: Duration, draft: Draft) -> Result<Value> {
     let kind = draft.kind.clone();
-    let reply = request_reply(h, draft).await?;
+    let reply = request_reply(h, wait, draft).await?;
     if reply.state == hgl_ai_kit::State::Refused {
         let why = reply.reason.unwrap_or_else(|| "no reason".into());
         return Err(Refusal(kind, why).into());
@@ -114,18 +125,18 @@ async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     Ok(value)
 }
 
-// The contracts, and the IDs in `common` that every unit shares.
+// The contracts that this program was built with, and the IDs in `common` that every
+// unit shares.
 pub struct Schemas(std::sync::Mutex<Contracts>, Set<String>);
 impl Schemas {
-    pub fn open(path: PathBuf) -> Result<Self> {
-        let mut common = Set::new();
-        for entry in std::fs::read_dir(path.join("common")).context("no common contracts")? {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".schema.json")) {
-                common.insert(id.to_owned());
-            }
-        }
-        let contracts = Contracts::open(&[path]).map_err(anyhow::Error::msg)?;
+    pub fn built() -> Result<Self> {
+        let contracts = Contracts::built().map_err(anyhow::Error::msg)?;
+        let shared = |id: &&str| {
+            let path = contracts.schema(id);
+            path.is_some_and(|path| path.starts_with("contracts/common"))
+        };
+        let common: Set<_> = contracts.ids().filter(shared).map(String::from).collect();
+        ensure!(!common.is_empty(), "no common contracts");
         Ok(Self(std::sync::Mutex::new(contracts), common))
     }
     /// No unit's manifest provides a contract that every unit shares.
@@ -193,6 +204,33 @@ impl Host {
             id: self.boot_id.clone(),
         }
     }
+    /// The newest order that this host has taken or ended.
+    pub(crate) fn newest(&self) -> u64 {
+        let units = self.units.values().chain(self.left.values());
+        units.map(Record::newest).max().unwrap_or_default()
+    }
+    /// This host is done with the order, see `Record::past`, or has had a later one without
+    /// having begun it.
+    pub(crate) fn past(&self, unit: &str, id: &str) -> bool {
+        let older = prune::sequence(id).is_some_and(|n| n < self.newest());
+        let record = self.units.get(unit);
+        record.is_some_and(|r| r.past(id) || older && !r.open(id))
+    }
+    /// Why this host can take no order while none is under way. A set that was lost or
+    /// restored can leave a unit in the middle of one, see `Plan::take_lost`. This is for
+    /// a report that does not have the order, from an older agent.
+    pub(crate) fn busy(&self, name: &str) -> Option<String> {
+        if let Some(why) = &self.blocked {
+            return Some(format!("host {name} not idle: {why}"));
+        }
+        let (unit, r) = self.units.iter().find(|(_, r)| !r.at_rest())?;
+        let state = json!(r.state);
+        Some(format!(
+            "host {name} not idle: {unit} is {} and has not ended an order that is no longer \
+             under way",
+            string(&state)
+        ))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -223,7 +261,19 @@ pub struct Record {
     pub cancelling: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
+    /// When the helper last said that work goes on in a roll-back, Unix microseconds. The
+    /// time of a helper that fails counts from here. That of the stage does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_us: Option<i64>,
+    /// The order whose roll was taken back so that the helper then saw no other process of
+    /// the unit than that of the version put back. It says nothing for another order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone: Option<String>,
     pub rollback: Option<Value>,
+    /// The order that this unit is in the middle of. The service takes it from here where
+    /// the set no longer has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<proof::Flight>,
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]
     pub refused_pins: u32,
@@ -234,11 +284,33 @@ pub struct Record {
     /// was cut off. Its build did not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// The unit broke before anybody could judge what its install left. An order that has
+    /// ended meanwhile is taken back, however many looks at it fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unjudged: bool,
 }
 impl Record {
     /// No order of the unit is under way, and nothing of one is still to be sent.
     fn at_rest(&self) -> bool {
         self.state == State::Idle && self.pending.is_none()
+    }
+    /// This unit is done with the order, also where later ones came after it: a restored set
+    /// can still name it. The agent refuses it for good.
+    fn past(&self, id: &str) -> bool {
+        self.completed.as_deref() == Some(id) || self.journal.taken(id) && !self.open(id)
+    }
+    /// The unit is in the middle of this order, or can be.
+    fn open(&self, id: &str) -> bool {
+        let under_way = match &self.order {
+            Some(order) => order.id() == id,
+            None => !self.at_rest(),
+        };
+        under_way || self.cancelling.as_deref() == Some(id)
+    }
+    /// The newest order that the unit has taken, or ended before it took it.
+    fn newest(&self) -> u64 {
+        let completed = self.completed.as_deref().and_then(prune::sequence);
+        self.journal.newest().max(completed.unwrap_or_default())
     }
     /// The agent forgot what is installed, as its settings no longer hold the unit.
     fn left(&self) -> bool {

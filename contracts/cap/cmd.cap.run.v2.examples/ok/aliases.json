@@ -1,0 +1,43 @@
+{
+  "args": [
+    "64GiB",
+    "--time",
+    "240",
+    "--kill-after",
+    "30",
+    "--soft",
+    "48gb",
+    "--soft-time",
+    "3m",
+    "--",
+    "cargo",
+    "build"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "limit": "time",
+      "soft": "3m",
+      "text": "hgl-ai cap: the 3m soft time limit was passed"
+    },
+    {
+      "cap": "soft",
+      "limit": "memory",
+      "soft": "48gb",
+      "text": "hgl-ai cap: the 48gb soft memory limit was passed"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 53687091200,
+    "mem_bytes": 68719476736,
+    "started": true
+  }
+}

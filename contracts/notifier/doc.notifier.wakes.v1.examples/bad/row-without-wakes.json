@@ -1,0 +1,12 @@
+{
+  "days": {
+    "20261224": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "beside",
+        "events": 1,
+        "notes": 1
+      }
+    ]
+  }
+}

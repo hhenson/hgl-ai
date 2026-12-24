@@ -23,6 +23,7 @@ use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
     clock::{parse_stamp, utc_stamp},
     hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+    redact::redact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, to_value};
@@ -37,7 +38,6 @@ use crate::{
         OPERATOR, OWNER, Priority, Speaker, Thread, ThreadState, Via, check_id, conversation_id,
         derived, parse_issue,
     },
-    redact::redact,
     release::{Cut, RELEASE, Release, YES},
     way::close,
 };
@@ -582,7 +582,7 @@ async fn at_hand(
         None => (mend::mended(&ev.thread, &doc.value, opened, &ev.at)?, true),
     };
     // Two under one id cannot both be kept beside the record, which would stop this close too.
-    broken |= mend::one_each(hub, &mut t).await?;
+    broken |= mend::one_each(hub, &mut t, &ev.id).await?;
     let value = doc.value;
     Ok(Some((t, doc.revision, Some(Raw { value, broken }))))
 }
@@ -747,6 +747,16 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
             };
         }
         let ev = &ev;
+        // A close that comes again has written down what it writes. Another message with its id
+        // would make it one that is done.
+        if raw.is_some()
+            && let Some((t, _)) = &old
+            && has(hub, t, &ev.id).await?
+            && hub.doc_get(&format!("{CLOSING}{}", ev.id)).await?.is_none()
+        {
+            let why = "a message of the thread has the id of this request: ask under another";
+            return Err(refuse(why).into());
+        }
         // A thread's own first event is not a message of a question's record.
         let first = matches!(
             ev.body,

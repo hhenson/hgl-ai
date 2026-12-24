@@ -63,6 +63,7 @@ struct Owner {
     /// They end with the service.
     _days: Following,
     _acts: Following,
+    _cards: Following,
 }
 
 /// The reply to what is recorded.
@@ -90,8 +91,8 @@ fn stuck(id: &str, e: &HubError) -> Handled {
     })
 }
 
-/// A task beside the service: the one that follows the lines of the day, and the one that
-/// sends the acts.
+/// A task beside the service: the one that follows the lines of the day, the one that
+/// sends the acts, and the one that counts their cards.
 struct Following(tokio::task::JoinHandle<()>);
 
 impl Drop for Following {
@@ -106,7 +107,8 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let limits = live.refresh().limits();
         store::resume(hub.as_ref(), &limits, live.console().as_deref()).await?;
         store::find_projects(hub.as_ref()).await?;
-        index.load(hub.as_ref()).await
+        index.load(hub.as_ref()).await?;
+        index.acts.load(hub.as_ref()).await
     };
     match ready.await {
         Ok(()) => {}
@@ -126,6 +128,10 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         let (hub, live, index, work) = (hub.clone(), live.clone(), index.clone(), work.clone());
         tokio::spawn(async move { work.run(hub.as_ref(), &live, &index).await })
     };
+    let cards = {
+        let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
+        tokio::spawn(async move { index.acts.run(hub.as_ref(), &live).await })
+    };
     let unit = Owner {
         live,
         unfinished: AtomicBool::new(false),
@@ -133,6 +139,7 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
         work,
         _days: Following(days),
         _acts: Following(acts),
+        _cards: Following(cards),
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
@@ -249,7 +256,8 @@ impl Unit for Owner {
             );
         }
         let acts = self.work.check(hub).await;
-        vec![self.live.check(), inputs, seat, acts, search, texts]
+        let cards = self.index.acts.check();
+        vec![self.live.check(), inputs, seat, acts, cards, search, texts]
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
@@ -282,6 +290,13 @@ impl Unit for Owner {
                 done
             }
             _ => store::deliver(hub, msg, &limits).await,
+        };
+        let done = match done {
+            // It can take back what a card did.
+            Ok(()) if [RULES_CHANGED, ROLLED, ROLLED_BACK].contains(&kind) => {
+                self.index.acts.heard(hub, msg).await
+            }
+            done => done,
         };
         match done {
             Ok(()) => Handled::Done,

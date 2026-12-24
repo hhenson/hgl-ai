@@ -2,14 +2,15 @@
 use super::*;
 
 /// The shell line of a stand-in: at the word in `hold-on`, once, say so and wait. The
-/// waiting child and its parent keep `started` open, so its end is the whole group's.
+/// waiting child and its parent keep `started` open, so its end is the whole group's. The
+/// child opens `hold` for both, which waits for nobody, and ends at a line.
 pub const HOLD: &str = r#"
 if [ -f "$root/hold-on" ]; then
     word=$(cat "$root/hold-on")
     case " $* " in *" $word "*)
         rm "$root/hold-on"
         exec 3>"$root/started"
-        cat "$root/hold" &
+        head -n 1 <>"$root/hold" >/dev/null &
         echo held >&3
         wait ;;
     esac
@@ -37,8 +38,12 @@ impl Fixture {
     /// Run `req`, end it once its stand-in has started, and check that nothing of the
     /// stand-in is left.
     pub fn end_when_started(&self, req: &Value) -> Value {
-        let mut child = self
-            .command(req)
+        self.end_command(req, self.command(req))
+    }
+
+    /// The same with the command `turn` of `req`.
+    pub fn end_command(&self, req: &Value, mut turn: Command) -> Value {
+        let mut child = turn
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -145,6 +150,36 @@ fn an_end_while_tree_makes_the_place_starts_nothing_and_frees_it() {
     assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
     assert_eq!(f.head(), head);
     assert_eq!(f.turn(&assign())["outcome"], "clean");
+}
+
+/// hgl-ai#4880.
+#[test]
+fn an_end_while_the_adaptor_names_its_directory_starts_no_run() {
+    for reviews in [false, true] {
+        let (f, req) = if reviews {
+            let f = Fixture::reviewer();
+            let req = f.review("review", "clean");
+            (f, req)
+        } else {
+            (Fixture::new(), assign())
+        };
+        let seat = f.root.join("bin/seat-claude");
+        let text = fs::read_to_string(&seat).unwrap();
+        script(&seat, &format!("root='{}'{HOLD}\n{text}", f.root.display()));
+        let head = f.head();
+        let r = f.ended_at(&req, "where");
+        assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+        assert_eq!(f.free.runs().len(), 1);
+        assert_eq!(f.head(), head);
+        if reviews {
+            // The reviewer's own look at the checkout, right before its run.
+            f.ended_at(&req, "--git-common-dir");
+            assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+        } else {
+            f.pushed(&r);
+            assert_eq!(f.turn(&req)["outcome"], "clean");
+        }
+    }
 }
 
 #[test]

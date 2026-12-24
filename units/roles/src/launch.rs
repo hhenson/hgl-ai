@@ -4,9 +4,10 @@ use crate::{
     Env,
     child::Stop,
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
+    issue::{REPO_ENV, TURN_ENV},
     job::Job,
     note_send::TurnHandler,
-    redact::single_line,
+    redact::{redact, single_line},
     soft_limit,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -60,6 +61,14 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+/// The refusal of a command of another unit, with its code.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct Refusal {
+    pub code: String,
+    why: String,
+}
+
 /// One command of another unit. It has no limit, and `stop` ends it.
 pub async fn request(
     env: &Env,
@@ -83,10 +92,13 @@ pub async fn request(
         if value["code"] == "in-use" {
             bail!("in-use");
         }
-        bail!(
-            "{}",
-            single_line(value["error"].as_str().unwrap_or("command failed"), 512)
-        );
+        let why = value["error"].as_str().unwrap_or("command failed");
+        if let Some(code) = value["code"].as_str() {
+            // Not escaped here: the turn makes its reason one line, once.
+            let (code, why) = (code.to_owned(), redact(why));
+            return Err(Refusal { code, why }.into());
+        }
+        bail!("{}", single_line(why, 512));
     }
     Ok(value)
 }
@@ -444,6 +456,15 @@ async fn lines(
     error
 }
 
+/// The failure of a launch that the controller ended before cap was started.
+fn unless_ended(control: &soft_limit::Control<'_>, run: &mut Run) -> Result<()> {
+    if let Some((why, ending)) = control.ended() {
+        run.ending = Some(ending);
+        bail!("{why}");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn launch(
     env: &Env,
@@ -457,15 +478,18 @@ pub async fn launch(
 ) -> Result<()> {
     let j = handler.job;
     let copy = j.copy();
-    let where_ = request(
-        env,
-        &format!("seat-{}", j.binding.runtime),
-        &["where"],
-        &json!({"account":j.binding.account,"binding":copy}),
-        &Stop::new(env),
-    )
-    .await?;
-    let mut session = path(&where_)?;
+    let stop = control.stop.clone();
+    let where_ = control
+        .step(request(
+            env,
+            &format!("seat-{}", j.binding.runtime),
+            &["where"],
+            &json!({"account":j.binding.account,"binding":copy}),
+            &stop,
+        ))
+        .await;
+    unless_ended(control, run)?;
+    let mut session = path(&where_?)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
     if !j.writes() {
@@ -478,11 +502,14 @@ pub async fn launch(
             let git_dir = git
                 .checkout_git_dir(cwd)?
                 .context("missing Git directory")?;
-            let common = git.run_bytes_env(
-                cwd,
-                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                &[],
-            )?;
+            let common = control
+                .step(git.stoppable_bytes(
+                    cwd,
+                    ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                ))
+                .await;
+            unless_ended(control, run)?;
+            let common = common?;
             let common = OsStr::from_bytes(
                 common
                     .strip_suffix(b"\n")
@@ -518,9 +545,21 @@ pub async fn launch(
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
     let bridge = control.bridge.clone();
-    if j.control() && bridge.is_some() {
+    if bridge.is_some() {
         cmd.env(RELAY_ENV, endpoint.address());
+        // Where the run may propose an issue: a control seat only for a layer.
+        let repo = if j.control() {
+            j.layer.get().map(|place| place.repo.as_str())
+        } else {
+            Some(j.repo())
+        };
+        if let Some(repo) = repo {
+            cmd.env(TURN_ENV, &j.turn_id).env(REPO_ENV, repo);
+        }
     }
+    // Nothing waits from here to the spawn. A later end stops the run.
+    control.heard().await;
+    unless_ended(control, run)?;
     idle.give(&mut cmd)?;
     let child = cmd.spawn();
     // From here only the run holds its lock.

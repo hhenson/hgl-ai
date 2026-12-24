@@ -175,6 +175,75 @@ async fn mac_seat_asks_linux_once_even_if_passer_stops_before_ack() {
     linux.worker.drained().await;
 }
 
+/// hgl-ai#4858: also where another host passes the read on.
+#[tokio::test(start_paused = true)]
+async fn a_piece_and_a_log_range_leave_no_document_and_a_run_keeps_its_claim() {
+    const PIECE: &str = "artifacts/check/report";
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    linux.control("draining").await;
+    log_fixture(&linux.worker.lane.cfg.root, linux.h.as_ref(), b"abcdef").await;
+    // The kit's `request-claim` and `request-host`.
+    let kept = || -> Vec<String> {
+        let names = memory.writes().into_iter().map(|w| w.name);
+        names
+            .filter(|n| n.starts_with("doc.builder.request-"))
+            .collect()
+    };
+    let op = memory.connect("operator");
+    let until = op.clock().now() + chrono::Duration::seconds(30);
+    let read = |kind: &str, step: &str, host: Option<&str>| {
+        let body = json!({"id":FIRST,"step":step,"bytes":"0-3"});
+        let draft = Draft::new(kind, body);
+        let draft = match host {
+            Some(host) => draft.host(host),
+            None => draft,
+        };
+        op.request(draft, until)
+    };
+    let data = |answer| {
+        let answer = reply(answer);
+        assert_eq!(answer.env.sender, "builder.host-a");
+        assert_eq!(answer.body["state"], "done", "{}", answer.body);
+        let data = answer.body["value"]["data"].as_str().unwrap();
+        STANDARD.decode(data).unwrap()
+    };
+
+    // Only the other host serves at first, and passes both on.
+    let mut passer = mac.serve().await;
+    let serve = async {
+        passer.wait(|s| s.passed.len() == 2).await;
+        passer.stop().await.unwrap();
+        linux.serve().await
+    };
+    let (log, piece, service) = tokio::join!(
+        read("req.builder.log", "check", None),
+        read("req.builder.artifact", PIECE, None),
+        serve
+    );
+    assert_eq!(data(log), b"abc");
+    assert_eq!(data(piece), b"rep");
+    for host in [None, Some(LINUX)] {
+        assert_eq!(data(read("req.builder.log", "check", host).await), b"abc");
+        assert_eq!(
+            data(read("req.builder.artifact", PIECE, host).await),
+            b"rep"
+        );
+    }
+    assert!(kept().is_empty(), "{:?}", kept());
+
+    let bridge = memory.connect("bridge.host-b");
+    reply(bridge.request(ready(SECOND).host(LINUX), until).await);
+    assert_eq!(
+        kept(),
+        ["doc.builder.request-claim.req.builder.run.original"]
+    );
+    service.stop().await.unwrap();
+    linux.worker.quiesce();
+    linux.worker.drained().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn stale_or_misaddressed_work_is_refused_without_admission() {
     let (memory, _) = fleet();
@@ -1339,7 +1408,7 @@ mod execution {
         origin(repo.path());
         let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'").replace(
             "true",
-            "echo $HGL_AI_BUILD_COMMIT >> $HGL_AI_BUILD_DIR/stamps",
+            "printenv HGL_AI_BUILD_\"\"COMMIT >> $HGL_AI_BUILD_DIR/stamps",
         );
         fs::write(repo.path().join("units/demo/recipe.toml"), &recipe).unwrap();
         git(repo.path(), &["commit", "-am", "recipe"]);
@@ -1394,7 +1463,7 @@ mod execution {
         assert_eq!(get(h, &old_id).await.unwrap().value, old);
 
         // The builder stops between the replacement and the new build.
-        let next = site.worker.replace_unstamped(h, &old_id, &[]).await;
+        let next = site.worker.replace_unstamped(h, &old_id).await;
         let by = next.unwrap().unwrap()["id"].as_str().unwrap().to_owned();
         assert_eq!(get(h, &old_id).await.unwrap().value["replaced"]["by"], by);
         assert!(h.doc_get(&key(&by)).await.unwrap().is_none());
@@ -1490,13 +1559,253 @@ mod execution {
         let refused = site.worker.again(site.h.clone(), &msg, &old, "again").await;
         assert!(refused.unwrap_err().to_string().contains("still in force"));
         for id in [FIRST, SECOND] {
-            let next = site.worker.replace_unstamped(h, id, &[]).await.unwrap();
+            let next = site.worker.replace_unstamped(h, id).await.unwrap();
             assert_eq!(next.is_some(), id == SECOND);
         }
         assert_eq!(get(h, FIRST).await.unwrap().value, gate);
         let old = get(h, SECOND).await.unwrap().value;
         let again = site.worker.again(site.h.clone(), &msg, &old, "again").await;
         again.unwrap();
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+
+    /// A pass from before the commit stamp.
+    fn unstamped(id: &str, unit: &str) -> Value {
+        let mut body = ready(id).body;
+        let mut r = record(id, "pass");
+        for part in [&mut body, &mut r] {
+            part["repo"] = "hgl-ai".into();
+            part["unit"] = unit.into();
+            part["purpose"] = "artifact".into();
+        }
+        r["published"] = true.into();
+        r["asked"] = json!({"event":{"body":body}});
+        r
+    }
+
+    /// hgl-ai#3563: a release packs what passes, so it starts after each producer without a
+    /// stamp is replaced, also where an earlier start had saved or queued it.
+    #[tokio::test]
+    async fn a_restart_starts_each_release_after_the_producers_are_replaced() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let saved = "20261218-170000-00000a";
+        let mut release = unstamped(FIRST, "release");
+        let next = site.worker.initial(h, saved, release["asked"].clone());
+        release["replaced"] = json!({"by":saved});
+        release["replacement"] = next.clone();
+        let mut queued = next;
+        queued["id"] = THIRD.into();
+        for r in [release, unstamped(SECOND, "demo"), queued] {
+            let name = key(r["id"].as_str().unwrap());
+            h.doc_create(&name, r).await.unwrap();
+        }
+        let active = |id: &str| site.worker.active.lock().unwrap().contains_key(id);
+        let gate = memory.gate(&format!("create:{}", key(saved)));
+        let looked = async {
+            gate.reached().await;
+            let producer = get(h, SECOND).await.unwrap().value;
+            let by = producer["replaced"]["by"].as_str().unwrap();
+            assert_eq!(get(h, by).await.unwrap().value["status"], "queued");
+            assert!(active(by) && !active(THIRD));
+            gate.open();
+        };
+        let (started, ()) = tokio::join!(site.worker.reconcile_runs(site.h.clone()), looked);
+        started.unwrap();
+        assert!(active(saved) && active(THIRD));
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+
+    /// hgl-ai#3563: the producer needs the main checkout and a slot, so the release has none.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_waits_for_the_build_that_replaces_its_input() {
+        // The second time the input is replaced while the release waits for the checkout.
+        for late in [false, true] {
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            let (h, worker) = (site.h.as_ref(), &site.worker);
+            let old = unstamped(FIRST, "demo");
+            let next = worker.initial(h, SECOND, old["asked"].clone());
+            let release = unstamped(THIRD, "release")["asked"].clone();
+            for r in [old.clone(), worker.initial(h, THIRD, release)] {
+                let name = key(r["id"].as_str().unwrap());
+                h.doc_create(&name, r).await.unwrap();
+            }
+            let replace = async || {
+                h.doc_create(&key(SECOND), next.clone()).await.unwrap();
+                let mut old = old.clone();
+                old["replaced"] = json!({"by":SECOND});
+                owner::replace(h, &key(FIRST), old).await.unwrap();
+            };
+            let free = worker.slots.available_permits();
+            let held = if late {
+                Some(worker.main_tree.acquire().await.unwrap())
+            } else {
+                replace().await;
+                None
+            };
+            let mut d = get(h, THIRD).await.unwrap();
+            let cancel = Cancel::default();
+            let producer = async {
+                let mut rows = h.doc_watch(&key(THIRD)).await.unwrap();
+                let mut says = async |part: &str| loop {
+                    let row = rows.next().await.unwrap().unwrap().value;
+                    if row["reason"].as_str().is_some_and(|s| s.contains(part)) {
+                        break;
+                    }
+                    assert_eq!(row["status"], "queued", "{row}");
+                };
+                if late {
+                    says("waits for the checkout").await;
+                    replace().await;
+                    drop(held);
+                }
+                says(SECOND).await;
+                assert_eq!(worker.main_tree.available_permits(), 1);
+                assert_eq!(worker.slots.available_permits(), free);
+                let mut done = next.clone();
+                done["status"] = "pass".into();
+                owner::replace(h, &key(SECOND), done).await.unwrap();
+            };
+            let (claimed, ()) = tokio::join!(worker.claim(h, &mut d, &cancel), producer);
+            assert!(claimed.unwrap().is_some());
+            assert_eq!(d.value["status"], "running");
+        }
+    }
+
+    /// hgl-ai#3563: another package of the version will do, whatever the new build does.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_with_a_package_of_the_version_waits_for_no_replacement() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        let (h, worker) = (site.h.as_ref(), &site.worker);
+        let other = "20261218-163400-4c2a18";
+        let mut old = unstamped(FIRST, "demo");
+        old["status"] = "fail".into();
+        old["version"] = "b".repeat(40).into();
+        old["replaced"] = json!({"by":SECOND});
+        let mut package = unstamped(other, "demo");
+        package["version"] = old["version"].clone();
+        let next = worker.initial(h, SECOND, old["asked"].clone());
+        for r in [old, package, next] {
+            let name = key(r["id"].as_str().unwrap());
+            h.doc_create(&name, r).await.unwrap();
+        }
+        let release = unstamped(THIRD, "release")["asked"].clone();
+        let release = worker.initial(h, THIRD, release);
+        // Its files are gone.
+        let waits = worker.replaced_input(h, &release).await.unwrap();
+        assert_eq!(waits.as_deref(), Some(SECOND));
+        fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(other)).unwrap();
+        assert_eq!(worker.replaced_input(h, &release).await.unwrap(), None);
+    }
+
+    /// hgl-ai#3563: a build that has the ID says nothing of whether this host can build.
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_whose_id_is_taken_is_still_refused_where_it_cannot_run() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let ask = landed(&"a".repeat(40));
+        let taken = next_id(&ask, "fresh");
+        let mut old = record(FIRST, "pass");
+        old["published"] = true.into();
+        old["asked"] = json!({"request":{"env":{},"body":ready(FIRST).body}});
+        let mut other = record(&taken, "pass");
+        other["host"] = MAC.into();
+        h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+        h.doc_create(&key(&taken), other).await.unwrap();
+        let recipe = site.worker.lane.cfg.installed_recipes("demo").join("demo");
+        fs::write(&recipe, format!("{RECIPE}needs=['sdk:compiler']\n")).unwrap();
+        let fresh = || site.worker.again(site.h.clone(), &ask, &old, "fresh");
+        assert!(fresh().await.is_err());
+        assert_eq!(get(h, FIRST).await.unwrap().value, old);
+
+        fs::write(&recipe, RECIPE).unwrap();
+        let made = fresh().await.unwrap().value.unwrap();
+        assert_ne!(made["id"], taken.as_str());
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["replaced"]["by"], made["id"]);
+        site.worker.quiesce();
+        site.worker.drained().await;
+    }
+
+    /// hgl-ai#3563: the ID of a replacement is not reserved until its build is submitted.
+    #[tokio::test]
+    async fn a_replacement_whose_id_another_host_took_gets_another_one() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let old = unstamped(FIRST, "demo");
+        h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+        let next = site.worker.replace_unstamped(h, FIRST).await;
+        let next = next.unwrap().unwrap();
+        let taken = next["id"].as_str().unwrap();
+        let mut other = unstamped(taken, "demo");
+        other["host"] = MAC.into();
+        h.doc_create(&key(taken), other.clone()).await.unwrap();
+        let conflict = get(h, FIRST).await.unwrap().value;
+        let submitted = async || {
+            let row = get(h, FIRST).await.unwrap().value;
+            let by = row["replaced"]["by"].as_str().unwrap().to_owned();
+            assert_ne!(by, taken);
+            assert_eq!(row["replacement"]["id"], by.as_str());
+            let build = get(h, &by).await.unwrap().value;
+            assert_eq!(build["host"], LINUX);
+            assert_eq!(build["asked"], old["asked"]);
+            assert_eq!(get(h, taken).await.unwrap().value, other);
+            by
+        };
+        // The other host was first in the same start.
+        let sent = site.worker.submit_replacement(&site.h, FIRST, next.clone());
+        sent.await.unwrap();
+        submitted().await;
+
+        // The builder stopped before it could submit its own.
+        owner::replace(h, &key(FIRST), conflict.clone())
+            .await
+            .unwrap();
+        let mut repaired = Vec::new();
+        for _ in 0..2 {
+            site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+            repaired.push(submitted().await);
+        }
+        assert_eq!(repaired[0], repaired[1]);
+
+        // The replacement of a `fresh` too. The same `fresh` again then gets that build.
+        let ask = landed(&"a".repeat(40));
+        let mut fresh = conflict;
+        fresh["replaced"]["override"] = ask.env.id.clone().into();
+        fresh["replacement"]["replaces"] = FIRST.into();
+        owner::replace(h, &key(FIRST), fresh).await.unwrap();
+        site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+        let by = submitted().await;
+        let row = get(h, FIRST).await.unwrap();
+        assert_eq!(row.value["replaced"]["override"], ask.env.id.as_str());
+        let again = site
+            .worker
+            .again(site.h.clone(), &ask, &row.value, "fresh")
+            .await;
+        assert_eq!(again.unwrap().value.unwrap()["id"], by.as_str());
+
+        // An older record does not have the replacement itself.
+        let mut bare = row.value;
+        bare.as_object_mut().unwrap().remove("replacement");
+        for by in [by.as_str(), "20261218-170000-0000ff"] {
+            bare["replaced"]["by"] = by.into();
+            owner::replace(h, &key(FIRST), bare.clone()).await.unwrap();
+            let mut later = Later::default();
+            let row = get(h, FIRST).await.unwrap();
+            let settled = site.worker.reconcile_run(&site.h, row, &mut later).await;
+            settled.unwrap();
+            assert!(later.replacements.is_empty(), "{by}");
+        }
         site.worker.quiesce();
         site.worker.drained().await;
     }

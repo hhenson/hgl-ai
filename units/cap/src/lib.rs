@@ -39,7 +39,10 @@
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+#[cfg(target_os = "linux")]
+pub mod admission;
 pub mod container;
+mod draining;
 mod lines;
 pub use lines::SoftLimits;
 pub mod nofile;
@@ -76,6 +79,13 @@ const SHELL_GRACE: Duration = Duration::from_secs(2);
 const REPORT_ENV: &str = "HGL_AI_CAP_REPORT";
 /// Names the turn slice a nested cap puts its scope in ([`CapCommand::slice`]).
 pub const SLICE_ENV: &str = "HGL_AI_SLICE";
+/// Names the share of the host an admitted cap runs under, for the caps inside it
+/// ([`run_admitted`]).
+pub const SHARE_ENV: &str = "HGL_AI_CAP_SHARE";
+/// Set by v2's builder for a step that its pool admitted, whose caps ask for no share.
+pub const POOLED_ENV: &str = "HGL_AI_STEP_POOLED";
+/// Ends [`SHARE_ENV`] where the cap has a slice that holds its whole tree.
+const SLICED: &str = "/slice";
 /// Longest wait for one `systemctl` call about a slice.
 const SYSTEMCTL_WAIT: Duration = Duration::from_secs(10);
 /// Bound on any small file read here (`/proc` entries, the scope report).
@@ -408,12 +418,55 @@ fn run_quiet(cmd: &mut Command, wait: Duration) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = child else { return false };
+    child.is_ok_and(|mut child| succeeds(&mut child, after(wait)))
+}
+
+/// What a helper has written, less than a pipe holds, when it succeeds before `expired`.
+fn output_before(cmd: &mut Command, expired: impl FnMut() -> bool) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if !succeeds(&mut child, expired) {
+        return None;
+    }
+    written(child.stdout.take()?)
+}
+
+/// What is in `pipe` now, up to [`SMALL_READ`]. It does not wait for the end, which does not
+/// come while a process that the writer left holds the pipe.
+fn written(pipe: impl io::Read + std::os::fd::AsRawFd) -> Option<String> {
+    use std::io::Read as _;
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is open, as `pipe` owns it; this changes only how it is read.
+    let set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    };
+    if !set {
+        return None;
+    }
+    let mut out = Vec::new();
+    match pipe.take(SMALL_READ).read_to_end(&mut out) {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock => None,
+        _ => Some(String::from_utf8_lossy(&out).into_owned()),
+    }
+}
+
+/// Whether `wait` from now is over.
+fn after(wait: Duration) -> impl FnMut() -> bool {
     let deadline = Instant::now() + wait;
+    move || Instant::now() >= deadline
+}
+
+/// Whether a helper ends with success before `expired`. One that still runs then is killed.
+fn succeeds(child: &mut std::process::Child, mut expired: impl FnMut() -> bool) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Ok(None) if !expired() => std::thread::sleep(POLL),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -450,6 +503,94 @@ fn make_slice(name: &str, spec: &CapSpec) -> bool {
 fn remove_slice(name: &str) {
     systemctl(&["stop", "--no-block", name]);
     systemctl(&["revert", name]);
+}
+
+/// The last level of the slice an admitted cap's tree runs in; `id` is the share's.
+fn cap_level(id: &str) -> String {
+    format!("hgl_ai_cap_{id}")
+}
+
+/// Make the slice of an admitted cap, inside the slice this process's caps join. Unlike
+/// [`make_slice`] it is a transient unit: no drop-in is left if this process is killed.
+fn make_cap_slice(id: &str, spec: &CapSpec) -> Option<String> {
+    let parent = container::parent_slice();
+    let name = format!("{}-{}.slice", parent.strip_suffix(".slice")?, cap_level(id));
+    let made = valid_slice(&name)
+        && run_quiet(
+            Command::new("busctl")
+                .args(["--user", "call", "org.freedesktop.systemd1"])
+                .args([
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                ])
+                .args(["StartTransientUnit", "ssa(sv)a(sa(sv))", &name, "fail"])
+                .args(["2", "MemoryMax", "t", &spec.mem_bytes.to_string()])
+                .args(["MemorySwapMax", "t", "0", "0"])
+                .env("XDG_RUNTIME_DIR", runtime_dir()),
+            SYSTEMCTL_WAIT,
+        );
+    made.then_some(name)
+}
+
+/// The cgroup of slice `name`; `Some(None)` when it has none, `None` when that is not known.
+fn slice_group(name: &str) -> Option<Option<PathBuf>> {
+    let group = output_before(
+        Command::new("systemctl")
+            .args(["--user", "show", "--property=ControlGroup", "--value", name])
+            .env("XDG_RUNTIME_DIR", runtime_dir()),
+        after(SYSTEMCTL_WAIT),
+    )?;
+    let group = group.trim();
+    Some((!group.is_empty()).then(|| PathBuf::from(format!("/sys/fs/cgroup{group}"))))
+}
+
+/// Stop the slice of a cap that ended, once it is known to be empty. `group` is its
+/// [`slice_group`]. A process that outlived the KILL keeps the slice and its limit.
+fn release_cap_slice(name: &str, group: Option<Option<PathBuf>>, wait: Duration) {
+    let Some(group) = group else { return };
+    // A slice without a cgroup holds nothing.
+    if group.is_none_or(|dir| empties(&dir, wait)) {
+        systemctl(&["stop", name]);
+    } else {
+        eprintln!(
+            "{PREFIX}: processes of the command may still run after {} (cap.slice_wait); its slice and limit stay with them",
+            format_duration(wait)
+        );
+    }
+}
+
+/// Whether it is certain that no process is left in a cgroup and those under it, now or
+/// within `wait`: the kernel signals a change of `cgroup.events` as priority data.
+fn empties(dir: &Path, wait: Duration) -> bool {
+    use std::io::{Read as _, Seek as _};
+    use std::os::fd::AsRawFd as _;
+    let gone = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV));
+    let events = match std::fs::File::open(dir.join("cgroup.events")) {
+        Ok(events) => events,
+        Err(e) => return gone(&e),
+    };
+    let empty = || {
+        let mut text = String::new();
+        match (&events)
+            .rewind()
+            .and_then(|()| (&events).read_to_string(&mut text))
+        {
+            Ok(_) => text.lines().any(|l| l == "populated 0"),
+            Err(e) => gone(&e),
+        }
+    };
+    if empty() {
+        return true;
+    }
+    let mut fd = libc::pollfd {
+        fd: events.as_raw_fd(),
+        events: libc::POLLPRI,
+        revents: 0,
+    };
+    let wait = wait.as_millis().try_into().unwrap_or(libc::c_int::MAX);
+    // SAFETY: `fd` is one valid pollfd of an open file.
+    unsafe { libc::poll(&mut fd, 1, wait) };
+    empty()
 }
 
 /// TERM every process left in the cgroup, KILL them after `grace`, and wait a moment for
@@ -547,6 +688,8 @@ pub struct CapCommand {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     slice: Option<String>,
+    /// The slice of an admitted cap ([`run_command`]), and [`Admitted::slice_wait`].
+    cap_slice: Option<(String, Duration)>,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
     /// makes it, and the recorder empties and stops it.
     container_slice: bool,
@@ -575,6 +718,7 @@ impl CapCommand {
             stdout: None,
             stderr: None,
             slice: None,
+            cap_slice: None,
             container_slice: false,
             unit: None,
             group: false,
@@ -691,6 +835,7 @@ impl CapCommand {
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
                 let join_slice = match &self.slice {
+                    _ if self.cap_slice.is_some() => self.cap_slice.clone().map(|(s, _)| s),
                     // A recorded command's container: it runs there or not at all.
                     Some(s) if self.container_slice => {
                         if !valid_slice(s) {
@@ -757,7 +902,9 @@ impl CapCommand {
                 None => cmd.env_remove(k),
             };
         }
-        if let Some(s) = &own_slice {
+        if let Some((s, _)) = &self.cap_slice {
+            cmd.env(SLICE_ENV, s);
+        } else if let Some(s) = &own_slice {
             // The tree's own caps join the turn's slice.
             cmd.env(SLICE_ENV, s);
         } else if self.method == Method::Scope
@@ -817,12 +964,15 @@ impl CapCommand {
             started: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
+            cap_slice: self.cap_slice,
             pgid,
             session: self.drain_session,
             #[cfg(target_os = "linux")]
             refusal: step.map(|step| step.started()),
             #[cfg(target_os = "macos")]
             step_tree: None,
+            #[cfg(target_os = "macos")]
+            exit_limit: procs::macos::EXIT_LIMIT,
         })
     }
 }
@@ -872,6 +1022,8 @@ pub struct CapChild {
     stop: Arc<AtomicBool>,
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
+    /// The slice of an admitted cap, and [`Admitted::slice_wait`].
+    cap_slice: Option<(String, Duration)>,
     pgid: Option<u32>,
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
@@ -881,6 +1033,9 @@ pub struct CapChild {
     refusal: Option<sandbox::Refusal>,
     #[cfg(target_os = "macos")]
     step_tree: Option<procs::macos::StepTree>,
+    /// How long the counts after the leader's exit may stay incomplete.
+    #[cfg(target_os = "macos")]
+    exit_limit: Duration,
 }
 
 /// How a capped run ended.
@@ -1192,7 +1347,8 @@ impl CapChild {
             let stopping = exited || term.is_some();
             let figures = if sample.complete() || stopping {
                 procs::macos::CensusFigures {
-                    limit: None,
+                    // Once the census is lost, eight counts repeat the pause again.
+                    limit: (exited && !cleaning_up).then_some(self.exit_limit),
                     retries: 0,
                 }
             } else {
@@ -1405,9 +1561,15 @@ impl CapChild {
         // The scope's cgroup, or the turn slice's that holds it and the tree's own caps.
         let mut scope_cg: Option<PathBuf> = None;
         let mut running = self.method == Method::Rlimit;
+        // The failed process list that leaves open whether the tree is gone.
+        let mut unproven: Option<io::Error> = None;
         let status = loop {
             if self.method == Method::Scope && scope_cg.is_none() {
-                scope_cg = scope_cgroup(me).map(|cg| match &self.slice {
+                let slice = self
+                    .slice
+                    .as_ref()
+                    .or(self.cap_slice.as_ref().map(|(s, _)| s));
+                scope_cg = scope_cgroup(me).map(|cg| match slice {
                     Some(s) => slice_of(&cg, s).unwrap_or(cg),
                     None => cg,
                 });
@@ -1423,9 +1585,11 @@ impl CapChild {
                         Phase::Term(since) => self.spec.kill_after.saturating_sub(since.elapsed()),
                         Phase::Kill(_) => Duration::ZERO,
                     };
-                    if drain_session(me, remaining, self.subreaper, scope_cg.as_deref()) {
+                    let drained = drain_session(me, remaining, self.subreaper, scope_cg.as_deref());
+                    if matches!(drained, Ok(true)) {
                         phase = Phase::Kill(Instant::now());
                     }
+                    unproven = drained.err();
                     break self.child.wait()?;
                 }
             } else if let Some(status) = self.child.try_wait()? {
@@ -1436,15 +1600,16 @@ impl CapChild {
                 reap_adopted(me)?;
             }
             let now = Instant::now();
-            let signal = |sig, spare| {
-                signal_tree(
+            let mut signal = |sig, spare| {
+                unproven = signal_tree(
                     me,
                     scope_cg.as_deref(),
                     sig,
                     spare,
                     self.pgid,
                     self.subreaper,
-                );
+                )
+                .err();
             };
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
@@ -1485,18 +1650,21 @@ impl CapChild {
                         stopped = !over_time;
                         phase = term_phase(|| signal(libc::SIGTERM, None), Instant::now);
                     } else if self.method == Method::Rlimit && now >= next_sample {
-                        next_sample = now + SAMPLE;
-                        let (members, rss) = tree_rss(me, self.subreaper);
-                        if rss > 0 {
-                            peak = Some(peak.unwrap_or(0).max(rss));
-                        }
-                        self.soft.observe(now - self.started, peak);
-                        if rss > self.spec.mem_bytes {
-                            // Like the kernel at a cgroup limit: KILL, no grace. The Kill
-                            // phase repeats it until the tree is gone.
-                            memory_limit = true;
-                            watchdog_kills = members.len() as u64;
-                            phase = Phase::Kill(now);
+                        // A failed list is a missed sample, not one of 0 bytes: it stays due
+                        // and is taken at the next pass.
+                        if let Ok((members, rss)) = tree_rss(me, self.subreaper) {
+                            next_sample = now + SAMPLE;
+                            if rss > 0 {
+                                peak = Some(peak.unwrap_or(0).max(rss));
+                            }
+                            self.soft.observe(now - self.started, peak);
+                            if rss > self.spec.mem_bytes {
+                                // Like the kernel at a cgroup limit: KILL, no grace. The Kill
+                                // phase repeats it until the tree is gone.
+                                memory_limit = true;
+                                watchdog_kills = members.len() as u64;
+                                phase = Phase::Kill(now);
+                            }
                         }
                     }
                 }
@@ -1533,9 +1701,15 @@ impl CapChild {
             started: true,
             forwarded,
         };
+        let cap_group = self.cap_slice.as_ref().and_then(|(s, _)| slice_group(s));
         if let Some(file) = &self.report {
             let text = read_report(file.as_file(), SMALL_READ);
-            let r = scope_report(text.as_deref().unwrap_or_default());
+            let mut r = scope_report(text.as_deref().unwrap_or_default());
+            if let Some(Some(cg)) = &cap_group {
+                let read = |name| read_limited(cg.join(name), SMALL_READ).unwrap_or_default();
+                let (events, local) = (read("memory.events"), read("memory.events.local"));
+                r.own_slice(&events, &local, scope_peak(cg));
+            }
             let ended_by_cap = time_limit || stopped || forwarded;
             outcome.started = running
                 || command_started(
@@ -1561,10 +1735,19 @@ impl CapChild {
         if let Some(s) = &self.slice {
             remove_slice(s);
         }
+        if let Some((name, wait)) = &self.cap_slice {
+            release_cap_slice(name, cap_group, *wait);
+        }
         // A final scope report can capture a memory spike between samples.
         // Cleanup time is not command time.
         if outcome.started {
             self.soft.observe_peak(outcome.peak_bytes);
+        }
+        if let Some(e) = unproven {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot prove that the command's processes are gone: {e}"),
+            ));
         }
         outcome.status = final_status(&outcome);
         Ok(outcome)
@@ -1622,6 +1805,24 @@ struct Report {
     /// `oom_group_kill`, likewise.
     group_kills: u64,
     peak: Option<u64>,
+}
+
+impl Report {
+    /// Add what the slice of an admitted cap counted: its `memory.events`, the same of
+    /// `.local`, and its peak. It has the cap's own limit, and it can reach that before the
+    /// scope inside it does: the kernel then counts the limit in the slice, and the kill in
+    /// the scope of the victim, which may be that of a cap inside. Only `memory.events` of
+    /// the slice has every kill. While the slice itself never reached its limit, those are
+    /// kills at a limit further in or out, and none of this cap's.
+    fn own_slice(&mut self, events: &str, local_events: &str, peak: Option<u64>) {
+        if parse_report(local_events).oom {
+            let all = parse_report(events);
+            self.local_oom = true;
+            self.oom_kills = self.oom_kills.max(all.oom_kills);
+            self.group_kills = self.group_kills.max(all.group_kills);
+        }
+        self.peak = self.peak.max(peak);
+    }
 }
 
 /// Parse what the scope's inner shell wrote: `started`, `rc N`, the cgroup's
@@ -1731,26 +1932,48 @@ fn slice_of(scope: &Path, name: &str) -> Option<PathBuf> {
 
 /// The processes of a cgroup and of every cgroup under it (a slice holds none itself).
 fn cgroup_procs(dir: &Path) -> Vec<u32> {
+    cgroup_walk(dir).0
+}
+
+/// [`cgroup_procs`], and whether that is all of them. A cgroup below `dir` that is removed
+/// meanwhile held none, but one that is there must be readable; `dir` itself must be there.
+fn cgroup_walk(dir: &Path) -> (Vec<u32>, bool) {
+    let gone = |d: &Path| {
+        d != dir
+            && d.symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
+    let mut whole = true;
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen = 0;
     while let Some(d) = stack.pop() {
         seen += 1;
         if seen > 4096 {
+            whole = false;
             break;
         }
-        if let Ok(text) = read_limited(d.join("cgroup.procs"), LIST_READ) {
-            out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+        match read_limited(d.join("cgroup.procs"), LIST_READ) {
+            Ok(text) => {
+                whole &= (text.len() as u64) < LIST_READ;
+                out.extend(text.lines().filter_map(|l| l.trim().parse::<u32>().ok()));
+            }
+            Err(_) => whole &= gone(&d),
         }
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            stack.extend(
-                rd.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.path()),
-            );
+        match std::fs::read_dir(&d) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                        Ok((kind, path)) if kind.is_dir() => stack.push(path),
+                        Ok(_) => {}
+                        Err(_) => whole &= gone(&d),
+                    }
+                }
+            }
+            Err(_) => whole &= gone(&d),
         }
     }
-    out
+    (out, whole)
 }
 
 /// Whether child `pid` has exited, without reaping it.
@@ -1824,10 +2047,17 @@ fn reap(pid: u32) {
 }
 
 /// Drain the session and detached members of the supervised tree. The
-/// unreaped leader reserves its session ID until cleanup finishes.
-fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path>) -> bool {
-    let members = || -> Vec<procs::Process> {
-        let processes = procs::list();
+/// unreaped leader reserves its session ID until cleanup finishes. Whether KILL was sent;
+/// an error when nothing shows it drained: the process list still failed at the end, or a
+/// process outlasted KILL.
+fn drain_session(
+    sid: u32,
+    grace: Duration,
+    subreaper: bool,
+    scope: Option<&Path>,
+) -> io::Result<bool> {
+    let members = || -> io::Result<Vec<procs::Process>> {
+        let processes = procs::list()?;
         if subreaper {
             // The unreaped leader would hide these from [`reap_adopted`].
             for p in processes.iter().filter(|p| p.zombie && p.pid != sid) {
@@ -1852,36 +2082,19 @@ fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path
         }
         if !detached.is_empty() {
             // Recheck membership after pinning, in case a PID was reused.
-            let current = tree_pids(&process_table(), sid, subreaper, scope);
+            let current = tree_pids(&process_table()?, sid, subreaper, scope);
             session.extend(detached.into_iter().filter(|h| current.contains(&h.pid())));
         }
-        session
+        Ok(session)
     };
-    let first = members();
-    if first.is_empty() {
-        return false;
-    }
-    for p in &first {
-        let _ = p.signal(libc::SIGTERM);
-    }
-    let started = Instant::now();
-    while started.elapsed() < grace && !members().is_empty() {
-        std::thread::sleep(POLL);
-    }
-    let end = Instant::now() + SHELL_GRACE;
-    let mut killed = false;
-    loop {
-        let left = members();
-        if left.is_empty() || Instant::now() >= end {
-            break;
-        }
-        killed = true;
-        for p in &left {
-            let _ = p.signal(libc::SIGKILL);
-        }
-        std::thread::sleep(POLL);
-    }
-    killed
+    draining::term_then_kill(
+        members,
+        |p: &procs::Process, sig| {
+            let _ = p.signal(sig);
+        },
+        grace,
+        &draining::Polling::start(),
+    )
 }
 
 fn send(pid: u32, sig: libc::c_int) {
@@ -1895,7 +2108,8 @@ fn send(pid: u32, sig: libc::c_int) {
 
 /// Signal every process of the tree: the cgroup's members (the scope, or the turn slice
 /// with every scope in it), the child's descendants, and its process group. `spare` is
-/// left alone (and with it the group, which it leads).
+/// left alone (and with it the group, which it leads). An error when the process list
+/// failed and descendants may have been missed: the others have had the signal.
 fn signal_tree(
     root: u32,
     cgroup: Option<&Path>,
@@ -1903,8 +2117,8 @@ fn signal_tree(
     spare: Option<u32>,
     pgid: Option<u32>,
     subreaper: bool,
-) {
-    let mut pids = tree_pids(&process_table(), root, subreaper, cgroup);
+) -> io::Result<()> {
+    let (mut pids, missed) = signal_targets(process_table(), root, subreaper, cgroup);
     // Signal the root before its children so a parent that traps SIGTERM receives it
     // before a child's death can race the trap (hgl-ai#1961).
     if Some(root) != spare && pids.remove(&root) {
@@ -1923,6 +2137,27 @@ fn signal_tree(
             libc::killpg(g, sig);
         }
     }
+    missed.map_or(Ok(()), Err)
+}
+
+/// The processes a signal to the tree goes to. Without a process list these are the root,
+/// which is this process's unreaped child, and the cgroup's members; the list's error comes
+/// with them unless the cgroup, read whole, accounts for the tree.
+fn signal_targets(
+    table: io::Result<HashMap<u32, (u32, u64)>>,
+    root: u32,
+    subreaper: bool,
+    cgroup: Option<&Path>,
+) -> (HashSet<u32>, Option<io::Error>) {
+    match table {
+        Ok(table) => (tree_pids(&table, root, subreaper, cgroup), None),
+        Err(e) => {
+            let (members, whole) = cgroup.map(cgroup_walk).unwrap_or_default();
+            let mut pids = HashSet::from([root]);
+            pids.extend(members);
+            (pids, (!whole).then_some(e))
+        }
+    }
 }
 
 fn tree_pids(
@@ -1939,11 +2174,11 @@ fn tree_pids(
 }
 
 /// `pid -> (ppid, resident bytes)` for every process visible here.
-fn process_table() -> HashMap<u32, (u32, u64)> {
-    procs::list()
+fn process_table() -> io::Result<HashMap<u32, (u32, u64)>> {
+    Ok(procs::list()?
         .into_iter()
         .map(|p| (p.pid, (p.ppid, p.rss)))
-        .collect()
+        .collect())
 }
 
 fn descendants_in(table: &HashMap<u32, (u32, u64)>, root: u32) -> Vec<u32> {
@@ -1976,15 +2211,15 @@ fn members_in(table: &HashMap<u32, (u32, u64)>, root: u32, subreaper: bool) -> V
 }
 
 /// The tree's members and their summed resident memory.
-fn tree_rss(root: u32, subreaper: bool) -> (Vec<u32>, u64) {
-    let table = process_table();
+fn tree_rss(root: u32, subreaper: bool) -> io::Result<(Vec<u32>, u64)> {
+    let table = process_table()?;
     let members = members_in(&table, root, subreaper);
     let rss = members
         .iter()
         .filter_map(|p| table.get(p))
         .map(|(_, r)| r)
         .sum();
-    (members, rss)
+    Ok((members, rss))
 }
 
 /// Signals received by [`run`] while the command runs, as a bit per signal number.
@@ -2004,6 +2239,29 @@ fn take_signals(flags: &AtomicU32) -> Vec<libc::c_int> {
         .copied()
         .filter(|s| bits & (1 << s) != 0)
         .collect()
+}
+
+/// Whether a signal to stop came and was not yet forwarded.
+#[cfg(target_os = "linux")]
+fn signalled() -> bool {
+    RECEIVED.load(Ordering::SeqCst) != 0
+}
+
+/// Holds the handlers of [`catch_signals`].
+#[cfg(target_os = "linux")]
+#[must_use]
+pub struct Signals {
+    _forwarding: Forwarding,
+}
+
+/// Catch INT, TERM and HUP before the command starts: one that comes meanwhile ends the
+/// wait for the host, or is forwarded to the command by [`run_command`]. A caller may start
+/// cap with TERM ignored, so the default action would not do.
+#[cfg(target_os = "linux")]
+pub fn catch_signals() -> Signals {
+    Signals {
+        _forwarding: Forwarding::install(),
+    }
 }
 
 /// Catch INT, TERM and HUP for the life of the value, to forward them to the tree.
@@ -2046,30 +2304,60 @@ pub fn run(spec: &CapSpec, argv: &[OsString]) -> io::Result<i32> {
 
 /// [`run`] with an explicit method.
 pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result<i32> {
+    run_in(spec, method, argv, None)
+}
+
+/// The share of the host an admitted cap has: its name, and an id no other cap has had
+/// since boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admitted {
+    pub share: String,
+    pub id: String,
+    /// How long the last processes may take to exit before the slice is left to them.
+    pub slice_wait: Duration,
+}
+
+/// [`run`] for a cap the host has admitted. The caps inside it take no share of their own,
+/// so their sum must stay within its size: they join a slice of this cap that has its
+/// limit. Without a slice each of them needs a share too (`admission::Nested::Loose`).
+pub fn run_admitted(spec: &CapSpec, argv: &[OsString], share: &Admitted) -> io::Result<i32> {
+    run_in(spec, Method::detect(), argv, Some(share))
+}
+
+fn run_in(
+    spec: &CapSpec,
+    method: Method,
+    argv: &[OsString],
+    share: Option<&Admitted>,
+) -> io::Result<i32> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "no command to run",
         ));
     };
+    RECEIVED.store(0, Ordering::SeqCst);
     run_prepared(
         spec,
         method,
         Command::new(program).args(args),
         SoftLimits::default(),
         None,
+        share,
         false,
     )
 }
 
 /// A prepared command, possibly wrapped by a sandbox. Keep the launch alive
-/// through supervision, including a scope startup retry.
+/// through supervision, including a scope startup retry. `share` is what the host gave it,
+/// as for [`run_admitted`].
 pub fn run_command(
     spec: &CapSpec,
     method: Method,
     base: &Command,
     soft: SoftLimits,
     sandbox: Option<&sandbox::Launch>,
+    share: Option<&Admitted>,
 ) -> io::Result<i32> {
     // Only the standalone command owns every child of this process.
     #[cfg(target_os = "linux")]
@@ -2077,7 +2365,8 @@ pub fn run_command(
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    run_prepared(spec, method, base, soft, sandbox, cfg!(target_os = "linux"))
+    let subreaper = cfg!(target_os = "linux");
+    run_prepared(spec, method, base, soft, sandbox, share, subreaper)
 }
 
 /// The exit status and the words for a command that could not be started.
@@ -2095,6 +2384,7 @@ fn run_prepared(
     base: &Command,
     soft: SoftLimits,
     sandbox: Option<&sandbox::Launch>,
+    share: Option<&Admitted>,
     subreaper: bool,
 ) -> io::Result<i32> {
     // Steps inherit this limit: parallel test and build steps exhaust a low soft
@@ -2105,15 +2395,30 @@ fn run_prepared(
         );
     }
     let program = base.get_program();
-    RECEIVED.store(0, Ordering::SeqCst);
     let forwarding = Forwarding::install();
-    let mut child = match CapCommand::new(*spec, base)
+    let mut cap_slice = None;
+    if let (Method::Scope, Some(s)) = (method, share) {
+        let Some(name) = make_cap_slice(&s.id, spec) else {
+            eprintln!("{PREFIX}: could not make a slice for this cap; it runs without one");
+            return run_prepared(spec, Method::Rlimit, base, soft, sandbox, share, subreaper);
+        };
+        cap_slice = Some((name, s.slice_wait));
+    }
+    let mut command = CapCommand::new(*spec, base)
         .method(method)
-        .container_session()
-        .spawn_confined(sandbox)
-    {
+        .container_session();
+    if let Some(s) = share {
+        let sliced = if cap_slice.is_some() { SLICED } else { "" };
+        let name = format!("{}{sliced}", s.share);
+        command.envs.push((SHARE_ENV.into(), Some(name.into())));
+    }
+    command.cap_slice.clone_from(&cap_slice);
+    let mut child = match command.spawn_confined(sandbox) {
         Ok(c) => c,
         Err(e) => {
+            if let Some((name, wait)) = &cap_slice {
+                release_cap_slice(name, slice_group(name), *wait);
+            }
             let (code, msg) = exec_error(&e);
             eprintln!(
                 "{PREFIX}: {}: {msg}",
@@ -2151,7 +2456,7 @@ fn run_prepared(
         && !outcome.stopped
         && !outcome.limit_reached()
     {
-        return run_prepared(spec, Method::Rlimit, base, soft, sandbox, subreaper);
+        return run_prepared(spec, Method::Rlimit, base, soft, sandbox, share, subreaper);
     }
     eprintln!("{}", outcome.result_line(spec, refused));
     Ok(outcome.status)
@@ -2160,6 +2465,26 @@ fn run_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_cgroup_known_to_be_empty_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("cgroup.events");
+        let empty = || empties(dir.path(), Duration::ZERO);
+        // Gone with its cgroup.
+        assert!(empty());
+        std::fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+        assert!(empty());
+        std::fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        assert!(!empty());
+        std::fs::write(&events, "").unwrap();
+        assert!(!empty());
+        // It opens and cannot be read.
+        std::fs::remove_file(&events).unwrap();
+        std::fs::create_dir(&events).unwrap();
+        assert!(!empty());
+    }
 
     #[test]
     fn sizes() {
@@ -2381,6 +2706,49 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_at_the_limit_of_the_caps_own_slice_is_the_memory_limit() {
+        let limit = 1 << 30;
+        let kill = "started\nrc 137\noom 0\noom_kill 1\nlocal oom 0\nlocal oom_kill 1\npeak 5\n";
+        let with = |events: &str| {
+            let mut r = scope_report(kill);
+            r.own_slice("oom 1\noom_kill 1\n", events, Some(limit));
+            assert_eq!(r.peak, Some(limit));
+            scope_memory_limit(&r, &outcome(137), limit)
+        };
+        assert!(with("low 0\nmax 9\noom 1\noom_kill 0\n"));
+        // An outer slice or the host ran out.
+        assert!(!with("low 0\nmax 0\noom 0\noom_kill 0\n"));
+        assert!(!with(""));
+    }
+
+    #[test]
+    fn output_is_read_while_another_still_holds_the_pipe() {
+        use std::io::Write as _;
+        let (mut held, pipe) = std::os::unix::net::UnixStream::pair().unwrap();
+        held.write_all(b"/a.slice\n").unwrap();
+        assert_eq!(written(pipe).as_deref(), Some("/a.slice\n"));
+        drop(held);
+    }
+
+    /// The scope of a cap inside is beside this cap's own, in the same slice.
+    #[test]
+    fn a_kill_in_a_cap_inside_counts_when_the_outer_caps_slice_was_full() {
+        let limit = 1 << 30;
+        let fine = "started\nrc 0\noom 0\noom_kill 0\nlocal oom 0\nlocal oom_kill 0\npeak 5\n";
+        let with = |events: &str, local: &str| {
+            let mut r = scope_report(fine);
+            r.own_slice(events, local, Some(limit));
+            (r.oom_kills, scope_memory_limit(&r, &outcome(0), limit))
+        };
+        let killed = "oom 1\noom_kill 1\n";
+        assert_eq!(with(killed, "oom 1\noom_kill 0\n"), (1, true));
+        // The cap inside reached its own, smaller limit.
+        assert_eq!(with(killed, "oom 0\noom_kill 0\n"), (0, false));
+        // The slice was full, and nothing was killed.
+        assert_eq!(with("oom 1\noom_kill 0\n", "oom 1\n"), (0, false));
+    }
+
+    #[test]
     fn peak_slack_is_bounded() {
         assert_eq!(peak_slack(100 << 20), 2 << 20);
         assert_eq!(peak_slack(64 << 30), 64 << 20);
@@ -2570,6 +2938,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_signal_without_a_process_list_reaches_what_is_known_and_reports_the_gap() {
+        let failed = || Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        for subreaper in [false, true] {
+            let (pids, missed) = signal_targets(failed(), 7, subreaper, None);
+            assert_eq!(pids, HashSet::from([7]));
+            assert!(missed.is_some());
+        }
+        // The scope's cgroup lists every descendant.
+        let scope = tempfile::tempdir().unwrap();
+        std::fs::write(scope.path().join("cgroup.procs"), "8\n").unwrap();
+        let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
+        assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
+        // A cgroup that cannot be read whole accounts for nothing: it is missing, or one
+        // that is there has no process list, or an unreadable one.
+        let (pids, missed) =
+            signal_targets(failed(), 7, false, Some(&scope.path().join("gone.scope")));
+        assert_eq!((pids, missed.is_some()), (HashSet::from([7]), true));
+        let nested = scope.path().join("nested.scope");
+        for dir in [nested.clone(), nested.join("cgroup.procs")] {
+            std::fs::create_dir(dir).unwrap();
+            let (pids, missed) = signal_targets(failed(), 7, false, Some(scope.path()));
+            assert_eq!((pids, missed.is_some()), (HashSet::from([7, 8]), true));
+        }
+        let table = HashMap::from([(7, (1, 0)), (8, (7, 0)), (9, (1, 0))]);
+        let (pids, missed) = signal_targets(Ok(table), 7, false, None);
+        assert_eq!((pids, missed.is_none()), (HashSet::from([7, 8]), true));
+    }
+
     /// The cases behind the integration feature: the release build's integration step.
     #[cfg(feature = "integration")]
     mod integration {
@@ -2592,6 +2989,21 @@ mod tests {
                 let text = std::fs::read_to_string(report.path()).unwrap();
                 assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
             }
+        }
+
+        #[test]
+        fn a_helper_whose_time_is_over_is_killed_and_reaped() {
+            // Only a signal ends it: its input stays open.
+            let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            let input = child.stdin.take();
+            assert!(!succeeds(&mut child, || true));
+            // Its status was collected: the kernel has no such child any more.
+            let pid = child.id() as libc::pid_t;
+            // SAFETY: no status is asked for.
+            let left = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(left, -1);
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+            drop(input);
         }
 
         #[cfg(target_os = "linux")]
@@ -2711,12 +3123,13 @@ mod tests {
 
         #[test]
         fn this_process_is_measured() {
-            let (members, rss) = tree_rss(std::process::id(), false);
+            let (members, rss) = tree_rss(std::process::id(), false).unwrap();
             assert!(members.contains(&std::process::id()));
             assert!(rss > 0);
             let me = std::process::id();
             let ppid = std::os::unix::process::parent_id();
-            assert_eq!(process_table().get(&me).map(|e| e.0), Some(ppid));
+            let table = process_table().unwrap();
+            assert_eq!(table.get(&me).map(|e| e.0), Some(ppid));
         }
     }
 }

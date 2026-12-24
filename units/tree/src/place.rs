@@ -58,6 +58,11 @@ pub(crate) enum Actor {
         name: String,
     },
 }
+/// The way past a claim that no service will end. The bridge and the builder have no
+/// override for it yet (hgl-ai#4780).
+const RELEASE: &str = "if neither its bridge, its builder nor its tester runs anything in the \
+                       tree, move user.json out of that tree on the host";
+
 impl User {
     pub fn read(v: &Value) -> Result<Self> {
         let user: Self = parse(v)?;
@@ -108,7 +113,21 @@ impl User {
         matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
     }
     pub fn busy(&self, key: &str) -> TreeError {
-        TreeError::Refused("in-use", format!("{} has {key}", json!(self)))
+        let end = match self {
+            Self::Turn { .. } => {
+                format!(
+                    "the end of the turn frees it, or the start of the bridge on its host. No command \
+                     does it by hand: {RELEASE}"
+                )
+            }
+            Self::Build { build } => {
+                format!("`hgl-ai build override end {build} --reason TEXT` ends it")
+            }
+            Self::Run { run } => {
+                format!("`hgl-ai test override end {run} --reason TEXT` ends it")
+            }
+        };
+        TreeError::Refused("in-use", format!("{} has {key}: {end}", json!(self)))
     }
 }
 
@@ -140,6 +159,14 @@ pub(crate) fn publish(path: &Path, v: &impl Serialize) -> Result<()> {
         path: path.into(),
         source,
     })?;
+    let bytes = tmp
+        .as_file()
+        .metadata()
+        .map_err(|e| TreeError::io(path, e))?;
+    if bytes.len() > RECORD_BYTES {
+        // Nothing could read it back.
+        return Err(invalid("a record of the place is too large"));
+    }
     tmp.persist(path)
         .map_err(|e| TreeError::io(path, e.error))?;
     Ok(())
@@ -202,13 +229,20 @@ impl Place {
     pub fn primary(&self, t: &Trees) -> Result<Self> {
         Self::parse(t, self.key.rsplit_once('=').unwrap().0)
     }
-    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+    /// The trees that the place can hold, whatever stands there.
+    pub fn every(&self, t: &Trees) -> Result<Vec<Self>> {
         let mut found = Vec::new();
         for tail in ["", "=test", "=debug", "=gate"] {
             if self.task.is_none() && !tail.is_empty() {
                 break;
             }
-            let tree = Self::parse(t, &format!("{}{tail}", self.key))?;
+            found.push(Self::parse(t, &format!("{}{tail}", self.key))?);
+        }
+        Ok(found)
+    }
+    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for tree in self.every(t)? {
             if real_dir(&tree.dir)? {
                 found.push(tree)
             }
@@ -287,8 +321,23 @@ impl Place {
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 
+    /// The tree's user. One whose record cannot be read may still work there, so nothing
+    /// takes the tree, the operator's removal included.
+    pub fn owner(&self) -> Result<Option<User>> {
+        // Nobody works in a file. A link can lead to where somebody does.
+        if matches!(self.dir.symlink_metadata(), Ok(m) if m.is_file()) {
+            return Ok(None);
+        }
+        user_at(&self.dir).map_err(|e| {
+            let key = &self.key;
+            let why =
+                format!("who uses {key} cannot be read ({e}). No command clears it: {RELEASE}");
+            TreeError::Refused("user-unknown", why)
+        })
+    }
+
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
-        if let Some(owner) = user_at(&self.dir)? {
+        if let Some(owner) = self.owner()? {
             if Some(&owner) != expected {
                 return Err(owner.busy(&self.key));
             }
@@ -312,6 +361,18 @@ impl Place {
     pub fn mark(&self) -> PathBuf {
         self.root.with_file_name(format!(
             ".removed-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
+    /// The record that keeps the receipt of the last removal for one that asks again. A
+    /// task's mark has it. Main can be made again at once, so its record stands apart from the
+    /// journal and refuses nothing.
+    pub fn receipt_path(&self) -> PathBuf {
+        if self.task.is_some() {
+            return self.mark();
+        }
+        self.root.with_file_name(format!(
+            ".gone-{}",
             self.root.file_name().unwrap().to_string_lossy()
         ))
     }
@@ -364,12 +425,13 @@ impl Trees {
                 let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
                     continue;
                 };
-                let place =
-                    Place::parse(self, &format!("{}={}", self.host, name.replace('#', "=")))?;
-                if place.root != entry.path() || place.suffix.is_some() {
-                    return Err(invalid("unexpected place name"));
+                // What tree did not make is no place. It hides no other one.
+                match Place::parse(self, &format!("{}={}", self.host, name.replace('#', "="))) {
+                    Ok(place) if place.root == entry.path() && place.suffix.is_none() => {
+                        places.push(place)
+                    }
+                    _ => tracing::warn!(path = %entry.path().display(), "no place of a task"),
                 }
-                places.push(place);
             }
         }
         Ok(places)

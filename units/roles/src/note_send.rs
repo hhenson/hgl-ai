@@ -49,6 +49,10 @@ impl<'a> TurnSend<'a> {
         })
     }
 
+    pub fn token(&self) -> &'a str {
+        self.token
+    }
+
     pub async fn submit(&self, name: &str, asked: &impl Serialize) -> Result<Value> {
         endpoint::submit(self.endpoint, self.token, name, asked).await
     }
@@ -256,13 +260,41 @@ fn new_id(prefix: &str) -> String {
 }
 
 impl TurnHandler<'_> {
+    /// The count that ends a triage pass. It names no task and no head.
+    fn count(&self, d: Draft) -> Result<Value> {
+        let (j, b) = (self.job, &self.job.binding);
+        ensure!(d.kind == "done", crate::triage::COUNT_ALONE);
+        check_target(&d, None)?;
+        let mut out = self.out.borrow_mut();
+        ensure!(out.messages.is_empty(), "this pass has given its count");
+        let (kind, about) = ("evt.roles.done", j.about());
+        let body = json!({"text":d.body});
+        out.messages
+            .push(json!({"kind":kind,"body":body,"about":about}));
+        let env = json!({"id":new_id("evt"),"kind":kind,"v":2,"about":about,
+            "time":utc_now_stamp(),"sender":format!("bridge.{}",b.host),
+            "seat":j.seat["name"],"role":j.role});
+        Ok(
+            json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
+            "family":b.family,"model":b.model,"runtime":b.runtime,"comment_head":null,
+            "deferred":false}),
+        )
+    }
+
     pub fn send(&self, d: Draft) -> Result<Value, String> {
         self.publish_for_task(d).map_err(|e| e.to_string())
     }
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        ensure!(!j.escalated(), crate::escalate::NOTHING_SENT);
+        if let Some(why) = j.silent() {
+            anyhow::bail!(why);
+        }
+        ensure!(!j.escalated(), crate::escalate::NO_NOTE);
+        ensure!(!j.owners_words(), crate::said::NO_NOTE);
+        if j.triage.is_some() {
+            return self.count(d);
+        }
         check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;
@@ -274,7 +306,10 @@ impl TurnHandler<'_> {
         let mut build = Value::Null;
         if let Some(review) = &j.review {
             let scope = self.scope.context("no review checkout")?;
-            ensure!(out.messages.is_empty(), "already answered the request");
+            ensure!(
+                out.messages.iter().all(crate::ask::is_words),
+                "already answered the request"
+            );
             scope.check(self.trees, review)?;
             about = review.about.clone();
             if d.kind != "blocked" {
@@ -398,6 +433,23 @@ pub fn stamp_ready(
         body["override"] = json!(request);
     }
     json!({"kind":"evt.roles.ready","about":about,"body":body})
+}
+
+/// The Ready of a pin updater's turn at `head`, which `branch` has on the forge. No model
+/// ran, so it names no account, model or family (hgl-ai#3081).
+pub fn pin_ready(job: &Job, branch: &str, head: &str) -> Value {
+    let mut about = job.task();
+    about["head"] = json!(head);
+    let (ready, number) = match job.pr() {
+        Some(pr) => {
+            about["pr"] = json!(pr);
+            ("Ready:", pr)
+        }
+        None => ("Ready for", job.issue()),
+    };
+    let (role, repo) = (&job.role, job.repo());
+    let text = format!("[{role}] {ready} {repo}#{number} at {head}.");
+    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
 
 #[cfg(test)]

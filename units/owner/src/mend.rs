@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     gate::forget,
-    model::{Answer, Change, Decision, Message, Thread, ThreadKind, ThreadState, derived},
+    model::{Answer, Change, Decision, Message, OWNER, Thread, ThreadKind, ThreadState, derived},
     schema,
     store::{
         ANSWERED, CHANGE, DECISION, Dropped, ENVELOPE_ROOM, Opened, Result, WHOLE, Whole, encode,
@@ -76,10 +76,10 @@ pub(crate) fn mended(id: &str, raw: &Value, opened: Option<&Opened>, at: &str) -
         .ok_or_else(|| HubError::Invalid(format!("the record of {id} cannot be mended")).into())
 }
 
-/// Give each message of `t` an id of its own. Where several have one id, it stays with the one that
-/// is kept whole beside the record by it, or with the first. Another keeps its words under a new
-/// id, and the same one again goes. Whether there was such an id.
-pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread) -> Result<bool> {
+/// Give each message of `t` an id of its own, for the operator's close `request`. Where several have
+/// one id, [`twins`] says which keeps it. Another keeps its words under a new id, and the same one
+/// again goes. Whether there was such an id.
+pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Result<bool> {
     let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
     for id in t.messages.iter().flat_map(|m| m.id.clone()) {
         if !seen.insert(id.clone()) {
@@ -87,48 +87,100 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread) -> Result<bool> {
         }
     }
     for id in &twice {
-        let kept: Option<Message> = match hub.doc_get(&format!("{WHOLE}{}.{id}", t.id)).await {
-            Ok(doc) => {
-                doc.and_then(|doc| serde_json::from_value(doc.value["message"].clone()).ok())
-            }
-            Err(HubError::Invalid(_)) => None,
-            Err(e) => return Err(e.into()),
+        let name = format!("{WHOLE}{}.{id}", t.id);
+        // As it was before this close, which can have mended it before it was stopped.
+        let key = name.strip_prefix(OWN).unwrap_or(&name);
+        let was = beside_as(hub, &format!("{UNREAD}{request}.{key}")).await?;
+        let kept = match was {
+            Some(was) => was,
+            None => beside_as(hub, &name).await?.flatten(),
         };
-        part(t, id, kept.as_ref());
+        let (others, again) = twins(t, id, kept.as_ref());
+        let mut n = 0u64;
+        for i in others {
+            // Its whole words go with it, out of the document that the holder of the id gets.
+            if let Some(kept) = kept.as_ref().filter(|kept| t.messages[i].is_of(kept)) {
+                t.messages[i].body.clone_from(&kept.body);
+                t.messages[i].links.clone_from(&kept.links);
+            }
+            loop {
+                let new = derived("message-again", &format!("{}.{id}.{n}", t.id));
+                n += 1;
+                // The close's own message has the request's id.
+                if new == request || t.has(&new) {
+                    continue;
+                }
+                let named = Message {
+                    id: Some(new.clone()),
+                    ..t.messages[i].clone()
+                };
+                // One of another message is taken. This one can be there from a try before.
+                let free = match beside_as(hub, &format!("{WHOLE}{}.{new}", t.id)).await? {
+                    None => true,
+                    Some(there) => there.is_some_and(|there| named.is_of(&there)),
+                };
+                if free {
+                    t.messages[i] = named;
+                    break;
+                }
+            }
+        }
+        for i in again.into_iter().rev() {
+            t.messages.remove(i);
+        }
     }
     Ok(!twice.is_empty())
 }
 
-/// [`one_each`] for the messages with this `id`, of which `kept` is beside the record.
-fn part(t: &mut Thread, id: &str, kept: Option<&Message>) {
-    let all = t.messages.iter().enumerate();
-    let all = all.filter(|(_, m)| m.id.as_deref() == Some(id));
-    let of_kept = |m: &Message| kept.is_some_and(|kept| m.is_of(kept));
-    let own = all.clone().find(|(_, m)| of_kept(m)).or(all.clone().next());
-    let Some((own, holder)) = own.map(|(i, m)| (i, m.clone())) else {
-        return;
+/// The message that is kept as the document `name`: `None` with no document, and `Some(None)` where
+/// it cannot be read.
+async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<Message>>> {
+    match hub.doc_get(name).await {
+        Ok(doc) => Ok(doc.map(|doc| serde_json::from_value(doc.value["message"].clone()).ok())),
+        Err(HubError::Invalid(_)) => Ok(Some(None)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The messages of `t` with this `id` that need another one, and those that are there again. The
+/// owner's keeps it before a seat's, as a decision, the answer's note and the owner's words that a
+/// note carries go by it: of several the one said at the time of the answer or of a decision that
+/// rests on it. Then the one that is `kept` whole by it, and then the first.
+fn twins(t: &Thread, id: &str, kept: Option<&Message>) -> (Vec<usize>, Vec<usize>) {
+    let rests = t
+        .decisions
+        .iter()
+        .filter(|d| d.message.as_deref() == Some(id));
+    let times: BTreeSet<_> = rests
+        .map(|d| d.at.as_str())
+        .chain(t.answer.as_ref().map(|a| a.at.as_str()))
+        .collect();
+    let mut all: Vec<_> = t.messages.iter().enumerate().collect();
+    all.retain(|(_, m)| m.id.as_deref() == Some(id));
+    // The first of those with the least.
+    let own = all.iter().min_by_key(|(_, m)| {
+        let owners = m.sender == OWNER;
+        let of_kept = kept.is_some_and(|kept| m.is_of(kept));
+        (
+            !owners,
+            !(owners && times.contains(m.at.as_str())),
+            !of_kept,
+        )
+    });
+    let Some(&(own, holder)) = own else {
+        return Default::default();
     };
-    let others: Vec<_> = all.map(|(i, _)| i).filter(|i| *i != own).collect();
-    let (mut n, mut again) = (0u64, Vec::new());
     let mut there = vec![holder];
-    for i in others {
-        if there.iter().any(|m| t.messages[i].is_of(m)) {
+    let (mut others, mut again) = (Vec::new(), Vec::new());
+    for (i, m) in all.into_iter().filter(|(i, _)| *i != own) {
+        if there.iter().any(|there| m.is_of(there)) {
             again.push(i);
-            continue;
+        } else {
+            there.push(m);
+            others.push(i);
         }
-        there.push(t.messages[i].clone());
-        let new = loop {
-            let new = derived("message-again", &format!("{}.{id}.{n}", t.id));
-            n += 1;
-            if !t.has(&new) {
-                break new;
-            }
-        };
-        t.messages[i].id = Some(new);
     }
-    for i in again.into_iter().rev() {
-        t.messages.remove(i);
-    }
+    (others, again)
 }
 
 // ---- Beside the record ----
@@ -411,27 +463,40 @@ mod tests {
         assert!(t.answer.is_none() && t.messages.is_empty() && t.title != "Another?");
     }
 
-    /// Two messages with one id: the one that is kept by it has it, the other one a new id. The
-    /// same one again is one.
+    /// Of the messages with one id the owner's keeps it, then the one that is kept by it, then the
+    /// first. The same one again is one.
     #[test]
-    fn each_message_gets_its_own_id() {
-        let mut other = message("m-1");
-        other["body"] = json!("Other words.");
-        let raw = json!({ "messages": [message("m-1"), other, message("m-1"), message("m-2")] });
-        for (kept, own) in [
-            (None, "m-1"),
-            (Some(message("m-1")), "m-1"),
-            (Some(other), "Other words."),
+    fn one_message_keeps_the_id() {
+        let seats = |body: &str| {
+            let mut m = message("m-1");
+            m["sender"] = json!("seat-a");
+            m["body"] = json!(body);
+            m
+        };
+        let later = |mut m: Value| {
+            m["at"] = json!("20261224T110000Z");
+            m
+        };
+        let (own, one, two) = (message("m-1"), seats("One."), seats("Two."));
+        let decision = json!([{ "id": "d-1", "at": "20261224T110000Z", "line": "So.",
+            "by": "owner", "message": "m-1" }]);
+        for (all, kept, others, again) in [
+            (
+                vec![&one, &own, &one, &own],
+                Some(&one),
+                vec![0],
+                vec![2, 3],
+            ),
+            (vec![&one, &two], Some(&two), vec![0], vec![]),
+            (vec![&one, &two, &two], None, vec![1], vec![2]),
+            // The decision was made with the later one.
+            (vec![&own, &later(own.clone())], Some(&own), vec![0], vec![]),
         ] {
-            let mut t = mended(ID, &raw, None, AT).unwrap();
-            let kept: Option<Message> = kept.map(|m| serde_json::from_value(m).unwrap());
-            part(&mut t, "m-1", kept.as_ref());
-            let ids: BTreeSet<_> = t.messages.iter().flat_map(|m| m.id.clone()).collect();
-            assert_eq!((ids.len(), t.messages.len()), (3, 3));
-            let has = t.messages.iter().find(|m| m.id.as_deref() == Some("m-1"));
-            assert_eq!(has.unwrap().body, own);
-            let said: BTreeSet<_> = t.messages.iter().map(|m| m.body.as_str()).collect();
-            assert_eq!(said, BTreeSet::from(["m-1", "m-2", "Other words."]));
+            let raw = json!({ "messages": all, "decisions": decision });
+            let t = mended(ID, &raw, None, AT).unwrap();
+            assert_eq!(t.messages.len(), all.len());
+            let kept: Option<Message> = kept.map(|m| serde_json::from_value(m.clone()).unwrap());
+            assert_eq!(twins(&t, "m-1", kept.as_ref()), (others, again), "{raw}");
         }
     }
 

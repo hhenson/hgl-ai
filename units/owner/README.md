@@ -3,11 +3,11 @@
 First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's answer is
 recorded on it once, and its seat gets the answer as a note. Conversations too.
 
-- Provides `doc.owner.thread.v1` (its `proposals` too), `evt.owner.answer.v1`, `evt.owner.said.v1`,
+- Provides `doc.owner.thread.v1` (its `proposals` too), `doc.owner.acts.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
   `evt.owner.decided.v1`, `req.owner.answer.v1` and `.v2`, `req.owner.find.v1` with its result
   `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.release.question.v1`, `evt.bridge.note.v1` (what became of its notes),
-  `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the control seats that a
+  `evt.rules.changed.v1` (one that names a thread, or takes back what a card did), `doc.rules.v2` (the control seats that a
   conversation can go to, and the deputy's menu of models), `doc.state.day.v1` (the lines of the day, for the search), `evt.roles.proposed.v1` and
   `doc.state.task.v1` (the gate), and its own first two events. For the acts of other units:
   `doc.state.pr.v1`, `doc.state.thread.v2` and `doc.deploy.host.v1` (the cards),
@@ -185,6 +185,45 @@ it names no thread it gets a conversation of its own, and no seat gets a note of
 comment that it files links that thread. A button for a rule or a
 way is refused for now: it does not say which value its page showed.
 
+## How each act does by its own cards
+
+`doc.owner.acts` (`src/acts.rs`) has a row for each act with a card that has had its word, from the
+last `acts_cards` of them. It is written at the start and after each write of a thread. It changes
+nothing: the page may offer a row, and the owner taps.
+
+- **A card** is a proposal that waited for a tap and got the owner's word. What the table did at
+  once is none, also where the owner then ended the wait for its event; nor a plain button, a
+  proposal refused before its tap, or one closed with its thread. Of one second, the revision of
+  `doc.owner.ended` says which came last.
+- **`unchanged`:** accepted, whatever came of the request then. **`replaced`:** by a better proposal
+  of the deputy; the unit's own new card for a moved head does not count.
+- **`undone`,** also counted as `unchanged`: taken back at most seven times 24 hours after the
+  change. What the events say is written on the proposal, also while its act is on its way. The first
+  event of a roll on a host counts only while the act waits for it. A deploy waits for these
+  writes before it goes out and before its end, but an error of one is only logged and the act goes on:
+  what is missing withholds the offer.
+
+  | Act | Taken back by |
+  | --- | --- |
+  | `rule`, `way` | The first later revision in which the key has its earlier value, by whomever (`evt.rules.changed`). So a hold that is cleared early counts, and one that ends in its time does not |
+  | `decision` | Its strike |
+  | `priority` | A later proposal or button. A label changed on the forge is not seen |
+  | `deploy` | One of its hosts has again the version that the roll replaced there (`evt.deploy.rolled`, `evt.deploy.rolled_back`), also where its health failed at once |
+  | The others | Nothing: no record of this unit says it |
+
+- **`offer`:** the last `acts_cards` were all taken and none was undone. Never for `way`, nor where
+  one of those cards has something that is not known: a revision of the rules that the hub no longer
+  has (a later one can still show that it was taken back), whether a rule needed its tap, or whether
+  an accepted roll came to each host.
+- **A change that always needs a tap** does not count for `rule`: `powers`, and each one of which
+  unit rules says so, change by change. It says so only of a request without a tap. So with
+  each tapped rule, unit rules is also asked for the same change without `tapped`, at a revision that
+  is over (the id ends in `-untapped`). It looks at the rights first and then answers `stale`: no rule
+  is changed, and it keeps only its receipt of the request. The rule itself waits for none of this. A
+  card shown again with another value is asked for anew. Where the
+  key had the value already the answer is `unchanged`, and that needed none.
+- The document does not say whether the row is at once already: that is in `powers`.
+
 ## Search
 
 `req.owner.find` is answered from memory (`src/index.rs`, `src/find.rs`). The unit reads every
@@ -235,6 +274,7 @@ Each state in which the unit refuses, waits or stops, against the card in
 | A yes to a release, a tap without its passkey | the refusal | none: they are the owner's alone |
 | A tap on a change of `powers` without a new touch of the passkey | the refusal | the owner touches it and taps again. Without a tap: `hgl-ai rules set powers.ACT`, by the owner or the operator |
 | A message, a decision, a change or an answer kept beside a thread's record that cannot be read, or is another one than its key says: a write that has to use it | the refusal, or the health check `messages` or `inputs` | `close`, which mends it, also in a thread that has its end |
+| The count of the cards, `doc.owner.acts` | the health check `acts` | it goes on by itself. Nothing waits for it |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
@@ -250,8 +290,8 @@ Each state in which the unit refuses, waits or stops, against the card in
 - **To mend** (`src/mend.rs`) is to write the record anew from each part that can be read. The record
   of the override has the one before. A record that names another thread gives nothing: the question
   comes from `doc.owner.opened`, and no word of the owner is moved. Where two messages have one id,
-  the one that is kept beside the record by it has it, or else the first, and the other gets an id
-  of its own.
+  the owner's keeps it, as decisions go by it, then the one that is kept beside the record by it,
+  then the first. The other gets an id that nothing else has.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
   that is not what the record has or shortened, is removed too, and no other write takes words from
@@ -274,7 +314,7 @@ struck in it as in any thread.
 - **`--left-out`** says that pasted text is missing. The words have "pasted text, left out" in
   its place; where they have it nowhere, it is put at their end. With no words at all it stands
   alone.
-- **Secrets** are masked as the roles unit masks them (`src/redact.rs`), by the command before it
+- **Secrets** are masked by the kit's rule (`kit/src/redact.rs`), by the command before it
   writes or sends anything, and by the unit again.
 - **Only the operator:** the unit refuses `record` from a face, and the command refuses a seat's
   turn.
@@ -404,13 +444,14 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.change.<thread>.<change>` | A change that the record dropped |
 | `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries, the model chosen, and the proposal that passed it on |
-| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; its last state once the record has dropped it |
+| `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
 | `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
 | `doc.owner.unread.<request>.<key>` | `doc.owner.<key>` as it was before that `close` mended it, as it could not be read or was not of its key. It stays |
 | `doc.owner.mended.<request>.<key>` | `doc.owner.<key>` as that `close` left it; none where it is gone then. It stays |
+| `doc.owner.ended.<thread>.<proposal>` | Nothing: its revision is the place of that end among all others |
 | `doc.owner.count.<act>` | What was done at once on the last day that had such an act |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
@@ -485,6 +526,7 @@ shows the values in force.
 | `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 | `act_wait_seconds` | 60 | 5 to 3600 | The wait for the reply to an act's request, and until it is asked again |
 | `touch_seconds` | 60 | 5 to 600 | The age that a touch of the passkey can have, for a change of `powers` |
+| `acts_cards` | 20 | 1 to 500 | The last cards of an act that `doc.owner.acts` counts, and that are enough for an offer; a change shows with the next write of a thread |
 
 `[owner] console_url`, with no default, is the console's address, for the link to a thread.
 
@@ -500,7 +542,7 @@ Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
 | `fold_batch` of `crates/console/src/service.rs` | `src/service.rs` | The kit's service loop |
 | `thread list` and `show` of `crates/hgl-ai/src/cmd/owner.rs` | `src/command.rs` | Times are UTC |
 
-From units: `redact.rs` and its cases from roles, `schema.rs`, `build.rs` and the shape of
+From units: `schema.rs`, `build.rs` and the shape of
 `settings.rs` from the notifier, `way.rs` from usage.
 
 ## Left of hgl-ai#2397

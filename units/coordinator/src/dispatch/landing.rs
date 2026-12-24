@@ -638,7 +638,7 @@ impl routing::Routing {
     }
 }
 
-impl Dispatch {
+impl Handling<'_> {
     /// Record an operator's drop once, whatever else the change waits for.
     pub(super) async fn show_drop(&self, hub: &dyn Hub, row: &Row) -> Result<()> {
         if let Some(land) = &row.routing.land
@@ -838,6 +838,10 @@ impl Dispatch {
             return Box::pin(self.unrun(hub, j, land, rev, ask)).await;
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
+            if !j.fresh() {
+                self.reading.end();
+                return Ok(Asked::Changed);
+            }
             // An unpublished step can stand under the new rules.
             if land.revision != ask.rules {
                 land.revision = ask.rules;
@@ -866,14 +870,21 @@ impl Dispatch {
         if let Some(at) = crate::again::quiet(&crate::again::LAND, hub).await? {
             return Ok(Asked::Later(Later::Held(at)));
         }
+        if !j.fresh() {
+            self.reading.end();
+            return Ok(Asked::Changed);
+        }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
         unchanged(hub, ask.rules, rev).await?;
         let sent = clock.now();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(land.ask(&task), sent + valid) => Some(answer?),
+            answer = hub.request(land.ask(&task), sent + valid) => Some(answer),
             () = clock.until(sent + wait) => None,
         };
+        // As after `Reading::ask`: anything can have changed during the wait.
+        self.reading.end();
+        let answer = answer.transpose()?;
         let faults = land.fault.take().map_or(0, |f| f.times);
         let Some(Answer::Reply(answer)) = answer else {
             if faults > 0 {

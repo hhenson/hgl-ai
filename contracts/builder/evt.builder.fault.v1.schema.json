@@ -11,7 +11,7 @@
     "main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "The commit of main on which the same check finds the same: the newest that the build knows. What main has repaired by then is not sent."
+      "description": "The commit of main on which the same check finds the same: the one that the change starts from. It can be older than the newest main, so a fault that main has repaired since can be sent."
     },
     "build": {
       "type": "string",

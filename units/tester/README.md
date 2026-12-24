@@ -95,7 +95,8 @@ is under [Past a stall](#past-a-stall).
 For `run`, `again` and `log`, the request deadline stops both in-flight
 reads and retries. A `run` or `again` whose submission was saved in time
 keeps its answer when it is delivered again after the deadline: the same
-run, and no second one. Without a saved submission it is refused as late.
+run, and no second one. Without a saved submission it is refused as late, and
+an expiry marker then shuts out a write that is still on its way.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost acknowledgement, an empty
 read can race a delayed write. At expiry the tester tries to write an
@@ -120,6 +121,26 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+Work known to be replaced gives no verdict and no note, pass or fail (hgl-ai#2694). That
+goes for the build of the run, the one whose work that build reuses, the build under test
+(`for`) with the one that it reuses, and for all of these of the run whose result a run
+reuses. A run looks at its own builds before it fetches anything, and at each of them
+again before its result is saved. It then ends as not run, with a reason that names the
+build. A saved outcome never changes, as its end can be told already. So if the work is
+replaced after that, the end is told, a verdict or a note still owed is withheld, also
+after a restart, and the record's `reason` starts with `withheld`. The same goes for a run
+that `fresh` replaces before all of it is told: the run that replaces it gives the
+verdict. The last look comes directly before each send. The hub cannot order a write of a
+record against a send, so work that is replaced between the two can still give that one
+message.
+
+A result is reused only if its own builds are still in force and the build has the same
+`test_plan`. A result of one version answers for no other version. An artifact's or a
+release's run that an older tester saved without its version neither gives nor takes a
+result. The build whose work is reused must be a pass of the same repository, unit,
+platform and processor, and of the same version where both name one. The version that an
+artifact's or a release's event names must be the one in the build's record.
+
 The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
 has its task and a place on this host, or another run's result. `reason` says
 in words which of these it waits for. `queue_position` counts from 1 among the
@@ -127,6 +148,14 @@ runs of this host that wait for a task or a place, and a run that waits for a
 result has none. The run is then `running`, and `evt.tester.run` says that it
 started. A run that ends before that has no such event. A restart takes up the
 queued ones again.
+
+A gate's run that is still `queued` when a newer gate build passes for the same pull
+request, unit, platform and processor ends as not run (hgl-ai#4606). Its reason starts
+with `replaced` and names that build. Newer is the one that the same sender asked for
+later, also if the older one finishes last or the tester restarts in between: the newest
+build of each gate is kept in `doc.tester.gate.*`. A run that has begun goes on, and so
+does one asked for by hand (`again`, `fresh`). A Ready's run is not dropped: the
+coordinator would ask for it again.
 
 While it runs, `steps` has a row for each step that runs or has ended, and from
 the first row on each one that the plan leaves out, `skipped` with its word.
@@ -143,6 +172,7 @@ is worked out beside the program, so a run that ends at once can lack it.
 
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
+A suite that ends without a start is counted out of `suites_left` too.
 At the program's end each one left gets one attempt, all of them within
 `progress_wait_seconds`, and is then dropped. None of this can change the
 outcome or stop the program.
@@ -215,7 +245,12 @@ an otherwise passing attempt inconclusive. If the joined output of a repeated
 step cannot be saved, its row names no log and its ranges into it are 0-0. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
-both attempts and a fresh pass for each failed XML case. Matching uses
+both attempts and a fresh pass for each failed XML case. A report that
+an attempt finds in its workspace, from the pack or a prerequisite, and
+does not write again judges no attempt. One that could not be read before
+the attempt makes its evidence incomplete, unless the attempt replaces it. A step gets the changes of its
+prerequisites in this run: one that `--steps` leaves out hands nothing on,
+not even from the steps that it needs. Matching uses
 suite, class and case names with XML attribute whitespace normalized
 before character references are decoded. Anonymous `<testsuites>`
 wrappers leave the suite identity unchanged. Each failed case needs a
@@ -249,6 +284,7 @@ needs its own matching close.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
+No shared text names the tester's root, and a reason names no path of the host.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## In a seat's turn
@@ -262,7 +298,8 @@ A worker reads the logs of its own task alone (hgl-ai#4334): the run that it nam
 of its task. A reused result is read under the ID of the task's own run. An artifact,
 release, nightly or rehearsal run is of no task. A control seat, a topic and the operator
 read any log. A `log` for a step that has none is refused with the names of the steps that
-have one. `hgl-ai test --help` prints the commands and reads no settings.
+have one. Once a task is closed, a log that is removed already is answered as gone with
+its task, also while other files of the run are left. `hgl-ai test --help` prints the commands and reads no settings.
 
 ## A tester on each host
 
@@ -297,7 +334,9 @@ does not name is unknown there: that host would end its artifacts as not run.
   not pass an override on. One sent without a host can reach another tester,
   which refuses it and changes nothing of the run, unless that one is gone
   ([Past a stall](#past-a-stall)).
-- The builder finds an artifact's owner itself, so reads name no host.
+- Each read of an artifact names the host that did the build's work, also for a
+  build that reuses another's (hgl-ai#4855). So no builder passes it on, and the
+  hub keeps no `request-host` document for it.
 
 A tester that is down keeps the runs that it owns until it starts again, and
 no other takes them over by itself. A request passed to it gets no answer until then.
@@ -431,11 +470,21 @@ A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+
+A step cannot open a pseudo-terminal on Linux. One with `terminal = true` in
+`tests.toml` can, as a debugger needs: the tester passes `--terminal` to cap
+(hgl-ai#3633). **Such a step reaches every terminal of the tester's account**, and can
+read what is typed there and write to it, so nobody should log in as that account while
+it runs. On macOS the flag changes nothing, so the step may name any platform. A
+`terminal` that is not a boolean is refused.
+
 A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
 in cap's profile. Such a test stays out of `tests.toml` and belongs in the
 integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
 A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
-not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
+not write it: the tester passes the directory to cap as `--readable`. A path there that is
+not absolute, or whose directory holds the tester's `root`, is refused: the step is not run,
+with that reason. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
 read it only where cap lets every step read, as below `/usr`.
 Packed runs use a directory per run under the tester root. Task runs
@@ -445,13 +494,9 @@ records paths. An applied close or landing drains the runs and removes
 their directories and index entries, and the task directory once it is empty.
 A run that began after the task was given out again keeps its output
 (hgl-ai#4642). The hub keeps the results.
-
-On upgrade, keep the `tree` executable setting until all tasks with old
-runs have closed or landed. Recovery retries a busy place lock and
-leaves a subsequent owner's claim intact. At closure, the tester uses
-`tree list --local` to locate the old task and removes only its own run
-directories. An unavailable listing or failed cleanup keeps the indexes
-for replay. New runs need no tree command, even after a crash.
+Of the runs outside a task the last 100 that passed keep their logs. One that ages out
+is renamed to `RUN.pruned` first, so that the next prune can finish a removal that a
+stop cut short. A start removes the lock files that no process holds.
 
 Cleanup uses the directory-handle traversal from tree at `89e6beef4`.
 It restores owner permissions on read-only directories and unlinks
@@ -462,8 +507,7 @@ Run `cargo test --locked` for unit and contract tests. With
 packed programs with the kit hub, a simulated builder and a cap double.
 On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
-Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
-cap command or its `hgl-ai` binary to exercise the real cap boundary,
-including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+Set `HGL_AI_TEST_CAP` to an absolute path to the v3 cap command or its `hgl-ai`
+binary to exercise the real cap boundary, including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
 program, stops it with a signal, rolls it with a test running, kills it, and runs
 two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

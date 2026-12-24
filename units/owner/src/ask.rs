@@ -28,6 +28,9 @@ pub const NOT_LANDED: &str = "evt.lander.refused";
 pub const ROLLED: &str = "evt.deploy.rolled";
 pub const ROLLED_BACK: &str = "evt.deploy.rolled_back";
 
+/// How the reason of a roll begins that was put back on a host.
+pub(crate) const BACK: &str = "rolled back on ";
+
 /// `<repo>.<n>`, the repository as [`token`] writes it.
 const PULL: &str = "doc.state.pr.";
 const TEXT: &str = "doc.state.thread.";
@@ -48,6 +51,9 @@ pub(crate) struct Asked {
     hosts: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rolled: BTreeSet<String>,
+    /// The version that each of the hosts had as the request was made.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub before: BTreeMap<String, String>,
     /// It was accepted, under this id: its own, or that of the earlier ask that it joined. Its
     /// end is an event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +87,7 @@ impl Asked {
             what,
             hosts: BTreeSet::new(),
             rolled: BTreeSet::new(),
+            before: BTreeMap::new(),
             taken: None,
             heard: BTreeMap::new(),
         }
@@ -176,7 +183,7 @@ impl Asked {
                 };
                 if kind == ROLLED_BACK {
                     let mut why = format!(
-                        "rolled back on {host} to {}: {}",
+                        "{BACK}{host} to {}: {}",
                         short(text("prior")),
                         text("reason")
                     );
@@ -388,8 +395,9 @@ pub(crate) async fn asked(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<A
             if versions.len() == 1 {
                 body["prior"] = json!(versions.first());
             }
-            let hosts = there.iter().filter(|(_, has)| *has != version);
-            let hosts: BTreeSet<_> = hosts.map(|(host, _)| host.clone()).collect();
+            let mut before = there.clone();
+            before.retain(|_, has| has != version);
+            let hosts: BTreeSet<_> = before.keys().cloned().collect();
             if hosts.is_empty() {
                 let why = format!("every host that runs {unit} has {} already", short(version));
                 return Err(refuse(why).into());
@@ -397,6 +405,7 @@ pub(crate) async fn asked(hub: &dyn Hub, thread: &str, p: &Proposal) -> Result<A
             let what = format!("Rolled {unit} to {}", short(version));
             Ok(Asked {
                 hosts,
+                before,
                 ..Asked::new(kind, body, what)
             })
         }

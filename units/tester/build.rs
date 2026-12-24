@@ -44,7 +44,6 @@ fn main() -> io::Result<()> {
         "tester",
         "checks",
         "cap",
-        "tree",
         "coordinator",
         "lander",
         "release",

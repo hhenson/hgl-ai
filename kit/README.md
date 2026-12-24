@@ -19,6 +19,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
+| `redact` | The masking rule: credentials and home paths, in a text, a byte range or a diff; `credentials`, without the home paths; the escape and the cut of one line. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
@@ -103,6 +104,24 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
+
+## A request that only reads
+
+A unit names its requests that change nothing: `Service::read_only(&["artifact"])` for
+`req.<unit>.artifact`. The default is none. The kit writes no document of such a request,
+neither `request-claim` nor `request-host`.
+
+- In time, each delivery goes to the unit and is answered again.
+- Late, it is refused, also where an earlier delivery was in time. That refusal does not
+  replace a reply that is there.
+- With no `request-claim`, another body under a used id is not refused for the id.
+- With no host named, `Unit::request_host` is read at each delivery. The pass to another host
+  stays single by the hub: it stores a pass once for its kind and id within the duplicate
+  window of `REQ` (24 h, at least 600 s where set), and a delivery comes again after 300 s. A
+  passed copy names its host, so it is not passed on. An original given again may be answered
+  beside its pass, and a pass repeated after the window is one more read.
+
+Every other request keeps its documents, so name only one that writes nothing.
 
 ## A command in a turn
 
@@ -290,8 +309,8 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
-| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
-| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. |
+| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. None for a request that only reads. |
+| `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. None for a request with no `until` or one that only reads. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |

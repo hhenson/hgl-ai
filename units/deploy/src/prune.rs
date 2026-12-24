@@ -155,7 +155,7 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
             let units = h.units.iter().chain(&h.left);
             units.map(move |(unit, r)| (host, unit, r))
         })
-        .map(|(host, unit, r)| (r.journal.newest(), Some((host, unit))))
+        .map(|(host, unit, r)| (r.newest(), Some((host, unit))))
         .chain([(p.orders, None)])
         .max()
         .unwrap_or_default();
@@ -166,6 +166,11 @@ pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
         ),
         None => format!("order sequence exhausted in {SET}"),
     })
+}
+
+/// The newest order that any host has taken.
+pub(crate) fn newest_order(hosts: &Map<String, Host>) -> u64 {
+    hosts.values().map(Host::newest).max().unwrap_or_default()
 }
 
 fn place(unit: &str, version: &str, platform: &str) -> String {
@@ -445,7 +450,8 @@ impl Plan {
         if roll.signed.is_some() {
             ensure!(
                 self.seen.len() < limits.signed + fences.legacy,
-                "signed order history is full, limit signed is {}, use deploy override roll",
+                "signed order history is full, limit signed is {}, \
+                 use `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`",
                 limits.signed
             );
             self.seen.insert(id.into());
@@ -665,6 +671,24 @@ impl Plan {
         }
     }
 
+    /// A host has taken an order that this set never gave: the set was restored. Its overrides
+    /// can all have been carried out since, and an override goes over a pin. The one of the
+    /// flight ends with that.
+    pub(crate) fn drop_old_overrides(&mut self, newest: u64, at: &str) {
+        let flight = self.flight.as_ref().and_then(|f| f.request.clone());
+        let old = self.asks.iter().filter(|(_, r)| r.force.is_some());
+        let old = old.filter(|(id, _)| Some(*id) != flight.as_ref());
+        let old: Vec<_> = old.map(|(id, _)| id.clone()).collect();
+        for id in old {
+            let why = "the set was restored, and this override can have been carried out since. \
+                       Ask again if it was not";
+            self.close(&id, why, at);
+        }
+        // Once, or a new override would end so, too.
+        self.orders = newest;
+        self.old_flight = self.flight.as_ref().map(|f| f.id().into());
+    }
+
     /// End the requests that can never roll, and those that waited too long.
     /// Only between flights: a request with an order under way has begun.
     pub(crate) fn close_requests(&mut self, hosts: &Map<String, Host>, now: hgl_ai_kit::Time) {
@@ -712,6 +736,26 @@ impl Plan {
         }
         for (id, reason) in ended {
             self.close(&id, &reason, &at);
+        }
+        // One that has yet to set the target is too late if another version
+        // landed since it was taken.
+        let late: Vec<_> = self
+            .asks
+            .iter()
+            .filter(|(_, r)| r.signed.is_none() && r.force.is_none() && r.set_at.is_none())
+            .filter_map(|(id, r)| {
+                self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
+                let places = self.places.as_ref()?;
+                let found = places.found.get(&r.unit);
+                let own = |version: &String| found.is_none_or(|found| !found.contains(version));
+                let landings = self.landings_to(&r.unit, u64::MAX);
+                let (last, place) = landings.into_iter().find(|(version, _)| own(version))?;
+                (*last != r.version && place > r.taken_at?)
+                    .then(|| (id.clone(), format!("{last} landed later")))
+            })
+            .collect();
+        for (id, reason) in late {
+            self.end(&id, &reason, &at);
         }
         // The roll of a request stands until a later landing or roll. Its
         // place stays, as that landing can turn out to be an earlier one.
@@ -1864,12 +1908,16 @@ mod tests {
     async fn a_long_retry_chain_keeps_only_its_end() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("deploy");
-        let schemas = Schemas::open(PathBuf::from("../../contracts")).unwrap();
+        let schemas = Schemas::built().unwrap();
         let proof = Proof {
             hub: &hub,
             schemas: &schemas,
             repo: "hgl-ai",
-            manifests: std::path::Path::new(""),
+            files: files::Files {
+                archive: None,
+                taken: None,
+                keep: false,
+            },
         };
         let version = "2".repeat(40);
         let id = |n: u64| format!("20261218-{n:06}-abcdef");

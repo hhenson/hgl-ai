@@ -69,6 +69,15 @@ impl Main {
         )
     }
 
+    /// Whether `log` has both reports, and the tree's has the findings to compare. The
+    /// script ends well also where main could not be checked out or judged.
+    fn compared(&self, log: &str) -> bool {
+        let reports = reports(log);
+        let found = reports.get("tree");
+        reports.contains_key(self.commit.as_str())
+            && found.is_some_and(|all| all.iter().any(|f| f["advisory"] != true))
+    }
+
     /// Why none of the findings is of the change, and those findings. `None`: one is of the
     /// change, or it is not known.
     pub(crate) fn excuse(&self, log: &str) -> Option<(String, Vec<Value>)> {
@@ -118,7 +127,9 @@ fn reports(log: &str) -> BTreeMap<&str, Vec<Value>> {
 
 /// What the comparison with main says of a check that found something.
 pub(super) enum Compared {
-    /// Nothing that is known, or that it is of the change.
+    /// Nothing: it was not compared, or not to the end.
+    Unknown,
+    /// Not all of it is known to be of main.
     Fails,
     /// Why the failure is not one of the change.
     Excused(String),
@@ -140,8 +151,9 @@ impl StepContext<'_> {
                 && crate::lane::reserved_check(step)
                 && step.name != "checks-change"
                 && !cancel.is_cancelled()
+                && !spec.time.is_zero()
         }) else {
-            return Compared::Fails;
+            return Compared::Unknown;
         };
         let mut both = spec.clone();
         both.name.push_str("@main");
@@ -153,10 +165,14 @@ impl StepContext<'_> {
         }
         let whole = run.exit == Some(0) && run.error.is_none() && run.limit.is_none();
         if !whole || run.stopped {
-            return Compared::Fails;
+            return Compared::Unknown;
         }
-        let excused = main.excuse(&String::from_utf8_lossy(&read_log(&log)));
-        let Some((why, findings)) = excused else {
+        let log = read_log(&log);
+        let log = String::from_utf8_lossy(&log);
+        if !main.compared(&log) {
+            return Compared::Unknown;
+        }
+        let Some((why, findings)) = main.excuse(&log) else {
             return Compared::Fails;
         };
         tracing::warn!(step = %step.name, %why, "a check finds a fault of main");

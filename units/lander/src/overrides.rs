@@ -15,7 +15,25 @@ pub const SET_ASIDE: &str = "set-aside";
 /// Sets aside one merge event that cannot be recorded (hgl-ai#4375). It came with v2 of
 /// the contract.
 pub const SKIP_MERGE: &str = "skip-merge";
-pub const WAYS: [&str; 6] = ["merge", "drop", SET_ASIDE, SKIP_MERGE, SKIP, UNSKIP];
+/// Gets past a saved queue that cannot be read (hgl-ai#4581). It came with v3 of the
+/// contract.
+pub const QUEUE_RENEW: &str = "queue-renew";
+pub const WAYS: [&str; 7] = [
+    "merge",
+    "drop",
+    SET_ASIDE,
+    SKIP_MERGE,
+    QUEUE_RENEW,
+    SKIP,
+    UNSKIP,
+];
+
+/// The command of a `queue-renew`, as the health check shows it.
+pub(crate) fn renewal(repo: &str, at: u64, receiver: &str) -> String {
+    format!(
+        "hgl-ai land override {QUEUE_RENEW} {repo} --at {at} --receiver {receiver} --reason TEXT"
+    )
+}
 
 /// What the operator says became of an attempt that is not over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,18 +131,22 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                     flags,
                 )
             }
+            [way, repo, flags @ ..] if way == QUEUE_RENEW => {
+                (json!({"way":way,"item":{"repo":repo}}), flags)
+            }
             [way, id, flags @ ..] if way == SKIP || way == UNSKIP => {
                 (json!({"way":way,"item":{"id":id}}), flags)
             }
             _ => bail!(
-                "expected override merge|drop|set-aside REPO#PR HEAD, skip-merge REPO#PR EVENT \
-                 or skip|unskip ID"
+                "expected override merge|drop|set-aside REPO#PR HEAD, skip-merge REPO#PR EVENT, \
+                 queue-renew REPO or skip|unskip ID"
             ),
         }
     };
     let mut id = None;
     let aside = body["way"] == SET_ASIDE;
     let entry = aside || body["way"] == "drop";
+    let renew = body["way"] == QUEUE_RENEW;
     let (pairs, rest) = flags.as_chunks::<2>();
     ensure!(rest.is_empty(), "missing override option value");
     for [flag, value] in pairs {
@@ -132,7 +154,7 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             "--id" if id.is_none() && hub::is_id(value) => id = Some(value.clone()),
             "--reason" if body.get("reason").is_none() => body["reason"] = json!(value),
             "--thread" if body.get("thread").is_none() => body["thread"] = json!(value),
-            "--at" if entry && body["item"].get("at").is_none() => {
+            "--at" if (entry || renew) && body["item"].get("at").is_none() => {
                 body["item"]["at"] = json!(number(value)?)
             }
             "--ask-id" if entry && body["item"].get("id").is_none() => {
@@ -142,6 +164,9 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
                 if aside && body["item"].get(&flag[2..]).is_none() =>
             {
                 body["item"][&flag[2..]] = json!(value)
+            }
+            "--receiver" if renew && body["item"].get("receiver").is_none() => {
+                body["item"]["receiver"] = json!(value)
             }
             // The command of the lander before #4321, as an older status shows it.
             "--attempt" | "--was" | "--receiver" | "--outcome" if body["way"] == "drop" => {
@@ -180,6 +205,10 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
             schema::accepts("override.lander.v2", &body),
             "expected REPO#PR EVENT, the ID of the merge event"
         ),
+        QUEUE_RENEW => ensure!(
+            schema::accepts("override.lander.v3", &body),
+            "expected REPO --at REVISION --receiver ID, as the health check landing has them"
+        ),
         SKIP | UNSKIP => ensure!(
             ov.item.id.as_deref().is_some_and(hub::is_id),
             "expected a message ID"
@@ -188,6 +217,7 @@ pub fn draft(args: &[String], request: Option<&Value>) -> Result<Draft> {
     }
     let v = match ov.way.as_str() {
         SET_ASIDE | SKIP_MERGE => 2,
+        QUEUE_RENEW => 3,
         _ => 1,
     };
     let draft = Draft::new("req.lander.override", body).v(v);
@@ -362,6 +392,43 @@ mod tests {
             "skip-merge demo#34 event/1 --reason why",
             "skip-merge demo#34 event-1",
             "skip-merge demo#34 event-1 --reason why --at 1",
+        ] {
+            assert!(draft(&args(bad), None).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_renewed_queue_is_named_by_its_revision_and_the_receiver() -> Result<()> {
+        let m: Value = serde_json::from_str(include_str!(
+            "../../../contracts/lander/override.lander.v3.examples/ok/queue-renew.json"
+        ))?;
+        let (id, body) = (m["env"]["id"].as_str().unwrap(), &m["body"]);
+        let item = &body["item"];
+        let (at, receiver) = (item["at"].as_u64().unwrap(), item["receiver"].as_str());
+        // The command that the health check shows, with the operator's reason.
+        let command = renewal(item["repo"].as_str().unwrap(), at, receiver.unwrap());
+        let command = command.strip_prefix("hgl-ai land override ").unwrap();
+        let mut words = args(command.strip_suffix(" --reason TEXT").unwrap());
+        for name in ["reason", "thread"] {
+            words.extend([format!("--{name}"), body[name].as_str().unwrap().into()]);
+        }
+        let retry = args(&format!("--id {id}"));
+        words.extend(retry.clone());
+        for req in [draft(&words, None)?, draft(&retry, Some(body))?] {
+            assert_eq!(req.id.as_deref(), Some(id));
+            assert_eq!((req.kind.as_str(), req.v), ("req.lander.override", 3));
+            assert_eq!(&req.body, body);
+        }
+        for bad in [
+            "queue-renew demo --reason why",
+            "queue-renew demo --at 7 --reason why",
+            "queue-renew demo --receiver r-1 --reason why",
+            "queue-renew demo --at 0 --receiver r-1 --reason why",
+            "queue-renew demo --at 7 --receiver r/1 --reason why",
+            "queue-renew demo --at 7 --receiver r-1",
+            "queue-renew demo#34 --at 7 --receiver r-1 --reason why",
+            "queue-renew demo --at 7 --receiver r-1 --ask-id a --reason why",
         ] {
             assert!(draft(&args(bad), None).is_err(), "{bad}");
         }

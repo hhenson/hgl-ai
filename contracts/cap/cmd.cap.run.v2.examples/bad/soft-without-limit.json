@@ -1,0 +1,20 @@
+{
+  "args": [
+    "8G"
+  ],
+  "exit": 0,
+  "lines": [
+    {
+      "cap": "soft",
+      "soft": "6G"
+    }
+  ],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false
+  }
+}

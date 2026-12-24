@@ -246,8 +246,11 @@ the command line.
    v3 policy outside the service home and the legacy policy directory.
    Staging pins one digest and path, and refuses another policy. Each reader must declare
    `file.lander.landing.v1` and accept the landing setting. The lander
-   provides that contract, the coordinator consumes it. Doctor checks
-   both installed settings. Check remote login, hook and Git rights through their health
+   provides that contract, the coordinator and the forge adaptor consume it. Stage
+   writes the path into the settings of each: `landing_settings` for the adaptor,
+   `landing` for the others. Doctor checks them and names one that differs. An
+   adaptor that was staged without the path needs one stage with `replace = true`,
+   also in the file of `install landing`, and a restart. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
@@ -298,8 +301,9 @@ the bootstrap nor stage does it, and what is missing ends each build as not run
 | `cc`, `git`, `jq`, `tar`, `bash`, `sqlite3`, `nats-server` | macOS and its command line tools have most of them. Put the others in `.local/bin`: the launchers do not look in `/usr/local/bin` or `/opt/homebrew/bin` | `build tools`: each that the launchers' `PATH` does not have. Those of Rust count in `toolchain/bin` alone |
 | The login that reads the forge: `http.<url>.extraHeader` | A 0600 file that the global Git configuration includes (`include.path`). Not a credential helper, nor a key file in the home: the builder's Git cannot use them | `forge read`: a `git ls-remote` as the builder's Git asks, with a copy of the Git configuration and an empty home, without a prompt or a helper. So a login in `.netrc` does not count. It says `can read` or `cannot read`, and nothing of Git's answer |
 
-`build tools` looks whether a program is there, not whether it works: without the
-command line tools macOS has a `cc` and a `git` that only ask for them. Stage looks
+`build tools` looks whether a program is there, not whether it works. Without the
+command line tools macOS has a `cc` and a `git` that only ask for them: where the workers
+would use one of these, it also asks `xcode-select -p`. Stage looks
 for the same tools, warns and goes on. The table `[build_home]` of a stage has the
 settings. It can be staged alone, acts from the next command, and keeps each key that
 it does not name. A refused value leaves the last one in force, which doctor shows:
@@ -934,7 +938,7 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+checks, also for the console and the release under their own logins, which root stops. A snapshot is named for what the hub has then, `# now` of `install profile`.
 A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
@@ -1138,16 +1142,19 @@ root has put there. In FILE, the file of the first landing, give `landing.path` 
 `landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
 
 1. It checks the new rules against their contract, the file in force against the
-   pin, and that each staged reader (lander, coordinator) names that path. Each
-   must run and be enabled, or be stopped. A refusal has changed nothing.
+   pin, and that each staged reader (lander, coordinator, forge adaptor) names that
+   path. Each must run and be enabled, or be stopped. A refusal has changed nothing.
 2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
-3. It starts the readers that ran, the lander first. Each has `health_wait` to
-   report its health.
+3. It starts the readers that ran, the lander first and the forge adaptor last. Each
+   has `health_wait` to report its health.
 
-The coordinator reads the rules only at its start, so no reader runs while they
-change: each has the new ones, or is stopped. The receiver reads the file at each
-push. It refuses a landing that was judged by the rules before, and the lander
-judges it again. v2's landings need not stop.
+The coordinator reads the rules only at its start, and the forge adaptor reads
+`followed` again at each use. So no reader runs while they change: each has the new
+ones, or is stopped. The adaptor waits for the others, since what it writes on the
+forge by a new line stays there. At its start it reads what is open on the forge,
+as after any stop. The receiver reads the file at each push. It refuses a landing that
+was judged by the rules before, and the lander judges it again. v2's landings need not
+stop.
 
 After a failure the old rules, their pin and the readers come back. If that
 fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and
@@ -1172,7 +1179,8 @@ added:
 | A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
 | `memory_mib` or `file_mib` larger | By a reload |
 | `reply_age_seconds` | At once |
-| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| A right goes | Refused, and named. Only `install rights` knows which versions still use it |
+| A key, a unit or a host goes | Refused, and named |
 | `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
 | Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
 | Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
@@ -1194,13 +1202,68 @@ The console's key may also change, or go to a login of its own and back, this wa
 and the release under their own logins count as services that run: prepare and apply name them
 with the others.
 
+### Rights from the versions in use
+
+`install rights` changes what units may do on the hub, by a reload, while they run (#4104).
+Deploy runs it on the hub's host before a roll (#4088). It reads one JSON request on
+stdin:
+
+```json
+{"in_use": {"bridge": ["<version>", "<version>"]},
+ "files": {"bridge": {"<version>": {"contracts/bridge/hub.toml": "..."}}}}
+```
+
+- `in_use` names each unit's versions that are wanted, installed or kept, on any host.
+- `files` has the `files` of each version's build record, whole. Those of a version that is
+  held already need not come again. Another text for a file that is held is refused, and so are
+  files of a version that `in_use` does not name.
+- A unit with no version named keeps what it has, as the forge's receiver does.
+- A version that nobody gave the files of is said. Its unit then loses nothing.
+
+A version brings the rights of its own unit only: its `hub.toml`, and each request row in any
+file that names it as a sender. A right goes with the last version in use that has it. Every
+unit can still read all events, notes and documents (#2479). The `unit.toml` is held for the
+change that ends that, and gives nothing yet.
+
+| Given | Left out and named |
+| --- | --- |
+| A write under the unit's own names | Any other write, such as `note.>` or `evt.roles.>` |
+| A read of events, notes and documents | An `access` row of any other kind, such as `stream` on `REQ` |
+| A request to another unit | `req.*.override`; a request to owner, rules, lander, deploy or release, or to every unit, but for `health` and `req.owner.find` |
+| | A new identity, a setting of the hub, a right of the operator's, and what this installer does not know |
+
+A left-out right that the hub has already is kept and not named. With `--json` the answer has
+`left_out`, a list of `unit`, `version`, `of` (whose right: a unit, `operator` or `hub`), `right`
+and `by_apply` (whether this installer's `install apply` can give it). Leaving rights out is no
+failure: the exit code is 0 and the rest is given. A unit has to wait only for a right that is
+its own (`of`). The console's requests are always named: its row is there, and no key of it may
+send one yet (#3931). A version of it that runs lacks them too.
+
+What the operator may ask of every unit is in the common file of each version. Such a right goes
+with the last version held that has it. While the files of a held version are not known, or lack
+the common one, those that the hub has stay. An older installer brings none back then either.
+
+`install prepare` names the left-out rights, and `install apply` gives them. Once `rights` has
+run, apply takes the rights of each unit whose files are held from those and not from its own
+build. So an older installer takes nothing back and brings back nothing that went. For a new
+identity install the installer that has it, then apply.
+
+The files and the rights given are in `nats/rights`. The first run needs a hub with exactly the
+rights of this installer, else it says to run `install apply` first. It says so also where more
+than rights would change, as a key that root keeps, or where the hub's service is not enabled.
+`verify` takes no left-out right for a drift. A run that was cut off is repeated. So is one that says `another
+installer owns the hub`: `doctor` and each other command on the hub hold its lock while they run.
+If the hub refuses the reload it keeps the old rights, and the command fails.
+
 ### The hub's folder on a filesystem of its own
 
 `.local/share/hgl-v3/nats` may be a mount, such as a dataset of its own (#4200). Its `store`
 stays in it: on a third filesystem it is refused. A new hub begins without the mount, and moves
 there after its first `install apply`:
 
-1. Stop and disable the v3 services, then `install hub stop`.
+1. Stop and disable the v3 services, then `install hub stop`. It refuses while one uses the
+   hub. The console and the release under their own logins are root's to stop, such as
+   `systemctl disable --now hgl-v3-console`.
 2. Make the filesystem, owned by the service login and with mode 0700. Copy the whole folder
    with its owners and modes: `cp -a nats/. NEW/`. Keep the old one, without the name `nats`,
    until step 4 has passed.

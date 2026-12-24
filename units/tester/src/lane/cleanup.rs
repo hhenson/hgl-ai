@@ -48,25 +48,6 @@ pub(super) fn runs(root: &Path, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The primary checkout and runs directory belong to tree. Never chmod
-/// or delete either one, or follow a symlink in place of either.
-pub(super) fn legacy(primary: &Path, ids: &[String]) -> Result<()> {
-    let runs = match open(
-        primary,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .and_then(|dir| open_subdir(&dir, c"runs"))
-    {
-        Err(Errno::NOENT) => return Ok(()),
-        other => other?,
-    };
-    for id in ids {
-        remove(&runs, OsStr::new(id))?;
-    }
-    Ok(())
-}
-
 fn remove(parent: &impl AsFd, name: &OsStr) -> Result<()> {
     let name = CString::new(name.as_bytes()).map_err(|_| Errno::INVAL)?;
     let st = match statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW) {

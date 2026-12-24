@@ -107,7 +107,7 @@ pub(super) async fn broken(f: &Fleet) -> (Plan, String, Fake) {
     (p, flight, local)
 }
 
-async fn apply_with_pin(f: &Fleet, p: &Plan, local: &Fake) {
+pub(super) async fn apply_with_pin(f: &Fleet, p: &Plan, local: &Fake) {
     let ((), pin) = tokio::join!(
         async { f.apply(p, local).await.unwrap() },
         f.answer("rules", PIN, json!({"changed":1}))
@@ -292,6 +292,60 @@ async fn a_gone_host_loses_its_flight_and_the_others_roll() {
     }
 }
 
+/// The order of an override ended while its host was gone, and another host had a later one.
+/// Then the set is restored, and the host returns before the service has a round.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_returns_to_a_restored_set_does_not_begin_its_ended_order() {
+    let (mut f, mut running) = memory().await;
+    f.seed_builder().await;
+    let host = f.report().await;
+    f.hub("deploy").doc_create(OTHER, host).await.unwrap();
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    override_builder(&f, MAIN).await.unwrap();
+    let first = f.tick().await;
+    let flight = first.flight.as_ref().unwrap();
+    assert_eq!(flight.op().host, "demo");
+    let (id, request) = (flight.id(), flight.request.clone().unwrap());
+    demo_goes(&f).await;
+    asked(&f, &mut running, "e1", id).await;
+    assert_eq!(f.tick().await.ended["demo"].id(), id);
+    outcome(&f, &mut running, "e1", id).await;
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    f.opts.host = "other".into();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    f.opts.host = "demo".into();
+    f.pin(&["builder"]).await;
+
+    let h = f.hub("deploy");
+    let (_, rev) = Plan::load(h).await.unwrap();
+    first.save(h, rev).await.unwrap();
+    // Only the other host's report shows the later order, and at first nobody can read it.
+    let report = h.doc_get(OTHER).await.unwrap().unwrap().value;
+    edit(&f, OTHER, |v| v["updated_at"] = json!("unreadable")).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().id(), id);
+    let why = p.blocked.as_ref().unwrap();
+    assert!(why.contains("unreadable host reports for other"), "{why}");
+    let local = Fake::new(false);
+    for readable in [false, true] {
+        if readable {
+            edit(&f, OTHER, |v| *v = report.clone()).await;
+        }
+        f.apply(&p, &local).await.unwrap();
+        assert!(local.calls.lock().unwrap().is_empty(), "{readable}");
+        let r = unit(&f).await;
+        assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+        assert!(r["completed"].is_null() && r["order"].is_null());
+    }
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.is_empty());
+    assert_eq!(p.closed[0].id, request);
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_host_that_returns_broken_gets_no_order_until_it_is_repaired() {
     let key = Credential::generate("signer").unwrap();
@@ -343,6 +397,16 @@ async fn a_host_that_returns_broken_gets_no_order_until_it_is_repaired() {
 
 #[tokio::test(start_paused = true)]
 async fn an_ended_order_that_was_installed_is_taken_back_without_a_pin() {
+    taken_back(false).await;
+}
+
+/// The host is back before its install has ended, and that takes longer than it may.
+#[tokio::test(start_paused = true)]
+async fn an_ended_order_is_taken_back_also_after_the_time_for_its_install() {
+    taken_back(true).await;
+}
+
+async fn taken_back(late: bool) {
     let (f, mut running) = memory().await;
     let (p, flight) = two_hosts(&f).await;
     let mut local = Fake::new(false);
@@ -353,6 +417,40 @@ async fn an_ended_order_that_was_installed_is_taken_back_without_a_pin() {
     asked(&f, &mut running, "e1", &flight).await;
     let p = f.tick().await;
     assert_eq!(p.ended["demo"].id(), flight);
+    if late {
+        advance(&f, 1200);
+        for _ in 0..2 {
+            f.apply(&p, &local).await.unwrap();
+            let r = unit(&f).await;
+            assert_eq!(r["state"], "broken");
+            assert_eq!(r["reason"], "the install does not end");
+        }
+        // The helper ends in the middle of a pass, with the new version healthy.
+        local.busy = false;
+        *local.busy_looks.lock().unwrap() = 1;
+        f.apply(&p, &local).await.unwrap();
+        assert_eq!(unit(&f).await["state"], "broken");
+        // The journal drops the order to make room, and the withdrawal is interrupted.
+        edit(&f, HOST, |v| {
+            let mut host: Host = serde_json::from_value(v.clone()).unwrap();
+            host.units
+                .get_mut("builder")
+                .unwrap()
+                .journal
+                .retire(&flight);
+            *v = json!(host);
+        })
+        .await;
+        // The helper gives no status for the whole time of one look, and somewhat longer.
+        *local.unavailable.lock().unwrap() = (40, false);
+        f.apply(&p, &local).await.unwrap();
+        let r = unit(&f).await;
+        assert_eq!(r["state"], "broken");
+        assert_eq!(r["reason"], "install status unavailable");
+        *local.unsettled.lock().unwrap() = 1;
+        f.apply(&p, &local).await.unwrap();
+        assert_eq!(unit(&f).await["state"], "rolling_back");
+    }
     local.busy = false;
     f.apply(&p, &local).await.unwrap();
     assert_eq!(
@@ -365,6 +463,48 @@ async fn an_ended_order_that_was_installed_is_taken_back_without_a_pin() {
         (&r["failed_builds"], &r["completed"]),
         (&json!([]), &json!(flight))
     );
+    running.stop().await.unwrap();
+}
+
+/// The helper was silent for the whole time of a look, and its install did not commit. The
+/// version before is known again, so the host gets its next order.
+#[tokio::test(start_paused = true)]
+async fn a_host_gets_orders_again_after_a_helper_without_a_status_left_the_old_version() {
+    let (mut f, mut running) = memory().await;
+    let (p, flight) = two_hosts(&f).await;
+    let mut local = Fake::new(false);
+    local.busy = true;
+    f.apply(&p, &local).await.unwrap();
+    demo_goes(&f).await;
+    asked(&f, &mut running, "e1", &flight).await;
+    let p = f.tick().await;
+    assert_eq!(p.ended["demo"].id(), flight);
+    local.busy = false;
+    *local.unavailable.lock().unwrap() = (40, false);
+    f.apply(&p, &local).await.unwrap();
+    let r = unit(&f).await;
+    assert_eq!(r["state"], "broken");
+    assert!(r["installed"].is_null());
+
+    put(&local, false);
+    f.apply(&p, &local).await.unwrap();
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert_eq!(
+        (&r["installed"], &r["completed"]),
+        (&json!(OLD), &json!(flight))
+    );
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install"]);
+
+    let p = f.tick().await;
+    assert!(p.ended.is_empty());
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    f.opts.host = "other".into();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    let next = p.flight.as_ref();
+    let next = next.unwrap_or_else(|| panic!("{:?}", p.stalled)).op();
+    assert_eq!((&*next.host, &*next.prior), ("demo", OLD));
     running.stop().await.unwrap();
 }
 

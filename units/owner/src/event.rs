@@ -364,7 +364,7 @@ pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
 }
 
 /// What the card of an act says that was on its way when the operator closed its thread.
-pub(crate) const ENDED: &str = "ended by the operator with its thread: whether it was done is not known, and \
+pub(crate) const CUT_OFF: &str = "ended by the operator with its thread: whether it was done is not known, and \
                      a request that went out is not taken back";
 
 /// Stands in the place of what is missing of a message of the terminal.
@@ -706,7 +706,7 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             });
         }
         Body::Closed { reason, mended } => {
-            let ended = t.end_proposals(&ev.at, ENDED);
+            let ended = t.end_proposals(&ev.at, CUT_OFF);
             // A thread that has its end keeps it.
             let what = match (t.is_open(), ended, *mended) {
                 (true, ..) => "closed by the operator",

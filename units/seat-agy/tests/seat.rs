@@ -391,7 +391,7 @@ fn usage_errors_exit_2_with_no_result() {
 }
 
 #[test]
-fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+fn where_and_forget_name_a_missing_login() {
     let h = Host::new();
     let req = json!({"account": "agy-z", "binding": binding(1)});
     for verb in ["where", "forget"] {
@@ -400,19 +400,6 @@ fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
             (out.code, &out.result()["code"]),
             (1, &json!("no-login")),
             "{verb}"
-        );
-    }
-    h.signed_in("agy-a");
-    let control = json!({"account": "agy-a",
-                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
-    for verb in ["where", "forget"] {
-        let out = h.request(verb, control.clone());
-        assert_eq!(out.code, 1, "{verb}");
-        assert!(
-            out.result()["error"]
-                .as_str()
-                .unwrap()
-                .contains("control seat alone")
         );
     }
 }
@@ -1069,6 +1056,24 @@ fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
     fs::remove_file(sessions).unwrap();
     fs::rename(saved, sessions).unwrap();
     assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
+}
+
+/// #4825: the triage pass serves no topic, so its binding is its name alone.
+#[test]
+fn where_and_forget_take_the_triage_control_seat_without_a_topic() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let req = json!({"account": "agy-a",
+                     "binding": {"seat": {"kind": "control", "name": "triage"}, "number": 1}});
+    let out = h.request("where", req.clone());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let dir = Path::new(out.result()["dir"].as_str().unwrap());
+    assert!(dir.ends_with("sessions/control.triage.1"), "{dir:?}");
+    assert!(dir.is_dir());
+    let out = h.request("forget", req);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.result()["forgotten"], true);
     assert!(!dir.exists());
 }
 

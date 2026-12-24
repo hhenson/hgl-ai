@@ -8,8 +8,9 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-/// A seat by its parts. A control seat alone serves no session (#2416 ruling, item 9):
-/// a session serves a worker or one topic.
+/// A seat by its parts: a worker, one topic, or a control seat by its name alone (a pass
+/// with no topic, e.g. triage; #4801). Which control seat may run without a topic is the
+/// role's check, not the kit's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Serves {
     Worker {
@@ -21,6 +22,9 @@ pub enum Serves {
         name: String,
         repo: String,
         issue: u64,
+    },
+    Control {
+        name: String,
     },
 }
 
@@ -106,10 +110,18 @@ impl Binding {
                 }
             }
             Some("control") => {
-                return Err(
-                    "a control seat alone serves no session: a session serves a worker or one topic"
-                        .into(),
-                );
+                // Empty, or 0 for the issue, counts as absent (seat-parts.v1).
+                if seat.get("role").is_some_and(|r| r != "") {
+                    return Err("a control seat has no role".into());
+                }
+                if seat.get("repo").is_some_and(|r| r != "") {
+                    return Err("a control seat has no repo".into());
+                }
+                if seat.get("issue").is_some_and(|i| i != 0) {
+                    return Err("a control seat has no issue".into());
+                }
+                let name = text("name").filter(|n| name_ok(n)).ok_or("bad name")?;
+                Serves::Control { name: name.into() }
             }
             _ => return Err("the seat's kind is not worker, control or topic".into()),
         };
@@ -126,6 +138,7 @@ impl Binding {
         let (kind, name, repo, issue) = match &self.serves {
             Serves::Worker { role, repo, issue } => ("worker", role, repo, issue),
             Serves::Topic { name, repo, issue } => ("topic", name, repo, issue),
+            Serves::Control { name } => return format!("control.{name}.{}", self.number),
         };
         // One bit per repo byte fits in a u128 (repo_ok allows up to 100).
         // `~` is outside every valid part, so this suffix cannot alias another key.
@@ -146,6 +159,7 @@ impl Binding {
         match &self.serves {
             Serves::Worker { role, repo, issue } => format!("{role}-{repo}#{issue}"),
             Serves::Topic { name, repo, issue } => format!("{name}-{repo}#{issue}"),
+            Serves::Control { name } => name.clone(),
         }
     }
 
@@ -242,11 +256,63 @@ mod tests {
         assert_ne!(a.key(), b.key());
     }
 
-    /// The #2416 ruling, item 9: a control seat alone serves no session.
+    /// #4801 (ruling on #4555): a control seat is taken by its name, without a topic.
     #[test]
-    fn a_control_seat_alone_is_refused() {
-        let e = binding(json!({"kind": "control", "name": "controller"}), 1).unwrap_err();
-        assert!(e.contains("control seat alone"), "{e}");
+    fn a_control_seat_has_a_key_and_a_name() {
+        let c = binding(json!({"kind": "control", "name": "triage"}), 1).unwrap();
+        assert_eq!(
+            c.serves,
+            Serves::Control {
+                name: "triage".into()
+            }
+        );
+        assert_eq!(c.key(), "control.triage.1");
+        assert_eq!(c.written(), "triage");
+        assert_eq!(
+            c.session_name("example-model-1"),
+            "example-model-1-[triage]"
+        );
+        // Empty parts and an issue of 0 count as absent, as in seat-parts.v1.
+        let empty = binding(
+            json!({"kind": "control", "name": "triage", "role": "", "repo": "", "issue": 0}),
+            1,
+        )
+        .unwrap();
+        assert_eq!(empty, c);
+    }
+
+    #[test]
+    fn a_control_seat_refuses_a_role_a_repo_an_issue_a_bad_name_and_no_number() {
+        for seat in [
+            json!({"kind": "control", "name": "triage", "role": "impl"}),
+            json!({"kind": "control", "name": "triage", "repo": "demo"}),
+            json!({"kind": "control", "name": "triage", "issue": 3}),
+            json!({"kind": "control"}),
+            json!({"kind": "control", "name": ""}),
+            json!({"kind": "control", "name": "Triage"}),
+            json!({"kind": "control", "name": "a.b"}),
+            json!({"kind": "control", "name": "../x"}),
+            json!({"kind": "control", "name": "x".repeat(33)}),
+        ] {
+            assert!(binding(seat.clone(), 1).is_err(), "{seat}");
+        }
+        let seat = json!({"kind": "control", "name": "triage"});
+        assert!(binding(seat.clone(), 0).is_err());
+        assert!(Binding::from_value(&json!({"seat": seat})).is_err());
+    }
+
+    /// A topic of the same seat has its own key, so a topic sent with the wrong kind
+    /// does not get the control seat's directory.
+    #[test]
+    fn a_topic_of_the_same_seat_has_another_key() {
+        let c = binding(json!({"kind": "control", "name": "triage"}), 1).unwrap();
+        let t = binding(
+            json!({"kind": "topic", "name": "triage", "repo": "demo", "issue": 1}),
+            1,
+        )
+        .unwrap();
+        assert_ne!(c.key(), t.key());
+        assert!(t.key().starts_with("topic."));
     }
 
     #[test]

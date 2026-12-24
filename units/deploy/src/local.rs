@@ -2,13 +2,17 @@
 //! own executable, private stage and A/B journal. No message supplies a path.
 use super::*;
 use base64::Engine;
+use limits::{Limits, Live};
 use slots::{Selection, Slot};
-use std::{fs::File, io::Write, path::Path, time::Duration};
+use std::{fs::File, io::Write, path::Path};
 use tokio::{process::Command, time::Instant};
 
+/// Of a command's output. No setting: a receipt is two lines and a health answer one
+/// document, so more than this is no answer.
 const LIMIT: u64 = 128 * 1024;
-/// The most time for one call of a helper: the longest single wait of an agent.
-pub(crate) const HELPER_WAIT: Duration = Duration::from_secs(600);
+/// In the stage of a service on a Mac: the PID of the process that the agent proved healthy.
+/// The drain keeps that process and no other.
+pub(crate) const PROVED: &str = "proved";
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -26,6 +30,9 @@ pub struct Local {
     pub service: bool,
     #[serde(skip)]
     pub(crate) host_file: PathBuf,
+    /// Those in force, which the agent reads again at each pass.
+    #[serde(skip)]
+    pub(crate) live: Live,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -59,7 +66,7 @@ pub enum Inspection {
         prior: Image,
     },
 }
-fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
+pub(crate) fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
     let Some((a, b)) = line
         .strip_prefix(verb)
         .and_then(|s| s.strip_prefix(' '))
@@ -70,7 +77,7 @@ fn receipt(line: &str, verb: &str) -> Result<(Image, Image)> {
 
     Ok((Image::parse(a)?, Image::parse(b)?))
 }
-fn parse(out: &str) -> Result<Inspection> {
+pub(crate) fn parse(out: &str) -> Result<Inspection> {
     let mut lines = out.lines();
     let first = lines.next().context("empty helper receipt")?;
     if first.starts_with("install ") || first.starts_with("rollback ") {
@@ -163,6 +170,17 @@ impl std::fmt::Display for Deferred {
 }
 impl std::error::Error for Deferred {}
 
+/// What the helper saw at the end of `Helper::settle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    Done,
+    /// Only one process of the unit is left: that of the version put back, which can be
+    /// running since before the roll.
+    Alone,
+    /// A process that was told to stop still works. Nothing failed: ask again.
+    Pending,
+}
+
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
     async fn inspect(&self) -> Result<Inspection>;
@@ -180,7 +198,12 @@ pub trait Helper: Send + Sync {
     async fn install(&self) -> Result<()>;
     async fn rollback(&self) -> Result<()>;
     async fn hand_over(&self, report: &mut dyn Report) -> Result<()>;
-    async fn settle(&self, success: bool) -> Result<()>;
+    /// Name the process that was found healthy, right before `settle(true)`.
+    async fn prove(&self, _pid: u32) -> Result<()> {
+        Ok(())
+    }
+    /// End the hand-over, by the new version or by the one put back.
+    async fn settle(&self, success: bool) -> Result<Settled>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
@@ -195,12 +218,13 @@ pub trait Helper: Send + Sync {
     }
 }
 
-async fn invoke(
+pub(crate) async fn invoke(
     path: &Path,
     verb: &str,
     reservation: Option<File>,
     until: Instant,
     authority: Option<Authority>,
+    limits: &Limits,
 ) -> Result<String> {
     ensure!(path.is_absolute(), "helper must be absolute");
     let mut cmd = sys::Cmd::new("/usr/bin/sudo").args([
@@ -217,6 +241,7 @@ async fn invoke(
     let cmd = cmd
         .arg(verb)
         .bounded_output(LIMIT)
+        .exit_poll(limits.exit_poll())
         .finish_by(until.into_std());
     let out = tokio::task::spawn_blocking(move || {
         // After the wait for a thread: the last look before the program starts.
@@ -248,13 +273,21 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
 
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
-        invoke(&self.helper, verb, None, Instant::now() + HELPER_WAIT, None).await
+        let limits = self.live.get();
+        let until = Instant::now() + limits.helper_wait();
+        invoke(&self.helper, verb, None, until, None, &limits).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
             matches!(self.inspect().await?, Inspection::Complete { .. }),
             "incomplete helper"
         );
+        Ok(())
+    }
+    fn note_proved(&self, pid: u32) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.stage)?;
+        writeln!(file, "{pid}")?;
+        file.persist(self.stage.join(PROVED))?;
         Ok(())
     }
     async fn selection(&self) -> Result<Selection> {
@@ -287,7 +320,12 @@ impl Local {
         let mut hash = Sha256::new();
         loop {
             let body = json!({"id":main.build,"step":self.artifact,"bytes":format!("{offset}-{}",offset+65536)});
-            let reply = ask(h, Draft::new("req.builder.artifact", body)).await?;
+            let reply = ask(
+                h,
+                self.live.get().ask_wait(),
+                Draft::new("req.builder.artifact", body),
+            )
+            .await?;
             let n = reply["size"].as_u64().context("missing artifact size")?;
             ensure!(
                 (1..=512 * 1024 * 1024).contains(&n)
@@ -320,18 +358,13 @@ impl Local {
 #[async_trait::async_trait]
 impl Helper for Local {
     async fn inspect(&self) -> Result<Inspection> {
-        self.inspect_before(Instant::now() + Duration::from_secs(15))
+        self.inspect_before(Instant::now() + self.live.get().inspect_once())
             .await
     }
     async fn inspect_before(&self, deadline: Instant) -> Result<Inspection> {
-        let s = invoke(
-            &self.helper,
-            "status",
-            None,
-            deadline.min(Instant::now() + Duration::from_secs(15)),
-            None,
-        )
-        .await?;
+        let limits = self.live.get();
+        let until = deadline.min(Instant::now() + limits.inspect_once());
+        let s = invoke(&self.helper, "status", None, until, None, &limits).await?;
         parse(&s)
     }
     async fn check(
@@ -365,12 +398,15 @@ impl Helper for Local {
     async fn install(&self) -> Result<()> {
         let reservation = File::open(&self.binary)?;
         reservation.try_lock()?;
+        let limits = self.live.get();
+        let until = Instant::now() + limits.helper_wait();
         invoke(
             &self.helper,
             "install",
             Some(reservation),
-            Instant::now() + HELPER_WAIT,
+            until,
             None,
+            &limits,
         )
         .await?;
         Ok(())
@@ -383,12 +419,9 @@ impl Helper for Local {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
-    // The link leads to the file that was started, also once another has its name.
-    #[cfg(target_os = "linux")]
     fn runs_here(&self) -> bool {
-        let of = |path: &Path| upgrade::BinaryId::of(path).ok();
-        let own = of(Path::new("/proc/self/exe"));
-        own.is_some() && own == of(&self.binary)
+        let own = upgrade::own_program();
+        own.is_some() && own == upgrade::BinaryId::of(&self.binary).ok()
     }
     async fn rollback(&self) -> Result<()> {
         self.helper("rollback").await?;
@@ -401,10 +434,11 @@ impl Helper for Local {
         match self.selection().await? {
             Selection::Active(slot) => {
                 // One command deadline, taken before the save and the read of the set that
-                // follow, covers all three: nothing starts later than `HELPER_WAIT` after the
+                // follow, covers all three: nothing starts later than `helper_seconds` after the
                 // save began, and no service round can end the flight for a report that
                 // has just been saved before then (hgl-ai#4658, ruling).
-                let until = Instant::now() + HELPER_WAIT;
+                let limits = self.live.get();
+                let until = Instant::now() + limits.helper_wait();
                 report.before_start().await?;
                 // Its end goes with the request, and the start itself asks it again.
                 let authority = report.authority()?;
@@ -412,23 +446,36 @@ impl Helper for Local {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
                 };
-                invoke(&self.helper, verb, None, until, Some(authority)).await?;
+                invoke(&self.helper, verb, None, until, Some(authority), &limits).await?;
             }
             Selection::Starting(_) | Selection::Switching(_) => {}
             Selection::Legacy => bail!("unpaired service"),
         }
         Ok(())
     }
-    async fn settle(&self, success: bool) -> Result<()> {
-        if self.service {
-            self.helper(if success { "drain" } else { "abandon" })
-                .await?;
+    async fn prove(&self, pid: u32) -> Result<()> {
+        // Linux's helper binds its drain to readiness, by the service manager.
+        if self.service && cfg!(target_os = "macos") {
+            self.note_proved(pid)?;
         }
         Ok(())
     }
+    async fn settle(&self, success: bool) -> Result<Settled> {
+        if !self.service {
+            return Ok(Settled::Done);
+        }
+        let verb = if success { "drain" } else { "abandon" };
+        let out = self.helper(verb).await?;
+        // Linux's helper says neither, so there a new start is the only proof.
+        Ok(match out.as_str() {
+            "alone\n" => Settled::Alone,
+            "pending\n" => Settled::Pending,
+            _ => Settled::Done,
+        })
+    }
     async fn command_health(&self) -> Result<Value> {
         let out = tokio::time::timeout(
-            Duration::from_secs(30),
+            self.live.get().command_health(),
             Command::new(&self.binary)
                 .args(["--json", "health"])
                 .env_clear()
@@ -450,15 +497,9 @@ impl Helper for Local {
     }
 }
 
-pub async fn reboot(path: &Path) -> Result<()> {
-    invoke(
-        path,
-        "reboot",
-        None,
-        Instant::now() + Duration::from_secs(30),
-        None,
-    )
-    .await?;
+pub async fn reboot(path: &Path, limits: &Limits) -> Result<()> {
+    let until = Instant::now() + limits.reboot_wait();
+    invoke(path, "reboot", None, until, None, limits).await?;
     Ok(())
 }
 
@@ -486,8 +527,9 @@ mod tests {
         authority.permit().unwrap();
         clock.advance(chrono::Duration::seconds(31));
         let path = Path::new("/no/such/helper");
-        let until = Instant::now() + HELPER_WAIT;
-        let error = invoke(path, "start-a", None, until, Some(authority))
+        let limits = Limits::default();
+        let until = Instant::now() + limits.helper_wait();
+        let error = invoke(path, "start-a", None, until, Some(authority), &limits)
             .await
             .unwrap_err();
         assert!(error.is::<Deferred>(), "{error:#}");
@@ -519,6 +561,7 @@ mod tests {
             artifact: "program".into(),
             service: false,
             host_file: PathBuf::new(),
+            live: Live::default(),
         };
         let size = 3 * 65536 + 1;
         let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
@@ -546,7 +589,24 @@ mod tests {
         assert_eq!(parts.0, 3);
         assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
     }
-    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_proof_for_the_drain_is_the_newest_process() {
+        let stage = tempfile::tempdir().unwrap();
+        let local = Local {
+            helper: "/helper".into(),
+            stage: stage.path().into(),
+            binary: "/binary".into(),
+            artifact: "program".into(),
+            service: true,
+            host_file: PathBuf::new(),
+            live: Live::default(),
+        };
+        for pid in [471, 99_998] {
+            local.note_proved(pid).unwrap();
+            let noted = std::fs::read_to_string(stage.path().join(PROVED)).unwrap();
+            assert_eq!(noted, format!("{pid}\n"));
+        }
+    }
     #[test]
     fn a_process_knows_that_its_program_was_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -557,6 +617,7 @@ mod tests {
             artifact: "program".into(),
             service: false,
             host_file: PathBuf::new(),
+            live: Live::default(),
         };
         assert!(local.runs_here());
         // The same bytes in another file: the version put back, or a new one.

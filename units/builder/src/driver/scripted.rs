@@ -23,10 +23,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         _: &Workspace,
         _: &Recipe,
-        _: &Options,
+        opts: &Options,
         _: Option<&str>,
         cancel: &Cancel,
+        waiting: &mut dyn FnMut(Option<crate::build::AdmissionWait>),
     ) -> Result<Option<(String, String)>, String> {
+        if let Some(policy) = &opts.admission {
+            let wait = crate::exec::ResourceWait::new(cancel);
+            return policy
+                .provision(32 << 30, &wait, waiting)
+                .map(|_permit| None);
+        }
         cancel.cancel();
         Err("stopped".into())
     }
@@ -933,6 +940,59 @@ fn an_excused_step_runs_no_command_for_its_alert_alone() {
     assert_eq!(main.met.lock().unwrap()[0].findings, [found]);
 }
 
+/// A first run that judged nothing, or whose comparison did not finish, leaves the findings
+/// of the retry to be compared. One that found a fault of the change is compared once.
+#[test]
+fn the_findings_of_a_retry_are_compared_with_main_too() {
+    let found = |rule: &str| serde_json::json!({"rule":rule,"file":"f","message":"m"});
+    let report = |at: &str, rule: &str| {
+        format!(
+            "at {at}\n{}\n",
+            serde_json::json!({"findings":[found(rule)]})
+        )
+    };
+    // The exits of the check and of its comparison, in order, and the rule found in main.
+    // In the last case the first comparison ends well without its report of main.
+    for (exits, main_has, status, ran) in [
+        (&[1, 3, 0][..], "r", StepStatus::Pass, "tree tree main"),
+        (&[3, 1, 3, 0], "r", StepStatus::Pass, "tree main tree main"),
+        (&[1, 3, 0], "other", StepStatus::Fail, "tree tree main"),
+        (&[3, 0, 3], "other", StepStatus::Fail, "tree main tree"),
+        (&[3, 0, 3, 0], "r", StepStatus::Pass, "tree main tree main"),
+    ] {
+        let cut = ran == "tree main tree main" && exits[1] == 0;
+        let mut build = Build::new(&[("checks-units", &[])]);
+        let main = std::sync::Arc::new(super::known::Main {
+            commit: "older".into(),
+            ..Default::default()
+        });
+        build.opts.main = Some(main.clone());
+        let done = std::sync::Mutex::new(Vec::new());
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            let mut done = done.lock().unwrap();
+            let exit = exits[done.len()];
+            let compares = step.name.ends_with("@main");
+            done.push(if compares { "main" } else { "tree" });
+            let of_main = match cut && done.len() == 2 {
+                true => "at older\n".to_owned(),
+                false => report("older", main_has),
+            };
+            std::fs::write(log, report("tree", "r") + &of_main).unwrap();
+            StepRun {
+                exit: Some(exit),
+                ..Default::default()
+            }
+        });
+        let driven = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let step = &driven.summary.steps[0];
+        assert_eq!((step.status, step.flaky), (status, false), "{exits:?}");
+        assert_eq!(done.lock().unwrap().join(" "), ran);
+        let met = main.met.lock().unwrap().len();
+        assert_eq!(met, usize::from(status == StepStatus::Pass));
+        assert!(step.first_attempt.is_some());
+    }
+}
+
 #[test]
 fn replay_matching_tree_platform_and_step_outcomes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1647,6 +1707,33 @@ fn a_build_shows_what_its_step_reserved_and_used() {
     assert_eq!(run(3, "other", "artifact").0, 4096);
 }
 
+/// hgl-ai#3068: the next build reserves by what the step was sampled to hold. A step that
+/// its memory limit ended had no cache left, so its whole peak counts.
+#[test]
+fn a_build_reserves_what_its_step_held_without_the_page_cache() {
+    const MIB: u64 = 1 << 20;
+    for (limit, then) in [(None, 600 + 256), (Some("memory"), 3000 + 300)] {
+        let host = super::admission::Host::new(12 << 30, 32, true);
+        let mut build = pooled_build(&host, &[("test", 4, None)]);
+        build.recipe.steps[0].memory_per_job_mib = None;
+        let run = |n: i64| {
+            let exec = Script(move |_: &StepSpec, _: &Path, _: &Cancel| StepRun {
+                peak: Some(3000 * MIB),
+                held: Some(600 * MIB),
+                limit,
+                ended: chrono::DateTime::from_timestamp_micros(n),
+                ..pass()
+            });
+            let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+            // The record keeps the kernel's own peak.
+            assert_eq!(summary.steps[0].peak_bytes, Some(3000 * MIB));
+            summary.steps[0].reserved_bytes.unwrap() / MIB
+        };
+        assert_eq!(run(1), 4096);
+        assert_eq!(run(2), then, "{limit:?}");
+    }
+}
+
 /// hgl-ai#2904: a build waiting at the step pool shows what holds its step and
 /// the pool's charged and resident bytes, and drops the wait once it starts.
 #[test]
@@ -1841,6 +1928,71 @@ fn a_backfill_leaves_the_shown_wait_in_place() {
     seen.dedup_by(|a, b| a.1 == b.1);
     assert_eq!(seen.iter().filter(|s| s.1.is_some()).count(), 1, "{seen:?}");
     assert_eq!(seen.last().unwrap().1, None);
+}
+
+/// hgl-ai#3247: a step refused in the same look that starts a later one is shown as the
+/// later one starts, where it could start beside it.
+#[test]
+fn a_backfill_shows_the_wait_that_it_passes() {
+    for (group, shown) in [(Some("lint"), Some("large")), (None, None)] {
+        let host = super::admission::Host::new(12 << 30, 32, true);
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let build = pooled_build(&host, &[("large", 8, None), ("small", 1, group)]);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let mut seen = Vec::new();
+        let result = build.run::<2>(&exec, &Cancel::default(), |s| {
+            seen.push(s.admission.as_ref().map(|w| w.step.clone()));
+            // The peer releases while the later step starts.
+            drop(held.take());
+        });
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
+        assert_eq!(seen[0].as_deref(), shown, "{group:?}: {seen:?}");
+        assert_eq!(seen.last(), Some(&None), "{group:?}");
+    }
+}
+
+/// hgl-ai#3221: an SDK installation that waits for the pool shows it before the first
+/// step, and no longer once it starts or the build is stopped.
+#[test]
+fn an_sdk_installation_shows_its_wait_until_it_starts_or_ends() {
+    for stopped in [false, true] {
+        let host = super::admission::Host::new(40 << 30, 32, true);
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(16 << 30, false);
+        let mut build = pooled_build(&host, &[("sdk", 1, None)]);
+        build.recipe.steps[0].needs = vec!["sdk:hgraph-sdks".into()];
+        build.opts.sdk_authority = super::SdkAuthority::Current;
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+        let cancel = Cancel::default();
+        let mut seen = Vec::new();
+        let result = build.run::<1>(&exec, &cancel, |s| {
+            seen.push((s.admission.clone(), s.steps.len()));
+            if stopped {
+                cancel.cancel();
+            } else {
+                drop(held.take());
+            }
+        });
+        let (wait, steps) = &seen[0];
+        let wait = wait.as_ref().expect("the wait is shown first");
+        assert_eq!(wait.step, "SDK installation");
+        assert_eq!(wait.reason, crate::build::AdmissionBlock::MemoryPool);
+        assert_eq!(
+            (wait.request_bytes, wait.charged_bytes),
+            (32 << 30, Some(16 << 30))
+        );
+        // Without a row of a step the service publishes no progress event.
+        assert_eq!((*steps, &seen[1]), (0, &(None, 0)));
+        assert!(seen[1..].iter().all(|(wait, _)| wait.is_none()));
+        assert_eq!(result.summary.admission, None);
+        let end = if stopped {
+            StepStatus::Stopped
+        } else {
+            StepStatus::Pass
+        };
+        assert_eq!(statuses(&result.summary), [end]);
+    }
 }
 
 #[test]
@@ -2108,151 +2260,12 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
 }
 
 #[test]
-fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
-    use super::admission::Host;
-    let mut host = Host::new(9 << 30, 12, false);
-    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
-    let peer = pooled_build(
-        &host,
-        &[
-            ("first", 4, None),
-            ("second", 4, Some("sdk")),
-            ("third", 2, Some("core")),
-            ("fourth", 2, Some("tools")),
-        ],
-    );
-    let aborted = pooled_build(&host, &[("lost", 1, None)]);
-    let release = Gate::new();
-    let busy = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        if matches!(spec.name.as_str(), "first" | "second") {
-            assert!(spec.track_profile);
-            release.wait();
-        } else {
-            assert!(!spec.track_profile);
-        }
-        pass()
-    });
-    std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
-            peer.run::<1>(&busy, &Cancel::default(), |s| {
-                if s.steps.len() >= 3 {
-                    assert!(
-                        statuses(s)
-                            .iter()
-                            .filter(|s| **s == StepStatus::Running)
-                            .count()
-                            <= 1
-                    );
-                }
-            })
-        });
-        host.wait_for_queued();
-        let lost = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-            assert!(spec.track_profile);
-            host.fall_back("test");
-            assert_eq!(host.build().width(), 1);
-            assert!(host.build().client(|| {}).take(1, false).is_none());
-            StepRun {
-                unreachable: true,
-                ..Default::default()
-            }
-        });
-        assert!(
-            aborted
-                .run::<1>(&lost, &Cancel::default(), |_| {})
-                .unreachable
-        );
-        assert!(host.fence.get().is_none());
-        release.open();
-        release.open();
-        let result = running.join().unwrap();
-        assert!(!result.unreachable);
-        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
-    });
-    let retry = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    assert_eq!(
-        statuses(&aborted.run::<1>(&retry, &Cancel::default(), |_| {}).summary),
-        [StepStatus::Pass]
-    );
-}
-
-#[test]
-fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() {
-    let mut host = super::admission::Host::new(9 << 30, 12, false);
-    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
-    pool.profiles = true;
-    pool.probe = Some(Box::new(|| Ok(())));
-    host.fall_back("census abort: test");
-    // The probe passes between the abort and the job's retry.
-    assert!(host.reprobe().unwrap().is_ok());
-    let mut retry = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    retry.opts.admission = Some(host.retry_build());
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    let result = retry.run::<1>(&exec, &Cancel::default(), |s| {
-        assert!(
-            statuses(s)
-                .iter()
-                .filter(|s| **s == StepStatus::Running)
-                .count()
-                <= 1
-        );
-    });
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-
-    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    let release = Gate::new();
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(spec.track_profile);
-        release.wait();
-        pass()
-    });
-    let mut overlap = false;
-    let result = other.run::<1>(&exec, &Cancel::default(), |s| {
-        if !overlap && statuses(s) == [StepStatus::Running; 2] {
-            overlap = true;
-            release.open();
-            release.open();
-        }
-    });
-    assert!(overlap);
-    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
-}
-
-#[test]
-fn a_reprobed_pool_runs_new_builds_in_parallel_and_keeps_serial_builds_serial() {
+fn overlapping_profiled_steps_end_alone_at_a_limit_and_together_in_a_gate() {
     use StepStatus::{Fail, Pass, Stopped};
     let mut host = super::admission::Host::new(9 << 30, 12, false);
-    let pool = std::sync::Arc::get_mut(&mut host).unwrap();
-    pool.profiles = true;
-    pool.probe = Some(Box::new(|| Ok(())));
-    host.fall_back("census abort: test");
-    let serial = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    // This build saw the pool serial, so it stays serial after the probe passes.
-    assert_eq!(serial.opts.admission.as_ref().unwrap().width(), 1);
-    assert!(host.reprobe().unwrap().is_ok());
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     assert_eq!(host.mode(), "distinct step trees verified");
-    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
-        assert!(!spec.track_profile);
-        pass()
-    });
-    let result = serial.run::<1>(&exec, &Cancel::default(), |s| {
-        assert!(
-            statuses(s)
-                .iter()
-                .filter(|s| **s == StepStatus::Running)
-                .count()
-                <= 1
-        );
-    });
-    assert_eq!(statuses(&result.summary), [Pass, Pass]);
-
-    // A new build overlaps profiled steps: a limit kills only its own step.
+    // A limit kills only its own step.
     let mut limited = pooled_build(&host, &[("over", 4, None), ("peer", 4, Some("sdk"))]);
     limited.opts.keep_going = true;
     let (started, release) = (Gate::new(), Gate::new());

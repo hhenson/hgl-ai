@@ -210,17 +210,35 @@ pub enum Told {
 /// By the id of the gate request, with the ask that it is for.
 pub type Asked = BTreeMap<String, (String, Told)>;
 
-/// What is saved of a gate before this request for it leaves.
-pub fn asked_on(ask: &LandAsk, request: &Draft) -> Result<AskedOn> {
+/// What is saved of a gate before this request for it leaves. `saved` has the gates so far.
+/// `ahead` is the staged merge that the ask is to stand on, with the requests under it.
+pub fn asked_on(
+    ask: &LandAsk,
+    request: &Draft,
+    saved: &[AskedOn],
+    ahead: Option<&(String, Vec<String>)>,
+) -> Result<AskedOn> {
     let text = |key: &str| {
         let text = request.body[key].as_str().map(str::to_owned);
         text.with_context(|| format!("a gate request without {key}"))
     };
+    let (unit, main) = (text("unit")?, text("base")?);
+    let platform = stated(&request.body);
+    let on = match ahead.filter(|(base, _)| *base == main) {
+        Some((_, on)) => on.clone(),
+        // Asked for again on the base that it has.
+        None => {
+            let mut rows = saved.iter();
+            let row = rows.find(|r| r.is_of(&ask.request, &unit, &platform) && r.main == main);
+            row.map_or_else(Vec::new, |row| row.on.clone())
+        }
+    };
     Ok(AskedOn {
         request: ask.request.clone(),
-        unit: text("unit")?,
-        platform: stated(&request.body),
-        main: text("base")?,
+        unit,
+        platform,
+        main,
+        on,
     })
 }
 
@@ -427,6 +445,31 @@ impl Gate<'_> {
         Some(format!("build {id} at EVT {at} is {}", earlier(self.after)))
     }
 
+    /// What already decides on the staged main: a pass, or as `Err` a failure of the work
+    /// that was last asked for. `None`: nothing does yet, and nothing is asked for.
+    pub async fn decided(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
+        let refusals = match self.pass(hub, platform).await? {
+            Ok(work) => return Ok(Some(work)),
+            Err(refusals) => refusals,
+        };
+        let asked = |past: &Past<'_>| {
+            let main = past.asked_on(&self.ask.request, self.unit, platform)?;
+            Some(main.to_owned())
+        };
+        let Some(main) = self.past.and_then(asked) else {
+            return Ok(None);
+        };
+        let base = self.earlier_main(&main).await;
+        if base.is_none() && main != self.staged.main {
+            return Ok(None);
+        }
+        let tree = base.as_ref().map(|base| base.tree.as_str());
+        match self.work(hub, platform, &main, tree, &refusals).await {
+            Err(e) if e.is::<HubError>() || is_end(&e) => Err(e),
+            _ => Ok(None),
+        }
+    }
+
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
         let refusals = match self.pass(hub, platform).await? {
@@ -451,9 +494,7 @@ impl Gate<'_> {
                 )
                 .await;
             // What neither proves the gate nor ends the ask is asked for anew.
-            let anew = |e: &anyhow::Error| {
-                !e.is::<HubError>() && !e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
-            };
+            let anew = |e: &anyhow::Error| !e.is::<HubError>() && !is_end(e);
             if !state.as_ref().is_err_and(anew) {
                 return state;
             }
@@ -600,6 +641,11 @@ async fn run_replaced(hub: &dyn Hub, id: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether this ends an ask.
+pub(crate) fn is_end(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)
 }
 
 fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {

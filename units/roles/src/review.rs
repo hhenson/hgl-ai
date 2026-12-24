@@ -240,17 +240,10 @@ pub struct Scope {
     branch: Option<String>,
 }
 
-/// File names for the prompt: escaped, and bounded with the rest counted.
+/// File names for the prompt, all of them and escaped. [`fits`] bounds the whole.
 fn listed(names: &[String]) -> String {
-    const MAX: usize = 20;
-    let mut out: Vec<_> = names
-        .iter()
-        .take(MAX)
-        .map(|n| crate::redact::single_line(n, 200))
-        .collect();
-    if names.len() > MAX {
-        out.push(format!("and {} more", names.len() - MAX));
-    }
+    use crate::redact::{escape, redact};
+    let out: Vec<_> = names.iter().map(|n| escape(&redact(n))).collect();
     out.join(", ")
 }
 
@@ -258,7 +251,8 @@ fn listed(names: &[String]) -> String {
 fn fits(patch: u64, prompt: &str) -> Result<()> {
     ensure!(
         patch + prompt.len() as u64 <= 16 << 20,
-        "review prompt with diff is too large"
+        "review prompt with diff is too large: over 16 MiB. Make the change smaller, or the \
+         operator lands it with `hgl-ai land override merge REPO#PR HEAD --reason TEXT`"
     );
     Ok(())
 }
@@ -560,7 +554,7 @@ impl Scope {
         ensure!(
             matches!(out.code, Some(0 | 1)),
             "merging main and the head for their diff failed: {}",
-            crate::redact::single_line(out.stderr.trim(), 300)
+            trees.diagnostic(&out.stderr)
         );
         let mut fields = out.stdout.split_terminator('\0').map(str::to_owned);
         let tree = fields.next().context("missing merge tree")?;
@@ -785,6 +779,15 @@ mod tests {
         let mut prompt = String::new();
         append_patch("caf\u{e9}".as_bytes(), &mut prompt).unwrap();
         assert_eq!(prompt, "caf\u{e9}");
+    }
+
+    #[test]
+    fn a_list_of_files_is_whole() {
+        let long = "d/".repeat(200);
+        let names: Vec<_> = (0..30).map(|n| format!("{long}{n}\n")).collect();
+        let text = listed(&names);
+        assert_eq!(text.matches(&long).count(), 30);
+        assert!(text.ends_with("29\\n"), "{text}");
     }
 
     #[test]

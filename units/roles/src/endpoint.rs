@@ -1,6 +1,6 @@
 //! The private send endpoint from v2's bridge. The role checks and queues a
 //! draft before answering. Publication belongs to the bridge after the turn.
-//! A control seat's reads and requests go to the bridge at once ([`relay`]).
+//! What a run reads and requests through its relay goes to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
     merge_again::Again,

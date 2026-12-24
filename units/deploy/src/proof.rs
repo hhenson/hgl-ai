@@ -86,11 +86,14 @@ pub struct Plan {
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,
+    // The flight of a restored set, where the hosts have had later orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_flight: Option<String>,
     // Requests to end a flight, by ID.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ends: Map<String, end::End>,
-    // Host to the flight that was ended while it was gone. Its agent has yet to
-    // give that order up.
+    // Host to the flight that was ended while it was gone, or that a restored set had
+    // lost. Its agent has yet to give that order up.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub ended: Map<String, Flight>,
     pub blocked: Option<String>,
@@ -100,6 +103,17 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // Unit to the command that gets it past what `blocked` or `stalled` says.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ways: Map<String, String>,
+    // Of this round: the units that wait for a host, and the override that it tries.
+    #[serde(skip)]
+    pub no_way: Set<String>,
+    #[serde(skip)]
+    pub turn: Option<String>,
+    // Of this round, too: unit to the platforms of the hosts that run it.
+    #[serde(skip)]
+    pub targets: Map<String, Set<String>>,
     // What each unit that rolls consumes and no version in use provides. It
     // holds no roll: its provider can still be to come.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -244,6 +258,9 @@ pub struct Roll {
     // Orders in a row for it that were interrupted on their host.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub interrupted: usize,
+    // The newest event when an override last had its turn and could not go.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub put_back: u64,
 }
 pub(crate) fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
     *n == T::default()
@@ -624,8 +641,8 @@ impl Plan {
         a
     }
 
-    /// The landing at which this version of the unit was built. The archive
-    /// has its manifests there.
+    /// The landing at which this version of the unit was built. Its
+    /// manifests are of that commit.
     pub(crate) fn head<'a>(&'a self, unit: &str, version: &'a str) -> &'a str {
         let heads = self.heads.get(unit);
         heads
@@ -1232,7 +1249,7 @@ pub struct Proof<'a> {
     pub hub: &'a dyn Hub,
     pub schemas: &'a Schemas,
     pub repo: &'a str,
-    pub manifests: &'a std::path::Path,
+    pub files: files::Files<'a>,
 }
 
 pub(crate) struct Checked {
@@ -1472,10 +1489,10 @@ impl Proof<'_> {
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
             // An artifact needs all of its own steps in the work it reuses.
             let artifact = first.as_ref().unwrap_or(&d)["purpose"] == "artifact";
-            ensure!(
-                d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
-                "incomplete work at {current}"
-            );
+            if d["dirty"] == true || d["worktree"] == true || !complete(kind, artifact, &d) {
+                let why = format!("incomplete work at {current}");
+                return Err(Spoilt { id: id.into(), why }.into());
+            }
             check_asker(&d)?;
             if kind == "tester" {
                 let ask = &d["asked"]["event"];
@@ -1507,10 +1524,10 @@ impl Proof<'_> {
             let from = d["reused"]["from"].as_str().map(str::to_owned);
             // The builder also marks a restatement whose task ended. Only
             // the maker's record says that the files themselves are gone.
-            ensure!(
-                from.is_some() || d["removed"] != true,
-                "removed {kind} {current}"
-            );
+            if from.is_none() && d["removed"] == true {
+                let why = format!("removed {kind} {current}");
+                return Err(Spoilt { id: id.into(), why }.into());
+            }
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -1790,12 +1807,10 @@ impl Proof<'_> {
         build: &Value,
     ) -> Result<Vec<Work>> {
         ensure!(hgl_ai_kit::hub::is_head(&op.version), "bad release commit");
-        let path = self
-            .manifests
-            .join(plan.head("release", &op.version))
-            .join("release/release.toml");
-        let list: toml::Value =
-            toml::from_str(&std::fs::read_to_string(path).context("missing release list")?)?;
+        let list = self
+            .landed_file(plan, "release", &op.version, "release.toml")
+            .await?;
+        let list: toml::Value = toml::from_str(&list)?;
         let list = json!(list);
         self.schemas.check("file.release.release.v1", &list)?;
         // The packager itself is not its own input.
@@ -1942,6 +1957,17 @@ impl Proof<'_> {
             proof: digest(proof),
             records,
         })
+    }
+
+    /// The version of each unit in this package.
+    pub(crate) async fn packed_versions(&self, id: &str) -> Result<Map<String, String>> {
+        let key = format!("doc.builder.build.{id}");
+        let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+        let package = doc.await?.value;
+        one_tree([&package])?;
+        let rows = package["packed"].as_array().into_iter().flatten();
+        let of = |row: &Value| (string(&row["unit"]).into(), string(&row["version"]).into());
+        Ok(rows.map(of).collect())
     }
 
     /// The packages that an override selects together, also those of the
@@ -2203,6 +2229,14 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
         string(&run["id"])
     );
     Ok(())
+}
+
+/// The record was read, and its work proves nothing. Only new work helps.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub(crate) struct Spoilt {
+    pub id: String,
+    why: String,
 }
 
 #[derive(Debug, thiserror::Error)]

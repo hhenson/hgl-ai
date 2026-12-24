@@ -114,6 +114,32 @@ set aside names the question. The lander still refuses a change with an open que
 that names it. A question that nothing will answer is closed with
 `hgl-ai thread close`.
 
+### What one message reads
+
+A message reads the seats, state's tasks and pull requests, the issues' texts, the
+questions and the accounts' readings once for all the tasks that it judges, each at its
+first use (#4854, `src/dispatch/reading.rs`). The rules, the pool and what else must be
+newest are read from the hub each time. Two rules keep new work from an old reading:
+
+- The reading ends, and the next use reads anew: where the pool is at a revision that
+  this message did not save, after each request to a bridge or the lander, answered or
+  not, and where a seat's document is seen to differ.
+- New work goes out only by a reading that began after the task's journal was loaded,
+  whether or not it takes a place: a note that starts a turn, an ask to the lander, a new
+  try of a build or a test run. By an older one the task is judged again before anything is
+  saved or sent, and the second result counts. A place is also given only while its reading
+  has not ended. A refusal, a park, a word to the controller and a request that is out
+  stand.
+
+So a message that sends no new work reads each prefix once, and each piece of new work
+adds at most two readings, however many tasks wait or have a request out. A question to
+the owner that opens between the last reading and the send can still be missed.
+
+The tasks' rows stay in memory between messages. They are good for one revision of
+`doc.coordinator.pool`, which each save moves on. If the pool is at another revision,
+another instance wrote, and all rows are read again. A message still reads each closed
+pull request and finished task once.
+
 ### Room
 
 A pick keeps room for the reviews of the tasks that hold a place, and of the
@@ -1276,6 +1302,43 @@ There is no command for it (#3604):
    it. A turn that is running ends first.
 3. Open the issue again, then the pull request. The task waits until it has
    `ready`, and then gets a worker.
+
+### The review of a change that has landed
+
+The release unit files an issue U for a head that landed without a review and
+sends `req.coordinator.review` (#4638). U gets the ordinary `note.review` about
+the landed pull request, with `main` before the landing as its `base`. The text
+quotes the findings that the request names, by their EVT places, and says when U
+was closed by hand. The rules pick the reviewer, for the class of the task that
+the change was of. No family that wrote the change is picked, also where a stage
+would take one. The rules also exclude, where they say so, a family that signed the
+head off. The writers, the sign-offs and the class come from one read of that
+task's timeline, up to the landing. The class is by the labels of the life that
+landed; without them the strictest review does. A lost turn or sign-off leaves the
+writers unknown.
+
+The landed pull request is never one of U's own, so U ends as any issue does when
+it is closed. In a later life the bind has `again` and `life`.
+
+While the review is out, U gets no author, also by `step assign`. A failed or
+spent turn, an idle reviewer, `coordinator again` and `step review` work as for
+any review. The first receipt for that pull request and head, for any of its
+notes, ends it, and U can then have an author.
+
+A request goes out only under the rules that it was picked by. If they change
+while its bind is open, it is picked again. A bind that is needed no longer is
+settled first: written or void. Its note then never goes out.
+
+| Answer | When |
+| --- | --- |
+| accepted, with the decision's ID | the review is out, now or since before |
+| not yet (`again` true) | U is closed, its last life is not settled or its worker not cleared; a question holds it; it has an author; no reviewer is free; the bridge refused the bind or gave no answer; the forge has not shown U open since the closing that is named, or that closing began no new life (close it and open it again); the task of the change is not proved, or state is behind; the repository is followed |
+| refused (`again` false) | the writers of the change cannot be known: EVT lost an event from before its landing, the turns have a gap, or it merged as the change of no task; it landed at another head; or it is U's own |
+| refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
+
+The row keeps the first answer to each ID, through every life of U. A bind with
+no answer is not yet for its request. It is tried again by itself, and the next
+request then gets the review.
 
 ## Ways out
 

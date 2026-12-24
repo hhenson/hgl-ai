@@ -879,8 +879,9 @@ async fn an_old_message_is_moved_once() {
     assert!(more.is_empty(), "{more:?}");
 }
 
-/// Two messages of the record have one id, and only one of them can be kept by it. The close gives
-/// the other its own, also where one is kept by then, and the thread goes on.
+/// Two messages of the record have one id, and only one of them can be kept by it. The owner's
+/// keeps it, with the decision that rests on it, and the close gives the other its own, also where
+/// one is kept by then. It takes no id that something else has. The thread goes on.
 #[tokio::test]
 async fn two_messages_with_one_id_both_stay() {
     for broken in [true, false] {
@@ -899,7 +900,7 @@ async fn two_messages_with_one_id_both_stay() {
             let other = json!({ "id": "r-2", "sender": "impl-demo#12", "at": owners["at"],
                 "body": "Not the owner's." });
             let two = [owners, other];
-            let mut change = json!({ "messages": two });
+            let mut change = json!({ "messages": two, "older": 1 });
             if broken {
                 change["seq"] = json!("?");
             }
@@ -908,31 +909,109 @@ async fn two_messages_with_one_id_both_stay() {
             if let Some(kept) = kept {
                 let name = format!("doc.owner.whole.{Q}.r-2");
                 let whole: &Value = &two[kept];
-                let whole = json!({ "message": whole, "n": kept });
+                let whole = json!({ "message": whole, "n": kept + 1 });
                 hub.doc_create(&name, whole).await.unwrap();
             }
             let damaged = fleet.thread(Q).await;
+            // The ids that the other would get are those of the request and of a dropped message.
+            let new =
+                |n: u32| hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-2.{n}"));
+            let taken = json!({ "message": { "id": new(1), "sender": "impl-demo#12",
+                "at": two[0]["at"], "body": "An old one." }, "n": 0 });
+            let name = format!("doc.owner.whole.{Q}.{}", new(1));
+            hub.doc_create(&name, taken.clone()).await.unwrap();
 
-            let done = fleet.closes("o-1", Q).await;
+            let done = fleet.closes(&new(0), Q).await;
             assert_eq!(done.state, State::Done, "{case}: {done:?}");
             let t = fleet.thread(Q).await;
             assert!(hgl_ai_owner::schema::accepts("doc.owner.thread.v1", &t));
             let record = &fleet.sent("evt.owner.override")[0].2;
-            assert_eq!(record["before"], damaged, "{case}");
+            // The seat's message leaves the document of the owner's.
+            let before = match kept {
+                Some(1) => &record["before"]["record"],
+                _ => &record["before"],
+            };
+            assert_eq!(before, &damaged, "{case}");
             fleet.said("r-3", say(Q, "On.")).await;
             let shown = fleet.show(&["show", Q]).await.unwrap().value;
             let all = shown["messages"].as_array().unwrap();
-            assert_eq!(all.len(), 4, "{case}: {shown}");
-            for (now, was) in all.iter().zip(&two) {
+            assert_eq!(all.len(), 5, "{case}: {shown}");
+            assert_eq!(all[0]["body"], "An old one.", "{case}");
+            assert_eq!(hub.doc_get(&name).await.unwrap().unwrap().value, taken);
+            for (now, was) in all[1..].iter().zip(&two) {
                 for field in ["sender", "user", "body"] {
                     assert_eq!(now[field], was[field], "{case}");
                 }
             }
-            let own = kept.unwrap_or(0);
-            assert_eq!(all[own]["id"], "r-2", "{case}");
-            assert_ne!(all[1 - own]["id"], "r-2", "{case}");
+            assert_eq!(
+                (&all[1]["id"], &all[2]["id"]),
+                (&json!("r-2"), &json!(new(2)))
+            );
+            assert_eq!(all[3]["id"], new(0), "{case}");
+            assert_eq!(shown["decisions"][0]["message"], "r-2", "{case}");
         }
     }
+}
+
+/// The hub goes away once the owner's message has the id, and before the other one is kept under its
+/// new one. The same close still has all of its words.
+#[tokio::test]
+async fn a_message_with_a_new_id_keeps_its_words() {
+    let fleet = Fleet::new().await;
+    let one = Tuning {
+        messages_kept: 1,
+        ..Tuning::default()
+    };
+    let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+    let mut up = started.unwrap();
+    fleet.question(&mut up).await;
+    fleet.said("r-2", accept(Q)).await;
+    let owners = fleet.thread(Q).await["messages"][0].clone();
+    let words = "w".repeat(20 << 10);
+    let mut other = json!({ "id": "r-2", "sender": "impl-demo#12", "at": owners["at"],
+        "body": words });
+    let hub = fleet.owner();
+    let name = format!("doc.owner.whole.{Q}.r-2");
+    let whole = json!({ "message": other, "n": null });
+    hub.doc_create(&name, whole).await.unwrap();
+    let short = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+    other["body"] = json!(format!("www{short}"));
+    let change = json!({ "messages": [owners, other] });
+    fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
+
+    let new = hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-2.0"));
+    fleet.bus.cut(&format!("doc.owner.whole.{Q}.{new}"), 0);
+    let back = async {
+        up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+        let now = hub.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(now["message"]["sender"], "owner");
+        fleet.clock.advance(Duration::seconds(30));
+    };
+    let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+    assert_eq!(done.state, State::Done, "{done:?}");
+    let shown = fleet.show(&["show", Q]).await.unwrap().value;
+    let all = shown["messages"].as_array().unwrap();
+    assert_eq!((&all[0]["id"], &all[1]["id"]), (&json!("r-2"), &json!(new)));
+    assert!(all[1]["body"] == json!(words));
+}
+
+/// A close whose request has the id of a message is refused, and is not taken for one that is done.
+#[tokio::test]
+async fn a_close_has_an_id_of_its_own() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    fleet.said("r-1", say(Q, "First.")).await;
+    let name = format!("doc.owner.thread.{Q}");
+    fleet.breaks(&name, json!({ "seq": "?" })).await;
+    let refused = fleet.closes("r-1", Q).await;
+    assert!(
+        refusal(&refused).contains("ask under another"),
+        "{refused:?}"
+    );
+    assert_eq!(fleet.thread(Q).await["seq"], "?");
+    assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+    assert_eq!(fleet.thread(Q).await["state"], "closed");
 }
 
 /// The whole answer beside the record gives back what the record shortened, and never another

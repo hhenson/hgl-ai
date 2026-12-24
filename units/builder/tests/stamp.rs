@@ -388,7 +388,11 @@ async fn runs_from_its_pack(test: &str, unit: &'static str) {
     let tests = fs::read_to_string(pack.join("tests.toml")).unwrap();
     let tests: Value = toml::from_str(&tests).unwrap();
     assert_eq!(tests["unit"], unit);
-    for step in tests["step"].as_array().unwrap() {
+    let here = |step: &&Value| {
+        let only = step["platforms"].as_array();
+        only.is_none_or(|all| all.iter().any(|os| *os == std::env::consts::OS))
+    };
+    for step in tests["step"].as_array().unwrap().iter().filter(here) {
         let command = step["run"].as_str().unwrap();
         let (passed, text) = run(step["cwd"].as_str().unwrap_or("."), command);
         assert!(passed, "{command}: {text}");
