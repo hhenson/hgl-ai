@@ -69,7 +69,8 @@ idle: the watcher publishes an `owner-question-asked` decision for each hold of 
 task with a worker, also for one that began with another event, such as a pull
 request that became the task's. A question that is taken out of the text and named
 again is a new hold, and so is each edit of a text that names one, since the edits
-before it can have ended the hold. The task keeps its worker, that worker's
+before it can have ended the hold. Questions that replace all those before them are
+a new hold too. The task keeps its worker, that worker's
 place on the account and its pull request's place in the repository cap. The
 bridge starts the turn of the answer at once, without asking the coordinator. The
 task then counts again, so more tasks than N can be in hand for a time, and no
@@ -328,7 +329,8 @@ one control seat of the rules with the role `triage`. A pass is no task: it bind
 worker, takes no place of N, and has no row and no decision.
 
 `doc.rules` `triage` names the repositories (`repos`), the count (`new_issues`, 10)
-and the schedule (`schedule`, `triage`). It is read at each event. With no
+and the schedule (`schedule`, `triage`). It is read at each event, and other rules
+start a pass at once if enough issues count by them. With no
 repository there nothing starts and nothing is counted. A pass starts
 
 - at an `evt.scheduler.tick` of that schedule, one for each repository. A tick
@@ -357,7 +359,9 @@ the rules that first named it, from their `evt.rules.changed`. No later rules or
 restart move it. If an opened issue of the repository is read before that event, it
 sets the time of the rules in force, for its own repository alone, and the event then
 puts in the earlier time. That time stays if the event never comes or the hub no longer
-keeps those rules.
+keeps those rules. Until the event of those rules or of later ones is read,
+`doc.coordinator.early` keeps the openings from before the time that was set. Those
+from after the final time then count.
 
 The health check `triage` shows the seat, the figures and each repository's pass. It
 warns if no seat or more than one has the role: then nothing is sent, and what

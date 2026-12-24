@@ -5,6 +5,7 @@ use hgl_ai_kit::{Level, clock::utc_stamp};
 
 const DOC: &str = "doc.coordinator.triage.demo";
 const COUNTING: &str = "doc.coordinator.counting";
+const EARLY: &str = "doc.coordinator.early";
 const INBOX: &str = "note.control.triage";
 
 fn given(path: &str, id: &str) -> Message {
@@ -545,4 +546,100 @@ async fn another_figure_holds_from_the_next_event() {
     assert!(r.notes().is_empty());
     r.open(2).await;
     assert_eq!(r.notes()[0].body["opened"], 2);
+}
+
+/// The rules name `demo`, three issues are opened, and other rules follow. The
+/// coordinator reads the issues first, and gives the event of the first rules.
+async fn read_before_their_rules(r: &Rig) -> Message {
+    let minute = chrono::Duration::minutes(1);
+    let old = r.issue("demo", 9, "issue-opened");
+    r.p.clock.advance(minute);
+    r.rules(|rules| rules["triage"]["repos"] = json!(["demo"]))
+        .await;
+    let first = r.rules_event().await;
+    r.p.clock.advance(minute);
+    let mut issues = vec![old];
+    issues.extend((1..=3).map(|n| r.issue("demo", n, "issue-opened")));
+    r.p.clock.advance(minute);
+    r.rules(|rules| rules["tasks_in_hand"] = json!(2)).await;
+    for m in &mut issues {
+        r.play(m).await;
+    }
+    assert!(r.notes().is_empty());
+    first
+}
+
+#[tokio::test]
+async fn issues_read_before_the_rules_that_named_the_repository_count_after_them() {
+    let mut r = Rig::with(json!({"repos":[],"new_issues":3})).await;
+    let mut first = read_before_their_rules(&r).await;
+    r.play(&mut first).await;
+    r.again(&first).await;
+    // The one from before those rules has no part in it.
+    let notes = r.notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["cause"], "new-issues");
+    assert_eq!(notes[0].body["opened"], 3);
+    assert_eq!(r.doc().await["opened"], json!([]));
+    let early = r.ctx.hub.doc_get(EARLY).await.unwrap().unwrap();
+    assert_eq!(early.value, json!({}));
+    r.published();
+}
+
+#[tokio::test]
+async fn an_issue_closed_before_the_rules_are_read_does_not_count_after_them() {
+    let r = Rig::with(json!({"repos":[],"new_issues":3})).await;
+    let mut first = read_before_their_rules(&r).await;
+    r.close(2).await;
+    r.play(&mut first).await;
+    assert!(r.notes().is_empty());
+    assert_eq!(r.doc().await["opened"], json!([1, 3]));
+    r.open(4).await;
+    assert_eq!(r.notes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_restart_while_late_rules_are_read_loses_no_issue() {
+    for point in [COUNTING, DOC, INBOX, EARLY] {
+        let r = Rig::with(json!({"repos":[],"new_issues":3})).await;
+        let mut first = read_before_their_rules(&r).await;
+        inject(&r.p, &mut first);
+        cut(&r, point, &first).await;
+        r.again(&first).await;
+        r.again(&first).await;
+        let notes = r.notes();
+        assert_eq!(notes.len(), 1, "{point}");
+        assert_eq!(notes[0].body["opened"], 3, "{point}");
+    }
+}
+
+#[tokio::test]
+async fn rules_that_ask_for_fewer_issues_start_the_pass_themselves() {
+    for running in [false, true] {
+        let mut r = Rig::new().await;
+        if running {
+            r.play(&mut r.tick("tick-1")).await;
+        }
+        r.open(1).await;
+        r.open(2).await;
+        let before = r.notes().len();
+        // Rules that leave the figure alone start nothing.
+        r.rules_changed().await;
+        assert_eq!(r.notes().len(), before);
+        r.rules(|rules| rules["triage"]["new_issues"] = json!(2))
+            .await;
+        let mut changed = r.rules_event().await;
+        r.play(&mut changed).await;
+        r.again(&changed).await;
+        let notes = r.notes();
+        // One that is under way ends first.
+        assert_eq!(notes.len(), 1, "{running}");
+        if running {
+            r.end(&notes[0], "clean").await;
+        }
+        let last = r.notes().pop().unwrap();
+        assert_eq!(last.body["cause"], "new-issues");
+        assert_eq!(last.body["opened"], 2);
+        r.published();
+    }
 }

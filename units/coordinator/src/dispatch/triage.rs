@@ -20,11 +20,18 @@ const DOCS: &str = "doc.coordinator.triage.";
 /// When the coordinator began to count for each repository. It is the unit's own
 /// record, so no contract names it (units/README.md, rule 8).
 const COUNTING: &str = "doc.coordinator.counting";
+/// By repository, the openings from before its count began, while the event of
+/// earlier rules can still move that time back. A repository without an entry has
+/// its time for good. The unit's own record too.
+const EARLY: &str = "doc.coordinator.early";
 const ROLE: &str = "triage";
 /// How each note's ID begins, so that no other note's end reads a document.
 const NOTE: &str = "triage-";
 const DAILY: &str = "daily";
 const NEW_ISSUES: &str = "new-issues";
+
+/// By repository and issue, when the forge made it.
+type Early = BTreeMap<String, BTreeMap<u64, String>>;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Passes {
@@ -103,6 +110,22 @@ async fn counting(
     Ok(since)
 }
 
+/// Edit what is kept of the early openings, and give what is kept then.
+async fn early(hub: &dyn Hub, edit: impl FnOnce(&mut Early)) -> Result<Early> {
+    let doc = hub.doc_get(EARLY).await?;
+    let revision = doc.as_ref().map(|d| d.revision);
+    let before: Early = match doc {
+        Some(doc) => serde_json::from_value(doc.value)?,
+        None => Early::new(),
+    };
+    let mut now = before.clone();
+    edit(&mut now);
+    if now != before {
+        write(hub, EARLY, json!(now), revision).await?;
+    }
+    Ok(now)
+}
+
 async fn write(hub: &dyn Hub, key: &str, value: Value, revision: Option<Revision>) -> Result<()> {
     match revision {
         Some(r) => hub.doc_update(key, value, r).await?,
@@ -124,10 +147,9 @@ fn seat(rules: &Rules) -> Result<String, String> {
     })
 }
 
-/// Whether the forge made this issue before that time. An unknown time is no
-/// proof of it.
-fn made_before(m: &Message, stamp: Option<&String>) -> bool {
-    let made = m.body["at"].as_str();
+/// Whether an issue that the forge made then is from before that time. An unknown
+/// time is no proof of it.
+fn made_before(made: Option<&str>, stamp: Option<&String>) -> bool {
     let made = made.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
     let since = stamp.and_then(|s| parse_stamp(s));
     made.zip(since).is_some_and(|(made, since)| made < since)
@@ -222,7 +244,11 @@ impl Dispatch {
     pub(super) async fn triage(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match (m.env.kind.as_str(), b["kind"].as_str()) {
-            ("evt.rules.changed", _) => self.named(hub, m).await,
+            ("evt.rules.changed", _) => {
+                self.send_owed(hub, m).await?;
+                let settled = self.named(hub, m).await?;
+                self.other_rules(hub, m, settled).await
+            }
             ("evt.scheduler.tick", _) => {
                 self.send_owed(hub, m).await?;
                 self.tick(hub, m).await
@@ -252,13 +278,58 @@ impl Dispatch {
     /// also where an issue that was read before them set a later time.
     /// The event can be read late, so they are read as they were then. If they are
     /// no longer kept, the repository's next issue begins it.
-    async fn named(&self, hub: &dyn Hub, m: &Message) -> Result<()> {
+    ///
+    /// The events of the rules come in their order. So a time that is no later than
+    /// these rules is final, and what was opened since then counts after all. This
+    /// gives those issues for each repository whose time is final by now.
+    async fn named(&self, hub: &dyn Hub, m: &Message) -> Result<BTreeMap<String, BTreeSet<u64>>> {
+        let mut settled = BTreeMap::new();
         let revision = Revision(m.body["revision"].as_u64().unwrap_or(0));
         let Some(doc) = hub.doc_get_at(RULES, revision).await? else {
-            return Ok(());
+            return Ok(settled);
         };
-        if let Ok(triage) = serde_json::from_value::<Triage>(doc.value["triage"].clone()) {
-            counting(hub, triage.repos, &utc_stamp(doc.created)).await?;
+        let Ok(triage) = serde_json::from_value::<Triage>(doc.value["triage"].clone()) else {
+            return Ok(settled);
+        };
+        let written = utc_stamp(doc.created);
+        let since = counting(hub, triage.repos, &written).await?;
+        for (repo, kept) in early(hub, |_| ()).await? {
+            let Some(at) = since.get(&repo).filter(|at| **at <= written) else {
+                continue;
+            };
+            let new = kept
+                .into_iter()
+                .filter(|(_, made)| !made_before(Some(made), Some(at)));
+            settled.insert(repo, new.map(|(issue, _)| issue).collect());
+        }
+        Ok(settled)
+    }
+
+    /// Count these issues, and start each pass for which there are enough by the
+    /// rules as they are now: they can ask for fewer, or name a seat at last.
+    async fn other_rules(
+        &self,
+        hub: &dyn Hub,
+        m: &Message,
+        settled: BTreeMap<String, BTreeSet<u64>>,
+    ) -> Result<()> {
+        let (rules, _) = rules_now(hub).await?;
+        let repos: BTreeSet<_> = settled.keys().chain(&rules.triage.repos).collect();
+        for repo in repos {
+            let (before, revision) = Passes::read(hub, repo).await?;
+            let mut passes = before.clone();
+            // A pass reads every issue that was open when it began.
+            if passes.pass.is_none() {
+                passes
+                    .opened
+                    .extend(settled.get(repo).into_iter().flatten());
+            }
+            self.settle_passes(hub, &rules, (before, passes), revision, m)
+                .await?;
+        }
+        // Last, so that a redelivery finds what is not counted yet.
+        if !settled.is_empty() {
+            early(hub, |e| e.retain(|repo, _| !settled.contains_key(repo))).await?;
         }
         Ok(())
     }
@@ -315,6 +386,12 @@ impl Dispatch {
         if !opened {
             // Also while the rules do not name the repository.
             passes.opened.remove(&task.issue);
+            early(hub, |e| {
+                if let Some(kept) = e.get_mut(&task.repo) {
+                    kept.remove(&task.issue);
+                }
+            })
+            .await?;
         } else if rules.triage.repos.contains(&task.repo) {
             // The forge states an old issue the same way, when it is opened again
             // or first read. The last pass reads each one that was open when it
@@ -325,19 +402,41 @@ impl Dispatch {
                     // Of this repository alone: the event of the rules that first
                     // named another can still be on its way.
                     let own = [task.repo.clone()];
+                    let known = counting(hub, Vec::<String>::new(), written).await?;
+                    if !known.contains_key(&task.repo) {
+                        // Before the time itself, so that a restart between the two
+                        // does not take it for final.
+                        early(hub, |e| {
+                            e.entry(task.repo.clone()).or_default();
+                        })
+                        .await?;
+                    }
                     let mut since = counting(hub, own, written).await?;
                     since.remove(&task.repo)
                 }
                 (None, None) => None,
             };
-            if !made_before(m, bound.as_ref())
+            let made = m.body["at"].as_str();
+            let old = made_before(made, bound.as_ref());
+            if (!old || passes.pass.is_none())
                 && Box::pin(Row::newest(hub, &task))
                     .await?
                     .review
                     .issue_state
                     .unknown()
             {
-                passes.opened.insert(task.issue);
+                if !old {
+                    passes.opened.insert(task.issue);
+                } else if let Some(made) = made {
+                    // Its row knows it from here on, so nothing else would count it
+                    // once the time moves back.
+                    early(hub, |e| {
+                        if let Some(kept) = e.get_mut(&task.repo) {
+                            kept.insert(task.issue, made.to_owned());
+                        }
+                    })
+                    .await?;
+                }
             }
         }
         self.settle_passes(hub, &rules, (before, passes), revision, m)
