@@ -3,9 +3,11 @@
 repo = "hgl-ai"
 unit = "kit"
 
+# Not in the root of the pack: a test of it expects no `contracts/` where it runs.
 [[step]]
 name = "unit"
-run = "tests/hgl_ai_kit"
+cwd = "tests"
+run = "./hgl_ai_kit"
 parser = "cargo"
 needs = ["tool:nats-server"]
 time = "20m"

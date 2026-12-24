@@ -13,6 +13,7 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
 };
+mod area;
 
 // Resolve in the Git tree. No checkout symlink is ever followed, even
 // if a step replaced the working copy of the link or its target.
@@ -194,23 +195,41 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         }
     }
     let unit = job.recipe.unit.as_deref().context("no unit")?;
-    let of = |path: &str| crate::unit::path(unit, path);
+    // The kit and the contracts have files of the whole repository, by their paths there.
+    let is_area = crate::unit::is_area(unit);
+    let root_unit = if is_area {
+        crate::unit::REPOSITORY
+    } else {
+        unit
+    };
+    let of = |path: &str| crate::unit::path(root_unit, path);
+    let wanted = if is_area {
+        area::DATA.map(of).to_vec()
+    } else {
+        [
+            "tests.toml",
+            "tests",
+            "scripts",
+            "rehearsal.toml",
+            "rehearsal",
+        ]
+        .map(of)
+        .to_vec()
+    };
     // Keep helper and fixture subdirectories intact. Git enumerates
     // tracked paths, the executor opens each one with its no-follow walk.
-    let list = lane.git(
-        &job.ws.src,
-        &[
-            "ls-tree",
-            "-r",
-            "HEAD",
-            "--",
-            &of("tests.toml"),
-            &of("tests"),
-            &of("scripts"),
-            &of("rehearsal.toml"),
-            &of("rehearsal"),
-        ],
-    )?;
+    let mut args = vec!["ls-tree", "-r", "HEAD", "--"];
+    args.extend(wanted.iter().map(String::as_str));
+    let list = lane.git(&job.ws.src, &args)?;
+    if is_area {
+        let plan = job.reviewed.as_ref().context("no reviewed plan")?;
+        let on = (lane.exec.platform(), lane.arch.as_str());
+        area::check_suites(&plan.tests, on, &names)?;
+        area::check_data(&list)?;
+        // Main's, whatever the candidate has.
+        fs::write(tmp.path().join("pack/tests.toml"), &plan.tests)?;
+        names.insert("artifacts/pack/tests.toml".into());
+    }
     let mut inventory = BTreeMap::<String, Vec<String>>::new();
     let mut links = BTreeMap::new();
     for entry in list.lines() {
@@ -224,7 +243,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         let (base, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let patterns = inventory.entry(base.into()).or_default();
         if info.starts_with("120000 blob ") {
-            links.insert(rel, tracked_target(lane, &job.ws.src, unit, rel)?);
+            links.insert(rel, tracked_target(lane, &job.ws.src, root_unit, rel)?);
         } else {
             ensure!(info.starts_with("100"), "unsupported tracked test entry");
             patterns.push(name.into());
@@ -290,7 +309,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             let staging = tempfile::tempdir_in(&root)?;
             let got = lane.exec.collect(
                 &job.ws,
-                &crate::unit::dir(unit),
+                &crate::unit::dir(root_unit),
                 std::slice::from_ref(source),
                 &[],
                 ArtifactTarget {

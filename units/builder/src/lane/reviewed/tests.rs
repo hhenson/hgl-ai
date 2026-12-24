@@ -113,7 +113,7 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
         };
     }
     let suite = [
-        "tests/hgl_ai_kit",
+        "./hgl_ai_kit",
         "tests/contracts",
         "tests/harness",
         "tests/sample_unit",
@@ -133,7 +133,9 @@ fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
             assert!(file.left_out.is_empty() && file.release.is_none());
             for step in &file.steps {
                 assert!(step.on.is_none() && step.paths.is_none() && step.arch.is_none());
-                assert!(step.platforms.is_none() && step.cwd == ".", "{}", step.name);
+                assert!(step.platforms.is_none(), "{}", step.name);
+                let cwd = if step.name == "unit" { "tests" } else { "." };
+                assert_eq!(step.cwd, cwd, "{}", step.name);
             }
         }
         let run = |step: &Step| match &step.run {
