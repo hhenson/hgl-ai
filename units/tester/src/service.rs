@@ -950,6 +950,9 @@ impl Worker {
         );
         crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
+        if let Some(why) = replaced::why(h.as_ref(), r).await? {
+            bail!(why);
+        }
         // Before admission, so that no reused verdict answers for a bad plan.
         plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
@@ -1390,8 +1393,10 @@ impl Worker {
                 if crate::asker::of(&r).map_err(refusal)?.is_some() {
                     self.check_asked(h, &r).await?;
                 }
+                // `unskip` gives the event once, so a lost answer is no refusal.
+                retry_unreachable(h, &id, || replaced::note(h, &r)).await?;
                 self.submit(h, r.clone()).await?;
-                self.drop_replaced(h, &r).await?;
+                retry_unreachable(h, &id, || self.drop_replaced(h, &r)).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
                 self.plan_night(h, m).await?;

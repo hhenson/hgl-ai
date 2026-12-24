@@ -78,6 +78,17 @@ async fn a_queued_run_ends_without_a_verdict_once_a_newer_build_of_its_gate_pass
         assert_eq!(row(h.as_ref(), build).await["status"], "queued");
     }
 
+    // An older build that finishes after the newer one is not tested either.
+    let id = "20261219-090506-ab12cd";
+    let late = gate_build(&p, &built, id, "20261219T080000Z", pr).await;
+    deliver_build(&mut p, &mut service, &late).await;
+    let last = run_of(h.as_ref(), &late["body"]["id"]).await;
+    let mut last = h.doc_watch(&last).await.unwrap();
+    let last = until(&mut last, |r| r["published"] == true).await;
+    assert_eq!(last["status"], "not-run", "{last}");
+    assert_eq!(last["reason"], why);
+    assert_eq!(row(h.as_ref(), &newer).await["status"], "queued");
+
     for _ in 0..3 {
         gate.open();
     }
@@ -88,8 +99,10 @@ async fn a_queued_run_ends_without_a_verdict_once_a_newer_build_of_its_gate_pass
     }
     let verdicts = events(&p, "evt.tester.verdict");
     assert_eq!(verdicts.len(), 3);
-    assert!(verdicts.iter().all(|m| m.body["id"] != dropped["id"]));
-    assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
+    for run in [&dropped, &last] {
+        assert!(verdicts.iter().all(|m| m.body["id"] != run["id"]));
+    }
+    assert_eq!(events(&p, "evt.tester.not_run").len(), 2);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();
