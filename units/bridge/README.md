@@ -457,9 +457,12 @@ The bridge guesses no head.
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
 write nothing, and it owes nothing. One that says it acted all the same, by
-its messages alone too, is a crash, and none of its messages goes. Its relay
-sends nothing before the preparation is saved. A result of a model that the
-turn prepared not to run is a crash that proves no binding. A turn whose
+its messages alone too, is a crash, and none of its messages goes. Its layers
+are not taken, and its handoff only beside the recovery of the debt that it
+took up, at that recovery's head. A command sends nothing before its
+preparation is saved and confirmed; one that is only saved is evidence for the
+recovery. A result of a model that the turn prepared not to run is a crash that
+proves no binding. A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
@@ -480,10 +483,10 @@ later refusal never moves it, and only a push of that head pays it. A result
 that names another head changes nothing. A push
 also pays the committed debts before it, each at its own head: those of its
 host, and those that a pushed writer's start stands on, whatever host owes
-them. The first writer of a carried task states its `carried` and `wrote`,
-also where a later bind did not repeat them. An ended or closing task's debt is
-tried again each hour, and the
-clearing waits for it. A closing note waits while its host owes work. A
+them. It pays no debt decided after the one it names. The first writer of a
+carried task states its `carried` and `wrote`, also where a later bind repeated
+neither, or one of the two. An ended or closing task's debt is tried again each
+hour, and the clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
 30 s on a free tree, with the note it kept, and the task ends with the one
 that ran. A close whose notes did not all go, whose result shows no action,

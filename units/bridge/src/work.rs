@@ -1182,14 +1182,19 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
 /// refusal never moves it, and work past it is its successor's (review 12329
 /// item 9). A push of another head is no proof of it. Where nothing was
 /// committed, the debt is of the head it started at. A result that names
-/// another head than the fixed one is of other work, and changes nothing.
+/// another head than the fixed one is of other work, and changes nothing. A
+/// debt decided after the named one is not paid, whatever its head: what its
+/// turn left was not in the tree that this round end pushed.
 pub(super) fn pay(turns: &mut [Value], life: u64, host: &Value, paid: &Value) -> Result<()> {
-    let Some(named) = turns
-        .iter_mut()
-        .find(|t| t["id"] == paid["turn"] && t["owed"].is_object())
+    let Some(last) = turns
+        .iter()
+        .position(|t| t["id"] == paid["turn"] && t["owed"].is_object())
     else {
         return Ok(());
     };
+    // The ends stand in the order in which they were decided.
+    let turns = &mut turns[..=last];
+    let named = &mut turns[last];
     if named["owed"].get("done").is_some() {
         return Ok(());
     }
@@ -1823,11 +1828,34 @@ mod tests {
 
         let pushed = json!({"turn":"b","pushed":true,"head":H3,"commits":[]});
         pay(&mut turns, 0, &one, &pushed).unwrap();
-        let heads: Vec<_> = turns
-            .iter()
-            .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
-            .collect();
-        assert_eq!(heads, [json!(H1), json!(H3), json!(H2)]);
+        let heads = |turns: &[Value]| -> Vec<Value> {
+            let head = |t: &Value| t["owed"]["done"]["body"]["end_head"].clone();
+            turns.iter().map(head).collect()
+        };
+        // The debt decided after the named one waits for its own push.
+        assert_eq!(heads(&turns), [json!(H1), json!(H3), Value::Null]);
+        let last = json!({"turn":"c","pushed":true,"head":H2,"commits":[]});
+        pay(&mut turns, 0, &one, &last).unwrap();
+        assert_eq!(heads(&turns), [json!(H1), json!(H3), json!(H2)]);
+    }
+
+    /// A later debt can be at the named head itself, with paths that the
+    /// forge refused left in its tree, on this host or another.
+    #[test]
+    fn a_push_pays_no_later_debt_though_its_head_is_the_same() {
+        let mut turns = vec![
+            debt("a", Some(H1)),
+            debt("b", Some(H1)),
+            debt("other-host", Some(H1)),
+            debt("probe", None),
+        ];
+        turns[2]["owed"]["host"] = json!("two");
+        turns[3]["body"]["can_write"] = json!(false);
+        let later = turns[1..].to_vec();
+        let pushed = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
+        pay(&mut turns, 0, &json!("one"), &pushed).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
+        assert_eq!(turns[1..], later);
     }
 
     /// The stated end is immutable. Where only it names the committed head,
@@ -1848,8 +1876,15 @@ mod tests {
             pay(&mut turns, 0, &one, &wrong).unwrap();
             assert_eq!(turns, before, "{wrong}");
         }
-        let pushed = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
-        pay(&mut turns, 0, &one, &pushed).unwrap();
+        // A push of the first leaves the second owed.
+        let first = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
+        pay(&mut turns, 0, &one, &first).unwrap();
+        assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
+        assert_eq!(turns[1], before[1]);
+        // A push of the second pays the first too, each at its own head.
+        let mut turns = before;
+        let second = json!({"turn":"b","pushed":true,"head":H2,"committed":H2});
+        pay(&mut turns, 0, &one, &second).unwrap();
         for (turn, head) in turns.iter().zip([H1, H2]) {
             assert_eq!(turn["owed"]["done"]["body"]["end_head"], head);
         }

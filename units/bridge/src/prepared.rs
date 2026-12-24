@@ -3,6 +3,7 @@
 use super::*;
 use bindings::list;
 use note_send::Handler;
+use std::sync::atomic::Ordering;
 
 const CONTRACT: &str = "cmd.bridge.prepared.v1";
 
@@ -120,14 +121,17 @@ fn prior(value: &Value, owing: &Value, cp: &Value) -> bool {
 }
 
 /// What the task was carried from, for its first writer. A bind after the
-/// one that carried it need not say it again: the newest binding whose
-/// carried head is the start has it, void or not. Where none is, the newest
-/// that carries anything is stated, and the readers see that it differs.
+/// one that carried it need not say it again, nor say all of it: the newest
+/// binding whose carried head is the start and that names who wrote it has
+/// it, void or not. Without one, the newest at that head is stated, or else
+/// the newest that carries anything, and the readers see what is wrong.
 fn carry<'a>(value: &'a Value, start_head: &Value) -> Option<&'a Value> {
     let carries = |b: &&Value| b.get("carried").is_some() || b.get("wrote").is_some();
     let newest = || list(value, "bindings").iter().rev().filter(carries);
+    let here = |b: &&Value| b["carried"] == *start_head;
     newest()
-        .find(|b| b["carried"] == *start_head)
+        .find(|b| here(b) && !list(b, "wrote").is_empty())
+        .or_else(|| newest().find(here))
         .or_else(|| newest().next())
 }
 
@@ -215,6 +219,21 @@ fn saved(
         next["handoff"] = json!({"revision":revision,"turn":cp["handoff"]["role"]["turn"]});
     }
     Ok(next)
+}
+
+/// The handoff that stands of a turn that prepared nothing. `turn` is the
+/// command's own. It is taken only beside the recovery of the debt that the
+/// turn took up, and where it says what that recovery came to. No model ran,
+/// so the model's part stays as it was.
+pub(super) fn recovered(turn: &Value, result: &Value) -> Option<Value> {
+    let (end, role) = (result.get("owed_end")?, result["handoff"].get("role")?);
+    let agrees = if end["pushed"] == true {
+        role["owed"] != true && role["head"] == end["head"]
+    } else {
+        role["owed"] == true
+    };
+    let ours = turn["owed"].is_string() && end["turn"] == turn["owed"];
+    (ours && agrees).then(|| json!({ "role": role }))
 }
 
 fn refused(p: &Value, code: &str, reason: &str) -> Value {
@@ -318,6 +337,8 @@ impl Handler {
                 && force["host"] == bus.host()?,
             "the turn was taken over after its preparation was saved"
         );
+        // From here on the command may act, and what it sends goes out.
+        self.confirmed.store(true, Ordering::Release);
         let p = &turn["prepared"];
         Ok(
             json!({"accepted":{"turn_id":p["turn_id"],"binding":p["binding"],
@@ -350,15 +371,18 @@ impl Handler {
         })
     }
 
-    /// Whether the command says that it did what its turn did not prepare. The
-    /// recovery of a debt alone, its handoff too, prepares nothing.
+    /// Whether the command says more than its turn prepared. The recovery of
+    /// a debt alone, its handoff too, prepares nothing.
     pub async fn beyond(&self, result: &Value) -> Option<Beyond> {
         let ran = result.get("run").is_some();
         let acted = ran
             || result["round_end"].is_object()
             || result["place_removed"] == true
             || !list(result, "messages").is_empty();
-        if !seat::is_bound(&self.cfg.name) || !acted {
+        let states = ["handoff", "layers"]
+            .iter()
+            .any(|key| result.get(*key).is_some());
+        if !seat::is_bound(&self.cfg.name) || !(acted || states) {
             return None;
         }
         let mut doc = self.doc.lock().await;
@@ -371,7 +395,11 @@ impl Handler {
             return None;
         }
         if !self.prepared_turn(turn) {
-            return Some(Beyond::Unprepared);
+            return Some(if acted {
+                Beyond::Unprepared
+            } else {
+                Beyond::Stated
+            });
         }
         (ran && turn["prepared"]["session"] == "none").then_some(Beyond::Model)
     }
@@ -387,6 +415,8 @@ impl Handler {
 pub(super) enum Beyond {
     /// It acted, and prepared nothing.
     Unprepared,
+    /// It prepared nothing and did nothing, and states a handoff or layers.
+    Stated,
     /// It ran a model, and prepared to run none.
     Model,
 }
@@ -680,6 +710,113 @@ mod tests {
             assert!(reply["accepted"].is_object(), "{reply}");
             assert_eq!(turns(&p).len(), 1);
         }
+    }
+
+    /// A preparation that is saved and not confirmed lets nothing out. It
+    /// stays saved, for the recovery, and the repeat that confirms it opens
+    /// the way.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_between_the_save_and_its_confirmation() {
+        let (p, handler) = begun("impl", None).await;
+        let good = line(&says(true, Some(H1), "new"));
+        let done = json!({"kind":"evt.roles.done","body":{"text":"done"}});
+        let sent = || {
+            let stored = p.hub.stored().into_iter();
+            stored.filter(|s| s.subject == "evt.roles.done").count()
+        };
+        p.hub.cut("evt.bridge.turn", 0);
+        let reply = handler.prepared(&good).await;
+        assert!(reply["error"].is_string(), "{reply}");
+        let saved = doc(&handler).await["turn"].clone();
+        assert_eq!(saved["prepared"], good["prepared"]);
+        let refused = handler.send(&done).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the turn's preparation is not confirmed"
+        );
+        assert_eq!(sent(), 0);
+        assert_eq!(doc(&handler).await["turn"], saved);
+        let reply = handler.prepared(&good).await;
+        assert_eq!(reply["accepted"]["repeat"], true, "{reply}");
+        handler.send(&done).await.unwrap();
+        assert_eq!(sent(), 1);
+    }
+
+    /// The handoff of a turn that prepared nothing stands only beside the
+    /// recovery of the debt that it took up, and only where both agree.
+    #[test]
+    fn an_unprepared_handoff_needs_the_recovery_of_its_own_debt() {
+        let turn = json!({"id":T2,"owed":"e1"});
+        let result = |pushed: bool| {
+            let mut handoff = checkpoint(H2, pushed)["handoff"].clone();
+            handoff["model"] = json!({"turn":T2,"done":"said"});
+            json!({"owed_end":{"turn":"e1","head":H2,"pushed":pushed},"handoff":handoff})
+        };
+        for pushed in [false, true] {
+            let kept = recovered(&turn, &result(pushed)).unwrap();
+            assert_eq!(kept, checkpoint(H2, pushed)["handoff"]);
+        }
+        let mut alone = result(true);
+        alone.as_object_mut().unwrap().remove("owed_end");
+        let mut foreign = result(true);
+        foreign["owed_end"]["turn"] = json!("e0");
+        let mut other = result(true);
+        other["handoff"]["role"]["head"] = json!(H1);
+        let mut unpaid = result(false);
+        unpaid["handoff"]["role"]["owed"] = json!(false);
+        for wrong in [alone, foreign, other, unpaid] {
+            assert!(recovered(&turn, &wrong).is_none(), "{wrong}");
+        }
+        assert!(recovered(&json!({"id":T2}), &result(true)).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_alone_needs_a_preparation() {
+        let (_p, handler) = begun("impl", None).await;
+        let handoff = checkpoint(H1, true)["handoff"].clone();
+        for (result, beyond) in [
+            (json!({}), None),
+            (json!({"owed_end":{}}), None),
+            (json!({"handoff":handoff}), Some(Beyond::Stated)),
+            (json!({"layers":[]}), Some(Beyond::Stated)),
+            (
+                json!({"handoff":handoff,"place_removed":true}),
+                Some(Beyond::Unprepared),
+            ),
+        ] {
+            assert_eq!(handler.beyond(&result).await, beyond, "{result}");
+        }
+        let good = line(&says(true, Some(H1), "new"));
+        assert!(handler.prepared(&good).await["accepted"].is_object());
+        assert_eq!(handler.beyond(&json!({"handoff":handoff})).await, None);
+    }
+
+    /// A bind that repeats half of what was carried does not hide the binding
+    /// that has all of it.
+    #[test]
+    fn the_first_writer_states_the_whole_of_what_was_carried() {
+        let whole =
+            |n: u64, head: &str, wrote: &str| json!({"number":n,"carried":head,"wrote":[wrote]});
+        let half = |n: u64, head: &str| json!({"number":n,"carried":head});
+        let empty = json!({"number":2,"carried":H1,"wrote":[]});
+        for (bindings, stated) in [
+            (json!([whole(1, H1, "kimi"), half(2, H1)]), 1),
+            (json!([whole(1, H1, "kimi"), empty]), 1),
+            (
+                json!([whole(1, H1, "kimi"), {"number":2,"wrote":["gpt"]}]),
+                1,
+            ),
+            (json!([whole(1, H1, "kimi"), whole(2, H1, "gpt")]), 2),
+            (json!([whole(1, H1, "kimi"), whole(2, H2, "gpt")]), 1),
+            // None has all of it at this head: the readers are to see that.
+            (json!([whole(1, H2, "kimi"), half(2, H1)]), 2),
+            (json!([half(1, H2), whole(2, H2, "gpt")]), 2),
+        ] {
+            let value = json!({ "bindings": bindings });
+            let found = carry(&value, &json!(H1)).unwrap();
+            assert_eq!(found["number"], stated, "{value}");
+        }
+        assert!(carry(&json!({"bindings":[{"number":1}]}), &json!(H1)).is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -60,23 +60,35 @@ pub(super) async fn turn(
     let (result, ()) = tokio::join!(run, endpoint.serve(stopped, &handler));
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
-    if let Some(beyond) = handler.beyond(&result).await {
+    let beyond = handler.beyond(&result).await;
+    if beyond.is_some() && beyond != Some(prepared::Beyond::Model) {
+        // Of a turn that prepared nothing only the recovery of its debt stands.
+        let kept = out.result.as_object_mut().context("no result")?;
+        kept.remove("layers");
+        kept.remove("handoff");
+        if let Some(handoff) = prepared::recovered(&job.turn, &result) {
+            kept.insert("handoff".into(), handoff);
+        }
+    }
+    let why = match beyond {
+        Some(prepared::Beyond::Unprepared) => Some("the turn acted without preparing"),
+        Some(prepared::Beyond::Model) => Some("the turn ran a model that it had not prepared"),
+        Some(prepared::Beyond::Stated) | None => None,
+    };
+    if let Some(why) = why {
         // Nothing that it says of its own work is taken, nor sent.
         let mut failed = TurnOut::failed("crashed");
-        let why = match beyond {
-            prepared::Beyond::Unprepared => {
-                failed.result = json!({});
-                if let Some(paid) = result.get("owed_end") {
-                    failed.result["owed_end"] = paid.clone();
+        if beyond == Some(prepared::Beyond::Unprepared) {
+            failed.result = json!({});
+            for key in ["owed_end", "handoff"] {
+                if let Some(kept) = out.result.get(key) {
+                    failed.result[key] = kept.clone();
                 }
-                "the turn acted without preparing"
             }
+        } else {
             // It gives no result: what the model left in the tree is unknown.
-            prepared::Beyond::Model => {
-                failed.model_ran = true;
-                "the turn ran a model that it had not prepared"
-            }
-        };
+            failed.model_ran = true;
+        }
         failed.diagnostics.insert("error".into(), json!(why));
         return Ok(failed);
     }
