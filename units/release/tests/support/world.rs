@@ -85,6 +85,7 @@ impl World {
         let landing = Landing {
             commit: commit.clone(),
             tree: format!("{:040x}", 0xa000_0000 + state.count),
+            second: None,
             subject: subject.into(),
         };
         let line = &mut state.repos.entry(repo.into()).or_default().line;
@@ -99,6 +100,13 @@ impl World {
             pins,
         });
         commit
+    }
+
+    /// The last landing is a merge of `head`.
+    pub fn merged(&self, repo: &str, head: &str) {
+        let mut state = self.lock();
+        let line = &mut state.repos.get_mut(repo).unwrap().line;
+        line.last_mut().unwrap().landing.second = Some(head.into());
     }
 
     /// Give the last landing a submodule.
@@ -345,6 +353,8 @@ pub struct Board {
     pub open: BTreeMap<u64, (String, Vec<String>)>,
     /// Each as the contract has it, by commit.
     pub statuses: BTreeMap<String, Vec<Value>>,
+    /// The statuses cannot be read, while this holds.
+    pub no_statuses: bool,
     /// The labels that the repository does not have.
     pub no_label: Vec<String>,
 }
@@ -355,6 +365,9 @@ impl Adaptor {
     fn read(&self, body: &Value) -> Reply {
         let board = self.2.lock().unwrap();
         let mut value = json!({ "repo": body["repo"], "as_of": "20261224T060000Z" });
+        if body["op"] == "commit_statuses" && board.no_statuses {
+            return Reply::refused("the forge did not answer");
+        }
         if body["op"] == "commit_statuses" {
             let commit = body["commit"].as_str().unwrap();
             value["commit"] = json!(commit);

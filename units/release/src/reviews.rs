@@ -15,6 +15,8 @@ use hgl_ai_kit::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::{run::Change, sources::Landing};
+
 const PREFIX: &str = "doc.release.landing.";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -28,6 +30,8 @@ struct Row {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 struct Landed {
+    /// Its place among the events.
+    seq: u64,
     /// The merge, which is the landing on `main`.
     commit: String,
     head: String,
@@ -47,13 +51,37 @@ struct Receipt {
     at: String,
 }
 
+/// The review of a landing: the one that it landed on, or else the newest receipt for the
+/// head that landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Review {
+    Clean,
+    /// It found something in this head, and stands at this place among the events.
+    Findings(String, u64),
+    /// There is none for this head.
+    Missing(String),
+    /// No receipt can name what landed.
+    Never,
+}
+
 impl Row {
-    /// Whether the landing `commit` has its review: the one that it landed on, or else the
-    /// newest receipt for its head, if that is clean.
-    fn reviewed(&self, commit: &str) -> bool {
-        let landed = self.landed.as_ref().filter(|l| l.commit == commit);
-        let clean = |head: &str| self.receipts.get(head).is_some_and(|r| r.clean);
-        landed.is_some_and(|l| l.reviewed || clean(&l.head))
+    fn review(&self, landing: &Landing) -> Review {
+        let landed = self.landed.as_ref();
+        let landed = landed.filter(|l| l.commit == landing.commit);
+        if landed.is_some_and(|l| l.reviewed) {
+            return Review::Clean;
+        }
+        // Without the lander's word, as of a landing from before the unit kept these rows,
+        // the merge itself has the head.
+        let head = landed.map(|l| &l.head).or(landing.second.as_ref());
+        let Some(head) = head else {
+            return Review::Never;
+        };
+        match self.receipts.get(head) {
+            None => Review::Missing(head.clone()),
+            Some(receipt) if receipt.clean => Review::Clean,
+            Some(receipt) => Review::Findings(head.clone(), receipt.seq),
+        }
     }
 }
 
@@ -105,6 +133,7 @@ pub async fn landed(hub: &dyn Hub, msg: &Message) -> Result<()> {
     let unmet = body["override"]["unmet"].as_array();
     let commit = body["merge"]["merge_commit"].as_str().unwrap_or_default();
     let landed = Landed {
+        seq: msg.place.seq,
         commit: commit.to_owned(),
         head: head.clone(),
         issue: about.issue,
@@ -153,12 +182,40 @@ pub async fn receipt(hub: &dyn Hub, msg: &Message) -> Result<()> {
     .await
 }
 
-/// Whether the landing `commit` of the pull request is reviewed. One without a pull request
-/// cannot be.
-pub async fn reviewed(hub: &dyn Hub, repo: &str, pr: Option<u64>, commit: &str) -> Result<bool> {
-    let Some(pr) = pr else { return Ok(false) };
+/// The review of a landing of the pull request. One without a pull request can have none.
+pub async fn review(
+    hub: &dyn Hub,
+    repo: &str,
+    pr: Option<u64>,
+    landing: &Landing,
+) -> Result<Review> {
+    let Some(pr) = pr else {
+        return Ok(Review::Never);
+    };
     let row = read(hub, &key(repo, pr)?).await?;
-    Ok(row.is_some_and(|(row, _)| row.reviewed(commit)))
+    Ok(row.map(|(row, _)| row).unwrap_or_default().review(landing))
+}
+
+/// Whether one of the landings mended what a review found: by the lander's word it closed
+/// the issue of that review, after the receipt at the place `found`.
+pub async fn mended(
+    hub: &dyn Hub,
+    repo: &str,
+    changes: &[Change],
+    issue: u64,
+    found: u64,
+) -> Result<bool> {
+    for change in changes {
+        let Some(pr) = change.pr else { continue };
+        let row = read(hub, &key(repo, pr)?).await?;
+        let landed = row.and_then(|(row, _)| row.landed);
+        if landed
+            .is_some_and(|l| l.commit == change.commit && l.issue == Some(issue) && l.seq > found)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the landing `commit` closed the issue.

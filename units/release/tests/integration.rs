@@ -265,6 +265,29 @@ async fn the_forge_is_read_by_git_and_by_its_api() {
         "{error}"
     );
     assert_eq!(forge.line("hgraph", &third).await.unwrap().len(), 3);
+
+    // A merge names the head that landed, which is its second parent. Another landing has none.
+    let tree = repo.git(&["rev-parse", "main^{tree}"]);
+    let head = repo.git(&["commit-tree", &tree, "-p", &first, "-m", "Side"]);
+    let subject = "Merge pull request #9";
+    let merge = [
+        "commit-tree",
+        &tree,
+        "-p",
+        &third,
+        "-p",
+        &head,
+        "-m",
+        subject,
+    ];
+    let merge = repo.git(&merge);
+    repo.git(&["update-ref", "refs/heads/main", &merge]);
+    web.publish(&repo);
+    let seen = forge.look("hgraph").await.unwrap();
+    let line = forge.line("hgraph", &seen.main).await.unwrap();
+    let seconds: Vec<_> = line.iter().map(|l| l.second.as_deref()).collect();
+    assert_eq!(seconds, [None, None, None, Some(&*head)]);
+    assert_eq!((&line[3].commit, &*line[3].subject), (&merge, subject));
     let config = fs::read_to_string(copy.join("config")).unwrap();
     assert!(
         !config.contains(TOKEN) && !config.contains("127.0.0.1"),
