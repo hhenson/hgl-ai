@@ -1132,7 +1132,8 @@ impl Proof<'_> {
         let mut trees = vec![(Map::<String, String>::new(), Map::<String, String>::new())];
         for platform in platforms {
             let last = plan.latest_attempt(unit, version, platform, None);
-            let complete = last.filter(|(_, a)| a.passed).map(|(id, _)| id);
+            let complete = last.filter(|(id, a)| a.passed && !refused.contains_key(*id));
+            let complete = complete.map(|(id, _)| id);
             let mut ids: Vec<_> = marked
                 .iter()
                 .map(|id| (&plan.builds[id], id))
@@ -1143,7 +1144,7 @@ impl Proof<'_> {
             let ids = ids.into_iter().rev().map(|(_, id)| id);
             let ids: Vec<_> = complete.into_iter().chain(ids).collect();
             // Builder has the way of this platform, or makes its complete build again.
-            if ids.is_empty() || complete.is_some_and(|id| refused.contains_key(id)) {
+            if ids.is_empty() {
                 together = false;
                 continue;
             }

@@ -597,14 +597,11 @@ impl Deployer<'_, '_> {
         if self.record.state != State::Broken && self.record.cancelling.as_deref() == Some(id) {
             return self.cancelled().await;
         }
-        // This host has had a later order since, and never began this one: the set was
-        // restored. The next round of the service drops it, see `Host::past`.
-        let newest = self.store.host.newest().max(self.record.newest());
         if self.record.at_rest()
-            && crate::prune::sequence(id).is_some_and(|n| n < newest)
             && (self.ended || !self.record.journal.taken(id))
+            && self.superseded().await?
         {
-            tracing::warn!(named = id, newest, "an order from before a later one");
+            tracing::warn!(named = id, "an order from before a later one");
             return Ok(());
         }
         if let Err(why) = f.signed.verify(&op.host, keys) {
@@ -761,6 +758,32 @@ impl Deployer<'_, '_> {
         }
         let _ = self.local.install().await;
         self.reconcile(true).await
+    }
+
+    /// A later order was taken since, and this unit never began this one: the set was
+    /// restored. The next round of the service drops it.
+    async fn superseded(&self) -> Result<bool> {
+        let id = self.flight.id();
+        let sequence = crate::prune::sequence(id);
+        let own = self.store.host.newest().max(self.record.newest());
+        if sequence.is_some_and(|n| n < own) {
+            return Ok(true);
+        }
+        // An ended one is only given up here, whatever the other hosts have had.
+        if self.ended {
+            return Ok(false);
+        }
+        if self.plan.old_flight.as_deref() == Some(id) {
+            return Ok(true);
+        }
+        // An order from elsewhere has the place of the set's newest one. An older service
+        // leaves none.
+        let place = sequence.unwrap_or(self.plan.orders);
+        // The service rolls nothing while a report is unreadable, so that one is left out.
+        let hosts = self.proof.hosts().await?;
+        let others = hosts.values().filter_map(|h| h.as_ref().ok());
+        let newest = others.map(crate::Host::newest).max().unwrap_or_default();
+        Ok(place != 0 && place < newest.max(own))
     }
 
     /// The agent has done nothing for this order, and has nothing else under way.

@@ -292,6 +292,48 @@ async fn a_gone_host_loses_its_flight_and_the_others_roll() {
     }
 }
 
+/// The order of an override ended while its host was gone, and another host had a later one.
+/// Then the set is restored, and the host returns before the service has a round.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_returns_to_a_restored_set_does_not_begin_its_ended_order() {
+    let (mut f, mut running) = memory().await;
+    f.seed_builder().await;
+    let host = f.report().await;
+    f.hub("deploy").doc_create(OTHER, host).await.unwrap();
+    f.pin(&["builder"]).await;
+    f.tick().await;
+    override_builder(&f, MAIN).await.unwrap();
+    let first = f.tick().await;
+    let flight = first.flight.as_ref().unwrap();
+    assert_eq!(flight.op().host, "demo");
+    let (id, request) = (flight.id(), flight.request.clone().unwrap());
+    demo_goes(&f).await;
+    asked(&f, &mut running, "e1", id).await;
+    assert_eq!(f.tick().await.ended["demo"].id(), id);
+    outcome(&f, &mut running, "e1", id).await;
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    f.opts.host = "other".into();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    f.opts.host = "demo".into();
+    f.pin(&["builder"]).await;
+
+    let h = f.hub("deploy");
+    let (_, rev) = Plan::load(h).await.unwrap();
+    first.save(h, rev).await.unwrap();
+    let local = Fake::new(false);
+    f.apply(&first, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    let r = unit(&f).await;
+    assert_eq!((&r["state"], &r["build"]), (&json!("idle"), &json!(BASE)));
+    assert!(r["completed"].is_null());
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.is_empty());
+    assert_eq!(p.closed[0].id, request);
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_host_that_returns_broken_gets_no_order_until_it_is_repaired() {
     let key = Credential::generate("signer").unwrap();

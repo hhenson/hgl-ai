@@ -663,6 +663,26 @@ async fn deploy_status_names_a_marked_package_where_the_complete_ones_do_not_go_
     let p = f.tick().await;
     let named = format!("--build {PACKAGE} --build {MARKED}");
     assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+
+    // Also while the complete one is asked for again, and once builder has accepted that.
+    replace(
+        f.hub("builder"),
+        &format!("doc.builder.build.{MAC_PACKAGE}"),
+    )
+    .await;
+    let p = f.tick().await;
+    assert!(p.retries.contains_key(MAC_PACKAGE), "{:?}", p.retries);
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
+    let (p, asked) = tokio::join!(
+        f.tick(),
+        f.answer(
+            "builder",
+            "req.builder.again",
+            json!({"id":"20261218-191001-abcdef"})
+        )
+    );
+    assert_eq!(asked.body["id"], MAC_PACKAGE);
+    assert!(p.ways["release"].contains(&named), "{:?}", p.ways);
     override_release(&f, &[PACKAGE, MARKED]).await.unwrap();
     running.stop().await.unwrap();
 }
