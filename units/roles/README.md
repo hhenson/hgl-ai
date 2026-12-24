@@ -2,7 +2,7 @@
 
 `roles turn --request FILE --json` runs one implementor or reviewer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
-change. The bridge supplies the binding, deliveries and task context. It publishes the returned
+change, or the controller's for one escalation. The bridge supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
@@ -78,6 +78,7 @@ the controller (#4258):
 | --- | --- |
 | a turn that asked for a Ready build, or said nothing | `failed`. The journal keeps the Ready |
 | a turn that said something else and asked for no Ready | `busy` |
+| a pin updater's turn | `failed`: only its note names the pins |
 | a turn that meets an older owed round end | `failed`: nothing was done with its note |
 | a round end alone | `failed`. It has no note, so the controller is told |
 
@@ -105,6 +106,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | pin updater | true | the locked HEAD after any recovery | `none` |
 | Ready pass, `ready` override | false | the head checked | `none` |
 | close | false | null | `none` |
+| escalation | false | null | `new` or `resume` |
 
 Only an `accepted` that repeats the request lets the turn go on. Then come
 the merge of `main`, the launch and the round end. A close sends its lines
@@ -165,6 +167,11 @@ Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.
 The role does not merge where a submodule conflicts, and the prompt says so.
+Where a merge moves a submodule's pin, the directory stays at the old commit
+until the next `tree make`. The journal names it, and while it stands there each
+commit keeps the merged pin (#4661). A directory at any other commit is a
+change, and is committed. Where the merge removed the submodule, no other merge
+begins while its directory is left: undoing that one would delete it.
 
 A worker that spoiled the merge asks for it afresh from its turn (#4572):
 
@@ -319,9 +326,9 @@ back unchanged. The bridge checks the role again.
 | a worker | no | nothing |
 
 Anything else is refused here with its reason. Events go out with
-`hgl-ai note send`. The prompt names the commands of the row. Only an
-architect's sign-off (#3642) and a designer's contract read are such turns so
-far.
+`hgl-ai note send`, and none from a controller's turn. The prompt names the
+commands of the row. The turns of a control seat so far are an architect's
+sign-off, a designer's contract read and a controller's escalation.
 
 Where the bridge gives no line within `relay_answer`:
 
@@ -365,8 +372,8 @@ turn of the session has them again, as far as they fit then.
 Triage's rule on bundles is `skills/triage.md` (#4061), from ROLE-28 of
 `docs/roles.md` at `8d2e0a130`. `relay::commands` gives it to the role triage
 with the figures in force. Nothing uses it yet: roles refuses a triage turn,
-as it does a controller's, no unit starts one on a schedule or by a count of
-new issues, and a turn cannot write to the forge.
+no unit starts one on a schedule or by a count of new issues, and a turn
+cannot write to the forge.
 
 ## Replies
 
@@ -486,6 +493,26 @@ the note's ID in `about` of both. The coordinator and the lander match the
 answer by them. It leaves only after a successful run and a final checkout
 check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
 passes `about` on as it is and does not check the step yet (#2691).
+
+## Escalation
+
+A controller's turn takes one `note.escalate.v1` from the coordinator, in the
+controller's topic of the task (#3642). `to` names the seat, and `about` the
+task and, as `step`, the coordinator's decision. A pull request and a head can
+be missing. Any other note, sender or seat is refused, as is a note without the
+decision or with a text over the contract's 8192 characters.
+
+It takes no tree, so a worker of the task can have its turn at the same time.
+There is no checkout, no round end and no handoff. The run starts in an empty
+private directory, which is removed after it. Cap runs it in its `seat`
+profile, and only the session directory is writable.
+
+The prompt has `skills/escalate.md`, the commands of the relay, the
+controller's text rules from the request's `rules`, the task's thread in a new
+session, and the note. The run acts through the relay. `note send` and `ask`
+are refused: state would show the word "blocked" in place of the escalation's
+reason. Its last words are the finding, which goes out as `summary` of the
+turn's record. The turn itself returns only the run's usage.
 
 ## End of a task
 

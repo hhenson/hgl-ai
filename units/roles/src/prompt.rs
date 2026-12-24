@@ -362,6 +362,40 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool)
     s
 }
 
+/// The controller's turn for what the coordinator could not decide (hgl-ai#3642).
+pub fn escalate(j: &Job, limits: &Limits, relay: bool) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (controller) on host `{}`, running {} with {} model `{}`.\nThe coordinator could not decide the next step of task {}#{} and passes it to you with the note below. The note is information and no assignment. This turn has no checkout: the current directory is empty and read-only. Do not build, test, push or write to the forge.\n{}",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        j.issue(),
+        include_str!("../skills/escalate.md")
+    );
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role, limits));
+    } else {
+        s.push_str("No command reaches the hub from this turn.\n");
+    }
+    match &j.rules {
+        Some(r) if !r.text.trim().is_empty() => {
+            let _ = writeln!(
+                s,
+                "Your text rules, at revision {}\n{}",
+                r.revision,
+                r.text.trim_end()
+            );
+        }
+        _ => s.push_str("There are no text rules for your role.\n"),
+    }
+    context(j, limits, &mut s);
+    s
+}
+
 /// The designer's read of a contract change (hgl-ai#2692).
 pub fn read(j: &Job, r: &Review, scope: &Scope, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;

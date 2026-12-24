@@ -86,12 +86,21 @@ async fn retries_of_a_stopped_fresh_run_keep_the_replaced_verdict_out_of_force()
     assert_eq!(results.len(), 3);
     assert_eq!(results[1].body["id"], passed);
     assert_eq!(results[2].body["reused"]["from"], passed);
-    // Only `fresh` itself is published as a replacement for now.
-    assert_eq!(results[1].body["replaces"], Value::Null);
+    // Each retry names the verdict out of force and the run that it retries.
+    assert_eq!(results[1].body["replaces"], first);
+    assert_eq!(results[1].body["retry_of"], stopped);
+    for plain in [&results[0], &results[2]] {
+        assert_eq!(plain.body.get("replaces"), None);
+        assert_eq!(plain.body.get("retry_of"), None);
+    }
     let stops = events(&p, "evt.tester.not_run");
     assert_eq!(stops.len(), 2);
+    assert_eq!(stops[0].body["id"], fresh);
     assert_eq!(stops[0].body["replaces"], first);
-    assert_eq!(stops[1].body["replaces"], Value::Null);
+    assert_eq!(stops[0].body.get("retry_of"), None);
+    assert_eq!(stops[1].body["id"], stopped);
+    assert_eq!(stops[1].body["replaces"], first);
+    assert_eq!(stops[1].body["retry_of"], fresh);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

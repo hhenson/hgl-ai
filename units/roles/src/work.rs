@@ -92,6 +92,10 @@ pub struct WorkRecord {
     /// The merge of `main` that the role began, until its commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merging: Option<Merging>,
+    /// The submodules whose pin a merge of the role moved, each with the commit at which it
+    /// left the directory (hgl-ai#4661). While one stands there, no step stages it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub behind: Behind,
     /// The `main` of the last merge that the role committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
@@ -130,6 +134,9 @@ pub struct WorkRecord {
 
 /// The SHA-256 of what each comment said, by the comment's ID.
 pub type Given = BTreeMap<String, String>;
+
+/// The commit at which each submodule's directory was left, by its path.
+pub type Behind = BTreeMap<String, String>;
 
 /// The Ready of a turn that could not commit. Only the same `order` again sends it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,6 +807,7 @@ impl Trees {
         clear_private_indexes(&git_dir);
         // A dead step's locks (marked) go first, whatever this step does next.
         reclaim_marked(&git_dir);
+        rec.behind = self.still_behind(&src, &rec.behind)?;
         let repair = until == Until::BeforeRepair;
         if repair
             && self.off_branch(&src, local)?.is_some()
@@ -910,6 +918,7 @@ impl Trees {
             rules,
             excluded,
             stamp.pins().then_some(pins),
+            &rec.behind,
         );
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(Journal { settles, ..j }),
@@ -959,7 +968,7 @@ impl Trees {
                 // index, merge state and work tree intact in both cases.
                 let _ = std::fs::remove_file(&staged);
                 if let Err(why) =
-                    self.move_branch(&src, &git_dir, local, j, &mut locks, false, until)?
+                    self.move_branch(&src, &git_dir, local, j, &mut locks, None, until)?
                 {
                     return Ok(Err(Refused::Blocked(why)));
                 }
@@ -982,7 +991,7 @@ impl Trees {
                 if until == Until::Journal {
                     return Err(TreeError::Invalid("stopped after the journal".into()));
                 }
-                let moved = self.move_branch(&src, &git_dir, local, j, &mut locks, false, until);
+                let moved = self.move_branch(&src, &git_dir, local, j, &mut locks, None, until);
                 match moved {
                     Ok(Ok(())) => {}
                     Ok(Err(why)) => {
@@ -1061,7 +1070,7 @@ impl Trees {
         let mut rec = read_work(dir)?;
         let out = self.push_committed(dir, file, head, &mut rec).await;
         let why = match &out {
-            Ok(Ok(_)) if self.changed(&self.checkout)?.is_empty() => None,
+            Ok(Ok(_)) if self.changed(&self.checkout, &rec.behind)?.is_empty() => None,
             // The next writer still has to hear what the round end refused.
             Ok(Ok(_)) => return out,
             Ok(Err(why)) => Some(why.to_string()),
@@ -1107,19 +1116,116 @@ impl Trees {
     }
 
     /// `git status --porcelain -z` of every file.
-    fn changed(&self, src: &Path) -> Result<Vec<u8>> {
-        self.git.run_bytes_env(
+    fn changed(&self, src: &Path, behind: &Behind) -> Result<Vec<u8>> {
+        let mut a = args(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ]);
+        a.extend(self.but_unedited(src, behind)?);
+        self.git.run_bytes_env(src, a, &[])
+    }
+
+    /// The commit that the submodule at `path` stands at; none without a checkout there.
+    fn stands_at(&self, src: &Path, path: &str) -> Result<Option<String>> {
+        let at = src.join(path);
+        match self.git.checkout_git_dir(&at)? {
+            Some(_) => self.rev(&at, "HEAD").map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Those of `behind` that nobody moved since. Another commit there is somebody's change.
+    fn still_behind(&self, src: &Path, behind: &Behind) -> Result<Behind> {
+        let mut still = Behind::new();
+        for (path, at) in behind {
+            if self.stands_at(src, path)?.as_ref() == Some(at) {
+                still.insert(path.clone(), at.clone());
+            }
+        }
+        Ok(still)
+    }
+
+    /// The submodules that the merge in the index moved or removed. Git leaves their
+    /// directories where they were, and `add --all` would take the old commits from there.
+    fn left_behind(&self, src: &Path) -> Result<Behind> {
+        let out = self.git.run_bytes_env(
             src,
             args(&[
-                "--no-optional-locks",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
+                "diff",
+                "--cached",
+                "--raw",
                 "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+                "HEAD",
+                "--",
             ]),
             &[],
-        )
+        )?;
+        // `:<old mode> <new mode> <old> <new> <status>`, then the path.
+        let fields: Vec<_> = crate::nul_paths(&out).collect();
+        let mut left = Behind::new();
+        for entry in fields.chunks(2) {
+            let [meta, path] = entry else { continue };
+            if !meta.starts_with(b":160000 ") {
+                continue;
+            }
+            let path = std::str::from_utf8(path)
+                .map_err(|_| TreeError::Invalid("a submodule's path is not UTF-8".into()))?;
+            if let Some(at) = self.stands_at(src, path)? {
+                left.insert(path.to_owned(), at);
+            }
+        }
+        Ok(left)
+    }
+
+    /// Those of `behind` that the index still has. Of any other only an untracked directory is
+    /// left, which undoing a merge would delete.
+    fn still_pinned(&self, src: &Path, behind: &Behind) -> Result<Behind> {
+        let mut pinned = Behind::new();
+        for (path, at) in behind {
+            let list = args(&["--literal-pathspecs", "ls-files", "-z", "--", path]);
+            if !self.git.run_bytes_env(src, list, &[])?.is_empty() {
+                pinned.insert(path.clone(), at.clone());
+            }
+        }
+        Ok(pinned)
+    }
+
+    /// What `git status` needs to pass over the submodules of `behind`. One with edits in it,
+    /// or with another pin staged than the head has, is still told.
+    pub(crate) fn but_unedited(&self, src: &Path, behind: &Behind) -> Result<Vec<String>> {
+        let mut unedited = vec![];
+        for path in self.still_behind(src, behind)?.into_keys() {
+            let status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+            let edits = self.git.run_bytes_env(&src.join(&path), status, &[])?;
+            let staged = args(&[
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                "--ignore-submodules=none",
+                "HEAD",
+                "--",
+                &path,
+            ]);
+            if edits.is_empty() && self.git.output(src, staged)?.ok {
+                unedited.push(path);
+            }
+        }
+        Ok(all_but(unedited.iter()))
+    }
+
+    /// Stage every change in the private index of `env`. A submodule of `behind` keeps what
+    /// the index has.
+    fn stage_all(&self, src: &Path, env: &[(&str, &OsStr)], behind: &Behind) -> Result<()> {
+        let mut a = args(&["add", "--all"]);
+        a.extend(all_but(behind.keys()));
+        self.git.run_env(src, a, env).map(drop)
     }
 
     /// Why `head` cannot carry the record: it lacks the commit on origin or the one owed.
@@ -1138,10 +1244,10 @@ impl Trees {
 
     /// Move the task branch from `j`'s parent to `j`, with both locks held: refused
     /// (`Ok(Err)`, nothing changed) with unmerged entries, a merge state other than exactly
-    /// `j`'s, the branch no longer at `j`'s parent, or (`replay`, a recovery) a tree that no
-    /// longer holds every path `j` changed. `HEAD.lock` is let go for the compare-and-set
-    /// and taken again; HEAD no longer on the task branch then, or its lock busy, fails the
-    /// step with the journal kept.
+    /// `j`'s, the branch no longer at `j`'s parent, or (`replay`, a recovery,
+    /// with the submodules that are behind) a tree that no longer holds every path `j`
+    /// changed. `HEAD.lock` is let go for the compare-and-set and taken again; HEAD no
+    /// longer on the task branch then, or its lock busy, fails the step with the journal kept.
     #[allow(clippy::too_many_arguments)]
     fn move_branch(
         &self,
@@ -1150,7 +1256,7 @@ impl Trees {
         local: &str,
         j: &Journal,
         locks: &mut CheckoutLocks,
-        replay: bool,
+        replay: Option<&Behind>,
         until: Until,
     ) -> Result<std::result::Result<(), String>> {
         if until != Until::BeforeRepair && !j.settles && self.has_unmerged(src)? {
@@ -1167,7 +1273,10 @@ impl Trees {
                 j.parent
             )));
         }
-        if replay && !j.pins && !self.tree_holds(src, git_dir, j)? {
+        if let Some(behind) = replay
+            && !j.pins
+            && !self.tree_holds(src, git_dir, j, behind)?
+        {
             return Ok(Err("the tree no longer holds the commit's changes".into()));
         }
         // A replay staged without `HEAD.lock`: HEAD is verified now, under it.
@@ -1302,7 +1411,15 @@ impl Trees {
         let on_branch = head == j.commit
             || (head == j.parent
                 && self
-                    .move_branch(src, git_dir, local, j, locks, true, Until::Push)?
+                    .move_branch(
+                        src,
+                        git_dir,
+                        local,
+                        j,
+                        locks,
+                        Some(&rec.behind),
+                        Until::Push,
+                    )?
                     .is_ok());
         if on_branch {
             self.finish_moved(src, git_dir, j, None, locks, Until::Push)?;
@@ -1319,7 +1436,7 @@ impl Trees {
 
     /// Whether every path `j` changed is in the tree as `j` left it (staged in a private
     /// index from the worktree).
-    fn tree_holds(&self, src: &Path, git_dir: &Path, j: &Journal) -> Result<bool> {
+    fn tree_holds(&self, src: &Path, git_dir: &Path, j: &Journal, behind: &Behind) -> Result<bool> {
         let changed = self.git.run_bytes_env(
             src,
             args(&[
@@ -1343,7 +1460,7 @@ impl Trees {
             ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
         ];
         let out = (|| -> Result<bool> {
-            self.git.run_env(src, args(&["add", "--all"]), &env[..1])?;
+            self.stage_all(src, &env[..1], behind)?;
             for chunk in paths.chunks(200) {
                 let mut a: Vec<std::ffi::OsString> = args(&[
                     "diff",
@@ -1401,6 +1518,7 @@ impl Trees {
         rules: &Rules,
         excluded: Option<std::collections::BTreeSet<Vec<u8>>>,
         pins: Option<&[Want]>,
+        behind: &Behind,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
@@ -1413,7 +1531,7 @@ impl Trees {
             self.stage_pins(before, pins, &env)?;
         } else {
             staging_copy(git_dir, staged)?;
-            self.git.run_env(src, args(&["add", "--all"]), &env)?;
+            self.stage_all(src, &env, behind)?;
         }
         let repair = excluded.is_some();
         if let Some(mut paths) = excluded {
@@ -1927,11 +2045,10 @@ impl Trees {
             });
         }
         // Undoing the merge must not take anybody's work.
-        let dirty = self.git.run_bytes_env(
-            src,
-            args(&["status", "--porcelain", "-z", "--untracked-files=all"]),
-            &[],
-        )?;
+        let mut status = args(&["status", "--porcelain", "-z", "--untracked-files=all"]);
+        let pinned = self.still_pinned(src, &rec.behind)?;
+        status.extend(self.but_unedited(src, &pinned)?);
+        let dirty = self.git.run_bytes_env(src, status, &[])?;
         if !dirty.is_empty() {
             return Ok(Merged::No(
                 "the checkout holds changes without a commit".into(),
@@ -1980,7 +2097,9 @@ impl Trees {
                 // The round end would commit them.
                 Merged::No(format!("it no longer ignores local files: {shown}"))
             } else {
-                let tree = self.work_tree(src, &git_dir)?;
+                rec.behind = self.still_behind(src, &rec.behind)?;
+                rec.behind.extend(self.left_behind(src)?);
+                let tree = self.work_tree(src, &git_dir, &rec.behind)?;
                 rec.merging.as_mut().expect("set above").tree = Some(tree);
                 write_work(dir, rec)?;
                 return Ok(Merged::Yes);
@@ -2006,7 +2125,8 @@ impl Trees {
             };
             Ok(
                 merge_heads(&git_dir)?.as_deref() == Some(std::slice::from_ref(&m.base))
-                    && m.tree.as_deref() == Some(&self.work_tree(&self.checkout, &git_dir)?),
+                    && m.tree.as_deref()
+                        == Some(&self.work_tree(&self.checkout, &git_dir, &rec.behind)?),
             )
         };
         if !m.shown || (unused && untouched()?) {
@@ -2044,7 +2164,7 @@ impl Trees {
         };
         // Git keeps the objects for a while: a person can still get at what goes here.
         let before = self
-            .work_tree(src, &git_dir)
+            .work_tree(src, &git_dir, &rec.behind)
             .unwrap_or_else(|e| format!("not kept ({e})"));
         tracing::warn!(?file, %base, "merge-again: the files before it are tree {before}");
         if let Some(file) = file {
@@ -2132,14 +2252,15 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// The tree of every file in the checkout, by a private index.
-    fn work_tree(&self, src: &Path, git_dir: &Path) -> Result<String> {
+    /// The tree of every file in the checkout, by a private index. What took the place of a
+    /// submodule of `behind` is in it.
+    fn work_tree(&self, src: &Path, git_dir: &Path, behind: &Behind) -> Result<String> {
         let index = private_index(git_dir, "tree");
         staging_copy(git_dir, &index)?;
         let env = [("GIT_INDEX_FILE", index.as_os_str())];
         let tree = self
-            .git
-            .run_env(src, args(&["add", "--all"]), &env)
+            .still_behind(src, behind)
+            .and_then(|behind| self.stage_all(src, &env, &behind))
             .and_then(|_| self.git.run_env(src, args(&["write-tree"]), &env));
         let _ = std::fs::remove_file(&index);
         Ok(tree?.trim().to_string())
@@ -2340,7 +2461,8 @@ impl Trees {
             .origin_head(file, branch)
             .await
             .map_err(|e| single_line(&e.to_string(), 300));
-        let status = self.changed(&src)?;
+        let record = read_work(dir)?;
+        let status = self.changed(&src, &record.behind)?;
         let mut changed = Named::default();
         for e in crate::nul_paths(&status).filter(|p| !p.is_empty()) {
             changed.push(&String::from_utf8_lossy(e));
@@ -2353,7 +2475,7 @@ impl Trees {
             pushed,
             operation: operation(&git_dir),
             changed,
-            record: read_work(dir)?,
+            record,
         })
     }
 }
@@ -2711,6 +2833,29 @@ fn is_marker(text: &str, size: usize) -> bool {
         let b = text.as_bytes();
         b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
     })
+}
+
+/// The pathspecs of everything but `paths`, for the end of a command; nothing where there
+/// are none.
+fn all_but<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let but: Vec<_> = paths
+        .map(|p| format!(":(top,exclude,literal){p}"))
+        .collect();
+    if but.is_empty() {
+        return but;
+    }
+    let all = ["--", ":/"].map(str::to_owned);
+    all.into_iter().chain(but).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn pathspecs_follow_a_command_only_where_a_path_is_left_out() {
+    assert!(all_but([].iter()).is_empty());
+    assert_eq!(
+        all_but(["dep".to_owned()].iter()),
+        ["--", ":/", ":(top,exclude,literal)dep"]
+    );
 }
 
 /// `git` arguments with the write-safety settings first.

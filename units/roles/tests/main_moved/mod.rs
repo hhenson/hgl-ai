@@ -391,3 +391,59 @@ fn the_units_that_main_changed_are_not_the_branchs() {
     let told = f.told();
     assert!(told.contains("Your branch changes the unit `a`"), "{told}");
 }
+
+/// hgl-ai#4661: Git merges the pin and leaves the submodule's directory at the old commit.
+#[test]
+fn a_merged_pin_stays_while_the_submodule_s_directory_is_behind_it() {
+    // The merge at the start and at the Ready, the latter alone, and that one's commit made
+    // again after the branch did not move at once.
+    for (req, merges, locked) in [(assign(), 2, false), (said(), 1, false), (said(), 1, true)] {
+        let f = Fixture::new();
+        let dep = f.src.join("dep");
+        fs::create_dir(&dep).unwrap();
+        let sub = |args: &[&str]| f.git.run(&dep, args).unwrap().trim().to_owned();
+        let commit = || {
+            sub(&["commit", "-q", "--allow-empty", "-m", "dep"]);
+            sub(&["rev-parse", "HEAD"])
+        };
+        sub(&["init", "-q"]);
+        let old = commit();
+        let new = commit();
+        sub(&["checkout", "-q", "--detach", &old]);
+        f.shared(&[("theirs", "0\n")]);
+        assert_eq!(f.rev("HEAD:dep"), Some(old.clone()));
+        f.land(&[("theirs", "1\n")]);
+        let other = |args: &[&str]| f.git.run(&f.root.join("other"), args).unwrap();
+        other(&["update-index", "--cacheinfo", &format!("160000,{new},dep")]);
+        other(&["commit", "-qm", "pin"]);
+        other(&["push", "-q", "origin", "HEAD:main"]);
+
+        f.model(&format!("echo work >ours; {MOVES}; {READY}"));
+        if locked {
+            f.git_at(MOVE, 2, "echo locked >&2; exit 1");
+        }
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert_eq!(r["round_end"]["pushed"], true, "{r}");
+        assert_eq!(f.merges(), merges);
+        assert_eq!(f.at(&["show", "HEAD:theirs"]), "2\n");
+        assert_eq!(f.rev("HEAD:dep"), Some(new.clone()));
+        assert_eq!(sub(&["rev-parse", "HEAD"]), old);
+        let build = find(&r, "req.builder.run").expect("a Ready build");
+        assert_eq!(build["body"]["head"], json!(f.head()));
+
+        // A later turn whose tree still has the old directory.
+        f.model("echo more >>ours");
+        let mut next = said();
+        next["turn_id"] = LATER.into();
+        let r = f.turn(&next);
+        assert_eq!(r["round_end"]["commits"], json!([f.head()]), "{r}");
+        assert_eq!(f.rev("HEAD:dep"), Some(new.clone()));
+
+        // Another commit there is somebody's change.
+        let own = commit();
+        next["turn_id"] = LATER.replace("-1-2", "-1-3").into();
+        f.pushed(&f.turn(&next));
+        assert_eq!(f.rev("HEAD:dep"), Some(own));
+    }
+}

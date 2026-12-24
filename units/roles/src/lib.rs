@@ -7,6 +7,7 @@ mod ask;
 mod child;
 mod close;
 mod endpoint;
+mod escalate;
 mod git;
 #[cfg(test)]
 #[path = "../tests/support/inputs.rs"]
