@@ -145,16 +145,10 @@ impl Proof<'_> {
                 rights.join(", ")
             )));
         }
-        // What this host has or goes back to was named in each call, so nothing of it went.
-        let record = hosts.get(&op.host).and_then(|host| host.units.get(unit));
-        let kept = record.is_some_and(|r| {
-            [&r.installed, &r.prior]
-                .into_iter()
-                .flatten()
-                .any(|v| v == version)
-        });
+        // Also what the host has or kept: a unit can have left its settings meanwhile, and
+        // a right of this version with it.
         ensure!(
-            kept || given.read.contains(version),
+            given.read.contains(version),
             "no build record has the files of {unit} {version}, so nobody knows its rights on the hub"
         );
         Ok(())

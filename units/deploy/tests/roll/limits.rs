@@ -108,7 +108,7 @@ async fn more_builds(f: &Fleet, count: usize) {
     }
 }
 
-async fn ask_roll(f: &Fleet) -> Reply {
+pub(super) async fn ask_roll(f: &Fleet) -> Reply {
     let hub = f.hub("deploy");
     let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
     let until = hub.clock().now() + chrono::Duration::seconds(30);

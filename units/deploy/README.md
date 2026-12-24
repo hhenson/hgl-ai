@@ -199,7 +199,8 @@ same login, read at the start. Left out, it is where install stages that command
   Each tick asks again, so after `install apply` the roll goes on by itself. Other units go
   on, unless the unit has the version on one host already.
 - It also waits if no build record has the version's files, as nobody knows its rights
-  then. The version that the host has or kept needs none: the hub took nothing from it.
+  then. That holds for a version that the host has or kept, too: while the unit was not in
+  the agent's settings, a right that only this version has can have gone.
 - A left-out right of the operator's or of the hub's settings holds nothing.
 - An override asks too, and rolls whatever the answer. `stalled` then has what is missing.
   It is the way on, also for a rollback, while the installer cannot run.

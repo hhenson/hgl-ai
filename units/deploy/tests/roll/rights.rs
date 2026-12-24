@@ -2,6 +2,7 @@
 use super::*;
 use hgl_ai_deploy::{limits::Limits, rights::Left};
 
+// Also the version that `limits::land_next` lands.
 const KEPT: &str = "3333333333333333333333333333333333333333";
 const OTHER: &str = "doc.deploy.host.other";
 
@@ -155,22 +156,59 @@ async fn an_override_asks_for_the_rights_and_does_not_wait() {
     running.stop().await.unwrap();
 }
 
+// While the unit is not in this host's settings, another host rolls past MAIN, and a right
+// that only MAIN has can go. Then the unit comes back, with MAIN before it by its helper.
 #[tokio::test(start_paused = true)]
-async fn a_version_without_files_rolls_only_where_the_host_kept_it() {
-    let (f, running, hub) = fleet().await;
+async fn a_version_kept_by_a_unit_that_came_back_waits_without_its_files() {
+    let (mut f, running, hub) = fleet().await;
+    let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
+    let mut home = f.report().await;
+    f.hub("deploy")
+        .doc_create(OTHER, home.clone())
+        .await
+        .unwrap();
+    let mut unit = home["units"]["builder"].take();
+    home["units"] = json!({});
+    report(&f, home.clone()).await;
+    limits::land_next(&f, "builder", build, run).await;
+    let p = f.tick().await;
+    let op = p.flight.as_ref().unwrap().op();
+    assert_eq!((op.host.as_str(), op.build.as_str()), ("other", build));
+    let named = hub.asked.lock().unwrap()[0]["in_use"].clone();
+    assert_eq!(named, json!({"builder": [OLD, KEPT]}));
+    f.opts.host = "other".into();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+
+    unit["installed"] = json!(KEPT);
+    unit["build"] = json!(build);
+    unit["prior"] = json!(MAIN);
+    unit["prior_build"] = json!(BUILD);
+    home["units"]["builder"] = unit;
+    report(&f, home).await;
+    assert!(f.tick().await.flight.is_none());
     *hub.blind.lock().unwrap() = true;
+    let reply = limits::ask_roll(&f).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
     let p = f.tick().await;
     assert!(p.flight.is_none());
     let why = &p.stalled["builder"];
     assert!(why.contains("nobody knows its rights"), "{why}");
-    // The hub took nothing from what this host can go back to.
-    let h = f.hub("deploy");
-    let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
-    doc.value["units"]["builder"]["prior"] = json!(MAIN);
-    h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+    // The operator can still go back to it.
+    override_builder(&f, MAIN).await.unwrap();
     let p = f.tick().await;
-    assert_eq!(p.flight.as_ref().unwrap().op().version, MAIN);
+    let flight = p.flight.as_ref().unwrap();
+    assert!(flight.force.is_some());
+    assert_eq!(
+        (flight.op().host.as_str(), flight.op().version.as_str()),
+        ("demo", MAIN)
+    );
     running.stop().await.unwrap();
+}
+
+async fn report(f: &Fleet, value: Value) {
+    let h = f.hub("deploy");
+    let rev = h.doc_get(HOST).await.unwrap().unwrap().revision;
+    h.doc_update(HOST, value, rev).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
