@@ -5,8 +5,13 @@ use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "integration")]
+#[path = "deputy.rs"]
+mod deputy;
+#[cfg(feature = "integration")]
 #[path = "given_up.rs"]
 mod given_up;
+#[path = "handover.rs"]
+mod handover;
 #[path = "idle.rs"]
 mod idle;
 #[cfg(feature = "integration")]
@@ -118,9 +123,22 @@ if [ "$says" != none ]; then
     '{"accepted":'*"\"turn_id\":\"$turn\""*)
       if [[ $says == *'"writes":true'* ]]; then echo "$turn" > "HEAD.last"; fi ;;
     *)
+      # A close says that it left the place (roles, close).
+      case "$request" in
+        *'"kind":"note.landed"'* | *'"kind":"note.closed"'*)
+          echo '{"outcome":"prep-failed","why":"not prepared","place_removed":false,"messages":[]}'
+          exit 0 ;;
+      esac
       echo "{\"outcome\":\"failed\",\"messages\":[],\"failure\":{\"turn_id\":\"$turn\",\"why\":\"not prepared\",\"ending\":{\"kind\":\"start-failed\",\"why\":\"not prepared\"}}}"
       exit 0 ;;
   esac
+fi
+# With `sends.N` it first has the bridge send that message, as `hgl-ai` does in a turn.
+if [ -f "sends.$n" ]; then
+  exec 3<> "/dev/tcp/${HGL_AI_NOTE_ENDPOINT/://}" || exit 1
+  echo "{\"token\":\"$HGL_AI_NOTE_TOKEN\",\"send\":$(cat "sends.$n")}" >&3
+  IFS= read -r reply <&3
+  exec 3>&-
 fi
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 out=$(fill "$answer")
@@ -192,6 +210,10 @@ impl Script {
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
+    }
+    /// Run N has the bridge send `message` while it runs.
+    fn sends(&self, run: usize, message: Value) {
+        std::fs::write(self.0.join(format!("sends.{run}")), message.to_string()).unwrap();
     }
     /// The requests in run order. Overlapping runs take separate slots
     /// (review 12329 item 13); a stopped bridge can leave one unwritten.
@@ -361,7 +383,7 @@ impl W {
     }
     async fn start_as(&self, opts: Options) -> Running {
         let hub = self.h.p.hub.connect(&format!("bridge.{}", opts.host));
-        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now())
+        Bridge::start(std::sync::Arc::new(hub), opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }
@@ -5139,7 +5161,7 @@ async fn a_stop_returns_every_held_note() {
     let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
     let stop_on = async { stopped.await.unwrap() };
     let at = w.h.p.clock.now();
-    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, stop_on));
+    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, None, stop_on));
     w.h.p
         .hub
         .until(|hub| {

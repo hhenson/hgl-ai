@@ -17,7 +17,7 @@
         "normal",
         "high"
       ],
-      "description": "v2 NotePriority; absent is normal."
+      "description": "Has no effect and is sent by nothing: notes run in stream order. What starts first is the issue's label `priority`. Not carried into the next major version."
     },
     "thread": {
       "type": "string",

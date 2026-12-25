@@ -9,7 +9,8 @@ seat** by day, cause and model (`#3991`).
   `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
   `evt.usage.cost.v1`, `doc.usage.seat.v1` (`doc.usage.seat.control.<name>`).
 - Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
-  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` (and its own `evt.usage.override` via `override-record.v1`).
+  `evt.bridge.seat.v1`, `evt.bridge.turn.v2` and `.v3` (and its own `evt.usage.override`
+  via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
   `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
@@ -127,7 +128,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
   digits of the whole name's SHA-256, so two models stay two rows.
   The bridge names the model before the turn starts one. A turn that could not start
   (`start-failed`, `cannot-start`, `prep-failed`, `busy`) is in the row without `model`,
-  unless a run names it.
+  unless a run names it. One that the provider refused (`refused`, from
+  `evt.bridge.turn.v3`) counts as any other failed turn, with its model.
 - A row's `cost` is of the known readings, as for a task, and has no price.
 - `last` leaves out the login, which is no fingerprint, and a role that the contract does
   not list.

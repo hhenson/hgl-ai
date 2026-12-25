@@ -4,8 +4,17 @@ use sha2::{Digest, Sha256};
 
 pub(super) struct RunRequest {
     pub msg: Message,
-    pub reply: oneshot::Sender<Reply>,
+    /// The seat that has the turn which the request names, as its document says.
+    pub seat: Option<String>,
+    /// None: another bridge of this host has the seat's lock.
+    pub reply: oneshot::Sender<Option<Reply>>,
 }
+
+const UNCONFIRMED: &str = "cannot confirm outcome at serving bridge";
+
+/// The lock file that a bridge holds while it ends its last turns beside a new one
+/// (hgl-ai#4089).
+const FINISHING: &str = "bridge.finishing";
 
 struct Inbox {
     requests: mpsc::Sender<RunRequest>,
@@ -69,14 +78,15 @@ impl Unit for Inbox {
     }
 
     async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+        let mut seat = None;
         if msg.env.kind != "req.bridge.bind" {
             if !routing::valid(&self.bus, msg) {
                 return Reply::refused("invalid run request");
             }
             match routing::route(&self.bus, msg).await {
-                Ok(Some(reply)) => return reply,
-                Err(_) => return Reply::refused("cannot confirm outcome at serving bridge"),
-                Ok(None) => {}
+                Ok(routing::Route::Answered(reply)) => return reply,
+                Err(_) => return Reply::refused(UNCONFIRMED),
+                Ok(routing::Route::Here(of)) => seat = of,
             }
         }
         let (reply, rx) = oneshot::channel();
@@ -84,11 +94,17 @@ impl Unit for Inbox {
             .requests
             .send(RunRequest {
                 msg: msg.clone(),
+                seat,
                 reply,
             })
             .await;
         match rx.await {
-            Ok(reply) => reply,
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                let host = self.bus.host().unwrap_or_default();
+                let asked = routing::ask(&self.bus, host, msg).await;
+                asked.unwrap_or_else(|_| Reply::refused(UNCONFIRMED))
+            }
             // A bind is answered by its document: the loop may have written it.
             Err(_) if msg.env.kind == "req.bridge.bind" => match bind_written(&self.bus, msg).await
             {
@@ -122,7 +138,7 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
 pub(super) async fn serve(
     hub: Arc<dyn Hub>,
     opts: Options,
-    boot: Time,
+    boot: Boot,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(stop);
@@ -160,7 +176,7 @@ pub(super) async fn serve(
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
-    boot: Time,
+    boot: Boot,
 ) -> kit::hub::Result<(
     kit::Running,
     outage::Link,
@@ -192,8 +208,7 @@ pub(super) async fn start(
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
-    let drain = Drain::load(&bus, &host, boot).await?;
-    let boot_stamp = utc_stamp(boot);
+    let drain = Drain::load(&bus, &host, &boot).await?;
     let mut state = RunState {
         retiring_docs: hub.doc_keys(dispatch::CONTROL).await?,
         stopped: drain.stopped,
@@ -213,7 +228,7 @@ pub(super) async fn start(
     let bridge = Bridge {
         opts,
         bus: bus.clone(),
-        boot: boot_stamp,
+        boot: boot.clone(),
         seats: BTreeMap::new(),
         bound: BTreeMap::new(),
         astray: Default::default(),
@@ -241,10 +256,15 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
+    let mut service = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
         .ways(&ways::WAYS)
-        .boot(boot, Some(&host))
-        .started(bus.hub.clock().now())
+        .boot(boot.at, Some(&host))
+        .started(bus.hub.clock().now());
+    // The kit reads no id itself where it is given the boot.
+    if let Some(id) = &boot.id {
+        service = service.boot_id(id);
+    }
+    let running = service
         .start(Inbox {
             requests,
             task,
@@ -260,6 +280,43 @@ pub(super) async fn start(
         })
         .await?;
     Ok((running, link, stops))
+}
+
+/// The boot of this host that the bridge runs in.
+#[derive(Clone)]
+pub(super) struct Boot {
+    at: Time,
+    /// Setting the clock changes `at` within one boot, and not this (hgl-ai#2983).
+    id: Option<String>,
+}
+
+impl Boot {
+    pub(super) fn new(at: Time, id: Option<String>) -> Self {
+        Self { at, id }
+    }
+
+    /// Name this boot in `body`, and no other.
+    fn name_in(&self, body: &mut Value) {
+        body["boot"] = json!(utc_stamp(self.at));
+        if let Some(id) = &self.id {
+            body["boot_id"] = json!(id);
+        } else if let Some(body) = body.as_object_mut() {
+            body.remove("boot_id");
+        }
+    }
+
+    /// Whether `body` names this boot: by the id, and by the time only where the body
+    /// or the host has none.
+    fn is_in(&self, body: &Value) -> bool {
+        match (&self.id, body["boot_id"].as_str()) {
+            (Some(own), Some(id)) => own == id,
+            _ => body["boot"] == utc_stamp(self.at),
+        }
+    }
+
+    fn stopped_in(&self, body: &Value) -> bool {
+        body["outcome"] == "stopped" && self.is_in(body)
+    }
 }
 
 // Private outbox, keyed by host. A hold id is never reused. A stopped
@@ -303,21 +360,16 @@ fn drain_rows(bus: &Bus, host: &str, value: &Value) -> Option<BTreeMap<u64, Valu
     rows.iter().all(whole).then_some(rows)
 }
 
-fn stopped_in(body: &Value, boot: &str) -> bool {
-    body["outcome"] == "stopped" && body["boot"] == boot
-}
-
 impl Drain {
-    pub(super) async fn load(bus: &Bus, host: &str, boot: Time) -> kit::hub::Result<Self> {
+    pub(super) async fn load(bus: &Bus, host: &str, boot: &Boot) -> kit::hub::Result<Self> {
         let name = format!("doc.bridge.drains.{host}");
         let doc = bus.hub.doc_get(&name).await?;
         let mark = bus.hub.doc_get(&unsure_mark(host)).await?;
-        let stamp = utc_stamp(boot);
         let mut drain = Self {
             name,
             revision: doc.as_ref().map(|d| d.revision),
             rows: BTreeMap::new(),
-            stopped: mark.is_some_and(|mark| mark.value["boot"] == stamp),
+            stopped: mark.is_some_and(|mark| boot.is_in(&mark.value)),
             rebuilt: None,
         };
         if let Some(doc) = doc {
@@ -327,7 +379,7 @@ impl Drain {
             }
         }
         let mut rows = drain.rows.values();
-        drain.stopped |= rows.any(|row| stopped_in(&row["body"], &stamp));
+        drain.stopped |= rows.any(|row| boot.stopped_in(&row["body"]));
         Ok(drain)
     }
 
@@ -339,7 +391,7 @@ impl Drain {
         &mut self,
         bus: &Bus,
         host: &str,
-        boot: Time,
+        boot: &Boot,
         old: Doc,
     ) -> kit::hub::Result<()> {
         let kept = format!("doc.bridge.drains-kept.{host}.{}", old.revision);
@@ -349,7 +401,6 @@ impl Drain {
         }
         // Every bridge's events: each tells when the hub had come to its place.
         let feed = feed::read(&*bus.hub, &["evt.bridge.>".into()]).await?;
-        let stamp = utc_stamp(boot);
         let own = |m: &&Message| {
             m.env.kind == "evt.bridge.drain"
                 && m.env.sender == bus.hub.identity()
@@ -358,7 +409,7 @@ impl Drain {
         for answer in feed.events.iter().filter(own) {
             if let Some(hold) = answer.body["hold"].as_u64() {
                 // A later answer to the same hold takes its row.
-                self.stopped |= stopped_in(&answer.body, &stamp);
+                self.stopped |= boot.stopped_in(&answer.body);
                 let row = json!({"id":answer.env.id,"body":answer.body,"published":true});
                 self.rows.insert(hold, row);
             }
@@ -366,14 +417,16 @@ impl Drain {
         // A gap before an event that is older than the boot is older than it too.
         let since = |(_, last): &(u64, u64)| {
             let next = feed.after(*last).and_then(Message::accepted_at);
-            next.is_none_or(|at| at >= boot)
+            next.is_none_or(|at| at >= boot.at)
         };
         let unsure = feed.gaps.iter().any(since);
         if unsure {
             // The rows cannot say it, and a restart of the bridge alone has to know it.
             let name = unsure_mark(host);
             let at = bus.hub.doc_get(&name).await?.map(|d| d.revision);
-            bus.put(&name, json!({ "boot": stamp }), at).await?;
+            let mut mark = json!({});
+            boot.name_in(&mut mark);
+            bus.put(&name, mark, at).await?;
             self.stopped = true;
         }
         let gap = if unsure {
@@ -394,9 +447,25 @@ impl Drain {
         Ok(())
     }
 
-    async fn save(&mut self, bus: &Bus) -> Result<()> {
-        self.revision = Some(bus.put(&self.name, json!(self.rows), self.revision).await?);
-        Ok(())
+    /// False: another bridge of this host wrote the record. Its rows are here now, and
+    /// what was to be saved is decided again from them.
+    async fn save(&mut self, bus: &Bus, boot: &Boot) -> Result<bool> {
+        match bus.put(&self.name, json!(self.rows), self.revision).await {
+            Ok(revision) => {
+                self.revision = Some(revision);
+                return Ok(true);
+            }
+            Err(kit::HubError::Conflict { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let live = bus.hub.doc_get(&self.name).await?;
+        let live = live.context("the drain record is gone")?;
+        self.rows =
+            drain_rows(bus, bus.host()?, &live.value).context("the drain record cannot be read")?;
+        self.revision = Some(live.revision);
+        let mut rows = self.rows.values();
+        self.stopped |= rows.any(|row| boot.stopped_in(&row["body"]));
+        Ok(false)
     }
 }
 
@@ -404,18 +473,22 @@ impl Bridge {
     async fn remember_holds(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         let host = &self.opts.host;
-        let mut changed = false;
-        for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
-            self.drain.rows.entry(hold.id).or_insert_with(|| {
-                changed = true;
-                json!({"id":new_id(),"body":{"hold":hold.id,"rules":self.state.revision,"host":host,
-                    "draining_since":utc_stamp(bus.hub.clock().now()),"boot":self.boot}})
-            });
+        loop {
+            let mut changed = false;
+            for hold in self.state.holds.iter().filter(|h| h.restart_for(host)) {
+                self.drain.rows.entry(hold.id).or_insert_with(|| {
+                    changed = true;
+                    let mut body = json!({"hold":hold.id,"rules":self.state.revision,"host":host,
+                        "draining_since":utc_stamp(bus.hub.clock().now())});
+                    self.boot.name_in(&mut body);
+                    json!({"id":new_id(),"body":body})
+                });
+            }
+            if !changed || self.drain.save(&bus, &self.boot).await? {
+                return Ok(());
+            }
+            self.state.stopped |= self.drain.stopped;
         }
-        if changed {
-            self.drain.save(&bus).await?;
-        }
-        Ok(())
     }
 
     /// Whether no seat is still to be taken or retired, but for those that their
@@ -434,8 +507,17 @@ impl Bridge {
 
     async fn drain(&mut self, current: bool) -> Result<()> {
         let bus = self.bus.waiting();
+        while !self.decide_drains(&bus, current).await? || !self.publish_drains(&bus).await? {
+            self.state.stopped |= self.drain.stopped;
+        }
+        Ok(())
+    }
+
+    /// False: another bridge of this host wrote the record meanwhile, and it is to be
+    /// looked at again.
+    async fn decide_drains(&mut self, bus: &Bus, current: bool) -> Result<bool> {
         let host = &self.opts.host;
-        let mut changed = false;
+        let (mut changed, mut stops) = (false, false);
         let settled = self.settled_but_unread();
         for (id, row) in &mut self.drain.rows {
             if row["body"].get("outcome").is_none() && !self.state.invalid {
@@ -460,10 +542,11 @@ impl Bridge {
                         .values()
                         .all(|s| s.done.is_none() && s.ends.is_empty())
                     && self.state.retirements.is_empty()
+                    && FileLock::is_free(&self.opts.data_dir.join(FINISHING))?
                 {
-                    row["body"]["boot"] = json!(self.boot);
+                    self.boot.name_in(&mut row["body"]);
                     row["body"]["outcome"] = json!("stopped");
-                    self.state.stopped = true;
+                    stops = true;
                     let workers = self
                         .bound
                         .values()
@@ -483,9 +566,15 @@ impl Bridge {
                 changed = true;
             }
         }
-        if changed {
-            self.drain.save(&bus).await?;
+        if changed && !self.drain.save(bus, &self.boot).await? {
+            return Ok(false);
         }
+        self.state.stopped |= stops;
+        Ok(true)
+    }
+
+    /// False: as for [`Self::decide_drains`].
+    async fn publish_drains(&mut self, bus: &Bus) -> Result<bool> {
         let mut published = false;
         for row in self.drain.rows.values_mut() {
             if row.get("published").is_none() && row["body"].get("outcome").is_some() {
@@ -500,16 +589,14 @@ impl Bridge {
                 published = true;
             }
         }
-        if published {
-            self.drain.save(&bus).await?;
-        }
-        Ok(())
+        Ok(!published || self.drain.save(bus, &self.boot).await?)
     }
 
     pub(super) async fn reconcile(&mut self) -> Result<()> {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
+        self.forget_sessions().await;
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -568,7 +655,7 @@ impl Bridge {
                 seat.known.refuse(&bus).await?;
             }
             for bound in self.bound.values_mut() {
-                bound.refuse_ways(&bus).await;
+                bound.refuse_ways(&bus, &self.opts).await;
             }
         }
         self.reconcile_bound(current && !self.state.stopped).await;
@@ -595,6 +682,9 @@ impl Bridge {
         if live.value["serving"] != self.opts.host {
             return Ok(());
         }
+        if !deputy::sessions_on(&live.value, &self.opts.host).is_empty() {
+            self.state.left_behind.insert(doc.name.clone());
+        }
         let name = &seat.cfg.name;
         if let Err(error) = seat::check(&bus, name, Some(live.revision), &live.value) {
             self.state.retiring_docs.push(doc.name.clone());
@@ -618,17 +708,43 @@ impl Bridge {
     /// A request's answer. A seat that moves or changes under it is the
     /// request's failure alone: the asker asks again, and a saved reply
     /// answers a repeat of one that was decided.
-    pub(super) async fn answer_run(&mut self, msg: &Message) -> Reply {
-        match self.answer_soft_limit(msg).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
-                if let Some(unread) = seat::Unread::of(&error) {
-                    return Reply::refused(unread.to_string());
-                }
-                Reply::refused("the seat changed while answering: ask again")
+    ///
+    /// `seat`: the one whose document has the turn that the request names. None: another
+    /// bridge of this host has the seat, and answers.
+    pub(super) async fn answer_run(&mut self, msg: &Message, seat: Option<&str>) -> Option<Reply> {
+        let answer = match self.other_has(&msg.body, seat) {
+            Ok(true) => return None,
+            Ok(false) => self.answer_soft_limit(msg).await,
+            Err(error) => Err(error),
+        };
+        Some(answer.unwrap_or_else(|error| {
+            tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
+            if let Some(unread) = seat::Unread::of(&error) {
+                return Reply::refused(unread.to_string());
             }
-        }
+            Reply::refused("the seat changed while answering: ask again")
+        }))
+    }
+
+    /// Whether another bridge of this host has the lock of the seat that a request is
+    /// about.
+    fn other_has(&self, body: &Value, seat: Option<&str>) -> Result<bool> {
+        let seat = match (body.get("wait"), seat) {
+            (Some(wait), _) => serde_json::from_value(wait["seat"].clone())?,
+            (None, Some(name)) if !self.runs(&body["turn"]) => seat::parts(name)?,
+            _ => return Ok(false),
+        };
+        let locks = &self.bus.bound.locks;
+        Ok(locks.elsewhere(&self.opts.data_dir, &seat::lock(&seat)?)?)
+    }
+
+    /// Whether the turn runs in this process.
+    pub(super) fn runs(&self, turn: &Value) -> bool {
+        let workers = self.bound.values().filter_map(|b| b.running.as_ref());
+        let seats = self.seats.values().filter_map(|s| s.running.as_ref());
+        workers
+            .chain(seats)
+            .any(|run| run.id == *turn || run.job == *turn)
     }
 
     async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
@@ -988,19 +1104,20 @@ mod tests {
             let place = kit::Place::new("requests", 1);
             let (reply, asked) = oneshot::channel();
             let msg = Message { env, body, place };
-            (RunRequest { msg, reply }, asked)
+            let seat = None;
+            (RunRequest { msg, seat, reply }, asked)
         };
         let (unknown, mut again) = ask();
         let bridge = Bridge {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
             bus,
-            boot: utc_stamp(hub.clock().now()),
+            boot: Boot::new(hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
@@ -1104,11 +1221,11 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts: opts.clone(),
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState {
                 retiring_docs: vec![key.into()],
@@ -1299,11 +1416,11 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, host, bus.hub.clock().now())
+            drain: Drain::load(&bus, host, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
-            boot: utc_stamp(bus.hub.clock().now()),
+            boot: Boot::new(bus.hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
@@ -1556,12 +1673,12 @@ mod tests {
             shown: Default::default(),
             waiting: Default::default(),
             accounts: Default::default(),
-            drain: Drain::load(&bus, PLAYED_HOST, bus.hub.clock().now())
+            drain: Drain::load(&bus, PLAYED_HOST, &Boot::new(bus.hub.clock().now(), None))
                 .await
                 .unwrap(),
             opts,
             bus,
-            boot: utc_stamp(hub.clock().now()),
+            boot: Boot::new(hub.clock().now(), None),
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),

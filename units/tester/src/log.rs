@@ -701,7 +701,9 @@ mod tests {
         let mut step = StepSummary::new("check", StepStatus::Fail);
         step.log = Some("check.log".into());
         s.steps.push(step);
-        let cases = crate::redact::tests::cases();
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../kit/tests/fixtures/redaction.json"))
+                .unwrap();
         for (kind, case) in ["inline", "whole"].iter().flat_map(|kind| {
             cases[kind]
                 .as_array()

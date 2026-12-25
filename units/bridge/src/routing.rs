@@ -22,44 +22,61 @@ pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
         && bus.check("req.bridge.run.v1", &msg.body).is_ok()
 }
 
-pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
-    let keys = if let Some(wait) = msg.body.get("wait") {
+pub(super) enum Route {
+    Answered(Reply),
+    /// For the seat loops of this host, with the seat whose document it is about.
+    Here(Option<String>),
+}
+
+pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Route> {
+    let wait = msg.body.get("wait");
+    let doc = if let Some(wait) = wait {
         let seat = serde_json::from_value(wait["seat"].clone())?;
-        vec![seat::document(&seat::key(&seat)?)]
+        let key = seat::document(&seat::key(&seat)?);
+        bus.hub.doc_get(&key).await?
     } else {
-        bus.hub.doc_keys(seat::SEATS).await?
+        turn_of(bus, &msg.body["turn"]).await?
     };
-    for key in keys {
-        let Some(doc) = bus.hub.doc_get(&key).await? else {
-            continue;
-        };
-        if msg.body.get("wait").is_some() {
-            if let Some(reply) = service::replay_wait(&doc.value, msg) {
-                return Ok(Some(reply));
-            }
-        } else if doc.value["turn"]["id"] != msg.body["turn"] {
-            continue;
+    let Some(doc) = doc else {
+        return Ok(Route::Here(None));
+    };
+    let mut desk = None;
+    if wait.is_some() {
+        if let Some(reply) = service::replay_wait(&doc.value, msg) {
+            return Ok(Route::Answered(reply));
         }
-        let desk = if msg.body.get("wait").is_some() {
-            serving(bus, &doc.value).await?
-        } else {
-            None
-        };
-        let Some(host) = desk.as_deref().or(bindings::holder(&doc.value)) else {
-            return Ok(None);
-        };
-        if bus.hub.identity() == format!("bridge.{host}") {
-            return Ok(None);
+        desk = serving(bus, &doc.value).await?;
+    }
+    match desk.as_deref().or(bindings::holder(&doc.value)) {
+        Some(host) if bus.hub.identity() != format!("bridge.{host}") => {
+            Ok(Route::Answered(ask(bus, host, msg).await?))
         }
-        ensure!(
-            kit::hub::is_seat(host) && !host.contains('_'),
-            "invalid host"
-        );
-        let until = msg.env.until.context("missing request deadline")?;
-        let answer = exchange(bus, &mailbox(host), msg.to_json(), until).await?;
-        return Ok(Some(serde_json::from_value(answer)?));
+        _ => Ok(Route::Here(Some(seat::name_of(&doc.name).to_owned()))),
+    }
+}
+
+/// The document of the seat that has the turn `turn`.
+async fn turn_of(bus: &Bus, turn: &Value) -> Result<Option<Doc>> {
+    for key in bus.hub.doc_keys(seat::SEATS).await? {
+        if let Some(doc) = bus.hub.doc_get(&key).await?
+            && doc.value["turn"]["id"] == *turn
+        {
+            return Ok(Some(doc));
+        }
     }
     Ok(None)
+}
+
+/// Put `msg` in the mailbox of `host`, and wait for the answer of the bridge there that
+/// has the seat.
+pub(super) async fn ask(bus: &Bus, host: &str, msg: &Message) -> Result<Reply> {
+    ensure!(
+        kit::hub::is_seat(host) && !host.contains('_'),
+        "invalid host"
+    );
+    let until = msg.env.until.context("missing request deadline")?;
+    let answer = exchange(bus, &mailbox(host), msg.to_json(), until).await?;
+    Ok(serde_json::from_value(answer)?)
 }
 
 /// The host that serves the desk of a topic. The binding of an idle one names
@@ -141,7 +158,23 @@ impl Bridge {
             return Ok(());
         }
         let answer = if valid(&self.bus, &msg) {
-            self.answer_run(&msg).await
+            let seat = if msg.body.get("wait").is_some() || self.runs(&msg.body["turn"]) {
+                None
+            } else {
+                match turn_of(&self.bus, &msg.body["turn"]).await {
+                    Ok(doc) => doc.map(|doc| seat::name_of(&doc.name).to_owned()),
+                    // Another bridge of this host may have the turn.
+                    Err(error) => {
+                        tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
+                        return Ok(());
+                    }
+                }
+            };
+            match self.answer_run(&msg, seat.as_deref()).await {
+                Some(answer) => answer,
+                // The other bridge of this host reads the mailbox too.
+                None => return Ok(()),
+            }
         } else {
             Reply::refused("invalid run request")
         };
@@ -212,7 +245,7 @@ mod tests {
             played: None,
             played_tree: None,
         };
-        let running = Bridge::start(owner.clone(), opts, p.clock.now())
+        let running = Bridge::start(owner.clone(), opts, p.clock.now(), None)
             .await
             .unwrap();
         gate.reached().await;
@@ -251,7 +284,10 @@ mod tests {
             gate.open();
         };
         let (_, answer, ()) = tokio::join!(biased; route(&b,&early),route(&c,&later),release);
-        assert_eq!(answer.unwrap().unwrap().state, kit::State::Done);
+        let Route::Answered(reply) = answer.unwrap() else {
+            panic!("not asked of the owner")
+        };
+        assert_eq!(reply.state, kit::State::Done);
         let saved = owner.doc_get(key).await.unwrap().unwrap();
         assert_eq!(saved.value["asks"].as_array().unwrap().len(), 1);
         assert_eq!(saved.value["asks"][0]["id"], "early");

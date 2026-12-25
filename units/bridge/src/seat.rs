@@ -52,6 +52,15 @@ pub(super) fn file(name: &str) -> String {
     }
 }
 
+/// The name of the lock file that says which bridge of this host acts for the seat. A
+/// topic goes by its control seat's.
+pub(super) fn lock(seat: &Seat) -> Result<String> {
+    Ok(match seat {
+        Seat::Control { name } | Seat::Topic { name, .. } => name.clone(),
+        Seat::Worker { .. } => file(&key(seat)?),
+    })
+}
+
 /// A seat's document that cannot be read: the contract or this bridge's own reader
 /// refuses it. It holds that seat alone, and only the operator's way rewrites it.
 #[derive(Clone, Debug, PartialEq)]

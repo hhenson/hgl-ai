@@ -6,6 +6,7 @@ use crate::{
     endpoint::{ENDPOINT_ENV, Endpoint, TOKEN_ENV},
     issue::{REPO_ENV, TURN_ENV},
     job::Job,
+    limits::{Limits, TURN_GIB},
     note_send::TurnHandler,
     redact::{redact, single_line},
     soft_limit,
@@ -131,10 +132,11 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     let b = &j.binding;
     // Cap names no control role. Its seat profile is the reviewer's sandbox.
     let profile = if j.control() { "seat" } else { &j.role };
+    let gib = Limits::read(env).count(&TURN_GIB);
     let mut cmd = command(env, "hgl-ai")?;
     cmd.args([
         "cap",
-        "96G",
+        &format!("{gib}G"),
         "--time",
         &soft_limit::HARD_SECS.to_string(),
         "--soft-time",

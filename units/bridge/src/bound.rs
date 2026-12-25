@@ -15,11 +15,15 @@ const ANY_TREE: &str = "*";
 /// One record per bound document in this process, so its writers take turns.
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
-pub(super) struct Documents(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>);
+pub(super) struct Documents {
+    records: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
+    /// Which seats, control seats too, this process may write for.
+    pub locks: lock::SeatLocks,
+}
 
 impl Documents {
     pub fn open(&self, name: &str) -> Document {
-        let mut open = self.0.lock().unwrap();
+        let mut open = self.records.lock().unwrap();
         if let Some(doc) = open.get(name).and_then(Weak::upgrade) {
             return doc;
         }
@@ -43,10 +47,17 @@ pub(super) struct Bound {
     pub seen: Value,
     at: Revision,
     watch: Option<kit::Revisions>,
-    /// Held, with the lock, only while a worker's binding in force is here.
+    /// Held only while a worker's binding in force is here.
     inbox: Option<kit::Deliveries>,
-    _lock: Option<FileLock>,
+    /// Without it this bridge only reads the seat: another one of this host may act for
+    /// it. It is held through each step that writes or publishes, and as long as
+    /// something of the seat is here.
+    lock: Option<Arc<SeatLock>>,
+    /// Another bridge of this host had the lock at the last try.
+    elsewhere: bool,
     activity: Activity,
+    /// Its file is to be read: nothing is of it yet, or another bridge wrote it since.
+    unloaded: bool,
     /// What the open inbox had given before it opened.
     owed: held::Owed,
     /// Its inbox was closed by a failure, or never opened for one: notes can have come
@@ -164,10 +175,13 @@ pub(super) fn seat_event(name: &str, binding: &Value, rules: &Value, state: &str
 }
 
 pub(super) fn control_role(rules: &Value, name: &str) -> Value {
-    list(rules, "seat")
-        .iter()
-        .find(|row| row["name"] == name)
-        .map_or(json!("designer"), |row| row["role"].clone())
+    let mut rows = list(rules, "seat").iter();
+    match rows.find(|row| row["name"] == name) {
+        Some(row) => row["role"].clone(),
+        // It has a section of its own in place of a row.
+        None if deputy::name_in(rules) == Some(name) => json!(deputy::ROLE),
+        None => json!("designer"),
+    }
 }
 
 async fn state_bound(bus: &Bus, name: &str, binding: &Value, rules: &Value) -> Result<()> {
@@ -308,12 +322,8 @@ fn drained(value: &Value) -> bool {
 }
 
 impl Bound {
-    fn open(bus: &Bus, name: &str, seen: Value, at: Revision, opts: &Options) -> Self {
+    fn open(bus: &Bus, name: &str, seen: Value, at: Revision) -> Self {
         let seat = seat::parts(name).expect("a checked seat name");
-        let path = opts
-            .data_dir
-            .join("activity")
-            .join(format!("{}.json", seat::file(name)));
         Self {
             name: name.into(),
             seat,
@@ -322,8 +332,10 @@ impl Bound {
             at,
             watch: None,
             inbox: None,
-            _lock: None,
-            activity: Activity::load(path, bus.hub.clock().now()),
+            lock: None,
+            elsewhere: false,
+            activity: Activity::default(),
+            unloaded: true,
             owed: Default::default(),
             aside: false,
             pending: VecDeque::new(),
@@ -394,6 +406,37 @@ impl Bound {
         matches!(self.seat, Seat::Worker { .. })
     }
 
+    /// Take the seat's lock, or keep it. False: another bridge of this host has it, and
+    /// each beat tries again.
+    pub(super) fn hold(&mut self, bus: &Bus, opts: &Options) -> Result<bool> {
+        if self.lock.is_some() {
+            return Ok(true);
+        }
+        let name = seat::lock(&self.seat)?;
+        self.lock = bus.bound.locks.share(&opts.data_dir, &name)?;
+        self.elsewhere = self.lock.is_none();
+        if self.elsewhere {
+            self.unloaded = true;
+        } else if std::mem::take(&mut self.unloaded) {
+            let file = format!("{}.json", seat::file(&self.name));
+            let path = opts.data_dir.join("activity").join(file);
+            self.activity = Activity::load(path, bus.hub.clock().now());
+        }
+        Ok(!self.elsewhere)
+    }
+
+    /// Let the lock go where nothing of the seat is here any more.
+    pub(super) fn loosen(&mut self) {
+        if self.inbox.is_none()
+            && self.running.is_none()
+            && self.pending.is_empty()
+            && self.settling.is_empty()
+            && self.chore != chores::Chore::Runs
+        {
+            self.lock = None;
+        }
+    }
+
     /// Set the seat aside after a failed step: the next beat opens it again. It
     /// keeps the notes that wait, and its lock for them, as the hub can have
     /// dropped its own copy (hgl-ai#3539). A running turn goes on, and the
@@ -407,9 +450,7 @@ impl Bound {
         self.inbox = None;
         self.aside = true;
         self.watch = None;
-        if self.running.is_none() && self.pending.is_empty() {
-            self._lock = None;
-        }
+        self.loosen();
         self.replays.abort_all();
         self.said = Value::Null;
     }
@@ -534,6 +575,20 @@ impl Bound {
             self.watch = Some(bus.hub.doc_watch(&seat::document(&self.name)).await?);
         }
         self.look(bus).await?;
+        // Nothing here is to be settled.
+        if !self.here(bus.host()?) && self.settling.is_empty() {
+            return Ok(());
+        }
+        if !self.hold(bus, opts)? {
+            return Ok(());
+        }
+        let taken = self.take_held(bus, rules).await;
+        self.loosen();
+        taken
+    }
+
+    /// The same, with the seat's lock held.
+    async fn take_held(&mut self, bus: &Bus, rules: &Value) -> Result<()> {
         self.settle(bus, rules).await?;
         let host = bus.host()?;
         if !self.worker()
@@ -542,15 +597,6 @@ impl Bound {
             || self.running.is_some()
             || drained(&self.seen)
         {
-            return Ok(());
-        }
-        let file = seat::file(&self.name);
-        let path = opts.data_dir.join("seats").join(format!("{file}.lock"));
-        // A seat that was set aside with notes has it still.
-        if self._lock.is_none() {
-            self._lock = FileLock::try_exclusive(&path)?;
-        }
-        if self._lock.is_none() {
             return Ok(());
         }
         if self.seen.get("turn").is_some() {
@@ -628,13 +674,11 @@ impl Bound {
         for d in self.pending.drain(..) {
             d.nak(std::time::Duration::ZERO).await?;
         }
-        if self.running.is_none() {
-            self._lock = None;
-        }
         if self.inbox.take().is_some() {
             self.replays.abort_all();
             self.said = Value::Null;
         }
+        self.loosen();
         Ok(())
     }
 
@@ -720,7 +764,7 @@ impl Bound {
         drop(doc);
         self.look(bus).await?;
         self.inbox = None;
-        self._lock = None;
+        self.loosen();
         Ok(())
     }
 
@@ -802,20 +846,26 @@ impl Bound {
     }
 
     /// No `deliver` and no `ready` starts a turn after a stopped answer in this boot.
-    pub(super) async fn refuse_ways(&mut self, bus: &Bus) {
+    pub(super) async fn refuse_ways(&mut self, bus: &Bus, opts: &Options) {
         if let Err(error) = self.known.refuse(bus).await {
             tracing::warn!("a deliver to {} is refused later: {error:#}", self.name);
         }
-        if let Err(error) = self.refuse_ready(bus, ways::STOPPED).await {
+        if let Err(error) = self.refuse_ready(bus, opts, ways::STOPPED).await {
             tracing::warn!("a ready of {} is refused later: {error:#}", self.name);
         }
     }
 
-    async fn refuse_ready(&mut self, bus: &Bus, why: &str) -> Result<()> {
+    async fn refuse_ready(&mut self, bus: &Bus, opts: &Options, why: &str) -> Result<()> {
         let host = bus.host()?;
-        if !self.here(host) || ways::readies(&self.seen).is_none() {
+        if !self.here(host) || ways::readies(&self.seen).is_none() || !self.hold(bus, opts)? {
             return Ok(());
         }
+        let refused = self.write_refusal(bus, host, why).await;
+        self.loosen();
+        refused
+    }
+
+    async fn write_refusal(&mut self, bus: &Bus, host: &str, why: &str) -> Result<()> {
         let mut doc = self.doc.lock().await;
         doc.amend(bus, &|value: &Value| {
             let mut next = value.clone();
@@ -867,9 +917,7 @@ impl Bound {
         if let Err(error) = self.ack_settled(bus).await {
             tracing::warn!("ack of a finished note: {error}");
         }
-        if self.inbox.is_none() && self.pending.is_empty() {
-            self._lock = None;
-        }
+        self.loosen();
         self.resume(bus).await
     }
 
@@ -938,7 +986,7 @@ impl Bound {
                 owes.next().map(|_| ways::OWES)
             };
             if let Some(why) = why {
-                self.refuse_ready(bus, why).await?;
+                self.refuse_ready(bus, opts, why).await?;
             }
         }
         // A note that a `deliver` names passes the hold, and so does the round
@@ -1406,7 +1454,12 @@ pub(super) async fn readable(bus: &Bus, name: &str) -> Result<Option<Doc>> {
 /// closed is dropped. Every other note is its worker's own inbox's: this
 /// inbox ends it for itself alone. `again`: when to look once more at one
 /// whose clearing is not marked yet.
-pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> Result<()> {
+pub(super) async fn late(
+    bus: &Bus,
+    data: &std::path::Path,
+    d: Delivery,
+    again: std::time::Duration,
+) -> Result<()> {
     let Ok(msg) = &d.message else {
         return Ok(d.term().await?);
     };
@@ -1430,6 +1483,11 @@ pub(super) async fn late(bus: &Bus, d: Delivery, again: std::time::Duration) -> 
                 // The clearing is not marked yet, or the worker's own inbox
                 // may take it or close first: this inbox looks again after
                 // the drain could have come.
+                return Ok(d.nak(again).await?);
+            };
+            // Another bridge of this host may still act for the worker.
+            let locks = &bus.bound.locks;
+            let Some(_lock) = locks.share(data, &seat::lock(&seat)?)? else {
                 return Ok(d.nak(again).await?);
             };
             // The clearing is of the note itself, not of the word that it was moved.
@@ -1501,7 +1559,7 @@ impl Bridge {
             // seat's.
             let ours = bindings::host(&seen).is_none_or(|host| host == self.opts.host);
             let held = worker && read.is_err() && ours;
-            let mut bound = Bound::open(&self.bus, name, seen, at, &self.opts);
+            let mut bound = Bound::open(&self.bus, name, seen, at);
             bound.aside = failed;
             if !held && !bound.kept(&self.opts.host) && !self.listed().contains(name) {
                 return Ok(());
@@ -1603,6 +1661,14 @@ impl Bridge {
                 && let Some(tree) = seat::task_tree(&task, host)
             {
                 trees.add(tree, name, Tree::Busy);
+            }
+        }
+        // So does a topic of a control seat that another bridge of this host serves.
+        for b in self.bound.values().filter(|b| b.elsewhere && !b.worker()) {
+            if list(&b.seen, "asks").iter().any(dispatch::waiting)
+                && let Some(tree) = seat::task_tree(&seat::task(&b.seat), host)
+            {
+                trees.add(tree, &b.name, Tree::Busy);
             }
         }
         for (name, seat) in &self.seats {
@@ -1966,6 +2032,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_late_note_waits_through_a_clearing_not_yet_marked() {
         use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let coordinator = p.connect("coordinator");
@@ -2005,7 +2072,7 @@ mod tests {
         let mut late_inbox = bus.hub.consume("late-notes", &filters).await.unwrap();
         let again = Tuning::default().late_note();
         let d = late_inbox.next().await.unwrap().unwrap();
-        late(&bus, d, again).await.unwrap();
+        late(&bus, dir.path(), d, again).await.unwrap();
         let events = p.hub.events(&place);
         assert!(
             events
@@ -2023,7 +2090,7 @@ mod tests {
             .unwrap();
         p.clock.advance(chrono::Duration::seconds(31));
         let d = late_inbox.next().await.unwrap().unwrap();
-        late(&bus, d, again).await.unwrap();
+        late(&bus, dir.path(), d, again).await.unwrap();
         assert!(p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack));
         let end = &bus
             .hub
@@ -2047,7 +2114,7 @@ mod tests {
             });
         let place = bus.hub.send_note_to(&seat, word).await.unwrap().place;
         let d = late_inbox.next().await.unwrap().unwrap();
-        late(&bus, d, again).await.unwrap();
+        late(&bus, dir.path(), d, again).await.unwrap();
         assert!(p.hub.events(&place).contains(&kit::hub::memory::Ev::Ack));
         let end = &bus.hub.doc_get(key).await.unwrap().unwrap().value["end"];
         assert_eq!(end["cleared"]["revision"], at.0);
@@ -2060,6 +2127,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_moved_notes_drop_is_stated_when_its_word_comes_again() {
         use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
         let contracts = std::path::PathBuf::from("../../contracts");
         let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
         let builder = p.connect(&p.identity("builder"));
@@ -2131,7 +2199,7 @@ mod tests {
                 };
                 if *to == worker {
                     let again = Tuning::default().late_note();
-                    late(&bus, d, again).await.unwrap();
+                    late(&bus, dir.path(), d, again).await.unwrap();
                 } else {
                     let came = passed::arrived(&bus, "desk", &Default::default(), d).await;
                     assert!(came.unwrap().is_none());

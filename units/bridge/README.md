@@ -26,8 +26,11 @@ own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
 One bridge serves from a data directory: it holds `bridge.lock` there, and a
-second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped.
+second one ends at once. The seat loop itself takes a second one beside it, for the
+handover of hgl-ai#4089 ("Two bridges of one host"). The boot that it states is the machine's, so a restart
+of the program is not a new boot, and a stopped drain stays stopped, also where the
+clock was set in between: a boot is known by its id, and by its time only where the
+host or the stored answer has no id.
 
 SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
@@ -44,6 +47,22 @@ fails; a missing adaptor is a warning, since only its runtime is out.
 `tests/integration.rs` runs the built program on a live hub with the contracts'
 rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
 program, and the tests with the files that they read.
+
+## Two bridges of one host
+
+Both have the identity `bridge.HOST`, so the hub does not tell them apart. The lock
+file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its control
+seat's.
+
+- Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
+  writes and publishes nothing for it. It tries again at each beat. Only a
+  `req.bridge.bind` writes the worker's document without it, by its revision; the bridge
+  that runs the turn sees the change.
+- A request about a turn or a wait of such a seat goes to the host's own mailbox,
+  `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
+- Both write the drain record. The one whose write came second reads it again and decides
+  from that. `stopped` is answered only while nobody holds `DATA/bridge.finishing`, the
+  lock of a bridge that ends its last turns.
 
 ## The account report
 
@@ -193,8 +212,8 @@ slow one delays no turn.
 
 ## The library
 
-`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
+`Bridge::start` takes the kit hub as `bridge.<host>`, the host boot, its
+id (`way::boot_id`) and `Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program and `data_dir` for the local seat lock
 and activity. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
@@ -439,6 +458,57 @@ A control seat's note that names no issue opens no topic, as `note.triage`, whic
 a repository alone (#4554). Its turn is the seat's own: the request has no `topic` and
 no `binding.number`, it claims no tree, and `evt.bridge.turn` names the note and no task.
 
+### The deputy
+
+`src/deputy.rs`, `design/v3/9-chat.md` (hgl-ai#3959). The section `deputy` of the rules makes
+the seat, on the `host` that it names; no row of `seat` does. It runs one turn at a time over
+all threads, in the order of the notes. It opens no topic, also for a note that names a task,
+and writes no handoff.
+
+- **The binding is chosen for each turn:** the row of the menu that the note's `model` names,
+  else the default, also where the menu has lost the row. Its first free account is taken, at
+  the row's effort. An account is free where no hold is on it, `doc.coordinator.accounts` does
+  not say `spent`, `stop` or `signed-out` of it for the model, and the check before a turn
+  passes. That document's other causes are of a worker's place, or are looked at here (holds,
+  the age of a reading). Without the document the bridge's own readings decide.
+- **With no free account the note waits,** and the notes after it wait behind it, over all
+  threads. The last later note of its own thread that names a model picks for it: where that
+  row is free, the note goes on with it. An operator's `deliver` alone passes it. A note
+  whose document cannot be read keeps its place too, until that is repaired or the note is
+  dropped. The seat's document says so in `waits`, the first note's cause first: `model`
+  (the row), `notes`, `for`, `until` where it is known, and `spent` for allowances alone.
+  The seat is `limited` where the first one waits for spent allowances alone, else `held`.
+  `bridge status` gives that cause. It is looked at again at each step of the loop, so at
+  the latest at the next beat.
+- **A hold** on the fleet, or one that names no seat, leaves it out. One on its host, its role,
+  the seat or an account holds it, and a restart hold as every seat. One on a task does not: the
+  note is no work on that task.
+- **No session is kept.** `sessions` in the document lists what the turns left, from before
+  each turn starts. `seat-<runtime> forget` ends it after the turn, under the number 1 by which
+  roles names a session with no topic, and no turn starts meanwhile. One that fails, or takes
+  more than `usage_limit_s`, is asked again at the next beat. Until it is done that account
+  takes no turn, which would be in the same session; the others do. Where the seat is served
+  here no more, this host still ends the sessions that it has, and takes them out of the
+  document unless another host serves it. A document that cannot be read, or is another
+  seat's, ends none until it is repaired.
+- **The request** has `owner_thread`, read just before the admission, and `since`, the start of
+  the turn before. A thread that is not there, or is not by its contract, is left out.
+- **A turn that dies** has any outcome but `clean`, unless a person ended it. Where it had
+  published nothing, its end leaves a row for the note in `again` of the document, and the
+  note has one more turn, in its place. The note's own end stays the first turn. Otherwise
+  the row of the end has `died`, an `evt.bridge.note` that is published with it: `ended` by
+  that turn, with a `reason`. `spoke` in the turn has the ids of its events that are out or
+  still go: each is written with the event's draft, which a restart sends, and taken out if
+  the hub refuses the event. A turn that dies while all of them are drafts leaves a row in
+  `undecided`: its note waits until the drafts are settled. With every one refused the note
+  runs again; else the end gets its `died`, and `untold` until that is published. The end
+  stays in the document until all this is done, where a control seat else keeps its newest
+  alone. A seat that is served no more settles this before its release, also after a stop in
+  between: `doc.bridge.recovery.<seat>` says whose that is.
+- **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
+  for a log, and nothing else. The bridge writes the id of the turn's note into each of its
+  messages, and refuses one of any role in which the role wrote an id.
+
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
@@ -464,9 +534,13 @@ The bridge guesses no head.
 Both halves of a turn keep the saved binding, head and `can_write`. The end
 of a turn that never prepared is decided with its start in one write: both
 write nothing, and it owes nothing. One that says it acted all the same, by
-its messages alone too, is a crash, and none of its messages goes. Its relay
-sends nothing before the preparation is saved. A result of a model that the
-turn prepared not to run is a crash that proves no binding. A turn whose
+its messages alone too, is a crash, and none of its messages goes. Its layers
+are not taken, and its handoff only beside the recovery of the debt that it
+took up, where that recovery can pay it. A command sends nothing before its
+preparation is saved and confirmed, and one that acts before is a crash too: it
+proves no binding, and the start and checkpoint that were saved are what the
+recovery goes by. A result of a model that the turn prepared not to run is a crash that
+proves no binding. A turn whose
 private fields are lost is recovered from its published start. A writer's end claims that the forge has an unmoved head only where a
 round end, a done or the carried head shows it; else it owes that head, also
 when a bind displaced it. An owing end states the head committed for it, and
@@ -487,13 +561,14 @@ later refusal never moves it, and only a push of that head pays it. A result
 that names another head changes nothing. A push
 also pays the committed debts before it, each at its own head: those of its
 host, and those that a pushed writer's start stands on, whatever host owes
-them. The first writer of a carried task states its `carried` and `wrote`,
-also where a later bind did not repeat them. An ended or closing task's debt is
-tried again each hour, and the
-clearing waits for it. A closing note waits while its host owes work. A
+them. It pays no debt decided after the one it names. The first writer of a
+carried task states its `carried` and `wrote`, also where a later bind repeated
+neither, or one of the two. An ended or closing task's debt is tried again each
+hour, and the clearing waits for it. A closing note waits while its host owes work. A
 closing turn that ended busy, or that a restart cut short, runs again after
 30 s on a free tree, with the note it kept, and the task ends with the one
-that ran. A close whose notes did not all go, whose result shows no action,
+that ran. A close whose preparation was not accepted, or whose acceptance
+roles missed, whose notes did not all go, whose result shows no action,
 or that a bind displaced runs again; each note keeps an id per
 close and place, so none goes twice. Work that `--over` left behind stays owed on its
 host and keeps the tree there. A restart that cut a turn short runs the
@@ -576,7 +651,8 @@ Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`; a topic's `life`
-and `before`.
+and `before`. The deputy's: `waits`, `sessions`, `again`, `undecided`, in a turn `spoke` and
+`again`, and in a decided one `died` and `untold`.
 
 Not here yet: `full` and `replay`.
 
@@ -654,6 +730,7 @@ uncertain outcome leaves the draft for recovery.
   these is refused. A document that is not there is answered `missing`.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
+- The deputy sends less than the others (see "The deputy").
 - Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
   only (`create_issue`), in its task's repository and with `unit:*` labels alone.
   The bridge puts a first line in its text that names the role, task and seat
@@ -704,9 +781,8 @@ draft remains pending until its holder and sender support the same replay
 protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
-manifest names the note kinds and role events read by ID. The kit
-player only recognizes static filters (#2540). The tests check its
-diagnostics and exercise both the dynamic inbox and event recovery
+manifest names the note kinds and role events read by ID. The kit player
+gives notes to the inboxes that the bridge opens. The tests exercise both the dynamic inbox and event recovery
 under manifest read limits. `tests/contracts/workers.rs` runs one or two
 bridges with a scripted `roles` and seat adaptor. Live delivery order is
 tracked in #2538.
