@@ -11,7 +11,7 @@ use std::{
 const TESTS: &str = include_str!("../../../../tests.toml");
 
 /// `run.sh` has built the programs.
-pub fn run() {
+pub async fn run() {
     let built = std::env::var_os("LANDING_PROGRAMS").map(PathBuf::from);
     let built = built.expect("LANDING_PROGRAMS is not set: use run.sh");
     let dir = tempfile::tempdir().unwrap();
@@ -28,10 +28,11 @@ pub fn run() {
     }
     std::fs::copy(std::env::current_exe().unwrap(), pack.join("tests/landing")).unwrap();
     // As the step `compile` of recipe.toml packs them.
-    ok(Command::new("sh")
+    ok(tokio::process::Command::new("sh")
         .args(["-c", "tar -cf \"$1\" contracts/*/hub.toml", "sh"])
         .arg(artifacts.join("contracts.tar"))
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")));
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")))
+    .await;
 
     let tests: toml::Table = TESTS.parse().unwrap();
     let steps = tests["step"].as_array().unwrap();

@@ -121,7 +121,7 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
         built["base_sha"] = m.body["base"].clone();
         built["host"] = json!(HOST);
         let [head, unit] = ["head", "unit"].map(|k| m.body[k].as_str().unwrap());
-        built["tree"] = json!(forge.tree(head));
+        built["tree"] = json!(forge.tree(head).await);
         let mut build = built.clone();
         build["asked"] = json!({"request": m.to_json()});
         builder.doc_create(&key, build).await.unwrap();
@@ -143,7 +143,7 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
         for k in ["host", "builder"] {
             run[k] = json!(HOST);
         }
-        run["recipe_rev"] = json!(forge.recipe(head, unit));
+        run["recipe_rev"] = json!(forge.recipe(head, unit).await);
         let mut verdict = run.clone();
         verdict.as_object_mut().unwrap().remove("asked");
         verdict["word"] = run["status"].clone();
