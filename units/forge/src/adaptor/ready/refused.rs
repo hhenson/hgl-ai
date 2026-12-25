@@ -3,7 +3,7 @@
 //! what was wrong is put right meanwhile, and no other event is made for it.
 use super::{Attempt, Hub, Result, Stop, digest, hub_away, read_doc};
 use crate::adaptor::read::{backoff, transient_lookup};
-use hgl_ai_kit::{About, Draft};
+use hgl_ai_kit::{About, Draft, redact::redact};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -53,7 +53,7 @@ impl Refusal {
         Self {
             cause,
             to,
-            line: line.replace(char::is_control, " "),
+            line: redact(&line).replace(char::is_control, " "),
             paths: Vec::new(),
         }
     }

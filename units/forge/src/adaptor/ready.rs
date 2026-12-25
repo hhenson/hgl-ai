@@ -6,7 +6,8 @@ use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use axum::http::StatusCode;
 use hgl_ai_kit::{
     About, Doc, Handled, Hub, Message, Revision, Time,
-    hub::{Seat, is_host, is_id, is_repo, new_id},
+    hub::{Seat, is_host, is_repo, new_id},
+    redact::redact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -298,6 +299,8 @@ fn reject(why: &str) -> Stop {
 /// of it ([`Figures`]), and no control character. A checked branch or repository
 /// needs neither.
 fn shown(text: &str, quoted: usize) -> String {
+    // Masked first: a secret that is cut in two would not be known as one.
+    let text = redact(text);
     let mut line = text.chars().take(quoted).collect::<String>();
     if line.len() < text.len() {
         line.push('…');
@@ -311,37 +314,13 @@ const IMPL: &str = "impl";
 
 /// Its host, and the role of the worker seat that it must come from.
 fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
-    let host = msg.env.sender.strip_prefix("bridge.");
-    let Some(host) = host.filter(|host| is_host(host)) else {
-        return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
-    };
+    let headline = msg.body["headline"].as_str();
     if msg.env.kind != SUBJECT
         || msg.env.v != 1
-        || !msg.body["text"].as_str().is_some_and(|s| !s.is_empty())
-        || msg
-            .body
-            .get("override")
-            .is_some_and(|v| !v.as_str().is_some_and(is_id))
+        || !crate::schema::accepts("evt.roles.ready.v1", &msg.body)
+        || headline.is_some_and(|s| s.contains(char::is_control))
     {
         return Err(reject("the message is no valid evt.roles.ready.v1"));
-    }
-    let role = msg.env.role.as_deref();
-    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
-        return Err(refuse(
-            Cause::Unbound,
-            "the Ready is not from an implementor or a pin updater",
-        ));
-    };
-    if let Some(branch) = msg.body.get("branch")
-        && !branch.as_str().is_some_and(branch_ok)
-    {
-        return Err(refuse(
-            Cause::Branch,
-            format!(
-                "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
-                shown(&branch.to_string(), quoted)
-            ),
-        ));
     }
     // Compatibility with v1 examples. Authorship never grants ownership.
     if let Some(row) = msg.body.get("ready_authors") {
@@ -349,19 +328,31 @@ fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
         let about = msg.env.about.as_ref().ok_or_else(wrong)?;
         if row["task"]["repo"].as_str() != about.repo.as_deref()
             || row["task"]["issue"].as_u64() != about.issue
-            || !row["families"].as_array().is_some_and(|a| {
-                a.iter().all(|v| {
-                    v.as_str().is_some_and(|s| {
-                        s.len() <= 23
-                            && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                            && s.bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    })
-                })
-            })
         {
             return Err(wrong());
         }
+    }
+    let host = msg.env.sender.strip_prefix("bridge.");
+    let Some(host) = host.filter(|host| is_host(host)) else {
+        return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
+    };
+    let role = msg.env.role.as_deref();
+    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
+        return Err(refuse(
+            Cause::Unbound,
+            "the Ready is not from an implementor or a pin updater",
+        ));
+    };
+    if let Some(branch) = msg.body["branch"].as_str()
+        && !branch_ok(branch)
+    {
+        return Err(refuse(
+            Cause::Branch,
+            format!(
+                "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
+                shown(branch, quoted)
+            ),
+        ));
     }
     Ok((host, worker))
 }
@@ -512,7 +503,7 @@ async fn checked(
                     "the Ready names no branch, and the task has none yet: name it",
                 )
             };
-            claim.ok_or_else(none)?.branch
+            claim.filter(|claim| !claim.unsent).ok_or_else(none)?.branch
         }
     };
     if branch == ingress.main_branch {
@@ -789,14 +780,21 @@ async fn publish(
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
             // The reply to its creation can have been lost.
-            ingress.claims.add(&key, &intent);
+            if intent.unsent {
+                ingress.claims.remove(&key);
+            } else {
+                ingress.claims.add(&key, &intent);
+            }
             Some((intent, doc.revision))
         }
-        None => None,
+        None => {
+            ingress.claims.remove(&key);
+            None
+        }
     };
     worker::check(hub, work, attempt).await?;
     let (mut intent, mut revision) = match saved {
-        Some((intent, revision)) => {
+        Some((mut intent, revision)) => {
             if intent.refused.contains(&work.id) {
                 let unknown = || {
                     let why = "Ready was previously refused by the forge: send a new Ready";
@@ -806,30 +804,35 @@ async fn publish(
                 return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {
-                let closed = match intent.pr.or(intent.created) {
-                    Some(pr) => record::closed(hub, name, pr)
-                        .await
-                        .map_err(|_| hub_away())?
-                        .then_some(pr),
-                    None if intent.is_lost() => ready.lost_closed(&intent).await?,
-                    None => None,
-                };
-                if let Some(pr) = closed {
+                if intent.unsent && intent.pr.is_none() && intent.created.is_none() {
+                    intent.branch = work.branch.clone();
+                    intent.tips.clear();
+                } else {
+                    let closed = match intent.pr.or(intent.created) {
+                        Some(pr) => record::closed(hub, name, pr)
+                            .await
+                            .map_err(|_| hub_away())?
+                            .then_some(pr),
+                        None if intent.is_lost() => ready.lost_closed(&intent).await?,
+                        None => None,
+                    };
+                    if let Some(pr) = closed {
+                        return Err(refuse(
+                            Cause::Branch,
+                            format!(
+                                "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
+                                intent.branch
+                            ),
+                        ));
+                    }
                     return Err(refuse(
                         Cause::Branch,
                         format!(
-                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
-                            intent.branch
+                            "the task's branch is {}, not {}: push the work there",
+                            intent.branch, work.branch
                         ),
                     ));
                 }
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "the task's branch is {}, not {}: push the work there",
-                        intent.branch, work.branch
-                    ),
-                ));
             }
             if intent.repository != full
                 || intent.issue != issue
@@ -845,6 +848,9 @@ async fn publish(
                 && own != named
             {
                 return Err(other_pr(own, named));
+            }
+            if intent.unsent {
+                ingress.claims.is_free(hub, &key, &intent).await?;
             }
             (intent, Some(revision))
         }
@@ -866,7 +872,7 @@ async fn publish(
                 tips: Vec::new(),
                 sent: None,
             };
-            ingress.claims.is_free(&key, &intent)?;
+            ingress.claims.is_free(hub, &key, &intent).await?;
             (intent, None)
         }
     };
@@ -1023,13 +1029,22 @@ async fn publish(
             if let Some(held) = held.as_deref_mut() {
                 held.writing().await?;
             }
+            let reservation = if prior.is_none() || intent.unsent {
+                Some(ingress.claims.begin(hub, &key, &intent).await?)
+            } else {
+                None
+            };
             let available = match prior {
                 Some(revision) => revision,
-                None => {
-                    ingress.claims.reserve(&key, &intent)?;
-                    let created = hub.doc_create(&key, json!(intent)).await;
-                    created.map_err(|_| hub_away())?
-                }
+                None => match hub.doc_create(&key, json!(intent)).await {
+                    Ok(revision) => revision,
+                    Err(err) => {
+                        if let Some(reservation) = reservation {
+                            reservation.release(hub, &err).await;
+                        }
+                        return Err(hub_away());
+                    }
+                },
             };
             intent.unsent = false;
             intent.sent = Some(hub.clock().now());
@@ -1037,10 +1052,20 @@ async fn publish(
                 // The branch had no pull request while it was at these.
                 intent.tips.clear();
             }
-            let claim = hub
-                .doc_update(&key, json!(intent), available)
-                .await
-                .map_err(|_| hub_away())?;
+            let claim = match hub.doc_update(&key, json!(intent), available).await {
+                Ok(claim) => {
+                    if let Some(reservation) = reservation {
+                        reservation.confirm();
+                    }
+                    claim
+                }
+                Err(err) => {
+                    if let Some(reservation) = reservation {
+                        reservation.release(hub, &err).await;
+                    }
+                    return Err(hub_away());
+                }
+            };
             match ready.open(&mut intent, &base, &files).await {
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => {
@@ -1062,6 +1087,7 @@ async fn publish(
                         intent.reasons.insert(work.id.clone(), why.clone());
                     }
                     intent.restore(hub, &key, claim).await?;
+                    ingress.claims.remove(&key);
                     return Err(reason);
                 }
             }
