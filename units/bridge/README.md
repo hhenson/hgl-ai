@@ -488,9 +488,14 @@ and writes no handoff.
   stays in the document until all this is done, where a control seat else keeps its newest
   alone. A seat that is served no more settles this before its release, also after a stop in
   between: `doc.bridge.recovery.<seat>` says whose that is.
-- **It may send** `evt.roles.question`, `evt.roles.run`, `req.forge.find` and the two requests
-  for a log, and nothing else. The bridge writes the id of the turn's note into each of its
-  messages, and refuses one of any role in which the role wrote an id.
+- **It may send** `evt.roles.question` of type `message`, `evt.roles.run`, `req.owner.find`, `req.forge.find` and
+  the two requests for a log, and nothing else.
+- **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
+  `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
+  `doc.coordinator.accounts`. Every other document of these units is private: among them
+  `doc.deploy.set`, which holds the pending requests, and `doc.notifier.item.*`, whose failures
+  can quote the servers and addresses of the owner's channels. `doc.usage.cost.*`, `model.*`
+  and `host.*` and `doc.notifier.report` are to be added once a unit writes them.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
@@ -707,13 +712,14 @@ uncertain outcome leaves the draft for recovery.
 
 `note_send.rs` takes `read`, `list` and `send` of `cmd.bridge.relay` (#3669).
 
-- `read` and `list` have one limit: `doc.rules.rules`, and what lies under
+- `read` and `list` have one limit for every role but the deputy, which reads more
+  (see "The deputy"): `doc.rules.rules`, and what lies under
   `doc.state.`, `doc.owner.thread.`, `doc.builder.build.`, `doc.tester.run.` and
   `doc.rules.archive.`, the kept revisions of the rules. A prefix above one of
   these is refused. A document that is not there is answered `missing`.
 - `version()` says which role may send which kind. `req.coordinator.again` is the
   controller's alone.
-- The deputy sends less than the others (see "The deputy").
+- The deputy has a list of its own, and sends less than the others (see "The deputy").
 - Every role may send `req.forge.find`. A worker's `req.forge.write` is a new issue
   only (`create_issue`), in its task's repository and with `unit:*` labels alone.
   The bridge puts a first line in its text that names the role, task and seat
@@ -722,12 +728,15 @@ uncertain outcome leaves the draft for recovery.
   other role sends v1 (#4554). Only v3 has `close_issue`, so only triage closes an issue.
 - A refusal gives the bridge's own reason in one line, masked and cut. An error of
   the hub or of a library gives no detail.
+- A request that no unit takes says so, and the turn goes on.
 - A request with no answer gives `unknown` with its id. So does a build or test
   request whose draft may be saved, since a replay may send it. An event that is
   not confirmed gives its id in `error` alone.
 - `evt.roles.question` names its thread in `about.ask`. A `message` may go to a
   question (`q-`) or to a conversation that the owner started (`c-`, #3867); `ask`
   and `withdraw` name a question. A message leaves no ask open.
+- Into a `message` of a control seat, also in a topic, the bridge writes as `note` the id of
+  the note that started the turn, where one alone did. It refuses a `note` that a role wrote.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one
