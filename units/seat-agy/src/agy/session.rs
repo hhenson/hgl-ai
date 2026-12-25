@@ -517,12 +517,22 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
     };
     let unified = link(auth::UNIFIED)?;
     let legacy = link(auth::LEGACY)?;
-    // The sidecar is optional. The CLI can rotate or remove it after where,
-    // and cap may not grant it, so only its link is checked (#2806).
+    // The CLI uses the unified token only beside the session file. Cap may not
+    // grant that file, and nobody reads it, so its link is enough (#2806)
+    // unless the file is known to be gone.
     let sidecar = link(auth::SIDECAR)?;
+    let gone = |file: &Path| {
+        file.symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    };
     let (name, source) = match (unified, legacy, sidecar) {
         (None, None, None) => return Ok(None),
-        (Some(file), None, _) => (auth::UNIFIED, file),
+        (Some(file), None, Some(session)) if !gone(&session) => (auth::UNIFIED, file),
+        (Some(_), None, _) => {
+            return Err(io::Error::other(
+                "binding login changed, refresh with where",
+            ));
+        }
         (None, Some(file), None) if file.is_absolute() => (auth::LEGACY, file),
         (Some(file), Some(alias), None) if alias == Path::new(auth::UNIFIED) => {
             (auth::LEGACY, file)
