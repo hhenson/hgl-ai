@@ -217,30 +217,53 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn drain_honors_configured_timeout_and_keeps_read_bytes() {
-        for secs in [1u64, 7] {
-            let (mut writer, mut reader) = tokio::io::duplex(64);
-            writer.write_all(b"2.1.0 (Claude Code)\n").await.unwrap();
-            let mut bytes = Vec::new();
-            let before = tokio::time::Instant::now();
-            let got = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(secs)).await;
-            let after = tokio::time::Instant::now();
-            got.unwrap();
-            assert_eq!(bytes, b"2.1.0 (Claude Code)\n");
-            assert_eq!(after.duration_since(before), Duration::from_secs(secs));
-            drop(writer);
+        // A configured wait longer than the 2s default keeps reading across a virtual gap
+        // and completes on EOF with all bytes retained.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let mut bytes = Vec::new();
+        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(7));
+        tokio::pin!(waiting);
+        writer.write_all(b"2.1.0 ").await.unwrap();
+        tokio::select! {
+            biased;
+            res = &mut waiting => panic!("drain ended before EOF: {res:?}"),
+            () = tokio::time::advance(Duration::from_secs(3)) => {}
         }
+        writer.write_all(b"(Claude Code)\n").await.unwrap();
+        drop(writer);
+        waiting.await.unwrap();
+        assert_eq!(bytes, b"2.1.0 (Claude Code)\n");
 
-        // EOF finishes immediately without waiting for drain_timeout.
+        // A still-open writer does not hang drain once virtual time passes the configured
+        // wait, and bytes read earlier are kept.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"kept\n").await.unwrap();
+        let mut bytes = Vec::new();
+        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(1));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            res = &mut waiting => panic!("drain ended while pipe stayed open: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        waiting.await.unwrap();
+        assert_eq!(bytes, b"kept\n");
+        drop(writer);
+
+        // EOF finishes immediately without advancing virtual time.
         let (mut writer, mut reader) = tokio::io::duplex(64);
         writer.write_all(b"done\n").await.unwrap();
         drop(writer);
         let mut bytes = Vec::new();
-        let before = tokio::time::Instant::now();
-        let got = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(9)).await;
-        let after = tokio::time::Instant::now();
-        got.unwrap();
+        let waiting = drain(&mut reader, &mut bytes, 4096, Duration::from_secs(9));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            res = &mut waiting => res.unwrap(),
+            () = std::future::ready(()) => panic!("drain did not finish at EOF"),
+        }
         assert_eq!(bytes, b"done\n");
-        assert_eq!(after.duration_since(before), Duration::ZERO);
 
         // Output exceeding the bound still fails during drain.
         let (mut writer, mut reader) = tokio::io::duplex(64);

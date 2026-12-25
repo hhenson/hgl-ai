@@ -109,6 +109,26 @@ async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
     Ok(())
 }
 
+fn show_prompt(
+    by: &str,
+    address: Option<String>,
+    device_code: Option<String>,
+    exited: bool,
+    mut out: impl FnMut(&Value),
+) -> Result<String, Failed> {
+    let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
+    if by == "device" {
+        let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
+        out(&json!({"line": "code", "address": address, "code": code}));
+        Ok(code)
+    } else if exited {
+        Err(failed("refused", "the CLI ended before it had the code"))
+    } else {
+        out(&json!({"line": "code", "address": address}));
+        Ok(address)
+    }
+}
+
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
 /// line, `None` at the end of input), read off the runtime's thread so that the sign-in
 /// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
@@ -181,24 +201,15 @@ pub async fn login(
                 }
             }
         };
-        let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
-        let sent = std::cell::Cell::new(false);
-        let shown = if by == "device" {
-            let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
-            out(&json!({"line": "code", "address": address, "code": code}));
+        let exited = exited_status.is_some();
+        let shown = show_prompt(by, address, device_code, exited, &mut out)?;
+        if by == "device" {
             drop(stdin.take());
-            sent.set(true);
-            code
-        } else {
-            out(&json!({"line": "code", "address": address}));
-            address
-        };
+        }
         if let Some(status) = exited_status {
-            if !sent.get() {
-                return Err(failed("refused", "the CLI ended before it had the code"));
-            }
             return Ok::<_, Failed>((status.success(), shown));
         }
+        let sent = std::cell::Cell::new(by == "device");
         let submit = async {
             if by == "device" {
                 return Ok(());
@@ -359,29 +370,85 @@ mod tests {
         assert!(!native.exists());
     }
 
+    #[test]
+    fn exited_pasted_login_publishes_no_address() {
+        let url = "https://claude.ai/oauth/authorize?code=true&state=x";
+        let mut lines = Vec::new();
+        let err = show_prompt("pasted", Some(url.into()), None, true, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap_err();
+        assert_eq!(err.code, Some("refused"));
+        assert!(err.error.contains("before it had the code"), "{err:?}");
+        assert!(lines.is_empty());
+
+        let shown = show_prompt("pasted", Some(url.into()), None, false, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap();
+        assert_eq!(shown, url);
+        assert_eq!(lines, [json!({"line": "code", "address": url})]);
+
+        lines.clear();
+        let code = Some("ABCD-EFGH".into());
+        let shown = show_prompt("device", Some(url.into()), code, true, |v| {
+            lines.push(v.clone());
+        })
+        .unwrap();
+        assert_eq!(shown, "ABCD-EFGH");
+        assert_eq!(
+            lines,
+            [json!({"line": "code", "address": url, "code": "ABCD-EFGH"})]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn drain_prompt_honors_drain_timeout_and_reads_buffered_prompt() {
-        for secs in [1u64, 6] {
-            let (_writer, reader) = tokio::io::duplex(64);
-            let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
-            let before = tokio::time::Instant::now();
-            let got = drain_prompt(read_prompt(&mut lines), Duration::from_secs(secs)).await;
-            let after = tokio::time::Instant::now();
-            assert_eq!(got, (None, None));
-            assert_eq!(after.duration_since(before), Duration::from_secs(secs));
-        }
-
-        let (mut writer, reader) = tokio::io::duplex(128);
-        writer
-            .write_all(b"Device code: ABCD-EFGH\nhttps://login.example/device\n")
-            .await
-            .unwrap();
-        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
-        let before = tokio::time::Instant::now();
-        let got = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6)).await;
-        let after = tokio::time::Instant::now();
         let url = "https://login.example/device";
+
+        // A configured wait longer than the 2s default keeps reading across a virtual gap
+        // and returns the prompt once controlled input arrives.
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6));
+        tokio::pin!(waiting);
+        writer.write_all(b"Device code: ABCD-EFGH\n").await.unwrap();
+        tokio::select! {
+            biased;
+            got = &mut waiting => panic!("drain_prompt ended before URL: {got:?}"),
+            () = tokio::time::advance(Duration::from_secs(3)) => {}
+        }
+        let line = format!("{url}\n");
+        writer.write_all(line.as_bytes()).await.unwrap();
+        drop(writer);
+        let got = waiting.await;
         assert_eq!(got, (Some(url.into()), Some("ABCD-EFGH".into())));
-        assert_eq!(after.duration_since(before), Duration::ZERO);
+
+        // A buffered prompt already in the pipe finishes without advancing virtual time.
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let prompt = format!("Device code: ABCD-EFGH\n{url}\n");
+        writer.write_all(prompt.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6));
+        tokio::pin!(waiting);
+        let got = tokio::select! {
+            biased;
+            got = &mut waiting => got,
+            () = std::future::ready(()) => panic!("buffered prompt did not finish"),
+        };
+        assert_eq!(got, (Some(url.into()), Some("ABCD-EFGH".into())));
+
+        // An open stream with no address finishes once virtual time passes the configured wait.
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let waiting = drain_prompt(read_prompt(&mut lines), Duration::from_secs(1));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            got = &mut waiting => panic!("drain_prompt ended while open: {got:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(waiting.await, (None, None));
     }
 }
