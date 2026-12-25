@@ -876,6 +876,7 @@ words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused, and so is one whose `role` the contract does not have (#4161).
+`evt.bridge.turn` is read as v2 and as v3, and `doc.bridge.seat` too.
 
 The deputy, the control seat that answers the owner, works on no task (#3857).
 Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
@@ -945,6 +946,9 @@ its binding is no longer in force, if the implementor's Ready is in hand or
 another turn has followed, if the reviewer owes no receipt, or if the worker is
 a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
 its own way and counts as no failure.
+
+A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
+is a failed turn like any other. The escalation gives the provider's message.
 
 A turn that ended `prep-failed` did not run: the role could not prepare it, for
 example its checkout (#4419). It is treated as a failed turn, but the second one

@@ -99,6 +99,70 @@ async fn a_reviewers_crash_repeats_its_request_until_the_last_try() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+const REFUSED: &str = "This content was flagged for possible risk.";
+
+/// The provider refused the turn, which only v3 can say.
+fn refused(m: &mut Message) {
+    m.env.v = 3;
+    m.body["ending"] = json!({"kind":"refused","why":REFUSED});
+}
+
+#[tokio::test]
+async fn a_refused_turn_is_run_again_and_told_as_a_crashed_one_is() {
+    let (mut p, unit, ctx) = coding().await;
+    for n in 1..=4 {
+        let last = notes(&p).pop();
+        let end = failed(&p, &format!("refused-{n}"), |m| {
+            if let Some(note) = last {
+                m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+            }
+            refused(m);
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            let out = (notes(&p).len(), told(&p).len());
+            assert_eq!(out, (n.min(3), n / 4));
+        }
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    let why = reason(&said);
+    assert!(why.contains("ending refused"), "{why}");
+    assert!(why.contains(REFUSED), "{why}");
+    // No account is held back for it.
+    assert_eq!(quota::waiting(&ctx).await, 0);
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_reviewers_refused_turn_repeats_its_request_on_the_same_binding() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let end = reviewer_turn(&p, "failed", "refused-1", &first, refused);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (2, 0));
+    }
+    let next = asks(&p).pop().unwrap();
+    assert_eq!(next.env.recipient(), first.env.recipient());
+    assert_eq!(next.body["review"], first.body["review"]);
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_end_is_told_from_v3_as_from_v2() {
+    for v in [2, 3] {
+        let (p, _, ctx) = coding().await;
+        play(&ctx, &idle(&p, "idle-1", |m| m.env.v = v)).await;
+        let said = told(&p);
+        assert_eq!(said.len(), 1, "v{v}");
+        assert_eq!(said[0].body["rule"], "worker-stalled", "v{v}");
+    }
+}
+
 #[tokio::test]
 async fn the_number_of_tries_is_a_setting() {
     let file = HostFile::new("failed-turns");
