@@ -1750,9 +1750,8 @@ mod tests {
         let is_executor =
             |c: &Value| c["name"] == "executor" && c["level"] == "ok" && c["detail"] == "host-a";
         assert!(checks.iter().any(is_executor), "{report}");
-        let started = async {
-            while watch.next().await.unwrap().unwrap().value["status"] == "queued" {}
-        };
+        let started =
+            async { while watch.next().await.unwrap().unwrap().value["status"] == "queued" {} };
         tokio::select! {
             ended = &mut served => panic!("serve ended early: {:?}", ended.err()),
             () = started => {}
