@@ -217,7 +217,7 @@
             "base": {
               "type": "string",
               "pattern": "^[0-9a-f]{40}$",
-              "description": "The commit of `main` that the gate names, a full hash; never the moving branch."
+              "description": "The commit of `main`, or a staged merge that the lander keeps on the forge, that the gate names, a full hash; never the moving branch."
             }
           },
           "required": [

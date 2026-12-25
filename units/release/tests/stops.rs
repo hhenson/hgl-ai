@@ -2,8 +2,11 @@
 //! run and of a sync, whatever is looked at again, and wherever the unit is cut off. Time is
 //! the scripted clock's. What a run waits for at its proofs is in `prove.rs`.
 use chrono::Duration;
-use hgl_ai_kit::{Hub, clock::utc_stamp};
-use hgl_ai_release::sync::Syncer;
+use hgl_ai_kit::{Hub, clock::utc_stamp, hub::new_id};
+use hgl_ai_release::{
+    prepare::{Act, Asked, Started},
+    sync::Syncer,
+};
 use serde_json::json;
 
 #[path = "support/inputs.rs"]
@@ -32,14 +35,18 @@ async fn stopped() -> Bench {
     bench
 }
 
-/// The run goes on, as `again` lets it.
+/// The operator's `again`.
 async fn again(bench: &Bench) {
-    let on = |run: &mut serde_json::Value| {
-        run.as_object_mut().unwrap().remove("stop");
-        let steps = run["steps"].as_array_mut().unwrap();
-        steps.retain(|s| s["state"] != "stopped");
+    let asked = Asked {
+        id: &new_id(),
+        repo: "hgraph",
+        run: None,
+        version: None,
+        reason: None,
+        act: Act::Again,
     };
-    bench.change("hgraph", on).await;
+    let went = bench.preparer().act(&asked).await.unwrap();
+    assert_eq!(went, Started::Yes);
 }
 
 // --- A run -------------------------------------------------------------------------------
