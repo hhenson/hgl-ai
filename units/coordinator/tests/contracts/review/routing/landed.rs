@@ -1034,10 +1034,7 @@ async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_sa
             match cause {
                 "spent" => {
                     let (key, _) = quota::reading(&ctx, "codex-b").await;
-                    revise(&p, "usage", &key, |r| {
-                        r["limit_reached"] = json!("primary")
-                    })
-                    .await;
+                    revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
                 }
                 "signed-out" => {
                     let mut out = read_login(50, "host-b", "codex-b", false);
