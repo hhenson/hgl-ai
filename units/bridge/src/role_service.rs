@@ -26,11 +26,14 @@ pub(super) struct Job {
 
 impl Job {
     /// Keep the vendor account fingerprint from the login reading that let the
-    /// model start with the turn in the seat's document (hgl-ai#5247).
+    /// model start with the turn in the seat's document, or explicit `null`
+    /// when no reading stood at start so a later reading cannot fill in for a
+    /// new turn (hgl-ai#5247).
     pub fn with_account(&mut self, account: Option<&str>) {
-        if let Some(account) = account.filter(|s| accounts::is_fingerprint(s)) {
-            self.turn[accounts::TURN_ACCOUNT] = json!(account);
-        }
+        let value = account
+            .filter(|s| accounts::is_fingerprint(s))
+            .map_or(Value::Null, |s| json!(s));
+        self.turn[accounts::TURN_ACCOUNT] = value;
     }
 }
 

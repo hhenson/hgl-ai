@@ -392,3 +392,196 @@ async fn a_distilling_close_waits_for_its_login_and_so_does_its_second_run() {
     running.stop().await.unwrap();
     w.check();
 }
+
+impl W {
+    /// Wait until the latest reading of `login` shows `account` signed in.
+    async fn read_account(&self, account: &str) {
+        while !self
+            .h
+            .events("evt.bridge.account")
+            .into_iter()
+            .rev()
+            .find(|m| m.body["login"] == "login")
+            .is_some_and(|m| m.body["signed_in"] == true && m.body["account"] == account)
+        {
+            self.beats(1).await;
+        }
+    }
+}
+
+fn usage_message(seat: Value, binding: Option<u64>, supplied: &str) -> Value {
+    let mut body = json!({
+        "kind": "provider_turn",
+        "runtime": "codex",
+        "account": supplied,
+        "host": PLAYED_HOST,
+        "seat": seat,
+        "provider": "gpt",
+        "family": "gpt",
+        "model": "model-a",
+        "at": "20261219T120000Z",
+        "input_tokens": 10,
+        "output_tokens": 5
+    });
+    if let Some(number) = binding {
+        body["task"] = json!({"repo": "demo", "issue": 12});
+        body["binding"] = json!(number);
+        json!({"kind": "evt.roles.run", "about": {"repo": "demo", "issue": 12}, "body": body})
+    } else {
+        json!({"kind": "evt.roles.run", "body": body})
+    }
+}
+
+/// A forced start (`deliver`) when the login has no reading records explicit
+/// absence (`null`) on the turn: even if a vendor account signs in before
+/// `evt.roles.run` is sent, no run event is published and the turn's end still
+/// goes out (hgl-ai#5247).
+#[tokio::test(start_paused = true)]
+async fn a_forced_start_with_no_reading_never_takes_a_later_sign_in_for_run_usage() {
+    let mut w = W::new().await;
+    says(&w, signed_out());
+    let mut answer = wrote(H1);
+    answer["messages"] = json!([usage_message(
+        json!(worker("impl")),
+        Some(1),
+        "0123456789ab"
+    )]);
+    w.roles.answers(answer);
+    w.roles.gate(1);
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let place = w.assign("forced").await;
+    w.kept("held", "login login: not signed in", 1).await;
+
+    ways::done(
+        &w.h,
+        "r1",
+        ways::override_of("deliver", ways::at("forced", "none")),
+    )
+    .await;
+    let doc = w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+    assert_eq!(doc["turn"].get("account"), Some(&Value::Null));
+
+    // A vendor account signs in before the forced turn emits evt.roles.run.
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_account(GUARDED).await;
+    w.roles.release(1).await;
+    w.h.ack(&place).await;
+
+    assert!(w.h.events("evt.roles.run").is_empty());
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["turns"][0]["published"], true);
+    assert_eq!(doc["turns"][0]["body"]["phase"], "ended");
+    assert_eq!(doc["turns"][0]["body"]["outcome"], "clean");
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// Real admission on a worker, a topic, and a control seat records the
+/// admitting vendor account fingerprint on the seat document's `turn`, keeps
+/// it when the login switches accounts mid-turn (without leaking it on
+/// `evt.bridge.seat`), and preserves it across a bridge restart (hgl-ai#5247).
+#[tokio::test(start_paused = true)]
+async fn real_admission_keeps_the_admitted_account_across_mid_turn_changes_and_restart() {
+    const OTHER: &str = "0123456789ab";
+    const BOGUS: &str = "deadbeef0000";
+    let mut w = W::new().await;
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+
+    // 1. Worker admission (`bound.rs`).
+    let mut w_answer = wrote(H1);
+    w_answer["messages"] = json!([usage_message(json!(worker("impl")), Some(1), BOGUS)]);
+    w.roles.answer(1, w_answer);
+    w.roles.gate(1);
+    let p1 = w.assign("w1").await;
+    let doc = w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+    assert_eq!(doc["turn"]["account"], GUARDED);
+    says(&w, figures(OTHER, w.h.p.clock.now()));
+    w.read_account(OTHER).await;
+    w.roles.release(1).await;
+    w.h.ack(&p1).await;
+
+    // 2. Topic admission (`topics.rs`).
+    let topic_seat = json!({"kind": "topic", "name": "desk", "repo": "demo", "issue": 12});
+    w.roles.answer(
+        2,
+        json!({
+            "outcome": "clean",
+            "messages": [usage_message(topic_seat.clone(), Some(1), BOGUS)],
+            "run": {"session": "model-a-[desk-demo#12]", "result_ok": true}
+        }),
+    );
+    w.roles.gate(2);
+    let p2 = w.h.send_task("t1").await;
+    let doc = w.until(TOPIC, |d| d["turn"]["prepared"].is_object()).await;
+    assert_eq!(doc["turn"]["account"], OTHER);
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    w.read_account(GUARDED).await;
+    w.roles.release(2).await;
+    w.h.ack(&p2).await;
+
+    // 3. Control seat admission (`dispatch.rs`).
+    let control_seat = json!({"kind": "control", "name": "desk"});
+    w.roles.answer(
+        3,
+        json!({
+            "outcome": "clean",
+            "messages": [usage_message(control_seat.clone(), None, BOGUS)],
+            "run": {"session": "model-a-[desk]", "result_ok": true}
+        }),
+    );
+    w.roles.gate(3);
+    let p3 = w.h.send("c1").await;
+    let doc = w.until(SEAT, |d| d["turn"]["id"].is_string()).await;
+    assert_eq!(doc["turn"]["account"], GUARDED);
+    says(&w, figures(OTHER, w.h.p.clock.now()));
+    w.read_account(OTHER).await;
+    w.roles.release(3).await;
+    w.h.ack(&p3).await;
+
+    let runs = w.h.events("evt.roles.run");
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].body["seat"], json!(worker("impl")));
+    assert_eq!(runs[0].body["account"], GUARDED);
+    assert_eq!(runs[1].body["seat"], topic_seat);
+    assert_eq!(runs[1].body["account"], OTHER);
+    assert_eq!(runs[2].body["seat"], control_seat);
+    assert_eq!(runs[2].body["account"], GUARDED);
+    for beat in w.h.events("evt.bridge.seat") {
+        assert!(
+            beat.body["turn"].get("account").is_none(),
+            "leaked private turn.account in evt.bridge.seat: {}",
+            beat.body
+        );
+    }
+
+    // 4. Restart during a real-admitted turn keeps `turn.account` on disk and
+    // recovers cleanly even after the login switches accounts.
+    w.roles.hold(4);
+    w.roles.pipes_reply(4);
+    let p4 = w.h.send_task("t2").await;
+    w.roles.replied(4).await;
+    let doc = w.until(TOPIC, |d| d["turn"]["prepared"].is_object()).await;
+    assert_eq!(doc["turn"]["account"], OTHER);
+    running.stop().await.unwrap();
+    std::fs::remove_file(w.roles.0.join("hold.4")).unwrap();
+    assert_eq!(w.h.doc(TOPIC).await["turn"]["account"], OTHER);
+
+    says(&w, figures(GUARDED, w.h.p.clock.now()));
+    let running = w.start().await;
+    w.h.ack(&p4).await;
+    let doc = w
+        .until(TOPIC, |d| {
+            d.get("turn").is_none()
+                && d["turns"]
+                    .as_array()
+                    .is_some_and(|t| t.len() == 2 && t[1]["published"] == true)
+        })
+        .await;
+    assert_eq!(doc["turns"][1]["body"]["ending"]["kind"], "restart");
+    assert_eq!(doc["turns"][1]["body"]["account"], "login");
+    running.stop().await.unwrap();
+    w.check();
+}

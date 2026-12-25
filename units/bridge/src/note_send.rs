@@ -531,8 +531,9 @@ impl Handler {
     }
 
     /// The vendor account fingerprint for `evt.roles.run` (hgl-ai#5247):
-    /// from the turn in the seat's document, else (a turn started by an older
-    /// bridge) from the login's standing reading. Never made up.
+    /// from the turn in the seat's document, else (only when the field is
+    /// absent, for a turn started by an older bridge) from the login's standing
+    /// reading. Never made up.
     async fn run_account(&self) -> Result<Option<String>> {
         let mut doc = self.doc.lock().await;
         if doc.value.is_null() {
@@ -540,19 +541,21 @@ impl Handler {
         }
         let turn = &doc.value["turn"];
         ensure!(turn["id"] == self.turn, "turn ended");
-        let saved = turn[accounts::TURN_ACCOUNT]
-            .as_str()
-            .filter(|s| accounts::is_fingerprint(s))
-            .map(str::to_owned);
+        let recorded = turn.get(accounts::TURN_ACCOUNT).cloned();
         drop(doc);
-        if saved.is_some() {
-            return Ok(saved);
+        match recorded {
+            Some(Value::String(fp)) if accounts::is_fingerprint(&fp) => Ok(Some(fp)),
+            // New turns record explicit `null` when no reading stood at start:
+            // never fall back to a later standing reading.
+            Some(_) => Ok(None),
+            // Absent field: turn started by an older bridge; fall back to
+            // the login's standing reading.
+            None => Ok(self
+                .bus
+                .link
+                .as_ref()
+                .and_then(|link| link.logins().account(&self.cfg))),
         }
-        Ok(self
-            .bus
-            .link
-            .as_ref()
-            .and_then(|link| link.logins().account(&self.cfg)))
     }
 
     pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
@@ -2285,7 +2288,11 @@ mod relay_tests {
         let mut job = Job::new(&cfg, &Value::Null, 1, &note, 1, now);
         for raw in ["user@example.org", "5E1F0C2A9B77", "5e1f0c2a9b7", ""] {
             job.with_account(Some(raw));
-            assert!(job.turn.get(accounts::TURN_ACCOUNT).is_none(), "{raw:?}");
+            assert_eq!(
+                job.turn.get(accounts::TURN_ACCOUNT),
+                Some(&Value::Null),
+                "{raw:?}"
+            );
         }
     }
 
@@ -2622,12 +2629,14 @@ mod relay_tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// With neither a turn account nor a standing reading, no evt.roles.run is
-    /// sent, a warning naming the turn id is logged, and the turn's end still
-    /// goes out (hgl-ai#5247).
+    /// With neither a turn account nor a standing reading — or a new turn
+    /// forced to start with explicit absence even if an account signs in
+    /// before send — no evt.roles.run is sent, a warning naming the turn id is
+    /// logged, and the turn's end still goes out (hgl-ai#5247).
     #[tokio::test(start_paused = true)]
     async fn no_reading_at_all_sends_no_run_event_and_still_states_the_end() {
         use tracing::instrument::WithSubscriber;
+        const LATER_FP: &str = "0123456789ab";
         let host = kit::testing::player::PLAYED_HOST;
         let user = accounts::own_user().unwrap();
         let login = Login {
@@ -2635,7 +2644,12 @@ mod relay_tests {
             user,
             login_dir: true,
         };
-        for (bound, signed_out) in [(false, false), (true, false), (true, true)] {
+        for (bound, signed_out, forced_then_signed_in) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let paths = [PathBuf::from("../../contracts")];
             let p = Player::new(&paths).unwrap();
             let hub = p.connect(&p.identity("bridge"));
@@ -2650,7 +2664,7 @@ mod relay_tests {
                 publications: Default::default(),
                 bound: Default::default(),
                 senders: Default::default(),
-                link: Some(link),
+                link: Some(link.clone()),
             };
             let now = hub.clock().now();
             let at = utc_stamp(now);
@@ -2685,11 +2699,22 @@ mod relay_tests {
                 body,
                 place: kit::Place::new("notes", 1),
             };
-            let job = if bound {
+            let mut job = if bound {
                 bound_job(&cfg, &format!("{at}-{host}-debug-demo-12-1"), &at)
             } else {
                 Job::new(&cfg, &Value::Null, 1, &note, 1, now)
             };
+            if forced_then_signed_in {
+                job.with_account(None);
+                assert_eq!(job.turn.get(accounts::TURN_ACCOUNT), Some(&Value::Null));
+                // A different account signs in before evt.roles.run is sent.
+                link.logins().set_reading(
+                    "login",
+                    &login,
+                    true,
+                    Some(usage_reading(LATER_FP, &at)),
+                );
+            }
             let key = seat::document(name);
             let seat_doc = if bound {
                 json!({"seat": cfg.seat(), "repo": "demo", "issue": 12,
