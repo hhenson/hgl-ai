@@ -236,7 +236,15 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let work = match checked(ingress, hub, msg, Attempt::Delivery).await {
         Ok(work) => work,
         Err(stop) => {
-            return unless_published(ingress, hub, named(msg), &msg.env.id, stop).await;
+            return unless_published(
+                ingress,
+                hub,
+                named(msg),
+                &msg.env.id,
+                stop,
+                Attempt::Delivery,
+            )
+            .await;
         }
     };
     let key = format!("{RETRY}{}", digest(&(&work.repo, work.issue)));

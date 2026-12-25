@@ -405,6 +405,32 @@ async fn a_second_create_that_is_rejected_for_good_refuses_the_ready_once() {
     }
 }
 
+/// The forge took nothing, so the next try does not wait for `settle_s` again.
+#[tokio::test(start_paused = true)]
+async fn a_second_create_that_made_nothing_is_sent_again_at_once() {
+    for failure in [Ok(Reply::new(429, "")), Err(crate::Error::NotSent)] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        {
+            let mut f = state.lock().unwrap();
+            f.delay_commit = false;
+            f.in_flight = None;
+            f.rejected = Some(failure);
+        }
+        clock.advance(settle());
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        assert_eq!(state.lock().unwrap().posts, 2);
+        assert_eq!(apply(&service, &msg).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 3);
+    }
+}
+
 /// The first create arrives with the second one's rejection: the Ready waits for it.
 #[tokio::test(start_paused = true)]
 async fn a_rejected_second_create_refuses_nothing_if_the_first_has_arrived() {

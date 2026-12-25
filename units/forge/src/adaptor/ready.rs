@@ -29,7 +29,7 @@ pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
 pub use rows::Row;
 pub(super) use rows::{Rows, valid};
-use worker::{Begun, Life};
+use worker::{Begun, Life, Standing};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
@@ -122,9 +122,14 @@ struct Intent {
     /// The task's life that it is of, as the bridge's record has it; 0 for the first.
     #[serde(default, skip_serializing_if = "is_first")]
     life: u64,
-    /// By the worker's role, [`Life::begun`] of the life that it is of.
+    /// By its role, the worker that began the life that it is of, where the bind named
+    /// no place of it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     begun: BTreeMap<String, Begun>,
+    /// By the worker's role, [`Life::opening`] as last read. It says nothing of the life
+    /// that the claim is of.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    since: BTreeMap<String, Begun>,
     /// The Ready that takes an open pull request into a later life. It does so only if
     /// it is published, which its receipt says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,40 +211,28 @@ impl Intent {
         self.prs().map(|pr| record::key(repo, pr)).collect()
     }
 
-    /// The places that it has of lives of this worker that no bind named. That of a
-    /// Ready whose publication it does not know yet counts too.
-    fn places(&self, worker: &str) -> Vec<Begun> {
-        let passing = self.passing.as_ref().map(|passing| &passing.begun);
-        let begun = std::iter::once(&self.begun).chain(passing);
-        begun
-            .filter_map(|begun| begun.get(worker).copied())
-            .collect()
-    }
-
-    /// Whether it is of a life before the one that this worker's record has.
-    fn is_before(&self, life: &Life, worker: &str) -> bool {
-        let number = |begun: Option<&Begun>| begun.map_or(0, |begun| begun.binding);
-        self.life < life.place
-            || (self.life == life.place
-                && number(self.begun.get(worker)) < number(life.begun.as_ref()))
+    /// Keeps the place of what opened the worker's life: the hub drops the decision in
+    /// time. True if it is new.
+    fn learn(&mut self, life: &Life, worker: &str) -> bool {
+        life.opening
+            .is_some_and(|opening| self.since.insert(worker.to_owned(), opening) != Some(opening))
     }
 
     fn adopt(&mut self, life: &Life, worker: &str) {
+        self.learn(life, worker);
         self.passing = Some(self.passing("", life, worker));
         self.pass();
     }
 
     /// What this Ready of a later life makes of it, if it is published.
     fn passing(&self, ready: &str, life: &Life, worker: &str) -> Passing {
-        let mut begun = self.begun.clone();
-        if self.life < life.place {
-            begun.clear();
-        }
-        begun.extend(life.begun.map(|b| (worker.to_owned(), b)));
+        // Also a worker with no life before begins one after a life with no place.
+        let unnamed = life.unnamed || (self.life == life.place && !self.begun.is_empty());
+        let begun = life.opening.filter(|_| unnamed);
         Passing {
             ready: ready.to_owned(),
             life: life.place,
-            begun,
+            begun: begun.map(|b| (worker.to_owned(), b)).into_iter().collect(),
         }
     }
 
@@ -720,6 +713,11 @@ impl Attempt {
             Self::Unskip => record::unskip_request(id),
         }
     }
+
+    /// The Ready whose unskip this is: the kit's lease is for that one only.
+    fn leased(self, id: &str) -> Option<&str> {
+        (self == Self::Unskip).then_some(id)
+    }
 }
 
 // The kit treats an error returned by an unskip as a final refusal.
@@ -829,7 +827,7 @@ async fn apply(
     };
     if let Err(stop) = outcome {
         let task = Some((work.repo.as_str(), work.issue));
-        unless_published(ingress, hub, task, &work.id, stop).await?;
+        unless_published(ingress, hub, task, &work.id, stop, attempt).await?;
     }
     ingress.refusals.taken(&work.task());
     Ok(())
@@ -843,10 +841,11 @@ async fn unless_published(
     task: Option<(&str, u64)>,
     id: &str,
     stop: Stop,
+    attempt: Attempt,
 ) -> Result<()> {
     if let Stop::Refused(_) = &stop
         && let Some((repo, issue)) = task
-        && is_published(ingress, hub, repo, issue, id).await?
+        && is_published(ingress, hub, repo, issue, id, attempt).await?
     {
         return Ok(());
     }
@@ -865,22 +864,25 @@ async fn is_published(
     repo: &str,
     issue: u64,
     id: &str,
+    attempt: Attempt,
 ) -> Result<bool> {
     let saved = hub.doc_get(&binding_key(repo, issue)).await;
     let Some(doc) = saved.map_err(|_| hub_away())? else {
         return Ok(false);
     };
     let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
-    is_passed(ingress, hub, repo, &intent, id).await
+    is_passed(ingress, hub, repo, &intent, id, attempt.leased(id)).await
 }
 
-/// Whether this Ready is published for a pull request of the claim.
+/// Whether this Ready is published for a pull request of the claim. `leased`: the one
+/// whose unskip the caller is. Another's unfinished batch is waited for.
 async fn is_passed(
     ingress: &Ingress,
     hub: &dyn Hub,
     repo: &str,
     intent: &Intent,
     id: &str,
+    leased: Option<&str>,
 ) -> Result<bool> {
     let keys = intent.keys(repo);
     let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
@@ -888,10 +890,12 @@ async fn is_passed(
         let _guard = ingress.lock(pending).await;
         for attempt in [Attempt::Delivery, Attempt::Unskip] {
             let request = attempt.request(id);
-            if record::completed_in(hub, &ingress.docs, pending, &keys, &request)
-                .await
-                .map_err(unfinished)?
-            {
+            let done = if attempt == Attempt::Unskip && leased != Some(id) {
+                record::recorded_unskip(hub, pending, &keys, &request).await
+            } else {
+                record::completed_in(hub, &ingress.docs, pending, &keys, &request).await
+            };
+            if done.map_err(unfinished)? {
                 return Ok(true);
             }
         }
@@ -915,7 +919,7 @@ async fn publish(
     // waits for the row or a skip, as does one whose repository is only followed now.
     // One that is published already is done.
     let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
-        if is_published(ingress, hub, name, issue, &work.id).await? {
+        if is_published(ingress, hub, name, issue, &work.id, attempt).await? {
             return Ok(());
         }
         let followed = ingress.rows.followed().has(name);
@@ -961,25 +965,33 @@ async fn publish(
     // The original of a queued Ready has the place that an older slot lacks.
     let original = || held.as_deref().and_then(queue::Held::event);
     let place = work.place.or_else(original);
-    let known = saved
-        .as_ref()
-        .map(|(intent, _)| intent.places(&work.worker));
-    let life = worker::check(hub, work, place, known.unwrap_or_default(), attempt).await?;
+    let leased = attempt.leased(&work.id);
+    // One that was published can have been stopped before the claim said so. Until it
+    // does, a worker of the ended life is like one of the claim's.
     if let Some((intent, revision)) = saved.as_mut()
-        && intent.is_before(&life, &work.worker)
+        && let Some(passing) = &intent.passing
+        && is_passed(ingress, hub, name, intent, &passing.ready, leased).await?
     {
-        // One that was published can have been stopped before the claim said so.
-        let passed = match &intent.passing {
-            Some(passing) => is_passed(ingress, hub, name, intent, &passing.ready).await?,
-            None => false,
-        };
-        if passed {
-            intent.pass();
+        intent.pass();
+        let saved = hub.doc_update(&key, json!(intent), *revision).await;
+        *revision = saved.map_err(|_| hub_away())?;
+    }
+    let claim = saved.as_ref().map(|(intent, _)| intent);
+    let life = worker::check(hub, work, place, claim, attempt).await?;
+    let standing = match claim {
+        Some(claim) => worker::standing(hub, work, claim, &life, attempt).await?,
+        None => Standing::Same,
+    };
+    if let Some((intent, revision)) = saved.as_mut() {
+        // In a later life it is saved with what the Ready makes of the claim.
+        if intent.learn(&life, &work.worker) && standing == Standing::Same {
             let saved = hub.doc_update(&key, json!(intent), *revision).await;
             *revision = saved.map_err(|_| hub_away())?;
         }
-        // Nor does a repeat begin anything.
-        if is_passed(ingress, hub, name, intent, &work.id).await? {
+        // A repeat of a published one begins nothing.
+        if standing == Standing::Later
+            && is_passed(ingress, hub, name, intent, &work.id, leased).await?
+        {
             return Ok(());
         }
     }
@@ -988,7 +1000,7 @@ async fn publish(
     // It goes on in a later life, if the Ready is published.
     let mut adopted = false;
     let saved = match saved {
-        Some((intent, _)) if intent.life > life.place => {
+        Some(_) if standing == Standing::Ended => {
             return Err(refuse(
                 Cause::Unbound,
                 format!(
@@ -997,9 +1009,7 @@ async fn publish(
                 ),
             ));
         }
-        Some((intent, revision))
-            if intent.is_before(&life, &work.worker) && intent.repository == full =>
-        {
+        Some((intent, revision)) if standing == Standing::Later && intent.repository == full => {
             let claim = ready.reopened(hub, &key, intent, revision, &life).await?;
             fresh = claim.2;
             adopted = !fresh;
@@ -1290,7 +1300,9 @@ async fn publish(
                     return Err(sent_again(reason));
                 }
                 Err(provider::OpenFailure::NotCreated(reason)) if again => {
+                    // This one made nothing, so the next does not wait for it.
                     intent.starts.pop();
+                    intent.sent = last;
                     let why = match reason {
                         Stop::Refused(why) => why,
                         other => {
@@ -1298,8 +1310,6 @@ async fn publish(
                             return Err(sent_again(other));
                         }
                     };
-                    // This one made nothing, so a new Ready does not wait for it.
-                    intent.sent = last;
                     // A refusal is for good, unless the first one is there by now. It is
                     // saved before that look, which can fail.
                     intent.rejected = Some(Rejected {
@@ -1491,7 +1501,15 @@ pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
         let work = match checked(ingress, hub, msg, Attempt::Delivery).await {
             Ok(work) => work,
             Err(stop) => {
-                return unless_published(ingress, hub, named(msg), &msg.env.id, stop).await;
+                return unless_published(
+                    ingress,
+                    hub,
+                    named(msg),
+                    &msg.env.id,
+                    stop,
+                    Attempt::Delivery,
+                )
+                .await;
             }
         };
         apply(ingress, hub, &work, Attempt::Delivery, None).await

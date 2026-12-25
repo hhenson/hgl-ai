@@ -1,6 +1,6 @@
 //! A task that was opened again: its record keeps the bindings of the life before, and
 //! its claim the pull requests (#5275).
-use super::taken::{ready, record};
+use super::taken::{bind_pin, ready, record, sent_by};
 use super::*;
 
 const LIFE: u64 = 500;
@@ -511,4 +511,193 @@ async fn a_record_that_misses_what_the_contract_requires_refuses_nothing() {
         assert_eq!(apply(&ingress, &msg).await, Handled::Done, "{field}");
         assert!(super::refused::events(&bus).is_empty());
     }
+}
+
+/// The turn of the life before still ran at the opening, on the host that has the task
+/// again.
+#[tokio::test(start_paused = true)]
+async fn a_ready_from_between_the_opening_and_its_decision_is_refused() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    close(&state);
+    next_pull(&state, LATER);
+    let hub = ingress.hub.as_ref();
+    // Any event stands for the opening, and any for the late Ready.
+    let mut places = Vec::new();
+    for number in [8, 9] {
+        let step = decide(&bus, number).await;
+        places.push(hub.fetch(&step).await.unwrap().unwrap().place);
+    }
+    let opening = places[0].seq;
+    record(&bus, |doc| {
+        let bindings = doc["bindings"].as_array_mut().unwrap();
+        bindings
+            .push(json!({"number":2,"host":"host-a","again":true,"life":opening,"step":"step-2"}));
+    })
+    .await;
+    let mut late = ready(&ingress, "late", 12, LATER, "host-a");
+    late.place = places[1].clone();
+    let outcome = apply(&ingress, &late).await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why) if why.contains("coordinator's decision")),
+        "{outcome:?}"
+    );
+    let step = decide(&bus, 2).await;
+    let decision = hub.fetch(&step).await.unwrap().unwrap().place;
+    let why = refusal(apply(&ingress, &late).await);
+    assert!(why.contains("before demo#12 was opened again"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    let new = later(&ingress, "new", LATER, "host-a");
+    assert_eq!(apply(&ingress, &new).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    let begun = json!({"binding":2,"place":decision.seq});
+    assert_eq!(claim(&ingress).await["since"]["impl"], begun);
+    // The claim has it from here on.
+    bus.remove(&decision);
+    let why = refusal(apply(&ingress, &late).await);
+    assert!(why.contains("before demo#12 was opened again"), "{why}");
+    let more = later(&ingress, "more", LATER, "host-a");
+    assert_eq!(apply(&ingress, &more).await, Handled::Done);
+}
+
+/// Changes the record of the task's pin updater.
+async fn pin_record(bus: &MemoryHub, change: impl FnOnce(&mut Value)) {
+    const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
+    let bridge = bus.connect("bridge.host-a");
+    let mut doc = bridge.doc_get(PIN).await.unwrap().unwrap();
+    change(&mut doc.value);
+    let written = bridge.doc_update(PIN, doc.value, doc.revision).await;
+    written.unwrap();
+}
+
+fn by_pin(ingress: &Ingress, id: &str, branch: &str) -> Message {
+    let mut msg = sent_by(ingress, id, "pin-updater", "pin");
+    msg.body["branch"] = json!(branch);
+    msg.place = Place::new("EVT", LIFE + 100);
+    msg
+}
+
+/// The claim did not get to say that it is of the later life now.
+#[tokio::test(start_paused = true)]
+async fn a_lost_save_is_made_up_for_before_another_worker_of_the_ended_life() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    bind_pin(&bus).await;
+    reopen(&bus, "host-b").await;
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    bus.cut(&key, 1);
+    let same = later(&ingress, "same", BRANCH, "host-b");
+    assert_eq!(apply(&ingress, &same).await, Handled::Done);
+    assert!(claim(&ingress).await["life"].is_null());
+    let why = refusal(apply(&ingress, &by_pin(&ingress, "pin", BRANCH)).await);
+    assert!(why.contains("is of an ended life of demo#12"), "{why}");
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["life"], LIFE);
+    assert!(saved["passing"].is_null());
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+/// No bind names a life here, and each worker counts its own bindings.
+#[tokio::test(start_paused = true)]
+async fn the_lives_of_two_workers_are_told_apart_also_without_a_place() {
+    const THIRD: &str = "tasks/demo-12-third";
+    let (bus, state, _) = super::transitions::opened().await;
+    bind_pin(&bus).await;
+    let step = decide(&bus, 1).await;
+    pin_record(&bus, |doc| doc["bindings"][0]["step"] = json!(step)).await;
+    let again = |number: u64, host: &str, step: String| {
+        let binding = json!({"number":number,"host":host,"again":true,"step":step});
+        move |doc: &mut Value| {
+            doc["cleared"] = json!(false);
+            doc["bindings"].as_array_mut().unwrap().push(binding);
+        }
+    };
+    close(&state);
+    next_pull(&state, LATER);
+    let step = decide(&bus, 2).await;
+    record(&bus, again(2, "host-b", step)).await;
+    let ingress = start(&bus, &state);
+    let second = later(&ingress, "second", LATER, "host-b");
+    assert_eq!(apply(&ingress, &second).await, Handled::Done);
+    let marker = claim(&ingress).await["marker"].clone();
+
+    // The bridge has not cleared the pin updater of the first life yet.
+    let why = refusal(apply(&ingress, &by_pin(&ingress, "old", LATER)).await);
+    assert!(why.contains("is of an ended life of demo#12"), "{why}");
+
+    // It is bound again in the implementor's life, and goes on with its pull request.
+    let step = decide(&bus, 3).await;
+    pin_record(&bus, again(2, "host-a", step)).await;
+    let joins = by_pin(&ingress, "joins", LATER);
+    assert_eq!(apply(&ingress, &joins).await, Handled::Done);
+    state.lock().unwrap().pulls.last_mut().unwrap()["state"] = json!("closed");
+    let spent = by_pin(&ingress, "spent", LATER);
+    assert_ne!(apply(&ingress, &spent).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["marker"]), (&json!(41), &marker));
+    assert_eq!(state.lock().unwrap().posts, 2);
+
+    // The implementor's life has ended, and the pin updater begins the next one.
+    record(&bus, |doc| doc["cleared"] = json!(true)).await;
+    let step = decide(&bus, 4).await;
+    pin_record(&bus, again(3, "host-a", step)).await;
+    state.lock().unwrap().task = Task {
+        issue: 12,
+        branch: THIRD,
+        pr: 42,
+    };
+    let ingress = start(&bus, &state);
+    let third = by_pin(&ingress, "third", THIRD);
+    assert_eq!(apply(&ingress, &third).await, Handled::Done);
+    assert_eq!(claim(&ingress).await["pr"], 42);
+    assert_eq!(state.lock().unwrap().posts, 3);
+}
+
+/// Only the kit's handler of that unskip may finish its batch, under its lease.
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_delivery_leaves_the_batch_of_an_unskip() {
+    let (bus, _, ingress) = super::transitions::opened().await;
+    reopen(&bus, "host-b").await;
+    bus.cut("evt.forge.pr", 0);
+    let same = later(&ingress, "same", BRANCH, "host-b");
+    assert!(matches!(apply(&ingress, &same).await, Handled::Stuck(_)));
+    assert_eq!(claim(&ingress).await["passing"]["ready"], "same");
+    // As if an unskip had got that far.
+    let hub = ingress.hub.as_ref();
+    let key = record::key("demo", 40);
+    let mut batch = hub.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(batch.value["request"], "ready:same");
+    batch.value["request"] = json!("unskip:same");
+    let left = hub.doc_update(&key, batch.value, batch.revision).await;
+    let left = left.unwrap();
+    for id in ["same", "other"] {
+        let msg = later(&ingress, id, BRANCH, "host-b");
+        let outcome = apply(&ingress, &msg).await;
+        assert!(
+            matches!(&outcome, Handled::Stuck(why) if why.contains("has yet to finish")),
+            "{id}: {outcome:?}"
+        );
+        let batch = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(batch.revision, left, "{id}");
+    }
+}
+
+/// The answer to the create names #39, which is another's, and #40 is still open.
+#[tokio::test(start_paused = true)]
+async fn an_open_pull_request_goes_on_also_if_the_answer_named_another() {
+    let (bus, _) = MemoryHub::scripted();
+    let answer = json!({"number":39}).to_string();
+    let state = Arc::new(StdMutex::new(Forge {
+        after_create: Some(Reply::new(201, answer)),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    assert_eq!(claim(&ingress).await["created"], 39);
+    reopen(&bus, "host-b").await;
+    let msg = later(&ingress, "second", BRANCH, "host-b");
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
+    assert_eq!(state.lock().unwrap().posts, 1);
 }

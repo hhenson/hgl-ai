@@ -1033,6 +1033,23 @@ pub(super) async fn completed_in(
     Ok(false)
 }
 
+/// As [`completed_in`], of an unskip that the caller is not: only that one, under its
+/// lease, may finish the batch. LOCKED: it has yet to.
+pub(super) async fn recorded_unskip(
+    hub: &dyn Hub,
+    key: &str,
+    keys: &[&str],
+    request: &str,
+) -> Outcome<bool> {
+    if recorded(hub, keys, request).await? {
+        return Ok(true);
+    }
+    match hub.doc_get(key).await.map_err(lookup_error)? {
+        Some(doc) if doc.value["request"] == request => Err(StatusCode::LOCKED),
+        _ => Ok(false),
+    }
+}
+
 pub(super) async fn publish(
     hub: &dyn Hub,
     docs: &Documents,

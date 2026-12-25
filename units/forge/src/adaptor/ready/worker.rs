@@ -1,11 +1,13 @@
 //! Whether a Ready comes from its task's worker. The bridge writes
 //! `doc.bridge.seat.<worker>` at the coordinator's bind only, before the first
 //! turn of the worker there.
-use super::{Attempt, Cause, EVENTS, Hub, Result, Seat, Stop, Work, hub_away, read_doc, refuse};
+use super::{Attempt, Cause, EVENTS, Hub, Intent, Result, Seat, Stop, Work};
+use super::{hub_away, read_doc, refuse};
 use crate::adaptor::{
     read::{backoff, transient_lookup},
     tiers,
 };
+use hgl_ai_kit::Place;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,12 +48,14 @@ struct Binding {
 pub(super) struct Life {
     /// Its place in EVT, 0 for the first.
     pub place: u64,
-    /// What began it, where that names no place.
-    pub begun: Option<Begun>,
+    /// Whether a bind that names no life began one after that.
+    pub unnamed: bool,
+    /// What opened it for this worker. None: the first life, where the claim asks for none.
+    pub opening: Option<Begun>,
 }
 
-/// A binding that began a life and does not name it.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The binding that opened a life for a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Begun {
     /// Its number, which counts in this worker's record only.
     pub binding: u64,
@@ -59,81 +63,152 @@ pub(super) struct Begun {
     pub place: u64,
 }
 
+/// What a claim is to the life of a Ready's worker.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Standing {
+    /// Of that life.
+    Same,
+    /// The worker's life is a later one.
+    Later,
+    /// The worker's life has ended, and its bridge has not cleared it yet.
+    Ended,
+}
+
+struct Opened {
+    place: u64,
+    unnamed: bool,
+    /// The number of the worker's first binding of this life.
+    first: u64,
+}
+
 impl Record {
     fn is_of(&self, worker: &Seat, work: &Work) -> bool {
         self.seat == *worker && self.repo == work.repo && self.issue == work.issue
     }
 
-    /// The place of the task's life now, the binding that began it without naming it,
-    /// and the number of its first binding. The bindings of the lives before stay in
-    /// the record.
-    fn life(&self) -> (u64, Option<&Binding>, u64) {
+    fn is_void(&self, binding: &Binding) -> bool {
+        binding.void || self.voided.contains(&binding.number)
+    }
+
+    /// The bindings of the lives before stay in the record.
+    fn opened(&self) -> Opened {
         let place = self.bindings.iter().filter_map(|b| b.life).max();
         let named = self.bindings.iter().filter(|b| b.life == place);
         let named = place.and_then(|_| named.map(|b| b.number).min());
         let again = || self.bindings.iter().filter(|b| b.again);
-        let begun = again().filter(|b| b.life.is_none());
-        let begun = begun.max_by_key(|b| b.number);
-        let begun = begun.filter(|b| Some(b.number) > named);
+        let unnamed = again().filter(|b| b.life.is_none());
+        let unnamed = unnamed.map(|b| b.number).max() > named;
         let first = named.max(again().map(|b| b.number).max());
-        (place.unwrap_or(0), begun, first.unwrap_or(0))
+        let first = first.or_else(|| self.bindings.iter().map(|b| b.number).min());
+        Opened {
+            place: place.unwrap_or(0),
+            unnamed,
+            first: first.unwrap_or(0),
+        }
+    }
+
+    /// The binding whose decision opened that life for the worker. That of a void one
+    /// can have stayed away.
+    fn opening(&self, opened: &Opened) -> Option<&Binding> {
+        let bindings = self.bindings.iter().filter(|b| b.number >= opened.first);
+        let bindings = bindings.filter(|b| !self.is_void(b));
+        bindings.min_by_key(|b| b.number)
     }
 }
 
-/// The place in EVT of the decision for this binding of `name`.
-async fn decided(hub: &dyn Hub, binding: &Binding, name: &str, attempt: Attempt) -> Result<u64> {
-    // Without it an old Ready is like a new one, so none is taken.
-    let unknown = || {
+fn seat(role: &str, work: &Work) -> Seat {
+    Seat::Worker {
+        role: role.to_owned(),
+        repo: work.repo.clone(),
+        issue: work.issue,
+    }
+}
+
+async fn read(
+    hub: &dyn Hub,
+    worker: &Seat,
+    work: &Work,
+    attempt: Attempt,
+) -> Result<Option<Record>> {
+    let key = worker
+        .key()
+        .map_err(|_| refuse(Cause::Unbound, "the Ready names no valid task"))?;
+    let Some(doc) = read_doc(hub, &format!("{SEATS}{key}"), attempt).await? else {
+        return Ok(None);
+    };
+    let record = serde_json::from_value::<Record>(doc.value).ok();
+    let record = record.filter(|record| record.is_of(worker, work));
+    // Nothing is known, so nothing is refused.
+    let unreadable = || {
         Stop::Stuck(format!(
-            "{name} was bound again as binding {} with no place of the opening, and the hub does not have the coordinator's decision for it: nothing says whether the Ready is from after it",
-            binding.number
+            "the bridge's record of {} is not readable",
+            worker.written()
         ))
     };
-    let step = binding.step.as_deref().ok_or_else(unknown)?;
-    let decision = loop {
-        match hub.fetch(step).await {
-            Ok(decision) => break decision,
-            Err(e) if attempt == Attempt::Unskip && transient_lookup(&e) => backoff(hub).await,
-            Err(_) => return Err(hub_away()),
-        }
-    };
+    record.map(Some).ok_or_else(unreadable)
+}
+
+/// The place in EVT of the decision for this binding of `name`, which opened that life.
+async fn decided(
+    hub: &dyn Hub,
+    binding: &Binding,
+    opened: &Opened,
+    name: &str,
+    attempt: Attempt,
+) -> Result<u64> {
+    let mut decision = None;
+    if let Some(step) = binding.step.as_deref() {
+        decision = loop {
+            match hub.fetch(step).await {
+                Ok(decision) => break decision,
+                Err(e) if attempt == Attempt::Unskip && transient_lookup(&e) => backoff(hub).await,
+                Err(_) => return Err(hub_away()),
+            }
+        };
+    }
     let decision = decision.filter(|m| m.env.kind == tiers::SUBJECT && m.place.stream == EVENTS);
-    decision.map(|m| m.place.seq).ok_or_else(unknown)
+    if let Some(decision) = decision {
+        return Ok(decision.place.seq);
+    }
+    // EVT drops its oldest events first. Once it has dropped the opening too, the
+    // decision is not one that has yet to come.
+    if opened.place > 0 && !opened.unnamed {
+        let place = Place::new(EVENTS, opened.place);
+        let event = loop {
+            match hub.read_at(&place).await {
+                Ok(event) => break event,
+                Err(e) if attempt == Attempt::Unskip && transient_lookup(&e) => backoff(hub).await,
+                Err(_) => return Err(hub_away()),
+            }
+        };
+        if event.is_none() {
+            return Ok(opened.place);
+        }
+    }
+    // Without it an old Ready is like a new one, so none is taken.
+    Err(Stop::Stuck(format!(
+        "{name} was bound as binding {}, and the hub does not have the coordinator's decision for it: nothing says whether the Ready is from after it",
+        binding.number
+    )))
 }
 
 /// The task's life now, if the worker of it sent the Ready. An earlier binding of
 /// that life counts too: a Ready can wait while its task moves to another host.
 /// Whether it is current is for the check of the live head. `place`: the Ready's in EVT.
-/// `known`: what the claim has of lives that no bind named.
 pub(super) async fn check(
     hub: &dyn Hub,
     work: &Work,
     place: Option<u64>,
-    known: Vec<Begun>,
+    claim: Option<&Intent>,
     attempt: Attempt,
 ) -> Result<Life> {
-    let worker = Seat::Worker {
-        role: work.worker.clone(),
-        repo: work.repo.clone(),
-        issue: work.issue,
-    };
+    let worker = seat(&work.worker, work);
     let name = worker.written();
-    let key = worker
-        .key()
-        .map_err(|_| refuse(Cause::Unbound, "the Ready names no valid task"))?;
-    let saved = read_doc(hub, &format!("{SEATS}{key}"), attempt).await?;
-    let Some(doc) = saved else {
+    let Some(record) = read(hub, &worker, work, attempt).await? else {
         return Err(refuse(
             Cause::Unbound,
             format!("{name} has no binding: the coordinator must start the task"),
         ));
-    };
-    let record = serde_json::from_value::<Record>(doc.value).ok();
-    let Some(record) = record.filter(|record| record.is_of(&worker, work)) else {
-        // Nothing is known, so nothing is refused.
-        return Err(Stop::Stuck(format!(
-            "the bridge's record of {name} is not readable"
-        )));
     };
     if record.cleared {
         return Err(refuse(
@@ -141,7 +216,7 @@ pub(super) async fn check(
             format!("{name} was cleared with its task: the coordinator must start the task again"),
         ));
     }
-    let (opened, begun, first) = record.life();
+    let opened = record.opened();
     // Also from a host that has the task again.
     let after = |from: u64| {
         if from == 0 || place.is_some_and(|place| place >= from) {
@@ -155,25 +230,34 @@ pub(super) async fn check(
             ),
         ))
     };
-    after(opened)?;
-    let void = |b: &Binding| b.void || record.voided.contains(&b.number);
+    after(opened.place)?;
+    let void = |b: &Binding| record.is_void(b);
     let host = work.host.as_str();
-    let current = || record.bindings.iter().filter(move |b| b.number >= first);
+    let current = || {
+        let first = opened.first;
+        record.bindings.iter().filter(move |b| b.number >= first)
+    };
     if current().any(|b| b.host == host && !void(b)) {
-        let begun = match begun {
-            None => None,
-            Some(b) => match known.into_iter().find(|known| known.binding == b.number) {
-                None => Some(Begun {
-                    binding: b.number,
-                    place: decided(hub, b, &name, attempt).await?,
-                }),
-                known => known,
-            },
+        // A turn of the life before can send one after the opening too, until its worker
+        // is cleared. A claim of a life with no place is compared by the decisions.
+        let compared = claim.is_some_and(|c| c.life == opened.place && !c.begun.is_empty());
+        let asked = opened.place > 0 || opened.unnamed || compared;
+        let known = claim.and_then(|claim| claim.since.get(&work.worker));
+        let known = known.filter(|known| known.binding == opened.first);
+        let opening = match (known, record.opening(&opened)) {
+            _ if !asked => None,
+            (Some(known), _) => Some(*known),
+            (None, Some(binding)) => Some(Begun {
+                binding: opened.first,
+                place: decided(hub, binding, &opened, &name, attempt).await?,
+            }),
+            (None, None) => None,
         };
-        after(begun.map_or(0, |begun| begun.place))?;
+        after(opening.map_or(0, |opening| opening.place))?;
         return Ok(Life {
-            place: opened,
-            begun,
+            place: opened.place,
+            unnamed: opened.unnamed,
+            opening,
         });
     }
     let hosts = current().filter(|b| !void(b));
@@ -193,4 +277,50 @@ pub(super) async fn check(
         Cause::Unbound,
         format!("{name} {own} {host}, which sent the Ready: it is bound on {hosts}"),
     ))
+}
+
+/// Each worker has its own record. Where the lives have no place, those of two workers
+/// are told apart by the decisions that opened them, and by whether the worker that
+/// began the claim's life still has it.
+pub(super) async fn standing(
+    hub: &dyn Hub,
+    work: &Work,
+    claim: &Intent,
+    life: &Life,
+    attempt: Attempt,
+) -> Result<Standing> {
+    if claim.life != life.place {
+        return Ok(if claim.life < life.place {
+            Standing::Later
+        } else {
+            Standing::Ended
+        });
+    }
+    let Some(start) = claim.begun.values().map(|begun| begun.place).min() else {
+        return Ok(if life.unnamed {
+            Standing::Later
+        } else {
+            Standing::Same
+        });
+    };
+    let Some(opening) = life.opening else {
+        return Ok(Standing::Same);
+    };
+    if let Some(own) = claim.begun.get(&work.worker) {
+        return Ok(if own.binding < opening.binding {
+            Standing::Later
+        } else {
+            Standing::Same
+        });
+    }
+    if opening.place < start {
+        return Ok(Standing::Ended);
+    }
+    for (role, begun) in &claim.begun {
+        let record = read(hub, &seat(role, work), work, attempt).await?;
+        if record.is_some_and(|r| !r.cleared && r.opened().first == begun.binding) {
+            return Ok(Standing::Same);
+        }
+    }
+    Ok(Standing::Later)
 }

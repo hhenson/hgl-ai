@@ -177,8 +177,13 @@ and in health only:
 **A task that was opened again** starts its claim anew at the first create of the later
 life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
 the bindings and, where the bind that began the life named none, by that binding's number.
-Then a Ready is of this life if it came after the coordinator's decision for that binding
-(`step`), and it waits while the hub does not have that decision. The claim keeps its place.
+A turn of the life before can still run after the opening. So a Ready is of this life only
+if it came after the coordinator's decision for the worker's first binding of it that is not
+void (`step`). It waits while the hub does not have that decision, but if the hub has dropped
+the event of the opening too, the place of the opening (`life`) counts. The claim keeps the
+place in `since`. Where no bind names the life, a worker whose decision is from before the
+claim's life is of an ended one and is refused. One with a later decision is of the claim's
+life as long as the worker that began it still has it, and else begins the next.
 It keeps the pull requests before in `past`, once the forge showed that they were the
 task's. They stay the task's, and a closed one of them does not count for the branch. A
 create without a known pull request can still arrive for `settle_s`, so the later life
@@ -219,6 +224,7 @@ one arrives after all, the forge refuses the second with HTTP 409, and the next 
 finds the first. Any other permanent rejection refuses the Ready, unless the forge shows
 the first one by then. The rejection is saved before that look, and nothing is sent until
 the look succeeds. The claim stays spent, and a new Ready sends the creation again.
+A try that made nothing for sure, as with HTTP 429, starts no new wait.
 The claim keeps the branch tips of all tries. The number in the marker says which of them
 the pull request can have been at (#5275).
 The adaptor saves any returned number before the next read. After a lost

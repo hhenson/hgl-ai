@@ -29,6 +29,7 @@ impl Ready<'_> {
             rejected: None,
             life: 0,
             begun: BTreeMap::new(),
+            since: BTreeMap::new(),
             passing: None,
             past,
         }
@@ -73,6 +74,12 @@ impl Ready<'_> {
                     ),
                 ));
             }
+            // What the create's answer said is of the number that it gave.
+            if intent.pr.is_none() && intent.created != Some(pr) {
+                intent.created = Some(pr);
+                intent.confirmed_head = None;
+                intent.empty_opening = None;
+            }
             return Ok((intent, revision, false));
         }
         let mut past = intent.past;
@@ -83,6 +90,7 @@ impl Ready<'_> {
         }
         let mut claim = self.claim(past);
         (claim.life, claim.begun) = (intent.life, intent.begun);
+        claim.since = intent.since;
         claim.adopt(life, &self.work.worker);
         Ok((claim, revision, true))
     }

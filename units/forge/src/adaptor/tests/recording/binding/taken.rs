@@ -458,7 +458,7 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
 }
 
 /// As [`ready`], from this role at this worker seat of task 12.
-fn sent_by(ingress: &Ingress, id: &str, role: &str, seat: &str) -> Message {
+pub(super) fn sent_by(ingress: &Ingress, id: &str, role: &str, seat: &str) -> Message {
     let mut msg = ready(ingress, id, 12, BRANCH, "host-a");
     msg.env.role = Some(role.into());
     msg.env.seat_parts = Some(seat_of(seat).into());
@@ -474,7 +474,7 @@ fn seat_of(role: &str) -> Seat {
 }
 
 /// The bridge binds the task's pin updater, which has no login.
-async fn bind_pin(bus: &MemoryHub) {
+pub(super) async fn bind_pin(bus: &MemoryHub) {
     let seat = seat_of("pin");
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
     let doc = json!({"seat":seat,"repo":"demo","issue":12,
