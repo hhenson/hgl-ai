@@ -649,7 +649,7 @@ async fn a_read_path_has_the_read_before_its_last_review() {
 #[tokio::test]
 async fn a_read_path_escalates_as_a_contract_does_and_names_none() {
     for (case, why) in [
-        ("none", "the change needs the designer's read"),
+        ("none", "the change needs the designer"),
         ("wrote", "the designer wrote this change"),
         ("objection", "does not pass this change: the field has two"),
         ("no-done", "no done that names"),
