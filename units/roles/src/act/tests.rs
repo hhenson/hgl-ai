@@ -432,6 +432,16 @@ async fn two_acts_of_a_turn_are_two_proposals_and_one_given_again_is_the_same() 
 
     let (said, sent) = turn(&request(), vec![first(12, None), first(12, None)]).await;
     assert_eq!((id_of(&said[0]), sent.len()), (id_of(&said[1]), 1));
+
+    // Also where only the white space around a text differs, which the request leaves out.
+    let task = |title: &str| {
+        let args = [
+            "task", "--repo", "demo", "--title", title, "--body", "Gone.",
+        ];
+        given(&args)
+    };
+    let (said, sent) = turn(&request(), vec![task("A log"), task(" A log ")]).await;
+    assert_eq!((id_of(&said[0]), sent.len()), (id_of(&said[1]), 1));
 }
 
 #[tokio::test]
@@ -512,6 +522,9 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
     let new = act(first(13, Some(&old))).await.unwrap();
     // Its answer was lost, and the same command comes again.
     assert_eq!(act(first(13, Some(&old))).await.unwrap(), new);
+    let mut spaced = first(13, Some(&old));
+    spaced["sentence"] = json!(" What it is. ");
+    assert_eq!(act(spaced).await.unwrap(), new);
     assert_eq!(new["in_place_of"], *old);
     assert!(told(&new).contains(&format!("takes the place of {old}")));
     let sent = handler.out.borrow().messages.clone();

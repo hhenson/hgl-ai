@@ -764,7 +764,9 @@ checked before and after. A value of a rule, a way or a `--wait` that would need
 in a name inside it, is refused, since the mask would be set.
 
 A proposal that replaces one of the same turn takes its place, and the first never goes out:
-the table could have both done. The same command again in a turn gets the same answer.
+the table could have both done. The same command again in a turn gets the same answer for as
+long as its proposal is to go out. Once another has its place, `--replaces` with the old ID is
+refused, and the first command without `--replaces` is a new proposal beside the other.
 A run that proposed something and gave no answer is said in the thread in words of its own.
 
 **One answer for all that is new.** The turn answers its note's message and each later one of

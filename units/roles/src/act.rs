@@ -711,6 +711,16 @@ fn made(j: &Job, act: Act, rules: Result<Value, String>) -> Result<Made> {
     })
 }
 
+/// A command that was taken in this turn.
+pub struct Taken {
+    /// As it came, masked.
+    given: Value,
+    /// The proposal that was made of it, before it took the place of another.
+    body: Value,
+    /// The answer that it got.
+    sent: Value,
+}
+
 impl TurnHandler<'_> {
     /// `gone` ends when the command that asked does: what it no longer waits for is not sent.
     pub async fn act(
@@ -737,7 +747,7 @@ impl TurnHandler<'_> {
                     .into(),
             );
         }
-        if let Some(sent) = again(&self.out.borrow(), &given) {
+        if let Some(sent) = again(&self.out.borrow(), |before| before.given == given) {
             return Ok(sent);
         }
         let act = act(&given)?;
@@ -766,10 +776,12 @@ impl TurnHandler<'_> {
             unread,
         } = made;
         let mut out = self.out.borrow_mut();
-        // Two of them can have waited for the rules together.
-        if let Some(sent) = again(&out, &given) {
+        // The same act in other words, as with a space more, or two that waited for the rules
+        // together.
+        if let Some(sent) = again(&out, |before| before.body == body) {
             return Ok(sent);
         }
+        let first_body = body.clone();
         let mut in_place_of = None;
         let id = format!("prop-{}", uuid::Uuid::new_v4().simple());
         let mut at = None;
@@ -794,7 +806,7 @@ impl TurnHandler<'_> {
                 }
                 None => {
                     ensure!(
-                        out.acts.iter().all(|(_, sent)| sent["id"] != *old),
+                        out.acts.iter().all(|before| before.sent["id"] != *old),
                         "--replaces {old}: another of this turn has its place already. \
                          Replace that one"
                     );
@@ -819,20 +831,24 @@ impl TurnHandler<'_> {
                 sent[field] = value;
             }
         }
-        out.acts.push((given, sent.clone()));
+        out.acts.push(Taken {
+            given,
+            body: first_body,
+            sent: sent.clone(),
+        });
         Ok(sent)
     }
 }
 
-/// The answer that the same command got in this turn: it is given again after a lost answer.
+/// The answer that the `same` command got in this turn: it is given again after a lost answer.
 /// None once another has the place of its proposal.
-fn again(out: &Outbox, given: &Value) -> Option<Value> {
-    let mut same = out.acts.iter().filter(|(before, _)| before == given);
-    let (_, sent) = same.find(|(_, sent)| {
+fn again(out: &Outbox, same: impl Fn(&Taken) -> bool) -> Option<Value> {
+    let live = |before: &&Taken| {
         let mut all = out.messages.iter();
-        all.any(|m| is_proposal(m) && m["body"]["id"] == sent["id"])
-    })?;
-    Some(sent.clone())
+        all.any(|m| is_proposal(m) && m["body"]["id"] == before.sent["id"])
+    };
+    let mut all = out.acts.iter().filter(|before| same(before));
+    all.find(live).map(|before| before.sent.clone())
 }
 
 /// Whether `message` is a proposal.
