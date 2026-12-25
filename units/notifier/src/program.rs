@@ -56,7 +56,8 @@ fn credential(host_file: &Path) -> Result<()> {
 }
 
 /// `hgl-ai report`. A report is this unit's own document, which the hub lets no other write:
-/// `post` goes with `[notifier.hub]`, and `list` reads as [`reader`] has it.
+/// `post` goes with `[notifier.hub]`, and `list` and `show` read as
+/// [`reader`] has it.
 fn report(ctx: &command::Ctx, stdin: &mut dyn BufRead) -> Result<command::Done> {
     if ctx.request.is_some() {
         return Err(command::Usage("report takes no --request".into()).into());
