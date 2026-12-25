@@ -17,7 +17,9 @@ use crate::codex::session::{self, Ending, Level};
 use crate::codex::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
-use hgl_ai_kit::adaptor::login::{LoginError, Logins, binding_dir, plain_absolute};
+use hgl_ai_kit::adaptor::login::{
+    LoginError, Logins, binding_dir, canonical_or_missing, plain_absolute,
+};
 use hgl_ai_kit::adaptor::proc;
 
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
@@ -586,6 +588,17 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+fn root_placeable(logins: &Logins, root: &Path) -> Result<(), &'static str> {
+    let dir = canonical_or_missing(root)?;
+    if let Some(native) = logins.native.as_deref() {
+        let native = canonical_or_missing(native)?;
+        if dir.starts_with(&native) {
+            return Err("login directories must be separate");
+        }
+    }
+    Ok(())
+}
+
 fn login_checks(logins: &Logins, out: &mut Vec<Check>) {
     if !plain_absolute(&logins.root) {
         out.push(Check::fail(
@@ -600,7 +613,7 @@ fn login_checks(logins: &Logins, out: &mut Vec<Check>) {
     let root_fd = match openat(CWD, &root, DIR, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => {
-            if let Err(LoginError::Unusable(why)) = logins.placeable("a") {
+            if let Err(why) = root_placeable(logins, &root) {
                 out.push(Check::fail(
                     "logins",
                     why,
@@ -667,7 +680,7 @@ fn login_checks(logins: &Logins, out: &mut Vec<Check>) {
         ));
         return;
     }
-    if let Err(LoginError::Unusable(why)) = logins.placeable("a") {
+    if let Err(why) = root_placeable(logins, &root) {
         out.push(Check::fail(
             "logins",
             why,
@@ -1112,6 +1125,24 @@ mod tests {
         let placed = checks(Ok(inside));
         assert_eq!(level_of(&placed, "logins"), CheckLevel::Fail);
         assert!(any_fail(&placed));
+
+        // A symlinked account `a -> native` must fail account `a` and still inspect `b`.
+        let sep_root = d.path().join("separate");
+        let sep_native = d.path().join("native-home/.codex");
+        std::fs::create_dir_all(&sep_native).unwrap();
+        let mut sep = cfg.clone();
+        sep.logins.root = sep_root;
+        sep.logins.native = Some(sep_native.clone());
+        let b_dir = sep.logins.create("b").unwrap();
+        write_auth(&b_dir, r#"{"OPENAI_API_KEY":"fixture"}"#, 0o600);
+        std::fs::create_dir_all(b_dir.join("sessions/.ending/stale")).unwrap();
+        symlink(&sep_native, sep.logins.dir("a")).unwrap();
+        let got = checks(Ok(sep));
+        assert_eq!(level_of(&got, "logins"), CheckLevel::Ok);
+        assert_eq!(level_of(&got, "login a"), CheckLevel::Fail);
+        assert!(find_check(&got, "login a").detail.contains("symlink"));
+        assert_eq!(level_of(&got, "login b"), CheckLevel::Ok);
+        assert_eq!(level_of(&got, "login b ending"), CheckLevel::Warn);
 
         // Relative logins path fails placement.
         let mut rel = cfg.clone();
