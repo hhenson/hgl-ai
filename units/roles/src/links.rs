@@ -112,30 +112,84 @@ fn decoded(part: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// The host and the path of an address. The cases of a host's name are one, and neither the
+/// port that its scheme has anyway nor a dot at the end makes another host of it.
+fn host(url: &str) -> Option<(String, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit('@').next()?.to_ascii_lowercase();
+    let port = if scheme == "http" { ":80" } else { ":443" };
+    let host = host.strip_suffix(port).unwrap_or(&host);
+    Some((host.trim_end_matches('.').to_owned(), path))
+}
+
+/// The repository of the forge that the address `to` is in, and what follows it there. None:
+/// it is of another place, or of another page of the forge.
+fn placed<'a>(limits: &Limits, to: &'a str) -> Result<Option<(&'a str, &'a str)>, String> {
+    let (name, path) = host(to).ok_or("it is no address")?;
+    let user = to.split('/').nth(2).is_some_and(|host| host.contains('@'));
+    if name.is_empty() || user {
+        return Err("write it with its host, and without a user".into());
+    }
+    let forge = limits.forge().and_then(|url| url.split_once("{repo}"));
+    let Some((before, after)) = forge else {
+        return Ok(None);
+    };
+    let Some((forge, before)) = host(before).filter(|(forge, _)| *forge == name) else {
+        return Ok(None);
+    };
+    if path.starts_with('/') || path.contains("//") {
+        return Err("its path cannot be read: a part of it is empty".into());
+    }
+    if !matches!(after, "" | "/" | ".git" | ".git/") {
+        return Ok(None);
+    }
+    let Some((start, rest)) = path.split_at_checked(before.len()) else {
+        return Ok(None);
+    };
+    if start != before {
+        // The forge may take both for one, and only the one that is set can be looked up.
+        return match start.eq_ignore_ascii_case(before) {
+            true => Err(format!("write it with {forge}/{before} as it is here")),
+            false => Ok(None),
+        };
+    }
+    Ok(Some(rest.split_once('/').unwrap_or((rest, ""))))
+}
+
 fn target(limits: &Limits, to: &str) -> Result<Target, String> {
     if let Some(key) = key(to) {
         return Ok(Target::Record(key));
     }
+    if to.starts_with('#') {
+        return Err("it names no repository. Write it as `repo#n`".into());
+    }
+    if !address(to) {
+        return Err(format!("it names no record. {FORMS}"));
+    }
+    // Everything below is asked of the address as the forge or a browser takes it, so that no
+    // other way to write it gets past.
     let plain = to.split(['?', '#']).next().unwrap_or_default();
-    // A browser goes elsewhere than such an address says, wherever it stands.
-    let leads = |part: &str| matches!(decoded(part).as_deref(), Some("." | ".."));
-    if address(to) && (plain.contains('\\') || plain.split('/').any(leads)) {
+    let whole = decoded(plain).ok_or("its path cannot be read")?;
+    if whole.contains('\\') || whole.split('/').any(|part| matches!(part, "." | "..")) {
         return Err("its path has a `.`, a `..` or a backslash. Write the address in full".into());
     }
-    let Some((repo, rest)) = limits.placed(plain).filter(|(repo, _)| REPO.is_match(repo)) else {
-        if address(to) {
-            // No read brings a page of another place: only the thread can have it.
-            return Ok(Target::Record(to.into()));
-        }
-        if to.starts_with('#') {
-            return Err("it names no repository. Write it as `repo#n`".into());
-        }
-        return Err(format!("it names no record. {FORMS}"));
+    let Some((repo, rest)) = placed(limits, &whole)?.filter(|(repo, _)| REPO.is_match(repo)) else {
+        // No read brings a page of another place: only the thread can have it.
+        return Ok(Target::Record(to.into()));
     };
     let parts: Vec<_> = match rest {
         "" => Vec::new(),
         rest => rest.split('/').collect(),
     };
+    let page = |first: &&str| !first.is_empty() && !CHECKED.contains(first);
+    if parts.first().is_some_and(page) {
+        // Such as a page of its wiki: only the thread can have it.
+        return Ok(Target::Record(to.into()));
+    }
+    if whole.matches('/').count() != plain.matches('/').count() {
+        return Err("its path has a `/` that is written as `%2F`".into());
+    }
     let (commit, file) = match parts[..] {
         ["issues" | "pulls", n] => {
             let issue = key(&format!("{repo}#{n}"));
@@ -147,10 +201,6 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
         ["src", "branch", "main", ..] => (None, &parts[3..]),
         ["src", "commit", commit, ..] => (Some(commit), &parts[3..]),
         ["commit", commit] => (Some(commit), &[][..]),
-        [first, ..] if !first.is_empty() && !CHECKED.contains(&first) => {
-            // Such as a page of its wiki: only the thread can have it.
-            return Ok(Target::Record(to.into()));
-        }
         _ => {
             return Err(
                 "expected `issues/N`, `pulls/N`, `commit/ID`, `src/branch/main/PATH` or \
@@ -162,11 +212,10 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
     if commit.is_some_and(|commit| check_head(commit).is_err()) {
         return Err("expected `main` or a whole commit ID in it".into());
     }
-    // What is looked up is what the address says: no part may be left out or lead elsewhere.
-    let plain = |part: &String| !matches!(part.as_str(), "" | "." | "..") && !part.contains('/');
-    let file = file.iter().map(|part| decoded(part).filter(plain));
-    let file: Option<Vec<_>> = file.collect();
-    let file = file.ok_or("its path cannot be read")?.join("/");
+    if file.contains(&"") {
+        return Err("its path cannot be read: a part of it is empty".into());
+    }
+    let file = file.join("/");
     Ok(Target::Repository {
         repo: repo.into(),
         commit: commit.map(str::to_owned),

@@ -387,21 +387,9 @@ impl Worker {
             if row.doc.value["unit"] == "release"
                 && let Some(input) = self.replaced_input(h, &row.doc.value).await?
             {
-                let mut updates = h.doc_watch(&key(&input)).await?;
-                let ended = async {
-                    loop {
-                        tokio::select! {
-                            () = stop.notified() => return Ok(()),
-                            row = updates.next() => {
-                                if !pending(&row.context("build stream ended")??.value) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                };
+                let ended = self.replacement_changed(h, &input, &stop);
                 let asker = self.slots.ask(asked, turn, Ask::Inputs);
-                let why = |what| why(what, &input);
+                let why = |what| why(what, &input.id);
                 self.wait_for(h, &mut row, &asker, why, ended).await?;
                 continue;
             }

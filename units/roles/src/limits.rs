@@ -254,19 +254,9 @@ impl Limits {
             .ok_or_else(|| self.last_good(format!("[roles] {CLONE_URL} is not set")))
     }
 
-    /// The repository of the forge that the address `to` is in, and what follows it there.
-    pub fn placed<'a>(&self, to: &'a str) -> Option<(&'a str, &'a str)> {
-        let url = self.set.get(CLONE_URL).and_then(Value::as_str)?;
-        let (before, after) = url.split_once("{repo}")?;
-        if !matches!(after, "" | "/" | ".git" | ".git/") {
-            return None;
-        }
-        // The cases of a host's name are one.
-        let (start, rest) = to.split_at_checked(before.len())?;
-        if !start.eq_ignore_ascii_case(before) {
-            return None;
-        }
-        Some(rest.split_once('/').unwrap_or((rest, "")))
+    /// The forge's address, with `{repo}` in the place of a repository.
+    pub fn forge(&self) -> Option<&str> {
+        self.set.get(CLONE_URL).and_then(Value::as_str)
     }
 
     /// The numbers on bundles in force, for the prompt that has them.

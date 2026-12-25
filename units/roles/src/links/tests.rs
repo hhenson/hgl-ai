@@ -94,6 +94,37 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         place(None, Some("docs/a b.md"))
     );
     assert_eq!(at("/src/branch/main"), place(None, None));
+    // Other ways to write the same address.
+    let same = place(None, Some("a.md"));
+    assert_eq!(at("/%73rc/branch/main/a.md"), same);
+    for start in [
+        "https://FORGE.invalid/team",
+        "https://forge.invalid:443/team",
+        "http://forge.invalid:80/team",
+        "https://forge.invalid./team",
+        "https://forge.invalid/%74eam",
+    ] {
+        let link = format!("{start}/demo/src/branch/main/a.md");
+        assert_eq!(to(&link), same, "{link}");
+    }
+    // Another repository may be meant, or none.
+    for start in [
+        "https://forge.invalid/Team",
+        "https://forge.invalid//team",
+        "https://user@forge.invalid/team",
+        "https:///forge.invalid/team",
+    ] {
+        let link = format!("{start}/demo/src/branch/main/a.md");
+        assert!(to(&link).is_err(), "{link}");
+    }
+    for page in [
+        "https://forge.invalid/team/demo/wiki/a%2Fb",
+        "https://forge.invalid/team",
+        "https://forge.invalid/other/demo/src/branch/main/a.md",
+        "https://other.invalid/a//b",
+    ] {
+        assert_eq!(to(page), Ok(Target::Record(page.into())), "{page}");
+    }
     // What is checked is what the address says.
     for rest in [
         "/src/branch/main/docs//a.md",
@@ -107,6 +138,11 @@ fn a_link_is_to_a_record_or_into_a_repository() {
         "/blob/main/a.md",
         "/tree/main",
         "/pull/12",
+        "/%62lob/main/a.md",
+        "/%69ssues/12/anything",
+        "/src/branch/main/docs%5Ca.md",
+        "/wiki/a%5Cb",
+        "%2Fsrc/branch/main/a.md",
         "/wiki/../src/branch/main/a.md",
         "/src/branch/main/docs\\..\\a.md",
         "/pulls/12/",
@@ -295,6 +331,9 @@ async fn a_page_of_the_forge_that_stands_in_the_thread_may_be_linked() {
         "https://forge.invalid/team/x/../demo/src/branch/main/missing.md",
         "https://forge.invalid/team/demo/wiki/%2e%2e/src/branch/main/missing.md",
         "https://forge.invalid/team/demo/issues/12/anything",
+        "https://forge.invalid/team/demo/%73rc/branch/main/missing.md",
+        "https://forge.invalid/team/demo/%69ssues/12/anything",
+        "https://forge.invalid/team/demo/wiki/a%5Cb",
         "https://other.invalid/a/../b",
     ] {
         let j =
