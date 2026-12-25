@@ -74,7 +74,7 @@ pub(super) fn copy_fd(task: &OwnedFd, fd: RawFd) -> io::Result<OwnedFd> {
 }
 
 /// Refuse, before the command starts, a kernel on which every call would fail.
-pub(super) fn supported() -> io::Result<()> {
+pub(crate) fn supported() -> io::Result<()> {
     match pidfd(std::process::id(), PIDFD_THREAD) {
         Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
             Err(io::Error::other("--sockets needs Linux 6.9 or later"))

@@ -281,6 +281,56 @@ fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
     f
 }
 
+pub(crate) fn arch_supported() -> bool {
+    ARCH.is_some()
+}
+
+/// Result of probing `SYS_seccomp(SECCOMP_SET_MODE_FILTER, flags, NULL)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SeccompProbe {
+    /// `EFAULT`: the NULL syscall reached the kernel filter loader (real install unconfirmed).
+    ReachedKernel,
+    /// Unexpected nonnegative return (e.g. synthetic policy response); inconclusive.
+    Inconclusive(libc::c_long),
+    /// Syscall rejected by kernel or enclosing policy with an errno.
+    Denied(String),
+}
+
+/// Probe whether `SYS_seccomp(SECCOMP_SET_MODE_FILTER, flags, NULL)` reaches the
+/// kernel's filter loader (`EFAULT` on NULL) without installing a filter or changing
+/// process state. Unexpected nonnegative returns are treated as inconclusive without
+/// closing an unowned descriptor.
+fn probe_set_mode_filter(flags: libc::c_ulong) -> SeccompProbe {
+    // SAFETY: a NULL filter pointer is rejected with EFAULT before attaching any filter.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            flags,
+            std::ptr::null::<libc::sock_fprog>(),
+        )
+    };
+    if rc >= 0 {
+        return SeccompProbe::Inconclusive(rc);
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EFAULT) {
+        SeccompProbe::ReachedKernel
+    } else {
+        SeccompProbe::Denied(err.to_string())
+    }
+}
+
+pub(crate) fn probe_filter_install() -> SeccompProbe {
+    probe_set_mode_filter(0)
+}
+
+pub(crate) fn probe_listener_install() -> SeccompProbe {
+    probe_set_mode_filter(
+        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+    )
+}
+
 fn arch() -> io::Result<u32> {
     ARCH.ok_or_else(|| io::Error::other("no socket filter for this architecture"))
 }
