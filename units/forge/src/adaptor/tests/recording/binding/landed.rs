@@ -1125,3 +1125,57 @@ async fn an_unskip_waits_for_a_running_attempt_and_never_leaves_the_closed_issue
     assert_eq!(rig.trouble(), QUIET);
     running.stop().await.unwrap();
 }
+
+/// The unskip closed all and the hub's answer to its record is lost. The next one closes
+/// nothing, and still ends what the skip said of the issue.
+#[tokio::test(start_paused = true)]
+async fn an_unskip_after_a_lost_answer_tells_the_issue_as_closed() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let faults = Arc::new(FailReads::new(ingress.hub.clone()));
+    Arc::get_mut(&mut ingress).unwrap().hub = faults.clone();
+    rig.ingress = ingress;
+    let running = serve(&rig, event(Some(12))).await;
+    rig.forge(|f| f.write_answers = vec![Some(403)]);
+    landings::once(&rig.ingress).await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    landings::once(&rig.ingress).await;
+    assert_eq!(rig.trouble(), LEFT);
+
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    faults.answers.lock().unwrap().push_back((key, true));
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    let written = rig.written();
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.written(), written);
+    assert_eq!(rig.trouble(), QUIET);
+    running.stop().await.unwrap();
+}
+
+/// A try waits for the forge. The same landing, given again, does not wait for that try.
+#[tokio::test(start_paused = true)]
+async fn a_landing_that_comes_again_does_not_wait_for_a_slow_close() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let mut ingress = start(&rig.bus, &rig.state);
+    let stall = Stall::over(&mut ingress, "/pulls/40", false);
+    rig.ingress = ingress;
+    let hub = rig.ingress.hub.clone();
+    let m = message(&rig.clock, event(Some(12)));
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    stall.on.store(true, Ordering::SeqCst);
+    rig.go();
+    stall.reached.notified().await;
+    let again = landings::handle(&rig.ingress, hub.as_ref(), &m).now_or_never();
+    assert_eq!(again, Some(Handled::Done));
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_one();
+    rig.idle().await;
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.trouble(), QUIET);
+}

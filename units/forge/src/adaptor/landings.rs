@@ -170,6 +170,7 @@ struct Last {
 pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
+    /// A try and an unskip of one landing take turns, by its key.
     turns: ready::Turns,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
@@ -338,9 +339,8 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
         None => (given, None, hub.clock().now()),
     };
     if landed.settled && !landed.skipped {
-        if ingress.landings.open.lock().unwrap().contains_key(&key) {
-            settled(ingress, &key, &landed, written);
-        }
+        // An earlier unskip can have lost the hub's reply.
+        settled(ingress, &key, &landed, written);
         return Handled::Done;
     }
     if landed.issue.is_none() {
@@ -385,8 +385,9 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
     let Some((repo, _)) = ours(ingress, &landed) else {
         return Ok(());
     };
+    // It takes no turn: a try can wait long for the forge, and holds back no event. A try
+    // that this adds after the landing is settled goes by the document.
     let key = landed.key();
-    let _turn = ingress.landings.turns.of(&key).await;
     if let Some(doc) = hub.doc_get(&key).await.map_err(unsaved)? {
         if doc.value["settled"] == true {
             return Ok(());

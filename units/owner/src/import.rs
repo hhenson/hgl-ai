@@ -360,6 +360,7 @@ fn said(id: String, sender: &str, at: &str, body: &str) -> model::Message {
         asks_back: false,
         thread_only: false,
         model: None,
+        asked_model: None,
         left_out: false,
     }
 }

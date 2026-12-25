@@ -30,13 +30,13 @@ acts. A bad table is refused whole, the last good one stays in force, and
 the message of what a wait ended names the value. All are durations but
 `merge_main`, the two numbers of `bundle_*`, which triage's prompt shows,
 `comment_bytes` and `since_bytes`, which a prompt shows where it cuts, `run_poll_ms`,
-`git_busy_tries`, `diagnostic_bytes`, `turn_gib` and `clone_url`.
+`git_busy_tries`, `diagnostic_bytes`, `turn_gib`, `clone_url`, `record_repos` and `record_bytes`.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
 | `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
 | `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
-| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge |
+| `forge_answer` | `10m` | 10 s to 1 h | for one Git command that waits on the forge, but for those of `hgl-ai record` |
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
@@ -52,7 +52,10 @@ the message of what a wait ended names the value. All are durations but
 | `git_busy_tries` | `200` | 1 to 10000 | how often a Git program that another process has open for writing is started |
 | `diagnostic_bytes` | `300` | 100 to 2048 | the bytes that a message has at most of what Git said of a failure |
 | `turn_gib` | `16` | 2 to 512 | the memory limit of one turn in GiB, with all that it starts; cap counts it whole against `total_gib` of all caps on the host |
-| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers from; it holds no credential |
+| `clone_url` | none | an address with `{repo}` | where the forge has a repository, to read the context layers and records from; it holds no credential |
+| `record_repos` | none | a list of names | the repositories that `hgl-ai record` reads beside the turn's own |
+| `record_bytes` | `24576` | 1024 to 1048576 | the bytes that `hgl-ai record` prints at most of a file |
+| `record_answer` | `60s` | 5 s to 10 min | for the forge to give `hgl-ai record` its file |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -429,6 +432,35 @@ The implementor's prompt names this, `hgl-ai issues find`, `hgl-ai build log` an
 `hgl-ai test log` where the run has a relay. A reviewer names follow-ups in the
 receipt, and its prompt has none of them.
 
+## Opening a record
+
+Inside a turn of any role that runs a model, also a read-only one (#5150):
+
+```
+hgl-ai record REPO PATH [--find TEXT] [--json]
+```
+
+It prints the file PATH of REPO as its `main` has it, with the commit in the first
+line. `--find` prints only the list items, paragraphs and table rows that hold TEXT,
+each whole, and a heading that holds it with its section. A number in TEXT is a whole
+one: `WRK-1` does not find `WRK-11`.
+
+The role reads it from `clone_url` with its own Git login, as it reads the context
+layers. The bridge has no part in it, so it needs no relay. That login may see private
+repositories: a turn reads its own repository and those of `record_repos`, and any
+other is refused by name. The own one is the task's, or that of the layer whose lines
+the turn is for. The deputy and the owner's words without a task have none: with an
+empty `record_repos` their prompt says that no record can be opened, and why.
+
+Each line is set in and has no control characters, so that no text of the file passes
+for the command's. What is over `record_bytes` is left out, and the last line says how
+much. Of a file over 16 MiB only the start is printed, `--find` is refused, and that
+line says so. `record_answer` holds for the whole read, and `forge_answer` not for its
+Git commands. The end of that time, or of the command, stops the Git command that runs,
+also one that prints the file. Where the forge gives no file in that time, or refuses,
+the command exits 1 with the reason and the turn goes on. The prompt names the command
+and the repositories.
+
 ## Instructions
 
 The implementor's prompt says how to ask for a Ready build, how the answers
@@ -535,6 +567,7 @@ place once and then says KEY and REPO#N. `anew` stands for this, with KEY as
 | A review gives no receipt | `hgl-ai coordinator override step REPO#N review --pr PR --head HEAD` |
 | A sign-off or a contract read gives no answer | `hgl-ai land override merge REPO#PR HEAD`: no step asks for one again |
 | The diff of a review, a sign-off or a read is over 16 MiB | A smaller change, or `hgl-ai land override merge REPO#PR HEAD`. Asked again, it fails again |
+| `hgl-ai record` is refused, or gets no answer | `record_repos`, `clone_url` or `record_answer` of `[roles]`; the turn goes on without the record |
 | `hgl-ai issue new` is refused, or gets no answer | The worker puts right what the reason names, or sends the same command again |
 | A pin's turn fails, as where the pin moved since its note | None is needed: the coordinator gives the update to an implementor |
 | A triage pass fails | None is needed: the schedule or enough new issues start another. Where the reason is that the host has no clone of the repository, the next worker's turn there for a task of it makes one and frees its tree: `hgl-ai coordinator override step REPO#N assign` for a task whose worker is on that host |
