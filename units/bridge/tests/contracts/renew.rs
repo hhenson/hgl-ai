@@ -133,7 +133,7 @@ async fn a_bad_end_is_dropped_and_said_to_leave_work_in_its_tree() {
     let mut w = W::new().await;
     let running = w.start().await;
     worked(&w).await;
-    let (raw, bad) = spoil(&w, |d| d["turns"][0]["body"]["phase"] = json!("bad")).await;
+    let (raw, bad) = spoil(&w, |d| d["turns"][0]["model_ran"] = json!("bad")).await;
     let record = ways::done(&w.h, "r1", renewal(WORKER, bad)).await;
     let tree =
         format!("the tree of demo#12 on {PLAYED_HOST} may hold work that was not pushed: turns[0]");
