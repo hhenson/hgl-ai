@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use futures::FutureExt as _;
-use hgl_ai_deploy::{Boot, Deploy, Options, command, override_ways, serve, status, upgrade};
+use hgl_ai_deploy::{
+    Boot, Deploy, Options, command, health, override_ways, serve, status, upgrade,
+};
 use hgl_ai_kit::{
-    UtcClock,
+    Check, UtcClock,
     clock::utc_stamp,
     hub::{cred::Credential, nats::NatsHub},
     way::boot_id,
@@ -20,7 +22,13 @@ impl Command for Cli {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        health::checks(ctx)
+    }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        if let Some(done) = health::try_run(self, ctx) {
+            return done;
+        }
         let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
         let rest = args.strip_prefix(&["deploy"]).unwrap_or(&args);
         if ctx.request.is_some() && matches!(rest, ["override", ..]) {
@@ -43,6 +51,19 @@ impl Command for Cli {
 fn main() -> std::process::ExitCode {
     // Before another program can have its name.
     let _ = upgrade::own_program();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if health::usage_error(&args).is_some() {
+        let mut stdin = std::io::stdin().lock();
+        let code = health::run_args(
+            &Cli,
+            &args,
+            cli::parse_process,
+            &mut stdin,
+            &mut cli::stdout(),
+            &mut std::io::stderr(),
+        );
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     cli::main(&Cli)
 }
 
