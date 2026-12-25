@@ -199,6 +199,7 @@ td .ready { color: var(--ok-text); font-weight: 600; }
 .wakes li { overflow-wrap: anywhere; }
 .wakes small { display: block; }
 .counts td { overflow-wrap: anywhere; }
+.schedules td, .screen-rules td, .repos td, .limits td { overflow-wrap: anywhere; }
 #words { width: 100%; margin-bottom: .75rem; padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface-1); color: inherit; font: inherit; }
 
 /* The threads: the box, the filters, and the days */
