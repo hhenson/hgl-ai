@@ -466,7 +466,7 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8], replace: bool) -> Result<()> {
     r
 }
 
-const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub(crate) const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 pub(crate) fn service_path(home: &Path) -> String {
     let h = home.display();
@@ -859,6 +859,19 @@ impl Host {
         Ok(c)
     }
 
+    /// The key of `role` as the hub's installer gave it out. All keys of deploy have one
+    /// identity, so only that line tells an agent's from the service's.
+    fn issued_for(&self, role: &str) -> Result<()> {
+        let file = self.credentials().join(format!("{role}.cred"));
+        let text = self.managed.read(&file)?.context("missing credential")?;
+        let origin = text.lines().next().unwrap_or_default();
+        ensure!(
+            origin.starts_with("# issued by ") && origin.ends_with(&format!(" for {role}")),
+            "credentials/{role}.cred is not the file that the hub's install issued for {role}"
+        );
+        Ok(())
+    }
+
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
         crate::hub::apart(&self.home, role)
@@ -905,8 +918,11 @@ impl Host {
             hosts.first() == Some(&s.host),
             "wrong local bridge identity"
         );
+        let mut principals = crate::hub::principals(layout, &hosts)?;
+        let agents = crate::plan::agents(&self.managed, &root, &conf)?;
+        principals.extend(crate::hub::remote_agents(layout, &agents)?);
         let (mut users, mut apart) = (vec![], vec![]);
-        for (role, id) in crate::hub::principals(layout, &hosts)? {
+        for (role, id) in principals {
             match self.apart(&role)? {
                 Some(key) => apart.push((id, key)),
                 None => users.push(self.credential(&role, &id)?),
@@ -1157,13 +1173,22 @@ impl Host {
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
             self.role.takes(name, service, per_host)?;
-            let principal = if per_host {
+            // A Mac has the agent of deploy alone, with the key of its own host. Its entry
+            // point is that of the bootstrap's job, `bin/deploy`.
+            let agent = self.role == Role::Seat && name == crate::hub::DEPLOY;
+            let principal = if agent {
+                crate::hub::agent_on(&s.host)
+            } else if per_host {
                 format!("{name}.{}", s.host)
             } else {
                 name.into()
             };
             ensure!(
-                *role == principal || (name == "deploy" && role == "deploy-agent"),
+                !agent || *role == principal,
+                "a Mac runs the agent of deploy and not its service: name it program.\"{principal}\""
+            );
+            ensure!(
+                *role == principal || (!agent && name == "deploy" && role == "deploy-agent"),
                 "role does not match manifest"
             );
             if crate::doctor::POLICY_READERS.contains(&name) {
@@ -1233,6 +1258,9 @@ impl Host {
                     identity.clone()
                 };
                 self.credential(role, &identity)?;
+                if agent {
+                    self.issued_for(role)?;
+                }
                 if self.role == Role::Build {
                     let tree = contracts.as_ref().context("missing contract tree")?;
                     settings.contracts.insert(name.into(), tree.sha.clone());
@@ -1289,7 +1317,7 @@ impl Host {
                     "missing command group"
                 );
             }
-            if !unit.commands.is_empty() && role == &principal {
+            if !unit.commands.is_empty() && role == &principal && !agent {
                 bundle.command(self, name, manifest, input)?;
             }
             if matches!(name, "roles" | "bridge") {
@@ -1354,6 +1382,11 @@ impl Host {
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
             ensure!(
+                self.role == Role::Hub || !mac::handed_over(self, app)?,
+                "{app} runs from its protected directory, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
+                self.base.join("services/bin").join(app).display()
+            );
+            ensure!(
                 self.role != Role::Hub || !crate::pair::in_use(&self.home, app),
                 "{app} runs as a pair, and deploy rolls its program. Leave it out of this stage. For other settings alone name the program that is staged: {}",
                 self.base.join("services/bin").join(app).display()
@@ -1369,13 +1402,16 @@ impl Host {
             );
         }
         // launchd starts a job that was asked for once its program is there.
-        if self.role == Role::Build {
-            for app in crate::requests::WORKERS {
-                ensure!(
-                    !ready.launches(self, app) || !mac::waits(self, app)?,
-                    "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
-                );
-            }
+        let jobs: &[&str] = match self.role {
+            Role::Hub => &[],
+            Role::Seat => &[crate::hub::DEPLOY],
+            Role::Build => &crate::requests::WORKERS,
+        };
+        for app in jobs {
+            ensure!(
+                !ready.launches(self, app) || !mac::waits(self, app)?,
+                "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
+            );
         }
         self.preflight(&settings)?;
         self.announce(prior, &ready)?;

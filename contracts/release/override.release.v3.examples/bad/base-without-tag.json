@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFX498400000000000000016",
+    "kind": "req.release.override",
+    "v": 3,
+    "time": "20261225T070000Z",
+    "sender": "operator",
+    "until": "20261225T070500Z"
+  },
+  "body": {
+    "way": "base",
+    "item": {
+      "repo": "example-repo",
+      "head": "89abcdef0123456789abcdef0123456789abcdef"
+    },
+    "reason": "no tag named"
+  }
+}

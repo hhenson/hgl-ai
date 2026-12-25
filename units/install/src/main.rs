@@ -27,6 +27,7 @@ mod isolation;
 mod limits;
 mod linux;
 mod login;
+mod mac_pairs;
 mod managed;
 mod owner;
 mod pair;
@@ -82,6 +83,12 @@ struct Profile {
     other_hosts: Vec<String>,
     #[serde(default)]
     remove_hosts: Vec<String>,
+    /// Those of `other_hosts` whose deploy agent gets a key of its own (hgl-ai#2777).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deploy_agents: Vec<String>,
+    /// The hosts whose deploy agent loses its key, and nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remove_deploy_agents: Vec<String>,
 }
 
 fn reload_seconds() -> u32 {
@@ -132,6 +139,19 @@ impl Profile {
             ensure!(
                 hgl_ai_kit::hub::is_host(&host) && names.insert(host),
                 "invalid or repeated host"
+            );
+        }
+        let mut agents = std::collections::BTreeSet::new();
+        for host in &self.deploy_agents {
+            ensure!(
+                self.other_hosts.contains(host) && agents.insert(host),
+                "deploy_agents names hosts of other_hosts, each once. The hub's own host has its agent already"
+            );
+        }
+        for host in &self.remove_deploy_agents {
+            ensure!(
+                hgl_ai_kit::hub::is_host(host) && agents.insert(host),
+                "remove_deploy_agents names hosts that deploy_agents does not, each once"
             );
         }
         let home = self.home.to_str().context("home")?;
@@ -586,6 +606,11 @@ async fn install(args: &[&str]) -> Result<()> {
             return host.stage(stage);
         }
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
+        ["install", "mac-pairs"] => {
+            let host = client::Host::open()?;
+            report!("{}", mac_pairs::script(&host, &input()?)?.trim_end());
+            return Ok(());
+        }
         [
             "install",
             "login",
@@ -612,7 +637,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall mac-pairs < FILE\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall release FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall rights < request\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

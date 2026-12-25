@@ -142,7 +142,9 @@ async fn a_lowered_number_of_receipts_holds_from_the_next_ended_wait() {
     let mut read = Options::load_from(&file).unwrap();
     read.tree = opts.tree.clone();
     let hub = h.p.connect(&h.p.identity("bridge"));
-    let mut running = Bridge::start(hub, read, h.p.clock.now()).await.unwrap();
+    let mut running = Bridge::start(hub, read, h.p.clock.now(), None)
+        .await
+        .unwrap();
     let mut ids = Vec::new();
     for n in 0..3 {
         ids.push(end(&mut h, &mut running, n).await);

@@ -787,7 +787,7 @@ fn a_growing_archive_stays_within_a_fixed_descriptor_budget() {
     assert!(checks.iter().any(|c| c["name"] == "disk"));
 }
 
-// macOS refuses the deploy agent until it has its own issuance (#2777).
+// The names of the hub's own host. A Mac has `deploy-agent.<host>` alone (#2777).
 #[cfg(target_os = "linux")]
 mod readers {
     use super::*;

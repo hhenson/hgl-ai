@@ -1,0 +1,150 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix drain",
+      "delivery": {
+        "stream_created": 1734500000000000000,
+        "seq": 115923
+      }
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ],
+    "thread": {
+      "revision": 3,
+      "text": {
+        "issue": {
+          "title": "Fix drain"
+        }
+      }
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "owed": {
+      "turn": "evt-0111-7c1e",
+      "refusal": "pre-receive hook declined"
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "id": "20261218-163500-4c2a19",
+          "repo": "demo",
+          "issue": 12,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+          "purpose": "ready",
+          "unit": "demo",
+          "test": {
+            "release": true
+          }
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        }
+      }
+    ],
+    "handoff": {
+      "model": {
+        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+        "done": "Drain answers once.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "",
+        "layer": []
+      },
+      "role": {
+        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+        "head": "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c",
+        "commits": [
+          "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        ],
+        "asked": [
+          "req-0104-7c1e"
+        ]
+      }
+    },
+    "round_end": {
+      "head": "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c"
+      ]
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "run": {
+      "session": "opus-[impl-demo#12]",
+      "result_ok": true
+    },
+    "owed_end": {
+      "turn": "evt-0111-7c1e",
+      "commits": [
+        "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+      ],
+      "pushed": true
+    }
+  }
+}

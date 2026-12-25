@@ -9,6 +9,7 @@ mod bound;
 mod chores;
 mod command;
 mod completion;
+mod deputy;
 mod dispatch;
 mod dispatch_hold;
 mod ending;
@@ -411,6 +412,8 @@ struct SeatRt {
     owed: held::Owed,
     pending: VecDeque<Delivery>,
     known: passed::Known,
+    /// The deputy's alone ([`deputy`]).
+    desk: deputy::Desk,
     running: Option<RunningTurn>,
     /// The result of the running turn, whose end is still to be written.
     done: Option<TurnOut>,
@@ -431,6 +434,8 @@ struct RunState {
     logins: accounts::Shown,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    /// The documents of seats that are not served here and left sessions here ([`deputy`]).
+    left_behind: std::collections::BTreeSet<String>,
     /// The seats that are held as their documents cannot be read. A worker followed
     /// here and a served seat's topics keep their own.
     unread: BTreeMap<String, seat::Unread>,
@@ -442,7 +447,7 @@ type Turns = tokio::task::JoinSet<(String, Result<TurnOut>)>;
 pub struct Bridge {
     opts: Options,
     bus: Bus,
-    boot: String,
+    boot: service::Boot,
     seats: BTreeMap<String, SeatRt>,
     bound: BTreeMap<String, bound::Bound>,
     /// Seats that could not be followed, looked at again at each beat.
@@ -460,13 +465,17 @@ pub struct Bridge {
 
 impl Bridge {
     /// The caller supplies the boot as for kit Service::boot. A restart of
-    /// this process is not a new boot.
+    /// this process is not a new boot. `boot_id` is from `way::boot_id`: it tells the
+    /// boot also after the clock was set, which changes `boot`.
     pub async fn start(
         hub: Arc<dyn Hub>,
         opts: Options,
         boot: Time,
+        boot_id: Option<String>,
     ) -> kit::hub::Result<kit::Running> {
-        Ok(service::start(hub, opts, boot).await?.0)
+        Ok(service::start(hub, opts, service::Boot::new(boot, boot_id))
+            .await?
+            .0)
     }
 
     /// Serve until `stop`, or until the seat loop or the request service ends,
@@ -476,9 +485,10 @@ impl Bridge {
         hub: Arc<dyn Hub>,
         opts: Options,
         boot: Time,
+        boot_id: Option<String>,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        service::serve(hub, opts, boot, stop).await
+        service::serve(hub, opts, service::Boot::new(boot, boot_id), stop).await
     }
 
     async fn serve_inbox(
@@ -692,7 +702,10 @@ impl Bridge {
             .bound
             .get(name)
             .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| self.seats.get(name).map(|s| &s.cfg.binding));
+        let binding = bound.or_else(|| {
+            let seat = self.seats.get(name)?;
+            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
+        });
         binding.map_or(Value::Null, |b| b["account"].clone())
     }
 

@@ -2077,6 +2077,7 @@ fn real_cap_lets_a_fetch_read_the_packages_beside_its_unit() {
             mem_bytes: 4 << 30,
             time: std::time::Duration::from_secs(300),
             address_limit: false,
+            pooled: false,
             macos_debug: false,
         };
         let log = logs.join("compile.log");

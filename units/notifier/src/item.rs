@@ -4,13 +4,13 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex};
+use hgl_ai_kit::{About, Message, Time, adaptor::stamp::sha256_hex, redact::redact};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     notify::{Notification, Priority},
-    redact::{bound, redact},
+    redact::bound,
     release,
     settings::Settings,
 };

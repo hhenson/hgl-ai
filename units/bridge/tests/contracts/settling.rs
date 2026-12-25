@@ -147,7 +147,7 @@ impl Hub for Lossy {
 
 impl W {
     async fn start_on(&self, hub: Arc<Lossy>, opts: Options) -> Running {
-        Bridge::start(hub, opts, self.h.p.clock.now())
+        Bridge::start(hub, opts, self.h.p.clock.now(), None)
             .await
             .unwrap()
     }
@@ -367,7 +367,7 @@ async fn a_close_that_fails_before_it_acts_runs_again() {
         w.h.ack(&landed).await;
         let doc = w.until(DOC, |d| d["closing"].is_object()).await;
         let end = &doc["turns"][1];
-        assert_eq!(end["body"]["ending"]["kind"], "start-failed", "{end:#}");
+        assert_eq!(end["body"]["outcome"], "prep-failed", "{end:#}");
         assert_eq!(end["prepared"] == true, saved, "{end:#}");
         assert!(w.roles.reply(2)["error"].is_string());
         assert!(doc.get("ended").is_none() && doc["handoff"].is_object());
@@ -715,6 +715,44 @@ async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
     w.check();
 }
 
+/// A turn that prepared nothing states no handoff and no layers of its own.
+/// The run alone of a debt has a handoff, and keeps it beside a message that
+/// it may not send.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_unprepared_turn_hands_over_only_the_debt_that_it_recovered() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let handoff = json!({"role":{"turn":"TURN_ID","head":H1,"commits":[H1],"asked":[]}});
+    let mut states = quiet();
+    states["handoff"] = handoff.clone();
+    states["layers"] = json!({"core":H1,"project":H2,"role":H3});
+    w.roles.answer(1, states);
+    w.roles.stops(1);
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("handoff").is_none(), "{doc:#}");
+    assert!(doc["bindings"][0].get("layers").is_none(), "{doc:#}");
+
+    w.roles.answer(2, refused(H1));
+    let mut pays = alone(H1);
+    pays["handoff"] = handoff;
+    pays["messages"] = json!([{"kind":"evt.roles.done","body":{"text":"done"}}]);
+    w.roles.answer(3, pays);
+    w.assign("owing").await;
+    let doc = w.until(DOC, |d| d["turns"][2]["published"] == true).await;
+    let run = &doc["turns"][2]["body"];
+    assert_eq!(run["error"], "the turn acted without preparing");
+    assert_eq!(doc["turns"][1]["owed"]["done"]["body"]["end_head"], H1);
+    assert_eq!(doc["handoff"]["turn"], run["id"]);
+    assert_eq!(w.h.doc(HANDOFF).await["role"]["head"], H1);
+    assert!(w.h.events("evt.roles.done").is_empty());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A turn that prepared to run no model and says that one ran is a crash. It
 /// proves no binding and keeps no session (item 9).
 #[cfg(feature = "integration")]
@@ -749,44 +787,52 @@ async fn a_model_that_was_not_prepared_proves_no_binding() {
 }
 
 /// The first writer states what the task was carried from, though the bind
-/// that said so never ran a turn and a later one does not repeat it (item 12).
+/// that said so never ran a turn and a later one repeats none of it, or the
+/// head alone (item 12).
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
-    let mut w = W::new().await;
-    let running = w.start().await;
-    let mut carries = here("impl", 1);
-    carries["carried"] = json!(H0);
-    carries["wrote"] = json!(["claude", "kimi"]);
-    assert_eq!(w.ask(carries).await["state"], "done");
-    w.roles.stops(1);
-    w.roles.answer(
-        1,
-        json!({"outcome":"cannot-start","why":"no login","messages":[]}),
-    );
-    let first = w.assign("first").await;
-    w.h.ack(&first).await;
-    w.bind("impl", 2).await;
-    let doc = w.h.doc(DOC).await;
-    assert_eq!(doc["bindings"][0]["void"], true);
-    assert!(doc["bindings"][1].get("carried").is_none());
-    for (note, head) in [("second", H1), ("third", H2)] {
-        w.roles.answers(wrote(head));
-        let place = w.assign(note).await;
-        w.h.ack(&place).await;
+    for repeats in [false, true] {
+        let mut w = W::new().await;
+        let running = w.start().await;
+        let mut carries = here("impl", 1);
+        carries["carried"] = json!(H0);
+        carries["wrote"] = json!(["claude", "kimi"]);
+        assert_eq!(w.ask(carries).await["state"], "done");
+        w.roles.stops(1);
+        w.roles.answer(
+            1,
+            json!({"outcome":"cannot-start","why":"no login","messages":[]}),
+        );
+        let first = w.assign("first").await;
+        w.h.ack(&first).await;
+        let mut again = here("impl", 2);
+        if repeats {
+            again["carried"] = json!(H0);
+        }
+        assert_eq!(w.ask(again).await["state"], "done");
+        let doc = w.h.doc(DOC).await;
+        assert_eq!(doc["bindings"][0]["void"], true);
+        assert_eq!(doc["bindings"][1].get("carried").is_some(), repeats);
+        assert!(doc["bindings"][1].get("wrote").is_none());
+        for (note, head) in [("second", H1), ("third", H2)] {
+            w.roles.answers(wrote(head));
+            let place = w.assign(note).await;
+            w.h.ack(&place).await;
+        }
+        let started = w.turns("started");
+        let writers: Vec<_> = started
+            .iter()
+            .filter(|t| t.body["can_write"] == true)
+            .collect();
+        assert_eq!(writers.len(), 2);
+        assert_eq!(writers[0].body["binding"], 2);
+        assert_eq!(writers[0].body["carried"], H0);
+        assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
+        assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
+        running.stop().await.unwrap();
+        w.check();
     }
-    let started = w.turns("started");
-    let writers: Vec<_> = started
-        .iter()
-        .filter(|t| t.body["can_write"] == true)
-        .collect();
-    assert_eq!(writers.len(), 2);
-    assert_eq!(writers[0].body["binding"], 2);
-    assert_eq!(writers[0].body["carried"], H0);
-    assert_eq!(writers[0].body["wrote"], json!(["claude", "kimi"]));
-    assert!(writers[1].body.get("carried").is_none() && writers[1].body.get("wrote").is_none());
-    running.stop().await.unwrap();
-    w.check();
 }
 
 /// The figures of the host file hold from the next beat, without a restart,
