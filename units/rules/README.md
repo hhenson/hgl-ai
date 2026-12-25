@@ -14,7 +14,7 @@ hgl-ai rules log
 hgl-ai rules revert N --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason TEXT [--by NAME] [--until STAMP]
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
-hgl-ai hold list
+hgl-ai hold list [--host HOST] [--seat SEAT] [--role ROLE] [--active]
 ```
 
 `rules show` without a section prints the whole document at the live revision
@@ -34,6 +34,14 @@ under `--json`, and fails on unknown revision numbers.
 has its own event. `--all` unsets the section in one step and changes nothing
 where there is no hold. `--by` is `HGL_AI_SEAT`, else `operator`, for a set
 and a clear.
+
+`hold list` prints matching holds as an aligned table (`ID`, `SCOPE`, `UNTIL`,
+`BY`, `REASON`, bounded and redacted), or `{"holds": [...]}` under `--json`,
+and `no dispatch hold` (`no matching dispatch hold` when filtered) when none
+match. `--host` matches holds scoped to or covering that host (including
+fleet-wide holds), `--seat` matches holds naming that seat, `--role` matches
+holds whose `covers` scope targets that role, and `--active` excludes holds
+whose `until` timestamp is at or before the hub clock.
 
 A hold with `covers` holds all that this scope names, the controller too. One
 without it goes by `host` and `seats`, and holds the controller only by name
