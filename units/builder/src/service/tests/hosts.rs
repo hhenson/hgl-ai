@@ -1954,34 +1954,46 @@ mod execution {
         let repo = tempfile::tempdir().unwrap();
         let version = origin(repo.path());
         add_release(repo.path());
-        let (memory, _) = fleet();
-        let (site, old, release) = packing(&memory, repo.path(), &version).await;
-        let h = site.h.as_ref();
-        let mut leads = release.clone();
-        let chosen = |r: &Value| r["fingerprint"].is_string();
-        let held = submit_and_hold(&memory, &site, release, chosen).await;
-        let row = get(h, THIRD).await.unwrap().value;
-        assert_eq!(row["packed"][0]["build"], FIRST, "{row}");
-        let claim = row["fingerprint"].as_str().unwrap();
-        leads["id"] = leader.into();
-        leads["status"] = "running".into();
-        leads["fingerprint"] = claim.into();
-        let revision = h.doc_create(&key(leader), leads.clone()).await.unwrap();
-        h.doc_create(claim, json!({"id":leader})).await.unwrap();
-        let follows = memory.gate(&format!("get:{}", key(leader)));
-        held.open();
-        follows.reached().await;
-        let second = replace_first(h, &old).await;
-        pass_second(&site, second).await;
-        // The answer that it holds says that the leader runs.
-        follows.open();
-        leads["status"] = "not-run".into();
-        h.doc_update(&key(leader), leads, revision).await.unwrap();
-        site.worker.drained().await;
-        packed_after_all(&memory, h, SECOND).await;
-        assert!(h.doc_get(claim).await.unwrap().is_none());
-        let release = get(h, THIRD).await.unwrap().value;
-        assert_ne!(release["fingerprint"], claim);
+        // It takes over the work of the leader, or could take over its result.
+        for end in ["not-run", "pass"] {
+            let (memory, _) = fleet();
+            let (site, old, release) = packing(&memory, repo.path(), &version).await;
+            let h = site.h.as_ref();
+            let mut leads = release.clone();
+            let chosen = |r: &Value| r["fingerprint"].is_string();
+            let held = submit_and_hold(&memory, &site, release, chosen).await;
+            let row = get(h, THIRD).await.unwrap().value;
+            assert_eq!(row["packed"][0]["build"], FIRST, "{row}");
+            let claim = row["fingerprint"].as_str().unwrap();
+            leads["id"] = leader.into();
+            leads["status"] = "running".into();
+            leads["published"] = true.into();
+            leads["fingerprint"] = claim.into();
+            leads["packed"] = row["packed"].clone();
+            let revision = h.doc_create(&key(leader), leads.clone()).await.unwrap();
+            h.doc_create(claim, json!({"id":leader})).await.unwrap();
+            let follows = memory.gate(&format!("get:{}", key(leader)));
+            held.open();
+            follows.reached().await;
+            let second = replace_first(h, &old).await;
+            pass_second(&site, second).await;
+            // The answer that it holds says that the leader runs.
+            follows.open();
+            leads["status"] = end.into();
+            h.doc_update(&key(leader), leads, revision).await.unwrap();
+            site.worker.drained().await;
+            packed_after_all(&memory, h, SECOND).await;
+            let release = get(h, THIRD).await.unwrap().value;
+            assert!(release["reused"].is_null(), "{release}");
+            assert_ne!(release["fingerprint"], claim);
+            // The claim of the old inputs is the leader's, if that has judged them.
+            let claimed = h
+                .doc_get(claim)
+                .await
+                .unwrap()
+                .map(|d| d.value["id"].clone());
+            assert_eq!(claimed, (end == "pass").then(|| json!(leader)));
+        }
     }
 
     /// hgl-ai#3563: a build that has the ID says nothing of whether this host can build.

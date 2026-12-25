@@ -78,8 +78,9 @@ impl command::Command for Program {
         // Kept across restarts of this process: a stopped drain is of a boot.
         let boot = kit::way::boot().context("cannot read when this host last started")?;
         let boot_id = kit::way::boot_id();
-        let _lock = FileLock::try_exclusive(&opts.data_dir.join("bridge.lock"))?
-            .context("another bridge serves from this data directory")?;
+        let boot = service::Boot::new(boot, boot_id);
+        // Dropped after the runtime, which ends the turns that a stop cut short.
+        let mut lock = None;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -97,7 +98,7 @@ impl command::Command for Program {
                     hub = NatsHub::connect(&url, &credential, Arc::new(UtcClock)) => hub?,
                     () = &mut stop => return Ok(()),
                 };
-                Bridge::serve(Arc::new(hub), opts, boot, boot_id, stop).await
+                Bridge::serve_with(&mut lock, Arc::new(hub), opts, boot, stop).await
             })?;
         Ok(command::Done::new(Value::Null, ""))
     }

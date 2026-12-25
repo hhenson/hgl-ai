@@ -703,6 +703,32 @@ impl Worker {
         }
         self.queue_again(h, d, waiting, claim).await
     }
+    /// Whether `fresh` replaced a package that the release `r` has chosen, and it can choose
+    /// another one, now or once a new build ends.
+    async fn repacks(&self, h: &dyn Hub, r: &Value) -> Result<bool> {
+        let Some(packed) = r["packed"].as_array().filter(|_| r["unit"] == "release") else {
+            return Ok(false);
+        };
+        let (os, arch) = (self.lane.exec.platform(), self.lane.arch.as_str());
+        let rows = records(h).await?;
+        let mut replaced = false;
+        for p in packed {
+            let (unit, version) = (field(p, "unit")?, field(p, "version")?);
+            let stands = rows.iter().any(|v| {
+                v["unit"] == unit
+                    && p["build"] == work(v)
+                    && package_available(&rows, v, r, &self.lane.cfg.host, os.as_str(), arch)
+            });
+            if stands {
+                continue;
+            }
+            if self.package(&rows, r, unit, version).is_some() {
+                return Ok(true);
+            }
+            replaced = true;
+        }
+        Ok(replaced && self.replaced_among(h, r, &rows).await?.is_some())
+    }
     /// Free the checkout of the release `d` and queue it again as `waiting`, its record from
     /// the claim of its place: its packages are then chosen anew. `claim` is the document of
     /// the inputs that it leads, which are no longer its own. Gives the error that ends this
@@ -872,7 +898,14 @@ impl Worker {
             .await?;
             match admitted {
                 Admitted::Lead => None,
-                Admitted::Answer(leader, how) => Some((*leader, how)),
+                Admitted::Answer(leader, how) => {
+                    // The leader packed the same builds, and one can be replaced since.
+                    if self.repacks(h.as_ref(), r).await? {
+                        let again = self.queue_again(h.as_ref(), &mut d, waiting, None);
+                        return Err(again.await?);
+                    }
+                    Some((*leader, how))
+                }
                 Admitted::Successor => {
                     // The tree is free. Queue the build as it was claimed.
                     waiting["status"] = "queued".into();
