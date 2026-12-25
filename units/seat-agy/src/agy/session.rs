@@ -1180,6 +1180,51 @@ pub fn expire(login: &Path, keep: Duration, now: DateTime<Utc>) -> io::Result<()
     failed
 }
 
+/// Where a `forget` stages a transcript in the layout that seat-codex has. No `forget` of
+/// this adaptor writes it, so nothing here would ever clear it.
+pub const ENDING: &str = "sessions/.ending";
+
+/// What interrupted commands left under a login.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// The bindings whose import blocks export and turns, by directory name.
+    pub imports: Vec<String>,
+    /// How many entries [`ENDING`] has.
+    pub ending: usize,
+}
+
+/// Look for [`Leftovers`]. It only reads, and takes no lock: a lock would refuse a command
+/// that starts meanwhile. So an import that runs now can be among them. A binding whose own
+/// permissions a turn took is not: the next command gives them back before it looks.
+pub fn leftovers(login: &Path) -> io::Result<Leftovers> {
+    let entries = |relative: &str| -> io::Result<Vec<fs::DirEntry>> {
+        match fs::read_dir(local(login, Path::new(relative))?) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            entries => entries?.collect(),
+        }
+    };
+    let mut found = Leftovers {
+        ending: entries(ENDING)?.len(),
+        ..Default::default()
+    };
+    for entry in entries("sessions")? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // No binding's key begins with a dot.
+        if name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let closed = |e: &io::Error| {
+            e.kind() == io::ErrorKind::PermissionDenied
+                && entry.metadata().is_ok_and(|m| m.mode() & 0o700 != 0o700)
+        };
+        if transaction::check(&entry.path()).is_err_and(|e| !closed(&e)) {
+            found.imports.push(name);
+        }
+    }
+    found.imports.sort();
+    Ok(found)
+}
+
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
 /// it held are noted, so that a forgotten session is not continued, and its conversations
 /// are kept until [`expire`] deletes them. `false`: there was nothing to forget.
