@@ -445,6 +445,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
+            "issues/40" if !f.pulls.iter().any(|p| p["number"] == task.pr) => {
+                return Ok(Reply::new(404, ""));
+            }
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
             _ if path.starts_with("activities/feeds?page=") => {
                 let page = path["activities/feeds?page=".len()..]
@@ -498,7 +501,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {
                 let mut pulls = f.pulls.iter();
-                pulls.find(|p| p["number"] == task.pr).unwrap().clone()
+                let Some(pull) = pulls.find(|p| p["number"] == task.pr) else {
+                    return Ok(Reply::new(404, ""));
+                };
+                pull.clone()
             }
             "git/refs/pull/40/head" => {
                 json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
