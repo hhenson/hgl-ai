@@ -412,3 +412,26 @@ fn what_could_not_be_read_is_said_in_the_prompt() {
     }
     assert!(!told(&request(), None, true).contains("not at hand"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_end_in_the_queue_applies_though_the_answer_is_ready() {
+    let j = Job::parse(&request()).unwrap();
+    let end = json!({"turn":j.turn_id,"reason":"stuck","decision":{"action":"end"}});
+    let page = json!({"ok":{"id":"req-1","state":"done","value":{"messages":[]}}});
+    for (exchange, brings) in [
+        (
+            Ok(Some(page.to_string().into_bytes())),
+            Ok(json!({"messages":[]})),
+        ),
+        (Ok(None), Err("no answer came".to_owned())),
+        (Err("not reached".to_owned()), Err("not reached".to_owned())),
+    ] {
+        let (send, replies) = tokio::sync::mpsc::channel(1);
+        let mut control = Control::new(&j, replies);
+        send.send(end.clone()).await.unwrap();
+        let got = reply(std::future::ready(exchange), &mut control).await;
+        assert_eq!(got, brings);
+        let (why, _) = control.ended().expect("the end is lost");
+        assert_eq!(why, "controller ended: stuck");
+    }
+}

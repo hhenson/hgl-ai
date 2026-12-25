@@ -272,10 +272,18 @@ fn value(line: &[u8]) -> Result<Value, String> {
 async fn search(body: &Value, control: &mut Control<'_>) -> Result<Value, String> {
     let bridge = control.bridge.clone().ok_or("this turn has no bridge")?;
     let asked = json!({"kind":THREADS,"body":body});
-    match control.step(relay::own(&bridge, "send", &asked)).await? {
-        Some(line) => value(&line),
-        None => Err("no answer came".into()),
-    }
+    reply(relay::own(&bridge, "send", &asked), control).await
+}
+
+/// The value that `exchange` brings. An end that is here by then applies, whatever it
+/// brings: a step that is over at once leaves the end in the queue.
+async fn reply(
+    exchange: impl Future<Output = Result<Option<Vec<u8>>, String>>,
+    control: &mut Control<'_>,
+) -> Result<Value, String> {
+    let line = control.step(exchange).await;
+    control.heard().await;
+    value(&line?.ok_or("no answer came")?)
 }
 
 fn rows(value: &Value) -> News {
