@@ -606,11 +606,11 @@ fn open_task_takes_a_comment_while_closed_and_quoted_issues_open_a_new_one() {
                     first = body.clone();
                 }
                 assert_eq!(*body, first);
+                let expected = json!({"key":body["key"],"number":42,"commented":42});
                 let reply = json!({"ok":{"id":"req-c","state":"done","value":{
                     "op":"post_comment","key":body["key"],"outcome":"posted",
                     "created_at":"2026-12-19T11:10:00Z"}}});
                 taken.answer(&reply.to_string());
-                let expected = json!({"key":body["key"],"number":42,"commented":42});
                 assert_eq!(ended(command, &rev_args), (0, expected));
             }
             // Without --json prints the issue number and that it commented.
