@@ -5,6 +5,14 @@ task transitions. Run the service with `serve` and the kit's `[state.hub]`
 settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
+`hgl-ai state list KIND [--prefix PREFIX]` prints the keys of one kind, one a
+line, as `state get` takes them. KIND is `host`, `seat`, `unit`, `task`, `pr`,
+`timeline`, `thread`, `usual` or `day`. PREFIX is the start of what follows the
+kind in the key: `state list pr --prefix hgl-ai.` lists the pull requests of one
+repository. With `--json` it is an array of `key`, `revision` and `value`, which
+can be large for `thread` and `timeline`. Withdrawn documents and expired
+timelines are left out. A document in several parts is listed once, and `parts`
+in its value counts them.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
 In a control seat's turn a command goes by the turn's relay and reads no host
