@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -42,6 +43,7 @@ use crate::hub::{
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
 };
+use crate::way::is_late;
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
@@ -167,6 +169,9 @@ struct State {
     gates: Vec<(String, Gate)>,
     /// The filters that an identity or unit is limited to read, beyond its own names.
     reads: Vec<(String, Vec<String>)>,
+    /// The filter that an `access` row of a unit adds to such a limit. It limits nothing by
+    /// itself.
+    row_reads: Vec<(String, String)>,
     /// Each read refused: the identity and the name or filter.
     refused: Vec<(String, String)>,
     /// The units that take their requests here, where they are limited.
@@ -290,18 +295,44 @@ impl State {
             })
     }
 
+    /// The filters that `identity` is limited to read, its rows' too, beyond its own names;
+    /// `None`: no limit names it.
+    fn limits(&self, identity: &str) -> Option<Vec<&str>> {
+        let limited = (self.reads.iter()).any(|(who, _)| self.names(who, identity));
+        limited.then(|| {
+            let own = self
+                .reads
+                .iter()
+                .flat_map(|(who, fs)| fs.iter().map(move |f| (who, f)));
+            let rows = self.row_reads.iter().map(|(who, f)| (who, f));
+            own.chain(rows)
+                .filter(|(who, _)| self.names(who, identity))
+                .map(|(_, f)| f.as_str())
+                .collect()
+        })
+    }
+
+    /// The subject of the message that `stream` holds with the id `id`, and the message where
+    /// it can be read. An id outlives its message ([`MemoryHub::remove`]).
+    fn held(&self, stream: &'static str, id: &str) -> Option<(String, Option<Message>)> {
+        let (_, order) = self.ids.get(&(stream, id.to_owned()))?;
+        let m = self.messages.iter().find(|m| m.order == *order)?;
+        Some((m.subject.clone(), m.decode().ok()))
+    }
+
+    fn reads_notes(&self, identity: &str) -> bool {
+        let limits = self.limits(identity);
+        limits.is_none_or(|l| l.iter().any(|f| f.starts_with("note.")))
+    }
+
     /// A read of `wanted`, a name or a filter: open to an identity that no limit names;
     /// else to its own unit's names and what its limits cover. A refusal is kept.
     /// `reported` is what a refusal names, where it is not what is checked.
     fn may_read(&mut self, identity: &str, wanted: &str, reported: &str) -> bool {
-        let mut limits = self
-            .reads
-            .iter()
-            .filter(|(who, _)| self.names(who, identity))
-            .peekable();
-        let open = limits.peek().is_none()
-            || unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
-            || limits.any(|(_, filters)| filters.iter().any(|f| covers(f, wanted)));
+        let open = self.limits(identity).is_none_or(|limits| {
+            unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
+                || limits.iter().any(|f| covers(f, wanted))
+        });
         if !open {
             let refusal = (identity.to_owned(), reported.to_owned());
             if !self.refused.contains(&refusal) {
@@ -459,7 +490,13 @@ impl MemoryHub {
 
     /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity, or
     /// the operator's, each `request` row, and each `access` row that writes a subject.
+    /// A row that reads all of [`EVENTS`] or [`NOTES`] as a `stream`, or every key of a
+    /// unit's bucket as `keys`, is added to the unit's limit, where it has one
+    /// ([`Self::reads`]): on NATS each read of the trait goes through with these two. Every
+    /// other target gives some reads only, as `by-sequence` no consumer, and adds none here.
     pub fn rights(&self, hub_toml: &Value) {
+        use crate::testing::layout::Target;
+
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
             self.unit(unit, identity, hub_toml["per_host"] == true);
@@ -484,6 +521,18 @@ impl MemoryHub {
                 (who, row["target"]["subject"].as_str(), writes)
             {
                 self.grant(who, subject);
+            }
+            let reads = row["access"].as_str().is_some_and(|a| a.contains('r'));
+            let filter = match Target::deserialize(&row["target"]) {
+                Ok(Target::Stream { stream }) if stream == EVENTS => Some("evt.>".to_owned()),
+                Ok(Target::Stream { stream }) if stream == NOTES => Some("note.>".to_owned()),
+                Ok(Target::Keys { bucket, keys }) if keys == ">" => {
+                    bucket.strip_prefix("doc_").map(|u| format!("doc.{u}.>"))
+                }
+                _ => None,
+            };
+            if let (Some(who), true, Some(filter)) = (who, reads, filter) {
+                self.lock().row_reads.push((who.to_owned(), filter));
             }
         }
     }
@@ -1156,8 +1205,9 @@ fn doc_of(w: &Write) -> Doc {
 }
 
 impl MemoryClient {
-    /// [`Hub::answer`]; `first` is [`Hub::answer_first`]: whether the reply was stored.
-    async fn answer_where(&self, request: &Message, body: Value, first: bool) -> Result<bool> {
+    /// [`Hub::answer`].
+    async fn answer_to(&self, request: &Message, body: Value) -> Result<()> {
+        let first = is_late(&body);
         let subject =
             request.env.reply.clone().ok_or_else(|| {
                 HubError::NoRoute(format!("request {} has no reply", request.env.id))
@@ -1203,7 +1253,7 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             // Decided where it is stored, as the stream decides it.
             if first && state.replies.contains_key(&subject) {
-                return Ok(false);
+                return Ok(());
             }
             state.reply_seq += 1;
             reply.place =
@@ -1212,7 +1262,7 @@ impl MemoryClient {
             state.replies.insert(subject, reply);
         }
         self.hub.bump();
-        Ok(true)
+        Ok(())
     }
 
     /// The revisions of the documents of `unit` that `of` takes, watched as `what`.
@@ -1306,6 +1356,9 @@ impl MemoryClient {
 struct HeldHere {
     client: MemoryClient,
     prefix: String,
+    /// The write that the copy has of each name, by its place in [`State::writes`]: what
+    /// tells one write from another, whatever its value, its revision and the clock say.
+    has: BTreeMap<String, usize>,
 }
 
 #[async_trait]
@@ -1317,16 +1370,18 @@ impl Source for HeldHere {
         self.client.check_read(&format!("{prefix}>"))?;
         hub.take_cut(&point)?;
         let state = hub.lock();
-        let gone = |name: &&String| !state.docs.contains_key(*name);
-        let gone: Vec<String> = copy.docs().keys().filter(gone).cloned().collect();
-        for name in gone {
-            copy.set(&name, Ok(None));
-        }
+        self.has.retain(|name, _| {
+            let there = state.docs.contains_key(name);
+            if !there {
+                copy.set(name, Ok(None));
+            }
+            there
+        });
         let held = state.docs.range(prefix.clone()..);
         for (name, at) in held.take_while(|(name, _)| name.starts_with(prefix)) {
-            let doc = doc_of(&state.writes[*at]);
-            if copy.docs().get(name).is_none_or(|had| **had != doc) {
-                copy.set(name, Ok(Some(doc)));
+            if self.has.get(name) != Some(at) {
+                copy.set(name, Ok(Some(doc_of(&state.writes[*at]))));
+                self.has.insert(name.clone(), *at);
             }
         }
         Ok(())
@@ -1457,11 +1512,7 @@ impl Hub for MemoryClient {
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
-        self.answer_where(request, body, false).await.map(drop)
-    }
-
-    async fn answer_first(&self, request: &Message, body: Value) -> Result<bool> {
-        self.answer_where(request, body, true).await
+        self.answer_to(request, body).await
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
@@ -1510,18 +1561,28 @@ impl Hub for MemoryClient {
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
-        let state = self.hub.lock();
-        let found = [EVENTS, NOTES]
-            .into_iter()
-            .find_map(|s| state.ids.get(&(s, id.to_owned())))
-            .and_then(|(_, order)| state.messages.iter().find(|m| m.order == *order))
-            .map(|m| (m.subject.clone(), m.decode().ok()));
-        drop(state);
-        let Some((subject, message)) = found else {
-            return Ok(None);
-        };
-        self.check_read(&subject)?;
-        Ok(message)
+        for stream in [EVENTS, NOTES] {
+            let (found, reads_notes, writes_notes) = {
+                let state = self.hub.lock();
+                let who = &self.identity;
+                let writes = state.may_write(who, "note.x");
+                (state.held(stream, id), state.reads_notes(who), writes)
+            };
+            // As on NATS: of the notes, one that reads none is told nothing, or is refused.
+            if stream == NOTES && !reads_notes {
+                return match writes_notes {
+                    true => self.check_read("note.>").map(|()| None),
+                    false => Ok(None),
+                };
+            }
+            if let Some((subject, message)) = found {
+                self.check_read(&subject)?;
+                if message.is_some() {
+                    return Ok(message);
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
@@ -1661,6 +1722,7 @@ impl Hub for MemoryClient {
         Ok(Held::new(HeldHere {
             client: self.clone(),
             prefix: prefix.to_owned(),
+            has: BTreeMap::new(),
         }))
     }
 
@@ -1690,11 +1752,36 @@ impl Hub for MemoryClient {
 mod tests {
     use super::*;
     use crate::testing::hub_suite;
+    use crate::testing::player::{UnitToml, reads_of};
     use serde_json::json;
 
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    /// A held set tells one write from another by the write alone (hgl-ai#4938): not by the
+    /// value, the revision and the time, which a bucket made again can give once more. What
+    /// was not written stays the same document.
+    #[tokio::test]
+    async fn a_held_set_follows_each_write_and_leaves_the_rest() {
+        let (hub, _) = MemoryHub::scripted();
+        let docs = hub.connect("docs");
+        let held = docs.doc_hold("doc.docs.a.").await.unwrap();
+        let (x, y) = ("doc.docs.a.x", "doc.docs.a.y");
+        let first = docs.doc_create(x, json!(0.0)).await.unwrap();
+        let second = docs.doc_create(y, json!(1)).await.unwrap();
+        let had = held.newest().await.unwrap();
+        docs.doc_update(y, json!(1), second).await.unwrap();
+        let has = held.newest().await.unwrap();
+        assert!(Arc::ptr_eq(&had[x], &has[x]) && !Arc::ptr_eq(&had[y], &has[y]));
+        assert!(Arc::ptr_eq(&has, &held.newest().await.unwrap()));
+        hub.remake_stream("KV_doc_docs");
+        assert_eq!(docs.doc_create(x, json!(-0.0)).await.unwrap(), first);
+        let has = held.newest().await.unwrap();
+        assert_eq!((has.len(), &has[x]), (1, &had[x]), "equal, and yet another");
+        let sign = |doc: &Doc| doc.value.as_f64().unwrap().is_sign_negative();
+        assert!(sign(&has[x]) && !sign(&had[x]));
     }
 
     /// Held back or cut off, a held set gives nothing old, and then all.
@@ -2292,6 +2379,90 @@ mod tests {
                 "evt.keeper.y"
             ]
         );
+    }
+
+    /// The suite's units with a `unit.toml` each, as a layout with units holds them.
+    #[tokio::test]
+    async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let (hub_tomls, unit_tomls) = hub_suite::units_that_fetch();
+        for (_, text) in &hub_tomls {
+            hub.rights(&toml::from_str(text).unwrap());
+        }
+        for (_, text) in &unit_tomls {
+            let unit: UnitToml = toml::from_str(text).unwrap();
+            hub.reads(&unit.name, &reads_of(&unit));
+        }
+        let connect = async |id: &str| {
+            let hub: Arc<dyn Hub> = Arc::new(hub.connect(id));
+            hub
+        };
+        let remove = async |place: &Place| hub.remove(place);
+        hub_suite::fetches_by_the_reads_of_its_unit(connect, remove).await;
+        // Each refusal is found by the player, that of an id with no message too.
+        let refused = |who: &str, what: &str| (who.to_owned(), what.to_owned());
+        assert_eq!(
+            hub.refused_reads(),
+            [
+                refused("sender", "note.>"),
+                refused("reader", "evt.teller.other"),
+                refused("sender", "doc.teller.a.x"),
+            ]
+        );
+    }
+
+    /// A row adds its read to its own unit's limit, and limits no unit that has none. One
+    /// that writes adds no read, nor does one with which NATS gives some reads and not others.
+    #[tokio::test]
+    async fn a_row_adds_a_read_that_is_whole_on_nats() {
+        let (hub, _clock) = MemoryHub::scripted();
+        hub.rights(&json!({ "unit": "keeper", "identity": "keeper" }));
+        let keeper = hub.connect("keeper");
+        let doc = "doc.keeper.a.x";
+        keeper.doc_create(doc, json!(1)).await.unwrap();
+        let event = Draft::new("evt.keeper.x", json!({})).id("x");
+        let event = keeper.publish(event).await.unwrap().place;
+        let keys =
+            |kind: &str, keys: &str| json!({ "kind": kind, "bucket": "doc_keeper", "keys": keys });
+        let of = |kind: &str, stream: &str| json!({ "kind": kind, "stream": stream });
+        let feed = |kind: &str| json!({ "kind": kind, "stream": "EVT", "consumer": "c" });
+        let last = json!({ "kind": "last-for-subject", "stream": "EVT",
+            "subject": "evt.keeper.x" });
+        // The target and the access of a row; whether it adds the document, and the event.
+        let rows = [
+            (keys("keys", ">"), "r", true, false),
+            (keys("keys", ">"), "rw", true, false),
+            (keys("keys", ">"), "w", false, false),
+            (keys("keys", "a.>"), "r", false, false),
+            (keys("direct-keys", ">"), "r", false, false),
+            (of("stream", "EVT"), "r", false, true),
+            (of("stream", "KV_doc_keeper"), "r", false, false),
+            (of("by-sequence", "EVT"), "r", false, false),
+            (of("by-sequence", "KV_doc_keeper"), "r", false, false),
+            (feed("feed"), "r", false, false),
+            (feed("provisioned-feed"), "r", false, false),
+            (last, "r", false, false),
+        ];
+        for (i, (target, access, reads_doc, reads_event)) in rows.into_iter().enumerate() {
+            let what = format!("{access} {target}");
+            // A target that the layout cannot read would add nothing for another reason.
+            crate::testing::layout::Target::deserialize(&target).expect(&what);
+            let unit = format!("reader{i}");
+            hub.rights(&json!({ "unit": unit, "identity": unit,
+                "access": [{ "target": target, "access": access }] }));
+            let reader = hub.connect(&unit);
+            assert!(reader.doc_get(doc).await.is_ok(), "{what}");
+            hub.reads(&unit, &[]);
+            assert_eq!(denied(&reader.doc_get(doc).await), !reads_doc, "{what}");
+            assert_eq!(denied(&reader.fetch("x").await), !reads_event, "{what}");
+            assert_eq!(
+                denied(&reader.read_at(&event).await),
+                !reads_event,
+                "{what}"
+            );
+        }
+        hub.reads("other", &[]);
+        assert!(denied(&hub.connect("other").doc_get(doc).await));
     }
 
     /// A prefix that ends inside a token reaches its siblings: an exact name read does not

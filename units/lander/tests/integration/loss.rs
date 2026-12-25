@@ -196,6 +196,8 @@ async fn after_a_remake(
 #[tokio::test]
 async fn a_change_from_before_an_evt_made_again_waits() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The bridge's stream is shown to be older than the first event.
+    fleet.clock.advance(seconds(1));
     let mut facts = fleet.facts().await?;
     keep_worker(&fleet, &facts).await?;
     let at = facts.iter().position(is_turn).unwrap();
@@ -228,6 +230,8 @@ async fn a_change_from_before_an_evt_made_again_waits() -> Result<()> {
 #[tokio::test]
 async fn a_change_from_after_an_evt_made_again_lands() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The bridge's stream is shown to be older than the first event.
+    fleet.clock.advance(seconds(1));
     let other = Draft::new("evt.forge.comment", json!({}));
     let place = fleet.hub("forge").publish(other).await?.place;
     let other = fleet.hub("forge").read_at(&place).await?.unwrap();

@@ -798,6 +798,14 @@ impl Lane {
             let issue = task_issue(record).context("no task")?;
             expected.push_str(&format!("={issue}"));
             let task = json!({"repo":repo,"issue":issue});
+            // Tree makes a removed place again only for a later life of the task.
+            let life = &request::asked_body(&record["asked"])["life"];
+            let of_life = |mut request: Value| {
+                if !life.is_null() {
+                    request["life"] = life.clone();
+                }
+                request
+            };
             if let Some(key) = request::asked_body(&record["asked"])["tree"].as_str() {
                 let purpose = key
                     .strip_prefix(&format!("{expected}="))
@@ -807,7 +815,7 @@ impl Lane {
                 self.change_tree(
                     "copy",
                     &expected,
-                    json!({"task":task,"user":user,"purpose":purpose,"at":head}),
+                    of_life(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
                 )?
             } else if record["purpose"] == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
@@ -818,7 +826,7 @@ impl Lane {
                 self.change_tree(
                     "copy",
                     &expected,
-                    json!({"task":task,"user":user,"purpose":"test","at":head}),
+                    of_life(json!({"task":task,"user":user,"purpose":"test","at":head})),
                 )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
@@ -841,20 +849,20 @@ impl Lane {
                     self.change_tree(
                         "copy",
                         &expected,
-                        json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
+                        of_life(json!({"task":task,"user":user,"purpose":"gate","merge":merge})),
                     )?
                 } else {
                     self.change_tree(
                         "make",
                         &expected,
-                        json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
+                        of_life(json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge})),
                     )?
                 }
             } else {
                 self.change_tree(
                     "make",
                     &expected,
-                    json!({"task":task,"user":user,"at":head}),
+                    of_life(json!({"task":task,"user":user,"at":head})),
                 )?
             }
         };

@@ -51,9 +51,15 @@ pub(in crate::dispatch) struct OneMore {
     /// Kept until the worker's next turn starts.
     stalls: Vec<Stall>,
     given: Vec<Given>,
-    /// Where the implementor's last turn ended, and the EVT place that said so.
+    /// The implementor's last known head, and the EVT place that stated or
+    /// ended its turn.
     head: Option<String>,
     head_at: u64,
+    /// The implementor's last turn that could write, and the EVT place that
+    /// showed it, also where it stated no head. A round end alone and a turn
+    /// that was not prepared write nothing. None in a row from before this was
+    /// kept.
+    turn: Option<(u64, String)>,
 }
 
 impl OneMore {
@@ -64,14 +70,25 @@ impl OneMore {
             return;
         }
         let implementor = b["seat"] == json!(task.worker("impl").seat());
+        // The round end of an earlier turn can be stated once a later one has
+        // moved on: its head is not the worker's any more.
+        let done = b["phase"] == "round-end-done";
+        let last = self.turn.as_ref();
+        if implementor && done && last.is_some_and(|(_, turn)| b["id"] != turn.as_str()) {
+            return;
+        }
+        if implementor
+            && b["can_write"] == true
+            && last.is_none_or(|(at, _)| *at < m.place.seq)
+            && let Some(turn) = b["id"].as_str()
+        {
+            self.turn = Some((m.place.seq, turn.to_owned()));
+        }
         if implementor && self.head_at < m.place.seq {
             // Where the turn before it ended: the head of a turn that was given
             // while that could not be read.
-            let known = match b["phase"].as_str() {
-                Some("round-end-done") => &b["end_head"],
-                _ => &b["start_head"],
-            };
-            if let Some(known) = known.as_str() {
+            let known = b["start_head"].as_str().or_else(|| b["end_head"].as_str());
+            if let Some(known) = known {
                 let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
                 for g in self.given.iter_mut().filter(unread) {
                     g.head = Some(known.to_owned());
@@ -81,18 +98,33 @@ impl OneMore {
         match b["phase"].as_str() {
             // A round end that runs alone takes up no note, and the worker
             // still stands.
-            Some("started") if b["notes"].as_array().is_some_and(|n| !n.is_empty()) => {
-                self.stalls
-                    .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+            Some("started") => {
+                if b["notes"].as_array().is_some_and(|n| !n.is_empty()) {
+                    self.stalls
+                        .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
+                }
+                if implementor
+                    && self.head_at < m.place.seq
+                    && let Some(head) = b["start_head"].as_str()
+                {
+                    self.head_at = m.place.seq;
+                    self.head = Some(head.to_owned());
+                }
             }
-            // One that was not prepared moved nothing, and can state no head.
+            // A turn that states no `end_head` leaves any head already known in
+            // place, also against its own `start_head`: its round end can have
+            // been stated before it. One that was not prepared moves nothing.
             Some("ended" | "failed" | "round-end-done")
                 if implementor
                     && self.head_at < m.place.seq
                     && !(not_run(b) && b["end_head"].is_null()) =>
             {
                 self.head_at = m.place.seq;
-                self.head = b["end_head"].as_str().map(str::to_owned);
+                if let Some(head) = b["end_head"].as_str() {
+                    self.head = Some(head.to_owned());
+                } else if self.head.is_none() {
+                    self.head = b["start_head"].as_str().map(str::to_owned);
+                }
             }
             _ => (),
         }

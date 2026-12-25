@@ -85,7 +85,7 @@ async fn committed_override_finishes_before_the_kit_caches_its_outcome() {
         .boot(now, None)
         .started(now)
         .ways(&["read"])
-        .start(read::Reader(ingress))
+        .start(read::Reader(ingress.clone()))
         .await
         .unwrap();
     bus.cut("evt.forge.issue", 1);
@@ -105,6 +105,8 @@ async fn committed_override_finishes_before_the_kit_caches_its_outcome() {
         };
         assert_eq!(reply.body["state"], "done", "{:?}", reply.body);
     }
+    // The copy of the issues reads it too: the webhook that was lost was its own as well.
+    assert_eq!(ingress.find.take_heard(), [("alpha".to_owned(), 12)]);
     running.stop().await.unwrap();
     let events = bus
         .stored()

@@ -11,6 +11,11 @@ use serde_json::{Map, Value, json};
 use crate::Time;
 use crate::hub::{Message, Place, key_token};
 
+mod parts;
+
+pub use parts::{Cut, InParts, Part, Side, Whole};
+pub(crate) use parts::{short_refusal, short_way};
+
 /// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
 mod present {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -244,6 +249,15 @@ pub struct Changed {
     pub before: Option<Value>,
     #[serde(default, with = "present", skip_serializing_if = "Option::is_none")]
     pub after: Option<Value>,
+    /// The kit's own: `before` or `after` in parts, where the record is too large with it
+    /// inline. A way gives the whole value; [`Record::value`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_parts: Option<Box<InParts>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_parts: Option<Box<InParts>>,
+    /// The kit's own: what a refusal's record does not hold whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Box<Cut>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
     /// `skip` and `unskip`: the id of the `doc.<unit>.aside.<id>`.
@@ -262,6 +276,9 @@ impl Changed {
         }
         if self.revision == Some(0) {
             return Err("its revision is 1 or more".into());
+        }
+        if self.before_parts.is_some() || self.after_parts.is_some() || self.cut.is_some() {
+            return Err("it gives parts or a cut, which only the kit writes".into());
         }
         Ok(())
     }
@@ -329,6 +346,19 @@ pub enum State {
     Accepted,
     Done,
     Refused,
+}
+
+/// The reason of the kit's own refusal of a request that came after its `until`.
+pub(crate) const LATE: &str = "late: received after its until";
+
+/// Whether the body of a reply is the kit's own refusal as late, first given. A hub stores
+/// it only where the reply's subject holds none: a delivery held while the request was
+/// asked again, and taken in time, must not undo that answer. One given again, `repeated`,
+/// answers a record already answered: it replaces, as every other reply does.
+pub(crate) fn is_late(body: &Value) -> bool {
+    Reply::of(body).is_some_and(|(_, r)| {
+        !r.repeated && r.state == State::Refused && r.reason.as_deref() == Some(LATE)
+    })
 }
 
 /// The reason of a refusal that gave none.

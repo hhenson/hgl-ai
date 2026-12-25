@@ -314,7 +314,7 @@ impl Handling<'_> {
                     request(&j.row.task, c, to, (trigger, *rev, at), supersedes)
                 }
             };
-            j.row.routing.read = Some(Read::new(order.clone()));
+            j.row.routing.read = Some(Box::new(Read::new(order.clone())));
             *rev = j.save(hub, Some(*rev)).await?;
             Box::pin(self.deliver(hub, j, &order, rev, at, false)).await?;
             let read = j.row.routing.read.as_mut().context("missing read")?;

@@ -1121,6 +1121,67 @@ async fn linked_empty_commit_without_index_uses_private_objects() {
     assert_proofs(&src, &["write-tree"]);
 }
 
+/// hgl-ai#5192: tree makes a removed place again only for a request that names a later life.
+#[tokio::test]
+async fn each_checkout_of_a_task_is_asked_for_in_the_life_of_its_build() {
+    let mut fixture = LinkedFixture::new().await;
+    let landed = fixture.head.clone();
+    fixture.change();
+    let head = fixture.head.clone();
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    let main = fixture.linked("main", ".main/hgl-ai", &landed);
+    let place = "host-a=hgl-ai=12";
+    let mut number = 0;
+    let mut asked = |purpose: &str, command: &str, key: &str, rows: &Value, life: Option<u64>| {
+        let (src, at) = match purpose {
+            "artifact" => (&main, &landed),
+            _ => (&task, &head),
+        };
+        let mut body = json!({"repo":"hgl-ai","issue":12,"head":at,"unit":"demo",
+            "purpose":purpose});
+        if let Some(life) = life {
+            body["life"] = life.into();
+        }
+        if key.ends_with("=debug") {
+            body["tree"] = key.into();
+        }
+        // A custom build is of a commit on top of the one that its note names.
+        let about = json!({"repo":"hgl-ai","issue":12,"head":landed});
+        number += 1;
+        let mut record = json!({"id":format!("20261218-163500-{number:06x}"),"repo":"hgl-ai",
+            "issue":12,"head":at,"unit":"demo","purpose":purpose,
+            "asked":{"request":{"env":{"about":about},"body":body}}});
+        if purpose == "gate" {
+            record["base"] = landed.clone().into();
+        }
+        fs::write(fixture.root.join("list.json"), rows.to_string()).unwrap();
+        fixture.play(command, key, src);
+        let request = fixture.root.join(format!("{command}.json"));
+        let _ = fs::remove_file(&request);
+        fixture.lane.take(&record, &Default::default()).unwrap();
+        serde_json::from_slice::<Value>(&fs::read(request).unwrap()).unwrap()
+    };
+    let none = json!([]);
+    let worked = json!([{"host":"host-a","key":place,"path":task.parent().unwrap(),
+        "kind":"task","user":null}]);
+    let [debug, test, gate] = ["debug", "test", "gate"].map(|p| format!("{place}={p}"));
+    for (purpose, command, key, rows) in [
+        ("ready", "make", place, &none),
+        ("iterate", "copy", debug.as_str(), &none),
+        ("custom", "copy", test.as_str(), &none),
+        ("gate", "make", place, &none),
+        ("gate", "copy", gate.as_str(), &worked),
+    ] {
+        let named = asked(purpose, command, key, rows, Some(118204));
+        assert_eq!(named["life"], 118204, "{purpose} {command}");
+        let first = asked(purpose, command, key, rows, None);
+        assert!(first.get("life").is_none(), "{purpose} {command}");
+    }
+    // The checkout of main is of no task.
+    let of_main = asked("artifact", "make", "host-a=hgl-ai", &none, Some(118204));
+    assert!(of_main["kind"] == "main" && of_main.get("life").is_none());
+}
+
 /// hgl-ai#2913: an unbased fallback reads the shared `origin/main` while
 /// it runs, and the ref can move after preparation. Two jobs prepared at
 /// one head, tree and main must not share an admission, so a follower
