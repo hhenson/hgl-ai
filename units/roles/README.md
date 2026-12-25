@@ -716,9 +716,10 @@ answer by them. It leaves only after a successful run and a final checkout
 check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
 passes `about` on as it is and does not check the step yet (#2691).
 
-## A debugger's turn
+## A debugger's turns
 
-A worker with the role `debugger` takes one `note.debug.v1` from the coordinator
+A worker with the role `debugger` takes one `note.debug.v1` from the coordinator, and then
+the `note.build` or `note.test` that answers a build of its own
 (#5371, workflow 10). It names one build or one test run, the ask and the seat that
 asked, which is a control seat, or a worker or topic of the same task. The turn's
 target is the task's debug tree, `HOST=REPO=N=debug`. Any other note, sender, task or
@@ -736,27 +737,44 @@ Cap runs it in the profile `debugger`, with the checkout and the session writabl
 tree's `build` directory readable, so that it can run what is built, and `--terminal`. The
 author can have a turn in the task's own tree meanwhile: the locks are of the debug tree.
 
-The run may send one `note send --kind report [--ask ID]`. The role adds the asker, the
-ask and the work, and after a run that ended well the `evt.roles.done` with `for` and
-`ask`. Every other kind and `ask` are refused. Without a report the turn fails. A turn whose
-run failed sends neither. One that fails only because the tree was not given back sends both.
+A turn ends with one of two answers, and fails without either. Every other kind of note and
+`ask` are refused.
 
-Nothing is committed or pushed. A turn that gave the tree back has no `round_end`, none has
-a `handoff`, and `prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
-the checkout back to its commit and empties each submodule's directory, which `tree copy`
-fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
-role's state directory says what a killed turn left. The next turn, or a round end that is
-owed alone, takes that out first and states it as `owed_end`. It first asks `tree copy`
-again for the same user. Where tree refuses that, the role takes the edits out only if
+| Answer | What the role does |
+| --- | --- |
+| `note send --kind report [--ask ID]` | adds the asker, the ask and the work, the probe branch and its head where edits were pushed, and the `evt.roles.done` with `for` and `ask` |
+| `hgl-ai roles run-build [--tests A,B [--times N] [--custom]]` | after the push, a `req.builder.run` of the debug tree at the pushed commit, for the unit and the platform of the build that the ask is about (#5394) |
+
+The build is `iterate`, with the named tests to follow. With `--custom` it is `custom`: the
+tests alone, compiled against the build whose test run failed. An ask about a failed build
+has no such build, so `--custom` is refused there. The `note.build` or `note.test` that
+answers starts the next turn of the ask. A turn whose run failed sends no answer. One that
+fails only because the tree was not given back sends its report, and asks for no build.
+
+The round end commits the edits and pushes them to `probe/q<issue>-debug-<digest of the
+ask>`. `prepared` says `writes: false`: a probe branch is not the task's. Nothing is pushed
+where the run left no edit and asked for no build. A file that the commit's check refuses is
+dropped. The report says so. A build is not asked for then: the turn fails, and the next one
+is told why. After the push the role empties each submodule's directory, which `tree copy`
+fills again, and removes what git ignores, then frees the tree. The next turn of the ask
+begins at the pushed commit.
+
+`HOST=REPO=N=debug.json` in the role's state directory has the open ask, the head of its
+edits and what a killed turn left. A worker that was bound to another host has the ask from
+the request's `history` and the head from the handoff. The next turn, or a round end that is
+owed alone, pushes first what a killed turn left and states it as `owed_end`. It asks `tree
+copy` again for the same user. Where tree refuses that, the role touches the edits only if
 `tree list` names the dead turn as the tree's user. Where it names another user, or has no
 such tree, the record is closed and the files stay. Where it names nobody, the files and the
 record stay: after `in-use` the turn is `busy`, else it fails with the operator's way out.
-`tree free` counts as done where it answers, or names another holder. Where the tree is not
-given back after a run, the turn fails with `round_end` at `pushed: false`, so the bridge has
-it tried again. The report and the done still go out.
+`tree free` counts as done where it answers, or names another holder.
 
-Not here yet: builds and tests of the debugger's own edits, and the probe branch that
-they need (workflow 10).
+Where the push is refused, the tree stays with its user and keeps the commit. Then, or where
+the tree is not given back, the turn fails with `round_end` at `pushed: false`, so the bridge
+has it tried again. The report and the done still go out, and the report says that the edits
+are not pushed.
+
+An implementor's `--kind debug` stays refused until the coordinator routes the ask (#2409).
 
 ## Escalation
 
