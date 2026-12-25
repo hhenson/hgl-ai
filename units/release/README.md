@@ -97,18 +97,15 @@ cut that names no release, stops it at once with `hgl-ai release withdraw REPO`.
 - **A run that cannot be read** starts nothing and goes nowhere. The operator is told, and
   `withdraw` ends it, or `abandon` where its tag may be there. Each part that the contract takes
   is kept, and each abandoned number that can be read, whatever else its row or the run lost.
-- **What a run waits for, or the row of a landing, that cannot be read** stops the run with
-  `withdraw`; where every check held, the first is a stop of its own, `waits`. The next run takes
-  the first away when it starts. Of the row it keeps what it landed as, where that can be read,
-  and the issue that asks for the review, by `doc.release.asked.REPO.ISSUE`, so no second one is
-  filed; where that does not name one for sure, another is. None of its receipts counts any more,
-  nor one that came while the row could not be read, since one with findings can be lost: the
-  review is asked for again. Each that can be read stays there to tell a copy of it. Where a
-  receipt is lost whole, a copy of it that comes later is not known as one.
+- **What a run waits for that cannot be read** stops the run with `withdraw`; where every check
+  held, it is a stop of its own, `waits`. The next run takes that document away when it starts.
 - **A need that never comes** is mended by another cut. With a version file that takes a new
   version too, since the cut is where the version landed: the same one gives the same cut.
-- **No way yet:** a landing that no receipt can name waits for `override publish`
-  (hgl-ai#4357). Where it is not known which landing a tag of GitHub stands for, no run starts.
+- **No way yet:** a row of a landing (`doc.release.landing.REPO.ROW`) that cannot be read is
+  refused whole: the landing does not pass, in this run or a later one. The run tries until its
+  limit and stops with `again`, and its reason names the row (hgl-ai#5029). A landing that no
+  receipt can name waits for `override publish` (hgl-ai#4357). Where it is not known which
+  landing a tag of GitHub stands for, no run starts.
 
 ### Proofs, reviews and blockers
 
