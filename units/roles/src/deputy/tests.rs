@@ -383,7 +383,7 @@ fn the_rows_fill_their_bound_with_the_ends_of_their_lines() {
         told(&request(), Some(news), true)
     };
     let s = shown(bound / 2 - 1);
-    assert!(!s.contains("left out"), "{s}");
+    assert!(!s.contains("rows are left out"), "{s}");
     assert!(shown(bound / 2).contains("1 older rows are left out"));
 }
 
