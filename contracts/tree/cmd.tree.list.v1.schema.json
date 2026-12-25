@@ -114,6 +114,11 @@
                 "minimum": 0,
                 "description": "Added (hgl-ai#3892): the size of the tree's own build directory alone, as in the rows of evt.bridge.host. null: the tree has no build directory, or it is a symbolic link. Absent: not stated."
               },
+              "life": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Added (hgl-ai#4531): the life of the task that the place is of, as cmd.tree.make `life` numbers it; 0 for the first, or where no request named one. Who asks for a removal takes it from here for `tree remove --life`. Absent: a main tree, v2's, or not stated."
+              },
               "families": {
                 "type": "array",
                 "items": {

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--life",
+    "0",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "life 118204 of the task has host-a=demo=12, and life 0 is to end",
+    "code": "later-life"
+  }
+}
