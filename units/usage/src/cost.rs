@@ -264,9 +264,7 @@ impl TurnEntry {
             self.apply_round_end(re);
         }
         for (eid, run) in &more.runs {
-            self.runs
-                .entry(eid.clone())
-                .or_insert_with(|| run.clone());
+            self.runs.entry(eid.clone()).or_insert_with(|| run.clone());
         }
     }
 
@@ -1561,9 +1559,7 @@ async fn record_control_run(
         let (doc, mut state) = load::<ControlDayState>(hub, &name).await?;
         let link = state.turns.entry(turn.to_owned()).or_default();
         let accepted = record_run_candidate(&mut link.runs, event_id, run);
-        if accepted
-            && let Some(t) = target
-        {
+        if accepted && let Some(t) = target {
             let replace = link
                 .target
                 .as_ref()
@@ -1984,9 +1980,7 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
                 state.issue = task.issue;
                 let entry = state.turns.entry(turn.clone()).or_default();
                 let accepted = entry.record_run(&folded.id, run);
-                if accepted
-                    && let Some((pr, _)) = explicit_pr
-                {
+                if accepted && let Some((pr, _)) = explicit_pr {
                     state.revoked_inferred_prs.remove(&pr);
                     state.prs.insert(pr);
                 }

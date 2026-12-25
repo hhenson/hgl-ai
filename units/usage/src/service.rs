@@ -3,8 +3,9 @@
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
-//! ([`crate::seat`]). Folds `doc.usage.cost.<repo>.<pr>` per pull request from turns,
-//! runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]).
+//! ([`crate::seat`]), publishes `evt.usage.spent.v1` on allowance-spent turns
+//! ([`crate::spent`]), and folds `doc.usage.cost.<repo>.<pr>` per pull request from
+//! turns, runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use crate::fold::{
 use crate::record::{UsageBucket, rewrite_doc_name, usage_doc_name};
 use crate::schema;
 use crate::seat;
+use crate::spent;
 use crate::store;
 use crate::task;
 use crate::way::{NO_RECORD, REWRITE as REWRITE_WAY};
@@ -283,6 +285,13 @@ impl UsageService {
         }
     }
 
+    async fn handle_spent(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let _guard = self.write_lock.lock().await;
+        match spent::publish_if_spent(hub, msg).await {
+            Ok(_) => Handled::Done,
+            Err(e) => Handled::Stuck(format!("{e:#}")),
+        }
+    }
     async fn handle_override(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         if msg.env.v != 1 {
             return Handled::Refused(format!("unsupported evt.usage.override v{}", msg.env.v));
@@ -722,6 +731,12 @@ impl Unit for UsageService {
                 let first = self.handle_seat(ctx.hub.as_ref(), msg).await;
                 if matches!(first, Handled::Stuck(_)) {
                     return first;
+                }
+                if first == Handled::Done {
+                    let spent = self.handle_spent(ctx.hub.as_ref(), msg).await;
+                    if !matches!(spent, Handled::Done) {
+                        return spent;
+                    }
                 }
                 let second = self.handle_cost(ctx.hub.as_ref(), msg).await;
                 merge_handled(first, second)

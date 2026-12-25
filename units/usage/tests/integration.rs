@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::StreamExt;
 use hgl_ai_kit::testing::{
@@ -12,7 +13,7 @@ use hgl_ai_kit::testing::{
     layout::{LaidOut, Layout},
 };
 use hgl_ai_kit::{About, Ctx, Draft, Handled, Hub, Unit, UtcClock};
-use hgl_ai_usage::UsageService;
+use hgl_ai_usage::{UsageService, spent};
 use serde_json::{Value, json};
 
 #[path = "support/inputs.rs"]
@@ -559,4 +560,145 @@ async fn live_pr_cost_over_a_restart() {
         .unwrap();
     assert_eq!(after.value, last.value);
     assert_eq!(after.revision, last.revision);
+}
+
+/// hgl-ai#5370: `evt.usage.spent.v1` published on allowance-spent turns, skipping non-spent
+/// and missing-account turns and deduplicating replays across a daemon restart.
+#[tokio::test]
+async fn live_spent_over_a_restart() {
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "state"]).await;
+    let dir = OwnedDir::new("usage-spent").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("usage").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+            live.url()
+        ),
+    )
+    .unwrap();
+    let serve = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
+        Daemon(c.spawn().unwrap())
+    };
+    let clock = || Arc::new(UtcClock);
+    let bridge = live.connect("bridge.host-a", clock()).await.unwrap();
+    let usage = live.connect("usage", clock()).await.unwrap();
+    let state = live.connect("state", clock()).await.unwrap();
+    let mut account_writes = usage
+        .doc_watch("doc.usage.account.claude.5e1f0c2a9b77")
+        .await
+        .unwrap();
+    let mut spent_events = state
+        .consume("spent", &["evt.usage.spent".to_owned()])
+        .await
+        .unwrap();
+
+    let send_turn = async |v: u32, id: &str, body: Value| {
+        let draft = Draft::new("evt.bridge.turn", body).v(v).id(id);
+        bridge.publish(draft).await.unwrap();
+    };
+
+    let limit = Duration::from_secs(30);
+    let mut next_spent = async |label: &str| {
+        // test-sleeps: exception: generous hang guard around live spent event wait
+        let delivery = tokio::time::timeout(limit, spent_events.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            .unwrap()
+            .unwrap();
+        delivery.ack().await.unwrap();
+        delivery.message.unwrap()
+    };
+
+    let daemon = serve();
+
+    let account = example("bridge/evt.bridge.account.v1.examples/ok/spent.json");
+    let acct_id = account["env"]["id"].as_str().unwrap();
+    let draft = Draft::new("evt.bridge.account", account["body"].clone());
+    bridge.publish(draft.id(acct_id)).await.unwrap();
+    // test-sleeps: exception: generous hang guard around live account doc watch
+    let written = tokio::time::timeout(limit, account_writes.next())
+        .await
+        .expect("timed out waiting for account doc write")
+        .unwrap()
+        .unwrap();
+    assert_eq!(written.value["account"], "5e1f0c2a9b77");
+
+    // Non-spent turn and unresolvable-account turn must emit no `evt.usage.spent`.
+    let clean = example("bridge/evt.bridge.turn.v2.examples/ok/ended.json")["body"].clone();
+    send_turn(2, "turn-clean", clean).await;
+
+    let failed = || example("bridge/evt.bridge.turn.v2.examples/ok/failed.json")["body"].clone();
+    let mut missing = failed();
+    missing["id"] = json!("20261219T115500Z-host-a-impl-demo-16-1-0");
+    missing["outcome"] = json!("quota");
+    missing["ending"] = json!({"kind": "allowance-spent"});
+    missing["account"] = json!("claude-missing");
+    send_turn(2, "turn-missing", missing).await;
+
+    // First valid allowance-spent turn (v2).
+    let mut spent_one = failed();
+    spent_one["outcome"] = json!("quota");
+    spent_one["ending"] = json!({"kind": "allowance-spent"});
+    spent_one["account"] = json!("claude-a");
+    send_turn(2, "turn-spent-1", spent_one.clone()).await;
+
+    let first = next_spent("first spent event").await;
+    let first_id = spent::event_id(
+        "20261219T120000Z-host-a-impl-demo-16-1-1",
+        "20261219T123700Z",
+    );
+    assert_eq!(first.env.id, first_id);
+    assert_eq!(first.env.kind, "evt.usage.spent");
+    assert_eq!(first.env.v, 1);
+    assert_eq!(
+        first.body,
+        json!({
+            "kind": "quota_refusal",
+            "runtime": "claude",
+            "account": "5e1f0c2a9b77",
+            "host": "host-a",
+            "seat": "impl-16",
+            "family": "claude",
+            "model": "claude-opus-5-5",
+            "at": "20261219T123700Z",
+        })
+    );
+
+    // Restart daemon, replay Turn 1 under a new envelope id, then publish a distinct v3 turn.
+    drop(daemon);
+    let _restarted = serve();
+
+    send_turn(2, "turn-spent-1-replay", spent_one).await;
+
+    let deputy_path = "bridge/evt.bridge.turn.v2.examples/ok/ended-deputy.json";
+    let mut spent_two = example(deputy_path)["body"].clone();
+    spent_two["id"] = json!("20261223T160500Z-host-a-deputy-1-2");
+    spent_two["ended_at"] = json!("20261223T160600Z");
+    spent_two["outcome"] = json!("quota");
+    spent_two["account"] = json!("claude-a");
+    send_turn(3, "turn-spent-2", spent_two).await;
+
+    // The very next spent event must be Turn 2, proving Turn 1's replay emitted no duplicate.
+    let second = next_spent("second spent event after restart").await;
+    let second_id = spent::event_id("20261223T160500Z-host-a-deputy-1-2", "20261223T160600Z");
+    assert_eq!(second.env.id, second_id);
+    assert_eq!(
+        second.body,
+        json!({
+            "kind": "quota_refusal",
+            "runtime": "claude",
+            "account": "5e1f0c2a9b77",
+            "host": "host-a",
+            "seat": "deputy",
+            "family": "claude",
+            "model": "model-b",
+            "at": "20261223T160600Z",
+        })
+    );
 }
