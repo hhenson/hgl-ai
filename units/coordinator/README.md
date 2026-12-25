@@ -775,7 +775,9 @@ reserved name under `units/`, or a target without a row that has platforms. The
 unit `release` is judged by its row, as each other unit. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. Nothing else here forbids them. Add the row for `kit` or for
+of its name. A change of `kit/Cargo.toml` or `kit/Cargo.lock` with only
+`units/*/Cargo.lock` is also served by `kit`, as the lander serves it. Nothing
+else here forbids them. Add the row for `kit` or for
 `contracts` only when the builder can pack it (#2689), and for `contracts` also
 when roles can send the designer's read (#2692): with an earlier row an ask ends
 or waits for good (`units/lander/README.md`).
