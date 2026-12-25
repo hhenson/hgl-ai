@@ -403,9 +403,12 @@ does not end, the way past it depends on its note (Ways out in the bridge's READ
 
 - A turn has taken it: the limits in roles end the turn, or
   `hgl-ai bridge end turn TURN --reason TEXT`. `drop` is refused, and names the turn.
-- No turn has taken it: `hgl-ai bridge status` says why it waits and what gets past
-  that. `hgl-ai bridge override drop NOTE --at REVISION|none --reason TEXT` gives it up
-  and so ends the pass. `move` is refused, as the note is the coordinator's.
+- No turn has taken it: `hgl-ai bridge override drop NOTE --at REVISION|none --reason
+  TEXT` gives it up and so ends the pass. `move` is refused, as the note is the
+  coordinator's. If a bridge has taken the note in, `hgl-ai bridge status` lists it with
+  its `--at`, why it waits and what gets past that. It does not list a note that no
+  bridge has taken in yet, as one sent while the seat's bridge was away: start that
+  bridge, or `drop` the note by the ID that `triage` shows, with `--at none`.
 
 ## The state of each account
 
