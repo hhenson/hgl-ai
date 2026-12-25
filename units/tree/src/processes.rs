@@ -33,7 +33,11 @@ mod imp {
         let (mut listed, mut closed) = (false, 0);
         for entry in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))? {
             let entry = entry.map_err(|e| format!("/proc: {e}"))?;
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
                 continue;
             };
             if pid == me {
@@ -114,8 +118,8 @@ mod imp {
         if !matches!(out.status.code(), Some(0 | 1)) {
             return Err(format!("lsof: {}", out.status));
         }
-        let me = std::process::id();
-        Listing { root, me, lsof }.read(&String::from_utf8_lossy(&out.stdout))
+        let own = std::process::id();
+        Listing { root, own, lsof }.read(&String::from_utf8_lossy(&out.stdout))
     }
 }
 
@@ -123,14 +127,14 @@ mod imp {
 #[cfg(any(test, not(target_os = "linux")))]
 struct Listing<'a> {
     root: &'a Path,
-    me: u32,
+    own: u32,
     lsof: u32,
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
 impl Listing<'_> {
     fn read(&self, text: &str) -> Found {
-        let (mut pid, mut parent, mut file) = (0, 0, "");
+        let (mut pid, mut parent, mut file) = (0u32, 0u32, "");
         let (mut proved, mut found) = (false, None);
         for line in text.lines() {
             let Some(kind) = line.chars().next() else {
@@ -152,7 +156,7 @@ impl Listing<'_> {
                 {
                     if pid == self.lsof {
                         proved = true;
-                    } else if pid != self.me && parent != self.lsof {
+                    } else if pid != self.own && parent != self.lsof {
                         // Lsof has a child that looks for it.
                         found = found.or(Some(pid));
                     }
@@ -173,8 +177,8 @@ mod tests {
 
     fn read(text: &str) -> Found {
         let root = Path::new("/work/demo#12");
-        let (me, lsof) = (7, 8);
-        Listing { root, me, lsof }.read(text)
+        let (own, lsof) = (7, 8);
+        Listing { root, own, lsof }.read(text)
     }
     const OWN: &str = "p7\nR1\nfcwd\nn/work/demo#12\np8\nR7\nfcwd\nn/work/demo#12\n\
                        p9\nR8\nfcwd\nn/work/demo#12\n";
