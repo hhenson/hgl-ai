@@ -12,8 +12,7 @@ const QUESTION: &str = "evt.roles.question";
 const USAGE: &str = "evt.roles.run";
 const THREAD: &str = "c-39470001";
 const SECOND: &str = "req-3953-0002";
-/// After any run of these tests, by the machine's clock.
-const LATER: &str = "20991231T235959Z";
+const FIRST: &str = "req-3953-0001";
 const REPLY: &str =
     "hgl-ai ask reply c-39470001 --link 'demo#12=The plan' --body 'Nothing broke.' >sent\n";
 
@@ -32,10 +31,28 @@ fn second() -> Value {
         "body":"And the one before?","via":"page"})
 }
 
-/// The answer of a run, as the thread's record has it.
-fn spoken() -> Value {
-    json!({"id":"evt-3953-0010","sender":"deputy","at":LATER,"body":"Nothing broke.",
-        "model":"model-b","links":[{"to":"demo#12","text":"The plan"}]})
+/// The link by which an answer says that it is one to `message`.
+fn mark(message: &str) -> Value {
+    json!({"to":format!("doc.owner.thread.{THREAD}/{message}"),"text":"the message answered"})
+}
+
+/// The answer that the turn `r` gave, as the thread's record has it. It came in the second
+/// in which the owner wrote.
+fn spoken(r: &Value) -> Value {
+    let body = &r["messages"][0]["body"];
+    json!({"id":"evt-3953-0010","sender":"deputy","at":"20261223T160000Z",
+        "body":body["text"],"model":"model-b","links":body["links"]})
+}
+
+/// The turn ended with no run of the model and no word in the thread.
+fn quiet(f: &Fixture, r: &Value) {
+    assert_eq!(
+        (&r["outcome"], &r["messages"]),
+        (&json!("clean"), &json!([]))
+    );
+    let summary = r["record"]["summary"].as_str().unwrap();
+    assert!(summary.contains("answered in its thread already"), "{r}");
+    f.no_tree(r);
 }
 
 /// `req` for the note of the owner's second message.
@@ -95,7 +112,7 @@ fn an_answer_goes_to_the_thread_with_its_links() {
     assert_eq!(
         r["messages"][0],
         json!({"kind":QUESTION,"about":{"ask":THREAD},"body":{"type":"message",
-            "text":"Nothing broke.","links":[{"to":"demo#12","text":"The plan"}]}})
+            "text":"Nothing broke.","links":[mark(FIRST),{"to":"demo#12","text":"The plan"}]}})
     );
     for (file, why) in [
         ("elsewhere", "alone"),
@@ -216,14 +233,13 @@ fn one_turn_answers_two_messages_and_the_note_of_the_second_runs_no_model() {
     let r = f.turn(&req);
     assert_eq!(kinds(&r), [QUESTION, USAGE]);
     assert!(f.text("prompt").contains(&format!("same reply: {SECOND}.")));
+    let links = &r["messages"][0]["body"]["links"];
+    assert_eq!((&links[0], &links[1]), (&mark(FIRST), &mark(SECOND)));
 
-    messages(&mut req).push(spoken());
-    let r = f.turn(&of_second(req));
-    assert_eq!(r["outcome"], "clean", "{r}");
-    assert_eq!(r["messages"], json!([]));
-    f.no_tree(&r);
-    let summary = r["record"]["summary"].as_str().unwrap();
-    assert!(summary.contains("answered in its thread already"), "{r}");
+    // The seat has moved: its new host knows it by the record alone.
+    fs::remove_dir_all(f.root.join("state")).unwrap();
+    messages(&mut req).push(spoken(&r));
+    quiet(&f, &f.turn(&of_second(req)));
     assert_eq!(f.run.runs().len(), 1);
 }
 
@@ -232,9 +248,10 @@ fn a_message_that_came_while_a_run_went_on_gets_an_answer_of_its_own() {
     let f = Fixture::deputy();
     let mut req = request();
     f.agent(REPLY);
-    assert_eq!(kinds(&f.turn(&req)), [QUESTION, USAGE]);
+    let r = f.turn(&req);
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
     // It stands before that run's answer, which was not given it.
-    messages(&mut req).extend([second(), spoken()]);
+    messages(&mut req).extend([second(), spoken(&r)]);
     let r = f.turn(&of_second(req));
     assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
     assert_eq!(f.run.runs().len(), 2);
@@ -245,26 +262,94 @@ fn the_same_note_after_a_stop_gets_no_second_answer() {
     let f = Fixture::deputy();
     let mut req = request();
     f.agent(REPLY);
-    assert_eq!(kinds(&f.turn(&req)), [QUESTION, USAGE]);
+    let r = f.turn(&req);
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
     // The answer went out, and the bridge stopped before the note was over.
-    req["notes"][0]["delivery"] = json!(2);
-    messages(&mut req).push(spoken());
-    let r = f.turn(&req);
-    assert_eq!(
-        (&r["outcome"], &r["messages"]),
-        (&json!("clean"), &json!([]))
-    );
-    // Another host knows it by the record alone.
     fs::remove_dir_all(f.root.join("state")).unwrap();
-    let own = &mut messages(&mut req)[0];
-    own["taken_by"] = json!("deputy");
-    own["taken_at"] = json!("20261223T160010Z");
-    let r = f.turn(&req);
-    assert_eq!(
-        (&r["outcome"], &r["messages"]),
-        (&json!("clean"), &json!([]))
-    );
+    req["notes"][0]["delivery"] = json!(2);
+    messages(&mut req).push(spoken(&r));
+    quiet(&f, &f.turn(&req));
     assert_eq!(f.run.runs().len(), 1);
+}
+
+/// Answer the turn's search for the messages after `from`.
+fn after(bridge: &TcpListener, from: &str, reply: &Value) {
+    let taken = Taken::next(bridge);
+    let send = &taken.1["send"];
+    let place = json!({"thread":THREAD,"message":from,"before":0});
+    assert_eq!(*send, json!({"kind":"req.owner.find","body":place}));
+    let (_dir, mut contracts) = schemas();
+    let errors = contracts.check_value("req.owner.find.v1", &send["body"]);
+    assert!(errors.is_empty(), "{errors:?}");
+    taken.answer(&reply.to_string());
+}
+
+/// The first note again, when a record of one message has lost its answer: that request, the
+/// message and the answer.
+fn evicted(f: &Fixture) -> (Value, Value, Value) {
+    let mut req = request();
+    f.agent(REPLY);
+    let r = f.turn(&req);
+    assert_eq!(kinds(&r), [QUESTION, USAGE]);
+    let first = messages(&mut req)[0].clone();
+    *messages(&mut req) = vec![second()];
+    req["owner_thread"]["record"]["older"] = json!(2);
+    req["notes"][0]["delivery"] = json!(2);
+    (req, first, spoken(&r))
+}
+
+#[test]
+fn an_answer_that_the_record_has_lost_is_found_among_the_older_messages() {
+    let f = Fixture::deputy();
+    let (req, first, said) = evicted(&f);
+    let page = |messages: Value, newer: u64| {
+        json!({"ok":{"id":"req-1","state":"done",
+            "value":{"thread":THREAD,"messages":messages,"older":0,"newer":newer}}})
+    };
+    let mut other = said.clone();
+    other["id"] = json!("evt-3953-0009");
+    other["links"] = json!([]);
+    let pages = |bridge: &TcpListener| {
+        after(bridge, FIRST, &page(json!([first, other]), 2));
+        after(bridge, "evt-3953-0009", &page(json!([other, said]), 1));
+    };
+    let r = f.while_held_with(&req, &ARGS, pages, |_| panic!("a model ran"));
+    quiet(&f, &r);
+    assert_eq!(f.run.runs().len(), 1);
+}
+
+#[test]
+fn where_the_older_messages_cannot_be_read_the_run_is_told_so() {
+    let f = Fixture::deputy();
+    let (req, ..) = evicted(&f);
+    let refused = json!({"error":"the role deputy may not send it"});
+    let first = |bridge: &TcpListener| {
+        after(bridge, FIRST, &refused);
+        not_yet(bridge);
+    };
+    let r = f.while_held_with(&req, &ARGS, first, |held| say(&held));
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+    let prompt = f.text("prompt");
+    assert!(
+        prompt.contains("You may have answered this message before"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn rules_that_are_not_read_are_said_in_the_prompt() {
+    let f = Fixture::deputy();
+    let first = |bridge: &TcpListener| {
+        let taken = Taken::next(bridge);
+        assert_eq!(taken.1["read"], json!({"doc":"doc.rules"}));
+        taken.answer(r#"{"error":"the hub is away"}"#);
+        since(bridge, &json!({"error":"not served"}));
+    };
+    let r = f.while_held_with(&request(), &ARGS, first, |held| say(&held));
+    assert_eq!(kinds(&r), [QUESTION, USAGE], "{r}");
+    let prompt = f.text("prompt");
+    let part = "not at hand: the rules were not read: the hub is away";
+    assert!(prompt.contains(part), "{prompt}");
 }
 
 #[test]

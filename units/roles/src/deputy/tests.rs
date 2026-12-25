@@ -22,22 +22,22 @@ fn owner(id: &str, at: &str) -> Value {
     json!({"id":id,"sender":"owner","user":"github:owner-login","at":at,"body":"And the one before?"})
 }
 
-fn deputy(at: &str) -> Value {
-    json!({"id":format!("evt-{at}"),"sender":"deputy","at":at,"body":"Nothing broke."})
+/// A message of the deputy that answers `messages` of the thread.
+fn deputy(at: &str, messages: &[&str]) -> Value {
+    let mut said = json!({"id":format!("evt-{at}"),"sender":"deputy","at":at,
+        "body":"Nothing broke.","links":[{"to":"demo#12"}]});
+    let j = Job::parse(&request()).unwrap();
+    link(&j, messages, &mut said);
+    said
 }
 
-fn given(thread: &str, at: &str, messages: &[&str]) -> Given {
-    Given {
-        thread: thread.into(),
-        at: at.into(),
-        messages: messages.iter().map(|m| (*m).into()).collect(),
-    }
-}
-
-fn told(v: &Value, news: Option<&News>, relay: bool) -> String {
-    let j = Job::parse(v).unwrap();
-    let waiting = waiting(&j, &[]);
-    prompt::deputy(&j, &[], news, &waiting, &Limits::default(), relay)
+fn told(v: &Value, news: Option<News>, relay: bool) -> String {
+    let read = Read {
+        base: Ok(Vec::new()),
+        news,
+        unsure: None,
+    };
+    prompt::deputy(&Job::parse(v).unwrap(), &read, &Limits::default(), relay)
 }
 
 #[test]
@@ -99,81 +99,119 @@ fn the_deputy_takes_the_owners_words_in_a_new_session_and_writes_nothing() {
 
 #[test]
 fn a_message_is_answered_only_by_a_run_that_was_given_it() {
-    let is = |v: &Value, runs: &[Given], id: &str| answered(&Job::parse(v).unwrap(), runs, id);
-    // Its own run took it, and the deputy spoke after that.
-    let mut v = with(&[deputy("20261223T160300Z")]);
-    assert!(!is(&v, &[], FIRST));
-    let own = &mut v["owner_thread"]["record"]["messages"][0];
-    own["taken_by"] = json!("deputy");
-    own["taken_at"] = json!("20261223T160100Z");
-    assert!(is(&v, &[], FIRST));
-    // A word from before its run is no answer to it, nor is another seat's.
-    let mut early = v.clone();
-    early["owner_thread"]["record"]["messages"][1]["at"] = json!("20261223T160100Z");
-    assert!(!is(&early, &[], FIRST));
-    let mut other = v.clone();
-    other["owner_thread"]["record"]["messages"][1]["sender"] = json!("architect");
-    assert!(!is(&other, &[], FIRST));
+    let is = |more: &[Value], id: &str| {
+        let j = Job::parse(&with(more)).unwrap();
+        covered(&j, messages(&j), id)
+    };
+    // The time says nothing: the run began, and both answers came, in this second.
+    let at = "20261223T160000Z";
+    assert!(!is(&[], FIRST));
+    assert!(is(&[deputy(at, &[FIRST])], FIRST));
+    // The answer of the run before it, and one of a run that was not given the second.
+    assert!(!is(&[deputy(at, &["req-3953-0000"])], FIRST));
+    let later = [owner(SECOND, at), deputy(at, &[FIRST])];
+    assert!(is(&later, FIRST) && !is(&later, SECOND));
+    let both = [owner(SECOND, at), deputy(at, &[FIRST, SECOND])];
+    assert!(is(&both, FIRST) && is(&both, SECOND));
+    // Another seat's word and another thread's mark.
+    let mut other = deputy(at, &[FIRST]);
+    other["sender"] = json!("architect");
+    assert!(!is(&[other], FIRST));
+    let mut elsewhere = deputy(at, &[]);
+    elsewhere["links"] = json!([{"to":mark("c-39470002", FIRST)}]);
+    assert!(!is(&[elsewhere], FIRST));
+}
 
-    // The second came while the first one's run went on: it stands before the answer.
-    let v = with(&[
-        owner(SECOND, "20261223T160200Z"),
-        deputy("20261223T160300Z"),
-    ]);
-    let began = "20261223T160100Z";
-    assert!(!is(&v, &[given(THREAD, began, &[FIRST])], SECOND));
-    assert!(is(&v, &[given(THREAD, began, &[FIRST, SECOND])], SECOND));
-    for no in [
-        given("c-39470002", began, &[SECOND]),
-        // That run said nothing: the answer is from before it.
-        given(THREAD, "20261223T160300Z", &[SECOND]),
-    ] {
-        assert!(!is(&v, &[no], SECOND));
-    }
+#[test]
+fn an_answer_is_marked_with_all_that_it_answers_before_its_own_links() {
+    let j = Job::parse(&with(&[owner(SECOND, "20261223T160030Z")])).unwrap();
+    let to = |body: &Value| -> Vec<String> {
+        let links = body["links"].as_array().unwrap();
+        links
+            .iter()
+            .map(|l| l["to"].as_str().unwrap().into())
+            .collect()
+    };
+    let mut body = json!({"links":[{"to":"demo#12"}]});
+    stamp(&j, &mut body);
+    let marks = [mark(THREAD, FIRST), mark(THREAD, SECOND)];
+    assert_eq!(to(&body), [marks[0].as_str(), marks[1].as_str(), "demo#12"]);
+    let mut bare = json!({});
+    stamp(&j, &mut bare);
+    assert_eq!(to(&bare), marks);
+    // The words of a note that names no message can have no mark.
+    let mut v = request();
+    let body = v["notes"][0]["note"]["body"].as_object_mut().unwrap();
+    body.remove("message");
+    let mut bare = json!({});
+    stamp(&Job::parse(&v).unwrap(), &mut bare);
+    assert_eq!(bare, json!({}));
 }
 
 #[test]
 fn a_turn_answers_its_message_and_each_later_one_that_waits() {
+    let third = "req-3953-0003";
     let v = with(&[
         owner(SECOND, "20261223T160200Z"),
-        deputy("20261223T160300Z"),
-        owner("req-3953-0003", "20261223T160400Z"),
+        deputy("20261223T160300Z", &["req-3953-0000"]),
+        owner(third, "20261223T160400Z"),
     ]);
-    let j = Job::parse(&v).unwrap();
-    assert_eq!(waiting(&j, &[]), [FIRST, SECOND, "req-3953-0003"]);
-    let runs = [given(THREAD, "20261223T160100Z", &[SECOND])];
-    assert_eq!(waiting(&j, &runs), [FIRST, "req-3953-0003"]);
+    let answers = |v: &Value| -> Vec<String> {
+        let j = Job::parse(v).unwrap();
+        waiting(&j).0.into_iter().map(str::to_owned).collect()
+    };
+    assert_eq!(answers(&v), [FIRST, SECOND, third]);
     let s = told(&v, None, true);
-    assert!(s.contains(&format!("in the same reply: {SECOND}, req-3953-0003.")));
+    assert!(s.contains(&format!("in the same reply: {SECOND}, {third}.")));
     assert!(!told(&request(), None, true).contains("in the same reply"));
+    let mut answered = v.clone();
+    answered["owner_thread"]["record"]["messages"][2] = deputy("20261223T160300Z", &[SECOND]);
+    assert_eq!(answers(&answered), [FIRST, third]);
 
     // The one of the third message leaves the earlier ones, which had their turns.
-    let mut third = v.clone();
-    third["notes"][0]["note"]["body"]["message"] = json!("req-3953-0003");
-    let j = Job::parse(&third).unwrap();
-    assert_eq!(waiting(&j, &[]), ["req-3953-0003"]);
+    let mut of_third = v.clone();
+    of_third["notes"][0]["note"]["body"]["message"] = json!(third);
+    assert_eq!(answers(&of_third), [third]);
     // A record at its bound can have lost the message itself.
-    third["notes"][0]["note"]["body"]["message"] = json!("req-3953-0000");
-    let j = Job::parse(&third).unwrap();
-    assert_eq!(waiting(&j, &[])[0], "req-3953-0000");
-    assert_eq!(waiting(&j, &[]).len(), 4);
+    of_third["notes"][0]["note"]["body"]["message"] = json!("req-3953-0000");
+    assert_eq!(answers(&of_third), ["req-3953-0000", FIRST, SECOND, third]);
 }
 
 #[test]
-fn what_runs_were_given_is_kept_for_the_last_of_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let env: Env = [("XDG_STATE_HOME".into(), dir.path().into())].into();
-    let j = Job::parse(&request()).unwrap();
-    let mut memory = Memory::read(&env, &j).unwrap();
-    for n in 0..=KEPT {
-        memory.add(THREAD, &[&format!("req-{n}")]).unwrap();
-    }
-    let read = Memory::read(&env, &j).unwrap();
-    assert_eq!(read.runs.len(), KEPT);
-    assert_eq!(read.runs[0].messages, ["req-1"]);
-    // One that cannot be read costs a second answer at most.
-    std::fs::write(&read.path, "{").unwrap();
-    assert!(Memory::read(&env, &j).unwrap().runs.is_empty());
+fn a_later_message_that_the_record_shortens_is_left_to_its_own_note() {
+    let mut long = owner(SECOND, "20261223T160200Z");
+    // As unit owner's record ends it.
+    long["body"] = json!("And\n[... shortened in the record; `hgl-ai thread show` reads it whole]");
+    let third = "req-3953-0003";
+    let v = with(&[long, owner(third, "20261223T160400Z")]);
+    let j = Job::parse(&v).unwrap();
+    assert_eq!(waiting(&j), (vec![FIRST, third], vec![SECOND]));
+    let mut body = json!({});
+    stamp(&j, &mut body);
+    assert!(!body.to_string().contains(SECOND), "{body}");
+    let s = told(&v, None, true);
+    assert!(s.contains(&format!("in the same reply: {third}.")), "{s}");
+    assert!(s.contains(&format!("Leave them to it: {SECOND}.")), "{s}");
+}
+
+#[test]
+fn a_record_can_have_lost_an_answer_with_its_message_or_with_a_link() {
+    let lost = |v: &Value| lossy(&Job::parse(v).unwrap(), FIRST);
+    let mut v = with(&[deputy("20261223T160300Z", &[])]);
+    assert!(!lost(&v));
+    v["owner_thread"]["record"]["cut"] = json!(true);
+    assert!(lost(&v));
+    // No word of the deputy follows it, whatever was cut.
+    let mut alone = request();
+    alone["owner_thread"]["record"]["cut"] = json!(true);
+    alone["owner_thread"]["record"]["older"] = json!(12);
+    assert!(!lost(&alone));
+    alone["owner_thread"]["record"]["messages"] = json!([owner(SECOND, "20261223T160200Z")]);
+    assert!(lost(&alone));
+    alone["owner_thread"]["record"]["older"] = json!(0);
+    assert!(!lost(&alone));
+    alone.as_object_mut().unwrap().remove("owner_thread");
+    assert!(lost(&alone));
 }
 
 #[test]
@@ -187,6 +225,13 @@ fn it_says_a_message_in_its_own_thread_and_states_no_outcome() {
         let why = refusal(&j, None, &json!({"type":kind})).unwrap();
         assert!(why.contains("--asks-back"), "{why}");
     }
+    // The turn alone says what is answered. The thread itself can be a source.
+    let mut linked = message.clone();
+    linked["links"] = json!([{"to":format!("doc.owner.thread.{THREAD}")}]);
+    assert_eq!(refusal(&j, Some(THREAD), &linked), None);
+    linked["links"] = json!([{"to":"demo#12"},{"to":mark(THREAD, SECOND)}]);
+    let why = refusal(&j, Some(THREAD), &linked).unwrap();
+    assert!(why.contains("the turn adds it"), "{why}");
     let mut done = message;
     done["outcome"] = json!(true);
     let why = refusal(&j, Some(THREAD), &done).unwrap();
@@ -195,7 +240,8 @@ fn it_says_a_message_in_its_own_thread_and_states_no_outcome() {
 
 #[test]
 fn the_thread_is_told_where_no_answer_comes_and_nothing_runs_again() {
-    let j = Job::parse(&request()).unwrap();
+    // The later message was not answered, so its own note still has a run.
+    let j = Job::parse(&with(&[owner(SECOND, "20261223T160030Z")])).unwrap();
     let after = |mut result: Value| {
         tell(&j, &mut result);
         result
@@ -205,7 +251,8 @@ fn the_thread_is_told_where_no_answer_comes_and_nothing_runs_again() {
     assert_eq!(
         r["messages"][0],
         json!({"kind":KIND,"about":{"ask":THREAD},
-            "body":{"type":"message","text":NO_ANSWER,"unknown":true}})
+            "body":{"type":"message","text":NO_ANSWER,"unknown":true,
+                "links":[{"to":mark(THREAD, FIRST),"text":"the message answered"}]}})
     );
     assert_eq!(
         (&r["messages"][1], &r["outcome"]),
@@ -233,7 +280,7 @@ fn the_list_of_what_was_done_goes_by_time_and_a_refusal_has_its_reason() {
     let list = json!({"threads":[{"id":"c-1","updated_at":"20261223T160500Z"},
             {"id":"c-2","updated_at":"20261221T160500Z"}],
         "days":[{"kind":"rule","at":"20261222T160000Z"}],"next":"n-0001"});
-    let reply = |v: Value| rows(v.to_string().as_bytes());
+    let reply = |v: Value| value(v.to_string().as_bytes()).and_then(|v| rows(&v));
     let (all, more) =
         reply(json!({"ok":{"id":"req-1","state":"done","value":list.clone()}})).unwrap();
     assert!(more);
@@ -253,7 +300,8 @@ fn the_list_of_what_was_done_goes_by_time_and_a_refusal_has_its_reason() {
         let got = reply(bad).unwrap_err();
         assert!(got.contains(why), "{got}");
     }
-    assert!(rows(b"garbage").is_err());
+    assert!(value(b"garbage").is_err());
+    assert!(rows(&value(b"[]").unwrap()).is_err());
 }
 
 #[test]
@@ -262,7 +310,7 @@ fn the_prompt_has_its_parts_in_order_and_says_what_it_may_not_do() {
     v["ways"] =
         json!({"revision":42,"lines":[{"id":"short-first","text":"Short: the decision first."}]});
     let news = Ok((vec![json!({"kind":"rule","text":"Weekly."})], false));
-    let s = told(&v, Some(&news), true);
+    let s = told(&v, Some(news), true);
     let order = [
         "Short: the decision first.",
         "You are seat `deputy` (deputy)",
@@ -292,7 +340,7 @@ fn the_prompt_has_its_parts_in_order_and_says_what_it_may_not_do() {
     for part in ["older messages", "rules set", "build again", "Task thread"] {
         assert!(!s.contains(part), "{part}: {s}");
     }
-    let alone = told(&v, Some(&Err("not served".into())), false);
+    let alone = told(&v, Some(Err("not served".into())), false);
     assert!(alone.contains("is not at hand: not served"), "{alone}");
     assert!(alone.contains("No command reads anything") && !alone.contains("hgl-ai status"));
     v.as_object_mut().unwrap().remove("since");
@@ -308,7 +356,7 @@ fn a_record_or_a_list_at_its_bound_says_what_is_missing() {
     v["owner_thread"]["record"]["cut"] = json!(true);
     let row = |n: usize| json!({"id":format!("row-{n}."),"title":"x".repeat(15 << 10)});
     let news = Ok(((0..4).map(row).collect(), false));
-    let s = told(&v, Some(&news), true);
+    let s = told(&v, Some(news), true);
     for part in [
         "leaves out 12 older messages",
         "hgl-ai thread show c-39470001 --at req-3953-0001",
@@ -322,4 +370,37 @@ fn a_record_or_a_list_at_its_bound_says_what_is_missing() {
         assert!(s.contains(part), "{part}: {s}");
     }
     assert!(!s.contains("row-2."));
+}
+
+#[test]
+fn the_rows_fill_their_bound_with_the_ends_of_their_lines() {
+    let least = json!("");
+    let row = |bytes: usize| json!("x".repeat(bytes - least.to_string().len()));
+    let bound = 32 << 10;
+    // Each has one byte more in the prompt.
+    let shown = |last: usize| {
+        let news = Ok((vec![row(bound / 2 - 1), row(last)], false));
+        told(&request(), Some(news), true)
+    };
+    let s = shown(bound / 2 - 1);
+    assert!(!s.contains("left out"), "{s}");
+    assert!(shown(bound / 2).contains("1 older rows are left out"));
+}
+
+#[test]
+fn what_could_not_be_read_is_said_in_the_prompt() {
+    let j = Job::parse(&request()).unwrap();
+    let read = Read {
+        base: Err("the rules were not read: denied".into()),
+        news: None,
+        unsure: Some("not served".into()),
+    };
+    let s = prompt::deputy(&j, &read, &Limits::default(), true);
+    for part in [
+        "your role are not at hand: the rules were not read: denied",
+        "answered this message before: what the record leaves out could not be read (not served)",
+    ] {
+        assert!(s.contains(part), "{part}: {s}");
+    }
+    assert!(!told(&request(), None, true).contains("not at hand"));
 }

@@ -693,8 +693,8 @@ The prompt has, in this order:
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
 | the note, and the owner's later messages that wait | the note, the record |
 
-A layer, a record or a list that is not at hand holds up no answer: the prompt says so. The
-bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
+Rules, a layer, a record or a list that is not at hand holds up no answer: the prompt says
+so. The bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
 `thread find` and `thread show --at` fail in the run.
 
 **It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
@@ -702,17 +702,20 @@ bridge refuses `req.owner.find` until #3960, so until then that list is missing,
 That a statement has its link is asked for in the instructions, and checked with #3962.
 
 **One answer for all that is new.** The turn answers its note's message and each later one of
-the owner that has no answer. A message is answered where the thread has a word of the deputy
-from after the start of a run that was given it. That is the run which took its note
-(`taken_at` in the record), or one that was given it beside another. The record does not say
-the latter: a message that came during a run stands before that run's answer too. So
-`HOST==0=SEAT.given.json` in the state directory has what the last 200 runs were given. It
-only spares a second answer. Without it, as on another host, the message is answered again.
-The note of a message that is answered runs no model, and the turn ends `clean`.
+the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for
+each of them before the answer's own links. The thread's record keeps these links, so a
+message is answered where a word of the deputy has its link, whatever host ran and whatever
+the times are. The model cannot give such a link itself. The note of a message that is
+answered runs no model, and the turn ends `clean`.
+
+| The record leaves out | Then |
+| --- | --- |
+| the note's message, or the end of the links after it | the turn looks for the answer in the thread's whole messages, by `req.owner.find`. Where that is refused, as until #3960, a model runs, and its prompt says that an answer can be there already |
+| the end of a later message | it is not answered in this turn. Its own note has a turn |
 
 | The run ends without an answer | Then |
 | --- | --- |
-| the model ended by itself | the role says so in the thread, and asks to be asked again. The turn is `clean`, with the reason in `why` |
+| the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
 | a person ended it | the same. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
 

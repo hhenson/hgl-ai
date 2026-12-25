@@ -12,14 +12,12 @@ use crate::{
     prompt,
     relay::{self, THREADS},
     soft_limit::Control,
-    turn::state_dir,
-    utc_now_stamp,
 };
 use anyhow::{Context as _, Result, ensure};
 use hgl_ai_kit::clock::parse_stamp;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::Write, path::PathBuf};
+use std::io::Write;
 
 pub const ROLE: &str = "deputy";
 
@@ -110,10 +108,19 @@ pub fn refusal(j: &Job, thread: Option<&str>, body: &Value) -> Option<String> {
             "this turn answers in {own} alone, whose words it was given"
         ));
     }
-    body.get("outcome").map(|_| {
-        "the deputy changes nothing, so it has no outcome to state. Say what you would propose, \
-         without --outcome"
-            .into()
+    if body.get("outcome").is_some() {
+        let why = "the deputy changes nothing, so it has no outcome to state. Say what you \
+                   would propose, without --outcome";
+        return Some(why.into());
+    }
+    let mark = mark(own, "");
+    let mut links = body["links"].as_array().into_iter().flatten();
+    let marks = links.any(|l| l["to"].as_str().is_some_and(|to| to.starts_with(&mark)));
+    marks.then(|| {
+        format!(
+            "a link to {mark}MESSAGE says which message is answered, and the turn adds it. Link \
+             the thread as doc.owner.thread.{own}"
+        )
     })
 }
 
@@ -124,108 +131,152 @@ fn messages(j: &Job) -> &[Value] {
         .map_or(&[][..], Vec::as_slice)
 }
 
-/// The owner's messages that one run was given to answer. A thread's record does not say
-/// it: a message that came while a run went on stands before that run's answer too.
-#[derive(Debug, Deserialize, Serialize)]
-struct Given {
-    thread: String,
-    /// When the run began.
-    at: String,
-    messages: Vec<String>,
+/// What a message of the deputy links for the owner's `message` that it answers. The
+/// thread's record keeps it, so any host knows by it what is answered.
+fn mark(thread: &str, message: &str) -> String {
+    format!("doc.owner.thread.{thread}/{message}")
 }
 
-/// The runs that are remembered. A note waits behind the few that came before it.
-const KEPT: usize = 200;
-
-/// What the runs on this host were given. It only spares a second answer: where it is lost,
-/// or the seat has moved here, the message is answered again.
-struct Memory {
-    path: PathBuf,
-    runs: Vec<Given>,
-}
-
-impl Memory {
-    /// The caller holds the seat's claim, so nobody writes meanwhile.
-    fn read(env: &Env, j: &Job) -> Result<Self> {
-        let seat = j.seat["name"].as_str().unwrap_or_default();
-        let path = state_dir(env)?.join(format!("{}={seat}.given.json", j.key()));
-        let runs = match std::fs::read(&path) {
-            Ok(text) => serde_json::from_slice(&text)
-                .inspect_err(|e| tracing::warn!("what earlier runs were given is lost: {e}"))
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        Ok(Self { path, runs })
+/// Put before the links of `body` one for each of `answered`. A record at its bound keeps
+/// the first links.
+fn link(j: &Job, answered: &[&str], body: &mut Value) {
+    let thread = crate::said::thread(j).unwrap_or_default();
+    let mut links: Vec<_> = answered
+        .iter()
+        .map(|m| json!({"to":mark(thread, m),"text":"the message answered"}))
+        .collect();
+    if let Some(given) = body.get_mut("links").and_then(Value::as_array_mut) {
+        links.append(given);
     }
-
-    fn add(&mut self, thread: &str, messages: &[&str]) -> Result<()> {
-        self.runs.push(Given {
-            thread: thread.into(),
-            at: utc_now_stamp(),
-            messages: messages.iter().map(|m| (*m).to_owned()).collect(),
-        });
-        self.runs.drain(..self.runs.len().saturating_sub(KEPT));
-        let dir = self.path.parent().context("no state directory")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(&serde_json::to_vec(&self.runs)?)?;
-        tmp.persist(&self.path)?;
-        Ok(())
+    if !links.is_empty() {
+        body["links"] = json!(links);
     }
 }
 
-/// Whether the thread has a message of the deputy by a run that was given `message`: by
-/// the run that took its own note, or by one that was given it beside another. The seat has
-/// one run at a time, so every later word is of that run or of one that read more.
-fn answered(j: &Job, runs: &[Given], message: &str) -> bool {
-    let name = &j.seat["name"];
-    let spoke_after = |at: &str| {
-        let later = |m: &Value| m["at"].as_str().is_some_and(|said| said > at);
-        messages(j).iter().any(|m| m["sender"] == *name && later(m))
-    };
-    let taken = messages(j)
+/// Mark an answer of the run with every message that the run was given to answer.
+pub fn stamp(j: &Job, body: &mut Value) {
+    link(j, &waiting(j).0, body);
+}
+
+/// Whether one of `messages` is the deputy's answer to the owner's `message`. Its link says
+/// so, not its time: a run can be over in the second in which it began.
+fn covered(j: &Job, messages: &[Value], message: &str) -> bool {
+    let mark = mark(crate::said::thread(j).unwrap_or_default(), message);
+    messages
         .iter()
-        .find(|m| m["id"] == message && m["taken_by"] == *name)
-        .and_then(|m| m["taken_at"].as_str());
-    let thread = crate::said::thread(j);
-    let given = runs
-        .iter()
-        .filter(|g| Some(g.thread.as_str()) == thread && g.messages.iter().any(|m| m == message))
-        .map(|g| g.at.as_str());
-    taken.into_iter().chain(given).any(spoke_after)
+        .filter(|m| m["sender"] == j.seat["name"])
+        .filter_map(|m| m["links"].as_array())
+        .flatten()
+        .any(|l| l["to"] == *mark)
+}
+
+/// The owner's message that the note is of.
+fn own(j: &Job) -> Option<&str> {
+    j.items()[0].note["body"]["message"].as_str()
+}
+
+/// Whether the record has only a part of this text. Unit owner then ends it with a line that
+/// says so.
+fn shortened(message: &Value) -> bool {
+    let last = message["body"].as_str().and_then(|s| s.lines().last());
+    last.is_some_and(|line| line.starts_with("[... shortened"))
 }
 
 /// The owner's messages that this turn answers: the note's own, and each later one that has
-/// no answer. The notes run in order, so an earlier one had its turn.
-fn waiting<'a>(j: &'a Job, runs: &[Given]) -> Vec<&'a str> {
-    let Some(own) = j.items()[0].note["body"]["message"].as_str() else {
-        return Vec::new();
+/// no answer. The notes run in order, so an earlier one had its turn. Beside them, the later
+/// ones that the record shortens: the run does not see their end, so each is left to its
+/// own note.
+pub fn waiting(j: &Job) -> (Vec<&str>, Vec<&str>) {
+    let Some(own) = own(j) else {
+        return Default::default();
     };
     let all = messages(j);
     // A record that no longer has it holds only later ones.
     let from = all.iter().position(|m| m["id"] == own).map_or(0, |i| i + 1);
-    let later = all[from..]
-        .iter()
-        .filter(|m| m["sender"] == "owner" && m.get("dropped").is_none())
-        .filter_map(|m| m["id"].as_str())
-        .filter(|m| id(m) && !answered(j, runs, m));
-    std::iter::once(own).chain(later).collect()
+    let (mut answers, mut cut) = (vec![own], Vec::new());
+    for m in &all[from..] {
+        let Some(name) = m["id"].as_str().filter(|m| id(m)) else {
+            continue;
+        };
+        if m["sender"] == "owner" && m.get("dropped").is_none() && !covered(j, all, name) {
+            let to = if shortened(m) { &mut cut } else { &mut answers };
+            to.push(name);
+        }
+    }
+    (answers, cut)
+}
+
+/// Whether the record can have lost the answer to the message `own`: with the message, or
+/// from the links of a later one.
+fn lossy(j: &Job, own: &str) -> bool {
+    let Some(record) = j.owner_thread.as_ref().map(|t| &t.record) else {
+        return true;
+    };
+    let all = messages(j);
+    match all.iter().position(|m| m["id"] == own) {
+        Some(i) => record["cut"] == true && all[i..].iter().any(|m| m["sender"] == j.seat["name"]),
+        None => record["older"].as_u64().is_some_and(|n| n > 0),
+    }
+}
+
+/// Whether the message `own` is answered, also where only what the record leaves out says
+/// so. An error says why that was not read.
+async fn answered(j: &Job, own: &str, control: &mut Control<'_>) -> Result<bool, String> {
+    if covered(j, messages(j), own) {
+        return Ok(true);
+    }
+    if !lossy(j, own) {
+        return Ok(false);
+    }
+    let thread = crate::said::thread(j).unwrap_or_default();
+    let mut from = own.to_owned();
+    loop {
+        // Unit owner bounds how many messages come after it.
+        let place = json!({"thread":thread,"message":from,"before":0});
+        let found = search(&place, control).await?;
+        let page = found["messages"].as_array();
+        let page = page.ok_or("the answer has no messages")?;
+        if covered(j, page, own) {
+            return Ok(true);
+        }
+        if found["newer"].as_u64().is_none_or(|n| n == 0) {
+            return Ok(false);
+        }
+        let last = page.last().and_then(|m| m["id"].as_str());
+        let last = last.filter(|last| *last != from);
+        from = last.ok_or("the answer goes no further")?.to_owned();
+    }
 }
 
 /// What was done since the seat's last turn: the rows, the newest first, and whether the
 /// unit has more of them.
-pub type News = std::result::Result<(Vec<Value>, bool), String>;
+pub type News = Result<(Vec<Value>, bool), String>;
 
-fn rows(line: &[u8]) -> News {
-    let reply: Value = serde_json::from_slice(line).map_err(|_| "the answer is no JSON")?;
-    let text = |v: &Value| v.as_str().map(str::to_owned);
-    if let Some(why) = text(&reply["error"]) {
-        return Err(why);
+/// The value of unit owner's reply, or why there is none.
+fn value(line: &[u8]) -> Result<Value, String> {
+    let mut reply: Value = serde_json::from_slice(line).map_err(|_| "the answer is no JSON")?;
+    let why = reply["error"].as_str().or(reply["ok"]["reason"].as_str());
+    if let Some(why) = why {
+        return Err(why.into());
     }
-    let answer = &reply["ok"];
-    let value = &answer["value"];
+    let value = reply.pointer_mut("/ok/value").map(Value::take);
+    Ok(value.unwrap_or_default())
+}
+
+/// Ask `req.owner.find` through the turn's bridge.
+async fn search(body: &Value, control: &mut Control<'_>) -> Result<Value, String> {
+    let bridge = control.bridge.clone().ok_or("this turn has no bridge")?;
+    let asked = json!({"kind":THREADS,"body":body});
+    match control.step(relay::own(&bridge, "send", &asked)).await? {
+        Some(line) => value(&line),
+        None => Err("no answer came".into()),
+    }
+}
+
+fn rows(value: &Value) -> News {
     let (Some(threads), Some(days)) = (value["threads"].as_array(), value["days"].as_array())
     else {
-        return Err(text(&answer["reason"]).unwrap_or_else(|| "the answer has no list".into()));
+        return Err("the answer has no list".into());
     };
     let mut rows: Vec<Value> = threads.iter().chain(days).cloned().collect();
     let at = |row: &Value| {
@@ -239,27 +290,26 @@ fn rows(line: &[u8]) -> News {
 /// As `hgl-ai thread find --from` asks. None: the seat had no turn before.
 async fn news(j: &Job, control: &mut Control<'_>) -> Option<News> {
     let since = j.since.as_deref().filter(|_| control.ended().is_none())?;
-    let Some(bridge) = control.bridge.clone() else {
-        return Some(Err("this turn has no bridge".into()));
-    };
-    let asked = json!({"kind":THREADS,"body":{"from":since}});
-    let line = control.step(relay::own(&bridge, "send", &asked)).await;
-    Some(match line {
-        Ok(Some(line)) => rows(&line),
-        Ok(None) => Err("no answer came".into()),
-        Err(why) => Err(why),
-    })
+    let found = search(&json!({"from":since}), control).await;
+    Some(found.and_then(|value| rows(&value)))
 }
 
-/// The layers that the rules place for the core and the role. A fault holds up no answer.
-async fn layers(env: &Env, j: &Job, control: &mut Control<'_>) -> Vec<base::Layer> {
-    match crate::lines::rules(j, control).await {
-        Ok(rules) => base::load(env, j, &rules, None, control).await,
-        Err(e) => {
-            tracing::warn!("the deputy goes without its layers: {e}");
-            Vec::new()
-        }
-    }
+/// The layers that the rules place for the core and the role, or why the rules were not
+/// read. A fault holds up no answer.
+async fn layers(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<Vec<base::Layer>, String> {
+    let rules = crate::lines::rules(j, control).await.map_err(|e| {
+        tracing::warn!("the deputy goes without its layers: {e}");
+        e.to_string()
+    })?;
+    Ok(base::load(env, j, &rules, None, control).await)
+}
+
+/// What the role read for the run, for its prompt.
+pub struct Read {
+    pub base: Result<Vec<base::Layer>, String>,
+    pub news: Option<News>,
+    /// Why it is not known whether the note's message has an answer already.
+    pub unsure: Option<String>,
 }
 
 const NO_ANSWER: &str = "I have no answer: my run ended without one. Please ask again.";
@@ -282,8 +332,10 @@ fn tell(j: &Job, result: &mut Value) {
     } else {
         return;
     };
-    let message = json!({"kind":KIND,"about":{"ask":thread},
-        "body":{"type":"message","text":text,"unknown":true}});
+    let mut body = json!({"type":"message","text":text,"unknown":true});
+    // Each later message still has a run of its own.
+    link(j, own(j).as_slice(), &mut body);
+    let message = json!({"kind":KIND,"about":{"ask":thread},"body":body});
     if let Some(messages) = result["messages"].as_array_mut() {
         messages.insert(0, message);
     }
@@ -296,32 +348,31 @@ pub async fn turn(
     control: &mut Control<'_>,
 ) -> Result<Value> {
     let (bare, idle) = Bare::take(env, j).await?;
-    let mut memory = Memory::read(env, j)?;
-    let own = j.items()[0].note["body"]["message"].as_str();
-    if own.is_some_and(|own| answered(j, &memory.runs, own)) {
+    let answered = match own(j) {
+        Some(own) => answered(j, own, control).await,
+        None => Ok(false),
+    };
+    if answered == Ok(true) {
         let mut result = bare.finish(j, json!({"outcome":"clean","messages":[]}), None);
         result["record"]["summary"] =
             json!("The message is answered in its thread already, so no model ran.");
         return Ok(result);
     }
-    let base = layers(env, j, control).await;
-    let news = news(j, control).await;
+    let read = Read {
+        base: layers(env, j, control).await,
+        news: news(j, control).await,
+        unsure: answered.err(),
+    };
     // The turn has no number of a binding, so there is nothing to prepare.
     if let Some(mut result) = stopped(j, control, None) {
         tell(j, &mut result);
         return Ok(bare.finish(j, result, None));
     }
-    let waiting = waiting(j, &memory.runs);
-    let limits = Limits::read(env);
     let relay = control.bridge.is_some();
-    let prompt = prompt::deputy(j, &base, news.as_ref(), &waiting, &limits, relay);
-    // Before the run: its answer can go out though this process is stopped.
-    if let Err(e) = memory.add(crate::said::thread(j).unwrap_or_default(), &waiting) {
-        tracing::warn!("what this run is given is not kept: {e}");
-    }
+    let prompt = prompt::deputy(j, &read, &Limits::read(env), relay);
     let (mut result, run) = bare.run(env, j, prompt, idle, out, control).await;
     if run.launched {
-        result["layers"] = base::versions(&base);
+        result["layers"] = base::versions(read.base.as_deref().unwrap_or_default());
     }
     tell(j, &mut result);
     Ok(bare.finish(j, result, Some(&run)))

@@ -1,7 +1,7 @@
 //! The task portions of v2 prompt::build.
 use crate::{
     base::Layer,
-    deputy::News,
+    deputy::{News, Read, waiting},
     job::Job,
     limits::{COMMENT_BYTES, Limits, SINCE_BYTES},
     redact::{escape, redact, single_line},
@@ -481,21 +481,22 @@ fn layers(base: &[Layer], s: &mut String) {
     }
 }
 
-/// The deputy's turn for the owner's words in a thread (hgl-ai#3961). `waiting` are the
-/// owner's messages that it is to answer. What others wrote is in JSON, so no text of it
-/// passes for the role's.
-pub fn deputy(
-    j: &Job,
-    base: &[Layer],
-    news: Option<&News>,
-    waiting: &[&str],
-    limits: &Limits,
-    relay: bool,
-) -> String {
+/// The deputy's turn for the owner's words in a thread (hgl-ai#3961). What others wrote is
+/// in JSON, so no text of it passes for the role's.
+pub fn deputy(j: &Job, read: &Read, limits: &Limits, relay: bool) -> String {
     let b = &j.binding;
     let thread = crate::said::thread(j).unwrap_or_default();
     let mut s = String::new();
-    layers(base, &mut s);
+    match &read.base {
+        Ok(base) => layers(base, &mut s),
+        Err(why) => {
+            let why = single_line(why, 300);
+            let _ = writeln!(
+                s,
+                "The layers of the core and of your role are not at hand: {why}\n"
+            );
+        }
+    }
     if let Some(ways) = j.ways.as_ref().filter(|w| !w.lines.is_empty()) {
         let _ = writeln!(
             s,
@@ -526,18 +527,33 @@ pub fn deputy(
         s.push_str("No command reads anything from this turn: you know only what is below.\n");
     }
     thread_record(j, thread, &mut s);
-    since(j, news, limits, &mut s);
+    since(j, read.news.as_ref(), limits, &mut s);
     let _ = writeln!(s, "What you answer now, as the note has it");
     for item in j.items() {
         let _ = writeln!(s, "{}\n{}", item.note["env"], item.note["body"]);
     }
-    if let [_, later @ ..] = waiting
+    let (answers, cut) = waiting(j);
+    if let [_, later @ ..] = &answers[..]
         && !later.is_empty()
     {
         let _ = writeln!(
             s,
             "The owner wrote more since, and no other turn answers it. Answer these messages of the thread in the same reply: {}.",
             later.join(", ")
+        );
+    }
+    if !cut.is_empty() {
+        let _ = writeln!(
+            s,
+            "The record shortens these later messages of the owner, and each has a turn of its own that answers it. Leave them to it: {}.",
+            cut.join(", ")
+        );
+    }
+    if let Some(why) = &read.unsure {
+        let _ = writeln!(
+            s,
+            "You may have answered this message before: what the record leaves out could not be read ({}).",
+            single_line(why, 300)
         );
     }
     s
@@ -609,10 +625,11 @@ fn since(j: &Job, news: Option<&News>, limits: &Limits, s: &mut String) {
     let mut shown = 0;
     for row in rows {
         let line = row.to_string();
-        if line.len() > room {
+        // With the end of its line.
+        let Some(left) = room.checked_sub(line.len() + 1) else {
             break;
-        }
-        room -= line.len();
+        };
+        room = left;
         shown += 1;
         let _ = writeln!(s, "{line}");
     }

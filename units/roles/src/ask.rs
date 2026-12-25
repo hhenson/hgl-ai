@@ -443,6 +443,9 @@ impl TurnHandler<'_> {
         // First of all: a mask can be longer than what it hides, and the checks are of what
         // goes out (hgl-ai#3574).
         masked(&mut body);
+        if j.deputy() {
+            crate::deputy::stamp(j, &mut body);
+        }
         let mut out = self.out.borrow_mut();
         let kind = body["type"].as_str().unwrap_or_default().to_owned();
         let id = match (kind.as_str(), thread) {
