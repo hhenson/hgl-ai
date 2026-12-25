@@ -182,6 +182,21 @@ impl World {
         line.last_mut().unwrap().landing.tree = tree;
     }
 
+    /// The last landing has the tree that GitHub's tag has.
+    pub fn like_tag(&self, repo: &str, tag: &str) {
+        let mut state = self.lock();
+        let repo = state.repos.get_mut(repo).unwrap();
+        let tree = repo.public[tag].tree.clone();
+        repo.line.last_mut().unwrap().landing.tree = tree;
+    }
+
+    /// GitHub's tag is moved to another commit of its own, with the same tree.
+    pub fn move_tag(&self, repo: &str, tag: &str, to: &str) {
+        let mut state = self.lock();
+        let public = &mut state.repos.get_mut(repo).unwrap().public;
+        public.get_mut(tag).unwrap().commit = to.into();
+    }
+
     /// The forge gets the tag: the release is out.
     pub fn forge_tag(&self, repo: &str, tag: &str) {
         let mut state = self.lock();

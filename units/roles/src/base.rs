@@ -123,13 +123,27 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
     layers
 }
 
-/// The file at `version`, else at the tip of `main`, with that commit.
-async fn read(
-    url: &str,
-    file: &str,
-    version: Option<&str>,
-    stop: crate::child::Stop,
-) -> Result<(String, String)> {
+/// A repository of the turn's own with one commit of the forge's.
+pub struct Fetched {
+    dir: tempfile::TempDir,
+    trees: Trees,
+    pub commit: String,
+}
+
+impl Fetched {
+    /// Whether the commit has the file or the directory `path`.
+    pub fn has(&self, path: &str) -> Result<bool> {
+        let object = format!("{}:{path}", self.commit);
+        let found = self
+            .trees
+            .git
+            .output(self.dir.path(), ["cat-file", "-e", &object])?;
+        Ok(found.ok)
+    }
+}
+
+/// Fetch `version` of the repository at `url`, else the tip of its `main`.
+pub async fn fetch(url: &str, version: Option<&str>, stop: crate::child::Stop) -> Result<Fetched> {
     let dir = tempfile::tempdir().map_err(|e| TreeError::io(&std::env::temp_dir(), e))?;
     let git = Git {
         host: stop.clone(),
@@ -138,12 +152,12 @@ async fn read(
     git.run(dir.path(), ["init", "--quiet"])?;
     let mut trees = Trees::new(dir.path().to_owned(), git);
     trees.git.under(stop);
-    let (git, dir) = (&trees.git, dir.path());
+    let (git, at) = (&trees.git, dir.path());
     let commit = match version {
         Some(version) => version.to_owned(),
         None => {
             let main = ["ls-remote", "--", url, "refs/heads/main"];
-            let listed = git.remote(dir, main).await?;
+            let listed = git.remote(at, main).await?;
             let tip = listed.split_whitespace().next();
             tip.ok_or_else(|| TreeError::Invalid("the forge has no main of it".into()))?
                 .to_owned()
@@ -159,7 +173,19 @@ async fn read(
         url,
         &commit,
     ];
-    git.remote(dir, fetch).await?;
+    git.remote(at, fetch).await?;
+    Ok(Fetched { dir, trees, commit })
+}
+
+/// The file at `version`, else at the tip of `main`, with that commit.
+async fn read(
+    url: &str,
+    file: &str,
+    version: Option<&str>,
+    stop: crate::child::Stop,
+) -> Result<(String, String)> {
+    let Fetched { dir, trees, commit } = fetch(url, version, stop).await?;
+    let (git, dir) = (&trees.git, dir.path());
     let blob = format!("{commit}:{file}");
     // Before the read, which holds the whole file in memory.
     let size = git.run(dir, ["cat-file", "-s", &blob])?;
