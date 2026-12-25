@@ -117,6 +117,7 @@ pub async fn run_apart(
     let trees = Trees::new(cwd.to_owned(), Git::default());
     let kept = WorkRecord::default();
     let handler = TurnHandler {
+        env,
         job: j,
         trees: &trees,
         dir: cwd,

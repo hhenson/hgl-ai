@@ -27,6 +27,7 @@ mod overridden;
 mod pin;
 mod platform;
 mod prepared;
+mod record;
 mod relay;
 mod review;
 mod said;
@@ -161,7 +162,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note|ask|roles|issue) exec roles "$@" ;;
+note|ask|roles|issue|record) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

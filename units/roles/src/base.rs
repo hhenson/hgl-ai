@@ -1,6 +1,6 @@
 //! The context layers that a session starts from (page 2, context in layers), as `main` or
 //! the request's version has them on the forge. The turns of [`crate::lines`] and
-//! [`crate::deputy`] load them.
+//! [`crate::deputy`] load them, and [`crate::open`] reads a record as they are read.
 use crate::{
     Env, Git, Result, TreeError, Trees, check_head,
     job::{Job, matches},
@@ -124,7 +124,7 @@ fn wanted(j: &Job, rules: &Value, own: Option<&Place>) -> Vec<Layer> {
 }
 
 /// The file at `version`, else at the tip of `main`, with that commit.
-async fn read(
+pub async fn read(
     url: &str,
     file: &str,
     version: Option<&str>,

@@ -5,6 +5,7 @@ use crate::{
     ask::Words,
     merge_again::Again,
     note_send::{Draft, TurnHandler},
+    open::Wanted,
     prepared::Bridge,
     relay,
 };
@@ -24,6 +25,9 @@ const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// For a command that waits while Git merges. Once it is gone, no merge begins for it.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
+/// For a command that waits for the forge. The role answers first, by `record_answer`: this is
+/// over the longest of it with the waits that end its Git.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(780);
 
 #[derive(Deserialize)]
 struct Request {
@@ -31,12 +35,14 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s and `merge_again` is `roles merge-again`'s.
+/// `draft` is `note send`'s, `ask` is `ask`'s, `merge_again` is `roles merge-again`'s and
+/// `record` is `record`'s.
 /// The others are the bridge's.
-const OPERATIONS: [&str; 10] = [
+const OPERATIONS: [&str; 11] = [
     "draft",
     "ask",
     "merge_again",
+    "record",
     "read",
     "list",
     "send",
@@ -166,6 +172,7 @@ impl Endpoint {
             "draft" => handler.send(given::<Draft>(value)?)?,
             "ask" => handler.ask(given::<Words>(value)?)?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
+            "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 return relay::pass(bridge, handler.job, &name, &value).await;
             }
@@ -218,6 +225,7 @@ pub async fn submit(
     };
     let longest = match name {
         "merge_again" => MERGE_TIMEOUT,
+        "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };
     timeout(longest, exchange).await?
