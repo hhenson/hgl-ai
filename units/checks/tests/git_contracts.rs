@@ -336,3 +336,40 @@ fn leading_checks_group_matches_direct_for_contracts() {
         &["field-removed", &format!("{ID}.schema.json")],
     );
 }
+
+#[test]
+fn level_rule_checks_malformed_removed_and_new_state_schemas() {
+    let repo = Fixture::new();
+    repo.init();
+    let prefix = r#"{"description":"State. Level: the task's.","#;
+    let with_level = schema("").replacen('{', prefix, 1);
+    repo.write(&format!("{ID}.schema.json"), &with_level);
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+
+    // Malformed Level: is refused with or without --base.
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &with_level.replace("the task's", "unknown"),
+    );
+    repo.stage();
+    assert_output(repo.check("contracts", &[]), 3, &["level"]);
+    run(&repo, 3, &["level"]);
+
+    // Dropping an existing Level: against --base is refused.
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    run(&repo, 3, &["level"]);
+
+    // Restoring a valid Level: passes, and a new state contract without Level: is refused.
+    repo.write(&format!("{ID}.schema.json"), &with_level);
+    let doc = "contracts/demo/doc.demo.task.v1";
+    repo.write(&format!("{doc}.schema.json"), &schema(""));
+    repo.write(&format!("{doc}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{doc}.examples/bad/one.json"), "{}");
+    run(&repo, 3, &["level", &format!("{doc}.schema.json")]);
+
+    repo.write(&format!("{doc}.schema.json"), &with_level);
+    run(&repo, 0, &["contracts: pass"]);
+}
