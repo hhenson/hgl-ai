@@ -544,16 +544,13 @@ async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
     }
 }
 
-// The live inbox has no safe control note until #2947. Play the recipient
-// and lose its acknowledgement after the NOTE write, then start afresh.
+// Check the controller's escalation note and optionally lose its
+// acknowledgement after the NOTE write, then start afresh.
 struct PlayedController {
     lose_ack: bool,
 }
 #[async_trait::async_trait]
 impl Notes for PlayedController {
-    fn escalation(&self, body: Value) -> Option<Draft> {
-        Some(Draft::new("note.escalate", body))
-    }
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
         let escalate = note.kind == "note.escalate";
         if escalate {
@@ -585,6 +582,25 @@ fn played(lose_ack: bool) -> Dispatch {
     }
 }
 
+// A pre-#3677 coordinator, whose live service kept `note.escalate` pending.
+struct HeldEscalations;
+#[async_trait::async_trait]
+impl Notes for HeldEscalations {
+    fn escalation(&self, _body: Value) -> Option<Draft> {
+        None
+    }
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        Inbox.send(hub, seat, note).await
+    }
+}
+
+fn pre_upgrade() -> Dispatch {
+    Dispatch {
+        notes: Arc::new(HeldEscalations),
+        ..service()
+    }
+}
+
 #[tokio::test]
 async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes() {
     for pending in [false, true] {
@@ -596,9 +612,9 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
         for event in [sol, effort(42, "low"), effort(43, "high")] {
             for _ in 0..2 {
                 let d = if pending && event.place.seq < 43 {
-                    service()
+                    pre_upgrade()
                 } else {
-                    played(false)
+                    service()
                 };
                 assert_eq!(d.handle(&ctx, &event).await, Handled::Done);
                 assert_eq!(
@@ -650,14 +666,14 @@ async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes
 
 #[tokio::test]
 async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
-    let (p, unit, ctx, m) = setup_route(19, true, true).await;
+    let (mut p, unit, ctx, m) = setup_route(19, true, true).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["mix"][0]["models"].as_array_mut().unwrap().truncate(2)
     })
     .await;
-    play(&ctx, &m).await;
-    play(&ctx, &m).await;
-    play(&ctx, &changed(8)).await;
+    for event in [&m, &m, &changed(8)] {
+        assert_eq!(pre_upgrade().handle(&ctx, event).await, Handled::Done);
+    }
     assert!(asks(&p).is_empty());
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert_eq!(decisions(&p, "escalate").len(), 1);
@@ -667,8 +683,8 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
         played(true).handle(&ctx, &m).await,
         Handled::Stuck(_)
     ));
-    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
-    assert_eq!(played(false).handle(&ctx, &changed(8)).await, Handled::Done);
+    play(&ctx, &m).await;
+    play(&ctx, &changed(8)).await;
     let alerts = all(&p, "note.escalate");
     assert_eq!(decisions(&p, "escalate").len(), 1);
     let calls = p.hub.sent_calls();
@@ -696,15 +712,100 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
         r["review"]["rule"][0]["path"][0]["stage"] = json!([])
     })
     .await;
-    assert_eq!(
-        played(false).handle(&ctx, &changed(10)).await,
-        Handled::Done
-    );
+    play(&ctx, &changed(10)).await;
     assert_eq!(all(&p, "note.escalate").len(), 2);
     assert!(all(&p, "note.assign").is_empty());
     assert_eq!(asks(&p).len(), 1);
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_pending_review_escalation_sends_once_unless_overtaken_or_ended() {
+    for case in ["stands", "rules", "ended-before", "ended-after"] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"][0]["models"].as_array_mut().unwrap().truncate(2)
+        })
+        .await;
+        assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        assert!(all(&p, "note.escalate").is_empty(), "{case}");
+        let answering = p.answer_requests(&unit).await;
+        match case {
+            "stands" => {
+                // First visit after upgrade sends once; a second restart sends none.
+                play(&ctx, &changed(8)).await;
+                play(&ctx, &changed(8)).await;
+                let said = decisions(&p, "escalate");
+                let notes = all(&p, "note.escalate");
+                assert_eq!((said.len(), notes.len()), (1, 1));
+                assert_eq!(notes[0].env.id, format!("note-{}", said[0].env.id));
+                assert_eq!(
+                    notes[0].env.about.as_ref().unwrap().step.as_ref(),
+                    Some(&said[0].env.id)
+                );
+                assert_eq!(notes[0].env.to.as_deref(), Some("controller"));
+                let calls = p.hub.sent_calls();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(_, id)| id == &notes[0].env.id)
+                        .count(),
+                    1
+                );
+            }
+            "rules" => {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["review"]["rule"][0]["path"][0]["stage"][0]["reviewer"] = json!("carbon")
+                })
+                .await;
+                play(&ctx, &changed(8)).await;
+                assert_eq!(asks(&p).len(), 1);
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            "ended-before" => {
+                assert_eq!(
+                    pre_upgrade().handle(&ctx, &landing::landed(8)).await,
+                    Handled::Done
+                );
+                play(&ctx, &changed(9)).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+            _ => {
+                play(&ctx, &landing::landed(8)).await;
+                play(&ctx, &changed(9)).await;
+                assert!(all(&p, "note.escalate").is_empty());
+            }
+        }
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+    for seats in [0usize, 2] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["mix"][0]["models"].as_array_mut().unwrap().truncate(2);
+            let list = r["seat"].as_array_mut().unwrap();
+            list.retain(|s| s["role"] != "controller");
+            for n in 0..seats {
+                list.push(json!({
+                    "name": format!("controller-{n}"),
+                    "role": "controller",
+                    "account": "claude-a",
+                    "model": "claude-opus-5-5"
+                }));
+            }
+        })
+        .await;
+        play(&ctx, &m).await;
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1, "seats {seats}");
+        assert_eq!(said[0].body["to"], Value::Null, "seats {seats}");
+        assert_eq!(said[0].body["state"], "not-acted", "seats {seats}");
+        assert!(all(&p, "note.escalate").is_empty(), "seats {seats}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }
 
 /// No new task waits, so only the sign-in itself can bring the review.
