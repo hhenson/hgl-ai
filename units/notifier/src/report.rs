@@ -31,6 +31,7 @@ const TASKS: &str = "doc.state.task.";
 const HOSTS: &str = "doc.state.host.";
 const DAYS: &str = "doc.state.day.";
 const RULES: &str = "doc.rules.rules";
+const HELD_ASSIGN: &str = r#"an "assign" waits behind an unanswered ask"#;
 /// v2's digest version.
 const VERSION: u32 = 2;
 /// The most bytes of one report's body.
@@ -689,19 +690,21 @@ fn parse_task(v: &Value) -> Option<TaskRow> {
 }
 
 fn task_wait(v: &Value) -> Option<String> {
-    let (reason, detail) = if let Some(why) = v["state"]["for"].as_str() {
-        (why, v["state"]["detail"].as_str())
+    let held = v["waits"]["detail"].as_str() == Some(HELD_ASSIGN);
+    let (reason, detail, suffix) = if let Some(why) = v["state"]["for"].as_str() {
+        let suffix = if held { " (assign waits)" } else { "" };
+        (why, v["state"]["detail"].as_str(), suffix)
     } else {
         let on = v["waits"]["on"].as_str()?;
-        (on, v["waits"]["detail"].as_str())
+        (on, v["waits"]["detail"].as_str(), "")
     };
     let reason = redact::single_line(reason, 64);
     Some(match detail {
         Some(detail) => {
             let detail = redact::single_line(detail, 120);
-            format!("{reason} ({detail})")
+            format!("{reason} ({detail}){suffix}")
         }
-        None => reason,
+        None => format!("{reason}{suffix}"),
     })
 }
 
@@ -714,14 +717,16 @@ fn task_workers(v: &Value) -> String {
         .filter_map(|w| {
             let role = w["worker"]["role"].as_str()?;
             let host = w["host"].as_str()?;
-            let entry = if role == "pin" {
-                format!("pin ({host})")
-            } else {
-                let model = w["model"].as_str().unwrap_or_default();
-                let account = w["account"].as_str().unwrap_or_default();
-                format!("{role} {model}@{account} ({host})")
-            };
-            Some(redact::single_line(&entry, 128))
+            let host = redact::single_line(host, 64);
+            if role == "pin" {
+                return Some(format!("pin ({host})"));
+            }
+            let role = redact::single_line(role, 40);
+            let model = w["model"].as_str().unwrap_or_default();
+            let model = redact::single_line(model, 128);
+            let account = w["account"].as_str().unwrap_or_default();
+            let account = redact::single_line(account, 64);
+            Some(format!("{role} {model}@{account} ({host})"))
         })
         .collect();
     rendered.join(", ")
@@ -812,25 +817,33 @@ fn parse_paused_host(v: &Value) -> HostDoc {
     if let Some(state) = v["power"]["state"].as_str().filter(|s| *s != "awake") {
         reasons.push(redact::single_line(state, 64));
     }
-    if let Some(since) = v["bridge"]["draining_since"].as_str() {
-        let since = redact::single_line(since, 32);
-        reasons.push(format!("draining since {since}"));
-    }
-    if let Some(drain) = v["drain"].as_object() {
-        let drain_boot = drain.get("boot").and_then(Value::as_str);
-        let same_boot = match (v["boot"].as_str(), drain_boot) {
-            (Some(boot), Some(drain_boot)) => boot == drain_boot,
-            _ => true,
-        };
-        let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
-        if same_boot && stopped {
-            let hold = drain
-                .get("hold")
-                .and_then(Value::as_u64)
-                .map(|id| format!(" (hold #{id})"))
-                .unwrap_or_default();
-            reasons.push(format!("drained{hold}"));
+    let draining = v["bridge"]["draining_since"].as_str();
+    match (v["drain"].as_object(), draining) {
+        (Some(drain), _) => {
+            let drain_boot = drain.get("boot").and_then(Value::as_str);
+            let same_boot = match (v["boot"].as_str(), drain_boot) {
+                (Some(boot), Some(drain_boot)) => boot == drain_boot,
+                _ => true,
+            };
+            let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
+            if same_boot && stopped {
+                if let Some(since) = draining {
+                    let since = redact::single_line(since, 32);
+                    reasons.push(format!("draining since {since}"));
+                }
+                let hold = drain
+                    .get("hold")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!(" (hold #{id})"))
+                    .unwrap_or_default();
+                reasons.push(format!("drained{hold}"));
+            }
         }
+        (None, Some(since)) => {
+            let since = redact::single_line(since, 32);
+            reasons.push(format!("draining since {since}"));
+        }
+        (None, None) => {}
     }
     if let Some(seats) = v["seats"].as_array() {
         for s in seats {
@@ -858,27 +871,34 @@ fn parse_paused_host(v: &Value) -> HostDoc {
 }
 
 fn seat_parts_label(v: &Value) -> String {
-    let label = match v["kind"].as_str().unwrap_or_default() {
-        "control" => v["name"].as_str().unwrap_or_default().to_owned(),
+    match v["kind"].as_str().unwrap_or_default() {
+        "control" => {
+            let name = v["name"].as_str().unwrap_or_default();
+            redact::single_line(name, 64)
+        }
         "worker" => {
             let role = v["role"].as_str().unwrap_or_default();
+            let role = redact::single_line(role, 40);
             let repo = v["repo"].as_str().unwrap_or_default();
+            let repo = redact::single_line(repo, 100);
             let issue = v["issue"].as_u64().unwrap_or_default();
             format!("{role}-{repo}#{issue}")
         }
         "topic" => {
             let name = v["name"].as_str().unwrap_or_default();
+            let name = redact::single_line(name, 64);
             let repo = v["repo"].as_str().unwrap_or_default();
+            let repo = redact::single_line(repo, 100);
             let issue = v["issue"].as_u64().unwrap_or_default();
             format!("{name}-{repo}#{issue}")
         }
-        other => other.to_owned(),
-    };
-    redact::single_line(&label, 128)
+        other => redact::single_line(other, 64),
+    }
 }
 
 fn hold_target(h: &Value) -> String {
-    if let Some(covers) = h["covers"].as_object() {
+    let restart = h["restart"].as_bool() == Some(true);
+    if !restart && let Some(covers) = h["covers"].as_object() {
         let field = |k: &str| redact::single_line(field_str(covers, k), 64);
         return match field_str(covers, "kind") {
             "fleet" => "fleet".into(),
@@ -899,25 +919,26 @@ fn hold_target(h: &Value) -> String {
             other => redact::single_line(other, 64),
         };
     }
-    let mut parts = Vec::new();
-    match h["host"].as_str() {
-        Some(host) => parts.push(format!("host {}", redact::single_line(host, 64))),
-        None => parts.push("all hosts".into()),
-    }
-    if h["restart"].as_bool() == Some(true) {
-        parts.push("restart".into());
-    }
-    if let Some(seats) = h["seats"].as_array().filter(|s| !s.is_empty()) {
-        let names: Vec<String> = seats
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| redact::single_line(s, 64))
-            .collect();
-        if !names.is_empty() {
-            parts.push(format!("seats: {}", names.join(", ")));
+    let host = h["host"].as_str().map(|s| redact::single_line(s, 64));
+    let seats: Vec<String> = h["seats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|s| redact::single_line(s, 64))
+        .collect();
+    match (host.as_deref(), seats.is_empty(), restart) {
+        (None, true, true) => "every seat (restart, including controller and deputy)".into(),
+        (Some(h), true, true) => {
+            format!("every seat on {h} (restart, including controller and deputy)")
         }
+        (None, true, false) => "every seat (except controller and deputy)".into(),
+        (Some(h), true, false) => format!("every seat on {h} (except controller and deputy)"),
+        (Some(h), false, false) => format!("seats {} on {h}", seats.join(", ")),
+        (Some(h), false, true) => format!("seats {} on {h} (restart)", seats.join(", ")),
+        (None, false, false) => format!("seats {}", seats.join(", ")),
+        (None, false, true) => format!("seats {} (restart)", seats.join(", ")),
     }
-    parts.join(", ")
 }
 
 fn parse_rules_holds(v: &Value, now: Time) -> Option<Vec<ActiveHold>> {
@@ -990,7 +1011,7 @@ async fn read_hosts_and_holds(hub: &dyn Hub) -> HostsSection {
     }
     let now = hub.clock().now();
     match hub.doc_get(RULES).await {
-        Ok(None) => {}
+        Ok(None) => section.rules_error = Some(format!("{RULES} is not there")),
         Ok(Some(doc)) => match parse_rules_holds(&doc.value, now) {
             Some(holds) => section.holds = holds,
             None => section.rules_error = Some(format!("{RULES} is not readable")),
@@ -1046,8 +1067,8 @@ impl HostsSection {
     }
 }
 
-fn parse_day_landings(v: &Value) -> Option<(Vec<LandingLine>, Option<u64>)> {
-    if !schema::accepts("doc.state.day.v1", v) {
+fn parse_day_landings(v: &Value, expected_day: &str) -> Option<(Vec<LandingLine>, Option<u64>)> {
+    if !schema::accepts("doc.state.day.v1", v) || v["day"].as_str() != Some(expected_day) {
         return None;
     }
     let lines = v["lines"].as_array()?;
@@ -1081,7 +1102,7 @@ async fn read_yesterday_landings(hub: &dyn Hub) -> LandingsSection {
     let state = match hub.doc_get(&key).await {
         Ok(None) => DayState::Missing,
         Ok(Some(doc)) if doc.value["withdrawn"] == true => DayState::Missing,
-        Ok(Some(doc)) => match parse_day_landings(&doc.value) {
+        Ok(Some(doc)) => match parse_day_landings(&doc.value, &yesterday) {
             Some((landings, cut)) => DayState::Present { landings, cut },
             None => DayState::Unavailable(format!("{key} is not readable")),
         },
@@ -1103,7 +1124,7 @@ impl LandingsSection {
             DayState::Unavailable(why) => push_line(out, &format!("unavailable: {why}")),
             DayState::Present { landings, cut } => {
                 let cut_note = match cut {
-                    Some(n) => format!(" ({n} older line(s) cut)"),
+                    Some(n) => format!(" ({n} day line(s) omitted)"),
                     None => String::new(),
                 };
                 let count = landings.len();

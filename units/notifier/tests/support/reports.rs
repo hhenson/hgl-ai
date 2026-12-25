@@ -388,6 +388,7 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     // Advance one day so now is 2026-12-19T00:00:00Z and yesterday is 2026-12-18.
     fleet.after(86_400);
 
+    let long_model = "m".repeat(128);
     let building = json!({
         "repo": "demo",
         "issue": 12,
@@ -400,7 +401,7 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
                 "number": 1,
                 "host": "host-a",
                 "account": "claude-a",
-                "model": "claude-opus-5-5"
+                "model": long_model
             },
             {
                 "worker": { "kind": "worker", "role": "pin", "repo": "demo", "issue": 12 },
@@ -418,8 +419,13 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
             "name": "WAITING",
             "since": "20261218T230000Z",
             "place": 101,
-            "for": "room",
-            "detail": "N is 6"
+            "for": "turn",
+            "detail": "assign"
+        },
+        "waits": {
+            "on": "turn",
+            "since": "20261218T230000Z",
+            "detail": r#"an "assign" waits behind an unanswered ask"#
         }
     });
     let gone = json!({ "withdrawn": true });
@@ -462,18 +468,38 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     let stale_drain = json!({
         "host": "old-boot",
         "boot": "20261218T080000Z",
+        "bridge": {
+            "id": "b2",
+            "pid": 456,
+            "upgrading": false,
+            "draining_since": "20261218T050000Z"
+        },
         "drain": { "hold": 2, "boot": "20261218T040000Z", "outcome": "stopped" },
         "folded": { "place": 203, "id": "evt-6" }
+    });
+    let cancelled = json!({
+        "host": "resumed",
+        "boot": "20261218T040000Z",
+        "bridge": {
+            "id": "b3",
+            "pid": 789,
+            "upgrading": false,
+            "draining_since": "20261218T140000Z"
+        },
+        "drain": { "hold": 5, "boot": "20261218T040000Z", "outcome": "not-stopped" },
+        "folded": { "place": 204, "id": "evt-6b" }
     });
     fleet.state("doc.state.host.host-a", awake).await;
     fleet.state("doc.state.host.host-b", sleeping).await;
     fleet.state("doc.state.host.build-1", draining).await;
     fleet.state("doc.state.host.old-boot", stale_drain).await;
+    fleet.state("doc.state.host.resumed", cancelled).await;
     fleet.state("doc.state.host.gone", gone).await;
 
+    let long_repo = "r".repeat(100);
     let rules_with_holds = json!({
         "dispatch_hold": {
-            "next": 10,
+            "next": 12,
             "holds": [
                 {
                     "id": 6,
@@ -505,6 +531,28 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
                     "by": "operator",
                     "at": "20261218T120000Z",
                     "until": "20261219T000000Z"
+                },
+                {
+                    "id": 10,
+                    "host": "host-b",
+                    "reason": "maintenance",
+                    "by": "operator",
+                    "at": "20261218T180000Z"
+                },
+                {
+                    "id": 11,
+                    "covers": {
+                        "kind": "seat",
+                        "seat": {
+                            "kind": "worker",
+                            "role": "review-final",
+                            "repo": long_repo,
+                            "issue": 987
+                        }
+                    },
+                    "reason": "reviewer away",
+                    "by": "operator",
+                    "at": "20261218T183000Z"
                 }
             ]
         }
@@ -563,11 +611,13 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     assert!(valid, "{}", done.value);
 
     let text = &done.text;
-    let alpha_line = "alpha#2 WAITING 20261218T230000Z room (N is 6) - -\n";
-    let demo_line = "demo#12 BUILDING 20261219T000000Z - #40 impl claude-opus-5-5@claude-a \
-                     (host-a), pin (host-a) — Build speed improved\n";
+    let alpha_line = "alpha#2 WAITING 20261218T230000Z turn (assign) (assign waits) - -\n";
+    let demo_line = format!(
+        "demo#12 BUILDING 20261219T000000Z - #40 impl {long_model}@claude-a (host-a), \
+         pin (host-a) — Build speed improved\n"
+    );
     let alpha_pos = text.find(alpha_line).expect(text);
-    let demo_pos = text.find(demo_line).expect(text);
+    let demo_pos = text.find(&demo_line).expect(text);
     assert!(alpha_pos < demo_pos, "{text}");
     assert!(!text.contains("demo#99"), "{text}");
 
@@ -577,18 +627,25 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     assert!(text.contains("host host-b: sleeping\n"), "{text}");
     assert!(!text.contains("host host-a"), "{text}");
     assert!(!text.contains("old-boot"), "{text}");
+    assert!(!text.contains("resumed"), "{text}");
     assert!(!text.contains("gone"), "{text}");
-    let hold6 = "hold #6 (host build-1, restart): kernel update (by deploy)\n";
+    let hold6 = "hold #6 (every seat on build-1 (restart, including controller and deputy)): \
+                 kernel update (by deploy)\n";
     let hold7 = "hold #7 (fleet): hub upgrade (by operator)\n";
     let hold8 = "hold #8 (account claude-b): plan change (by operator, until 20261219T060000Z)\n";
+    let hold10 = "hold #10 (every seat on host-b (except controller and deputy)): \
+                  maintenance (by operator)\n";
+    let hold11 = format!("hold #11 (seat review-final-{long_repo}#987): reviewer away");
     assert!(text.contains(hold6), "{text}");
     assert!(text.contains(hold7), "{text}");
     assert!(text.contains(hold8), "{text}");
+    assert!(text.contains(hold10), "{text}");
+    assert!(text.contains(&hold11), "{text}");
     assert!(!text.contains("hold #9"), "{text}");
 
     let landings = concat!(
         "--- yesterday's landings (2026-12-18) ---\n",
-        "landings: 2 (2 older line(s) cut)\n",
+        "landings: 2 (2 day line(s) omitted)\n",
         "  20261218T101500Z demo PR #40 (#12): Fix the queue\n",
         "  20261218T143000Z demo PR #41: Add report view\n",
     );
@@ -630,6 +687,32 @@ async fn report_list_handles_empty_and_missing_state_documents() {
     let done = report::list(&hub, &cmd).await.unwrap();
     let empty_landings = "--- yesterday's landings (2026-12-17) ---\nlandings: 0\n";
     assert!(done.text.contains(empty_landings), "{}", done.text);
+
+    // A missing doc.rules.rules degrades the holds check instead of printing `none`,
+    // while retaining any paused host rows.
+    let rules_client = fleet.bus.connect("rules");
+    let rules_doc = rules_client.doc_get(RULES).await.unwrap().unwrap();
+    rules_client
+        .doc_delete(RULES, rules_doc.revision)
+        .await
+        .unwrap();
+    let missing_rules = report::list(&hub, &cmd).await.unwrap();
+    let expected_missing = "--- paused hosts and holds ---\n\
+                            rules holds unavailable: doc.rules.rules is not there\n";
+    let t = &missing_rules.text;
+    assert!(t.contains(expected_missing), "{t}");
+    let sleeping = json!({
+        "host": "host-sleep",
+        "power": { "state": "sleeping", "since": 100, "grace_until": 200 },
+        "folded": { "place": 2, "id": "evt-sleep" }
+    });
+    fleet.state("doc.state.host.host-sleep", sleeping).await;
+    let with_host = report::list(&hub, &cmd).await.unwrap();
+    let expected_both = "--- paused hosts and holds ---\n\
+                         host host-sleep: sleeping\n\
+                         rules holds unavailable: doc.rules.rules is not there\n";
+    let t = &with_host.text;
+    assert!(t.contains(expected_both), "{t}");
 }
 
 #[tokio::test]
@@ -705,6 +788,26 @@ async fn report_list_degrades_unreadable_state_docs_and_masks_secrets() {
     ] {
         assert!(!text.contains(secret), "leaked {secret} in {text}");
     }
+
+    // A schema-valid day document whose body date mismatches the requested key degrades.
+    let wrong_day = json!({
+        "day": "2026-12-18",
+        "folded": { "place": 12, "id": "evt-12" },
+        "lines": [
+            {
+                "at": "20261218T010000Z",
+                "kind": "landing",
+                "text": "Wrong date landing",
+                "repo": "demo",
+                "pr": 99
+            }
+        ]
+    });
+    fleet.state("doc.state.day.2026-12-17", wrong_day).await;
+    let mismatched = report::list(&hub, &cmd).await.unwrap();
+    let m = &mismatched.text;
+    assert!(m.contains(bad_day), "{m}");
+    assert!(!m.contains("Wrong date landing"), "{m}");
 
     // A reader denied access to state and rules still gets the report without failing.
     let allow = ["doc.notifier.report".into()];
