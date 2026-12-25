@@ -202,6 +202,58 @@ pub enum Nested {
     Loose,
 }
 
+/// Non-destructive preview of nesting in an outer cap (`SHARE_ENV` / `SLICE_ENV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewNested {
+    Outside,
+    Inside,
+    Loose,
+}
+
+/// Inspect whether this process is nested in a live outer cap without acquiring `gate`
+/// or binding any abstract socket.
+pub(crate) fn preview_nested(
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> io::Result<PreviewNested> {
+    let Some(share) = share else {
+        return Ok(PreviewNested::Outside);
+    };
+    let (name, sliced) = match share.strip_suffix(SLICED) {
+        Some(name) => (name, true),
+        None => (share, false),
+    };
+    let Some(outer) = Entry::parse(name).filter(|e| e.running) else {
+        return Ok(PreviewNested::Outside);
+    };
+    if !sliced {
+        let table = std::fs::read("/proc/net/unix")?;
+        return Ok(if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+            PreviewNested::Loose
+        } else {
+            PreviewNested::Outside
+        });
+    }
+    let level = cap_level(&outer.id());
+    let within = slice
+        .and_then(|s| s.strip_suffix(".slice"))
+        .is_some_and(|s| s.split('-').any(|l| l == level));
+    if !within {
+        return Ok(PreviewNested::Outside);
+    }
+    let table = std::fs::read("/proc/net/unix")?;
+    Ok(if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+        PreviewNested::Inside
+    } else {
+        PreviewNested::Outside
+    })
+}
+
+/// Read `MemTotal` from `/proc/meminfo` without modifying any state.
+pub(crate) fn host_ram() -> io::Result<u64> {
+    meminfo("MemTotal:")
+}
+
 /// Why a cap waits.
 #[derive(Debug)]
 enum Wait {

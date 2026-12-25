@@ -3900,3 +3900,254 @@ fn cap_health_detects_outer_seccomp_and_nonblocking_bus_and_nonexec_systemd_run(
     assert!(detail.contains("busy"), "{method}");
     assert!(!detail.starts_with("rlimit"), "{method}");
 }
+
+#[test]
+fn cap_dry_run_prints_plan_and_never_executes_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let src = root.join("src");
+    let sock = work.join("sock");
+    let marker = root.join("ran");
+    for path in [&work, &src, &sock] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let work_s = work.to_str().unwrap();
+    let src_s = src.to_str().unwrap();
+    let sock_s = sock.to_str().unwrap();
+    let marker_s = marker.to_str().unwrap();
+
+    // Human-readable --dry-run prints resolved plan and never runs CMD.
+    let mut human_args = vec![
+        "2G",
+        "--time",
+        "2m",
+        "--kill-after",
+        "15s",
+        "--no-address-limit",
+        "--soft",
+        "1G",
+        "--soft-time",
+        "30s",
+        "--profile",
+        "build",
+        "--writable",
+        work_s,
+        "--readable",
+        src_s,
+        "--terminal",
+        "--dry-run",
+    ];
+    if cfg!(target_os = "linux") {
+        human_args.extend(["--sockets", sock_s]);
+    }
+    human_args.extend(["--", "sh", "-c", r#"touch "$1""#, "sh", marker_s]);
+    let human_out = cap(&human_args).output().unwrap();
+    assert!(human_out.status.success(), "{}", err(&human_out));
+    assert!(human_out.stderr.is_empty(), "{}", err(&human_out));
+    assert!(!marker.exists(), "dry-run must never execute CMD");
+    let human = String::from_utf8(human_out.stdout).unwrap();
+    assert!(human.contains("dry-run: hgl-ai cap"), "{human}");
+    assert!(human.contains("memory: 2G (2147483648 bytes, address-limit: off)"), "{human}");
+    assert!(human.contains("time: 2m (kill-after: 15s)"), "{human}");
+    assert!(human.contains("soft: memory=1G, time=30s"), "{human}");
+    assert!(human.contains("sandbox: profile=build role=builder-step"), "{human}");
+    assert!(human.contains(work_s), "{human}");
+    assert!(human.contains(src_s), "{human}");
+    if cfg!(target_os = "linux") {
+        assert!(human.contains(sock_s), "{human}");
+    }
+
+    // Structured --dry-run --json prints valid JSON and never runs CMD.
+    let mut json_args = vec!["--json"];
+    json_args.extend(human_args);
+    let json_out = cap(&json_args).output().unwrap();
+    assert!(json_out.status.success(), "{}", err(&json_out));
+    assert!(json_out.stderr.is_empty(), "{}", err(&json_out));
+    assert!(!marker.exists(), "dry-run --json must never execute CMD");
+    let val: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(val["dry_run"], true);
+    assert!(matches!(val["method"].as_str(), Some("scope" | "rlimit")));
+    assert_eq!(val["limits"]["mem_bytes"], 2u64 << 30);
+    assert_eq!(val["limits"]["mem"], "2G");
+    assert_eq!(val["limits"]["time_secs"], 120);
+    assert_eq!(val["limits"]["kill_after_secs"], 15);
+    assert_eq!(val["limits"]["address_limit"], false);
+    assert_eq!(val["limits"]["soft"]["memory_bytes"], 1u64 << 30);
+    assert_eq!(val["limits"]["soft"]["memory"], "1G");
+    assert_eq!(val["limits"]["soft"]["time_secs"], 30);
+    assert_eq!(val["limits"]["soft"]["time"], "30s");
+    assert!(val["admission"]["mode"].is_string());
+    assert_eq!(val["sandbox"]["profile"], "build");
+    assert_eq!(val["sandbox"]["role"], "builder-step");
+    assert_eq!(val["sandbox"]["writable"], json!([work_s]));
+    assert_eq!(val["sandbox"]["readable"], json!([src_s]));
+    assert_eq!(val["sandbox"]["terminal"], true);
+    if cfg!(target_os = "linux") {
+        assert_eq!(val["sandbox"]["sockets"], sock_s);
+    } else {
+        assert!(val["sandbox"]["sockets"].is_null());
+    }
+    let want_argv = json!(["sh", "-c", r#"touch "$1""#, "sh", marker_s]);
+    assert_eq!(val["command"]["argv"], want_argv);
+
+    // Unsandboxed --dry-run --json leaves sandbox null.
+    let plain = cap(&["1G", "--dry-run", "--json", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{}", err(&plain));
+    let plain_val: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain_val["sandbox"].is_null());
+    assert_eq!(plain_val["limits"]["address_limit"], true);
+
+    // --terminal alone selects the seat sandbox profile.
+    let term = cap(&["1G", "--dry-run", "--json", "--terminal", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(term.status.success(), "{}", err(&term));
+    let term_val: Value = serde_json::from_slice(&term.stdout).unwrap();
+    assert_eq!(term_val["sandbox"]["profile"], "seat");
+    assert_eq!(term_val["sandbox"]["terminal"], true);
+}
+
+#[test]
+fn cap_dry_run_rejects_invalid_flags_and_refused_sandbox_combinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let work = root.join("work");
+    let inside = work.join("inside");
+    let outside = root.join("outside");
+    let link = root.join("link");
+    for path in [&inside, &outside] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&work, &link).unwrap();
+    let work_s = work.to_str().unwrap();
+    let inside_s = inside.to_str().unwrap();
+    let outside_s = outside.to_str().unwrap();
+    let link_s = link.to_str().unwrap();
+
+    let assert_refused = |args: &[&str], expected: &str| {
+        let out = cap(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let stderr = err(&out);
+        assert!(stderr.starts_with("hgl-ai cap: "), "{args:?}: {stderr}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    };
+    let sock_outside_err = if cfg!(target_os = "linux") {
+        "not inside a writable"
+    } else {
+        "Linux only"
+    };
+    let sock_source_err = if cfg!(target_os = "linux") {
+        "source profile has no sockets"
+    } else {
+        "Linux only"
+    };
+
+    // Refused sandbox profile/path combinations exit 1 with an error on stderr.
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "fetch",
+            "--terminal",
+            "--",
+            "true",
+        ],
+        "fetch profile has no terminals",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "source",
+            "--terminal",
+            "--",
+            "true",
+        ],
+        "source profile has no terminals",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--writable",
+            work_s,
+            "--readable",
+            inside_s,
+            "--",
+            "true",
+        ],
+        "readable directory is inside a writable one",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "fetch",
+            "--readable",
+            work_s,
+            "--writable",
+            inside_s,
+            "--",
+            "true",
+        ],
+        "fetch writes overlap the checkout",
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--writable",
+            work_s,
+            "--sockets",
+            outside_s,
+            "--",
+            "true",
+        ],
+        sock_outside_err,
+    );
+    assert_refused(
+        &[
+            "1G",
+            "--dry-run",
+            "--profile",
+            "source",
+            "--writable",
+            work_s,
+            "--sockets",
+            inside_s,
+            "--",
+            "true",
+        ],
+        sock_source_err,
+    );
+    assert_refused(
+        &["1G", "--dry-run", "--writable", link_s, "--", "true"],
+        "expected a real Seatbelt grant directory",
+    );
+
+    // Usage errors exit 2, including --json without --dry-run.
+    let assert_usage = |args: &[&str]| {
+        let out = cap(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", err(&out));
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(err(&out).starts_with("hgl-ai cap: "), "{args:?}");
+    };
+    assert_usage(&["1G", "--json", "--", "true"]);
+    assert_usage(&["lots", "--dry-run", "--", "true"]);
+    assert_usage(&["1G", "--dry-run", "--profile", "unknown", "--", "true"]);
+
+    // Nonexistent target command exits 127.
+    let missing = cap(&["1G", "--dry-run", "--", "hgl-ai-no-such-command"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(127));
+    assert!(missing.stdout.is_empty());
+    assert!(err(&missing).contains("command not found"));
+}

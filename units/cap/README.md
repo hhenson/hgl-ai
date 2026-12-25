@@ -9,9 +9,19 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
-    [--readable DIR]... [--sockets DIR] [--terminal] -- CMD...
+    [--readable DIR]... [--sockets DIR] [--terminal]
+    [--dry-run [--json]] -- CMD...
 hgl-ai cap health [--json] [--host-file PATH]
 ```
+
+With `--dry-run`, `hgl-ai cap` validates all flags, limits, command lookup, and
+sandbox profile/path combinations (including `--sockets`, `--terminal`,
+`--writable`, and `--readable`) using the same rules as a real run, resolves the
+effective cap method, limits, non-destructive admission mode, sandbox plan, and
+command argv without acquiring admission locks or spawning any child process,
+and prints a readable summary on stdout (or a JSON object with `--json`),
+exiting `0` on a valid plan and non-zero on invalid flags, a missing command, or
+refused sandbox combinations.
 
 `hgl-ai cap health` checks `[cap]` host settings (`--host-file`, falling back to
 `HGL_AI_HOST_FILE` or the default host file), the enforcement method prerequisites

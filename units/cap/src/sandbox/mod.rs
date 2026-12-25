@@ -35,7 +35,8 @@ pub use linux::{STEP, confine_and_exec};
 mod root;
 use root::Root;
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Profile {
     Seat,
     Implementor,
@@ -52,6 +53,20 @@ pub enum Profile {
 }
 
 impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Seat => "seat",
+            Self::Implementor => "implementor",
+            Self::Reviewer => "reviewer",
+            Self::TestWriter => "test-writer",
+            Self::Debugger => "debugger",
+            Self::Build => "build",
+            Self::Test => "test",
+            Self::Fetch => "fetch",
+            Self::Source => "source",
+        }
+    }
+
     fn role(self) -> Role {
         match self {
             Self::Build | Self::Test => Role::BuilderStep,
@@ -182,9 +197,13 @@ impl LaunchOptions {
     // A step may write a build directory inside its source. A fetch may not
     // write any part of a checkout, the per-run scratch directory included.
     fn check_readable(&self, scratch: &Root) -> io::Result<()> {
+        self.check_readable_with(Some(scratch))
+    }
+
+    fn check_readable_with(&self, scratch: Option<&Root>) -> io::Result<()> {
         let fetch = self.role == Role::Fetch;
         for read in &self.readable {
-            for write in self.writable.iter().chain([scratch]) {
+            for write in self.writable.iter().chain(scratch) {
                 let inside = read.within(write);
                 if fetch && (inside || write.within(read)) {
                     return Err(io::Error::other("fetch writes overlap the checkout"));
@@ -197,7 +216,7 @@ impl LaunchOptions {
             }
         }
         for git in &self.git {
-            for write in self.writable.iter().chain([scratch]) {
+            for write in self.writable.iter().chain(scratch) {
                 if git.boundary.overlaps(write) {
                     return Err(io::Error::other(
                         "a writable directory overlaps the reviewer Git store",
@@ -409,6 +428,83 @@ impl LaunchOptions {
             host_flag,
         })
     }
+}
+
+/// Resolved sandbox plan produced without creating tempdirs or OS sandbox state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SandboxPlan {
+    pub profile: Profile,
+    pub role: &'static str,
+    pub writable: Vec<String>,
+    pub readable: Vec<String>,
+    pub sockets: Option<String>,
+    pub terminal: bool,
+    pub network: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_file: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra_read: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub git_worktrees: Vec<String>,
+}
+
+fn lossy(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().into_owned()
+}
+
+/// Validate sandbox options with the same rules as [`Launch::prepare`] and return the
+/// resolved plan without creating tempdirs or OS sandbox state.
+pub fn plan(
+    profile: Option<Profile>,
+    writable: &[PathBuf],
+    readable: &[PathBuf],
+    sockets: Option<&Path>,
+    terminal: bool,
+    program: &Path,
+    args: &[OsString],
+) -> io::Result<Option<SandboxPlan>> {
+    if profile.is_none()
+        && writable.is_empty()
+        && readable.is_empty()
+        && sockets.is_none()
+        && !terminal
+    {
+        return Ok(None);
+    }
+    let profile = profile.unwrap_or(Profile::Seat);
+    let opts = LaunchOptions::new(profile, writable, program, args)?
+        .readable(readable)?
+        .sockets(sockets)?
+        .terminal(terminal)?;
+    opts.check_readable_with(None)?;
+    let network = if opts.role == Role::Source {
+        "none"
+    } else if cfg!(target_os = "macos") {
+        match opts.role {
+            Role::Seat => "seat",
+            Role::BuilderStep => "local",
+            Role::Fetch => "fetch",
+            Role::Source => "none",
+        }
+    } else {
+        "allowed"
+    };
+    Ok(Some(SandboxPlan {
+        profile,
+        role: opts.role.name(),
+        writable: opts.writable.iter().map(|r| lossy(&r.path)).collect(),
+        readable: opts.readable.iter().map(|r| lossy(&r.path)).collect(),
+        sockets: opts.sockets.as_ref().map(|r| lossy(&r.path)),
+        terminal: opts.terminal,
+        network,
+        host_file: opts.host.as_ref().map(lossy),
+        extra_read: opts.read.iter().skip(1).map(lossy).collect(),
+        git_worktrees: opts
+            .git
+            .iter()
+            .map(|g| lossy(g.boundary.worktree_dir()))
+            .collect(),
+    }))
 }
 
 pub struct Launch {
