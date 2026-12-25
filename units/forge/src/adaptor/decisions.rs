@@ -1289,7 +1289,7 @@ async fn post(
         }
         return Err(Failed::Forge(why));
     } else if let Some((words, of)) = &mut words
-        && issue != of.first
+        && *issue != of.first
     {
         let _ = words.dispatched(of.at, sent_at).await;
     }
