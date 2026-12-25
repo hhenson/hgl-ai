@@ -491,6 +491,26 @@
       },
       "description": "Added (card): a control seat's open topics, each a seat-parts.v1 of kind topic; roles gives the list to a new session after the base."
     },
+    "gathered": {
+      "type": "object",
+      "properties": {
+        "tick": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The tick: the id of its evt.scheduler.tick (`env.id`)."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "When the hub took the tick, by the hub's time."
+        }
+      },
+      "required": [
+        "tick",
+        "at"
+      ],
+      "description": "Added (hgl-ai#2451): the newest tick of the schedule `distil` that the seat's bridge has seen. A control seat's only (reader check). The bridge writes it before it acknowledges the tick, and an older tick never replaces a newer one. A note.distil is due when `at` is later than the time at which the hub took the note, in whole seconds: a note of the same second waits for the next tick. So what is due rests on no bridge's memory. Absent: no tick was seen yet."
+    },
     "ended": {
       "type": "object",
       "properties": {
@@ -541,7 +561,7 @@
             "items": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,63}(\\[[0-9]{1,9}\\])?$",
-              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
+              "description": "A part: a top-level field by its name, or one row by its field and its place in the raw document, from 0, as in `turns[2]`. Open list: `turn`, `bindings`, `voided`, `turns`, `asks`, `topics`, `gathered`, `handoff`, `ended`, `cleared`, `closing`, `events`, `serving`, `renewed`; a reader takes any other as \"other\"."
             }
           }
         }

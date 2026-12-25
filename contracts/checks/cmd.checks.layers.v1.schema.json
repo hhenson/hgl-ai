@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.checks.layers: `hgl-ai checks layers [--root DIR] FILE...`: each file named is a context layer (design/v3/2-architecture.md, \"The file of a layer\") and is checked whole, whether a change touches it or not. A repository that holds a layer names its files in a step of its recipe. New in v3 (hgl-ai#2451). It reads the files named and nothing else, not the hub either; of a path that an item names it asks only whether it is there. There is no base.\n\nRules:\n- `layer-head`: the first line is not the head line, `<!-- hgl-ai:layer LAYER; cap N; keeper ROLE -->`, with LAYER `core`, `project REPO` or `role ROLE` and N a whole number above 0; a layer that two files of the run name; a file that is not there.\n- `layer-form`: any line but the head line, a heading, a list item and a blank line: a paragraph, a table, a code block, an item over several lines, an indented item.\n- `layer-record`: an item with no record at its end, in brackets. A record is a rule id (`WRK-12`, `GEN-5d`), an issue (`hgl-ai#305`) or a path in the same repository that is there. Several are divided by commas.\n- `layer-line`: an item, without its record, that is longer than `line` of note.distil may be.\n- `layer-glossary`: under `## Glossary`, an item that is not `Term: meaning`, or a term that stands there twice, in any case of letters. These items need no record.\n- `layer-cap`: a file of more tokens than the cap that its head line states.\n- `layer-near-cap`, advisory: a file under its cap, but past the share of it from which the back-test is due (design/v3/2-architecture.md, \"Context in layers\").\n\nAn example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "description": "After `hgl-ai checks`, as the kit runs a unit's command: `layers`, its option and at least one file, relative to the repository root (a run that names none is refused, exit 1; reader check: `minItems` is not one of the words). `--root DIR` names the checkout (the repository of the working directory where absent). The kit takes `--json` and `--request FILE` out before it matches a run to an example, so an example names neither.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      }
+    },
+    "request": {
+      "description": "Where the run reads a tree that the request gives in place of a checkout: `tree` is each file, by its path. With a request the option `--root` is refused. This is how an example is a whole fixture.",
+      "type": "object",
+      "properties": {
+        "tree": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The files: path to text."
+        }
+      }
+    },
+    "result": {
+      "description": "What the command printed with `--json`: its findings, none where it passed. A run that could not judge prints `error`.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rule",
+              "file",
+              "message"
+            ],
+            "properties": {
+              "rule": {
+                "description": "The rule that found it.",
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "file": {
+                "description": "The file, relative to the repository root, that it names.",
+                "type": "string",
+                "minLength": 1
+              },
+              "line": {
+                "description": "Its line, where the rule has one.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              },
+              "advisory": {
+                "description": "The rule reports it and it does not fail the run: a run with only advisory findings exits 0.",
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "rules": {
+          "description": "The rules that found something, each once, in order.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          }
+        },
+        "files": {
+          "description": "The files that they name, each once, in order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": "string"
+        },
+        "checked": {
+          "description": "How many layer files it read.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "layers": {
+          "description": "One row for each file that has a head line, in the order in which the run names them, also where the run passes.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "file",
+              "layer",
+              "tokens",
+              "cap"
+            ],
+            "properties": {
+              "file": {
+                "description": "The file, relative to the repository root.",
+                "type": "string",
+                "minLength": 1
+              },
+              "layer": {
+                "description": "The layer that its head line names: `core`, `project REPO` or `role ROLE`.",
+                "type": "string",
+                "pattern": "^(core|project [A-Za-z0-9_-][A-Za-z0-9._-]{0,99}|role [a-z][a-z-]{0,31})$"
+              },
+              "tokens": {
+                "description": "Its size: the bytes of the whole file divided by 4, rounded up. This is the one stated way to count, and no vendor's.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "cap": {
+                "description": "The cap in tokens that its head line states. No contract fixes a cap.",
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "exit": {
+      "description": "0 passed (with no finding, or only advisory ones), 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding that is not advisory), 10 is the kit's and is never this command's.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        3,
+        10
+      ]
+    }
+  }
+}
