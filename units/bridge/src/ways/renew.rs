@@ -18,8 +18,8 @@ const ENTRY: usize = 256;
 
 const TURN: &str = "evt.bridge.turn";
 const DECISION: &str = "evt.coordinator.decision";
-/// What the deputy says to a person.
-const SAID: &str = "evt.roles.question";
+/// What the deputy says to a person: each is staged in its document, and counts as speech.
+const SAID: [&str; 2] = ["evt.roles.question", "evt.roles.proposed"];
 const STATED: &str = "evt.bridge.seat";
 /// What a bridge states of a seat only while no turn of it runs.
 const AT_REST: [&str; 6] = ["idle", "waiting", "limited", "held", "stopped", "off"];
@@ -469,7 +469,8 @@ impl<'a> Draw<'a> {
 
     async fn read_events(&mut self) -> Result<()> {
         if self.feed.is_none() {
-            let kinds = [TURN, DECISION, SAID, STATED].map(str::to_owned);
+            let kinds = [[TURN, DECISION, STATED].as_slice(), &SAID].concat();
+            let kinds: Vec<_> = kinds.into_iter().map(str::to_owned).collect();
             self.feed = Some(feed::read(&*self.bus.hub, &kinds).await?);
             self.line = Line::read(self.bus, &seat::task(self.seat)).await?;
         }
@@ -721,7 +722,7 @@ impl<'a> Draw<'a> {
         let out = events.filter(|m| {
             let own = m.env.from_seat().as_ref() == Some(self.seat)
                 && m.env.sender.strip_prefix("bridge.").is_some_and(is_host);
-            m.env.kind == SAID
+            SAID.contains(&m.env.kind.as_str())
                 && (began..until).contains(&m.place.seq)
                 && own
                 && m.body.get("note").is_none_or(|of| of == note)
@@ -1824,17 +1825,23 @@ mod tests {
         }
     }
 
-    /// An ask or a withdrawal of the deputy names no note, and is speech all the same.
+    /// An ask or a withdrawal of the deputy names no note, and is speech all the same. So is a
+    /// proposal, which names it.
     #[tokio::test(start_paused = true)]
-    async fn a_deputy_that_only_asked_has_spoken() {
-        for spoke in [false, true] {
+    async fn a_deputy_that_only_asked_or_proposed_has_spoken() {
+        let [question, proposed] = SAID;
+        for said in [
+            None,
+            Some((question, json!({"type":"withdraw"}))),
+            Some((proposed, json!({"note":"gone"}))),
+        ] {
+            let spoke = said.is_some();
             let r = R::new();
             let seat = Seat::from_key("control.deputy").unwrap();
             r.state(T1, of_desk(began(T1), &seat, deputy::ROLE)).await;
-            if spoke {
-                let ask = Draft::new(SAID, json!({"type":"withdraw"}));
-                let ask = ask.from_seat("deputy", deputy::ROLE);
-                r.ways.bus.hub.publish(ask).await.unwrap();
+            if let Some((kind, body)) = said {
+                let words = Draft::new(kind, body).from_seat("deputy", deputy::ROLE);
+                r.ways.bus.hub.publish(words).await.unwrap();
             }
             let raw = json!({"seat":seat,"turn":{"id":T1}});
             let draw = Draw::new(&r.ways.bus, &seat, &raw).unwrap();

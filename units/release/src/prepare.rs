@@ -41,9 +41,11 @@ use crate::{
     waits,
 };
 
+mod base;
 mod past;
 mod prove;
 
+pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
@@ -94,6 +96,9 @@ pub struct Preparer {
     records: Records,
     /// Why no run could be started, by repository. A run's own trouble is in its document.
     trouble: Mutex<BTreeMap<String, String>>,
+    /// The repositories whose last tag on GitHub stands for a landing that is not known: why,
+    /// and the operator's way past it.
+    unknown: Mutex<BTreeMap<String, (String, String)>>,
     /// The repositories with a run that waits for the settings to name them, each with what
     /// `health` says of it and the command that ends the run.
     idle: Mutex<BTreeMap<String, (String, String)>>,
@@ -120,6 +125,7 @@ impl Preparer {
             wake: Notify::new(),
             records: Records::default(),
             trouble: Mutex::default(),
+            unknown: Mutex::default(),
             idle: Mutex::default(),
         }
     }
@@ -141,8 +147,22 @@ impl Preparer {
     pub fn checks(&self) -> Vec<Check> {
         let mut checks = vec![self.figures.check(&self.list), self.rules.check()];
         checks.extend(self.github.check());
+        let unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+        checks.extend(unknown.iter().map(|(repo, (why, way))| {
+            Check::warn(
+                format!("{START}{repo}"),
+                format!(
+                    "no run can be started: {why}. COMMIT is the landing that was released. In \
+                     doubt take an earlier one: what counts as released is never reviewed"
+                ),
+                way.clone(),
+            )
+        }));
         let trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
-        checks.extend(trouble.iter().map(|(repo, why)| {
+        let other = trouble
+            .iter()
+            .filter(|(repo, _)| !unknown.contains_key(*repo));
+        checks.extend(other.map(|(repo, why)| {
             Check::warn(
                 format!("{START}{repo}"),
                 format!("no run could be started: {why}. The next tick tries it again"),
@@ -219,8 +239,8 @@ impl Preparer {
                 Ok(run) => abandoned.extend(run.abandoned.iter().map(|a| a.version.clone())),
             }
         }
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let view = cut::view(forge, github, r, None, &abandoned).await?;
+        let forge = self.forge.as_ref();
+        let view = self.view(r, &abandoned).await?;
         if !view.is_new(forge, r).await? {
             let tag = view.last.map_or_else(String::new, |l| l.since.tag);
             return no(format!("nothing is new in {repo} since {tag}"));
@@ -397,8 +417,7 @@ impl Preparer {
             .flat_map(|run| run.abandoned.iter().map(|a| a.version.clone()))
             .collect();
         let _busy = self.busy.lock().await;
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let view = cut::view(forge, github, r, None, &abandoned).await?;
+        let view = self.view(r, &abandoned).await?;
         Ok(view.last.is_none_or(|last| now >= last.at + wait))
     }
 
@@ -488,7 +507,7 @@ impl Preparer {
             self.set_idle(repo, None);
             return Ok(());
         };
-        let unnamed = format!("`serves` of [release.prepare] does not name {repo}");
+        let unnamed = status::unnamed(repo);
         let ends = run::way_past(repo, &doc.value);
         match &doc.run {
             Err(e) => {
@@ -530,6 +549,19 @@ impl Preparer {
             revision: doc.revision,
             run,
         };
+        if held.run.state == State::Preparing
+            && held.run.stop.is_none()
+            && let Err(e) = self.hold(r, &held.run).await
+        {
+            if e.is::<HubError>() {
+                return Err(e);
+            }
+            let steps = ["version", "needs"].into_iter().chain(STEPS);
+            let step = steps.into_iter().find(|step| !held.run.done(step));
+            return self
+                .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
+                .await;
+        }
         let mut again = false;
         loop {
             if held.run.state != State::Preparing || held.run.stop.is_some() {
@@ -728,16 +760,15 @@ impl Preparer {
     /// The version and its cut, where a file holds the version: found on `main`, or asked
     /// for by one issue.
     async fn version(&self, r: &Entry, held: &mut Held, figures: &Figures) -> Result<Went> {
-        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+        let forge = self.forge.as_ref();
         let abandoned: Vec<_> = held
             .run
             .abandoned
             .iter()
             .map(|a| a.version.clone())
             .collect();
-        let since = held.run.since.as_ref().map(|s| s.tag.as_str());
-        let mut view = cut::view(forge, github, r, since, &abandoned).await?;
-        if since.is_none() {
+        let mut view = self.view_of(r, &held.run).await?;
+        if held.run.since.is_none() {
             // Its first release, also where a tag has come since the run started.
             view.last = None;
         }

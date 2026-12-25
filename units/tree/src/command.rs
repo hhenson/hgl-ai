@@ -1,6 +1,7 @@
 //! The local v2 tree commands, plus admission and release.
 use crate::{
     place::{Place, User},
+    release::Ask,
     *,
 };
 use hgl_ai_kit::{
@@ -35,7 +36,8 @@ impl Command for Tree {
         let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
         let usage = || {
             Usage(
-                "usage: tree make|copy|list|free|remove|reopen|set-branch [arguments] --json"
+                "usage: tree make|copy|list|free|remove|reopen|set-branch [arguments] --json, or \
+                 tree override release KEY --at ID --reason TEXT --json"
                     .into(),
             )
         };
@@ -51,6 +53,7 @@ impl Command for Tree {
             ),
             "set-branch" => args.len() == 2,
             "reopen" => matches!(args, [_, "--reason", _]),
+            "override" => Ask::read(args).is_some(),
             _ => false,
         };
         if !valid {
@@ -78,6 +81,7 @@ impl Command for Tree {
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
             ("reopen", [key, _, reason]) => trees.reopen(key, reason),
+            ("override", args) => trees.release(&Ask::read(args).ok_or_else(usage)?),
             ("remove", [key] | [key, "--salvage"]) => trees.remove_place(key, args.len() == 2),
             ("remove", [seat, repo, issue, ..]) => {
                 trees.legacy_remove(seat, repo, issue, args.len() == 4)
@@ -159,7 +163,7 @@ impl Trees {
         Ok(out)
     }
 
-    fn free(&self, request: &Value) -> Result<Value> {
+    pub(crate) fn free(&self, request: &Value) -> Result<Value> {
         let key = request["key"]
             .as_str()
             .ok_or_else(|| TreeError::Invalid("missing key".into()))?;

@@ -197,7 +197,7 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
         for part in [
             "<<<<<<< ",
             "\ntask\n||||||| ",
-            "\nbase\n=======\nmain\n>>>>>>> ",
+            &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
         ] {
             assert!(seen.contains(part), "{part}: {seen}");
         }
@@ -288,6 +288,49 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
     }
 }
 
+/// hgl-ai#5056: the role labels Git's separator, and not the heading in main's own text.
+#[test]
+fn a_conflict_settled_down_to_its_separator_is_refused_and_a_heading_is_not() {
+    let text = "task\nbase\nTitle\n=======\nmain\n";
+    for (attributes, name) in [
+        ("", "both"),
+        ("", "moved"),
+        ("both -diff\nmoved -diff\n", "both"),
+        ("both -diff\nmoved -diff\n", "moved"),
+        ("both conflict-marker-size=10\n", "moved"),
+    ] {
+        let f = Fixture::new();
+        f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+        f.commit_files(&[("both", "task\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let main = f.land(&[("both", "Title\n=======\nmain\n")]);
+        let before = f.head();
+        f.model(&format!(
+            "sed '/^[<|>]/d' both >new; rm both; mv new {name}; {READY}"
+        ));
+        let mut j = findings();
+        let r = f.turn(&j);
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        let line = |n: u32| refusal.contains(&format!("{name}:{n}"));
+        assert!(refusal.contains("unresolved conflict: "), "{refusal}");
+        assert!(line(3) && !line(5), "{refusal}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before, 0));
+
+        f.model(&format!(
+            "sed '/^==* /d' {name} >new; mv new {name}; printf 'Heading\\n=======\\n' >notes"
+        ));
+        j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+        j["turn_id"] = LATER.into();
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.at(&["show", &format!("HEAD:{name}")]), text);
+        assert_eq!(f.at(&["show", "HEAD:notes"]), "Heading\n=======\n");
+    }
+}
+
 /// hgl-ai#4997: a quote and a redirection are no markers of a size that the merge used.
 #[test]
 fn text_like_a_marker_goes_with_the_merge() {
@@ -371,6 +414,44 @@ fn a_moved_conflict_of_a_file_that_both_sides_renamed_is_refused() {
     );
     assert!(find(&r, "req.builder.run").is_none(), "{r}");
     assert_eq!((f.head(), f.merges()), (before, 0));
+}
+
+/// hgl-ai#5056: each new path has one stage in the index, and the markers name the sides.
+#[test]
+fn a_heading_in_a_file_that_both_sides_renamed_gets_no_label() {
+    // Long enough that Git finds the renames.
+    let shared = |from: u32| -> String {
+        let lines = from..from + 20;
+        lines
+            .map(|n| format!("a line that both have, {n}\n"))
+            .collect()
+    };
+    // A quoted marker can name a path that Git refuses, or one that is not there.
+    for quote in [
+        "",
+        "|||||||| empty tree:../example\n|||||||| empty tree:b\n",
+    ] {
+        let f = Fixture::new();
+        let text = |side: &str| format!("{quote}{}{side}\n{}", shared(0), shared(20));
+        let heading = "Title\n========\nmain";
+        f.shared(&[("both.txt", &text("base"))]);
+        f.at(&["mv", "both.txt", "left.txt"]);
+        f.commit_files(&[("left.txt", &text("task"))]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        f.land(&[("more", "more\n")]);
+        let other = f.root.join("other");
+        f.git.run(&other, ["mv", "both.txt", "right.txt"]).unwrap();
+        let main = f.land(&[("right.txt", &text(heading))]);
+        f.model("cp left.txt right.txt ../../..; echo settled >left.txt; rm right.txt");
+        let r = f.turn(&findings());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        for name in ["left.txt", "right.txt"] {
+            let seen = fs::read_to_string(f.root.join(name)).unwrap();
+            let part = format!("\nbase\n======== {main}\n{heading}\n>>>>>>>> {main}:right.txt\n");
+            assert!(seen.contains(&part), "{name}: {seen}");
+        }
+    }
 }
 
 #[test]

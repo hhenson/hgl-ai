@@ -59,6 +59,7 @@ fn command_examples() {
         "set-branch.v1",
         "free.v1",
         "reopen.v1",
+        "override.v1",
     ] {
         assert!(
             report
