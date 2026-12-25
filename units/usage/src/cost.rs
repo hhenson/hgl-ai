@@ -1885,22 +1885,91 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
         // with a fresh snapshot rather than overwriting newer state.
         let held = hub.doc_get(&out_key).await?;
         let (_, pr_state) = load::<PrState>(hub, &pr_key).await?;
-        if pr_state.repo.is_empty() {
-            return Ok(Ok(()));
-        }
-        let active = pr_state.active_tasks();
-        let mut task_states = Vec::with_capacity(active.len());
-        for &issue in active.keys() {
-            let tkey = task_state_name(repo, issue)?;
-            let (_, tstate) = load::<TaskCostState>(hub, &tkey).await?;
-            task_states.push(tstate);
-        }
-        let body = match render_pr(&pr_state, &task_states) {
-            Ok(Some(body)) => body,
-            Ok(None) => return Ok(Ok(())),
-            Err(why) => return Ok(Err(why)),
+        let body = if pr_state.repo.is_empty() {
+            None
+        } else {
+            let active = pr_state.active_tasks();
+            let mut task_states = Vec::with_capacity(active.len());
+            for &issue in active.keys() {
+                let tkey = task_state_name(repo, issue)?;
+                let (_, tstate) = load::<TaskCostState>(hub, &tkey).await?;
+                task_states.push(tstate);
+            }
+            match render_pr(&pr_state, &task_states) {
+                Ok(body) => body,
+                Err(why) => return Ok(Err(why)),
+            }
         };
-        if put(hub, &out_key, held.as_ref(), body).await? {
+        match body {
+            Some(body) => {
+                if put(hub, &out_key, held.as_ref(), body).await? {
+                    return Ok(Ok(()));
+                }
+            }
+            None => match held {
+                None => return Ok(Ok(())),
+                Some(doc) => match hub.doc_delete(&out_key, doc.revision).await {
+                    Ok(()) => return Ok(Ok(())),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+            },
+        }
+    }
+}
+
+async fn reconcile_task_turn_run_links(
+    hub: &dyn Hub,
+    task: &Task,
+    turn: &str,
+) -> Result<Result<(), String>> {
+    let tkey = task_state_name(&task.repo, task.issue)?;
+    let repo = &task.repo;
+    'reconcile: loop {
+        let (task_doc, state) = load::<TaskCostState>(hub, &tkey).await?;
+        let task_rev = task_doc.as_ref().map(|d| d.revision);
+        let mut retained_links = Vec::new();
+        let mut displaced_links = Vec::new();
+        if let Some(entry) = state.turns.get(turn) {
+            let retained = entry.retained();
+            for (eid, info) in &entry.runs {
+                let Some(run_pr) = info.pr else {
+                    continue;
+                };
+                if retained.contains_key(eid) {
+                    retained_links.push((eid.clone(), run_pr, info.place));
+                } else {
+                    displaced_links.push((eid.clone(), run_pr));
+                }
+            }
+        }
+        let mut all_prs = state.active_prs();
+        for (_, run_pr) in &displaced_links {
+            all_prs.insert(*run_pr);
+        }
+        for (eid, run_pr) in &displaced_links {
+            if hub.doc_get(&tkey).await?.map(|d| d.revision) != task_rev {
+                continue 'reconcile;
+            }
+            let more = reconcile_displaced_run_pr_link(hub, repo, eid, *run_pr).await?;
+            all_prs.extend(more);
+        }
+        for (eid, run_pr, at) in &retained_links {
+            if hub.doc_get(&tkey).await?.map(|d| d.revision) != task_rev {
+                continue 'reconcile;
+            }
+            let more = reconcile_run_pr_link(hub, repo, task.issue, eid, *run_pr, *at).await?;
+            all_prs.extend(more);
+        }
+        if hub.doc_get(&tkey).await?.map(|d| d.revision) != task_rev {
+            continue 'reconcile;
+        }
+        for pr in all_prs {
+            if let Err(why) = publish_pr(hub, repo, pr).await? {
+                return Ok(Err(why));
+            }
+        }
+        if hub.doc_get(&tkey).await?.map(|d| d.revision) == task_rev {
             return Ok(Ok(()));
         }
     }
@@ -2185,58 +2254,38 @@ pub async fn count(hub: &dyn Hub, change: &Change) -> Result<Result<(), String>>
             folded,
         } => {
             let tkey = task_state_name(&task.repo, task.issue)?;
-            let (mut all_prs, accepted, retained_links, displaced_links) = loop {
+            let accepted = loop {
                 let (doc, mut state) = load::<TaskCostState>(hub, &tkey).await?;
                 state.repo = task.repo.clone();
                 state.issue = task.issue;
                 let entry = state.turns.entry(turn.clone()).or_default();
                 let accepted = entry.record_run(&folded.id, run);
                 let retained = entry.retained();
-                let mut retained_links = Vec::new();
-                let mut displaced_links = Vec::new();
+                let mut displaced_prs = Vec::new();
                 for (eid, info) in &entry.runs {
                     let Some(run_pr) = info.pr else {
                         continue;
                     };
                     if retained.contains_key(eid) {
                         state.run_explicit_prs.insert(eid.clone(), run_pr);
-                        retained_links.push((eid.clone(), run_pr, info.place));
                     } else {
                         state.run_explicit_prs.remove(eid);
-                        displaced_links.push((eid.clone(), run_pr));
+                        displaced_prs.push(run_pr);
                     }
                 }
-                for (_, run_pr) in &displaced_links {
-                    if !state.has_active_pr(*run_pr) {
-                        state.pr_heads.remove(run_pr);
+                for run_pr in displaced_prs {
+                    if !state.has_active_pr(run_pr) {
+                        state.pr_heads.remove(&run_pr);
                     }
-                }
-                let mut prs = state.active_prs();
-                for (_, run_pr) in &displaced_links {
-                    prs.insert(*run_pr);
                 }
                 if put(hub, &tkey, doc.as_ref(), json!(state)).await? {
-                    break (prs, accepted, retained_links, displaced_links);
+                    break accepted;
                 }
             };
             if !accepted {
                 return Ok(Err("the tokens are too many to count".into()));
             }
-            let repo = &task.repo;
-            for (eid, run_pr) in displaced_links {
-                let more = reconcile_displaced_run_pr_link(hub, repo, &eid, run_pr).await?;
-                all_prs.extend(more);
-            }
-            for (eid, run_pr, at) in retained_links {
-                let more = reconcile_run_pr_link(hub, repo, task.issue, &eid, run_pr, at).await?;
-                all_prs.extend(more);
-            }
-            for pr in all_prs {
-                if let Err(why) = publish_pr(hub, &task.repo, pr).await? {
-                    return Ok(Err(why));
-                }
-            }
-            Ok(Ok(()))
+            reconcile_task_turn_run_links(hub, task, turn).await
         }
         What::ControlRun {
             seat,

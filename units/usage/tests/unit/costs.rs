@@ -1341,6 +1341,102 @@ async fn three_run_overflow_reconciles_retained_and_displaced_pr_links() {
             expected_case2 = Some((p40, p41));
         }
     }
+
+    // Case 3: omit open-41 so r2 is the only evidence for PR 41; when r1 displaces r2,
+    // the transient public doc.usage.cost.demo.41 is deleted across all 6 permutations.
+    let mut expected_case3: Option<Value> = None;
+    for order in orders {
+        let b = bench();
+        let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+        let d = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+        b.give("forge", at, d).await;
+
+        let body = worker_turn(t_id, "implementor", "impl", 12, None);
+        let d = event("evt.bridge.turn", 2, "ovf3-turn", task12(), body);
+        b.give("bridge.host-a", at, d).await;
+
+        let runs = [
+            ("ovf3-r1", task12(), json!(u64::MAX), json!(0)),
+            ("ovf3-r2", task12_pr41(), json!(1), json!(u64::MAX)),
+            ("ovf3-r3", task12(), json!(0), json!(1)),
+        ];
+        let mut msgs = Vec::new();
+        for (id, ab, inp, out) in runs {
+            let body = worker_run(t_id, "impl", 12, inp, out);
+            let d = event("evt.roles.run", 2, id, ab, body);
+            msgs.push(b.publish("bridge.host-a", at, d).await);
+        }
+        for (step, idx) in order.into_iter().enumerate() {
+            let _ = b.svc.handle(&b.ctx, &msgs[idx]).await;
+            if step == 0 && idx == 1 {
+                assert!(b.cost("demo", 41).await.is_some());
+            }
+        }
+        let p40 = b.cost("demo", 40).await.unwrap();
+        assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX, "{order:?}");
+        assert_eq!(p40["turns"][0]["output_tokens"], 1, "{order:?}");
+        assert_eq!(p40["folded"]["id"], "ovf3-r3", "{order:?}");
+        assert!(b.cost("demo", 41).await.is_none(), "{order:?}");
+        if let Some(first) = &expected_case3 {
+            assert_eq!(&p40, first, "{order:?}");
+        } else {
+            expected_case3 = Some(p40);
+        }
+    }
+}
+
+/// Pausing an overflowing run after its task write while an earlier run displaces it
+/// forces reconciliation against the latest task revision so PR 41 does not retain a
+/// stale run-explicit link.
+#[tokio::test]
+async fn concurrent_displaced_run_reconciles_against_latest_task_revision() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let task12 = || about("demo", Some(12), None, None);
+    let task12_pr41 = || about("demo", Some(12), Some(41), None);
+
+    let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+    let d = event("evt.forge.pr", 1, "open-40", a40, opened.clone());
+    b.give("forge", at, d).await;
+    let a41 = about("demo", None, Some(41), Some(HEAD_2));
+    let d = event("evt.forge.pr", 1, "open-41", a41, opened);
+    b.give("forge", at, d).await;
+
+    let body = worker_turn(t_id, "implementor", "impl", 12, None);
+    let d = event("evt.bridge.turn", 2, "ovf3-turn", task12(), body);
+    b.give("bridge.host-a", at, d).await;
+
+    let b1 = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(0));
+    let d1 = event("evt.roles.run", 2, "ovf3-r1", task12(), b1);
+    let m1 = b.publish("bridge.host-a", at, d1).await;
+    let b2 = worker_run(t_id, "impl", 12, json!(1), json!(u64::MAX));
+    let d2 = event("evt.roles.run", 2, "ovf3-r2", task12_pr41(), b2);
+    let m2 = b.publish("bridge.host-a", at, d2).await;
+
+    // Pause r2 inside `reconcile_run_pr_link` right after its task write, before PR 41 is updated.
+    let gate = b.bus.gate("get:doc.usage.cost-pr.demo.41");
+    let ctx1 = b.ctx.clone();
+    let slow = tokio::spawn(async move {
+        let svc1 = UsageService::default();
+        svc1.handle(&ctx1, &m2).await
+    });
+    gate.reached().await;
+
+    // r1 arrives, displaces r2, and completes.
+    let svc2 = UsageService::default();
+    assert!(matches!(svc2.handle(&b.ctx, &m1).await, Handled::Refused(_)));
+
+    // Resuming r2 must recheck the task revision and leave PR 41 without task 12.
+    gate.open();
+    assert_eq!(slow.await.unwrap(), Handled::Done);
+    let p40 = b.cost("demo", 40).await.unwrap();
+    let p41 = b.cost("demo", 41).await.unwrap();
+    assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX);
+    assert_eq!(p40["turns"][0]["output_tokens"], 0);
+    assert!(p41.get("task").is_none());
+    assert!(p41["turns"].as_array().unwrap().is_empty());
 }
 
 /// A stale inferred revocation from a paused writer must not remove a concurrently added
