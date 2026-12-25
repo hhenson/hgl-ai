@@ -814,6 +814,7 @@ impl SeatRt {
             ready: None,
             again: false,
             rules: state.revision,
+            ways: &state.rules["ways"],
         };
         let Some(mut job) = order.job(bus).await? else {
             tracing::warn!("{name} waits for the inputs of its turn");
@@ -932,6 +933,7 @@ impl SeatRt {
                 ready: None,
                 again: true,
                 rules: state.revision,
+                ways: &state.rules["ways"],
             };
             let Some(mut job) = order.job(bus).await? else {
                 continue;

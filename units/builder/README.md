@@ -67,14 +67,32 @@ the key and never its value.
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 | `fault_known` | `7d` | 1 h to 90 days | how long a fault of main is known after the last build that met it; one that comes back later is told again |
+| `standby_return` | `2s` | 1 s to 5 min | after how long the hub gives a request again that a standby gave back |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
 `taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
 `serve` holds `builder.lock` in its `root` until its last build has ended. Another
-`serve` with that `root` ends at once with `already serving` and changes nothing. The
-builds that a handover left queued start under the next `serve` after that (#3229).
+`serve` with that `root` is a standby (#4090): it sends its `up` and answers `health`,
+whose `standby` check says so, and touches nothing of the lane. It gives any other
+request back, for the other builder or for itself later, and takes no event. Once the
+other has ended, however it ended, the standby takes the lock and starts as any `serve`
+does: it ends the commands that were left, and then runs the builds that are still
+queued (#3229). A signal ends a standby at once. A standby reads its waits again as any
+builder does, with the last good ones for a bad table, but shows none on the hub.
+
+The first SIGTERM or SIGINT does what `handover` does, but writes no control record: no
+queued build starts, those that run finish, and then `serve` ends with exit 0. A
+second signal ends the builds that run as not run (`ended`), also after a handover.
+Queued builds stay queued through both. A signal during a start waits for that start. A
+start that fails keeps the lock until the builds that it began have ended.
+The service manager must signal the builder alone and give it that time: with systemd
+`KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
+ends its step, and kills what is left after 90 seconds.
+
+From the signal until its last build ends the host starts no other build. So **the
+builder must not roll by itself** until the new one can build meanwhile (#4955).
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -390,9 +408,7 @@ While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits, its remote executor or
 `refuses` change. Before it stops taking requests it withdraws the sign, so its peers take it
 as away at once. SIGTERM and SIGINT are such a stop: the builder ends after its
-running builds. One that comes during the start is taken once that is done. The service
-manager must allow for both (`KillMode=mixed` and a long `TimeoutStopSec`, as the services
-of `install pair` have), or it ends their steps.
+running builds, or at once as a standby ([Running](#running)).
 The sign says how long it holds (`waits.alive_for`) and whether the
 builder can run a build now (`runs`). Its age is by the hub's times alone: a
 reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
@@ -869,3 +885,6 @@ Linux only, as `usage` has no macOS build. It needs
 that `tests.toml` does not name. The same target builds the kit and the
 contracts of this tree by their plans and runs each suite from its pack, with
 the checkout gone.
+`serve` starts the built program on a `nats-server` from `PATH`, two of it for a roll,
+and stops it by real signals (#4090). It runs on Linux only: its cap double says that
+it used a scope, which macOS does not have.

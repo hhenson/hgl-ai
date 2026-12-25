@@ -416,6 +416,38 @@ fn a_moved_conflict_of_a_file_that_both_sides_renamed_is_refused() {
     assert_eq!((f.head(), f.merges()), (before, 0));
 }
 
+/// hgl-ai#5056: each new path has one stage in the index, and the markers name the sides.
+#[test]
+fn a_heading_in_a_file_that_both_sides_renamed_gets_no_label() {
+    let f = Fixture::new();
+    // Long enough that Git finds the renames.
+    let shared = |from: u32| -> String {
+        let lines = from..from + 20;
+        lines
+            .map(|n| format!("a line that both have, {n}\n"))
+            .collect()
+    };
+    let text = |side: &str| format!("{}{side}\n{}", shared(0), shared(20));
+    let heading = "Title\n========\nmain";
+    f.shared(&[("both.txt", &text("base"))]);
+    f.at(&["mv", "both.txt", "left.txt"]);
+    f.commit_files(&[("left.txt", &text("task"))]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    f.land(&[("more", "more\n")]);
+    let other = f.root.join("other");
+    f.git.run(&other, ["mv", "both.txt", "right.txt"]).unwrap();
+    let main = f.land(&[("right.txt", &text(heading))]);
+    f.model("cp left.txt right.txt ../../..; echo settled >left.txt; rm right.txt");
+    let r = f.turn(&findings());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    for name in ["left.txt", "right.txt"] {
+        let seen = fs::read_to_string(f.root.join(name)).unwrap();
+        let part = format!("\nbase\n======== {main}\n{heading}\n>>>>>>>> {main}:right.txt\n");
+        assert!(seen.contains(&part), "{name}: {seen}");
+    }
+}
+
 #[test]
 fn a_failed_run_leaves_no_half_merge() {
     let f = Fixture::new();

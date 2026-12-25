@@ -46,9 +46,9 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 pub(crate) const MAX_NAMED: usize = 10;
 /// The longest label of one named file or line, in bytes.
 const MAX_LABEL: usize = 200;
-/// The largest file whose separators are labeled, in bytes: it is held in memory. The files
-/// that a commit takes are far smaller.
-const MAX_LABELED: u64 = 64 * 1024 * 1024;
+/// The largest file whose separators are labeled, in bytes: it is held in memory. A merge
+/// with a conflict in a larger one is not kept. The files that a commit takes are far smaller.
+const MAX_LABELED: u64 = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// Git settings for every write: no repository hook or file monitor runs in the bridge.
 const SAFE: [&str; 6] = [
     "-c",
@@ -1973,36 +1973,62 @@ impl Trees {
         self.git.run_bytes_env(src, blob, &[]).map(Some)
     }
 
-    /// The texts of the common base and of main that the merge of `path` was made from,
-    /// where they are known.
-    fn merged_sides(&self, src: &Path, path: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    /// The object of each stage that the index has of the unmerged `path`: 1 the common base,
+    /// 2 this branch, 3 main.
+    fn stages(&self, src: &Path, path: &[u8]) -> Result<BTreeMap<String, String>> {
         let mut list = os_args(&["--literal-pathspecs", "ls-files", "-u", "-z", "--"]);
         list.push(os_path(path).into_os_string());
         let listed = self.git.run_bytes_env(src, list, &[])?;
-        // `<mode> <object> <stage>\t<path>`: 1 the common base, 2 this branch, 3 main.
         let mut stages = BTreeMap::new();
+        // `<mode> <object> <stage>\t<path>`. A directory's name lists what is in it.
         for entry in crate::nul_paths(&listed) {
-            let entry = String::from_utf8_lossy(entry);
-            let mut meta = entry.split([' ', '\t']).skip(1);
-            if let (Some(object), Some(stage)) = (meta.next(), meta.next()) {
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let mut meta = meta.split(' ').skip(1);
+            if let (Some(object), Some(stage)) = (meta.next(), meta.next())
+                && entry[tab + 1..] == *path
+            {
                 stages.insert(stage.to_string(), object.to_string());
             }
         }
-        // A file that both sides renamed has one stage alone, which is no side's text.
-        let (Some(_), Some(theirs)) = (stages.get("2"), stages.get("3")) else {
+        Ok(stages)
+    }
+
+    /// The objects of the common base and of main that the conflicts of `file` were made
+    /// from, where they are known. The base has none where both sides added the file.
+    fn merged_sides(
+        &self,
+        src: &Path,
+        base: &str,
+        file: &Written,
+        (common, theirs): (Option<&[u8]>, Option<&[u8]>),
+    ) -> Result<Option<(Option<String>, String)>> {
+        let mut stages = self.stages(src, &file.path)?;
+        if let (Some(_), Some(theirs)) = (stages.get("2"), stages.get("3")) {
+            let theirs = theirs.clone();
+            return Ok(Some((stages.remove("1"), theirs)));
+        }
+        // Both sides renamed the file: each new path has one stage, with the merged text. The
+        // markers name the paths of the sides, and the old one keeps the base's stage.
+        let (Some(common), Some(theirs)) = (common, theirs) else {
             return Ok(None);
         };
-        let common = match stages.get("1") {
-            Some(common) => self.small_blob(src, common)?,
-            // Both sides added it.
-            None => Some(vec![]),
-        };
-        Ok(common.zip(self.small_blob(src, theirs)?))
+        let mut name = std::ffi::OsString::from(format!("{base}:"));
+        name.push(os_path(theirs));
+        let mut find = os_args(&["rev-parse", "--verify", "--quiet"]);
+        find.push(name);
+        let theirs = self.git.output(src, find)?;
+        let common = self.stages(src, common)?.remove("1");
+        Ok(common
+            .filter(|_| theirs.ok)
+            .map(|common| (Some(common), theirs.stdout.trim().to_string())))
     }
 
     /// Write `base` behind the separator of each conflict in `files`, in the checkout: a
     /// `===` line alone is not told from a heading's (hgl-ai#5056). The index keeps its
-    /// unmerged entries. Whether a file was changed.
+    /// unmerged entries. Nothing is changed where a file is too large.
     fn label_separators(
         &self,
         src: &Path,
@@ -2010,17 +2036,32 @@ impl Trees {
         base: &str,
         tree: &str,
         files: &[Written],
-    ) -> Result<bool> {
+    ) -> Result<Labeled> {
         if files.is_empty() {
-            return Ok(false);
+            return Ok(Labeled::None);
         }
         let labels = self.labels(src, "HEAD", &[base.to_string()], None)?;
         let mut changed = vec![];
         for file in files {
+            let too_large = || Ok(Labeled::TooLarge(whole(&file.path)));
             let Some(text) = self.small_blob(src, &file.object)? else {
-                continue;
+                return too_large();
             };
-            let sides = self.merged_sides(src, &file.path)?;
+            let paths = labels.paths(&text, &file.sizes);
+            let sides = match self.merged_sides(src, base, file, paths)? {
+                None => None,
+                Some((common, theirs)) => {
+                    let common = match common {
+                        Some(common) => self.small_blob(src, &common)?,
+                        None => Some(vec![]),
+                    };
+                    let (Some(common), Some(theirs)) = (common, self.small_blob(src, &theirs)?)
+                    else {
+                        return too_large();
+                    };
+                    Some((common, theirs))
+                }
+            };
             let sides = sides.as_ref().map(|(c, t)| (c.as_slice(), t.as_slice()));
             let Some(text) = labels.separated(&text, &file.sizes, base, sides) else {
                 continue;
@@ -2035,7 +2076,7 @@ impl Trees {
             changed.push((file, object?.trim().to_string()));
         }
         if changed.is_empty() {
-            return Ok(false);
+            return Ok(Labeled::None);
         }
         // Git writes the files, with the filters and the encoding of the work tree.
         let index = private_index(git_dir, "labels");
@@ -2066,7 +2107,7 @@ impl Trees {
             restore.extend(files.iter().map(|(f, _)| os_path(&f.path).into_os_string()));
             self.git.run(src, restore)?;
         }
-        Ok(true)
+        Ok(Labeled::Some)
     }
 
     /// Each conflict marker in the staged files at `paths` that neither side of the merge
@@ -2479,22 +2520,31 @@ impl Trees {
                 // The round end would commit them.
                 Merged::No(format!("it no longer ignores local files: {shown}"))
             } else {
-                rec.behind = self.still_behind(src, &rec.behind)?;
-                rec.behind.extend(self.left_behind(src)?);
-                let mut tree = self.work_tree(src, &git_dir, &rec.behind)?;
+                let mut behind = self.still_behind(src, &rec.behind)?;
+                behind.extend(self.left_behind(src)?);
+                let mut tree = self.work_tree(src, &git_dir, &behind)?;
                 let files = self.written_files(src, base, &tree)?;
-                if self.label_separators(src, &git_dir, base, &tree, &files)? {
-                    tree = self.work_tree(src, &git_dir, &rec.behind)?;
+                let labeled = self.label_separators(src, &git_dir, base, &tree, &files)?;
+                if let Labeled::TooLarge(path) = labeled {
+                    let most = MAX_LABELED >> 20;
+                    Merged::No(format!(
+                        "the conflict in {path} is in a file over {most} MiB, too large to mark"
+                    ))
+                } else {
+                    if matches!(labeled, Labeled::Some) {
+                        tree = self.work_tree(src, &git_dir, &behind)?;
+                    }
+                    let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
+                    rec.behind = behind;
+                    let merging = rec.merging.as_mut().expect("set above");
+                    merging.tree = Some(tree);
+                    merging.sizes = Some(sizes);
+                    if !conflicts.is_empty() {
+                        merging.ignored = ignored;
+                    }
+                    write_work(dir, rec)?;
+                    return Ok(Merged::Yes);
                 }
-                let sizes = files.into_iter().flat_map(|f| f.sizes).collect();
-                let merging = rec.merging.as_mut().expect("set above");
-                merging.tree = Some(tree);
-                merging.sizes = Some(sizes);
-                if !conflicts.is_empty() {
-                    merging.ignored = ignored;
-                }
-                write_work(dir, rec)?;
-                return Ok(Merged::Yes);
             }
         };
         self.undo_merge(dir, rec)?;
@@ -3240,6 +3290,15 @@ struct Written {
     sizes: std::collections::BTreeSet<usize>,
 }
 
+/// What came of labeling the separators of a merge.
+enum Labeled {
+    /// There was none.
+    None,
+    Some,
+    /// This file, or a side of it, is over [`MAX_LABELED`].
+    TooLarge(String),
+}
+
 /// The lines of a text, each without its end.
 type Lines<'a> = Vec<&'a [u8]>;
 
@@ -3311,6 +3370,37 @@ impl Labels {
         Ok(sizes)
     }
 
+    /// The sign and the size of a marker line that Git wrote.
+    fn sign(&self, line: &[u8], sizes: &std::collections::BTreeSet<usize>) -> Option<(u8, usize)> {
+        let sign = line.first().copied().filter(|c| b"<>|".contains(c))?;
+        let size = self.labeled(&String::from_utf8_lossy(line))?;
+        sizes.contains(&size).then_some((sign, size))
+    }
+
+    /// The paths that the markers in `text` name for the common base and for main. Git writes
+    /// them where the sides have the file at different paths.
+    fn paths<'a>(
+        &self,
+        text: &'a [u8],
+        sizes: &std::collections::BTreeSet<usize>,
+    ) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
+        let (mut common, mut theirs) = (None, None);
+        for line in lines_of(text) {
+            let named = match self.sign(line, sizes) {
+                Some((b'|', _)) => &mut common,
+                Some((b'>', _)) => &mut theirs,
+                _ => continue,
+            };
+            if named.is_none() {
+                *named = line
+                    .iter()
+                    .position(|b| *b == b':')
+                    .map(|at| &line[at + 1..]);
+            }
+        }
+        (common, theirs)
+    }
+
     /// `text` with `head` behind the separator of each conflict; none where it has none.
     /// `sides` are the texts of the common base and of main, where they are known.
     fn separated(
@@ -3323,27 +3413,25 @@ impl Labels {
         let lines = lines_of(text);
         let sides = sides.map(|(common, theirs)| (lines_of(common), lines_of(theirs)));
         let mut separators = std::collections::BTreeSet::new();
-        // The open conflict: its size, the line after its last marker, and whether that one
-        // began the common base's part. From there on, another such line is a side's text.
-        let mut open: Option<(usize, usize, bool)> = None;
+        // The open conflicts by their sizes, as a merge of a merged text has one in another:
+        // the line after the last marker, and whether that one began the common base's part.
+        // From there on, another such line is a side's text.
+        let mut open = BTreeMap::<usize, (usize, bool)>::new();
         for (i, line) in lines.iter().enumerate() {
-            let sign = line.first().copied().unwrap_or_default();
-            if !b"<>|".contains(&sign) {
-                continue;
-            }
-            let Some(size) = self.labeled(&String::from_utf8_lossy(line)) else {
+            let Some((sign, size)) = self.sign(line, sizes) else {
                 continue;
             };
-            if !sizes.contains(&size) {
-                continue;
-            }
-            match (sign, open) {
-                (b'<', None | Some((_, _, false))) => open = Some((size, i + 1, false)),
-                (b'|', Some((n, _, false))) if n == size => open = Some((size, i + 1, true)),
-                (b'>', Some((n, from, _))) if n == size => {
+            match (sign, open.get(&size).copied()) {
+                (b'<', None | Some((_, false))) => {
+                    open.insert(size, (i + 1, false));
+                }
+                (b'|', Some((_, false))) => {
+                    open.insert(size, (i + 1, true));
+                }
+                (b'>', Some((from, _))) => {
                     let found = separators_of(&lines[from..i], size, sides.as_ref());
                     separators.extend(found.into_iter().map(|at| from + at));
-                    open = None;
+                    open.remove(&size);
                 }
                 _ => {}
             }
@@ -3396,6 +3484,37 @@ impl Labels {
     }
 }
 
+/// How many of the first lines of `part` are somewhere in `text`, one after the other. Each
+/// text is passed once (Knuth, Morris and Pratt).
+fn longest_start(part: &[&[u8]], text: &[&[u8]]) -> usize {
+    // For each start of `part`: the longest shorter one that it ends with.
+    let mut shorter = vec![0; part.len()];
+    let mut n = 0;
+    for i in 1..part.len() {
+        while n > 0 && part[i] != part[n] {
+            n = shorter[n - 1];
+        }
+        if part[i] == part[n] {
+            n += 1;
+        }
+        shorter[i] = n;
+    }
+    let (mut n, mut longest) = (0, 0);
+    for line in text {
+        if longest == part.len() {
+            break;
+        }
+        while n > 0 && *line != part[n] {
+            n = shorter[n - 1];
+        }
+        if *line == part[n] {
+            n += 1;
+        }
+        longest = longest.max(n);
+    }
+    longest
+}
+
 /// Where the separator is in `lines`, a conflict from the common base's part to the end of
 /// main's. A side's text can have the same line: Git's is the one with lines of the base
 /// before it and lines of main after it. Where that does not tell, each such line counts: a
@@ -3405,21 +3524,22 @@ fn separators_of(
     size: usize,
     sides: Option<&(Lines<'_>, Lines<'_>)>,
 ) -> Vec<usize> {
-    /// More are not compared: that would take too long.
-    const COMPARED: usize = 100;
     let all: Vec<usize> = (0..lines.len())
         .filter(|i| lines[*i].len() == size && lines[*i].iter().all(|b| *b == b'='))
         .collect();
-    let Some((common, theirs)) = sides.filter(|_| (2..=COMPARED).contains(&all.len())) else {
+    let Some((common, theirs)) = sides.filter(|_| all.len() > 1) else {
         return all;
     };
-    let has = |side: &[&[u8]], part: &[&[u8]]| {
-        part.is_empty() || side.windows(part.len()).any(|lines| lines == part)
-    };
+    // What the base has of the start, it has of each shorter start too; so has main of the end.
+    let before = longest_start(lines, common);
+    let (mut end, mut theirs) = (lines.to_vec(), theirs.clone());
+    end.reverse();
+    theirs.reverse();
+    let after = longest_start(&end, &theirs);
     let fit: Vec<usize> = all
         .iter()
         .copied()
-        .filter(|i| has(common, &lines[..*i]) && has(theirs, &lines[i + 1..]))
+        .filter(|i| *i <= before && lines.len() - i - 1 <= after)
         .collect();
     if fit.is_empty() { all } else { fit }
 }

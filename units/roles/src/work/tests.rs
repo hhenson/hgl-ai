@@ -1018,6 +1018,8 @@ fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
     let (ours, old, new) = (title("Ours"), title("Old"), title("New"));
     let quote = format!("<<<<<<< HEAD\n{new}");
     let (ours, old, new, quote) = (&ours[..], &old[..], &new[..], &quote[..]);
+    let many: String = (0..100).map(|n| title(&format!("Title {n}"))).collect();
+    let many = &many[..];
     for (n, sides) in [
         (7, ["o\n", "b\n", "t\n"]),
         (1, ["o\n", "b\n", "t\n"]),
@@ -1028,6 +1030,7 @@ fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
         (7, [ours, old, new]),
         (7, ["o\n", "", new]),
         (7, ["o\n", "b\n", quote]),
+        (7, ["o\n", "b\n", many]),
     ] {
         let bare = "=".repeat(n);
         let label = format!("{bare} {main}");
@@ -1053,6 +1056,91 @@ fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
         let out = String::from_utf8(out.unwrap()).unwrap();
         assert_eq!(out.matches(&format!("======= {main}\n")).count(), 3);
     }
+}
+
+/// hgl-ai#5056: repeated lines are not compared again from each place where they begin. In
+/// pairs, this would be 10 billion lines.
+#[test]
+fn the_separator_is_found_in_a_long_text_of_one_line() {
+    let same = |n: usize| vec![&b"x"[..]; n];
+    let separator = &b"======="[..];
+    let mut part = same(100_000);
+    part.extend([&b"Title"[..], separator]);
+    let mut theirs = same(200_000);
+    theirs.extend(&part);
+    let mut common = same(200_000);
+    common.push(b"base");
+    let mut lines = vec![&b"base"[..], separator];
+    lines.extend(&part);
+    assert_eq!(separators_of(&lines, 7, Some(&(common, theirs))), [1]);
+
+    let text =
+        |t: &'static str| -> Vec<&'static [u8]> { t.split(' ').map(str::as_bytes).collect() };
+    for (part, of, wanted) in [
+        ("a b", "a a b", 2),
+        ("a a b", "a a a b", 3),
+        ("a b a b c", "a b a b a b c", 5),
+        ("a b c", "b c a b", 2),
+        ("a b", "b c", 0),
+    ] {
+        assert_eq!(
+            longest_start(&text(part), &text(of)),
+            wanted,
+            "{part}: {of}"
+        );
+    }
+    assert_eq!(
+        (longest_start(&[], &same(1)), longest_start(&same(1), &[])),
+        (0, 0)
+    );
+}
+
+/// hgl-ai#5056: a conflict in the merged text of another one, each with its own size.
+#[test]
+fn a_conflict_in_another_one_leaves_no_separator_without_a_label() {
+    let main = "a1".repeat(20);
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![],
+        sizes: None,
+    };
+    let conflict = |n: usize, ours: &str, label: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} empty tree\n{}{label}\nt\n{} {main}\n",
+            line("<"),
+            line("|"),
+            line("="),
+            line(">"),
+        )
+    };
+    let both = |label: &str| conflict(7, &conflict(8, "o\n", label), label);
+    let out = labels.separated(both("").as_bytes(), &[7, 8].into(), &main, None);
+    let out = String::from_utf8(out.unwrap()).unwrap();
+    assert_eq!(out, both(&format!(" {main}")));
+}
+
+/// hgl-ai#5056: a separator without a label would be committed, so there is no such merge.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_with_a_conflict_in_a_file_too_large_to_label_is_not_kept() {
+    let e = env();
+    let text = |side: &str| format!("{}\n1\n2\n3\n{side}\n", "x".repeat(MAX_LABELED as usize));
+    commit(&e.git, &e.src(), "c.txt", &text("ours"), "ours");
+    commit(&e.git, &e.seed, "c.txt", &text("theirs"), "theirs");
+    let base = e.land(&[]);
+    let before = (e.head(), e.status());
+    let merged = e.trees.merge_main(&e.dir, &base, MergeFor::SentBack);
+    let Merged::No(why) = merged.unwrap() else {
+        panic!("the merge was kept");
+    };
+    assert!(
+        why.contains("the conflict in c.txt") && why.contains("too large"),
+        "{why}"
+    );
+    assert_eq!((e.head(), e.status()), before);
+    assert_eq!(e.record().merging, None);
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
 }
 
 /// hgl-ai#4997: the journal has the sizes of the markers, and none for a merge without any.
