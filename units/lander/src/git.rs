@@ -612,8 +612,8 @@ impl GitWorkspace {
         if !out.status.success() {
             return Err(invalid("git cat-file failed"));
         }
-        let out = String::from_utf8(out.stdout)
-            .map_err(|_| invalid("git produced non-UTF-8 output"))?;
+        let out =
+            String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))?;
         read_batch(&out, names)
     }
 
