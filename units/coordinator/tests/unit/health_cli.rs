@@ -298,6 +298,32 @@ fn missing_or_unparseable_landing_policy_fails_landing_check() {
     assert_health_v1(&mut contracts, &parsed);
     assert_eq!(parsed["checks"][2]["name"], "landing");
     assert_eq!(parsed["checks"][2]["level"], "fail");
+    let detail = parsed["checks"][2]["detail"].as_str().unwrap();
+    assert!(detail.contains("at line 1"), "{detail}");
+
+    // Type mismatch with an unrecognized literal value must never echo that value.
+    let typed = "[github.gate.demo]\nfollowed = \"SECRETMARK\"\n[landing]\noverriders = []\n";
+    fs::write(&landing, typed).unwrap();
+    for argv in [
+        &["health", "--json", "--host-file", host_s][..],
+        &["coordinator", "health", "--json", "--host-file", host_s],
+    ] {
+        let (code, out, err) = run(argv);
+        assert_eq!(code, command::EXIT_FAIL, "{argv:?}");
+        assert!(!out.contains("SECRETMARK"), "{out}");
+        assert!(!err.contains("SECRETMARK"), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut contracts, &parsed);
+        assert_eq!(parsed["checks"][2]["name"], "landing");
+        assert_eq!(parsed["checks"][2]["level"], "fail");
+        let detail = parsed["checks"][2]["detail"].as_str().unwrap();
+        assert!(detail.contains("a value of the wrong type"), "{detail}");
+        assert!(detail.contains("github.gate.demo.followed"), "{detail}");
+    }
+    let (code, out, err) = run(&["coordinator", "health", "--host-file", host_s]);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains("SECRETMARK"), "{out}");
+    assert!(!err.contains("SECRETMARK"), "{err}");
 
     // Valid TOML that does not satisfy LandingSettings fails landing check.
     fs::write(&landing, "[other]\nvalue = 1\n").unwrap();
@@ -307,6 +333,137 @@ fn missing_or_unparseable_landing_policy_fails_landing_check() {
     assert_health_v1(&mut contracts, &parsed);
     assert_eq!(parsed["checks"][2]["name"], "landing");
     assert_eq!(parsed["checks"][2]["level"], "fail");
+    let detail = parsed["checks"][2]["detail"].as_str().unwrap();
+    assert!(detail.contains("missing key `github`"), "{detail}");
+}
+
+#[cfg(target_os = "linux")]
+fn make_fifo(path: &Path) {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt as _;
+    unsafe extern "C" {
+        fn mkfifo(pathname: *const c_char, mode: u32) -> c_int;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a NUL-terminated path passed to libc `mkfifo`.
+    let rc = unsafe { mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fifo_paths_fail_without_blocking() {
+    let mut contracts = common_contracts();
+    let dir = OwnedDir::new("coordinator-health-fifo").unwrap();
+    let (host, cred, landing) = fixture(&dir, 30, "");
+    let host_s = host.to_str().unwrap();
+    let fifo = dir.path().join("pipe");
+    make_fifo(&fifo);
+
+    // Writerless FIFO as credential must not block open(2).
+    write_host(&host, &fifo, &landing, 30, "");
+    for argv in [
+        &["health", "--json", "--host-file", host_s][..],
+        &["coordinator", "health", "--json", "--host-file", host_s],
+    ] {
+        let (code, out, _) = run(argv);
+        assert_eq!(code, command::EXIT_FAIL, "{argv:?}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut contracts, &parsed);
+        assert_eq!(parsed["checks"][1]["name"], "credential");
+        assert_eq!(parsed["checks"][1]["level"], "fail");
+        let detail = parsed["checks"][1]["detail"].as_str().unwrap();
+        assert!(detail.contains("not a regular file"), "{detail}");
+    }
+
+    // Writerless FIFO as landing policy must not block open(2) or read.
+    write_host(&host, &cred, &fifo, 30, "");
+    for argv in [
+        &["health", "--json", "--host-file", host_s][..],
+        &["coordinator", "health", "--json", "--host-file", host_s],
+    ] {
+        let (code, out, _) = run(argv);
+        assert_eq!(code, command::EXIT_FAIL, "{argv:?}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut contracts, &parsed);
+        assert_eq!(parsed["checks"][2]["name"], "landing");
+        assert_eq!(parsed["checks"][2]["level"], "fail");
+        let detail = parsed["checks"][2]["detail"].as_str().unwrap();
+        assert!(detail.contains("not a regular file"), "{detail}");
+    }
+
+    // Writerless FIFO as host file must not block open(2) or read.
+    let fifo_s = fifo.to_str().unwrap();
+    let argv = ["coordinator", "health", "--json", "--host-file", fifo_s];
+    let (code, out, _) = run(&argv);
+    assert_eq!(code, command::EXIT_FAIL);
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][0]["name"], "settings");
+    assert_eq!(parsed["checks"][0]["level"], "fail");
+    let detail = parsed["checks"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("not a regular file"), "{detail}");
+}
+
+#[test]
+fn token_shaped_paths_are_redacted_in_error_details() {
+    let mut contracts = common_contracts();
+    let dir = OwnedDir::new("coordinator-health-redact").unwrap();
+    let (host, cred, landing) = fixture(&dir, 30, "");
+    let host_s = host.to_str().unwrap();
+    let token = ["ghp_", "1234567890abcdef1234567890"].concat();
+
+    // Missing credential path with token-shaped filename.
+    let missing_cred = dir.path().join(format!("{token}.nk"));
+    write_host(&host, &missing_cred, &landing, 30, "");
+    let (code, out, _) = run(&["coordinator", "health", "--json", "--host-file", host_s]);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains(&token), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][1]["level"], "fail");
+
+    // Missing and invalid landing paths with token-shaped filename.
+    let token_landing = dir.path().join(format!("{token}.toml"));
+    write_host(&host, &cred, &token_landing, 30, "");
+    let (code, out, _) = run(&["health", "--json", "--host-file", host_s]);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains(&token), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][2]["level"], "fail");
+
+    fs::write(&token_landing, "[other]\nvalue = 1\n").unwrap();
+    let (code, out, _) = run(&["coordinator", "health", "--json", "--host-file", host_s]);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains(&token), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][2]["level"], "fail");
+
+    // Missing and invalid host file paths with token-shaped filename.
+    let token_host = dir.path().join(format!("{token}-host.toml"));
+    let host_t = token_host.to_str().unwrap();
+    let argv = ["coordinator", "health", "--json", "--host-file", host_t];
+    let (code, out, _) = run(&argv);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains(&token), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][0]["level"], "fail");
+
+    fs::write(&token_host, "[coordinator]\nbind_seconds = 30\n").unwrap();
+    let (code, out, _) = run(&argv);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(!out.contains(&token), "{out}");
+    assert!(out.contains("[redacted]"), "{out}");
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut contracts, &parsed);
+    assert_eq!(parsed["checks"][0]["level"], "fail");
 }
 
 #[test]

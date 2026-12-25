@@ -8,7 +8,11 @@ use hgl_ai_kit::{
     settings::{self, HubSettings},
     way,
 };
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::{File, OpenOptions},
+    io::Read,
+    path::Path,
+};
 
 pub const USAGE: &str = "usage: hgl-ai coordinator health [--json]";
 
@@ -99,63 +103,186 @@ pub fn asked(ctx: &command::Ctx) -> Result<bool> {
     Ok(true)
 }
 
-/// Escape control characters and Unicode line separators so displayed paths or
-/// errors cannot forge check lines or inject terminal control sequences.
-fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            out.extend(ch.escape_debug());
-        } else {
-            out.push(ch);
+enum OpenError {
+    Open(std::io::Error),
+    Read(std::io::Error),
+    NotRegular,
+}
+
+#[cfg(unix)]
+fn nonblock_flag() -> Option<i32> {
+    if cfg!(target_os = "macos") {
+        return Some(0x0004);
+    }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Some(0o4000);
+    }
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return Some(0o4000);
+    }
+    None
+}
+
+/// Open `path` without blocking on a FIFO, then verify the opened file
+/// descriptor refers to a regular file before returning it.
+fn open_regular(path: &Path) -> std::result::Result<File, OpenError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    let nonblock = match nonblock_flag() {
+        Some(flag) => {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(flag);
+            true
+        }
+        None => false,
+    };
+    #[cfg(not(unix))]
+    let nonblock = false;
+    if !nonblock {
+        let meta = std::fs::metadata(path).map_err(OpenError::Open)?;
+        if !meta.is_file() {
+            return Err(OpenError::NotRegular);
         }
     }
-    out
+    let file = opts.open(path).map_err(OpenError::Open)?;
+    let meta = file.metadata().map_err(OpenError::Read)?;
+    if !meta.is_file() {
+        return Err(OpenError::NotRegular);
+    }
+    Ok(file)
+}
+
+/// The kind of a TOML syntax fault, in our own words so no raw file text leaks.
+fn parse_kind(message: &str) -> &'static str {
+    if message.starts_with("duplicate key") {
+        "duplicate key"
+    } else if message.contains("string") || message.contains("escape") {
+        "invalid string"
+    } else if ["number", "integer", "float"]
+        .iter()
+        .any(|w| message.contains(w))
+    {
+        "invalid number"
+    } else if message.starts_with("invalid") {
+        "invalid value"
+    } else {
+        "not valid TOML"
+    }
+}
+
+/// 1-based line and character column of byte `at` in `text`.
+fn position(text: &str, at: usize) -> (usize, usize) {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    (line, before[start..].chars().count() + 1)
+}
+
+/// Plain identifier characters allowed in a reported key path.
+fn plain(key: &str, most: usize, dots: bool) -> Option<&str> {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (dots && c == '.');
+    (!key.is_empty() && key.len() <= most && key.chars().all(ok)).then_some(key)
+}
+
+/// Describe a `LandingSettings` deserialization fault without quoting file values.
+fn landing_fault(error: &toml::de::Error) -> String {
+    let message = error.message();
+    let quoted = |after: &str| {
+        let key = message.strip_prefix(after)?.strip_prefix('`')?;
+        plain(key.split('`').next()?, 64, false)
+    };
+    let kind = if let Some(key) = quoted("unknown field ") {
+        format!("unknown key `{key}`")
+    } else if let Some(key) = quoted("missing field ") {
+        format!("missing key `{key}`")
+    } else if let Some(key) = quoted("duplicate field ") {
+        format!("duplicate key `{key}`")
+    } else if message.starts_with("invalid type") {
+        "a value of the wrong type".to_owned()
+    } else if message.starts_with("invalid value") || message.starts_with("invalid length") {
+        "a value out of range".to_owned()
+    } else {
+        "a value that is not accepted".to_owned()
+    };
+    let shown = error.to_string();
+    let at = shown
+        .trim_end()
+        .lines()
+        .last()
+        .and_then(|l| l.strip_prefix("in `")?.strip_suffix('`'))
+        .and_then(|k| plain(k, 128, true));
+    match at {
+        Some(key) => format!("{kind}, in `{key}`"),
+        None => kind,
+    }
 }
 
 fn check_credential(hub: &HubSettings) -> Check {
     let path = match hub.credential_path() {
         Ok(path) => path,
         Err(error) => {
-            let detail = sanitize(&format!("{error:#}"));
+            let detail = redact::line(&format!("{error:#}"));
             return Check::fail("credential", detail, CREDENTIAL_FIX);
         }
     };
-    let mut file = match File::open(&path) {
+    let mut file = match open_regular(&path) {
         Ok(file) => file,
-        Err(error) => {
-            let detail = sanitize(&format!("opening {}: {error}", path.display()));
-            return Check::fail("credential", detail, CREDENTIAL_FIX);
+        Err(OpenError::Open(error)) => {
+            let raw = format!("opening {}: {error}", path.display());
+            return Check::fail("credential", redact::line(&raw), CREDENTIAL_FIX);
+        }
+        Err(OpenError::Read(error)) => {
+            let raw = format!("reading {}: {error}", path.display());
+            return Check::fail("credential", redact::line(&raw), CREDENTIAL_FIX);
+        }
+        Err(OpenError::NotRegular) => {
+            let raw = format!("{} is not a regular file", path.display());
+            return Check::fail("credential", redact::line(&raw), CREDENTIAL_FIX);
         }
     };
-    match file.metadata() {
-        Ok(meta) if !meta.is_file() => {
-            let detail = sanitize(&format!("{} is not a regular file", path.display()));
-            return Check::fail("credential", detail, CREDENTIAL_FIX);
-        }
-        Err(error) => {
-            let detail = sanitize(&format!("reading {}: {error}", path.display()));
-            return Check::fail("credential", detail, CREDENTIAL_FIX);
-        }
-        Ok(_) => {}
-    }
     let mut buf = [0u8; 1];
     if let Err(error) = file.read(&mut buf) {
-        let detail = sanitize(&format!("reading {}: {error}", path.display()));
-        return Check::fail("credential", detail, CREDENTIAL_FIX);
+        let raw = format!("reading {}: {error}", path.display());
+        return Check::fail("credential", redact::line(&raw), CREDENTIAL_FIX);
     }
     Check::ok("credential", "readable")
 }
 
 fn check_landing(path: &Path) -> Check {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) => {
-            let detail = sanitize(&format!("reading {}: {error}", path.display()));
-            return Check::fail("landing", detail, LANDING_FIX);
+    let mut file = match open_regular(path) {
+        Ok(file) => file,
+        Err(OpenError::Open(error) | OpenError::Read(error)) => {
+            let raw = format!("reading {}: {error}", path.display());
+            return Check::fail("landing", redact::line(&raw), LANDING_FIX);
+        }
+        Err(OpenError::NotRegular) => {
+            let raw = format!("{} is not a regular file", path.display());
+            return Check::fail("landing", redact::line(&raw), LANDING_FIX);
         }
     };
-    match toml::from_str::<LandingSettings>(&text) {
+    let mut text = String::new();
+    if let Err(error) = file.read_to_string(&mut text) {
+        let raw = format!("reading {}: {error}", path.display());
+        return Check::fail("landing", redact::line(&raw), LANDING_FIX);
+    }
+    let table: toml::Table = match toml::from_str(&text) {
+        Ok(table) => table,
+        Err(error) => {
+            let kind = parse_kind(error.message());
+            let loc = match error.span().map(|s| position(&text, s.start)) {
+                Some((line, col)) => format!(" at line {line}, column {col}"),
+                None => String::new(),
+            };
+            let raw = format!("invalid landing policy {}: {kind}{loc}", path.display());
+            return Check::fail("landing", redact::line(&raw), LANDING_PARSE_FIX);
+        }
+    };
+    match table.try_into::<LandingSettings>() {
         Ok(landing) => {
             let shown = landing.shown();
             let detail = if shown.is_empty() {
@@ -166,10 +293,9 @@ fn check_landing(path: &Path) -> Check {
             Check::ok("landing", detail)
         }
         Err(error) => {
-            let path = sanitize(&path.display().to_string());
-            let why = redact::line(error.message());
-            let detail = format!("invalid landing policy {path}: {why}");
-            Check::fail("landing", detail, LANDING_PARSE_FIX)
+            let fault = landing_fault(&error);
+            let raw = format!("invalid landing policy {}: {fault}", path.display());
+            Check::fail("landing", redact::line(&raw), LANDING_PARSE_FIX)
         }
     }
 }
@@ -180,14 +306,30 @@ pub fn checks(ctx: &command::Ctx) -> Vec<Check> {
     let path = match ctx.host_file() {
         Ok(path) => path,
         Err(error) => {
-            let detail = sanitize(&format!("{error:#}"));
+            let detail = redact::line(&format!("{error:#}"));
             return vec![Check::fail("settings", detail, SETTINGS_FIX)];
         }
     };
-    let config = match settings::load_from::<Settings>(&path, "coordinator") {
+    let mut file = match open_regular(&path) {
+        Ok(file) => file,
+        Err(OpenError::Open(error) | OpenError::Read(error)) => {
+            let detail = redact::line(&format!("reading {}: {error}", path.display()));
+            return vec![Check::fail("settings", detail, SETTINGS_FIX)];
+        }
+        Err(OpenError::NotRegular) => {
+            let detail = redact::line(&format!("{} is not a regular file", path.display()));
+            return vec![Check::fail("settings", detail, SETTINGS_FIX)];
+        }
+    };
+    let mut text = String::new();
+    if let Err(error) = file.read_to_string(&mut text) {
+        let detail = redact::line(&format!("reading {}: {error}", path.display()));
+        return vec![Check::fail("settings", detail, SETTINGS_FIX)];
+    }
+    let config = match settings::parse_at::<Settings>(&text, &path, "coordinator") {
         Ok(config) => config,
         Err(error) => {
-            let detail = sanitize(&format!("{error:#}"));
+            let detail = redact::line(&format!("{error:#}"));
             return vec![Check::fail("settings", detail, SETTINGS_FIX)];
         }
     };
