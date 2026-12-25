@@ -337,6 +337,8 @@ mod tests {
             host.write("notifier.nk", "SECRET-SEED");
             host.write_config(
                 "console_url = 'https://console.example'\n\
+                 issue_url = 'https://u:SECRET-PASS@forge.example/{repo}/issues/{n}\
+                 ?token=SECRET-TOKEN#SECRET-FRAG'\n\
                  [[notifier.notify]]\n\
                  kind = 'ntfy'\n\
                  url = 'https://ntfy.example.com/SECRET-TOPIC'\n",
@@ -374,8 +376,15 @@ mod tests {
             let (code, out, err) = self.ran(&["notifier", "health", "--json"]);
             let bare = self.ran(&["health", "--json"]);
             assert_eq!(bare, (code, out.clone(), err));
-            assert!(!out.contains("SECRET-SEED"), "{out}");
-            assert!(!out.contains("SECRET-TOPIC"), "{out}");
+            for secret in [
+                "SECRET-SEED",
+                "SECRET-TOPIC",
+                "SECRET-PASS",
+                "SECRET-TOKEN",
+                "SECRET-FRAG",
+            ] {
+                assert!(!out.contains(secret), "{secret} in {out}");
+            }
             let value: Value = serde_json::from_str(&out).unwrap();
             let schema = Path::new("contracts/common/health.v1.schema.json");
             let wrong = Schemas::built().validate(schema, &value);
@@ -396,8 +405,10 @@ mod tests {
         assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(checks, ["settings ok", "credential ok"], "{value}");
         let topic = "ntfy https://ntfy.example.com/[topic]";
+        let issue = "issue_url https://forge.example/";
         let detail = value["checks"][0]["detail"].as_str().unwrap();
         assert!(detail.contains(topic), "{detail}");
+        assert!(detail.contains(issue), "{detail}");
 
         let (code, out, err) = host.ran(&["notifier", "health"]);
         let bare = host.ran(&["health"]);
@@ -407,9 +418,17 @@ mod tests {
         assert!(out.starts_with(&head), "{out}");
         assert!(out.contains("ok   settings: "), "{out}");
         assert!(out.contains(topic), "{out}");
+        assert!(out.contains(issue), "{out}");
         assert!(out.contains("\nok   credential: readable\n"), "{out}");
-        assert!(!out.contains("SECRET-SEED"), "{out}");
-        assert!(!out.contains("SECRET-TOPIC"), "{out}");
+        for secret in [
+            "SECRET-SEED",
+            "SECRET-TOPIC",
+            "SECRET-PASS",
+            "SECRET-TOKEN",
+            "SECRET-FRAG",
+        ] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
     }
 
     #[test]
