@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, Write},
+    io::{BufRead, Read, Write},
     sync::Arc,
 };
 
@@ -159,7 +159,65 @@ impl command::Command for Notifier {
     }
 }
 
+/// Whether raw CLI arguments invoke `wakes` with `--request` (in either form).
+/// Checked before `command::parse` reads and decodes the request payload, so
+/// malformed or unreadable payloads still fail with `Usage` (exit 2).
+fn wakes_has_request(args: &[String]) -> bool {
+    let mut words = Vec::new();
+    let mut has_request = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--json" if inline.is_none() => {}
+            "--host-file" => {
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            "--request" => {
+                has_request = true;
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let words = words.strip_prefix(&["notifier"]).unwrap_or(&words);
+    has_request && matches!(words, ["wakes", ..])
+}
+
+fn run_args(
+    args: &[String],
+    parse: impl FnOnce(&[String], &mut dyn Read) -> Result<command::Ctx>,
+    stdin: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let parsed = if wakes_has_request(args) {
+        Err(command::Usage("wakes takes no --request".into()).into())
+    } else {
+        parse(args, stdin)
+    };
+    command::run_parsed(&Notifier, args, parsed, stdin, out, err)
+}
+
 fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if wakes_has_request(&args) {
+        let mut stdin = std::io::stdin().lock();
+        let code = run_args(
+            &args,
+            command::parse_process,
+            &mut stdin,
+            &mut command::stdout(),
+            &mut std::io::stderr(),
+        );
+        return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     command::main(&Notifier)
 }
 
@@ -171,7 +229,7 @@ mod tests {
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         let mut input = stdin.as_bytes();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = command::run(&Notifier, &args, &mut input, &mut out, &mut err);
+        let code = run_args(&args, command::parse, &mut input, &mut out, &mut err);
         let out = String::from_utf8(out).unwrap();
         let err = String::from_utf8(err).unwrap();
         (code, out, err)
@@ -180,14 +238,26 @@ mod tests {
     #[test]
     fn wakes_rejects_request_and_bad_flags_before_hub() {
         let usage = command::EXIT_USAGE;
-        let (code, out, err) = call(&["wakes", "--request", "-"], "{}");
-        assert_eq!((code, out.as_str()), (usage, ""));
-        assert!(err.contains("wakes takes no --request"), "{err}");
+        for (args, stdin) in [
+            (&["wakes", "--request", "-"][..], "{}"),
+            (&["wakes", "--request", "-"], "not json"),
+            (&["wakes", "--request=-", "--json"], "{"),
+            (&["notifier", "--request", "missing.json", "wakes"], ""),
+            (&["--host-file", "h.toml", "wakes", "--request"], ""),
+        ] {
+            let (code, out, err) = call(args, stdin);
+            assert_eq!((code, out.as_str()), (usage, ""), "{args:?}");
+            assert!(err.contains("wakes takes no --request"), "{err}");
+        }
+        let serve = ["--host-file", "wakes", "--request", "-", "serve"];
+        let serve: Vec<String> = serve.into_iter().map(String::from).collect();
+        assert!(!wakes_has_request(&serve));
 
         for bad in [
             &["wakes", "--unknown"][..],
             &["wakes", "--day", "20261218", "--days", "2"],
             &["notifier", "wakes", "--stage", "bad"],
+            &["wakes", "--event", "--open"],
             &["wakes", "--json", "--day", "bad"],
         ] {
             let (code, out, err) = call(bad, "");

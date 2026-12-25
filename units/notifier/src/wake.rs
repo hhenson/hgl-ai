@@ -242,6 +242,9 @@ struct Gathering {
     first: Woke,
     /// How many more events its note tells of.
     more: u64,
+    /// Total events gathered in this wake, including those not in the note's `more`.
+    #[serde(default, skip_serializing_if = "single_event")]
+    events: u64,
     #[serde(with = "compact")]
     at: Time,
     #[serde(with = "compact")]
@@ -271,9 +274,19 @@ struct Gathering {
     held: Vec<String>,
 }
 
+fn single_event(events: &u64) -> bool {
+    *events <= 1
+}
+
 impl Gathering {
     fn due(&self) -> Time {
         self.due.map_or(self.until, |due| due.min(self.until))
+    }
+
+    /// Total events gathered in this wake. Falls back to `more + 1` for records
+    /// written before `events` was stored.
+    fn events(&self) -> u64 {
+        self.events.max(self.more.saturating_add(1))
     }
 }
 
@@ -446,6 +459,7 @@ impl Record {
                     subject: event.subject.clone(),
                     first: event.woke.clone(),
                     more: 0,
+                    events: 1,
                     at: event.at,
                     until: event.at + Duration::minutes(wakes.gather as i64),
                     due: half,
@@ -458,6 +472,7 @@ impl Record {
                 continue;
             };
             let g = &mut self.open[i];
+            g.events = g.events().saturating_add(1);
             if waits {
                 // Counted only so far, as another row's note told of its events. None tells
                 // of this one, so the note begins with it.
@@ -1072,8 +1087,8 @@ pub fn parse(args: &[&str]) -> anyhow::Result<Query> {
         }
         let (value, tail) = match tail {
             _ if *flag == "--open" => ("", tail),
-            [value, tail @ ..] => (*value, tail),
-            [] => return Err(usage(format!("{flag} needs a value"))),
+            [value, tail @ ..] if !value.starts_with('-') => (*value, tail),
+            _ => return Err(usage(format!("{flag} needs a value"))),
         };
         if given.insert(*flag, value).is_some() {
             return Err(usage(format!("{flag} is given twice")));
@@ -1147,7 +1162,7 @@ fn open_entry(g: &Gathering) -> OpenEntry<'_> {
         subject: &g.subject,
         row: &g.row,
         stage: g.stage,
-        events: g.more.saturating_add(1),
+        events: g.events(),
         post: g.post,
         at: utc_stamp(g.at),
         until: utc_stamp(g.until),
@@ -1159,7 +1174,7 @@ fn open_entry(g: &Gathering) -> OpenEntry<'_> {
 }
 
 fn format_open(g: &Gathering) -> String {
-    let events = g.more.saturating_add(1);
+    let events = g.events();
     let noun = if events == 1 { "event" } else { "events" };
     let subject = &g.subject;
     let row = label(&g.row, g.stage);
@@ -1556,6 +1571,11 @@ mod tests {
             &["--days", ""],
             &["--event", ""],
             &["--event", "   "],
+            &["--event", "--open"],
+            &["--event", "--unknown"],
+            &["--event", "-x"],
+            &["--day", "--open"],
+            &["--stage", "--open"],
             &["--stage", "later"],
             &["--stage", "COUNT"],
             &["--stage", ""],
@@ -1593,6 +1613,7 @@ mod tests {
                     "first": { "kind": "evt.deploy.failed", "id": "e0",
                                "title": "t", "link": "l" },
                     "more": 0,
+                    "events": 3,
                     "at": "20261218T000000Z",
                     "until": "20261218T000500Z",
                     "note": "n-a",
@@ -1632,6 +1653,7 @@ mod tests {
                     "first": { "kind": "evt.builder.fault", "id": "e4",
                                "title": "t", "link": "l" },
                     "more": 0,
+                    "events": 2,
                     "at": "20261218T000300Z",
                     "until": "20261218T000800Z",
                     "due": "20261218T000800Z",
@@ -1727,7 +1749,7 @@ mod tests {
                 "subject": "unit-a",
                 "event": "evt.deploy.failed",
                 "stage": "count",
-                "events": 1,
+                "events": 3,
                 "post": "none",
                 "at": "20261218T000000Z",
                 "until": "20261218T000500Z",
@@ -1770,7 +1792,7 @@ mod tests {
                 "subject": "step-d",
                 "event": "evt.builder.fault",
                 "stage": "instead",
-                "events": 1,
+                "events": 2,
                 "post": "sent",
                 "at": "20261218T000300Z",
                 "until": "20261218T000800Z",
@@ -1781,14 +1803,14 @@ mod tests {
         );
         let expected_open = [
             "open",
-            "  unit-a: evt.deploy.failed (count), 1 event, post none, \
+            "  unit-a: evt.deploy.failed (count), 3 events, post none, \
              since 20261218T000000Z, until 20261218T000500Z",
             "  unit-b: evt.deploy.rolled_back (beside), 3 events, post waits, \
              since 20261218T000100Z, until 20261218T000600Z",
             "  unit-c: evt.deploy.rolled_back (instead), 2 events, post waits, \
              since 20261218T000200Z, due 20261218T000500Z, until 20261218T001200Z, \
              hold until 20261218T000800Z (2 held)",
-            "  step-d: evt.builder.fault (instead), 1 event, post sent, \
+            "  step-d: evt.builder.fault (instead), 2 events, post sent, \
              since 20261218T000300Z, until 20261218T000800Z, \
              hold until 20261218T001300Z (1 held)",
             "",
@@ -1870,5 +1892,52 @@ mod tests {
         let (code, out, err) = call(&["wakes", "--json", "--day", "bad"], "");
         assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
         assert!(err.contains("--day \"bad\""), "{err}");
+    }
+
+    #[test]
+    fn open_gathering_tracks_total_events_for_count_and_post_sent_joins() {
+        let start: Time = "2026-12-18T00:00:00Z".parse().unwrap();
+        let make = |id: &str, mins: i64| Event {
+            subject: "unit bridge".into(),
+            woke: Woke {
+                kind: "evt.deploy.rolled_back".into(),
+                id: id.into(),
+                title: "t".into(),
+                link: "l".into(),
+            },
+            at: start + Duration::minutes(mins),
+            item: false,
+            waits: false,
+        };
+        let rules = json!({
+            "deputy": {},
+            "wakes": {
+                "gather_minutes": 5,
+                "rows": [
+                    { "event": "evt.deploy.rolled_back", "stage": "count" },
+                    { "event": "evt.deploy.rolled_back", "stage": "beside", "per_day": 5 },
+                ],
+            },
+        });
+        let wakes = Wakes::of(&rules).unwrap();
+        let rows: Vec<_> = wakes.rows.iter().collect();
+        let keep = Duration::days(15);
+        let mut record = Record::default();
+        assert!(record.take(&make("e1", 0), &rows, &wakes, keep));
+        assert_eq!(record.open.len(), 2);
+        assert_eq!(record.open[0].events(), 1);
+        assert_eq!(record.open[1].events(), 1);
+
+        // Fix and send the beside note, then accept two more events in the same window.
+        record.open[1].post = Post::Sent;
+        assert!(record.take(&make("e2", 1), &rows, &wakes, keep));
+        assert!(record.take(&make("e3", 2), &rows, &wakes, keep));
+        assert_eq!((record.open[0].more, record.open[0].events()), (0, 3));
+        assert_eq!((record.open[1].more, record.open[1].events()), (0, 3));
+
+        let done = render(&record, &parse(&["--open"]).unwrap());
+        let open = done.value["open"].as_array().unwrap();
+        assert_eq!(open[0]["events"], 3);
+        assert_eq!(open[1]["events"], 3);
     }
 }

@@ -90,6 +90,14 @@ async fn the_stage_count_starts_nothing() {
         fleet.after(60);
     }
     assert_eq!(fleet.counted("20261218", 0).await, [2, 4, 0]);
+    let open_query = wake::parse(&["--open"]).unwrap();
+    let during = wake::show(&fleet.notifier(), &open_query).await.unwrap();
+    let open = during.value["open"].as_array().unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0]["subject"], "unit bridge");
+    assert_eq!(open[0]["events"], 3);
+    assert_eq!(open[1]["subject"], "unit lander");
+    assert_eq!(open[1]["events"], 1);
     // The time is over five minutes after the first, however many came.
     fleet.after(60);
     fleet.rolled_back("e5", "bridge").await;
