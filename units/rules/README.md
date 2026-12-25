@@ -39,7 +39,8 @@ and a clear.
 `BY`, `REASON`, bounded and redacted), or `{"holds": [...]}` under `--json`,
 and `no dispatch hold` (`no matching dispatch hold` when filtered) when none
 match. `--host` matches holds scoped to or covering that host (including
-fleet-wide holds), `--seat` matches holds naming that seat, `--role` matches
+host-unrestricted legacy holds and fleet-wide holds), `--seat` matches holds
+naming that control seat or written worker/topic seat name, `--role` matches
 holds whose `covers` scope targets that role, and `--active` excludes holds
 whose `until` timestamp is at or before the hub clock.
 

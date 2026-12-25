@@ -61,9 +61,9 @@ pub enum Cmd {
         /// Only holds scoped to or covering this host.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
-        /// Only holds naming this seat.
+        /// Only holds naming this seat (control or written worker/topic name).
         #[arg(long, value_name = "SEAT")]
-        seat: Option<Seat>,
+        seat: Option<String>,
         /// Only holds whose `covers` scope targets this role.
         #[arg(long, value_name = "ROLE")]
         role: Option<String>,
@@ -73,10 +73,128 @@ pub enum Cmd {
     },
 }
 
-const TABLE_MAX_SCOPE: usize = 64;
+const TABLE_MAX_SCOPE: usize = 80;
 const TABLE_MAX_UNTIL: usize = 32;
 const TABLE_MAX_BY: usize = dispatch_hold::MAX_BY;
 const TABLE_MAX_REASON: usize = 80;
+
+/// Unicode East Asian Wide / Fullwidth and emoji presentation ranges.
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x231A, 0x231B),
+    (0x2329, 0x232A),
+    (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE),
+    (0x2614, 0x2615),
+    (0x2648, 0x2653),
+    (0x267F, 0x267F),
+    (0x2693, 0x2693),
+    (0x26A1, 0x26A1),
+    (0x26AA, 0x26AB),
+    (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE),
+    (0x26D4, 0x26D4),
+    (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3),
+    (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA),
+    (0x26FD, 0x26FD),
+    (0x2705, 0x2705),
+    (0x270A, 0x270B),
+    (0x2728, 0x2728),
+    (0x274C, 0x274C),
+    (0x274E, 0x274E),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2795, 0x2797),
+    (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x2E80, 0x303E),
+    (0x3041, 0x33FF),
+    (0x3400, 0x4DBF),
+    (0x4E00, 0xA4CF),
+    (0xA960, 0xA97F),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE6F),
+    (0xFF01, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x16FE0, 0x16FFF),
+    (0x17000, 0x187FF),
+    (0x18800, 0x18AFF),
+    (0x18B00, 0x18CFF),
+    (0x18D00, 0x18D7F),
+    (0x1AFF0, 0x1B2FF),
+    (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F200, 0x1F2FF),
+    (0x1F300, 0x1F64F),
+    (0x1F680, 0x1F6FF),
+    (0x1F900, 0x1F9FF),
+    (0x1FA70, 0x1FAFF),
+    (0x20000, 0x3FFFD),
+];
+
+/// Terminal column width of one already-escaped cell character (`\p{C}`, `\p{M}`,
+/// and non-space `\p{Z}` are escaped to ASCII by `redact`).
+fn char_width(c: char) -> usize {
+    if c.is_ascii() {
+        return 1;
+    }
+    let u = c as u32;
+    let wide = WIDE_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
+    if wide { 2 } else { 1 }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+fn pad_cell(s: &str, width: usize) -> String {
+    let pad = " ".repeat(width.saturating_sub(display_width(s)));
+    format!("{s}{pad}")
+}
+
+/// A seat filter accepts a control seat name (`hub::is_seat`) or a valid written
+/// worker/topic seat name (`{role|name}-{repo}#{issue}`).
+fn check_seat_filter(s: &str) -> Result<(), String> {
+    if hub::is_seat(s) {
+        return Ok(());
+    }
+    if let Some((lhs, issue_str)) = s.split_once('#')
+        && !issue_str.starts_with(['0', '+'])
+        && let Ok(issue) = issue_str.parse::<u64>()
+        && issue > 0
+    {
+        for (i, _) in lhs.match_indices('-') {
+            let head = &lhs[..i];
+            let repo = &lhs[i + 1..];
+            let worker = hub::Seat::Worker {
+                role: head.into(),
+                repo: repo.into(),
+                issue,
+            };
+            let topic = hub::Seat::Topic {
+                name: head.into(),
+                repo: repo.into(),
+                issue,
+            };
+            if worker.check().is_ok() || topic.check().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("invalid seat {s:?}"))
+}
 
 /// A role name as `doc.rules.v2` allows it in `covers.role`: `^[a-z][a-z0-9-]{0,31}$`.
 fn check_role(r: &str) -> Result<(), String> {
@@ -95,7 +213,7 @@ fn check_role(r: &str) -> Result<(), String> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ListFilter {
     host: Option<String>,
-    seat: Option<Seat>,
+    seat: Option<String>,
     role: Option<String>,
     active: bool,
 }
@@ -103,12 +221,15 @@ struct ListFilter {
 impl ListFilter {
     fn new(
         host: Option<String>,
-        seat: Option<Seat>,
+        seat: Option<String>,
         role: Option<String>,
         active: bool,
     ) -> anyhow::Result<Self> {
         if let Some(h) = &host {
             check_host(h).map_err(anyhow::Error::msg)?;
+        }
+        if let Some(s) = &seat {
+            check_seat_filter(s).map_err(anyhow::Error::msg)?;
         }
         if let Some(r) = &role {
             check_role(r).map_err(anyhow::Error::msg)?;
@@ -127,7 +248,7 @@ impl ListFilter {
 
     fn matches(&self, hold: &Hold, now: Time) -> bool {
         self.host.as_deref().is_none_or(|h| matches_host(hold, h))
-            && self.seat.as_ref().is_none_or(|s| matches_seat(hold, s))
+            && self.seat.as_deref().is_none_or(|s| matches_seat(hold, s))
             && self.role.as_deref().is_none_or(|r| matches_role(hold, r))
             && (!self.active || is_active(hold, now))
     }
@@ -142,20 +263,17 @@ fn matches_host(hold: &Hold, host: &str) -> bool {
             _ => false,
         };
     }
-    match hold.host.as_deref() {
-        Some(h) => h == host,
-        None => hold.seats.is_empty(),
-    }
+    hold.host.as_deref().is_none_or(|h| h == host)
 }
 
-fn matches_seat(hold: &Hold, seat: &Seat) -> bool {
+fn matches_seat(hold: &Hold, seat: &str) -> bool {
     let restart = hold.restart == Some(true);
     if !restart && let Some(scope) = &hold.covers {
         return scope["kind"] == "seat"
             && serde_json::from_value::<hub::Seat>(scope["seat"].clone())
-                .is_ok_and(|s| s.written() == seat.as_str());
+                .is_ok_and(|s| s.written() == seat);
     }
-    hold.seats.contains(seat)
+    hold.seats.iter().any(|s| s.as_str() == seat)
 }
 
 fn matches_role(hold: &Hold, role: &str) -> bool {
@@ -221,28 +339,36 @@ fn scope_cell(hold: &Hold) -> String {
         let raw = serde_json::to_string(&redacted).unwrap_or_default();
         return bound_str(redact::escape_unplain(&raw), TABLE_MAX_SCOPE);
     }
-    let mut scope = match (&hold.host, hold.seats.is_empty()) {
-        (None, true) => "every seat".to_owned(),
-        (Some(h), true) => format!("every seat on {h}"),
-        (h, false) => {
+    let scope = match (&hold.host, hold.seats.is_empty(), restart) {
+        (None, true, true) => "every seat (restart, including controller and deputy)".to_owned(),
+        (Some(h), true, true) => {
+            format!("every seat on {h} (restart, including controller and deputy)")
+        }
+        (None, true, false) => "every seat (except controller and deputy)".to_owned(),
+        (Some(h), true, false) => format!("every seat on {h} (except controller and deputy)"),
+        (h, false, _) => {
             let names: Vec<&str> = hold.seats.iter().map(Seat::as_str).collect();
             let mut s = format!("seats {}", names.join(" "));
             if let Some(h) = h {
                 s.push_str(&format!(" on {h}"));
             }
+            if restart {
+                s.push_str(" (restart)");
+            }
             s
         }
     };
-    if restart {
-        scope.push_str(" (restart)");
-    }
     single_line(&scope, TABLE_MAX_SCOPE)
 }
 
 fn format_row<S: AsRef<str>>(cells: &[S; 5], widths: &[usize; 4]) -> String {
     let [c0, c1, c2, c3, c4] = cells.each_ref().map(AsRef::as_ref);
     let [w0, w1, w2, w3] = *widths;
-    format!("{c0:<w0$}  {c1:<w1$}  {c2:<w2$}  {c3:<w3$}  {c4}")
+    let p0 = pad_cell(c0, w0);
+    let p1 = pad_cell(c1, w1);
+    let p2 = pad_cell(c2, w2);
+    let p3 = pad_cell(c3, w3);
+    format!("{p0}  {p1}  {p2}  {p3}  {c4}")
 }
 
 fn format_table(holds: &[Hold], filtered: bool) -> String {
@@ -269,10 +395,10 @@ fn format_table(holds: &[Hold], filtered: bool) -> String {
             ]
         })
         .collect();
-    let mut widths = std::array::from_fn(|i| header[i].len());
+    let mut widths = std::array::from_fn(|i| display_width(header[i]));
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
-            *w = (*w).max(cell.chars().count());
+            *w = (*w).max(display_width(cell));
         }
     }
     let mut out = Vec::with_capacity(rows.len() + 1);
@@ -690,6 +816,10 @@ mod tests {
             "kind": "seat",
             "seat": {"kind": "worker", "role": "impl", "repo": "hgl-ai", "issue": 7}
         });
+        let topic_seat = json!({
+            "kind": "seat",
+            "seat": {"kind": "topic", "name": "desk", "repo": "hgl-ai", "issue": 7}
+        });
         let control_seat = json!({"kind": "seat", "seat": {"kind": "control", "name": "w1"}});
         let task_scope = json!({"kind": "task", "task": {"repo": "hgl-ai", "issue": 7}});
         let acct_scope = json!({"kind": "account", "account": "claude-a"});
@@ -705,6 +835,7 @@ mod tests {
             covers_hold(role_rev, "pause review"),
             covers_hold(control_seat, "typed seat"),
             covers_hold(worker_seat, "worker seat"),
+            covers_hold(topic_seat, "topic seat"),
             covers_hold(task_scope, "task hold"),
             covers_hold(acct_scope, "account hold"),
         ];
@@ -717,19 +848,27 @@ mod tests {
 
         let all = list_cmd(&op, &[]).await.unwrap();
         assert_eq!(all.value, json!({"holds": hs.holds}));
-        assert_eq!(hold_ids(&all), (1..=13).collect::<Vec<_>>());
+        assert_eq!(hold_ids(&all), (1..=14).collect::<Vec<_>>());
 
         let h1 = list_cmd(&op, &["--host", "build-1"]).await.unwrap();
-        assert_eq!(hold_ids(&h1), [1, 2, 4, 6, 7]);
+        assert_eq!(hold_ids(&h1), [1, 2, 3, 4, 6, 7]);
 
         let h2 = list_cmd(&op, &["--host", "build-2"]).await.unwrap();
-        assert_eq!(hold_ids(&h2), [4, 5, 6]);
+        assert_eq!(hold_ids(&h2), [3, 4, 5, 6]);
 
         let s1 = list_cmd(&op, &["--seat", "w1"]).await.unwrap();
         assert_eq!(hold_ids(&s1), [2, 3, 10]);
 
         let s2 = list_cmd(&op, &["--seat", "w2"]).await.unwrap();
         assert_eq!(hold_ids(&s2), [3]);
+
+        let args = ["--seat", "impl-hgl-ai#7"];
+        let sw = list_cmd(&op, &args).await.unwrap();
+        assert_eq!(hold_ids(&sw), [11]);
+
+        let args = ["--seat", "desk-hgl-ai#7"];
+        let st = list_cmd(&op, &args).await.unwrap();
+        assert_eq!(hold_ids(&st), [12]);
 
         let r_impl = list_cmd(&op, &["--role", "impl"]).await.unwrap();
         assert_eq!(hold_ids(&r_impl), [8]);
@@ -740,11 +879,16 @@ mod tests {
 
         let args = ["--host", "build-1", "--seat", "w1"];
         let combo = list_cmd(&op, &args).await.unwrap();
-        assert_eq!(hold_ids(&combo), [2]);
-        assert_eq!(combo.value, json!({"holds": [hs.holds[1]]}));
+        assert_eq!(hold_ids(&combo), [2, 3]);
+        let expected = json!({"holds": [&hs.holds[1], &hs.holds[2]]});
+        assert_eq!(combo.value, expected);
+
+        let args = ["--host", "build-2", "--seat", "w1"];
+        let combo_h2 = list_cmd(&op, &args).await.unwrap();
+        assert_eq!(hold_ids(&combo_h2), [3]);
 
         for args in [
-            ["--host", "build-2", "--seat", "w1"],
+            ["--host", "build-2", "--seat", "w3"],
             ["--host", "build-1", "--role", "impl"],
             ["--seat", "w1", "--role", "impl"],
         ] {
@@ -821,8 +965,20 @@ mod tests {
             assert!(res.is_err(), "host {bad:?}");
         }
         for bad in ["", "-w1", "Bad.Seat", long.as_str()] {
-            let err = list_cmd(&op, &["--seat", bad]).await.unwrap_err();
-            assert!(err.is::<hgl_ai_kit::command::Usage>(), "{bad:?}");
+            let res = list_cmd(&op, &["--seat", bad]).await;
+            assert!(res.is_err(), "seat {bad:?}");
+        }
+        for bad in [
+            "impl-hgl-ai#0",
+            "impl-hgl-ai#01",
+            "impl-hgl-ai#+1",
+            "impl-hgl-ai#abc",
+            "impl#7",
+            "Bad-hgl-ai#7",
+            "impl-.repo#7",
+        ] {
+            let res = list_cmd(&op, &["--seat", bad]).await;
+            assert!(res.is_err(), "seat {bad:?}");
         }
         for bad in ["", "-impl", "1impl", "Impl", "im_pl", long.as_str()] {
             let res = list_cmd(&op, &["--role", bad]).await;
@@ -851,9 +1007,12 @@ mod tests {
         let mut h2 = covers_hold(role_impl, "cutover");
         h2.by = "controller".into();
         h2.until = Some("20261218T170000Z".into());
+        let mut h3 = mk_hold(None, &[], "fleet pause");
+        h3.by = "李".into();
         let mut exact = Holds::default();
         exact.add(h1).unwrap();
         exact.add(h2).unwrap();
+        exact.add(h3).unwrap();
         let doc = json!({"dispatch_hold": exact});
         rules_hub.doc_create(RULES, doc).await.unwrap();
 
@@ -861,9 +1020,10 @@ mod tests {
         assert_eq!(
             done.text,
             concat!(
-                "ID  SCOPE                  UNTIL             BY          REASON\n",
-                "#1  every seat on build-1  -                 operator    maintenance\n",
-                "#2  role impl              20261218T170000Z  controller  cutover"
+                "ID  SCOPE                                                 UNTIL             BY          REASON\n",
+                "#1  every seat on build-1 (except controller and deputy)  -                 operator    maintenance\n",
+                "#2  role impl                                             20261218T170000Z  controller  cutover\n",
+                "#3  every seat (except controller and deputy)             -                 李          fleet pause"
             )
         );
         assert_eq!(done.value, json!({"holds": exact.holds}));
@@ -886,6 +1046,8 @@ mod tests {
         });
         let task = json!({"kind": "task", "task": {"repo": "hgl-ai", "issue": 5449}});
         let acct = json!({"kind": "account", "account": "claude-a"});
+        let mut wide_row = mk_hold(None, &[], "中文");
+        wide_row.by = "李四".into();
         let cases = [
             messy,
             covers_hold(future, "unknown scope"),
@@ -893,6 +1055,7 @@ mod tests {
             covers_hold(task, "task pause"),
             covers_hold(acct, "account pause"),
             covers_hold(worker, "worker pause"),
+            wide_row,
         ];
         let mut rich = Holds::default();
         for h in cases {
@@ -910,27 +1073,128 @@ mod tests {
         assert!(rows[1].ends_with('…'), "{}", rows[1]);
         assert!(rows[2].contains("[redacted]"), "{}", rows[2]);
         let r3 = rows[3];
-        assert!(r3.contains("every seat on build-2 (restart)"));
+        let want = "every seat on build-2 (restart, including controller and deputy)";
+        assert!(r3.contains(want), "{r3}");
         let r4 = rows[4];
         assert!(r4.contains("task hgl-ai#5449"), "{r4}");
         let r5 = rows[5];
         assert!(r5.contains("account claude-a"), "{r5}");
         let r6 = rows[6];
         assert!(r6.contains("seat impl-hgl-ai#5449"), "{r6}");
+        let r7 = rows[7];
+        let fleet = "every seat (except controller and deputy)";
+        assert!(r7.contains(fleet), "{r7}");
         for row in &rows {
             assert_eq!(*row, row.trim_end(), "trailing: {row:?}");
         }
-        // Check column alignment in chars across every row.
+        // Check column alignment in terminal display columns across every row.
         let header = rows[0];
         let cols = ["ID", "SCOPE", "UNTIL", "BY", "REASON"];
-        let starts: Vec<usize> = cols.iter().map(|h| header.find(h).unwrap()).collect();
+        let starts: Vec<usize> = cols
+            .iter()
+            .map(|h| display_width(&header[..header.find(h).unwrap()]))
+            .collect();
         for row in &rows[1..] {
-            let chars: Vec<char> = row.chars().collect();
+            let mut col_of = Vec::new();
+            let mut width = 0;
+            for c in row.chars() {
+                col_of.push((width, c));
+                width += char_width(c);
+            }
             for &start in &starts[1..] {
-                assert_eq!(chars[start - 2], ' ', "col {start}");
-                assert_eq!(chars[start - 1], ' ', "col {start}");
-                assert_ne!(chars[start], ' ', "col {start}");
+                assert!(col_of.contains(&(start - 2, ' ')), "col {start}");
+                assert!(col_of.contains(&(start - 1, ' ')), "col {start}");
+                let at = col_of.iter().find(|&&(w, _)| w == start);
+                assert!(at.is_some_and(|&(_, c)| c != ' '), "col {start}");
             }
         }
+    }
+
+    #[test]
+    fn hold_list_json_flag_goes_through_command_entrypoint() {
+        use hgl_ai_kit::command::{Command, Ctx, EXIT_OK, run as run_cli};
+
+        struct RulesCmd(std::sync::Arc<dyn Hub>);
+        impl Command for RulesCmd {
+            fn unit(&self) -> &str {
+                "rules"
+            }
+            fn version(&self) -> &str {
+                "0.1.0"
+            }
+            fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let hub = self.0.as_ref();
+                let req = ctx.request.as_ref();
+                rt.block_on(crate::command::run(hub, &ctx.args, req))
+            }
+        }
+
+        let (bus, _) = hub::memory::MemoryHub::scripted();
+        let rules_hub = bus.connect("rules");
+        let op = std::sync::Arc::new(bus.connect("operator"));
+
+        let h1 = mk_hold(Some("h1"), &[], "expired");
+        let h1 = until_hold(h1, "20261217T235959Z");
+        let h2 = mk_hold(Some("h1"), &[], "active");
+        let h2 = until_hold(h2, "20261218T000500Z");
+        let worker = json!({
+            "kind": "seat",
+            "seat": {"kind": "worker", "role": "impl", "repo": "hgl-ai", "issue": 7}
+        });
+        let h3 = covers_hold(worker, "worker hold");
+        let mut hs = Holds::default();
+        for h in [h1, h2, h3] {
+            hs.add(h).unwrap();
+        }
+        let doc = json!({"dispatch_hold": hs});
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(rules_hub.doc_create(RULES, doc)).unwrap();
+
+        let cmd = RulesCmd(op);
+        let invoke = |args: &[&str]| -> (i32, String, String) {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let mut stdin = std::io::empty();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_cli(&cmd, &args, &mut stdin, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            let err = String::from_utf8(err).unwrap();
+            (code, out, err)
+        };
+
+        let args = ["hold", "list", "--host", "h1", "--active", "--json"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"holds": [hs.holds[1]]}));
+
+        let args = ["--json", "hold", "list", "--seat", "impl-hgl-ai#7"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"holds": [hs.holds[2]]}));
+
+        let args = ["hold", "list", "--role", "triage", "--json"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({"holds": []}));
+
+        let args = ["hold", "list", "--host", "h1", "--active"];
+        let (code, out, err) = invoke(&args);
+        assert_eq!(code, EXIT_OK);
+        assert!(err.is_empty(), "{err}");
+        assert!(out.starts_with("ID  SCOPE"), "{out}");
+        assert!(out.contains("#2"), "{out}");
+        assert!(!out.contains("#1"), "{out}");
     }
 }
