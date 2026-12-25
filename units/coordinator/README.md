@@ -468,7 +468,7 @@ up a decision.
 | `document_reads` | 64 | 1 to 1024 | Documents asked for at once |
 | `not_run_wait_seconds` | 60 | 1 to 86400 | Seconds before work that was not run is first asked for again, where the rules have no `stall_limits.not_run_wait` (see "Work that was not run") |
 | `override_request_seconds` | 300 | 1 to 86400 | Seconds that `hgl-ai coordinator override` waits for the answer, without `--wait` |
-| `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer |
+| `again_request_seconds` | 70 | 1 to 3600 | Seconds that `hgl-ai coordinator again` waits for the answer. In a turn the bridge's deadline counts as well (see below) |
 | `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -479,8 +479,14 @@ An escalation can quote the judge's text, so its detail is cut by the two
 see more.
 
 A command reads the host file of the place where it runs. If there is no
-file, as in a turn, or no such table, the defaults apply. It names a bad value
-on standard error and uses its default.
+file, as can be in a turn, or no such table, the defaults apply. It names a bad
+value, or a file that it cannot read, on standard error and uses the default.
+
+In a turn, `again` goes by the relay, and two deadlines count. The bridge gives
+the request 60 seconds on the hub, whatever `again_request_seconds` is, so a
+longer wait gains nothing. The setting ends only the command's own wait. With
+less than 60 the command can end with the outcome unknown and no request ID,
+while the coordinator can still take the request. Keep it above 60 there.
 
 The coordinator reads the file again for each message and health check, so
 a change needs no restart. A waiting review uses a new search limit at its

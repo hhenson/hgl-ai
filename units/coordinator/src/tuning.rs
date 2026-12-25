@@ -8,6 +8,7 @@ use hgl_ai_kit::{
     settings::{self, ConfigError},
 };
 use std::{
+    io::ErrorKind,
     ops::RangeInclusive,
     path::PathBuf,
     sync::{Mutex, PoisonError},
@@ -75,7 +76,8 @@ pub struct Tuning {
     /// Seconds that the command `override` waits for its answer, without
     /// `--wait`.
     pub override_request_seconds: usize,
-    /// Seconds that the command `again` waits for its answer.
+    /// Seconds that the command `again` waits for its answer. In a turn the
+    /// bridge sets the request's own deadline, and this ends only the command.
     pub again_request_seconds: usize,
 }
 
@@ -274,7 +276,12 @@ impl Tuning {
         };
         let bad = match settings::load_from::<Own>(&path, "coordinator") {
             Ok(own) => tuning.apply(own.tuning.as_ref()),
-            Err(ConfigError::Read { .. }) => Vec::new(),
+            Err(ConfigError::Read { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Vec::new()
+            }
+            Err(ConfigError::Read { source, .. }) => {
+                vec![format!("the host file cannot be read ({})", source.kind())]
+            }
             // The parser's error can quote the file, so it is not shown.
             Err(_) => vec!["the host file does not hold valid coordinator settings".into()],
         };
@@ -553,6 +560,15 @@ mod tests {
             );
         }
         std::fs::remove_file(&path).unwrap();
+
+        // A file that is there and cannot be read is no missing one.
+        let ctx = command::Ctx {
+            host_file: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        let (tuning, found) = Tuning::of_command(&ctx);
+        assert_eq!((tuning, found.len()), (Tuning::default(), 1));
+        assert!(found[0].contains("cannot be read"), "{}", found[0]);
     }
 
     #[test]
