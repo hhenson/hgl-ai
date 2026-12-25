@@ -6,7 +6,7 @@ use crate::{
     room::assigned,
     step::{assign, over, refusal, request, set_aside, take},
 };
-use hgl_ai_kit::{State, hub::memory::Stored};
+use hgl_ai_kit::{Level, State, hub::memory::Stored};
 use sha2::{Digest, Sha256};
 
 pub(super) const U: u64 = 73;
@@ -671,10 +671,11 @@ async fn a_cut_at_any_write_gives_one_review() {
     }
 }
 
-/// The bind can still win, so the task keeps the reviewer that it asked for.
+/// A bind with no answer is `NotYet`: nothing is sent, and the next request
+/// retires the unsent order before asking anew, reusing the bound reviewer.
 #[tokio::test]
 async fn a_bind_with_no_answer_is_not_yet_and_is_finished_later() {
-    let (p, _, ctx) = setup_landed().await;
+    let (mut p, unit, ctx) = setup_landed().await;
     let (d, m) = (service(), wanted("rel-1", |_| ()));
     let (first, request) = tokio::join!(d.request(&ctx, &m), async {
         let is_bind = |m: Message| m.env.kind == "req.bridge.bind";
@@ -689,9 +690,125 @@ async fn a_bind_with_no_answer_is_not_yet_and_is_finished_later() {
     assert!(asks(&p).is_empty());
     bridge_wrote(&p, &request).await;
     let id = accepted(&ctx, "rel-2").await;
-    assert_eq!(request.body["step"], *id);
+    assert_ne!(request.body["step"], *id);
+    let steps = decisions(&p, "review");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].env.id, request.body["step"]);
+    assert_eq!(steps[1].env.id, id);
     assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1));
+    assert_eq!(
+        asks(&p)[0].env.about.as_ref().unwrap().step.as_ref(),
+        Some(&id)
+    );
     assert_eq!(not_yet(&ctx, "rel-1").await, why);
+    assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Settling an unanswered bind after `NotYet` via `evt.bridge.seat` or
+/// `bind-again` retires the unsent order without sending `note.review`, so the
+/// next request ID owns the single review.
+#[tokio::test]
+async fn a_bind_answered_not_yet_sends_no_note_when_the_bridge_catches_up() {
+    for how in ["seat", "written", "voided"] {
+        let (mut p, unit, ctx) = setup_landed().await;
+        let m = wanted("rel-1", |_| ());
+        let (first, request) = unanswered(&p, reply(&ctx, &m)).await;
+        let why = of_refused(first, true);
+        assert!(why.contains("did not answer the bind"), "{how}: {why}");
+        assert!(asks(&p).is_empty(), "{how}");
+        assert_eq!(crate::open_binds(&ctx).await.0, Level::Warn, "{how}");
+
+        match how {
+            "seat" => {
+                bridge_wrote(&p, &request).await;
+                let mut bound = event("bridge/evt.bridge.seat.v1.examples/ok/bound", 0);
+                bound.env.id = "bound-73".into();
+                bound.body["seat"] = request.body["worker"].clone();
+                bound.body["role"] = json!("reviewer");
+                bound.body["runtime"] = json!("codex");
+                bound.body["family"] = json!("independent");
+                bound.body["model"] = json!(NEON);
+                bound.body["account"] = json!("codex-b");
+                bound.body["task"] = json!({"repo":"demo","issue":U});
+                bound.body["binding"] = json!({
+                    "host":"host-b","number":1,"model":NEON,"account":"codex-b","level":"full"
+                });
+                inject(&p, &mut bound);
+                for _ in 0..2 {
+                    play(&ctx, &bound).await;
+                }
+                assert!(asks(&p).is_empty(), "{how}");
+                assert_eq!(decisions(&p, "review").len(), 1, "{how}");
+                assert_eq!(decisions(&p, "review")[0].env.id, request.body["step"]);
+            }
+            "written" => {
+                bridge_wrote(&p, &request).await;
+                p.clock.advance(chrono::Duration::seconds(300));
+                let due = crate::binds_due(&p, &ctx, 1).await.remove(0);
+                for _ in 0..2 {
+                    play(&ctx, &due).await;
+                }
+                assert!(asks(&p).is_empty(), "{how}");
+                assert_eq!(decisions(&p, "review").len(), 1, "{how}");
+                assert_eq!(decisions(&p, "review")[0].env.id, request.body["step"]);
+            }
+            "voided" => {
+                p.clock.advance(chrono::Duration::seconds(300));
+                let due = crate::binds_due(&p, &ctx, 1).await.remove(0);
+                tokio::join!(play(&ctx, &due), async {
+                    p.hub.until(|_| binds(&p).len() == 2).await;
+                    let void = binds(&p).pop().unwrap();
+                    assert_eq!(void.body["void"], true);
+                    let key = format!("doc.bridge.seat.worker.review.demo.{U}");
+                    let bridge = p.connect("bridge.host-b");
+                    bridge
+                        .doc_create(
+                            &key,
+                            json!({
+                                "seat":request.body["worker"],"repo":"demo","issue":U,
+                                "bindings":[],"voided":[1]
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    bridge
+                        .answer(&void, Reply::done().body(&void.env.id))
+                        .await
+                        .unwrap();
+                });
+                assert!(asks(&p).is_empty(), "{how}");
+                assert!(decisions(&p, "review").is_empty(), "{how}");
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok, "{how}");
+        assert_eq!(not_yet(&ctx, "rel-1").await, why, "{how}");
+        assert!(asks(&p).is_empty(), "{how}");
+
+        let answering = p.answer_requests(&unit).await;
+        let id = accepted(&ctx, "rel-2").await;
+        assert_ne!(request.body["step"], *id, "{how}");
+        let (notes, steps) = (asks(&p), decisions(&p, "review"));
+        assert_eq!(notes.len(), 1, "{how}");
+        assert_eq!(
+            notes[0].env.about.as_ref().unwrap().step.as_ref(),
+            Some(&id),
+            "{how}"
+        );
+        if how == "voided" {
+            assert_eq!(steps.len(), 1, "{how}");
+            assert_eq!(binds(&p).len(), 3, "{how}");
+            assert_eq!(binds(&p)[2].body["number"], 2, "{how}");
+        } else {
+            assert_eq!(steps.len(), 2, "{how}");
+            assert_eq!(binds(&p).len(), 1, "{how}");
+        }
+        assert_eq!(steps.last().unwrap().env.id, id, "{how}");
+        assert!(answering.findings().is_empty(), "{how}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new(), "{how}");
+    }
 }
 
 /// The turns that are left have no gap, and yet do not show every writer.
@@ -871,6 +988,7 @@ async fn a_pick_that_was_bound_and_given_up_gets_no_note_after_a_cut() {
         ("doc.coordinator.pool", 1),
         ("doc.coordinator.pool", 2),
         ("doc.coordinator.pool", 3),
+        ("doc.coordinator.pool", 4),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
     ] {
@@ -889,7 +1007,7 @@ async fn a_pick_that_was_bound_and_given_up_gets_no_note_after_a_cut() {
         assert_eq!((steps.len(), notes.len()), (2, 1), "{at}");
         assert_eq!(steps[0].body["binding"]["model"], NEON, "{at}");
         assert_ne!(steps[1].body["binding"]["model"], NEON, "{at}");
-        assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{at}");
+        assert!(steps[1].body.get("supersedes").is_none(), "{at}");
         assert_eq!(steps[1].env.id, id, "{at}");
         let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
         assert_eq!(step, Some(&id), "{at}");
