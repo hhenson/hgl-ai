@@ -4950,7 +4950,10 @@ fn health_command_detects_bad_settings_work_root_git_locks_and_usage() {
         .unwrap();
     assert_eq!(locks["level"], "warn", "{v}");
     let detail = locks["detail"].as_str().unwrap();
-    assert!(detail.contains("(stale)"), "{detail}");
+    assert!(
+        detail.contains("(stale)") || detail.contains("(status unknown)"),
+        "{detail}"
+    );
 
     // Extra positional argument and --request (even with malformed JSON) return EXIT_USAGE.
     let (code, out, err) = run(&host, &["tree", "health", "unexpected"], "", None);

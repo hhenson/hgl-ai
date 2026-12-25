@@ -2121,39 +2121,16 @@ pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
     }
 }
 
-/// Status of a Git `.lock` file inspected read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GitLockState {
-    /// A live process currently holds the lock file open.
-    Held,
-    /// No live process was found holding the lock file open.
-    Stale,
-    /// Open-file ownership could not be determined reliably.
-    Unknown,
-}
-
-/// Inspect whether some running process has `path` open, without modifying it.
-pub(crate) fn probe_git_lock(path: &Path) -> GitLockState {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return GitLockState::Unknown;
-    };
-    if !meta.is_file() {
-        return GitLockState::Stale;
-    }
-    probe_git_lock_meta(path, &meta)
-}
-
-fn probe_git_lock_meta(path: &Path, meta: &std::fs::Metadata) -> GitLockState {
+/// Whether some process has `path` open: `/proc` on Linux, `lsof` elsewhere; unknown
+/// counts as held unless the file is older than an hour.
+fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
         let id = (meta.dev(), meta.ino());
         let Ok(procs) = std::fs::read_dir("/proc") else {
-            return GitLockState::Unknown;
+            return true;
         };
-        if std::fs::read_dir("/proc/self/fd").is_err() {
-            return GitLockState::Unknown;
-        }
         for p in procs.flatten() {
             let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
                 continue;
@@ -2162,25 +2139,25 @@ fn probe_git_lock_meta(path: &Path, meta: &std::fs::Metadata) -> GitLockState {
                 .flatten()
                 .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == id))
             {
-                return GitLockState::Held;
+                return true;
             }
         }
         let _ = path;
-        GitLockState::Stale
+        false
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = meta;
         let run = |program: &str| {
             std::process::Command::new(program)
                 .arg("-t")
                 .arg("--")
                 .arg(path)
                 .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .output()
+                .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         };
-        let output = {
+        let probe = || {
             #[cfg(target_os = "macos")]
             {
                 run("/usr/sbin/lsof").or_else(|_| run("lsof"))
@@ -2190,40 +2167,7 @@ fn probe_git_lock_meta(path: &Path, meta: &std::fs::Metadata) -> GitLockState {
                 run("lsof")
             }
         };
-        match output {
-            Ok(out) => {
-                if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                    GitLockState::Held
-                } else if out.status.success()
-                    || (out.status.code() == Some(1) && out.stderr.is_empty())
-                {
-                    GitLockState::Stale
-                } else {
-                    GitLockState::Unknown
-                }
-            }
-            Err(_) => GitLockState::Unknown,
-        }
-    }
-}
-
-/// Whether some process has `path` open: `/proc` on Linux, `lsof` elsewhere; unknown
-/// counts as held unless the file is older than an hour.
-fn held_open(path: &Path, meta: &std::fs::Metadata) -> bool {
-    match probe_git_lock_meta(path, meta) {
-        GitLockState::Held => true,
-        GitLockState::Stale => false,
-        GitLockState::Unknown => {
-            #[cfg(target_os = "linux")]
-            {
-                true
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
-                held_open_or_age(Err(std::io::Error::other("lsof unavailable")), age)
-            }
-        }
+        held_open_or_age(probe(), meta.modified().ok().and_then(|t| t.elapsed().ok()))
     }
 }
 

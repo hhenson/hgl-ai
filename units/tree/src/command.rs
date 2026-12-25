@@ -783,12 +783,148 @@ fn check_git(
     }
 }
 
+/// Status of a Git `.lock` file inspected read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitLockState {
+    /// A live process currently holds the lock file open.
+    Held,
+    /// No live process was found holding the lock file open.
+    Stale,
+    /// Open-file ownership could not be determined reliably.
+    Unknown,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_vanished(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn scan_proc_lock(
+    proc_root: &Path,
+    target_id: (u64, u64),
+    in_host_pid_ns: bool,
+    read_fds: impl Fn(&Path) -> std::io::Result<Vec<PathBuf>>,
+    stat_fd: impl Fn(&Path) -> std::io::Result<(u64, u64)>,
+) -> GitLockState {
+    let Ok(procs) = std::fs::read_dir(proc_root) else {
+        return GitLockState::Unknown;
+    };
+    let mut incomplete = !in_host_pid_ns;
+    for entry in procs {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        let name = entry.file_name();
+        let is_pid = name
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_pid {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let fds = match read_fds(&fd_dir) {
+            Ok(fds) => fds,
+            Err(e) if is_vanished(&e) => continue,
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
+        };
+        for fd in fds {
+            match stat_fd(&fd) {
+                Ok(id) if id == target_id => return GitLockState::Held,
+                Ok(_) => {}
+                Err(e) if is_vanished(&e) => {}
+                Err(_) => incomplete = true,
+            }
+        }
+    }
+    if incomplete {
+        GitLockState::Unknown
+    } else {
+        GitLockState::Stale
+    }
+}
+
+/// Inspect whether some running process has `path` open, without modifying it.
+fn probe_git_lock(path: &Path) -> GitLockState {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return GitLockState::Unknown;
+    };
+    if !meta.is_file() {
+        return GitLockState::Unknown;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        const HOST_PIDS: &str = "pid:[4026531836]";
+        let ns = std::fs::read_link("/proc/self/ns/pid");
+        let in_host_pid_ns = ns.is_ok_and(|n| n.as_os_str() == HOST_PIDS);
+        let id = (meta.dev(), meta.ino());
+        let read_fds = |dir: &Path| -> std::io::Result<Vec<PathBuf>> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir)? {
+                match entry {
+                    Ok(e) => out.push(e.path()),
+                    Err(e) if is_vanished(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(out)
+        };
+        let stat_fd = |fd: &Path| -> std::io::Result<(u64, u64)> {
+            let m = std::fs::metadata(fd)?;
+            Ok((m.dev(), m.ino()))
+        };
+        scan_proc_lock(Path::new("/proc"), id, in_host_pid_ns, read_fds, stat_fd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = meta;
+        let run = |program: &str| {
+            std::process::Command::new(program)
+                .arg("-t")
+                .arg("--")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+        };
+        let output = {
+            #[cfg(target_os = "macos")]
+            {
+                run("/usr/sbin/lsof").or_else(|_| run("lsof"))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                run("lsof")
+            }
+        };
+        match output {
+            Ok(out) => {
+                if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                    GitLockState::Held
+                } else if out.status.success()
+                    || (out.status.code() == Some(1) && out.stderr.is_empty())
+                {
+                    GitLockState::Stale
+                } else {
+                    GitLockState::Unknown
+                }
+            }
+            Err(_) => GitLockState::Unknown,
+        }
+    }
+}
+
 #[derive(Default)]
 struct LockFindings {
     items: Vec<String>,
     truncated: bool,
     held_git_locks: usize,
-    unknown_git_locks: usize,
+    needs_verify: bool,
 }
 
 impl LockFindings {
@@ -814,10 +950,20 @@ impl LockFindings {
             GitLockState::Held => self.held_git_locks += 1,
             GitLockState::Stale => self.push(format!("{rel} (stale)")),
             GitLockState::Unknown => {
-                self.unknown_git_locks += 1;
+                self.needs_verify = true;
                 self.push(format!("{rel} (status unknown)"));
             }
         }
+    }
+
+    fn record_unexpected_lock(&mut self, rel: String, is_symlink: bool) {
+        self.needs_verify = true;
+        let kind = if is_symlink {
+            "unexpected symlink"
+        } else {
+            "unexpected file type"
+        };
+        self.push(format!("{rel} ({kind})"));
     }
 }
 
@@ -858,6 +1004,14 @@ fn is_valid_clone_lock_name(name: &str) -> bool {
     !crate::work_locks::is_turn_lock(name) && check_task_repo(stem).is_ok()
 }
 
+fn same_regular_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+        return false;
+    };
+    ma.is_file() && mb.is_file() && ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
 fn scan_git_dir(
     dir: &Path,
     rel_prefix: &str,
@@ -870,10 +1024,12 @@ fn scan_git_dir(
         return;
     }
     if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.needs_verify = true;
         findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
+        findings.needs_verify = true;
         findings.push(format!("unreadable: {rel_prefix}"));
         return;
     };
@@ -882,6 +1038,7 @@ fn scan_git_dir(
             break;
         }
         let Ok(entry) = entry else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel_prefix}"));
             continue;
         };
@@ -889,6 +1046,7 @@ fn scan_git_dir(
         let name_str = name.to_string_lossy();
         let rel = format!("{rel_prefix}/{name_str}");
         let Ok(ty) = entry.file_type() else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
@@ -897,7 +1055,11 @@ fn scan_git_dir(
             continue;
         }
         if !ty.is_dir() && name_str.ends_with(".lock") {
-            findings.record_git_lock(&entry.path(), rel, lock_probe);
+            if ty.is_file() {
+                findings.record_git_lock(&entry.path(), rel, lock_probe);
+            } else {
+                findings.record_unexpected_lock(rel, ty.is_symlink());
+            }
             continue;
         }
         if !ty.is_dir() {
@@ -929,10 +1091,12 @@ fn scan_worktrees_dir(
         return;
     }
     if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.needs_verify = true;
         findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
+        findings.needs_verify = true;
         findings.push(format!("unreadable: {rel_prefix}"));
         return;
     };
@@ -941,6 +1105,7 @@ fn scan_worktrees_dir(
             break;
         }
         let Ok(entry) = entry else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel_prefix}"));
             continue;
         };
@@ -948,13 +1113,18 @@ fn scan_worktrees_dir(
         let name_str = name.to_string_lossy();
         let rel = format!("{rel_prefix}/{name_str}");
         let Ok(ty) = entry.file_type() else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
         if is_temp_artifact(&name_str) {
             findings.push(rel);
         } else if !ty.is_dir() && name_str.ends_with(".lock") {
-            findings.record_git_lock(&entry.path(), rel, lock_probe);
+            if ty.is_file() {
+                findings.record_git_lock(&entry.path(), rel, lock_probe);
+            } else {
+                findings.record_unexpected_lock(rel, ty.is_symlink());
+            }
         } else if ty.is_dir() {
             let path = entry.path();
             scan_git_dir(&path, &rel, depth + 1, false, lock_probe, findings);
@@ -973,10 +1143,12 @@ fn scan_modules_dir(
         return;
     }
     if depth > HEALTH_MAX_GIT_DEPTH {
+        findings.needs_verify = true;
         findings.push(format!("scan depth limit reached: {rel_prefix}"));
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
+        findings.needs_verify = true;
         findings.push(format!("unreadable: {rel_prefix}"));
         return;
     };
@@ -985,6 +1157,7 @@ fn scan_modules_dir(
             break;
         }
         let Ok(entry) = entry else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel_prefix}"));
             continue;
         };
@@ -992,6 +1165,7 @@ fn scan_modules_dir(
         let name_str = name.to_string_lossy();
         let rel = format!("{rel_prefix}/{name_str}");
         let Ok(ty) = entry.file_type() else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
@@ -1000,7 +1174,11 @@ fn scan_modules_dir(
             continue;
         }
         if !ty.is_dir() && name_str.ends_with(".lock") {
-            findings.record_git_lock(&entry.path(), rel, lock_probe);
+            if ty.is_file() {
+                findings.record_git_lock(&entry.path(), rel, lock_probe);
+            } else {
+                findings.record_unexpected_lock(rel, ty.is_symlink());
+            }
             continue;
         }
         if !ty.is_dir() {
@@ -1021,16 +1199,16 @@ fn scan_modules_dir(
 
 fn scan_locks_dir(dir: &Path, findings: &mut LockFindings) {
     let Ok(rd) = std::fs::read_dir(dir) else {
+        findings.needs_verify = true;
         findings.push("unreadable: clones/.locks".to_owned());
         return;
     };
-    let mut turn_locks: BTreeMap<String, String> = BTreeMap::new();
-    let mut turn_owners: BTreeMap<String, String> = BTreeMap::new();
     for entry in rd {
         if findings.full() {
             break;
         }
         let Ok(entry) = entry else {
+            findings.needs_verify = true;
             findings.push("unreadable: clones/.locks".to_owned());
             continue;
         };
@@ -1038,6 +1216,7 @@ fn scan_locks_dir(dir: &Path, findings: &mut LockFindings) {
         let name_str = name.to_string_lossy();
         let rel = format!("clones/.locks/{name_str}");
         let Ok(ty) = entry.file_type() else {
+            findings.needs_verify = true;
             findings.push(format!("unreadable: {rel}"));
             continue;
         };
@@ -1046,29 +1225,24 @@ fn scan_locks_dir(dir: &Path, findings: &mut LockFindings) {
             continue;
         }
         if let Some((hash, is_lock)) = parse_turn_lock_companion(&name_str) {
-            if is_lock {
-                turn_locks.insert(hash, name_str.into_owned());
+            let (self_ext, peer_ext) = if is_lock {
+                ("lock", "owner")
             } else {
-                turn_owners.insert(hash, name_str.into_owned());
+                ("owner", "lock")
+            };
+            let canonical_self = format!("turn-{hash}.{self_ext}");
+            let canonical_peer = format!("turn-{hash}.{peer_ext}");
+            let self_path = dir.join(&canonical_self);
+            let peer_path = dir.join(&canonical_peer);
+            let path = entry.path();
+            let same = name_str == canonical_self || same_regular_file(&path, &self_path);
+            if !same {
+                findings.push(rel);
+            } else if !peer_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                findings.push(format!("{rel} (missing .{peer_ext} companion)"));
             }
         } else if !is_valid_clone_lock_name(&name_str) {
             findings.push(rel);
-        }
-    }
-    for (hash, name) in &turn_locks {
-        if findings.full() {
-            break;
-        }
-        if !turn_owners.contains_key(hash) {
-            findings.push(format!("clones/.locks/{name} (missing .owner companion)"));
-        }
-    }
-    for (hash, name) in &turn_owners {
-        if findings.full() {
-            break;
-        }
-        if !turn_locks.contains_key(hash) {
-            findings.push(format!("clones/.locks/{name} (missing .lock companion)"));
         }
     }
 }
@@ -1434,23 +1608,23 @@ fn check_locks(work_root: &Path, lock_probe: &dyn Fn(&Path) -> GitLockState) -> 
     let extra = findings.items.len().saturating_sub(sample.len());
     let mut detail = if findings.truncated {
         format!(
-            "found {HEALTH_MAX_LOCK_FINDINGS}+ stale lock or temporary entries: {}, and more",
+            "{HEALTH_MAX_LOCK_FINDINGS}+ lock/workspace findings: {}, and more",
             sample.join(", ")
         )
     } else if extra > 0 {
         format!(
-            "found {} stale lock or temporary entries: {}, and {extra} more",
+            "{} lock/workspace findings: {}, and {extra} more",
             findings.items.len(),
             sample.join(", ")
         )
     } else {
         let noun = if findings.items.len() == 1 {
-            "entry"
+            "finding"
         } else {
-            "entries"
+            "findings"
         };
         format!(
-            "found {} stale lock or temporary {noun}: {}",
+            "{} lock/workspace {noun}: {}",
             findings.items.len(),
             sample.join(", ")
         )
@@ -1458,8 +1632,8 @@ fn check_locks(work_root: &Path, lock_probe: &dyn Fn(&Path) -> GitLockState) -> 
     if let Some(note) = held_note {
         detail.push_str(&format!("; {note}"));
     }
-    let fix = if findings.unknown_git_locks > 0 {
-        "verify no Git or tree process holds locks with unknown status before removing \
+    let fix = if findings.needs_verify {
+        "verify no Git or tree process holds affected locks before removing \
          stale locks or leftover directories"
     } else {
         "inspect and clean up stale locks or leftover directories once no tree command is running"
@@ -3253,7 +3427,7 @@ mod tests {
             .unwrap();
         assert_eq!(locks["level"], "warn", "{v}");
         let detail = locks["detail"].as_str().unwrap();
-        assert!(detail.contains("found 8 "), "{detail}");
+        assert!(detail.contains("8 lock/workspace findings:"), "{detail}");
         assert!(detail.contains("and 3 more"), "{detail}");
         assert!(locks["fix"].is_string());
 
@@ -3353,7 +3527,9 @@ mod tests {
         let locks = &v["checks"][3];
         assert_eq!(locks["level"], "warn", "{v}");
         let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("1 lock/workspace finding:"), "{detail}");
         assert!(detail.contains("(status unknown)"), "{detail}");
+        assert!(!detail.contains("stale lock"), "{detail}");
         let fix = locks["fix"].as_str().unwrap();
         assert!(fix.contains("verify"), "{fix}");
 
@@ -3439,11 +3615,26 @@ mod tests {
         let locks = &v["checks"][3];
         assert_eq!(locks["level"], "warn", "{v}");
         let detail = locks["detail"].as_str().unwrap();
-        assert!(detail.contains("found 4 "), "{detail}");
+        assert!(detail.contains("4 lock/workspace findings:"), "{detail}");
         assert!(detail.contains("clones/.locks/orphan.owner"), "{detail}");
         assert!(detail.contains("missing .owner companion"), "{detail}");
         assert!(detail.contains("missing .lock companion"), "{detail}");
         assert!(detail.contains("clones/.locks/.hidden.lock"), "{detail}");
+
+        // On a case-sensitive filesystem, lowercase .lock + uppercase .owner are NOT a valid pair.
+        let lower_lock = locks_dir.join(format!("turn-{}.lock", "e".repeat(64)));
+        let upper_owner = locks_dir.join(format!("turn-{}.owner", "E".repeat(64)));
+        std::fs::write(&lower_lock, "").unwrap();
+        std::fs::write(&upper_owner, "").unwrap();
+        let lower_owner = locks_dir.join(format!("turn-{}.owner", "e".repeat(64)));
+        let case_sensitive = !lower_owner.exists();
+        if case_sensitive {
+            let (code, out, _) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+            assert_eq!(code, 0, "{out}");
+            let v: Value = serde_json::from_str(&out).unwrap();
+            let detail = v["checks"][3]["detail"].as_str().unwrap();
+            assert!(detail.contains("6 lock/workspace findings:"), "{detail}");
+        }
     }
 
     #[test]
@@ -3587,5 +3778,133 @@ mod tests {
             let err_str = String::from_utf8(err).unwrap();
             assert!(err_str.contains(HEALTH_USAGE), "{raw:?}: {err_str}");
         }
+    }
+
+    #[test]
+    fn proc_lock_scan_returns_unknown_on_denied_fds_and_held_on_positive_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let proc = temp.path();
+        std::fs::create_dir(proc.join("10")).unwrap();
+        std::fs::create_dir(proc.join("20")).unwrap();
+        std::fs::create_dir(proc.join("30")).unwrap();
+        let target = (7, 42);
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let gone = || std::io::Error::from(std::io::ErrorKind::NotFound);
+
+        // All readable, no match -> Stale.
+        let state = scan_proc_lock(proc, target, true, |_| Ok(vec![]), |_| Ok((1, 1)));
+        assert_eq!(state, GitLockState::Stale);
+
+        // Vanished process with all others readable -> Stale.
+        let state = scan_proc_lock(
+            proc,
+            target,
+            true,
+            |d| {
+                if d.parent().unwrap().ends_with("20") {
+                    Err(gone())
+                } else {
+                    Ok(vec![])
+                }
+            },
+            |_| Ok((1, 1)),
+        );
+        assert_eq!(state, GitLockState::Stale);
+
+        // Denied fd directory with no match -> Unknown (never Stale).
+        let state = scan_proc_lock(
+            proc,
+            target,
+            true,
+            |d| {
+                if d.parent().unwrap().ends_with("10") {
+                    Err(denied())
+                } else {
+                    Ok(vec![])
+                }
+            },
+            |_| Ok((1, 1)),
+        );
+        assert_eq!(state, GitLockState::Unknown);
+
+        // Denied fd metadata with no match -> Unknown.
+        let state = scan_proc_lock(
+            proc,
+            target,
+            true,
+            |d| Ok(vec![d.join("3")]),
+            |fd| {
+                if fd.parent().unwrap().parent().unwrap().ends_with("20") {
+                    Err(denied())
+                } else {
+                    Ok((1, 1))
+                }
+            },
+        );
+        assert_eq!(state, GitLockState::Unknown);
+
+        // Positive inode match wins even when another process's fd dir is denied.
+        let state = scan_proc_lock(
+            proc,
+            target,
+            true,
+            |d| {
+                let p = d.parent().unwrap();
+                if p.ends_with("10") {
+                    Err(denied())
+                } else if p.ends_with("30") {
+                    Ok(vec![d.join("5")])
+                } else {
+                    Ok(vec![])
+                }
+            },
+            |fd| {
+                if fd.ends_with("5") {
+                    Ok(target)
+                } else {
+                    Ok((1, 1))
+                }
+            },
+        );
+        assert_eq!(state, GitLockState::Held);
+
+        // Non-host PID namespace returns Unknown on no match, Held on positive match.
+        let state = scan_proc_lock(proc, target, false, |_| Ok(vec![]), |_| Ok((1, 1)));
+        assert_eq!(state, GitLockState::Unknown);
+        let state = scan_proc_lock(
+            proc,
+            target,
+            false,
+            |d| Ok(vec![d.join("5")]),
+            |_| Ok(target),
+        );
+        assert_eq!(state, GitLockState::Held);
+    }
+
+    #[test]
+    fn health_reports_symlink_git_lock_as_unexpected_not_stale() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let clone_dir = work.join("clones/demo");
+        std::fs::create_dir_all(&clone_dir).unwrap();
+        let target = root.join("outside-file");
+        std::fs::write(&target, "").unwrap();
+        symlink(&target, clone_dir.join("index.lock")).unwrap();
+        let host = host_file(&root);
+
+        let stub = StubHealthTree::ok();
+        let (code, out, err) = run_stub_health(&stub, &host, &["tree", "health", "--json"], "");
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let locks = &v["checks"][3];
+        assert_eq!(locks["level"], "warn", "{v}");
+        let detail = locks["detail"].as_str().unwrap();
+        assert!(detail.contains("(unexpected symlink)"), "{detail}");
+        assert!(!detail.contains("(stale)"), "{detail}");
+        let fix = locks["fix"].as_str().unwrap();
+        assert!(fix.contains("verify"), "{fix}");
     }
 }
