@@ -167,7 +167,7 @@ impl fmt::Display for Judgement {
 }
 
 /// Which receipts, by EVT place, cannot take the last stage of a path: those
-/// whose request went out before the designer's read of a contract change
+/// whose request went out before the designer's read of the change
 /// (#2693). The policy knows nothing of that read.
 #[derive(Debug)]
 pub(crate) enum Held {
