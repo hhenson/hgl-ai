@@ -10,7 +10,7 @@ use hgl_ai_kit::{
 };
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::HashSet, fs::File, sync::Arc};
+use std::{collections::HashSet, fs, sync::Arc};
 
 const BUILT_SCHEMAS: &str = include_str!(concat!(env!("OUT_DIR"), "/schemas.json"));
 
@@ -32,10 +32,7 @@ impl Command for Program {
         let mut checks = Vec::with_capacity(3);
         match load_hub_settings(ctx) {
             Ok(hub) => {
-                checks.push(Check::ok(
-                    "settings",
-                    format!("[state.hub] {}", single_line(&hub.url, 256)),
-                ));
+                checks.push(Check::ok("settings", "[state.hub] loaded"));
                 checks.push(check_credential(&hub));
             }
             Err(error) => {
@@ -125,7 +122,24 @@ fn check_credential(hub: &HubSettings) -> Check {
             );
         }
     };
-    match File::open(&path) {
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Check::fail(
+                "credential",
+                single_line(&format!("opening {}: {error}", path.display()), 256),
+                "check that the [state.hub] credential file exists and is readable",
+            );
+        }
+    };
+    if !meta.is_file() {
+        return Check::fail(
+            "credential",
+            single_line(&format!("{} is not a regular file", path.display()), 256),
+            "point [state.hub] credential at the state NKey file",
+        );
+    }
+    match fs::File::open(&path) {
         Ok(file) => match file.metadata() {
             Ok(meta) if meta.is_file() => Check::ok("credential", "readable"),
             Ok(_) => Check::fail(

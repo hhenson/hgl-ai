@@ -40,10 +40,11 @@ JSON output masks secrets and otherwise keeps every value whole.
 diagnostic checks without connecting to the hub: `settings` verifies `[state.hub]`
 in the host file, `credential` verifies that its credential file exists and is
 readable, and `schemas` verifies that the built-in contract schemas compile cleanly.
-With `--json` it emits `health.v1` JSON; extra arguments and `--request` are refused
-with a usage error.
-In a control seat's turn a command goes by the turn's relay and reads no host
-file (hgl-ai#3672). The bridge refuses `state override` there.
+With `--json` it emits `health.v1` JSON. `hgl-ai state health` refuses extra
+arguments and `--request` with a usage error.
+In a control seat's turn hub commands go by the turn's relay and read no host
+file (hgl-ai#3672), while `state health` always runs offline against the local
+host file. The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
 folds one document again, or a whole thread or timeline ("Recovery and limits",

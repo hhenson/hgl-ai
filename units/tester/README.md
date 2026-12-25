@@ -289,11 +289,15 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## Commands
 
-`hgl-ai test list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]`
-lists test runs from `doc.tester.run.*` in ascending run-ID order. `--status` accepts `queued`,
-`paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `--platform` accepts an operating
-system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`, `macos-arm64`,
-`macos-aarch64`); `--limit` takes a positive integer and keeps the last `N` matching runs.
+`hgl-ai test list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--host HOST] [--purpose PURPOSE] [--limit N]`
+lists test runs from `doc.tester.run.*` in ascending run-ID order, one line each: ID, status,
+repository, unit, platform, host, purpose and start time, with `-` for what a run does not
+have. `--json` gives the array of whole run documents, `[]` when none matches. `--status`
+accepts `queued`, `paused`, `running`, `pass`, `fail`, `not-run` or `stopped`; `--platform`
+accepts an operating system (`linux`, `macos`, `windows`) or `<os>-<arch>` (`linux-x86_64`,
+`macos-arm64`, `macos-aarch64`); `--host` takes the host that the run is on; `--purpose`
+accepts `iterate`, `ready`, `gate`, `custom`, `release`, `artifact` or `nightly`; `--limit`
+takes a positive integer and keeps the last `N` matching runs.
 
 `hgl-ai test speed [UNIT] [--platform PLATFORM]` summarizes measured durations (`count`,
 `median_ms`, `p90_ms`, `max_ms`, `hosts`, and per-step `steps` timings) of passed runs that

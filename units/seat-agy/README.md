@@ -16,7 +16,7 @@ no code, and ends a run as `spawn-failed` (#3031).
 
 Optional settings are `program` (default `agy` on PATH; must be a bare command
 name or an absolute path, #2816), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
+`max_line` (16 MiB), `usage_timeout` (2m), `login_timeout` (15m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
 CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
@@ -42,7 +42,8 @@ file is allowed. A missing or blank active token leaves the binding signed out
 even if the other file still holds an old token. `where` then unlinks the
 binding’s login and refuses with `no-login` (#2806). The exit of the CLI ends
 `login`, `usage` and the version check, with whatever is left of its process
-group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
+group (#2804). `health` shows the times in force. A bad `usage_timeout`,
+`login_timeout` (including zero for either), `cleanup_timeout` or
 `drain_timeout` stops no command: the last good one stays in force, kept in
 `.hgl-settings.json` in the binding root, and `health` warns. A command that
 updates that file reads the host file again under a lock, so an older value never
@@ -111,7 +112,7 @@ second end in the same millisecond is `<binding>.again-2.<end, UTC>`.
   longer (default `14d`), also after the native login is removed. The bridge
   calls `usage` at its own interval. A new time holds for what is there already;
   `0d` keeps nothing.
-- With a bad value the last good one stays in force, as for the two waits above,
+- With a bad value the last good one stays in force, as for the waits above,
   and `health` shows both. If the last good values cannot be read or kept,
   nothing is deleted, and `health` warns.
 - An earlier version refuses the key and deletes none of these: before a roll

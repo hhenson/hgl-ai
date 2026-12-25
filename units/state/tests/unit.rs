@@ -9718,7 +9718,7 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         text_a.starts_with(&format!("state {version}\n")),
         "{text_a}"
     );
-    assert!(text_a.contains("ok   settings: [state.hub] nats://127.0.0.1:4222\n"));
+    assert!(text_a.contains("ok   settings: [state.hub] loaded\n"));
     assert!(text_a.contains("ok   credential: readable\n"));
     assert!(text_a.contains("ok   schemas: "));
 
@@ -9772,6 +9772,26 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
     assert_health_v1(&mut schemas, &report);
     assert_eq!(check_of(&report, "credential")["level"], "fail");
 
+    // Symlink to a regular credential file passes; symlink to a directory fails.
+    #[cfg(unix)]
+    {
+        let link_file = dir.path().join("cred-link.nk");
+        std::os::unix::fs::symlink(&cred, &link_file).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_file);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "ok");
+
+        let link_dir = dir.path().join("dir-link.nk");
+        std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_dir);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_FAIL);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "fail");
+    }
+
     // Missing or bad `[state.hub]` fails `settings` while still verifying `schemas`.
     let missing_file = dir.path().join("absent.toml");
     let missing_arg = missing_file.to_str().unwrap();
@@ -9808,12 +9828,20 @@ fn state_health_checks_settings_credential_and_schemas_offline() {
         assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
     }
 
-    // Secrets in `[state.hub] url` are redacted in check detail.
+    // Configured URL (including password-only userinfo) is never echoed in either format.
     let secret = "pw".repeat(8);
-    write_host(&format!("nats://user:{secret}@127.0.0.1:4222"), &cred);
-    let (code, out, _) = run(&state_json);
-    assert_eq!(code, EXIT_OK);
-    assert!(!out.contains(&secret), "{out}");
+    for url in [
+        format!("nats://user:{secret}@127.0.0.1:4222"),
+        format!("nats://:{secret}@127.0.0.1:4222"),
+    ] {
+        write_host(&url, &cred);
+        for cmd in [&state_plain[..], &state_json[..]] {
+            let (code, out, _) = run(cmd);
+            assert_eq!(code, EXIT_OK);
+            assert!(!out.contains(&secret), "{out}");
+            assert!(!out.contains("127.0.0.1:4222"), "{out}");
+        }
+    }
 
     // `state health` rejects extra arguments and `--request` with Usage (exit 2).
     let (code, out, err) = run(&["state", "health", "extra", "--host-file", host_arg]);
