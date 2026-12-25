@@ -243,6 +243,20 @@ jobs:
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps cap-stopper-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      # A farm builder's step is under a Seatbelt profile and profiles cannot nest, so the
+      # nightly checks only the refusal there. This runner has no profile (hgl-ai#5198).
+      - name: v3 builder fetch under real Seatbelt
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        shell: bash
+        working-directory: units/builder
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/v3-builder
+        run: |
+          cargo test --locked --features integration --lib -- \
+            --exact integration::real_cap_lets_a_fetch_read_the_packages_beside_its_unit |
+            tee "$RUNNER_TEMP/v3-seatbelt.log"
+          # A filter that matches no test passes too.
+          grep '^test result: ok\. 1 passed' "$RUNNER_TEMP/v3-seatbelt.log"
       - name: Print failing build log excerpts
         if: failure()
         shell: bash
