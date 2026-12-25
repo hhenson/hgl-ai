@@ -7,7 +7,8 @@ unit = "builder"
 [[step]]
 name = "engine"
 run = "tests/hgl_ai_builder --skip real_cap_ --skip real_checks_"
-time = "20m"
+# The Mac needs 40m until its scratch lies in memory (hgl-ai#5453, in the next update).
+time = "40m"
 
 [[step]]
 name = "contracts"

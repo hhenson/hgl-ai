@@ -322,7 +322,7 @@ impl Settings {
                 false => channels.join(", "),
             },
             url(&self.console_url),
-            self.issue_url.as_deref().unwrap_or("none"),
+            url(&self.issue_url),
             match self.gate_speed.is_empty() {
                 true => "none".into(),
                 false => self.gate_speed.join(", "),
@@ -622,5 +622,29 @@ mod tests {
         assert_eq!(s.link(Some(&about)), "https://console.example/");
         s.console_url = None;
         assert_eq!(s.link(Some(&about)), "");
+    }
+
+    #[test]
+    fn shown_masks_url_credentials_query_and_fragment() {
+        let mut s = Settings::default();
+        let text = "\
+            console_url = 'https://u:SECRET-CP@console.example/?k=SECRET-CQ#SECRET-CF'\n\
+            issue_url = 'https://u:SECRET-IP@forge.example/{repo}/{n}?k=SECRET-IQ#SECRET-IF'\n";
+        assert!(s.apply(&table(text)).is_empty());
+        let shown = s.shown();
+        let console = "console_url https://console.example/,";
+        let issue = "issue_url https://forge.example/";
+        assert!(shown.contains(console), "{shown}");
+        assert!(shown.contains(issue), "{shown}");
+        for secret in [
+            "SECRET-CP",
+            "SECRET-CQ",
+            "SECRET-CF",
+            "SECRET-IP",
+            "SECRET-IQ",
+            "SECRET-IF",
+        ] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
     }
 }

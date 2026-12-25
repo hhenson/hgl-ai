@@ -86,6 +86,7 @@ async fn a_label_before_its_document_stops_no_other_task_and_starts_when_it_come
     let watcher = tokio::spawn(hgl_ai_coordinator::watch(
         ctx.hub.clone(),
         Default::default(),
+        Default::default(),
     ));
     written(&p, doc).await;
     p.hub.until(|_| !wakes(&p).is_empty()).await;

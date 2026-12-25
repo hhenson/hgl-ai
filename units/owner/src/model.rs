@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::links::Links;
+use crate::release::RELEASE;
 
 pub const OWNER: &str = "owner";
 pub const OPERATOR: &str = "operator";
@@ -432,6 +433,11 @@ pub struct Decision {
 }
 
 impl Decision {
+    /// Neither struck nor replaced.
+    pub fn holds(&self) -> bool {
+        self.struck_at.is_none() && self.replaced_by.is_none()
+    }
+
     /// `d-0123456789ab, 27 Nov 14:05, by owner (demo#12): <line> [struck]`
     pub fn shown(&self) -> String {
         let mut s = format!("{}, {}, by {}", self.id, short(&self.at), self.by);
@@ -625,7 +631,7 @@ pub struct Limits {
     /// The proposals a record keeps, and how many can be open in one thread.
     pub proposals: usize,
     /// A message body, a message's links, the context or the question in a record, each at
-    /// most (bytes).
+    /// most (bytes). A release question's context uses `record` instead.
     pub text: usize,
     /// A record's size at most, encoded: well inside the bucket's value limit.
     pub record: usize,
@@ -791,6 +797,11 @@ impl Answer {
 }
 
 impl Thread {
+    /// Whether this thread is a question of unit release.
+    pub fn is_release(&self) -> bool {
+        self.kind == ThreadKind::Question && self.seat == RELEASE
+    }
+
     /// Keep the record within `limits`: long texts shortened; the newest messages, the
     /// decisions and the changes written last, fewer if they are still too large, and
     /// always the last one of each. Returns what is left out.
@@ -800,7 +811,10 @@ impl Thread {
             ..Left::default()
         };
         let mut cut = false;
-        cut |= shorten(&mut self.context, limits.text);
+        let release = self.is_release();
+        if !release {
+            cut |= shorten(&mut self.context, limits.text);
+        }
         cut |= shorten(&mut self.question, limits.text);
         cut |= shorten(&mut self.reason, limits.text);
         cut |= shorten(&mut self.example, limits.text);
@@ -861,7 +875,57 @@ impl Thread {
         }
         cut |= !left.decisions.is_empty() || !left.changes.is_empty() || !left.proposals.is_empty();
         self.cut |= cut;
+        if release {
+            self.fit_context(limits.record);
+        }
         left
+    }
+
+    /// Shorten `self.context` to fit the encoded record in `limit` bytes.
+    fn fit_context(&mut self, limit: usize) {
+        let old_len = self.encoded_len();
+        if old_len <= limit || self.context.is_empty() {
+            return;
+        }
+        let json_len = |s: &str| serde_json::to_vec(s).map_or(usize::MAX, |v| v.len());
+        let was_cut = self.cut;
+        self.cut = true;
+        let with_cut = self.encoded_len();
+        let fixed = with_cut.saturating_sub(json_len(&self.context));
+        let marker = json_len(SHORTENED).saturating_sub(2);
+        let overhead = fixed.saturating_add(2).saturating_add(marker);
+        if overhead >= old_len {
+            self.cut = was_cut;
+            return;
+        }
+        let budget = limit.saturating_sub(overhead);
+        let head = self.context.strip_suffix(SHORTENED);
+        let mut hi = head.map_or(self.context.len(), str::len);
+        let mut lo = 0;
+        let inner = |end: usize| json_len(&self.context[..end]).saturating_sub(2);
+        while lo + 1 < hi {
+            let mid = lo.midpoint(hi);
+            let mut at = mid;
+            while !self.context.is_char_boundary(at) {
+                at -= 1;
+            }
+            if at == lo {
+                at = mid;
+                while !self.context.is_char_boundary(at) {
+                    at += 1;
+                }
+                if at == hi {
+                    break;
+                }
+            }
+            if inner(at) <= budget {
+                lo = at;
+            } else {
+                hi = at;
+            }
+        }
+        self.context.truncate(lo);
+        self.context.push_str(SHORTENED);
     }
 
     /// Take out the oldest proposal that has ended.
@@ -989,17 +1053,40 @@ impl Thread {
 
     /// The whole thread as text, for `thread show`.
     pub fn render(&self) -> String {
-        self.parts().concat()
+        self.parts(0).concat()
     }
 
     /// [`Thread::render`], with a link for each `repo#n` where the forge's address is known.
     pub fn render_linked(&self, forge: Option<&str>) -> String {
-        let links = Links::of(forge, self);
-        // One by one: code that one text leaves open does not reach into the next.
-        self.parts().iter().map(|part| links.text(part)).collect()
+        self.render_tail(0, forge)
     }
 
-    fn parts(&self) -> Vec<String> {
+    /// [`Thread::render_linked`] without the first `left_out` messages, and how many those are.
+    pub fn render_tail(&self, left_out: usize, forge: Option<&str>) -> String {
+        self.linked(&self.parts(left_out), forge)
+    }
+
+    /// The decisions alone, a line for each, or that there are none.
+    pub fn render_decisions(&self, forge: Option<&str>) -> String {
+        let lines = self.decisions.iter().map(|d| d.shown() + "\n");
+        let mut parts: Vec<_> = lines.collect();
+        if parts.is_empty() {
+            parts.push(format!("{} has no recorded decisions\n", self.id));
+        }
+        if self.partial() {
+            parts.push("Not all of it: older decisions can be missing.\n".into());
+        }
+        self.linked(&parts, forge)
+    }
+
+    fn linked(&self, parts: &[String], forge: Option<&str>) -> String {
+        let links = Links::of(forge, self);
+        // One by one: code that one text leaves open does not reach into the next.
+        parts.iter().map(|part| links.text(part)).collect()
+    }
+
+    /// The texts of the thread, without its first `left_out` messages.
+    fn parts(&self, left_out: usize) -> Vec<String> {
         let mut s = vec![format!(
             "{} {} ({}{}), {} {}\n",
             self.kind,
@@ -1036,7 +1123,12 @@ impl Thread {
         if let Some(a) = &self.answer {
             s.push(format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
-        for m in &self.messages {
+        match left_out {
+            0 => {}
+            1 => s.push("\n(1 earlier message is not shown)\n".into()),
+            n => s.push(format!("\n({n} earlier messages are not shown)\n")),
+        }
+        for m in self.messages.iter().skip(left_out) {
             s.push(format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
@@ -1229,5 +1321,135 @@ mod tests {
             quote_date("\u{e9}\u{e9}\u{e9}\u{e9}xxxxxxxx"),
             "\u{e9}\u{e9}\u{e9}\u{e9}xxxxxxxx"
         );
+    }
+
+    #[test]
+    fn release_context_uses_record_bound() {
+        let limits = crate::settings::Tuning::default().limits();
+        let question = |seat: &str, context: String| Thread {
+            id: "q-0123abcd".into(),
+            kind: ThreadKind::Question,
+            title: "Release demo 1.0".into(),
+            issue: None,
+            priority: Some(Priority::P1),
+            state: ThreadState::Open,
+            seat: seat.into(),
+            created_at: "20261225T000000Z".into(),
+            updated_at: "20261225T000000Z".into(),
+            context,
+            question: "May demo 1.0 go out?".into(),
+            options: vec![],
+            suggested: None,
+            reason: String::new(),
+            example: String::new(),
+            answer: None,
+            messages: vec![],
+            projects: Default::default(),
+            model: None,
+            day: None,
+            decisions: vec![],
+            changes: vec![],
+            proposals: vec![],
+            seq: 1,
+            older: 0,
+            cut: false,
+        };
+
+        // 128 KiB release note stays whole in a release question, while a seat's question is
+        // shortened to `limits.text` (16 KiB).
+        let note = format!("{}END", "n".repeat(131_072));
+        let mut seat = question("impl-demo#12", note.clone());
+        seat.bound(&limits);
+        assert!(seat.cut && seat.context.len() <= limits.text);
+        assert!(!seat.context.contains("END"));
+
+        let mut rel = question(RELEASE, note.clone());
+        rel.bound(&limits);
+        assert!(!rel.cut);
+        assert_eq!(rel.context, note);
+        assert!(rel.encoded_len() <= limits.record);
+
+        // Over `limits.record` (with escaped and multibyte UTF-8 chars): shortened to fit
+        // `limits.record` without dropping the start.
+        let huge = format!("Missing:\n- item\n\n{}END", "\"\u{e9}\n".repeat(90 << 10));
+        let mut over = question(RELEASE, huge);
+        over.bound(&limits);
+        assert!(over.cut);
+        assert!(
+            over.encoded_len() <= limits.record,
+            "{}",
+            over.encoded_len()
+        );
+        assert!(over.context.len() > limits.text);
+        assert!(over.context.starts_with("Missing:\n- item\n\n"));
+        assert!(over.context.ends_with(SHORTENED));
+        assert!(!over.context.contains("END"));
+
+        // Re-bounding an already-shortened release record leaves one clean marker.
+        over.changes.push(Change {
+            id: "chg-1".into(),
+            at: "20261225T010000Z".into(),
+            kind: ChangeKind::Rule,
+            what: "a change that pushes the record over its limit".into(),
+            by: Leave::Command,
+            repo: None,
+            issue: None,
+            pr: None,
+            key: None,
+            revision: None,
+        });
+        over.bound(&limits);
+        assert!(
+            over.encoded_len() <= limits.record,
+            "{}",
+            over.encoded_len()
+        );
+        assert!(over.context.ends_with(SHORTENED));
+        assert_eq!(over.context.matches("[... shortened").count(), 1);
+
+        // When `record_kib == text_kib`, context can fall below `limits.text` so the encoded
+        // record still fits within `limits.record` (both above and at `limits.text`).
+        let tight = crate::settings::Tuning {
+            text_kib: 64,
+            record_kib: 64,
+            ..Default::default()
+        }
+        .limits();
+        let message = |body: String| Message {
+            id: Some("m-1".into()),
+            sender: OPERATOR.into(),
+            user: None,
+            handle: None,
+            at: "20261225T010000Z".into(),
+            body,
+            relayed: false,
+            outcome: false,
+            fate: Fate::default(),
+            via: None,
+            links: vec![],
+            unknown: false,
+            asks_back: false,
+            thread_only: false,
+            model: None,
+            asked_model: None,
+            left_out: false,
+        };
+        for size in [80 << 10, 64 << 10] {
+            let mut fit = question(RELEASE, "c".repeat(size));
+            fit.messages.push(message("closed by operator".into()));
+            fit.bound(&tight);
+            let len = fit.encoded_len();
+            assert!(fit.cut);
+            assert!(len <= tight.record, "{size}: {len}");
+            assert!(fit.context.len() < tight.text);
+            assert!(fit.context.ends_with(SHORTENED));
+        }
+
+        // A context shorter than the marker is not replaced with the longer marker.
+        let mut tiny = question(RELEASE, "short".into());
+        tiny.messages.push(message("m".repeat(64 << 10)));
+        tiny.bound(&tight);
+        assert!(!tiny.cut);
+        assert_eq!(tiny.context, "short");
     }
 }

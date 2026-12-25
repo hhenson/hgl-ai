@@ -17,6 +17,10 @@ use hgl_ai_usage::{
 };
 use serde_json::{Value, json};
 
+#[path = "unit/cli.rs"]
+mod cli;
+#[path = "unit/costs.rs"]
+mod costs;
 #[path = "unit/seats.rs"]
 mod seats;
 #[path = "unit/spent.rs"]

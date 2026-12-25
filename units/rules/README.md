@@ -6,20 +6,65 @@ In a control seat's turn a command goes by the turn's relay and reads no
 settings. `serve` never uses the relay: it always reads `[rules.hub]`.
 
 ```text
-hgl-ai rules show [ways] [--revision N]
+hgl-ai rules show [ways|schedules|screen|mix|repos|limits|deputy|holds] [--revision N]
+hgl-ai rules diff FROM [TO]
 hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules set --request FILE
-hgl-ai rules log
+hgl-ai rules log [--limit N] [--key KEY] [--by ACTOR] [--from REV] [--to REV]
 hgl-ai rules revert N --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
+hgl-ai rules health [--json]
 hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason TEXT [--by NAME] [--until STAMP]
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
-hgl-ai hold list
+hgl-ai hold list [--host HOST] [--seat SEAT] [--role ROLE] [--active] [--count]
 ```
+
+`rules show` without a section prints the whole document at the live revision
+(or `--revision N`). Naming a section (`ways`, `schedules`, `screen`, `mix`,
+`repos`, `limits`, `deputy`, `holds`) prints concise human-readable lines, or
+`{"revision": N, "<section_key>": ...}` under `--json` (using `screen_rules`,
+`stall_limits`, and `dispatch_hold` for `screen`, `limits`, and `holds`).
+
+`rules diff FROM [TO]` compares archived revision `FROM` against `TO` (or the
+live `doc.rules.rules` revision when `TO` is omitted). It lists added, removed,
+and changed keys with sensitive keys and values redacted (preserving path
+segments in JSON and escaping literal dots in text), emits
+`{"from": ..., "to": ..., "added": [...], "removed": [...], "changed": [...]}`
+under `--json`, and fails on unknown revision numbers.
+
+`rules log` prints the changes that the archive holds, oldest first, one line
+each: `rREV STAMP by NAME [KEYS]: REASON`, bounded and redacted, with at most
+eight keys named. `--key` keeps the changes of that key or of one below it:
+`ways` also matches `ways.short`, and `ways.short` does not match a change of
+the whole `ways`. `--by` keeps only changes whose `by` field matches that actor
+exactly (events without `by` do not match). `--from` and `--to` are inclusive
+revision bounds. `--limit` keeps the newest N of what the other flags leave.
+With no change left it prints `no rules changes` (`no matching rules changes`
+when filtered). `--json` gives the same selection as an array of the whole
+events, as they are stored. A limit of 0, an empty `--key` or `--by`, or a
+`--from` after `--to`, is a usage error.
+
+`rules health [--json]` (and bare `health [--json]`) runs offline without
+connecting to the hub and reports `health.v1` JSON under `--json` or concise
+check lines in plain text: `settings` (`[rules.hub]` loads from the host file
+with a valid `url`), `credential` (`[rules.hub]` credential file exists as a
+regular file and is readable), and `defaults` (embedded `defaults.json` parses
+and passes `validate` and `doc.rules.v2` schema checks). Extra arguments and
+`--request` are rejected before reading any request payload with usage exit 2.
 
 `hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
 has its own event. `--all` unsets the section in one step and changes nothing
 where there is no hold. `--by` is `HGL_AI_SEAT`, else `operator`, for a set
 and a clear.
+
+`hold list` prints matching holds as an aligned table (`ID`, `SCOPE`, `UNTIL`,
+`BY`, `REASON`, bounded and redacted), or `{"holds": [...]}` under `--json`,
+and `no dispatch hold` (`no matching dispatch hold` when filtered) when none
+match. `--host` matches holds scoped to or covering that host (including
+host-unrestricted legacy holds and fleet-wide holds), `--seat` matches holds
+naming that control seat or written worker/topic seat name, `--role` matches
+holds whose `covers` scope targets that role, and `--active` excludes holds
+whose `until` timestamp is at or before the hub clock. `--count` prints only
+the number of matching holds in plain text, or `{"count": N}` under `--json`.
 
 A hold with `covers` holds all that this scope names, the controller too. One
 without it goes by `host` and `seats`, and holds the controller only by name

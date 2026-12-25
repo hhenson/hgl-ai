@@ -463,6 +463,7 @@ async fn attempt(
     }
     let clock = hub.clock();
     loop {
+        let read_at = clock.now();
         let plan = match target.look(&saved.record).await? {
             Look::There(value) => {
                 copy(ingress, asked, value["number"].as_u64());
@@ -519,7 +520,9 @@ async fn attempt(
                     now
                 }
             };
-            if clock.now() < since + chrono::Duration::seconds(settle.into()) {
+            // Measure settlement at the start of the absence read so a slow read that
+            // began before the deadline cannot permit a duplicate send.
+            if read_at < since + chrono::Duration::seconds(settle.into()) {
                 return Err(again(
                     "the forge gave no answer to the write and does not show it",
                 ));

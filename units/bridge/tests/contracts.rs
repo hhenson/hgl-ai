@@ -72,6 +72,7 @@ fn hold() -> Value {
 fn preparing(dir: &Path, roles: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let text = r#"#!/usr/bin/env bash
+exec 2>> "${0%/*}/stderr"
 request=$(cat "$3")
 if [ "$5" = --prepared-v1 ]; then
   [[ $request =~ '"turn_id":"'([^'"']*) ]] && turn=${BASH_REMATCH[1]}
@@ -296,7 +297,7 @@ async fn service() {
         std::sync::Arc::new(|words| (0, json!({"tree":words[1]})));
     opts.played_tree = Some(tree);
     let sender = std::sync::OnceLock::new();
-    let report = contract::service_with(
+    let mut report = contract::service_with(
         &[with_trees_here(dir.path().join("contracts"))],
         Path::new("unit.toml"),
         |p| {
@@ -315,6 +316,12 @@ async fn service() {
         },
     )
     .await;
+    // The kit looks at the service's own reader alone. Each control seat reads the ticks by a
+    // reader of its own, from the first note that waits for one (tests/contracts/gather.rs).
+    let own = "bridge consumes evt.scheduler.tick.v1 but reads no subject of it";
+    let found = report.findings.len();
+    report.findings.retain(|finding| finding != own);
+    assert_eq!(report.findings.len() + 1, found);
     report.assert_clean();
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
@@ -327,7 +334,90 @@ fn demo() -> kit::About {
     }
 }
 
+/// What the end of a turn says where the host could not start its command.
+const NOT_STARTED: &str = "the turn's command did not start";
+
+/// The failure reason where a turn ended because the host could not start its command.
+fn not_started(hub: &MemoryHub) -> Option<String> {
+    let stored = hub.stored().into_iter();
+    for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+        let Ok(turn) = turn.decode() else {
+            continue;
+        };
+        if turn.body["phase"] == "failed"
+            && turn.body["ending"]["kind"] == "crashed"
+            && let Some(error) = turn.body["error"].as_str()
+            && error.starts_with(NOT_STARTED)
+        {
+            return Some(format!("turn {} did not start: {error}", turn.body["id"]));
+        }
+    }
+    None
+}
+
+/// The failure reason where a turn crashed with no command result (either the command did
+/// not start or it exited without giving a result).
+fn turn_crashed(hub: &MemoryHub) -> Option<String> {
+    not_started(hub).or_else(|| {
+        let stored = hub.stored().into_iter();
+        for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+            let Ok(turn) = turn.decode() else {
+                continue;
+            };
+            if turn.body["phase"] == "failed"
+                && turn.body["ending"] == json!({"kind": "crashed"})
+                && turn.body.get("error").is_none()
+            {
+                return Some(format!("turn {} crashed with no result", turn.body["id"]));
+            }
+        }
+        None
+    })
+}
+
+/// Fail with the reason where a turn's command did not start: what a test waits for
+/// then does not come (hgl-ai#5183).
+fn all_started(hub: &MemoryHub) {
+    if let Some(why) = not_started(hub) {
+        panic!("{why}");
+    }
+}
+
+/// Prints, where its test fails, why turns failed and what the stand-ins for `roles`
+/// and the adaptors wrote to stderr.
+struct Reasons {
+    hub: MemoryHub,
+    dir: PathBuf,
+}
+
+impl Drop for Reasons {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let stored = self.hub.stored().into_iter();
+        for turn in stored.filter(|s| s.subject == "evt.bridge.turn") {
+            if let Ok(turn) = turn.decode()
+                && turn.body["phase"] == "failed"
+            {
+                let (id, end) = (&turn.body["id"], &turn.body["ending"]);
+                eprintln!("turn {id} failed: {end} {}", turn.body["error"]);
+            }
+        }
+        for of in ["", "roles", "adaptor", "second/roles"] {
+            let file = self.dir.join(of).join("stderr");
+            if let Ok(said) = std::fs::read(file)
+                && !said.is_empty()
+            {
+                eprintln!("stand-in {of}: {}", String::from_utf8_lossy(&said));
+            }
+        }
+    }
+}
+
 struct H {
+    /// First, so that it goes while the directory is there.
+    _reasons: Reasons,
     _dir: tempfile::TempDir,
     p: Player,
     roles: CommandPlayer,
@@ -366,7 +456,12 @@ impl H {
         roles.answer(CLEAN).unwrap();
         let mut opts = options(dir.path(), preparing(dir.path(), roles.program()));
         opts.tree = Some(single);
+        let reasons = Reasons {
+            hub: p.hub.clone(),
+            dir: dir.path().into(),
+        };
         Self {
+            _reasons: reasons,
             _dir: dir,
             p,
             roles,
@@ -417,11 +512,42 @@ impl H {
             .unwrap()
             .place
     }
-    async fn ack(&self, place: &Place) {
+    async fn until(&self, ready: impl Fn(&MemoryHub) -> bool) {
         self.p
             .hub
-            .until(|h| h.events(place).contains(&Ev::Ack))
+            .until(|hub| {
+                all_started(hub);
+                ready(hub)
+            })
             .await;
+    }
+    /// Wait for `ready`, failing at once if a turn crashes without a result (either its
+    /// command did not start or the stand-in exited before giving a result).
+    async fn until_without_crash(&self, ready: impl Fn(&MemoryHub) -> bool) {
+        self.p
+            .hub
+            .until(|hub| {
+                if let Some(why) = turn_crashed(hub) {
+                    panic!("{why}");
+                }
+                ready(hub)
+            })
+            .await;
+    }
+    /// Take the next delivery from `stream`, failing at once if a turn crashes without a
+    /// result (such as when its command did not start).
+    async fn next_delivery(&self, stream: &mut kit::Deliveries) -> kit::Delivery {
+        use futures::StreamExt;
+        tokio::select! {
+            biased;
+            next = stream.next() => next.unwrap().unwrap(),
+            () = self.p.hub.until(|hub| turn_crashed(hub).is_some()) => {
+                panic!("{}", turn_crashed(&self.p.hub).unwrap());
+            }
+        }
+    }
+    async fn ack(&self, place: &Place) {
+        self.until(|h| h.events(place).contains(&Ev::Ack)).await;
     }
     async fn check_loop(&mut self, running: &mut Running) {
         let id = self
@@ -436,14 +562,12 @@ impl H {
         assert_eq!(self.p.reply(&id).unwrap().body["state"], "done");
     }
     async fn state(&self, state: &str, queued: Option<u64>) {
-        self.p
-            .hub
-            .until(|h| {
-                messages(h, "evt.bridge.seat").last().is_some_and(|m| {
-                    m.body["state"] == state && queued.is_none_or(|q| m.body["held"]["queued"] == q)
-                })
+        self.until(|h| {
+            messages(h, "evt.bridge.seat").last().is_some_and(|m| {
+                m.body["state"] == state && queued.is_none_or(|q| m.body["held"]["queued"] == q)
             })
-            .await;
+        })
+        .await;
     }
     async fn record(&self) -> Value {
         self.p
@@ -534,7 +658,7 @@ async fn a_parts_addressed_note_needs_no_legacy_to() {
         "note.control.desk",
         serde_json::to_vec(&json!({"env":env,"body":body})).unwrap(),
     );
-    h.p.hub.until(|hub| !hub.events(&place).is_empty()).await;
+    h.until(|hub| !hub.events(&place).is_empty()).await;
     assert!(h.p.hub.events(&place).contains(&Ev::Ack));
     let runs = h.roles.runs();
     assert_eq!(runs.len(), 1);
@@ -1067,8 +1191,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
     h.roles.answer("assign.json").unwrap();
     let running = h.start().await;
     let place = h.send("admitted").await;
-    h.p.hub
-        .until(|hub| !messages(hub, "req.builder.run").is_empty())
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
         .await;
     let end_id = h.record().await["turn"]["end_id"].clone();
     assert!(h.p.hub.events(&place).is_empty());
@@ -1158,6 +1281,126 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     h.check();
 }
 
+/// The host cannot start the command: the end of the turn says why.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_command_that_does_not_start_ends_its_turn_with_the_reason() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let running = h.start().await;
+    let place = h.send("first").await;
+    let acked = |hub: &MemoryHub| hub.events(&place).contains(&Ev::Ack);
+    h.p.hub.until(acked).await;
+    let end = h.events("evt.bridge.turn").pop().unwrap().body;
+    assert_eq!(end["ending"], json!({"kind":"crashed"}));
+    let error = end["error"].as_str().unwrap();
+    assert!(error.starts_with(NOT_STARTED), "{error}");
+    assert!(error.contains("os error 2"), "{error}");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// A test that waits for such a turn fails with that reason.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn a_wait_for_a_turn_whose_command_does_not_start_fails_with_the_reason() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let _running = h.start().await;
+    let place = h.send("first").await;
+    h.ack(&place).await;
+}
+
+/// `all_started` checks the decoded failed phase, crashed ending and error prefix,
+/// so a summary or unrelated failure quoting the phrase does not trip it.
+#[tokio::test(start_paused = true)]
+async fn all_started_ignores_a_quoted_phrase_and_other_endings() {
+    let h = H::new(json!([])).await;
+    let bridge = h.p.connect(&h.p.identity("bridge"));
+    let seat = json!({"kind":"control","name":"desk"});
+    let base = |phase: &str, outcome: &str| {
+        json!({"phase":phase,"id":"20261219T120000Z-host-a-desk-1","host":PLAYED_HOST,
+            "seat":seat,"started_at":"20261219T120000Z","ended_at":"20261219T120000Z",
+            "duration_ms":0,"notes":[{"id":"one"}],"family":"gpt","can_write":false,
+            "outcome":outcome})
+    };
+    let mut clean = base("ended", "clean");
+    clean["summary"] = json!(format!("explained `{NOT_STARTED}` in docs"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", clean).v(3).id("t-clean"))
+        .await
+        .unwrap();
+    let mut refused = base("failed", "failed");
+    refused["ending"] = json!({"kind":"refused","why":NOT_STARTED});
+    refused["error"] = json!(NOT_STARTED);
+    bridge
+        .publish(Draft::new("evt.bridge.turn", refused).v(3).id("t-refused"))
+        .await
+        .unwrap();
+    let mut unrelated = base("failed", "failed");
+    unrelated["ending"] = json!({"kind":"crashed"});
+    unrelated["error"] = json!(format!("unrelated: {NOT_STARTED}"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", unrelated).v(3).id("t-other"))
+        .await
+        .unwrap();
+    all_started(&h.p.hub);
+    let mut crashed = base("failed", "failed");
+    crashed["ending"] = json!({"kind":"crashed"});
+    crashed["error"] = json!(format!("{NOT_STARTED} (spawn): permission denied"));
+    bridge
+        .publish(Draft::new("evt.bridge.turn", crashed).v(3).id("t-spawn"))
+        .await
+        .unwrap();
+    assert!(not_started(&h.p.hub).is_some());
+}
+
+/// Waiting for a turn's request on the hub fails at once when its command cannot start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn waiting_for_a_turns_request_fails_when_the_command_does_not_start() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let _running = h.start().await;
+    h.send("first").await;
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
+        .await;
+}
+
+/// Waiting for a turn's request on the hub also fails at once when the stand-in exits
+/// without giving a result (producing a bare `crashed` ending).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "crashed with no result")]
+async fn waiting_for_a_turns_request_fails_when_the_command_exits_without_a_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = H::new(json!([])).await;
+    let exit_one = h._dir.path().join("exit-one");
+    std::fs::write(&exit_one, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    std::fs::set_permissions(&exit_one, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.opts.roles = exit_one;
+    let _running = h.start().await;
+    h.send("first").await;
+    h.until_without_crash(|hub| !messages(hub, "req.builder.run").is_empty())
+        .await;
+}
+
+/// Waiting on a service's request stream fails at once when the turn's command cannot start.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "the turn's command did not start")]
+async fn a_request_wait_fails_when_a_turns_command_does_not_start() {
+    let mut h = H::new(json!([])).await;
+    h.opts.roles = h.opts.data_dir.join("absent");
+    let builder = h.p.connect(&h.p.identity("builder"));
+    let mut requests = builder.requests("builder").await.unwrap();
+    let _running = h.start().await;
+    h.send("first").await;
+    h.next_delivery(&mut requests).await;
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
@@ -1187,14 +1430,13 @@ async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_first() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
     let running = h.start().await;
     let first = h.send_task("asking").await;
-    let d = requests.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut requests).await;
     let request = d.message.as_ref().unwrap();
     let id = &request.env.id;
     assert_eq!(request.env.sender, h.p.identity("bridge"));
@@ -1531,14 +1773,13 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_running_turn_finishes_before_the_drain_answer() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut requests = builder.requests("builder").await.unwrap();
     let running = h.start().await;
     let first = h.send("before").await;
-    let d = requests.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut requests).await;
     let request = d.message.as_ref().unwrap();
     h.change(rules(json!([restart()]))).await;
     let next = h.send("after").await;
@@ -1796,7 +2037,6 @@ async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
@@ -1844,7 +2084,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     admitted.open();
     second.wait(|s| s.answered.contains(&end)).await;
     assert_eq!(h.p.reply(&end).unwrap().body["state"], "accepted");
-    let d = builds.next().await.unwrap().unwrap();
+    let d = h.next_delivery(&mut builds).await;
     let build = d.message.as_ref().unwrap();
     let wait =
         h.p.ask("bridge", "run", cancel(&build.env.id, "desk"))
@@ -1883,7 +2123,6 @@ async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_s
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     let sender = h.p.identity("bridge");
     let row = |id: &str, kind: &str, issue: u64, body: Value| {
@@ -1937,9 +2176,9 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
         .unwrap();
 
     // Neither service replies until both drafts arrive on the same clock tick.
-    let silent = builds.next().await.unwrap().unwrap();
+    let silent = h.next_delivery(&mut builds).await;
     assert_eq!(silent.message.as_ref().unwrap().env.id, "build-x");
-    let delivery = tests.next().await.unwrap().unwrap();
+    let delivery = h.next_delivery(&mut tests).await;
     let m = delivery.message.as_ref().unwrap();
     assert_eq!(m.env.sender, sender);
     assert_eq!(m.env.id, "test-y");
@@ -3003,7 +3242,6 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
 }
 
 async fn replay_after_cut(sent: bool, moved: bool) {
-    use futures::StreamExt;
     let mut h = H::new(json!([])).await;
     h.roles.answer("assign.json").unwrap();
     let builder = h.p.connect(&h.p.identity("builder"));
@@ -3020,7 +3258,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     assert!(h.events("req.builder.run").is_empty());
     if sent {
         journaled.open();
-        let first = requests.next().await.unwrap().unwrap();
+        let first = h.next_delivery(&mut requests).await;
         assert_eq!(first.message.as_ref().unwrap().env.id, ask["id"]);
         // Taken and acted on, but the reply never reached the bridge.
         first.ack().await.unwrap();
@@ -3063,7 +3301,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         assert!(h.record().await.get("serving").is_none());
         replacement = Some(start_replacement(&h).await.unwrap());
     }
-    let retried = requests.next().await.unwrap().unwrap();
+    let retried = h.next_delivery(&mut requests).await;
     let m = retried.message.as_ref().unwrap();
     assert_eq!(m.env.v, 2);
     assert_eq!(m.env.id, ask["id"]);
