@@ -1154,8 +1154,12 @@ async fn a_taken_digest_still_records_sent_after_drop_and_hub_error() {
     assert_eq!(item["state"], "dropped");
 
     // Fail the sender's `sent` write once with a hub error after the concurrent drop.
+    let failed = fleet.bus.gate("wrote:doc.notifier.item.tick-digest-1");
     fleet.bus.cut("doc.notifier.item.tick-digest-1", 0);
     gate.open();
+    failed.reached().await;
+    failed.open();
+    fleet.check("delivery").await;
     fleet.after(30);
     fleet.settled("tick-digest-1", "sent", "").await;
     assert!(fleet.attempts.try_recv().is_err(), "never resent");
