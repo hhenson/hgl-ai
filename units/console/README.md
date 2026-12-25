@@ -5,10 +5,10 @@ Everybody who reaches it reads it. For an owner who signed in with a passkey it 
 of the chat, the answer to a question, the tap on a proposal, and a change of a way of working. For any reader it sends
 a search of the threads, which changes nothing.
 
-- Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
+- Provides nothing of its own; the kit's `health` with the checks below, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
-- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`, `sessions [--all]`,
+- Commands: `hgl-ai console serve`, `health [--json]`, `passkeys [remove ID]`, `sessions [--all]`,
   `sessions revoke ID`, `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
@@ -530,6 +530,22 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
 | `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+## Health of a host
+
+`hgl-ai console health` checks what the console needs of its host. Run it as the
+console's login: it judges what that login can read. It asks no hub, changes no file and shows
+nothing of a secret. The service that runs answers `req.console.health` with its own state.
+`--json` gives `health.v1`. It ends with 1 if a check fails, and with 0 if one only warns.
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `settings` | A value of `[console]` or below it is not taken, or `port`, which `serve` needs, is not set | The host file cannot be read |
+| `host-file` | | Others can change the file or the way to it, or it cannot be looked at |
+| `credential` | | `[console.hub]` is not complete, or its `credential` is no file that can be read |
+| `sign-in` | `dir` does not exist yet, or there are `users` and no `dir`, or `host-file` fails | `dir` or a file in it is open to group or others, or cannot be read |
+
+Without a host file that can be read, the last two are left out.
 
 ## Source in v2
 

@@ -233,6 +233,12 @@ each host with the unit has that version. A signed order is for one host: while
 another one has a different version and that is wanted, it ends with a reason
 in `closed`, unless the rules pin the unit at the order's version.
 
+`hgl-ai deploy override` lists the override ways (`roll`, `end`, `skip`,
+`unskip`) offline without connecting to the hub (as a JSON array under
+`--json`). `hgl-ai deploy override skip MESSAGE --reason TEXT [--thread ID]
+[--id ID]` sets a stuck event aside, and `hgl-ai deploy override unskip
+MESSAGE --reason TEXT [--thread ID] [--id ID]` gives it again.
+
 ### Rights on the hub
 
 A new version can need rights on the hub that the one before did not have. Last of all

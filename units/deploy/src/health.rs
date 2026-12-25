@@ -1,25 +1,84 @@
 //! Offline diagnostic health checks (`hgl-ai deploy health [--json]`, `health.v1`).
 
-use crate::{Options, local, proto::HostKeys};
+use crate::{Options, files, local, proto::HostKeys};
 use anyhow::Result;
 use hgl_ai_kit::{
     Check,
-    command::{Command, Ctx, Done, Usage, WithValue},
+    command::{Command, Ctx, Done, Usage, WithValue, read_bounded, run_parsed},
     hub::cred::Credential,
-    settings, way,
+    way,
 };
-use serde::Deserialize;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 pub const USAGE: &str = "usage: hgl-ai deploy health [--json] [--host-file FILE]";
+const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
 
-#[derive(Default, Deserialize)]
-struct ExplicitPaths {
-    #[serde(default)]
-    taken: Option<PathBuf>,
-    #[serde(default)]
-    installer: Option<PathBuf>,
+/// Check raw CLI arguments for `health` usage errors (extra arguments or `--request`)
+/// before `hgl_ai_kit::command::parse` reads and decodes any request payload, so
+/// malformed JSON or an open stdin still returns `Usage` (exit 2) without blocking.
+pub fn usage_error(args: &[String]) -> Option<Usage> {
+    let mut words = Vec::new();
+    let mut has_request = false;
+    let mut missing_host_file = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--json" if inline.is_none() => {}
+            "--host-file" => {
+                if inline.is_none() && it.next().is_none() {
+                    missing_host_file = true;
+                }
+            }
+            "--request" => {
+                has_request = true;
+                if inline.is_none() {
+                    it.next();
+                }
+            }
+            _ => words.push(arg.as_str()),
+        }
+    }
+    let rest = match words.as_slice() {
+        ["deploy", "health", rest @ ..] | ["health", rest @ ..] => rest,
+        _ => return None,
+    };
+    if missing_host_file {
+        return Some(Usage("--host-file needs a file".into()));
+    }
+    if let Some(extra) = rest.first() {
+        let msg = format!("unexpected argument {extra:?}; {USAGE}");
+        return Some(Usage(msg));
+    }
+    if has_request {
+        let msg = format!("deploy health takes no --request; {USAGE}");
+        return Some(Usage(msg));
+    }
+    None
+}
+
+/// Dispatch CLI arguments while rejecting invalid `health` invocations before decoding
+/// any `--request` payload.
+pub fn run_args(
+    cmd: &dyn Command,
+    args: &[String],
+    parse: impl FnOnce(&[String], &mut dyn Read) -> Result<Ctx>,
+    stdin: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let parsed = match usage_error(args) {
+        Some(usage) => Err(usage.into()),
+        None => parse(args, stdin),
+    };
+    run_parsed(cmd, args, parsed, stdin, out, err)
 }
 
 /// Whether `args` invokes `deploy health` (with or without extra arguments).
@@ -65,8 +124,8 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
             )];
         }
     };
-    let options = match Options::load(&path) {
-        Ok(options) => options,
+    let (options, explicit_taken, explicit_installer) = match Options::load_checked(&path) {
+        Ok(loaded) => loaded,
         Err(error) => {
             return vec![Check::fail(
                 "settings",
@@ -75,11 +134,10 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
             )];
         }
     };
-    let explicit: ExplicitPaths = settings::load_from(&path, "deploy").unwrap_or_default();
-    checks_for(&options, &explicit)
+    checks_for(&options, explicit_taken, explicit_installer)
 }
 
-fn checks_for(options: &Options, explicit: &ExplicitPaths) -> Vec<Check> {
+fn checks_for(options: &Options, explicit_taken: bool, explicit_installer: bool) -> Vec<Check> {
     let mut out = vec![
         check_settings(options),
         check_credential(&options.credential),
@@ -87,7 +145,7 @@ fn checks_for(options: &Options, explicit: &ExplicitPaths) -> Vec<Check> {
     if let Some(signer) = options.signer.as_deref() {
         out.push(check_signer(signer, &options.keys));
     }
-    out.push(check_paths(options, explicit));
+    out.push(check_paths(options, explicit_taken, explicit_installer));
     out
 }
 
@@ -105,6 +163,44 @@ fn sanitize(text: &str) -> String {
 
 fn display_path(path: &Path) -> String {
     sanitize(&path.display().to_string())
+}
+
+fn check_access(path: &Path, amode: libc::c_int) -> std::io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    if unsafe { libc::access(c_path.as_ptr(), amode) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Verify `path` is a readable regular file without blocking on FIFOs or other special files.
+fn open_regular_file(path: &Path) -> std::result::Result<File, String> {
+    let shown = display_path(path);
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return Err(format!("cannot access {shown}: {error}")),
+    };
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let fmeta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => return Err(format!("cannot stat {shown}: {error}")),
+    };
+    if !fmeta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    if fmeta.permissions().mode() & 0o444 == 0 {
+        return Err(format!("{shown} is not readable"));
+    }
+    Ok(file)
 }
 
 fn check_settings(options: &Options) -> Check {
@@ -136,17 +232,9 @@ fn check_credential(path: &Path) -> Check {
     if path.as_os_str().is_empty() {
         return Check::fail("credential", "empty credential path", fix);
     }
-    match std::fs::File::open(path).and_then(|file| file.metadata()) {
-        Ok(meta) if meta.is_file() => Check::ok("credential", "readable"),
-        Ok(_) => Check::fail(
-            "credential",
-            format!("{} is not a regular file", display_path(path)),
-            fix,
-        ),
-        Err(error) => {
-            let detail = sanitize(&format!("cannot read {}: {error}", display_path(path)));
-            Check::fail("credential", detail, fix)
-        }
+    match open_regular_file(path) {
+        Ok(_) => Check::ok("credential", "readable"),
+        Err(detail) => Check::fail("credential", sanitize(&detail), fix),
     }
 }
 
@@ -155,12 +243,20 @@ fn check_signer(path: &Path, keys: &HostKeys) -> Check {
     if path.as_os_str().is_empty() {
         return Check::fail("signer", "empty signer path", fix);
     }
-    match Credential::read(path) {
+    let file = match open_regular_file(path) {
+        Ok(file) => file,
+        Err(detail) => return Check::fail("signer", sanitize(&detail), fix),
+    };
+    let shown = display_path(path);
+    let text = match read_bounded(file, &shown, MAX_CREDENTIAL_BYTES) {
+        Ok(text) => text,
+        Err(error) => return Check::fail("signer", sanitize(&format!("{error:#}")), fix),
+    };
+    match Credential::parse(&text) {
         Ok(cred) => {
             let public = cred.public_key();
             let identity = sanitize(&cred.identity);
-            let in_install = keys.install.is_empty() || keys.install.contains(&public);
-            if !keys.restart.contains(&public) && in_install {
+            if keys.install.contains(&public) && !keys.restart.contains(&public) {
                 Check::ok("signer", format!("readable (identity {identity})"))
             } else {
                 Check::warn(
@@ -170,38 +266,17 @@ fn check_signer(path: &Path, keys: &HostKeys) -> Check {
                 )
             }
         }
-        Err(error) => Check::fail("signer", sanitize(&format!("{error:#}")), fix),
+        Err(error) => Check::fail("signer", sanitize(&format!("{shown}: {error}")), fix),
     }
 }
 
-fn resolve_for_compare(path: &Path) -> Option<PathBuf> {
-    let abs = std::path::absolute(path).ok()?;
-    for ancestor in abs.ancestors() {
-        let real = match ancestor.canonicalize() {
-            Ok(real) => real,
-            Err(e) if e.kind() == ErrorKind::NotFound && !ancestor.is_symlink() => continue,
-            Err(_) => return None,
-        };
-        if ancestor == abs {
-            return Some(real);
-        }
-        let rest = abs.strip_prefix(ancestor).ok()?;
-        if rest.components().all(|c| matches!(c, Component::Normal(_))) {
-            return Some(real.join(rest));
-        }
-        return None;
-    }
-    None
-}
-
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    let (Some(a), Some(b)) = (resolve_for_compare(a), resolve_for_compare(b)) else {
-        return false;
-    };
-    a.starts_with(&b) || b.starts_with(&a)
-}
-
-fn check_dir(label: &str, path: &Path, must_be_absolute: bool, failures: &mut Vec<String>) {
+fn check_dir(
+    label: &str,
+    path: &Path,
+    must_be_absolute: bool,
+    need_write: bool,
+    failures: &mut Vec<String>,
+) {
     if path.as_os_str().is_empty() {
         failures.push(format!("{label} is empty"));
         return;
@@ -216,13 +291,27 @@ fn check_dir(label: &str, path: &Path, must_be_absolute: bool, failures: &mut Ve
             if let Err(error) = std::fs::read_dir(path) {
                 failures.push(format!("{label} ({shown}) not readable: {error}"));
             }
+            if need_write {
+                let mode = meta.permissions().mode();
+                if mode & 0o222 == 0 {
+                    failures.push(format!("{label} ({shown}) is not writable"));
+                } else if let Err(error) = check_access(path, libc::W_OK | libc::X_OK) {
+                    failures.push(format!("{label} ({shown}) not writable: {error}"));
+                }
+            }
         }
         Ok(_) => failures.push(format!("{label} ({shown}) is not a directory")),
         Err(error) => failures.push(format!("{label} ({shown}): {error}")),
     }
 }
 
-fn check_file(label: &str, path: &Path, must_be_absolute: bool, failures: &mut Vec<String>) {
+fn check_program(
+    label: &str,
+    path: &Path,
+    must_be_absolute: bool,
+    direct_exec: bool,
+    failures: &mut Vec<String>,
+) {
     if path.as_os_str().is_empty() {
         failures.push(format!("{label} is empty"));
         return;
@@ -233,9 +322,48 @@ fn check_file(label: &str, path: &Path, must_be_absolute: bool, failures: &mut V
         return;
     }
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => {
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 {
+                failures.push(format!("{label} ({shown}) is not executable"));
+            } else if direct_exec && let Err(error) = check_access(path, libc::X_OK) {
+                failures.push(format!("{label} ({shown}) not executable: {error}"));
+            }
+        }
         Ok(_) => failures.push(format!("{label} ({shown}) is not a file")),
         Err(error) => failures.push(format!("{label} ({shown}): {error}")),
+    }
+}
+
+fn check_binary(label: &str, path: &Path, service: bool, failures: &mut Vec<String>) {
+    if path.as_os_str().is_empty() {
+        failures.push(format!("{label} is empty"));
+        return;
+    }
+    let shown = display_path(path);
+    if !path.is_absolute() {
+        failures.push(format!("{label} ({shown}) must be an absolute path"));
+        return;
+    }
+    let file = match open_regular_file(path) {
+        Ok(file) => file,
+        Err(why) => {
+            failures.push(format!("{label}: {why}"));
+            return;
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            failures.push(format!("{label} ({shown}): {error}"));
+            return;
+        }
+    };
+    let mode = meta.permissions().mode();
+    if mode & 0o111 == 0 {
+        failures.push(format!("{label} ({shown}) is not executable"));
+    } else if !service && let Err(error) = check_access(path, libc::X_OK) {
+        failures.push(format!("{label} ({shown}) not executable: {error}"));
     }
 }
 
@@ -250,7 +378,13 @@ fn check_lock(path: &Path, failures: &mut Vec<String>) {
         return;
     }
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => {
+            if meta.permissions().mode() & 0o222 == 0 {
+                failures.push(format!("agent.lock ({shown}) is not writable"));
+            } else if let Err(error) = check_access(path, libc::W_OK) {
+                failures.push(format!("agent.lock ({shown}) not writable: {error}"));
+            }
+        }
         Ok(_) => {
             failures.push(format!("agent.lock ({shown}) is not a file"));
             return;
@@ -263,7 +397,14 @@ fn check_lock(path: &Path, failures: &mut Vec<String>) {
     }
     match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => match std::fs::metadata(parent) {
-            Ok(meta) if meta.is_dir() => {}
+            Ok(meta) if meta.is_dir() => {
+                if meta.permissions().mode() & 0o222 == 0 {
+                    failures.push(format!("agent.lock ({shown}) parent is not writable"));
+                } else if let Err(error) = check_access(parent, libc::W_OK | libc::X_OK) {
+                    let msg = format!("agent.lock ({shown}) parent not writable: {error}");
+                    failures.push(msg);
+                }
+            }
             Ok(_) => failures.push(format!("agent.lock ({shown}) parent is not a directory")),
             Err(error) => {
                 failures.push(format!("agent.lock ({shown}) parent unavailable: {error}"));
@@ -310,41 +451,43 @@ fn check_taken(path: &Path, failures: &mut Vec<String>, warnings: &mut Vec<Strin
 
 fn check_agent_paths(agent: &local::Config, checked: &mut usize, failures: &mut Vec<String>) {
     *checked += 2;
-    check_file("agent.reboot", &agent.reboot, true, failures);
+    check_program("agent.reboot", &agent.reboot, true, false, failures);
     check_lock(&agent.lock, failures);
     for (unit, local) in &agent.units {
         *checked += 3;
         let helper = format!("agent.units.{unit}.helper");
         let stage = format!("agent.units.{unit}.stage");
         let binary = format!("agent.units.{unit}.binary");
-        check_file(&helper, &local.helper, true, failures);
-        check_dir(&stage, &local.stage, true, failures);
-        check_file(&binary, &local.binary, true, failures);
+        check_program(&helper, &local.helper, true, false, failures);
+        check_dir(&stage, &local.stage, true, true, failures);
+        check_binary(&binary, &local.binary, local.service, failures);
     }
 }
 
-fn check_paths(options: &Options, explicit: &ExplicitPaths) -> Check {
+fn check_paths(options: &Options, explicit_taken: bool, explicit_installer: bool) -> Check {
     let mut checked = 0;
     let mut failures = Vec::new();
     let mut warnings = Vec::new();
 
     if !options.manifests.as_os_str().is_empty() {
         checked += 1;
-        check_dir("manifests", &options.manifests, false, &mut failures);
+        let manifests = &options.manifests;
+        check_dir("manifests", manifests, false, false, &mut failures);
     }
-    if let Some(taken) = explicit.taken.as_deref() {
+    if explicit_taken && let Some(taken) = options.taken.as_deref() {
         checked += 1;
         check_taken(taken, &mut failures, &mut warnings);
-        if !options.manifests.as_os_str().is_empty()
-            && !taken.as_os_str().is_empty()
-            && paths_overlap(&options.manifests, taken)
-        {
-            failures.push("taken and manifests must not overlap".into());
-        }
     }
-    if let Some(installer) = explicit.installer.as_deref() {
+    if !options.manifests.as_os_str().is_empty()
+        && let Some(taken) = options.taken.as_deref()
+        && !taken.as_os_str().is_empty()
+        && let Err(error) = files::check_separate(taken, &options.manifests)
+    {
+        failures.push(format!("{error:#}"));
+    }
+    if explicit_installer && let Some(installer) = options.installer.as_deref() {
         checked += 1;
-        check_file("installer", installer, true, &mut failures);
+        check_program("installer", installer, true, true, &mut failures);
     }
     if let Some(agent) = &options.agent {
         check_agent_paths(agent, &mut checked, &mut failures);
@@ -373,8 +516,9 @@ fn check_paths(options: &Options, explicit: &ExplicitPaths) -> Check {
 mod tests {
     use super::*;
     use crate::Schemas;
-    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK, EXIT_USAGE, run};
+    use hgl_ai_kit::command::{EXIT_FAIL, EXIT_OK, EXIT_USAGE, parse};
     use serde_json::{Value, json};
+    use std::path::PathBuf;
 
     struct TestCli;
 
@@ -396,10 +540,25 @@ mod tests {
         }
     }
 
+    struct PanicReader;
+
+    impl Read for PanicReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("stdin must not be read when rejecting health --request");
+        }
+    }
+
     fn invoke(args: &[&str], stdin: &str) -> (i32, String, String) {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&TestCli, &args, &mut stdin.as_bytes(), &mut out, &mut err);
+        let code = run_args(
+            &TestCli,
+            &args,
+            parse,
+            &mut stdin.as_bytes(),
+            &mut out,
+            &mut err,
+        );
         let out = String::from_utf8(out).unwrap();
         let err = String::from_utf8(err).unwrap();
         (code, out, err)
@@ -416,6 +575,22 @@ mod tests {
         let path = dir.join("host.toml");
         std::fs::write(&path, toml::to_string(value).unwrap()).unwrap();
         path
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn make_executable(path: &Path) {
+        std::fs::write(path, "").unwrap();
+        chmod(path, 0o755);
+    }
+
+    fn make_fifo(path: &Path) {
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        let err = std::io::Error::last_os_error();
+        assert_eq!(rc, 0, "mkfifo failed: {err}");
     }
 
     fn assert_health_v1(raw: &str) -> Value {
@@ -497,7 +672,7 @@ mod tests {
         let binary = dir.path().join("hgl-ai-deploy");
         let lock = dir.path().join("agent.lock");
         for file in [&installer, &reboot, &helper, &binary] {
-            std::fs::write(file, "").unwrap();
+            make_executable(file);
         }
 
         let full_cfg = json!({
@@ -595,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_directory_credential() {
+    fn missing_directory_and_fifo_credential() {
         let dir = tempfile::tempdir().unwrap();
         let missing_cred = dir.path().join("absent.nk");
         let cfg = json!({
@@ -641,10 +816,33 @@ mod tests {
                 .unwrap()
                 .contains("not a regular file")
         );
+
+        let fifo_cred = dir.path().join("cred.fifo");
+        make_fifo(&fifo_cred);
+        let fifo_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": fifo_cred,
+            }
+        });
+        let host_fifo = write_host(dir.path(), &fifo_cfg);
+        let (code, out, _) = invoke_host(&["deploy", "health", "--json"], &host_fifo);
+        assert_eq!(code, EXIT_FAIL);
+        let report = assert_health_v1(&out);
+        let fifo_check = check_by_name(&report, "credential");
+        assert_eq!(fifo_check["level"], "fail");
+        assert!(
+            fifo_check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+        );
     }
 
     #[test]
-    fn bad_and_missing_signer_file() {
+    fn bad_missing_fifo_and_unauthorized_signer_file() {
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("cred.nk");
         let cred_text = Credential::generate("deploy").unwrap().render();
@@ -665,6 +863,30 @@ mod tests {
         assert_eq!(code, EXIT_FAIL);
         let report = assert_health_v1(&out);
         assert_eq!(check_by_name(&report, "signer")["level"], "fail");
+
+        let fifo_signer = dir.path().join("signer.fifo");
+        make_fifo(&fifo_signer);
+        let fifo_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": cred,
+                "signer": fifo_signer,
+            }
+        });
+        let host_fifo = write_host(dir.path(), &fifo_cfg);
+        let (code, out, _) = invoke_host(&["deploy", "health", "--json"], &host_fifo);
+        assert_eq!(code, EXIT_FAIL);
+        let report = assert_health_v1(&out);
+        let fifo_check = check_by_name(&report, "signer");
+        assert_eq!(fifo_check["level"], "fail");
+        assert!(
+            fifo_check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+        );
 
         let bad_signer = dir.path().join("bad-signer.nk");
         let fake_secret = "SUSECRETVALUEFORTESTONLY";
@@ -691,6 +913,21 @@ mod tests {
         let signer = Credential::generate("signer").unwrap();
         let other = Credential::generate("other").unwrap();
         std::fs::write(&valid_signer, signer.render()).unwrap();
+        let omitted_keys_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": cred,
+                "signer": valid_signer,
+            }
+        });
+        let host_omitted = write_host(dir.path(), &omitted_keys_cfg);
+        let (code, out, err) = invoke_host(&["deploy", "health", "--json"], &host_omitted);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+        let report = assert_health_v1(&out);
+        assert_eq!(check_by_name(&report, "signer")["level"], "warn");
+
         let unlisted_cfg = json!({
             "deploy": {
                 "repo": "hgl-ai",
@@ -711,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_local_paths_fail_read_only() {
+    fn invalid_local_paths_permissions_and_default_taken_collision() {
         let dir = tempfile::tempdir().unwrap();
         let cred = dir.path().join("cred.nk");
         let cred_text = Credential::generate("deploy").unwrap().render();
@@ -723,7 +960,7 @@ mod tests {
         let missing_stage = dir.path().join("no-stage");
         let missing_helper = dir.path().join("no-helper");
         let reboot = dir.path().join("reboot");
-        std::fs::write(&reboot, "").unwrap();
+        make_executable(&reboot);
         let lock_dir = dir.path().join("lock-dir");
         std::fs::create_dir(&lock_dir).unwrap();
 
@@ -759,7 +996,7 @@ mod tests {
         let paths_check = check_by_name(&report, "paths");
         assert_eq!(paths_check["level"], "fail");
         let detail = paths_check["detail"].as_str().unwrap();
-        assert!(detail.contains("must not overlap"), "{detail}");
+        assert!(detail.contains("must be two directories"), "{detail}");
         assert!(detail.contains("installer"), "{detail}");
         assert!(detail.contains("agent.lock"), "{detail}");
         assert!(detail.contains("agent.units.deploy.helper"), "{detail}");
@@ -768,22 +1005,109 @@ mod tests {
         // Read-only check must not create any missing directories.
         assert!(!nested_taken.exists());
         assert!(!missing_stage.exists());
+
+        // Non-writable stage, non-executable installer, and unreadable binary must fail.
+        let ro_stage = dir.path().join("ro-stage");
+        std::fs::create_dir(&ro_stage).unwrap();
+        chmod(&ro_stage, 0o555);
+        let non_exec_installer = dir.path().join("installer-0644");
+        std::fs::write(&non_exec_installer, "").unwrap();
+        chmod(&non_exec_installer, 0o644);
+        let unreadable_binary = dir.path().join("binary-0111");
+        std::fs::write(&unreadable_binary, "").unwrap();
+        chmod(&unreadable_binary, 0o111);
+        let helper = dir.path().join("helper-ok");
+        make_executable(&helper);
+        let lock = dir.path().join("agent.lock");
+
+        let perm_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": cred,
+                "installer": non_exec_installer,
+                "agent": {
+                    "platform": "linux-x86_64",
+                    "reboot": reboot,
+                    "lock": lock,
+                    "units": {
+                        "deploy": {
+                            "helper": helper,
+                            "stage": ro_stage,
+                            "binary": unreadable_binary,
+                            "artifact": "hgl-ai-deploy",
+                            "service": true,
+                        }
+                    }
+                }
+            }
+        });
+        let perm_host = write_host(dir.path(), &perm_cfg);
+        let (code, out, _) = invoke_host(&["deploy", "health", "--json"], &perm_host);
+        chmod(&ro_stage, 0o755);
+        chmod(&unreadable_binary, 0o755);
+        assert_eq!(code, EXIT_FAIL);
+        let report = assert_health_v1(&out);
+        let detail = check_by_name(&report, "paths")["detail"].as_str().unwrap();
+        assert!(detail.contains("installer"), "{detail}");
+        assert!(detail.contains("not executable"), "{detail}");
+        assert!(detail.contains("agent.units.deploy.stage"), "{detail}");
+        assert!(detail.contains("not writable"), "{detail}");
+        assert!(detail.contains("agent.units.deploy.binary"), "{detail}");
+
+        // Omitted `taken` defaults to `manifests-taken` beside `manifests`; colliding name fails.
+        let colliding_manifests = dir.path().join("manifests-taken");
+        std::fs::create_dir(&colliding_manifests).unwrap();
+        let collide_cfg = json!({
+            "deploy": {
+                "repo": "hgl-ai",
+                "host": "demo",
+                "hub": "nats://127.0.0.1:1",
+                "credential": cred,
+                "manifests": colliding_manifests,
+            }
+        });
+        let collide_host = write_host(dir.path(), &collide_cfg);
+        let (code, out, _) = invoke_host(&["deploy", "health", "--json"], &collide_host);
+        assert_eq!(code, EXIT_FAIL);
+        let report = assert_health_v1(&out);
+        let collide_detail = check_by_name(&report, "paths")["detail"].as_str().unwrap();
+        assert!(
+            collide_detail.contains("must be two directories"),
+            "{collide_detail}"
+        );
     }
 
     #[test]
-    fn deploy_health_rejects_extra_args_and_request() {
-        let cases: &[(&[&str], &str)] = &[
-            (&["deploy", "health", "extra"], ""),
-            (&["deploy", "health", "--bogus"], ""),
-            (&["deploy", "health", "--bogus", "--json"], ""),
-            (&["deploy", "health", "--request", "-"], "{}"),
-            (&["deploy", "health", "--request", "-", "--json"], "{}"),
+    fn deploy_health_rejects_extra_args_and_request_without_reading_stdin() {
+        let cases: &[&[&str]] = &[
+            &["deploy", "health", "extra"],
+            &["deploy", "health", "--bogus"],
+            &["deploy", "health", "--bogus", "--json"],
+            &["deploy", "health", "--request", "-"],
+            &["deploy", "health", "--request=-"],
+            &["deploy", "health", "--request", "-", "--json"],
+            &["deploy", "health", "--request", "/nonexistent/request.json"],
+            &["health", "--request", "-"],
+            &["health", "extra"],
         ];
-        for (args, stdin) in cases {
-            let (code, out, err) = invoke(args, stdin);
+        for args in cases {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut reader = PanicReader;
+            let code = run_args(&TestCli, &owned, parse, &mut reader, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            let err = String::from_utf8(err).unwrap();
             assert_eq!(code, EXIT_USAGE, "{args:?}");
             assert!(out.is_empty(), "{args:?}: {out}");
             assert!(err.contains(USAGE), "{args:?}: {err}");
         }
+
+        // Malformed JSON on stdin with `--request -` must still exit Usage (2), not 1.
+        let (code, out, err) = invoke(&["deploy", "health", "--request", "-"], "not json");
+        assert_eq!(code, EXIT_USAGE);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains(USAGE), "{err}");
     }
 }
