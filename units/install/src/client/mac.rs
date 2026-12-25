@@ -17,6 +17,8 @@ pub enum Role {
     Hub,
     Seat,
     Build,
+    /// The one stack of a person's own Mac (`single_user`).
+    Single,
 }
 
 const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
@@ -42,6 +44,12 @@ pub(super) fn adopt(root: &File) -> Result<Role> {
         }
         Ok(false)
     };
+    if any(&[single_user::MARK])? {
+        for name in single_user::DIRS {
+            private(root, name)?;
+        }
+        return Ok(Role::Single);
+    }
     match (any(&SEAT)?, any(&BUILD)?) {
         (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
         (false, true) => {
@@ -90,6 +98,11 @@ fn requested(root: &File, job: &str) -> Result<bool> {
 }
 
 impl Role {
+    /// Whether a home of this role can have the builder and the tester of a Mac.
+    pub(crate) fn builds(self) -> bool {
+        matches!(self, Role::Build | Role::Single)
+    }
+
     /// Whether this home takes the program of `unit`.
     pub(super) fn takes(self, unit: &str, service: bool, per_host: bool) -> Result<()> {
         let worker = WORKERS.contains(&unit);
@@ -112,6 +125,10 @@ impl Role {
                     "{unit} has one identity for the whole fleet, and it runs on Linux. A second one needs a host identity (hgl-ai#2680)"
                 );
             }
+            Role::Single => ensure!(
+                !service || single_user::SERVICES.contains(&unit) && per_host,
+                "{unit} does not run on a single-user Mac, which has the bridge, the builder and the tester of its own host"
+            ),
         }
         Ok(())
     }
@@ -128,6 +145,11 @@ impl Role {
                     || s.landing.is_some()
                     || !s.program.keys().all(|name| worker(name) || tool(name))
             }
+            Role::Single => {
+                let service = |name: &String| crate::hub::APPLICATIONS.contains(&name.as_str());
+                let own = |name: &String| single_user::SERVICES.contains(&name.as_str());
+                s.landing.is_some() || s.program.keys().any(|name| service(name) && !own(name))
+            }
         };
         ensure!(!foreign, "the host file is of another role's home");
         Ok(())
@@ -135,21 +157,28 @@ impl Role {
 
     /// Refuse the inputs of the other role, before anything is read or made.
     pub(super) fn inputs(self, s: &Stage) -> Result<()> {
-        if self != Role::Build {
+        if !self.builds() {
             ensure!(
                 s.contracts.is_none() && s.build_home.is_none(),
                 "[contracts] and [build_home] are for the home of the build role"
             );
             return Ok(());
         }
+        let shared = s.tree.as_ref().is_some_and(|t| t.shared_places);
         ensure!(
-            s.landing.is_none()
-                && s.skills.is_empty()
-                && s.manifests.is_empty()
-                && s.limits.is_none()
-                && s.load.is_none()
-                && s.worker.is_none()
-                && s.tree.as_ref().is_none_or(|t| !t.shared_places),
+            self != Role::Single
+                || (s.landing.is_none() && s.manifests.is_empty() && s.worker.is_none() && !shared),
+            "landing, manifests, the workers' login and shared places do not belong on a single-user Mac"
+        );
+        ensure!(
+            self != Role::Build
+                || s.landing.is_none()
+                    && s.skills.is_empty()
+                    && s.manifests.is_empty()
+                    && s.limits.is_none()
+                    && s.load.is_none()
+                    && s.worker.is_none()
+                    && !shared,
             "landing, the workers' login, skills, manifests, limits, load and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
@@ -382,12 +411,15 @@ enum Job {
     Unknown,
 }
 
+/// The first value of `key` in what `launchctl print` says: that of the job itself.
+pub(super) fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+    rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+}
+
 /// The bootstrap's own reading of `launchctl print` (`loaded` there).
 fn printed(text: &str, program: &Path, user: &str) -> Job {
-    let field = |key: &str| {
-        let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
-        rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
-    };
+    let field = |key: &str| field(text, key);
     let Some(state) = field("state") else {
         return Job::Unknown;
     };
@@ -454,6 +486,9 @@ fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<b
 }
 
 pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
+    if host.role == Role::Single {
+        return single_user::stopped(sys, host, app);
+    }
     identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
 }
 
@@ -507,7 +542,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
 
 /// The worker's report on its own settings, asked of its program and not of
 /// the hub.
-fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
+pub(super) fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
     let group = if app == "tester" { "test" } else { app };
     let run = || -> Result<Vec<Check>> {
         let exe = host.base.join("services/bin").join(app);
@@ -541,6 +576,10 @@ pub(super) mod home {
     pub const BUILD_DIRS: &str =
         "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
 
+    /// Those of `install prepare --single-user`, and the person's own toolchain.
+    pub const SINGLE_DIRS: &str =
+        "single-user work logs cache credentials bin cargo logins toolchain toolchain/bin";
+
     pub struct Home {
         pub dir: OwnedDir,
         pub path: PathBuf,
@@ -559,7 +598,7 @@ pub(super) mod home {
             for name in dirs.split(' ') {
                 files::directory(&path.join(name), true)?;
             }
-            if dirs == BUILD_DIRS {
+            if dirs.ends_with("toolchain/bin") {
                 for tool in ["cargo", "rustc"] {
                     put(&path.join("toolchain/bin").join(tool), "#!/bin/sh\n", 0o755)?;
                 }
@@ -585,6 +624,7 @@ mod tests {
         assert_eq!(Home::new(SEAT_DIRS)?.open()?.role, Role::Seat);
         let build = Home::new(BUILD_DIRS)?;
         assert_eq!(build.open()?.role, Role::Build);
+        assert_eq!(Home::new(SINGLE_DIRS)?.open()?.role, Role::Single);
         for (role, dirs, other) in [
             ("seat", SEAT_DIRS, "queue-tester"),
             ("build", BUILD_DIRS, "logins"),
@@ -1134,6 +1174,71 @@ echo confined
             );
             f.launch(app, SYSTEM_PATH)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn one_persons_stack_takes_the_bridge_and_both_workers() -> Result<()> {
+        use single_user::tests::{Mac, login};
+        let f = Fixture::new(SINGLE_DIRS)?;
+        let layout = crate::hub::workers(true)?;
+        let home = &f.home.path;
+        assert_eq!(f.home.open()?.role, Role::Single);
+        let tools = f.tools()?;
+        for (more, why) in [
+            (f.table("deploy", "x", "")?, "does not run on a single-user"),
+            (f.table("rules", "x", "")?, "does not run on a single-user"),
+            (
+                "[landing]\npath='/p'\nsha256='0'\n".into(),
+                "do not belong on a single-user Mac",
+            ),
+        ] {
+            f.refused(&layout, &format!("{tools}{more}"), why)?;
+        }
+        assert!(!home.join("host.toml").exists());
+
+        // The bridge alone needs no toolchain, and the workers do.
+        let cargo = home.join("toolchain/bin/cargo");
+        fs::remove_file(&cargo)?;
+        let old = f.table("bridge.one", "#!/bin/sh\necho old\n", "")?;
+        f.stage(&layout, &old, false)?;
+        let all = tools + &f.workers("", "")?;
+        f.refused(&layout, &all, "no cargo in toolchain/bin")?;
+        put(&cargo, "#!/bin/sh\n", 0o755)?;
+        f.stage(&layout, &all, false)?;
+        let state = f.state()?;
+        f.stage(&layout, &all, false)?;
+        assert_eq!(f.state()?, state);
+        assert!(fs::read_to_string(home.join("host.toml"))?.contains("[bridge.hub]"));
+        for app in single_user::SERVICES {
+            f.launch(app, SYSTEM_PATH)?;
+        }
+
+        // Stage starts nothing. Apply does, and changes nothing of the stack.
+        let person = home.parent().context("home")?;
+        files::directory(&person.join("Library"), true)?;
+        let mac = Mac::new(person);
+        let login = login(&f.home.open()?)?;
+        let apply = || -> Result<()> {
+            let host = f.home.open()?;
+            login.apply(&mac, &host, &host.settings()?, None)
+        };
+        apply()?;
+        assert_eq!(f.state()?, state);
+        let agents = person.join("Library/LaunchAgents");
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
+
+        // A program is replaced once its service is stopped.
+        let new = f.table("bridge.one", "#!/bin/sh\necho new\n", "replace=true\n")?;
+        let replace = || f.stage_by(&layout, &new, |h, app| single_user::stopped(&mac, h, app));
+        let e = replace().err().context("it runs")?.to_string();
+        assert!(e.contains("install stop bridge --single-user"), "{e}");
+        assert_eq!(f.state()?, state);
+        login.stop(&mac, &["bridge"])?;
+        replace()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 2);
+        apply()?;
+        assert_eq!(fs::read_dir(&agents)?.count(), 3);
         Ok(())
     }
 

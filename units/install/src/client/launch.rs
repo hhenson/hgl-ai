@@ -619,7 +619,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
-        let path = if host.role == Role::Build {
+        let path = if host.role.builds() {
             mac::environment(host)?
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))
