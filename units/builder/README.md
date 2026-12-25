@@ -691,8 +691,12 @@ and builds it again, releases last. That holds for the replacements that a
 stopped start had saved too, and a queued release waits until each record has
 been looked at. If another build has taken the ID of a replacement, also of one
 by `fresh`, the builder gives it a new one in both places. A queued release
-waits, without a checkout or a slot, for each pending build that replaces one of
-its inputs on this host, unless another package of that version is there. Deploy refuses a replaced build, also in
+waits, without a checkout or a slot, for each build that replaces one of its
+inputs on this host and is pending, or saved and not submitted yet, unless
+another package of that version is there. If an input is replaced after the
+release has left the queue and before it has chosen its packages, or while it
+waits for the result of an equal release, it goes back to the queue, provided
+that the new package is there or still to come. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Files of the landed commit

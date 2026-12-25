@@ -894,6 +894,7 @@ async fn a_release_pass_passes_the_notes_that_wait_and_they_follow_in_order() {
         repo: Some("demo".into()),
         issue: Some(12),
         ask: Some(ask.clone()),
+        head: Some(HEAD.into()),
         ..Default::default()
     };
     let pass = |id: &str| {

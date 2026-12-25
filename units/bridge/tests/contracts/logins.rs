@@ -140,6 +140,7 @@ async fn a_signed_out_login_lets_the_pass_that_makes_ready_go() {
         w.kept("held", "login login: not signed in", 1).await;
         let about = kit::About {
             ask: Some(ASK.into()),
+            head: body["head"].as_str().map(Into::into),
             ..demo()
         };
         let note = Draft::new("note.test", body).id("tested").about(about);

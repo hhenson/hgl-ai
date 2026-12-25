@@ -751,6 +751,30 @@ test("a card says what became of it, and leaves the first screen after a day", (
   assert.equal(waits(all), "1 question and 2 proposals wait for you.");
 });
 
+test("a thread keeps its older cards, and none of them is taken back", () => {
+  const all = talk("c-1", [ruled("late", 8, 9), ruled("old", 6, 8, ended("20261222T115900Z", { at: "20261222T110000Z" }))]);
+  const { all: cards, over } = model.proposals(all, STATUS, NOW);
+  assert.deepEqual([cards.map((p) => [p.id, p.back]), over], [[["old", false], ["late", false]], []]);
+  assert.equal(cards[0].became.says, "✓ Done");
+});
+
+test("the card of a way of working has the line as its own page shows it", () => {
+  const line = { text: "Short: the decision first.", roles: ["architect", "deputy"], thread: "c-1", at: "20261223T100000Z" };
+  const way = (id, now, then) => proposed(id, "way", { shows: { key: "ways.short", now, then }, request: { kind: "req.rules.set", body: { key: "ways.short", value: then } } });
+  const docs = { ...talk("c-1", [
+    way("add", null, line), way("out", line, null),
+    proposed("unread", "way", { request: { kind: "req.rules.set", body: { key: "ways.short", value: line } } }),
+    proposed("whole", "way", { shows: { key: "ways", now: null, then: {} } }),
+  ]), "doc.rules.rules": { ways: { short: line } } };
+  const by = Object.fromEntries(model.proposals(docs, STATUS, NOW).open.map((p) => [p.id, p]));
+  assert.deepEqual(said(by.add), [["Key", "ways.short"], ["Now", "no such line"], ["Then", line.text]]);
+  assert.deepEqual(said(by.out), [["Key", "ways.short"], ["Now", line.text], ["Then", "taken out"]]);
+  assert.deepEqual(said(by.unread), [["Key", "ways.short"], ["Now", "not stated"], ["Then", line.text]]);
+  assert.deepEqual(said(by.whole), [["Key", "ways"], ["Now", "not set"], ["Then", "{}"]]);
+  const [{ text, roles, thread, at }] = model.ways(docs).lines;
+  assert.deepEqual(by.add.facts[2].line, { text, roles, thread, at });
+});
+
 test("a waiting card that shows something else is another one for a tap", () => {
   const mark = (now, more) => model.proposals(talk("c-1", [ruled("one", now, 8, more)]), STATUS, NOW).open[0].mark;
   assert.equal(mark(6), mark(6));
