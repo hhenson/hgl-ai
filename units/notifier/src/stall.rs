@@ -604,8 +604,7 @@ pub async fn check_target(
             let cleared = matches!(state, Some("cleared" | "released"));
             let active_state = matches!(state, Some("bound" | "busy" | "idle"));
             let reached = v["binding"]["number"].as_u64().is_some_and(|n| n >= *to);
-            let confirmed =
-                v["binding"]["level"].is_string() || v["binding"]["kept"].is_boolean();
+            let confirmed = v["binding"]["level"].is_string() || v["binding"]["kept"].is_boolean();
             if cleared || (active_state && reached && confirmed) {
                 StateCheck::Resolved
             } else {

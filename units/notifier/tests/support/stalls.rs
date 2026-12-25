@@ -758,7 +758,9 @@ async fn failed_gate_reminder_reconciles_settled_platform_before_recovery() {
 
     // Next tick reconciles the pending failed reminder's title before retry fires.
     fleet.after(5);
-    fleet.stall_tick("tick-gate-reconcile", "watch", 2, 300).await;
+    fleet
+        .stall_tick("tick-gate-reconcile", "watch", 2, 300)
+        .await;
     assert_eq!(handled(&mut up, "tick-gate-reconcile").await, Handled::Done);
     let want = "stall still open: hgl-ai#2420 gate not run (linux-arm64) since 20261218T164107Z";
     assert_eq!(fleet.item(&rem_id).await.unwrap()["title"], want);
