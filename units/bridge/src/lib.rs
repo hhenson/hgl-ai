@@ -21,6 +21,7 @@ mod load;
 mod lock;
 mod note_send;
 mod outage;
+mod owner_ways;
 mod passed;
 mod prepared;
 mod program;
