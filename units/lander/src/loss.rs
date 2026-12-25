@@ -175,8 +175,12 @@ fn earlier_turn(m: &Message, repo: &str, issue: u64) -> bool {
     let about = m.env.about.as_ref();
     let about = about.is_some_and(|a| a.repo.as_deref() == Some(repo) && a.issue == Some(issue));
     let from = match m.env.from_seat() {
-        Some(Seat::Worker { repo: r, issue: n, .. })
-        | Some(Seat::Topic { repo: r, issue: n, .. }) => r == repo && n == issue,
+        Some(Seat::Worker {
+            repo: r, issue: n, ..
+        })
+        | Some(Seat::Topic {
+            repo: r, issue: n, ..
+        }) => r == repo && n == issue,
         _ => false,
     };
     named || about || from

@@ -1851,7 +1851,10 @@ impl Lander {
         };
         let (lost, visit_lost) = {
             let history = self.history.lock().await;
-            (history.lost(), unsure.and_then(|at| history.unsure_lost(at)))
+            (
+                history.lost(),
+                unsure.and_then(|at| history.unsure_lost(at)),
+            )
         };
         let turns = match &lost {
             Some(lost) => {
@@ -1871,8 +1874,8 @@ impl Lander {
             let mut history = self.history.lock().await;
             let view = history.view_past(target, issues, turns.as_ref()).await?;
             let task = history.task_of(&ask.repo, ask.pr).await?;
-            let same = visit_lost.is_some()
-                && unsure.and_then(|at| history.unsure_lost(at)) == visit_lost;
+            let same =
+                visit_lost.is_some() && unsure.and_then(|at| history.unsure_lost(at)) == visit_lost;
             (view, task, same)
         };
         let proved = match (&visit_turns, &turns) {

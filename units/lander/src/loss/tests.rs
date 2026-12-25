@@ -356,7 +356,14 @@ async fn a_new_pull_request_after_remake_proves_first_visit_while_pre_remake_one
         .view(task_target(13, 13), Default::default())
         .await
         .unwrap();
-    assert!(proved_after(&visit_lost, &turns_13, &view_13.events, "demo", 13, 13));
+    assert!(proved_after(
+        &visit_lost,
+        &turns_13,
+        &view_13.events,
+        "demo",
+        13,
+        13
+    ));
 
     // A pre-remake PR reopened with `pull-request-opened` still has its old turn.
     let reopen_50 = pr_event(&hub, 50, 12, "pull-request-opened").await;
@@ -368,17 +375,38 @@ async fn a_new_pull_request_after_remake_proves_first_visit_while_pre_remake_one
         .view(task_target(12, 50), Default::default())
         .await
         .unwrap();
-    assert!(!proved_after(&visit_lost, &turns_12, &view_50.events, "demo", 12, 50));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_12,
+        &view_50.events,
+        "demo",
+        12,
+        50
+    ));
 
     // A task with no writing turns, a carried head, or remade seats proves nothing.
     let turns_14 = read_task(lander.as_ref(), &visit_lost, 14).await;
     assert!(!proved_after(&visit_lost, &turns_14, &[], "demo", 14, 51));
     let mut carried = view_13.events.clone();
     carried[0].body["carried"] = json!("c34185852cc04766a30e52305d53a19a0049484e");
-    assert!(!proved_after(&visit_lost, &turns_13, &carried, "demo", 13, 13));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_13,
+        &carried,
+        "demo",
+        13,
+        13
+    ));
     hub.remake_stream("KV_doc_bridge");
     let remade = read_task(lander.as_ref(), &visit_lost, 13).await;
-    assert!(!proved_after(&visit_lost, &remade, &view_13.events, "demo", 13, 13));
+    assert!(!proved_after(
+        &visit_lost,
+        &remade,
+        &view_13.events,
+        "demo",
+        13,
+        13
+    ));
 }
 
 /// hgl-ai#5254: while a missing range holds earlier events, a new task created
@@ -416,7 +444,14 @@ async fn a_new_pull_request_during_a_missing_gap_proves_first_visit_while_older_
         .view(task_target(13, 51), Default::default())
         .await
         .unwrap();
-    assert!(proved_after(&visit_lost, &turns_13, &view_51.events, "demo", 13, 51));
+    assert!(proved_after(
+        &visit_lost,
+        &turns_13,
+        &view_51.events,
+        "demo",
+        13,
+        51
+    ));
 
     // Pre-rebuild task #12 (started at EVT 1 <= 3) stays uncertain.
     let turns_12 = read_task(lander.as_ref(), &visit_lost, 12).await;
@@ -424,21 +459,49 @@ async fn a_new_pull_request_during_a_missing_gap_proves_first_visit_while_older_
         .view(task_target(12, 50), Default::default())
         .await
         .unwrap();
-    assert!(!proved_after(&visit_lost, &turns_12, &view_50.events, "demo", 12, 50));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_12,
+        &view_50.events,
+        "demo",
+        12,
+        50
+    ));
 
     // An earlier PR event, pre-cutoff writing turn, or replayed start disqualifies it.
     let mut with_pr = view_51.events.clone();
     with_pr.push(gap);
-    assert!(!proved_after(&visit_lost, &turns_13, &with_pr, "demo", 13, 50));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_13,
+        &with_pr,
+        "demo",
+        13,
+        50
+    ));
     let mut stray = old;
     stray.body["seat"] = task_seat(13);
     let mut with_turn = view_51.events.clone();
     with_turn.push(stray);
-    assert!(!proved_after(&visit_lost, &turns_13, &with_turn, "demo", 13, 51));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_13,
+        &with_turn,
+        "demo",
+        13,
+        51
+    ));
     let mut first = new_start.clone();
     first.place.seq = 1;
     let replayed = vec![first, new_start];
-    assert!(!proved_after(&visit_lost, &turns_13, &replayed, "demo", 13, 51));
+    assert!(!proved_after(
+        &visit_lost,
+        &turns_13,
+        &replayed,
+        "demo",
+        13,
+        51
+    ));
 
     // A later rebuild past EVT 4 no longer lets task #13 qualify.
     let at2 = Unsure {
@@ -446,5 +509,12 @@ async fn a_new_pull_request_during_a_missing_gap_proves_first_visit_while_older_
         after: 5,
     };
     let later = history.unsure_lost(at2).unwrap();
-    assert!(!proved_after(&later, &turns_13, &view_51.events, "demo", 13, 51));
+    assert!(!proved_after(
+        &later,
+        &turns_13,
+        &view_51.events,
+        "demo",
+        13,
+        51
+    ));
 }
