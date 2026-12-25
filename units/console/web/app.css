@@ -173,6 +173,8 @@ pre { white-space: pre-wrap; font: .875rem/1.5 ui-monospace, "SF Mono", Menlo, m
 .shows dt { color: var(--ink-2); font-size: .875rem; }
 .shows dd { margin: 0; }
 .shows pre { margin: 0; }
+.shows h3 { margin: 0; font-size: 1rem; }
+.shows h3 + p { margin-top: 0; }
 .shows .long { max-height: 16rem; overflow-y: auto; }
 .shows .long > :first-child { margin-top: 0; }
 .ask .failed { color: var(--warning-text); }
@@ -252,6 +254,10 @@ mark { border-radius: .2rem; background: var(--warning-soft); color: inherit; fo
 .press { display: flex; flex-wrap: wrap; gap: .5rem; }
 .thread p { white-space: pre-line; }
 .chat, .say { overflow-wrap: anywhere; }
+/* A proposal's card between the messages is as on the first screen, not in a message's box. */
+.thread .act { padding: 0; background: none; }
+.thread .act .ask { margin: 0; }
+.thread .act li { margin: 0; padding: 0; background: none; }
 
 .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
 .strip li { padding: .65rem .85rem; }

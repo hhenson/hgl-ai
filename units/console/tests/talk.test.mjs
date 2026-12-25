@@ -38,6 +38,22 @@ const REST = {
   ...thread(ASKED, "How often do we release?", [], { kind: "question", seat: "architect", question: "How often do we release?", options: [{ label: "a", line: "Every week" }], suggested: "a" }),
 };
 
+const LINE = { text: "Short: the decision first, then the reason.", roles: ["deputy", "architect"], thread: TALK, at: "20261223T114500Z" };
+const change = (id, at, act, sentence, shows, more) => ({
+  id, at, act, sentence, shows, note: "n-1", state: "waiting", request: { kind: "req.rules.set", body: { key: shows.key, value: shows.then } }, ...more,
+});
+const EIGHT = change("p1", "20261223T114130Z", "rule", "Work on eight tasks at once.", { key: "tasks_in_hand", now: 6, then: 8 });
+const CARDS = [
+  change("p0", "20261221T100000Z", "rule", "Work on six tasks at once.", { key: "tasks_in_hand", now: 4, then: 6 }, { state: "done", by: "tap", ended_at: "20261221T100100Z" }),
+  EIGHT,
+  change("p2", "20261223T114700Z", "way", "I shall write the decision first.", { key: "ways.short", now: null, then: LINE }),
+];
+/** The conversation with these proposals, and with `more` messages. */
+const carded = (proposals, ...more) => {
+  const [[name, doc]] = Object.entries(talk(...more));
+  return { [name]: { ...doc, proposals } };
+};
+
 function helpers() {
   window.until = (holds) => new Promise((done) => {
     const look = () => {
@@ -127,6 +143,59 @@ test("an answer shows its links, its code, its model, and that it does not know"
   assert.deepEqual(first.code, ["hgl-ai builder status", "state"]);
   assert.match(second.who, /^System, model-b, /);
   assert.equal(second.badge, "I don't know");
+});
+
+test("a proposal's card stands between the messages, and is the one of the first screen", options, async (t) => {
+  const { page } = await shown(t, `#thread/${TALK}`, { docs: carded(CARDS) });
+  await page.run(() => until(() => document.getElementById("messages")));
+  const rows = () => page.run(() => [...document.querySelectorAll("#messages > li")].map((e) => e.dataset.row));
+  const [p0, p1, p2] = CARDS.map((p) => `${TALK}/${p.id}`);
+  assert.deepEqual(await rows(), [p0, "m-1", "m-2", p1, "m-3", "m-4", p2]);
+  // Without the time that counts.
+  const card = (row) => page.run((r) => {
+    const e = document.querySelector(`li[data-row="${r}"] > article, article[data-row="${r}"]`)?.cloneNode(true);
+    e?.querySelector(".tags small").remove();
+    return e?.innerHTML ?? null;
+  }, row);
+  const there = [await card(p1), await card(p2)];
+  assert.match(there[0], /Do it.*Leave it/);
+  // An old one stays in its thread, without a button.
+  assert.doesNotMatch(await card(p0), /<button/);
+  await page.run(async () => { await go("#"); await until(() => document.getElementById("status")); });
+  assert.deepEqual([await card(p1), await card(p2), await card(p0)], [...there, null]);
+  assert.deepEqual(page.errors, []);
+});
+
+test("a card is tapped in its thread, and an answer comes below it with the pointer on it", options, async (t) => {
+  const { page } = await shown(t, `#thread/${TALK}`, { docs: carded([EIGHT]) });
+  await page.run(() => until(() => document.querySelector('[data-tap="accept"]')));
+  const [x, y] = await page.run(() => {
+    window.card = document.querySelector("#messages article");
+    card.scrollIntoView({ block: "center", behavior: "instant" });
+    const { left, top, width, height } = card.getBoundingClientRect();
+    return [left + width / 2, top + height / 2];
+  });
+  await page.pointer(x, y);
+  await page.run(() => press('[data-tap="accept"]'));
+  await page.run(() => until(() => card.textContent.includes("Your tap is recorded")));
+  assert.deepEqual(page.taps, [{ path: `/api/threads/${TALK}/proposals/p1/accept`, said: { seen: { sentence: EIGHT.sentence, shows: EIGHT.shows } } }]);
+  const done = { ...EIGHT, state: "done", by: "tap", ended_at: "20261223T115900Z" };
+  page.say(update(carded([done])));
+  await page.run(() => until(() => card.textContent.includes("Done after your tap")));
+  page.say(update(carded([done], answer("m-5", "20261223T115930Z", "It is eight now."))));
+  await page.run(() => until(() => document.querySelector('#messages [data-row="m-5"]')));
+  assert.deepEqual(await page.run((...on) => [card.isConnected, card.contains(document.elementFromPoint(...on)), card.querySelector("button").textContent], x, y), [true, true, "Take it back"]);
+});
+
+test("the card of a way of working shows the line as the page How you work does", options, async (t) => {
+  const rules = { "doc.rules.rules": { ...RULES["doc.rules.rules"], ways: { short: LINE } } };
+  const { page } = await shown(t, `#thread/${TALK}`, { docs: { ...rules, ...carded(CARDS) } });
+  await page.run(() => until(() => document.querySelector("#messages .shows h3")));
+  const line = (of) => page.run((where) => ["h3", "h3 + p"].map((e) => document.querySelector(`${where} ${e}`).outerHTML), of);
+  const inThread = await line("#messages .shows dd:last-child");
+  assert.match(inThread.join(), /Short: the decision first.*For deputy and architect\. .*Which builds wait\?/);
+  await page.run(async () => { await go("#ways"); await until(() => document.querySelector('[data-row="short"]')); });
+  assert.deepEqual(await line('[data-row="short"]'), inThread);
 });
 
 test("a lost hub and a page that is loaded again lose nothing, and the message is one", options, async (t) => {
@@ -308,5 +377,11 @@ test("pictures, light, dark and on a phone", { skip: options.skip || (process.en
     await page.run(() => document.querySelector(".say").scrollIntoView({ block: "end" }));
     await picture("chat-thread");
     refusals(page, 503);
+    page.say(update(carded(CARDS)));
+    await page.run(async () => { await until(() => document.querySelectorAll("#messages article").length === 3); });
+    for (const [name, n] of [["chat-card", 1], ["chat-card-way", 2]]) {
+      await page.run((i) => document.querySelectorAll("#messages article")[i].scrollIntoView({ block: "center", behavior: "instant" }), n);
+      await picture(name);
+    }
   }
 });

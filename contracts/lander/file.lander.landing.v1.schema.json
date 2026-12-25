@@ -89,14 +89,196 @@
                 "items": {
                   "type": "string",
                   "minLength": 1
-                }
+                },
+                "description": "Path prefixes that make a change tier 3. It replaces v2's built-in list (default_tier3_paths), also where it is empty. Absent is not empty: it is unresolved, so the coordinator waits and the lander refuses, each with that reason."
               },
               "tier3_new_exceptions": {
                 "type": "array",
                 "items": {
                   "type": "string",
                   "minLength": 1
-                }
+                },
+                "description": "Whole paths. One takes only the raise of `tier3_raises.sensitive` from the file at exactly that path: not from a file that moved from it, and no raise by `tier3_paths`."
+              },
+              "tier_paths": {
+                "type": "object",
+                "description": "Added (hgl-ai#2924): the paths by which a change is tier 1 or 2, as tier_two_floor and docs_or_tests of v2's crates/gh/src/tier.rs have them in code. A change is tier 1 where it has a path, every path matches `docs_or_tests` and none matches `tier_two_floor`. Every other change is tier 2, also one with no path. A higher tier from another rule stands. Paths are relative to the repository, compared with their case, and both names of a rename count. Absent, or with both lists empty: nothing is tier 1 by its paths. A reader that does not know this key gives tier 2 too. The coordinator reads it to route a review, and the lander again under its lock: the lander's result decides.",
+                "properties": {
+                  "tier_two_floor": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "exact",
+                            "prefix",
+                            "basename",
+                            "basename_suffix",
+                            "directory_component"
+                          ],
+                          "description": "What `value` is compared with. A closed list."
+                        },
+                        "value": {
+                          "type": "string",
+                          "minLength": 1,
+                          "description": "Literal text, never a pattern."
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "value"
+                      ],
+                      "oneOf": [
+                        {
+                          "description": "`exact`: the whole path. `prefix`: its beginning.",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "exact",
+                                "prefix"
+                              ]
+                            },
+                            "value": {
+                              "pattern": "^[^/]"
+                            }
+                          }
+                        },
+                        {
+                          "description": "`basename`: the whole file name. `basename_suffix`: the end of the file name. `directory_component`: the whole name of a directory at any depth, never the file name.",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "basename",
+                                "basename_suffix",
+                                "directory_component"
+                              ]
+                            },
+                            "value": {
+                              "pattern": "^[^/]+$"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "description": "A path that matches one is never tier 1, whatever `docs_or_tests` says."
+                  },
+                  "docs_or_tests": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "exact",
+                            "prefix",
+                            "basename",
+                            "basename_suffix",
+                            "directory_component"
+                          ],
+                          "description": "What `value` is compared with. A closed list."
+                        },
+                        "value": {
+                          "type": "string",
+                          "minLength": 1,
+                          "description": "Literal text, never a pattern."
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "value"
+                      ],
+                      "oneOf": [
+                        {
+                          "description": "`exact`: the whole path. `prefix`: its beginning.",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "exact",
+                                "prefix"
+                              ]
+                            },
+                            "value": {
+                              "pattern": "^[^/]"
+                            }
+                          }
+                        },
+                        {
+                          "description": "`basename`: the whole file name. `basename_suffix`: the end of the file name. `directory_component`: the whole name of a directory at any depth, never the file name.",
+                          "properties": {
+                            "kind": {
+                              "enum": [
+                                "basename",
+                                "basename_suffix",
+                                "directory_component"
+                              ]
+                            },
+                            "value": {
+                              "pattern": "^[^/]+$"
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    "description": "Documents and tests."
+                  }
+                },
+                "required": [
+                  "tier_two_floor",
+                  "docs_or_tests"
+                ]
+              },
+              "tier3_raises": {
+                "type": "object",
+                "description": "Added (hgl-ai#2929): what makes a change tier 3 beside `tier3_paths`, as recorded_path_origins and unlisted_sensitive_path of v2's crates/config/src/github.rs have it for hgl-ai in code. Paths are relative to the repository, compared with their case, and both names of a rename count. Absent is not empty: it is not known whether a raise applies. A reader that serves these raises then waits (the coordinator) or refuses (the lander) with that reason, and never reads it as no raise. So the owner writes the group for each repository, with three empty lists where nothing raises, before such a reader is rolled. A change cannot bring its own baseline: only this file counts.",
+                "properties": {
+                  "sensitive": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^/]",
+                      "description": "A path prefix."
+                    },
+                    "description": "A path below one of these prefixes is tier 3 until it is cleared: by its line in `baseline`, or by `tier3_new_exceptions`. So a new file there is tier 3."
+                  },
+                  "baseline": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^/]",
+                      "description": "A whole path."
+                    },
+                    "description": "The files below `sensitive` that are known. It clears the raise of `sensitive` alone, for exactly that path."
+                  },
+                  "origins": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "pattern": "^[^/]",
+                          "description": "Where the file is now, a whole path."
+                        },
+                        "origin": {
+                          "type": "string",
+                          "pattern": "^[^/]",
+                          "description": "An earlier whole path of it."
+                        }
+                      },
+                      "required": [
+                        "path",
+                        "origin"
+                      ]
+                    },
+                    "description": "Moves on record. A path is tier 3 also where a prefix of `tier3_paths` matches an origin of it, whatever `baseline` or an exception says. A path can have several rows, and an origin its own: a reader follows them all, and visits each path once, since the rows can form a cycle."
+                  }
+                },
+                "required": [
+                  "sensitive",
+                  "baseline",
+                  "origins"
+                ]
               },
               "verdicts_skip_paths": {
                 "type": "array",

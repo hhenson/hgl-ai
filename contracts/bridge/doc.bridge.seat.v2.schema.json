@@ -314,6 +314,46 @@
               }
             },
             "description": "The versions (commits) of the three base layers that this binding's session has, as its last turn's result named them (cmd.roles.turn `layers`); the bundle of a handover names the same."
+          },
+          "ways": {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The revision of doc.rules that they are from."
+              },
+              "lines": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "description": "The row of `ways` in doc.rules.",
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,99}$"
+                    },
+                    "text": {
+                      "description": "The way of working, as the session was given it.",
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 200,
+                      "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "text"
+                  ]
+                },
+                "description": "Empty: the session was told that the last one was taken back."
+              }
+            },
+            "required": [
+              "revision",
+              "lines"
+            ],
+            "description": "Added (hgl-ai#5065): the owner's ways of working that this binding's session was given last, whole (cmd.roles.turn `ways`). The next turn's `ways.since` is formed from them. Absent: it was given none."
           }
         },
         "required": [
