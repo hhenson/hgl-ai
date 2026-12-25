@@ -247,6 +247,7 @@ fn format_cost(cost: Option<f64>, currency: Option<&str>) -> String {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SeatLastView {
     pub id: String,
+    pub seat: String,
     #[serde(default)]
     pub started_at: Option<String>,
     #[serde(default)]
@@ -276,7 +277,7 @@ pub struct SeatSummary {
     #[serde(default)]
     pub turns: Option<u64>,
     #[serde(default)]
-    pub outcomes: BTreeMap<String, u64>,
+    pub outcomes: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     pub input_tokens: Option<u64>,
     #[serde(default)]
@@ -287,24 +288,84 @@ pub struct SeatSummary {
     pub days: Vec<SeatDayView>,
 }
 
-fn seat_cost(days: &[SeatDayView]) -> String {
+impl SeatSummary {
+    /// Sum of `outcomes` when present; `Err` on `u64` overflow.
+    pub fn outcomes_sum(&self) -> Result<Option<u64>, &'static str> {
+        let Some(outcomes) = &self.outcomes else {
+            return Ok(None);
+        };
+        let mut sum = 0u64;
+        for &count in outcomes.values() {
+            sum = sum.checked_add(count).ok_or("seat outcomes overflow")?;
+        }
+        Ok(Some(sum))
+    }
+
+    /// Total turns when stated via `turns` or `outcomes`; `Err` on `u64` overflow.
+    pub fn total_turns(&self) -> Result<Option<u64>, &'static str> {
+        let outcomes = self.outcomes_sum()?;
+        Ok(self.turns.or(outcomes))
+    }
+}
+
+fn seat_days_cost(s: &SeatSummary) -> String {
     let mut by_currency = BTreeMap::<String, f64>::new();
-    for day in days {
-        if let Some(fig) = &day.cost
-            && let (Some(amount), Some(currency)) = (fig.cost, fig.currency.as_deref())
-            && amount.is_finite()
-        {
-            *by_currency.entry(sanitize(currency)).or_default() += amount;
+    let mut min_day: Option<&str> = None;
+    let mut max_day: Option<&str> = None;
+    let mut unpriced_in_days = false;
+    let mut days_turns = Some(0u64);
+    let mut days_in = Some(0u64);
+    let mut days_out = Some(0u64);
+    for day in &s.days {
+        let d = day.day.as_str();
+        min_day = Some(min_day.map_or(d, |cur| cur.min(d)));
+        max_day = Some(max_day.map_or(d, |cur| cur.max(d)));
+        days_turns = days_turns.and_then(|acc| acc.checked_add(day.turns));
+        if day.unknown.unwrap_or(0) > 0 {
+            unpriced_in_days = true;
+        }
+        match &day.cost {
+            Some(fig) => {
+                days_in = days_in.and_then(|acc| acc.checked_add(fig.input_tokens));
+                days_out = days_out.and_then(|acc| acc.checked_add(fig.output_tokens));
+                if let (Some(amount), Some(currency)) = (fig.cost, fig.currency.as_deref())
+                    && amount.is_finite()
+                {
+                    *by_currency.entry(sanitize(currency)).or_default() += amount;
+                } else if day.turns > 0 || fig.input_tokens > 0 || fig.output_tokens > 0 {
+                    unpriced_in_days = true;
+                }
+            }
+            None if day.turns > 0 => unpriced_in_days = true,
+            None => {}
         }
     }
     if by_currency.is_empty() {
-        "-".to_owned()
-    } else {
-        by_currency
-            .into_iter()
-            .map(|(currency, total)| format!("{total:.2} {currency}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        return "-".to_owned();
+    }
+    let amounts = by_currency
+        .into_iter()
+        .map(|(currency, total)| format!("{total:.2} {currency}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let total_turns = s.total_turns().ok().flatten();
+    let complete = !unpriced_in_days
+        && total_turns.is_some()
+        && total_turns == days_turns
+        && s.input_tokens.is_some()
+        && s.input_tokens == days_in
+        && s.output_tokens.is_some()
+        && s.output_tokens == days_out;
+    let period = match (min_day, max_day) {
+        (Some(lo), Some(hi)) if lo == hi => sanitize(lo),
+        (Some(lo), Some(hi)) => format!("{}..{}", sanitize(lo), sanitize(hi)),
+        _ => String::new(),
+    };
+    match (complete, period.is_empty()) {
+        (true, true) => amounts,
+        (true, false) => format!("{amounts} ({period})"),
+        (false, true) => format!("{amounts} (partial)"),
+        (false, false) => format!("{amounts} (partial, {period})"),
     }
 }
 
@@ -358,14 +419,18 @@ fn seat_days_table(days: &[SeatDayView]) -> String {
 }
 
 /// The `usage seats` table: one row per seat, and a daily breakdown when showing one named
-/// seat with per-day rows.
+/// seat with per-day rows. `DAYS_COST` sums only priced entries retained in `days`, labelled
+/// with its period and `partial` whenever history or unpriced rows are excluded.
 pub fn seats_table(seats: &[SeatSummary], now: Time, show_days: bool) -> String {
-    let head = [
-        "SEAT", "TURNS", "INPUT", "OUTPUT", "COST", "OUTCOME", "LAST", "AGE",
-    ];
+    let mut head = vec!["SEAT", "TURNS", "INPUT", "OUTPUT", "DAYS_COST"];
+    head.extend(["OUTCOME", "LAST", "AGE"]);
     let mut rows: Vec<Vec<String>> = vec![head.into_iter().map(str::to_owned).collect()];
     for s in seats {
-        let turns = s.turns.unwrap_or_else(|| s.outcomes.values().sum());
+        let turns = match s.total_turns() {
+            Ok(Some(n)) => n.to_string(),
+            Ok(None) => "-".to_owned(),
+            Err(_) => "?".to_owned(),
+        };
         let input = match s.input_tokens {
             Some(n) => n.to_string(),
             None => "-".to_owned(),
@@ -391,10 +456,10 @@ pub fn seats_table(seats: &[SeatSummary], now: Time, show_days: bool) -> String 
         };
         rows.push(vec![
             sanitize(&s.seat),
-            turns.to_string(),
+            turns,
             input,
             output,
-            seat_cost(&s.days),
+            seat_days_cost(s),
             outcome,
             last_at,
             last_age,
@@ -736,6 +801,7 @@ codex.0123456789ab: unparsed: odd line
             "output_tokens": 9_100_000,
             "last": {
                 "id": "20261223T160000Z-host-a-deputy-1-1",
+                "seat": "deputy",
                 "outcome": "clean"
             },
             "days": [
@@ -764,20 +830,53 @@ codex.0123456789ab: unparsed: odd line
         assert_eq!(
             summary,
             "\
-SEAT    TURNS  INPUT      OUTPUT   COST      OUTCOME  LAST              AGE
-deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  60m
+SEAT    TURNS  INPUT      OUTPUT   DAYS_COST                       OUTCOME  LAST              AGE
+deputy  9      310000000  9100000  1.84 USD (partial, 2026-12-24)  clean    20261223T160000Z  60m
 "
         );
         let detailed = seats_table(std::slice::from_ref(&deputy), now, true);
         assert_eq!(
             detailed,
             "\
-SEAT    TURNS  INPUT      OUTPUT   COST      OUTCOME  LAST              AGE
-deputy  9      310000000  9100000  1.84 USD  clean    20261223T160000Z  60m
+SEAT    TURNS  INPUT      OUTPUT   DAYS_COST                       OUTCOME  LAST              AGE
+deputy  9      310000000  9100000  1.84 USD (partial, 2026-12-24)  clean    20261223T160000Z  60m
 
 DAY         FOR   MODEL            TURNS  INPUT   OUTPUT  COST      UNKNOWN
 2026-12-24  said  claude-opus-5-5  3      410000  9200    1.84 USD  -
 2026-12-24  wake  -                1      -       -       -         1
+"
+        );
+
+        // Complete days coverage omits "partial"; missing turns/outcomes stays "-".
+        let complete: SeatSummary = serde_json::from_value(serde_json::json!({
+            "seat": "full",
+            "turns": 2,
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "days": [{
+                "day": "2026-12-24",
+                "for": "said",
+                "turns": 2,
+                "cost": {
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "cost": 0.5,
+                    "currency": "USD"
+                }
+            }]
+        }))
+        .unwrap();
+        let sparse: SeatSummary = serde_json::from_value(serde_json::json!({
+            "seat": "empty"
+        }))
+        .unwrap();
+        let pair = seats_table(&[complete, sparse], now, false);
+        assert_eq!(
+            pair,
+            "\
+SEAT   TURNS  INPUT  OUTPUT  DAYS_COST              OUTCOME  LAST        AGE
+full   2      1000   200     0.50 USD (2026-12-24)  -        2026-12-24  -
+empty  -      -      -       -                      -        -           -
 "
         );
     }

@@ -1,20 +1,24 @@
 //! `hgl-ai usage show|seats|task|label|forget`, and `override`, which is v3's.
 //! `collect` belongs to the bridge and seat adaptors.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, anyhow, bail};
 use hgl_ai_kit::command::{Done, Usage, WithValue};
 use hgl_ai_kit::hub::{is_host, is_repo, is_seat};
-use hgl_ai_kit::{Hub, Seat, key_token};
+use hgl_ai_kit::{Hub, Seat, key_token, read_key_token};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::display::{self, SeatSummary, TaskStatementView};
 use crate::record::{Runtime, check_account, check_label};
 use crate::schema;
 use crate::store;
-use crate::task::{Task, TaskUsage};
+use crate::task::{Task, TaskUsage, Tokens};
 use crate::way;
 
 const SEAT_PREFIX: &str = "doc.usage.seat.";
+const SEAT_CONTROL_PREFIX: &str = "doc.usage.seat.control.";
 const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|show [--all] [--runtime RUNTIME] \
 [--host HOST]|seats [SEAT]|task REPO#N|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
 
@@ -134,7 +138,6 @@ fn parse_task_arg(args: &[&str]) -> Result<Task> {
     raw.split_once('#')
         .filter(|(repo, n)| {
             is_repo(repo)
-                && !repo.starts_with('-')
                 && !n.is_empty()
                 && !n.starts_with('0')
                 && n.bytes().all(|b| b.is_ascii_digit())
@@ -211,7 +214,7 @@ fn seat_doc_matches(name: &str, seat: &str) -> bool {
     let Ok(token) = key_token(seat) else {
         return false;
     };
-    name == format!("{SEAT_PREFIX}control.{token}") || name == format!("{SEAT_PREFIX}{token}")
+    name == format!("{SEAT_CONTROL_PREFIX}{token}") || name == format!("{SEAT_PREFIX}{token}")
 }
 
 fn parse_seat_doc(name: &str, value: Value) -> Result<(SeatSummary, Value)> {
@@ -221,6 +224,14 @@ fn parse_seat_doc(name: &str, value: Value) -> Result<(SeatSummary, Value)> {
     let summary: SeatSummary = serde_json::from_value(value.clone())?;
     if !seat_doc_matches(name, &summary.seat) {
         bail!("{name} holds the record of {}", summary.seat);
+    }
+    if let Some(last) = &summary.last
+        && last.seat != summary.seat
+    {
+        bail!("{name} has last.seat {} for {}", last.seat, summary.seat);
+    }
+    if let Err(why) = summary.total_turns() {
+        bail!("{name}: {why}");
     }
     Ok((summary, value))
 }
@@ -258,25 +269,39 @@ async fn seats(hub: &dyn Hub, named: Option<&str>) -> Result<Done> {
         return Ok(Done::new(json!({ "seats": [raw] }), text));
     }
 
-    let mut found = Vec::new();
+    let mut by_seat: BTreeMap<String, (bool, SeatSummary, Value)> = BTreeMap::new();
+    let mut broken_control: BTreeSet<String> = BTreeSet::new();
     let mut unreadable = Vec::new();
     for name in hub.doc_keys(SEAT_PREFIX).await? {
         let Some(doc) = hub.doc_get(&name).await? else {
             continue;
         };
+        let is_control = name.starts_with(SEAT_CONTROL_PREFIX);
         match parse_seat_doc(&name, doc.value) {
-            Ok((summary, raw)) => found.push((summary, raw, name)),
+            Ok((summary, raw)) => {
+                let seat_name = summary.seat.clone();
+                if is_control || !by_seat.contains_key(&seat_name) {
+                    by_seat.insert(seat_name, (is_control, summary, raw));
+                }
+            }
             Err(_) => {
                 let key = name.strip_prefix(SEAT_PREFIX).unwrap_or(&name);
                 unreadable.push(key.to_owned());
+                if let Some(token) = name.strip_prefix(SEAT_CONTROL_PREFIX)
+                    && let Ok(seat_name) = read_key_token(token)
+                {
+                    broken_control.insert(seat_name);
+                }
             }
         }
     }
-    found.sort_by(|a, b| a.0.seat.cmp(&b.0.seat).then_with(|| a.2.cmp(&b.2)));
+    for seat_name in &broken_control {
+        by_seat.remove(seat_name);
+    }
     unreadable.sort();
 
-    let summaries: Vec<SeatSummary> = found.iter().map(|(s, _, _)| s.clone()).collect();
-    let items: Vec<Value> = found.into_iter().map(|(_, raw, _)| raw).collect();
+    let summaries: Vec<SeatSummary> = by_seat.values().map(|(_, s, _)| s.clone()).collect();
+    let items: Vec<Value> = by_seat.into_values().map(|(_, _, raw)| raw).collect();
     let mut text = if summaries.is_empty() {
         "no seat usage records\n".to_owned()
     } else {
@@ -290,6 +315,91 @@ async fn seats(hub: &dyn Hub, named: Option<&str>) -> Result<Done> {
         value["unreadable"] = json!(unreadable);
     }
     Ok(Done::new(value, text))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictBound {
+    host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictWork {
+    #[serde(default)]
+    bound: Option<StrictBound>,
+    #[serde(default)]
+    runs: BTreeMap<String, Tokens>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictTaskUsage {
+    #[serde(default)]
+    workers: BTreeMap<String, BTreeMap<u64, StrictWork>>,
+    #[serde(default)]
+    control: BTreeMap<String, BTreeMap<String, Tokens>>,
+}
+
+fn validate_task_doc(task: &Task, value: &Value) -> Result<()> {
+    let has_known_shape = value
+        .as_object()
+        .is_some_and(|m| m.contains_key("workers") || m.contains_key("control"));
+    if !has_known_shape {
+        bail!("missing task usage fields");
+    }
+    let strict: StrictTaskUsage = serde_json::from_value(value.clone())?;
+    for (role, bindings) in &strict.workers {
+        let worker = Seat::Worker {
+            role: role.clone(),
+            repo: task.repo.clone(),
+            issue: task.issue,
+        };
+        if worker.check().is_err() {
+            bail!("invalid worker role {role:?}");
+        }
+        for (&number, work) in bindings {
+            if number == 0 {
+                bail!("binding number must be 1 or more");
+            }
+            if let Some(bound) = &work.bound {
+                let mut bound_val = serde_json::to_value(bound)?;
+                bound_val["number"] = json!(number);
+                if !schema::accepts("binding.v1", &bound_val)
+                    || (role == "pin") != bound.account.is_none()
+                {
+                    bail!("invalid binding {number} for {role}");
+                }
+            }
+            for event in work.runs.keys() {
+                if event.is_empty() {
+                    bail!("empty run id");
+                }
+            }
+        }
+    }
+    for (name, runs) in &strict.control {
+        let topic = Seat::Topic {
+            name: name.clone(),
+            repo: task.repo.clone(),
+            issue: task.issue,
+        };
+        if topic.check().is_err() {
+            bail!("invalid control seat {name:?}");
+        }
+        for event in runs.keys() {
+            if event.is_empty() {
+                bail!("empty run id");
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn task(hub: &dyn Hub, task: Task) -> Result<Done> {
@@ -307,11 +417,7 @@ async fn task(hub: &dyn Hub, task: Task) -> Result<Done> {
         let value = json!({ "task": task, "unreadable": [name] });
         fail_with(why, value, text)
     };
-    let has_known_shape = doc
-        .value
-        .as_object()
-        .is_some_and(|m| m.contains_key("workers") || m.contains_key("control"));
-    if !has_known_shape {
+    if validate_task_doc(&task, &doc.value).is_err() {
         return Err(unreadable_err());
     }
     let Ok(usage) = serde_json::from_value::<TaskUsage>(doc.value) else {
@@ -326,6 +432,9 @@ async fn task(hub: &dyn Hub, task: Task) -> Result<Done> {
         }
         Err(_) => return Err(unreadable_err()),
     };
+    if !schema::accepts("evt.usage.cost.v1", &statement) {
+        return Err(unreadable_err());
+    }
     let Ok(view) = serde_json::from_value::<TaskStatementView>(statement.clone()) else {
         return Err(unreadable_err());
     };

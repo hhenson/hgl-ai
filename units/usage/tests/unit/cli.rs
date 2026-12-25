@@ -1,10 +1,11 @@
 //! CLI command tests for `usage show` filters, `usage seats [SEAT]`, and `usage task REPO#N`
 //! on `MemoryHub` and `ScriptedClock` (hgl-ai#5447).
 
+use std::io;
 use std::sync::Arc;
 
 use hgl_ai_kit::clock::parse_stamp;
-use hgl_ai_kit::command::{WithValue, exit_code_for};
+use hgl_ai_kit::command::{self as kit_cmd, WithValue, exit_code_for};
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Hub, ScriptedClock, Seat};
 use hgl_ai_usage::task::{Bound, Change, Task, TaskUsage, Tokens};
@@ -20,6 +21,40 @@ fn words(line: &str) -> Vec<String> {
 
 fn contract_json(path: &str) -> Value {
     serde_json::from_str(&inputs::CONTRACTS[path]).unwrap()
+}
+
+struct UsageCmd {
+    hub: Arc<dyn Hub>,
+}
+
+impl kit_cmd::Command for UsageCmd {
+    fn unit(&self) -> &str {
+        "usage"
+    }
+
+    fn version(&self) -> &str {
+        "test"
+    }
+
+    fn run(&self, ctx: &kit_cmd::Ctx) -> anyhow::Result<kit_cmd::Done> {
+        let _ = command::serves(&ctx.args)?;
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(command::run(&*self.hub, &ctx.args))
+    }
+}
+
+async fn invoke_cli(hub: Arc<dyn Hub>, line: &str) -> (i32, String, String) {
+    let args = words(line);
+    tokio::task::spawn_blocking(move || {
+        let cmd = UsageCmd { hub };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = kit_cmd::run(&cmd, &args, &mut io::empty(), &mut out, &mut err);
+        let text = |b| String::from_utf8(b).unwrap();
+        (code, text(out), text(err))
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -179,9 +214,15 @@ async fn usage_seats_lists_reads_named_and_handles_missing_and_unreadable() {
         json!({ "seat": "deputy" })
     );
 
-    // Valid control seat (with days + cost), underscore seat (key_token), and direct key.
+    // Valid control seat (with days + cost), underscore seat (key_token), direct fallback,
+    // and a sparse record with neither turns nor outcomes.
     let deputy = contract_json("usage/doc.usage.seat.v1.examples/ok/deputy-days.json");
     hub.doc_create("doc.usage.seat.control.deputy", deputy.clone())
+        .await
+        .unwrap();
+    // Stale fallback doc for deputy must be shadowed by doc.usage.seat.control.deputy in list.
+    let deputy_fallback = contract_json("usage/doc.usage.seat.v1.examples/ok/deputy.json");
+    hub.doc_create("doc.usage.seat.deputy", deputy_fallback)
         .await
         .unwrap();
     let seat_a = json!({
@@ -205,25 +246,46 @@ async fn usage_seats_lists_reads_named_and_handles_missing_and_unreadable() {
     hub.doc_create("doc.usage.seat.impl-1", direct.clone())
         .await
         .unwrap();
+    let sparse = json!({
+        "seat": "sparse",
+        "folded": {"place": 11, "id": "evt-sparse"}
+    });
+    hub.doc_create("doc.usage.seat.control.sparse", sparse.clone())
+        .await
+        .unwrap();
 
-    // List all seats.
+    // List all seats: control.deputy shadows direct deputy, so only one deputy row appears.
     let listed = run("seats").await.unwrap();
     let items = listed.value["seats"].as_array().unwrap();
     let names: Vec<_> = items
         .iter()
         .map(|item| item["seat"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["deputy", "impl-1", "seat_a"]);
-    assert!(listed.text.contains("SEAT"), "{}", listed.text);
-    assert!(listed.text.contains("1.84 USD"), "{}", listed.text);
+    assert_eq!(names, ["deputy", "impl-1", "seat_a", "sparse"]);
+    assert_eq!(items[0], deputy);
+    assert!(listed.text.contains("DAYS_COST"), "{}", listed.text);
+    assert!(
+        listed
+            .text
+            .contains("1.84 USD (partial, 2026-12-23..2026-12-24)"),
+        "{}",
+        listed.text
+    );
     assert!(listed.text.contains("20261223T164500Z"), "{}", listed.text);
     assert!(listed.text.contains("15m"), "{}", listed.text);
-    assert!(!listed.text.contains("DAY"), "{}", listed.text);
+    assert!(!listed.text.contains("DAY "), "{}", listed.text);
+    let sparse_line = listed
+        .text
+        .lines()
+        .find(|line| line.starts_with("sparse"))
+        .unwrap();
+    let sparse_cols: Vec<_> = sparse_line.split_whitespace().collect();
+    assert_eq!(sparse_cols, ["sparse", "-", "-", "-", "-", "-", "-", "-"]);
 
     // Named seat includes daily breakdown and exact JSON document.
     let one = run("usage seats deputy").await.unwrap();
     assert_eq!(one.value, json!({ "seats": [deputy] }));
-    assert!(one.text.contains("DAY"), "{}", one.text);
+    assert!(one.text.contains("DAY "), "{}", one.text);
     assert!(one.text.contains("claude-opus-5-5"), "{}", one.text);
     assert!(one.text.contains("UNKNOWN"), "{}", one.text);
 
@@ -233,7 +295,7 @@ async fn usage_seats_lists_reads_named_and_handles_missing_and_unreadable() {
     let by_direct = run("seats impl-1").await.unwrap();
     assert_eq!(by_direct.value, json!({ "seats": [direct] }));
 
-    // Unreadable and mis-keyed seat records.
+    // Unreadable, mis-keyed, mismatched last.seat, and overflowing-outcomes seat records.
     hub.doc_create("doc.usage.seat.control.broken", json!("junk"))
         .await
         .unwrap();
@@ -242,25 +304,34 @@ async fn usage_seats_lists_reads_named_and_handles_missing_and_unreadable() {
     hub.doc_create("doc.usage.seat.control.miskeyed", miskeyed)
         .await
         .unwrap();
+    let mut wrong_last = contract_json("usage/doc.usage.seat.v1.examples/ok/deputy.json");
+    wrong_last["seat"] = json!("wronglast");
+    wrong_last["last"]["seat"] = json!("designer");
+    hub.doc_create("doc.usage.seat.control.wronglast", wrong_last)
+        .await
+        .unwrap();
+    let overflow = json!({
+        "seat": "overflow",
+        "outcomes": {"clean": u64::MAX, "failed": 1},
+        "folded": {"place": 12, "id": "evt-overflow"}
+    });
+    hub.doc_create("doc.usage.seat.control.overflow", overflow)
+        .await
+        .unwrap();
 
     let with_bad = run("seats").await.unwrap();
-    assert_eq!(with_bad.value["seats"].as_array().unwrap().len(), 3);
+    assert_eq!(with_bad.value["seats"].as_array().unwrap().len(), 4);
     assert_eq!(
         with_bad.value["unreadable"],
-        json!(["control.broken", "control.miskeyed"])
-    );
-    assert!(
-        with_bad
-            .text
-            .contains("control.broken: its record cannot be read")
-    );
-    assert!(
-        with_bad
-            .text
-            .contains("control.miskeyed: its record cannot be read")
+        json!([
+            "control.broken",
+            "control.miskeyed",
+            "control.overflow",
+            "control.wronglast"
+        ])
     );
 
-    for bad_seat in ["broken", "miskeyed"] {
+    for bad_seat in ["broken", "miskeyed", "overflow", "wronglast"] {
         let cmd = format!("seats {bad_seat}");
         let err = run(&cmd).await.unwrap_err();
         assert_eq!(exit_code_for(&err), 1, "{bad_seat}: {err:#}");
@@ -292,6 +363,48 @@ async fn usage_task_reads_valid_empty_missing_and_unreadable_records() {
     assert_eq!(
         missing.downcast_ref::<WithValue>().unwrap().value,
         json!({ "task": { "repo": "demo", "issue": 12 } })
+    );
+
+    // Leading-hyphen repo names are valid in is_repo and evt.usage.cost.v1.
+    let dash_task = Task {
+        repo: "-demo".into(),
+        issue: 12,
+    };
+    let mut dash_usage = TaskUsage::default();
+    dash_usage
+        .apply(&Change::Bound {
+            role: "impl".into(),
+            number: 1,
+            bound: Bound {
+                host: "host-a".into(),
+                account: Some("claude-a".into()),
+                model: Some("claude-opus-5-5".into()),
+                effort: None,
+            },
+        })
+        .unwrap();
+    dash_usage
+        .apply(&Change::Run {
+            seat: Seat::Worker {
+                role: "impl".into(),
+                repo: "-demo".into(),
+                issue: 12,
+            },
+            binding: 1,
+            event: "r-dash".into(),
+            tokens: Tokens(Some(10), Some(5)),
+        })
+        .unwrap();
+    hub.doc_create(
+        &dash_task.doc_name().unwrap(),
+        serde_json::to_value(&dash_usage).unwrap(),
+    )
+    .await
+    .unwrap();
+    let dash_shown = run("task -demo#12").await.unwrap();
+    assert_eq!(
+        dash_shown.value["task"],
+        json!({ "repo": "-demo", "issue": 12 })
     );
 
     // Valid task with key_token repo name, multiple bindings, effort, pin, and control topic.
@@ -432,11 +545,37 @@ async fn usage_task_reads_valid_empty_missing_and_unreadable_records() {
         })
     );
 
-    // Unreadable task records return exit 1 with structured JSON.
+    // Unreadable and contract-invalid task records return exit 1 with structured JSON.
     for (issue, junk) in [
         (77u64, json!("junk")),
         (78, json!({ "not": "a task" })),
         (79, json!({ "workers": "bad" })),
+        (
+            80,
+            json!({
+                "workers": {
+                    "impl": {
+                        "0": {
+                            "bound": { "host": "host-a" },
+                            "runs": { "r": [1, 2] }
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            81,
+            json!({
+                "workers": {
+                    "impl": {
+                        "1": {
+                            "bound": { "host": "host-a", "account": "a", "model": "m" },
+                            "run": { "r": [1, 2] }
+                        }
+                    }
+                }
+            }),
+        ),
     ] {
         let name = format!("doc.usage.task.demo.{issue}");
         hub.doc_create(&name, junk).await.unwrap();
@@ -459,10 +598,146 @@ async fn usage_task_reads_valid_empty_missing_and_unreadable_records() {
         "task demo#0",
         "task demo#01",
         "task demo#abc",
-        "task -bad#1",
+        "task .bad#1",
+        "task bad/repo#1",
+        "task --unknown",
         "task demo#1#2",
     ] {
         let err = run(bad).await.unwrap_err();
         assert_eq!(exit_code_for(&err), 2, "{bad}: {err:#}");
     }
+}
+
+#[tokio::test]
+async fn usage_cli_json_flag_and_structured_errors_through_kit() {
+    let clock = Arc::new(ScriptedClock::new(parse_stamp("20261218T170000Z").unwrap()));
+    let bus = MemoryHub::new(clock);
+    let hub: Arc<dyn Hub> = Arc::new(bus.connect("usage"));
+
+    // Filtered show with --all and --json through kit::command::run.
+    let mut claude_stale = reading("host-2", "claude-json", "20261218T100000Z");
+    claude_stale.runtime = Runtime::Claude;
+    let claude_rec = record_from(&claude_stale, 1);
+    hub.doc_create(
+        &claude_rec.doc_name(),
+        serde_json::to_value(&claude_rec).unwrap(),
+    )
+    .await
+    .unwrap();
+    let codex_rec = record_from(&reading("host-1", "codex-json", "20261218T163000Z"), 2);
+    hub.doc_create(
+        &codex_rec.doc_name(),
+        serde_json::to_value(&codex_rec).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let (code, out, err) = invoke_cli(
+        hub.clone(),
+        "usage show --runtime claude --host host-2 --all --json",
+    )
+    .await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    let recs = parsed["records"].as_array().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["account"], claude_rec.account);
+    assert_eq!(recs[0]["state"], "not seen");
+
+    // Usage error with --json exits 2 and writes no stdout.
+    let (code, out, err) = invoke_cli(hub.clone(), "usage show --unknown --json").await;
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert!(err.starts_with("usage: "), "{err}");
+
+    // Seats --json output and structured missing-seat error.
+    let deputy = contract_json("usage/doc.usage.seat.v1.examples/ok/deputy.json");
+    hub.doc_create("doc.usage.seat.control.deputy", deputy.clone())
+        .await
+        .unwrap();
+    let (code, out, err) = invoke_cli(hub.clone(), "usage seats deputy --json").await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({ "seats": [deputy] })
+    );
+
+    let (code, out, err) = invoke_cli(hub.clone(), "usage seats absent --json").await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no seat usage record for absent"), "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({ "seat": "absent", "error": "no seat usage record for absent" })
+    );
+
+    // Task --json output and structured missing/unreadable errors.
+    let task = Task {
+        repo: "demo".into(),
+        issue: 7,
+    };
+    let mut usage = TaskUsage::default();
+    usage
+        .apply(&Change::Bound {
+            role: "impl".into(),
+            number: 1,
+            bound: Bound {
+                host: "host-a".into(),
+                account: Some("claude-a".into()),
+                model: Some("claude-opus-5-5".into()),
+                effort: None,
+            },
+        })
+        .unwrap();
+    usage
+        .apply(&Change::Run {
+            seat: Seat::Worker {
+                role: "impl".into(),
+                repo: "demo".into(),
+                issue: 7,
+            },
+            binding: 1,
+            event: "r-json".into(),
+            tokens: Tokens(Some(500), Some(100)),
+        })
+        .unwrap();
+    hub.doc_create(
+        &task.doc_name().unwrap(),
+        serde_json::to_value(&usage).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let (code, out, err) = invoke_cli(hub.clone(), "usage task demo#7 --json").await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    let task_json: Value = serde_json::from_str(&out).unwrap();
+    assert!(schema::accepts("evt.usage.cost.v1", &task_json));
+    assert_eq!(
+        task_json["cost"],
+        json!({ "input_tokens": 500, "output_tokens": 100 })
+    );
+
+    let (code, out, err) = invoke_cli(hub.clone(), "usage task demo#404 --json").await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no usage record for task demo#404"), "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({
+            "task": { "repo": "demo", "issue": 404 },
+            "error": "no usage record for task demo#404"
+        })
+    );
+
+    hub.doc_create("doc.usage.task.demo.405", json!("junk"))
+        .await
+        .unwrap();
+    let (code, out, err) = invoke_cli(hub, "usage task demo#405 --json").await;
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot be read"), "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({
+            "task": { "repo": "demo", "issue": 405 },
+            "unreadable": ["doc.usage.task.demo.405"],
+            "error": "doc.usage.task.demo.405 cannot be read"
+        })
+    );
 }
