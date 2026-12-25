@@ -563,8 +563,8 @@ impl Manager for FixtureManager {
     fn health(&self, paths: &Paths) -> Result<()> {
         crate::linux::health(&self.monitored()?, paths)
     }
-    fn live_limits(&self, p: &Profile, paths: &Paths) -> Result<()> {
-        crate::linux::live_limits(&self.monitored_with(p)?, paths)
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool> {
+        crate::linux::live_limits_match(&self.monitored_with(p)?, paths)
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {

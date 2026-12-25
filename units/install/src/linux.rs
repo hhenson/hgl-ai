@@ -185,8 +185,8 @@ impl crate::plan::Manager for Host<'_> {
     fn health(&self, paths: &Paths) -> Result<()> {
         health(self.profile, paths)
     }
-    fn live_limits(&self, p: &Profile, paths: &Paths) -> Result<()> {
-        live_limits(p, paths)
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool> {
+        live_limits_match(p, paths)
     }
     fn loaded(&self) -> Result<String> {
         loaded(self.profile)
@@ -303,22 +303,24 @@ pub fn loaded(p: &Profile) -> Result<String> {
         .into())
 }
 
-fn check_varz(varz: &serde_json::Value, p: &Profile, store: &Path) -> Result<()> {
+fn varz_matches(varz: &serde_json::Value, p: &Profile, store: &Path) -> Result<bool> {
     let js = &varz["jetstream"];
     let config = &js["config"];
-    ensure!(
-        config["max_memory"] == p.memory_bytes()
-            && config["max_storage"] == p.file_bytes()
-            && config["store_dir"] == store.to_str().unwrap()
-            && js["limits"]["default_max_consumers"] == p.stream_consumers,
-        "unexpected live JetStream limits or path"
-    );
-    Ok(())
+    let limits = &js["limits"];
+    let why = "unreadable live JetStream limits or path";
+    let max_memory = config["max_memory"].as_u64().context(why)?;
+    let max_storage = config["max_storage"].as_u64().context(why)?;
+    let store_dir = config["store_dir"].as_str().context(why)?;
+    let consumers = limits["default_max_consumers"].as_i64().context(why)?;
+    Ok(max_memory == p.memory_bytes()
+        && max_storage == p.file_bytes()
+        && store_dir == store.to_str().unwrap()
+        && consumers == i64::from(p.stream_consumers))
 }
 
-pub fn live_limits(p: &Profile, paths: &Paths) -> Result<()> {
+pub fn live_limits_match(p: &Profile, paths: &Paths) -> Result<bool> {
     let store = paths.root.join("store/jetstream");
-    check_varz(&monitor(p, "varz")?, p, &store)
+    varz_matches(&monitor(p, "varz")?, p, &store)
 }
 
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
@@ -326,7 +328,10 @@ pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
         monitor(p, "healthz?js-enabled-only=true")?["status"] == "ok",
         "JetStream health failed"
     );
-    live_limits(p, paths)?;
+    ensure!(
+        live_limits_match(p, paths)?,
+        "unexpected live JetStream limits or path"
+    );
     report!("server healthy, storage bounds verified");
     Ok(())
 }
@@ -605,13 +610,15 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
                 },
             }
         });
-        check_varz(&ok, &p, store).unwrap();
+        assert!(varz_matches(&ok, &p, store).unwrap());
         let mut wrong = ok.clone();
         wrong["jetstream"]["limits"]["default_max_consumers"] = serde_json::json!(9999);
-        assert!(check_varz(&wrong, &p, store).is_err());
+        assert!(!varz_matches(&wrong, &p, store).unwrap());
+        wrong["jetstream"]["limits"]["default_max_consumers"] = serde_json::json!(-1);
+        assert!(!varz_matches(&wrong, &p, store).unwrap());
         let mut missing = ok;
         missing["jetstream"]["limits"] = serde_json::Value::Null;
-        assert!(check_varz(&missing, &p, store).is_err());
+        assert!(varz_matches(&missing, &p, store).is_err());
     }
 
     #[test]

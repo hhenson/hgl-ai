@@ -1200,8 +1200,8 @@ pub trait Manager {
     fn busy(&self) -> Vec<String>;
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
-    /// Verify the live hub already runs with `p`'s JetStream limits and store path.
-    fn live_limits(&self, p: &Profile, paths: &Paths) -> Result<()>;
+    /// Whether the live hub already runs with `p`'s JetStream limits and store path.
+    fn live_limits_match(&self, p: &Profile, paths: &Paths) -> Result<bool>;
     /// When the running hub last read its configuration.
     fn loaded(&self) -> Result<String>;
 }
@@ -1354,10 +1354,11 @@ async fn carry_out(
                 .is_ok_and(|s| s == "enabled"),
             "the hub's service is not enabled, and that is a person's step: run install apply first"
         );
-        host.live_limits(p, paths).context(
+        ensure!(
+            host.live_limits_match(p, paths)?,
             "the running hub has other limits than the installed configuration: run install apply \
-             first",
-        )?;
+             first"
+        );
         for lost in &plan.change.lost {
             report!("no version in use has it any more: {lost}");
         }
