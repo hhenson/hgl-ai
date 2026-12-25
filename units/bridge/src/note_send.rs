@@ -85,9 +85,9 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
     // The list is its own: a kind added below for the other roles is not opened for it.
     if role == deputy::ROLE {
         return match kind {
-            "evt.roles.run" => Some(2),
-            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.forge.find"
-            | "req.builder.log" | "req.tester.log" => Some(1),
+            "evt.roles.run" | "req.forge.find" => Some(2),
+            "evt.roles.question" | "evt.roles.proposed" | "req.owner.find" | "req.builder.log"
+            | "req.tester.log" => Some(1),
             _ => None,
         };
     }
@@ -109,14 +109,12 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         {
             Some(1)
         }
-        // Only these versions list issues, read one whole and close one. Every other
-        // role keeps version 1, which an older forge adaptor takes too.
-        "req.forge.find" if role == "triage" => Some(2),
+        // It reads alone: this version also lists issues and gives one whole (hgl-ai#5149).
+        "req.forge.find" => Some(2),
+        // Only this version closes an issue.
         "req.forge.write" if role == "triage" => Some(3),
-        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.find"
-        | "req.forge.write" | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => {
-            Some(1)
-        }
+        "req.tester.run" | "req.builder.log" | "req.tester.log" | "req.forge.write"
+        | "evt.roles.blocked" | "evt.roles.asked" | "evt.roles.question" => Some(1),
         _ => None,
     }
 }
@@ -491,6 +489,19 @@ impl Handler {
         Ok(())
     }
 
+    /// The life of the task that a build is of: a worker's own binding names it, and for
+    /// any other seat the binding of the task's implementor. None: the first.
+    async fn build_life(&self, seat: &kit::hub::Seat, about: &kit::About) -> Result<Option<u64>> {
+        if matches!(seat, kit::hub::Seat::Worker { .. }) {
+            let doc = self.bus.record(&self.doc).await?;
+            return Ok(bindings::task_life(&doc.value));
+        }
+        let repo = about.repo.as_deref().context("missing repository")?;
+        let issue = about.issue.context("missing task")?;
+        let life = topics::implementors_life(&self.bus, repo, issue).await?;
+        Ok(life.map(|(life, _)| life))
+    }
+
     /// The note that started the turn, where one alone did. An interrupted write of the
     /// document is not settled here: the event's own send says which ID it left open.
     async fn started_by(&self) -> Result<Option<Value>> {
@@ -707,11 +718,19 @@ impl Handler {
                     );
                     body["notify"] = json!(self.cfg.name);
                 }
-                Some(if kind == "req.builder.run" {
-                    "build"
+                if kind == "req.builder.run" {
+                    // Without it tree refuses the place of a task that was opened again.
+                    // The bridge alone names it, whatever the seat gave.
+                    let life = self.build_life(&seat, &about).await?;
+                    let fields = body.as_object_mut().context("invalid body")?;
+                    fields.remove("life");
+                    if let Some(life) = life {
+                        fields.insert("life".into(), json!(life));
+                    }
+                    Some("build")
                 } else {
-                    "test"
-                })
+                    Some("test")
+                }
             }
             "evt.roles.question" if body["type"] == "ask" => Some("question"),
             "evt.roles.asked" => {
@@ -1073,10 +1092,12 @@ mod relay_tests {
             "architect",
             "designer",
         ] {
-            assert_eq!(version(role, "req.forge.find"), Some(1), "{role}");
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
             assert_eq!(version(role, "req.forge.write"), Some(1), "{role}");
         }
-        assert_eq!(version("triage", "req.forge.find"), Some(2));
+        for role in ["triage", deputy::ROLE] {
+            assert_eq!(version(role, "req.forge.find"), Some(2), "{role}");
+        }
         assert_eq!(version("triage", "req.forge.write"), Some(3));
     }
 
@@ -1115,7 +1136,7 @@ mod relay_tests {
                 ("evt.roles.question", 1),
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.owner.find", 1),
                 ("req.tester.log", 1),
             ]
@@ -1130,7 +1151,7 @@ mod relay_tests {
                 ("evt.roles.run", 2),
                 ("req.builder.log", 1),
                 ("req.builder.run", 2),
-                ("req.forge.find", 1),
+                ("req.forge.find", 2),
                 ("req.forge.write", 1),
                 ("req.tester.log", 1),
                 ("req.tester.run", 1),
@@ -1324,18 +1345,19 @@ mod relay_tests {
         ));
         let find = json!({"words":"passkey","repos":["demo","other"]});
         let found = json!({"issues":[{"repo":"demo","issue":9,"title":"A passkey","state":"open",
-            "updated_at":"20261223T160500Z"}],"as_of":"20261223T165900Z"});
+            "labels":[],"created_at":"20261223T160500Z","updated_at":"20261223T160500Z"}],
+            "as_of":"20261223T165900Z"});
         let created = json!({"op":"create_issue","key":issue["key"],"number":2400,"created":true});
         let forge = p.connect(&p.identity("forge"));
         let mut requests = forge.requests("forge").await.unwrap();
-        for (kind, body, sent, value) in [
-            ("req.forge.find", &find, &find, found),
-            ("req.forge.write", &issue, &named, created),
+        for (kind, v, body, sent, value) in [
+            ("req.forge.find", 2, &find, &find, found),
+            ("req.forge.write", 1, &issue, &named, created),
         ] {
             let answer = async {
                 let d = requests.next().await.unwrap().unwrap();
                 let m = d.message.clone().unwrap();
-                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, 1));
+                assert_eq!((m.env.kind.as_str(), m.env.v), (kind, v));
                 assert_eq!(m.env.role.as_deref(), Some("debugger"));
                 assert_eq!(m.body, *sent);
                 let reply = Reply::value(value.clone()).body(&m.env.id);
@@ -1424,9 +1446,9 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_control_seats_requests_go_in_its_roles_version() {
         for (role, kind, v) in [
-            (deputy::ROLE, "req.forge.find", 1),
+            (deputy::ROLE, "req.forge.find", 2),
             (deputy::ROLE, "req.owner.find", 1),
-            ("architect", "req.forge.find", 1),
+            ("architect", "req.forge.find", 2),
             ("architect", "req.forge.write", 1),
             ("triage", "req.forge.find", 2),
             ("triage", "req.forge.write", 3),
@@ -1458,20 +1480,66 @@ mod relay_tests {
         }
     }
 
-    /// Version 1 has no such op, and no list of issues.
+    /// A worker, a control seat and the deputy search by words and read one issue whole. Each
+    /// answer reaches the turn as the adaptor gave it, also its refusal.
     #[tokio::test(start_paused = true)]
-    async fn only_triage_closes_an_issue_or_lists_them() {
+    async fn every_role_finds_by_words_and_reads_one_issue_whole() {
+        for role in ["debugger", "architect", deputy::ROLE] {
+            let (mut p, handler) = if role == "debugger" {
+                let (p, handler) = bound_relay().await;
+                prepare(&handler).await;
+                (p, handler)
+            } else {
+                relay(role)
+            };
+            let (examples, _) = p.contracts.examples("forge-find-result.v2").unwrap();
+            let result = |name: &str| {
+                let example = examples.iter().find(|e| e.file.ends_with(name));
+                example.unwrap().value.clone()
+            };
+            let issue = |repo: &str| json!({"issue":{"repo":repo,"number":12}});
+            let private = "private, or not known to be public: hidden";
+            let forge = p.connect(&p.identity("forge"));
+            let mut requests = forge.requests("forge").await.unwrap();
+            for (body, reply) in [
+                (
+                    json!({"words":"passkey"}),
+                    Reply::value(result("found.json")),
+                ),
+                (issue("demo"), Reply::value(result("issue.json"))),
+                (issue("hidden"), Reply::refused(private)),
+            ] {
+                let answer = async {
+                    let d = requests.next().await.unwrap().unwrap();
+                    let m = d.message.clone().unwrap();
+                    assert_eq!((m.env.kind.as_str(), m.env.v), ("req.forge.find", 2));
+                    assert_eq!(m.env.role.as_deref(), Some(role));
+                    assert_eq!(m.body, body);
+                    let reply = reply.body(&m.env.id);
+                    forge.answer(&m, reply.clone()).await.unwrap();
+                    d.ack().await.unwrap();
+                    reply
+                };
+                let asked = [json!({"send":{"kind":"req.forge.find","body":body}})];
+                let (said, reply) = tokio::join!(replies(&mut p, &handler, &asked), answer);
+                assert_eq!(said[0], json!({"ok":reply}), "{role}");
+            }
+            let errors = p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    /// The version of `req.forge.write` that every other role sends has no such op.
+    #[tokio::test(start_paused = true)]
+    async fn only_triage_closes_an_issue() {
         let close = json!({"op":"close_issue","key":"desk:close:demo-31","repo":"demo",
             "number":31,"comment":"A duplicate of demo#12."});
-        let list = json!({"repos":["demo"],"state":"open"});
         for role in ["architect", "controller", "designer"] {
             let (mut p, handler) = relay(role);
-            for (kind, body) in [("req.forge.write", &close), ("req.forge.find", &list)] {
-                let asked = [json!({"send":{"kind":kind,"body":body}})];
-                let said = replies(&mut p, &handler, &asked).await;
-                let why = format!("the body breaks the contract {kind}.v1");
-                assert_eq!(said[0], json!({"error":why}), "{role}");
-            }
+            let asked = [json!({"send":{"kind":"req.forge.write","body":close}})];
+            let said = replies(&mut p, &handler, &asked).await;
+            let why = "the body breaks the contract req.forge.write.v1";
+            assert_eq!(said[0], json!({"error":why}), "{role}");
             assert!(p.hub.stored().is_empty() && p.hub.sent_calls().is_empty());
         }
     }
@@ -1638,6 +1706,97 @@ mod relay_tests {
             assert!(handler.send(ask).now_or_never().is_none(), "{ask}");
             let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
             assert_eq!(live.value["asks"].as_array().unwrap().len(), n + 2);
+        }
+    }
+
+    /// The body of the build request that the seat `name` sends for task 12, whose own
+    /// text names a life. `own` and `implementors`: the lives that the two bindings name.
+    async fn build_asked(name: &str, own: Option<u64>, implementors: Option<u64>) -> Value {
+        const TURN: &str = "20261219T120000Z-one-seat-1";
+        let host = kit::testing::player::PLAYED_HOST;
+        let (p, mut handler) = bound_relay().await;
+        handler.cfg.name = name.into();
+        let role = match name.split('.').nth(1) {
+            Some("impl") => "implementor",
+            Some("debug") => "debugger",
+            _ => "designer",
+        };
+        handler.cfg.role = role.into();
+        handler.confirmed.store(true, Ordering::Release);
+        (handler.turn, handler.job) = (TURN.into(), TURN.into());
+        let binding = |life: Option<u64>| {
+            let mut binding = json!({"number":1,"host":host,"step":"s","request":"r"});
+            if let Some(life) = life {
+                binding["life"] = json!(life);
+            }
+            binding
+        };
+        let mut value = json!({"seat":handler.cfg.seat(),
+            "turn":{"id":TURN,"end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z"}});
+        if seat::is_bound(name) {
+            value["repo"] = json!("demo");
+            value["issue"] = json!(12);
+            value["bindings"] = json!([binding(own)]);
+            value["turn"]["binding"] = json!(1);
+        } else {
+            value["serving"] = json!(host);
+        }
+        let hub = &handler.bus.hub;
+        let key = seat::document(name);
+        // The debug worker's document is there from the start.
+        let live = hub.doc_get(&key).await.unwrap();
+        let written = match live {
+            Some(live) => hub.doc_update(&key, value.clone(), live.revision).await,
+            None => hub.doc_create(&key, value.clone()).await,
+        };
+        *handler.doc.lock().await = Record {
+            name: key,
+            revision: Some(written.unwrap()),
+            writing: None,
+            value,
+        };
+        let implementor = "worker.impl.demo.12";
+        if name != implementor {
+            let doc = json!({"seat":seat::parts(implementor).unwrap(),"repo":"demo","issue":12,
+                "bindings":[binding(implementors)]});
+            let key = seat::document(implementor);
+            hub.doc_create(&key, doc).await.unwrap();
+        }
+
+        let builder = p.connect(&p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        let ask = json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12},
+            "body":{"id":"20261219-085000-4c2a19","repo":"demo","issue":12,
+                "head":"1".repeat(40),"purpose":"iterate","unit":"demo","life":7}});
+        let answer = async {
+            let asked = requests.next().await.unwrap().unwrap();
+            let m = asked.message.clone().unwrap();
+            let reply = Reply::refused("not now").body(&m.env.id);
+            builder.answer(&m, reply).await.unwrap();
+            m.body
+        };
+        let send = async { handler.send(&ask).await.unwrap() };
+        let (sent, body) = tokio::join!(send, answer);
+        assert_eq!(sent["state"], "refused", "{name}");
+        body
+    }
+
+    /// Tree makes the removed place of a reopened task again only for its new life.
+    #[tokio::test(start_paused = true)]
+    async fn a_build_request_names_the_life_of_its_task_from_the_binding_alone() {
+        const LIFE: u64 = 118204;
+        // A worker's own binding says it, and for the others the implementor's.
+        for (name, own, implementors) in [
+            ("worker.impl.demo.12", Some(LIFE), None),
+            ("worker.debug.demo.12", Some(LIFE), None),
+            ("topic.desk.demo.12", None, Some(LIFE)),
+            ("desk", None, Some(LIFE)),
+        ] {
+            let body = build_asked(name, own, implementors).await;
+            assert_eq!(body["life"], LIFE, "{name}");
+            let first = build_asked(name, None, None).await;
+            assert!(first.get("life").is_none(), "{name}");
         }
     }
 
@@ -3153,6 +3312,7 @@ mod relay_tests {
                         delivery: Some(Delivery::detached(note)),
                         topic: None,
                         claims: None,
+                        login: Value::Null,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,

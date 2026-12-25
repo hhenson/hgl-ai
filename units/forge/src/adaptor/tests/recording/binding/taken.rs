@@ -554,3 +554,20 @@ async fn a_queued_ready_keeps_the_worker_that_sent_it() {
         [(json!("pin"), json!("pin")), (json!("impl"), json!("impl"))]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_seat_record_in_v3_format_is_read() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let dir = contracts();
+    let file = "bridge/doc.bridge.seat.v3.examples/ok/end-refused.json";
+    let raw = std::fs::read(dir.path().join(file)).unwrap();
+    let mut v3: Value = serde_json::from_slice(&raw).unwrap();
+    v3["seat"]["role"] = json!("impl");
+    record(&bus, |doc| *doc = v3).await;
+    let msg = ready(&ingress, "v3-seat", 12, BRANCH, "host-b");
+    let outcome = ready::handle(&ingress, ingress.hub.as_ref(), &msg).await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}

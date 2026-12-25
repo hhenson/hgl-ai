@@ -246,6 +246,23 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
     assert!(ok > 0 && bad > 0);
 }
 
+/// Before the contract has an example of it: the row that a message asked for is not lost when
+/// the record is written again.
+#[test]
+fn the_row_that_a_message_asked_for_is_read_and_written() {
+    let value = json!({
+        "id": "c-0123abcd", "kind": "conversation", "title": "A model", "state": "open",
+        "seat": "deputy", "created_at": "20261223T160000Z", "updated_at": "20261223T160000Z",
+        "messages": [{ "id": "r-1", "sender": "owner", "at": "20261223T160000Z",
+            "body": "Shortly?", "asked_model": "quick" }],
+        "seq": 1,
+    });
+    assert!(schema::accepts("doc.owner.thread.v1", &value));
+    let read: Thread = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(read.messages[0].asked_model.as_deref(), Some("quick"));
+    assert_eq!(serde_json::to_value(read).unwrap(), value);
+}
+
 /// The kit and the unit read `find-result.v1` alike, with its references into other files.
 #[test]
 fn the_results_examples_are_read_as_the_contract_has_them() {
@@ -262,6 +279,28 @@ fn the_results_examples_are_read_as_the_contract_has_them() {
         let ok = rest.starts_with("ok/");
         assert_eq!(schema::accepts(id, &value), ok, "{name}");
         assert_eq!(schemas.validate(&schema, &value).is_empty(), ok, "{name}");
+        seen[usize::from(ok)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0);
+}
+
+/// The kit and the unit read `note.answer.v1` alike, including `closed` without `by`.
+#[test]
+fn the_note_answer_examples_are_read_as_the_contract_has_them() {
+    let id = "note.answer.v1";
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir.path().join(format!("contracts/roles/{id}.schema.json"));
+    let mut seen = [0, 0];
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("roles/note.answer.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        let body = &value["body"];
+        let ok = rest.starts_with("ok/");
+        assert_eq!(schema::accepts(id, body), ok, "{name}");
+        assert_eq!(schemas.validate(&schema, body).is_empty(), ok, "{name}");
         seen[usize::from(ok)] += 1;
     }
     assert!(seen[0] > 0 && seen[1] > 0);

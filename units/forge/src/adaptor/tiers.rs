@@ -257,6 +257,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         let bound = ready::is_bound(hub, repo, wanted.pr, wanted.issue).await;
         if bound.map_err(|_| failed(HUB.into()))? {
             label(repo, &wanted).await.map_err(failed)?;
+            ingress.changed(&wanted.repo, wanted.pr);
         } else {
             tracing::warn!(pr=%wanted.name(), "a tier decision for a pull request that is not the task's");
         }

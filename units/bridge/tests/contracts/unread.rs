@@ -50,7 +50,7 @@ fn assert_none_held(row: &str) {
 /// refuses: the bridge has written nothing like it.
 fn check_but(h: &mut H, document: &str, at: kit::Revision) {
     let found = h.p.check_published(&unit());
-    let own = format!("{document} at {}: doc.bridge.seat.v2: ", at.0);
+    let own = format!("{document} at {}: doc.bridge.seat.v3: ", at.0);
     assert!(
         matches!(found.as_slice(), [one] if one.starts_with(&own)),
         "{found:#?}"

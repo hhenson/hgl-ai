@@ -625,13 +625,16 @@ pub(super) async fn begin(
     }
     // A wait can have ended since the job was made.
     job.asks(&doc.value, &given_up, found.as_ref());
-    if !doc.save_if_current(bus, next).await? {
+    if bus.stopping() || !doc.save_if_current(bus, next).await? {
         return Ok(Begun::Not);
     }
     // The other bridge of this host can have written a wait since admission looked. From
-    // here on it writes one after this turn. A rule changed during admission is
-    // processed in watch order.
-    if !admission.free_elsewhere(bus).await || !dispatch::current(bus, rules).await? {
+    // here on it writes one after this turn. A rule or the login's allowance changed
+    // during admission is processed in watch order.
+    if !admission.free_elsewhere(bus).await
+        || !dispatch::current(bus, rules).await?
+        || accounts::unheard(bus, &job.request["binding"]["account"]).await?
+    {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
     }
@@ -740,6 +743,7 @@ pub(super) fn run(
 ) -> RunningTurn {
     let (decision, rx) = mpsc::channel(4);
     let warning = Arc::new(Mutex::new(None));
+    let login = cfg.binding["account"].clone();
     let mut handler = note_send::Handler::new(
         bus.direct(),
         cfg,
@@ -754,11 +758,15 @@ pub(super) fn run(
         delivery: None,
         topic: None,
         claims: None,
+        login,
         decision,
         warning,
         ending: false,
     };
     let program = opts.roles.clone();
+    if let Some(link) = &bus.link {
+        link.runs(true);
+    }
     turns.spawn(async move { (name, role_service::turn(program, job, handler, rx).await) });
     running
 }
@@ -813,14 +821,15 @@ async fn retained(bus: &Bus, value: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let event = bus.hub.fetch(id).await?.filter(|event| {
         let from = event.env.sender.strip_prefix("bridge.");
+        let schema = format!("evt.bridge.turn.v{}", event.env.v);
         from.is_some_and(kit::hub::is_host)
             && event.env.kind == "evt.bridge.turn"
-            && event.env.v == 2
+            && matches!(event.env.v, 2 | 3)
             && event.body["phase"] == "started"
             && event.body["id"] == id
             && event.body["seat"] == value["seat"]
             && event.body["binding"] == turn["binding"]
-            && bus.check("evt.bridge.turn.v2", &event.body).is_ok()
+            && bus.check(&schema, &event.body).is_ok()
     });
     Ok(event.map(|e| e.body))
 }
@@ -858,7 +867,7 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
         start["target"] = json!({"kind":"tree","repo":start["task"]["repo"],
             "issue":start["task"]["issue"]});
     }
-    bus.check("evt.bridge.turn.v2", &start)?;
+    bus.check("evt.bridge.turn.v3", &start)?;
     Ok(start)
 }
 
@@ -1015,7 +1024,8 @@ pub(super) async fn first(
         .amend(bus, &|value: &Value| {
             let here = bindings::in_force(value)
                 .is_some_and(|b| b["host"] == host && b["number"] == job.turn["binding"]);
-            if value["turn"]["id"] != id || !here {
+            // Asked at each try: the stop can come between two.
+            if value["turn"]["id"] != id || !here || bus.stopping() {
                 return Ok(None);
             }
             let mut next = value.clone();
@@ -1640,7 +1650,7 @@ fn begun(value: &Value, end: &Value, began: &Value) -> bool {
 /// [`publish_ends`] and [`recover`] would refuse. A turn that prepared nothing states
 /// its start with its end, so its start is read too.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
-    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v3", body).is_ok();
     let ends = |turn: &Value| {
         completion::dated(turn)
             && match turn.get("start") {
@@ -1689,7 +1699,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         for part in unstated(turn) {
             ensure!(own(&doc.value, &part["body"]), "foreign turn");
             let id = part["id"].as_str().context("no end id")?;
-            bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
+            bus.publish_once("evt.bridge.turn", 3, id, &part["body"])
                 .await?;
             stated.push(part["id"].clone());
         }

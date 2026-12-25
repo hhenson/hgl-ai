@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings, one_more, step, why};
+use hgl_ai_coordinator::{Dispatch, Live, Settings, Tuning, one_more, step, why};
 use hgl_ai_kit::{
     Service, UtcClock, command,
     hub::nats::NatsHub,
@@ -25,6 +25,15 @@ fn reader(path: &Path) -> Result<HubSettings> {
     })
 }
 
+/// The figures of a command. What is wrong with them does not stop it.
+fn figures(ctx: &command::Ctx) -> Tuning {
+    let (tuning, bad) = Tuning::of_command(ctx);
+    for line in bad {
+        eprintln!("coordinator: {line}; the default is in force for this command");
+    }
+    tuning
+}
+
 struct Coordinator;
 
 impl command::Command for Coordinator {
@@ -44,7 +53,7 @@ impl command::Command for Coordinator {
                 .block_on(async {
                     // A turn has its relay, and may have no host file.
                     let hub = command::hub(ctx, || reader(&ctx.host_file()?)).await?;
-                    one_more::send(hub.as_ref(), asked).await
+                    one_more::send(hub.as_ref(), asked, &figures(ctx)).await
                 });
         }
         let step = step::asked(ctx)?;
@@ -59,14 +68,14 @@ impl command::Command for Coordinator {
             .block_on(async {
                 if let Some(step) = step {
                     let hub = connect(&reader(&path)?).await?;
-                    return step::send(&hub, step).await;
+                    return step::send(&hub, step, &figures(ctx)).await;
                 }
                 let Some(task) = asked else {
                     serve(path).await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 };
                 let hub = connect(&reader(&path)?).await?;
-                let (done, beside) = why::why(&hub, &task).await?;
+                let (done, beside) = why::why(&hub, &task, figures(ctx).history_reads).await?;
                 for line in beside {
                     eprintln!("coordinator: {line}");
                 }
@@ -95,8 +104,8 @@ async fn serve(path: PathBuf) -> Result<()> {
     // Parked rows wake when their task timeline catches up (wake.rs).
     tokio::select! {
         done = running.join() => done?,
-        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path)) => match never {},
-        watched = hgl_ai_coordinator::watch(hub) => {
+        never = hgl_ai_coordinator::watch_accounts(hub.clone(), Live::at(path.clone())) => match never {},
+        watched = hgl_ai_coordinator::watch(hub, Live::at(path)) => {
             watched?;
             anyhow::bail!("the wait watch ended");
         }

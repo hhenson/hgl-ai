@@ -480,11 +480,15 @@ impl<'a> Draw<'a> {
     /// Whether `msg` is a bridge's event on a turn of this seat.
     fn of_turn(&self, msg: &Message) -> bool {
         let from = msg.env.sender.strip_prefix("bridge.");
+        let schema = match msg.env.v {
+            2 => "evt.bridge.turn.v2",
+            3 => "evt.bridge.turn.v3",
+            _ => return false,
+        };
         msg.env.kind == TURN
-            && msg.env.v == 2
             && from.is_some_and(is_host)
             && msg.body["seat"] == json!(self.seat)
-            && self.bus.check("evt.bridge.turn.v2", &msg.body).is_ok()
+            && self.bus.check(schema, &msg.body).is_ok()
     }
 
     /// Whether the hub has a message under this id, or the document an end.
@@ -1125,7 +1129,7 @@ impl Ways {
             self.keep(&copy, doc.value.clone()).await?;
             let draw = Draw::new(&self.bus, &seat, &doc.value)?;
             let next = draw.finish(at, request).await?;
-            self.bus.check("doc.bridge.seat.v2", &next)?;
+            self.bus.check("doc.bridge.seat.v3", &next)?;
             match self.bus.put(&key, next, Some(at)).await {
                 Ok(revision) => wrote = Some(revision),
                 // Read again: the revision that the operator named is gone.
@@ -1156,7 +1160,7 @@ impl Ways {
             for end in list(&doc.value, "turns") {
                 if end["published"] == false {
                     let id = end["id"].as_str().context("no end id")?;
-                    self.bus.publish_once(TURN, 2, id, &end["body"]).await?;
+                    self.bus.publish_once(TURN, 3, id, &end["body"]).await?;
                 }
             }
         }
@@ -1954,5 +1958,58 @@ mod tests {
             [json!("asks"), json!("bindings"), json!("turns")]
         );
         assert_eq!(lost.last().unwrap(), "other");
+    }
+
+    /// v3 turn events (including `refused` endings) are read, kept in `doc.bridge.seat.v3`,
+    /// and published as v3 for both workers and control seats.
+    #[tokio::test(start_paused = true)]
+    async fn v3_turns_are_read_kept_and_published_as_v3() {
+        let refused_of = |mut body: Value| {
+            body["phase"] = json!("failed");
+            body["ended_at"] = json!("20261219T120100Z");
+            body["outcome"] = json!("failed");
+            body["ending"] = json!({"kind":"refused","why":"flagged"});
+            body
+        };
+
+        // Worker: a kept v3 `refused` end and a damaged turn whose v3 start is on the hub.
+        let r = R::new();
+        let start = Draft::new(TURN, began(T2)).v(3).id(T2);
+        r.ways.bus.hub.publish(start).await.unwrap();
+        let kept = json!({"id":"end-1","body":refused_of(began(T1)),"model_ran":true,
+            "published":true});
+        let mut raw = bad();
+        raw["asks"] = json!([]);
+        raw["turns"] = json!([kept]);
+        raw["turn"] = json!({ "id": T2 });
+        let doc = r.renews(raw).await;
+        assert_eq!(doc["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["turns"][0]["body"]["ending"]["kind"], "refused");
+        assert_eq!(doc["turns"][1]["body"]["id"], T2);
+        assert_eq!(doc["renewed"][0]["turns_whole"], true);
+        let ends = r.ends(T2);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].env.v, 3);
+
+        // Control seat: a pending v3 `refused` end is kept and published as v3.
+        let r = R::new();
+        let desk = Seat::from_key("control.desk").unwrap();
+        let end = refused_of(of_desk(began(T1), &desk, "designer"));
+        let row = json!({"id":"end-desk","body":end,"model_ran":true,"published":false});
+        let raw = json!({"seat":desk,"serving":"one","asks":[{"id":"q"}],"turns":[row]});
+        let key = "doc.bridge.seat.control.desk";
+        let at = r.ways.bus.hub.doc_create(key, raw).await.unwrap();
+        let body = json!({"way":SEAT_RENEW,"reason":"it stands still",
+            "item":{"id":"control.desk","at":at.0,"host":"one"}});
+        let ov: Override = serde_json::from_value(body.clone()).unwrap();
+        let draft = Draft::new("req.bridge.override", body).v(2).id("r1");
+        let (env, body) = draft.stamp("operator", &kit::ScriptedClock::at_epoch());
+        let place = kit::Place::new("requests", 1);
+        let outcome = r.ways.go(&Message { env, body, place }, &ov).await;
+        assert!(matches!(outcome, Some(WayOutcome::Done(_))), "{outcome:?}");
+        let ends = r.ends(T1);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].env.id, "end-desk");
+        assert_eq!(ends[0].env.v, 3);
     }
 }

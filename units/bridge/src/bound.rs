@@ -92,6 +92,8 @@ pub(super) struct Bound {
     stated: std::collections::BTreeSet<u64>,
     /// Beats since a cleared worker's last note.
     quiet: u32,
+    /// The bridge was told to stop: no inbox opens here again ([`leaving`]).
+    leaving: bool,
 }
 
 pub(super) enum Step {
@@ -429,6 +431,7 @@ impl Bound {
             unchanged: 0,
             stated: Default::default(),
             quiet: 0,
+            leaving: false,
         }
     }
 
@@ -438,6 +441,20 @@ impl Bound {
 
     pub fn serves(&self, host: &str) -> bool {
         self.inbox.is_some() && self.here(host)
+    }
+
+    /// Whether this bridge speaks for the worker: it serves it, or it leaves and has its
+    /// last turn here.
+    pub fn attends(&self, host: &str) -> bool {
+        self.serves(host) || (self.leaving && self.running.is_some() && self.here(host))
+    }
+
+    /// Whether a bridge that leaves still has something to do for the seat. A turn's
+    /// result that no document takes waits for nobody: the next bridge ends that turn as
+    /// cut short.
+    pub fn stays(&self) -> bool {
+        let lost = self.unread.is_some() && self.done.is_some();
+        (self.running.is_some() && !lost) || self.chore == chores::Chore::Runs
     }
 
     /// The notes of a worker served here that wait for its turn, once all that
@@ -683,6 +700,7 @@ impl Bound {
             || !self.here(host)
             || self.inbox.is_some()
             || self.running.is_some()
+            || self.leaving
             || drained(&self.seen)
         {
             return Ok(());
@@ -827,12 +845,14 @@ impl Bound {
             self.end(bus).await?;
         }
         looked?;
-        if self.serves(bus.host()?) {
+        if self.attends(bus.host()?) {
             self.activity.serving(bus.hub.clock().now());
             self.unchanged += 1;
             if self.unchanged >= tuning.state_beats {
                 self.said = Value::Null;
             }
+        }
+        if self.serves(bus.host()?) {
             self.resume(bus).await?;
             self.close_drained(bus, tuning.quiet_beats).await?;
         }
@@ -913,14 +933,26 @@ impl Bound {
         self.ack_settled(bus).await
     }
 
-    /// Close the inbox for a stop, and give every delivery that is held.
-    pub fn give_up(&mut self) -> Vec<Delivery> {
+    /// Close the inbox for a stop, and give the deliveries that no running turn has.
+    pub fn close(&mut self) -> Vec<Delivery> {
+        self.leaving = true;
         self.inbox = None;
-        self.pending
-            .drain(..)
-            .chain(self.settling.drain(..).map(|(_, d)| d))
-            .chain(self.running.as_mut().and_then(|r| r.delivery.take()))
-            .collect()
+        let settling = self.settling.drain(..).map(|(_, d)| d);
+        self.pending.drain(..).chain(settling).collect()
+    }
+
+    /// The same with that of the running turn: every delivery that is held.
+    pub fn give_up(&mut self) -> Vec<Delivery> {
+        let mut held = self.close();
+        held.extend(self.running.as_mut().and_then(|r| r.delivery.take()));
+        held
+    }
+
+    /// End the replays, and give every delivery that is held. The seat's lock goes as
+    /// this is dropped.
+    pub async fn release(&mut self) -> Vec<Delivery> {
+        self.replays.shutdown().await;
+        self.give_up()
     }
 
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
@@ -1363,7 +1395,7 @@ impl Bound {
 
     /// Published on a change, and again after `state_beats` without one.
     pub(super) async fn advertise(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
-        if !self.serves(bus.host()?) || self.cleared() {
+        if !self.attends(bus.host()?) || self.cleared() {
             return Ok(());
         }
         if self.seen.get("ended").is_some()
@@ -1931,7 +1963,7 @@ impl Bridge {
             let was = bound.wrong.take();
             let step = async {
                 bound.drop_notes(bus).await?;
-                if start {
+                if start && !bus.stopping() {
                     bound
                         .start_next(bus, state, opts, turns, others, &admission)
                         .await?;
@@ -1954,7 +1986,7 @@ impl Bridge {
                 entry.1 = now;
             }
             let read = bound.unread.is_none();
-            if read && !self.state.stopped {
+            if read && !self.state.stopped && !self.bus.stopping() {
                 self.start_chore(&name);
             }
         }

@@ -16,9 +16,13 @@ const UNCONFIRMED: &str = "cannot confirm outcome at serving bridge";
 /// (hgl-ai#4089).
 const FINISHING: &str = "bridge.finishing";
 
+/// The task of the seat loop. It ends with the last that holds this: the request service,
+/// and beside it a [`serve`], whose loop outlives that service.
+struct SeatTask(tokio::task::AbortHandle);
+
 struct Inbox {
     requests: mpsc::Sender<RunRequest>,
-    task: tokio::task::JoinHandle<()>,
+    task: Arc<SeatTask>,
     bus: Bus,
     shown: tuning::Shown,
     programs: program::Programs,
@@ -31,16 +35,16 @@ struct Inbox {
     rebuilt: Option<String>,
 }
 
-impl Drop for Inbox {
+impl Drop for SeatTask {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
 #[async_trait::async_trait]
 impl Unit for Inbox {
     async fn checks(&self, _: &Ctx) -> Vec<Check> {
-        let seats = if self.task.is_finished() {
+        let seats = if self.task.0.is_finished() {
             Check::fail("seats", "seat loop stopped", "restart the bridge")
         } else {
             Check::ok("seats", "watching rules")
@@ -135,40 +139,102 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     })
 }
 
+/// The next signal to stop. After the last one there is none.
+pub(super) async fn asked(signals: &mut (impl Stream<Item = ()> + Unpin)) {
+    if signals.next().await.is_none() {
+        std::future::pending().await
+    }
+}
+
+/// Serve until a signal, and then until the last turn has ended ([`leaving`]). A second
+/// signal cuts the turns short.
 pub(super) async fn serve(
+    locks: &mut Locks,
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Boot,
-    stop: impl Future<Output = ()>,
+    mut signals: impl Stream<Item = ()> + Unpin,
 ) -> Result<()> {
-    tokio::pin!(stop);
-    let (mut running, link, stops) = tokio::select! {
+    let finishing = opts.data_dir.join(FINISHING);
+    let mut started = tokio::select! {
         started = start(hub, opts, boot) => started?,
-        () = &mut stop => return Ok(()),
+        () = asked(&mut signals) => return Ok(()),
     };
     tokio::select! {
         biased;
-        () = &mut stop => {
-            // The loop returns the notes it holds before the service goes. A
-            // hub that does not answer is not waited for any more: the call
-            // that the loop waits in gives up, and `given` ends with the loop.
-            link.stop();
-            let (done, given) = oneshot::channel();
-            let _ = stops.send(done).await;
-            let _ = given.await;
-            Ok(running.stop().await?)
-        }
+        () = asked(&mut signals) => {}
         // Before the service's own end, which the loop's end brings about.
-        why = link.ended() => {
+        why = started.link.ended() => {
             // A request that still runs is cut short: its loop is gone.
-            running.stop_unless(std::future::ready(())).await;
-            Err(anyhow::Error::new(why).context("the seat loop stopped"))
+            started.running.stop_unless(std::future::ready(())).await;
+            return Err(stopped(why));
         }
         // The service's end closes its status channel, which ends this wait.
-        _ = running.wait(|_| false) => {
-            running.join().await.context("the request service stopped")?;
+        _ = started.running.wait(|_| false) => {
+            started.running.join().await.context("the request service stopped")?;
             anyhow::bail!("the request service stopped")
         }
+    }
+    locks.finishing = FileLock::try_exclusive(&finishing).unwrap_or_else(|error| {
+        tracing::warn!("{FINISHING} cannot be taken: {error}");
+        None
+    });
+    started.leave(locks, signals).await
+}
+
+fn stopped(why: kit::HubError) -> anyhow::Error {
+    anyhow::Error::new(why).context("the seat loop stopped")
+}
+
+impl Started {
+    /// Let the idle seats and `bridge.lock` go, and wait for the last turn.
+    async fn leave(
+        self,
+        locks: &mut Locks,
+        mut signals: impl Stream<Item = ()> + Unpin,
+    ) -> Result<()> {
+        let Self {
+            running,
+            link,
+            stops,
+            task: _task,
+            ended,
+        } = self;
+        // Where no turn runs, a hub that does not answer is not waited for any more: the
+        // call that the loop waits in gives up, and `given` ends with the loop.
+        link.stop();
+        let leaves = async {
+            let (done, given) = oneshot::channel();
+            let _ = stops.send(Stop::Leave(done)).await;
+            // At once, beside the loop's own step: what the service would still take, that
+            // loop answers no more. A request that takes long goes back to the hub, for the
+            // next bridge.
+            let (let_go, service) = tokio::join!(given, running.stop_in_time());
+            // While a third bridge still ends its turns, the next one stays a standby.
+            if let_go.is_ok() && locks.finishing.is_some() {
+                locks.serving = None;
+            }
+            let _ = stops.send(Stop::Alone).await;
+            if !ended.await.unwrap_or(false) {
+                let why = link.ended().await;
+                if link.stopped_by(&why) {
+                    tracing::warn!("stopped while the hub was away: {why}");
+                    return Ok(());
+                }
+                return Err(stopped(why));
+            }
+            Ok(service?)
+        };
+        tokio::pin!(leaves);
+        tokio::select! {
+            biased;
+            done = &mut leaves => return done,
+            () = asked(&mut signals) => {}
+        }
+        tracing::info!("asked to stop again: the running turns are cut short");
+        link.cut();
+        let _ = stops.send(Stop::Cut).await;
+        leaves.await
     }
 }
 
@@ -193,16 +259,22 @@ pub(super) fn of_kit(hub: Arc<dyn Hub>, boot: &Boot, host: &str) -> Service {
     }
 }
 
-/// The service, and the link that tells when and why its seat loop ended.
+/// The service and its seat loop.
+pub(super) struct Started {
+    pub running: kit::Running,
+    /// Tells when and why the loop ended.
+    link: outage::Link,
+    stops: mpsc::Sender<Stop>,
+    task: Arc<SeatTask>,
+    /// Whether the loop ended well, as after a stop.
+    ended: tokio::task::JoinHandle<bool>,
+}
+
 pub(super) async fn start(
     hub: Arc<dyn Hub>,
     opts: Options,
     boot: Boot,
-) -> kit::hub::Result<(
-    kit::Running,
-    outage::Link,
-    mpsc::Sender<oneshot::Sender<()>>,
-)> {
+) -> kit::hub::Result<Started> {
     let host = opts.host.clone();
     check_identity(&*hub, &host)?;
     let (contracts, senders) = match &opts.tree {
@@ -239,7 +311,7 @@ pub(super) async fn start(
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
-    let mut reports = accounts::Accounts::default();
+    let mut reports = accounts::Accounts::of(link.logins().clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();
@@ -261,28 +333,42 @@ pub(super) async fn start(
     };
     let rebuilt = bridge.drain.rebuilt.clone();
     let replay_bus = bus.clone();
-    let (stops, stopped) = mpsc::channel(1);
+    let (stops, stopped) = mpsc::channel(3);
     let serving = link.serving();
     // Beside the loop: a long history must not hold up a lease.
     let index = replies::follow(&bus);
-    let task = tokio::spawn(async move {
+    let (go, started) = oneshot::channel();
+    let ended = tokio::spawn(async move {
         let _index = index;
-        let result = tokio::select! {
-            result = bridge.serve_inbox(rules, rx, stopped) => result,
-            result = requests::serve_replays(replay_bus) => result,
+        // No seat is taken before the service is up: a stop drops a start that still waits
+        // for the hub, and a turn with it.
+        if started.await.is_err() {
+            return false;
+        }
+        let served = tokio::select! {
+            served = bridge.serve_inbox(rules, rx, stopped) => served,
+            replayed = requests::serve_replays(replay_bus) => replayed.map(|()| None),
+        };
+        // The next bridge answers the replays from here on.
+        let result = match served {
+            Ok(Some(leaving)) => leaving.run().await,
+            served => served.map(|_| ()),
         };
         if let Err(e) = result {
             tracing::error!("seat loop stopped: {e:#}");
             serving.failed(e);
+            return false;
         }
+        true
     });
+    let task = Arc::new(SeatTask(ended.abort_handle()));
     // The service ends with the seat loop, in its error: joining it joins both.
     let running = of_kit(Arc::new(link.beside()), &boot, &host)
         .ways(&ways::WAYS)
         .override_versions(&[1, 2])
         .start(Inbox {
             requests,
-            task,
+            task: task.clone(),
             bus,
             shown,
             programs,
@@ -294,7 +380,14 @@ pub(super) async fn start(
             rebuilt,
         })
         .await?;
-    Ok((running, link, stops))
+    let _ = go.send(());
+    Ok(Started {
+        running,
+        link,
+        stops,
+        task,
+        ended,
+    })
 }
 
 /// The boot of this host that the bridge runs in.
@@ -618,7 +711,9 @@ impl Bridge {
         let bus = self.bus.waiting();
         self.remember_holds().await?;
         let current = !self.state.invalid && dispatch::current(&bus, self.state.revision).await?;
-        self.forget_sessions().await;
+        if !bus.stopping() {
+            self.forget_sessions().await;
+        }
         let retiring: Vec<_> = self
             .seats
             .values()
@@ -661,7 +756,7 @@ impl Bridge {
                 continue;
             }
             let mut done = Ok(());
-            if current && !self.state.stopped {
+            if current && !self.state.stopped && !bus.stopping() {
                 let (state, opts, turns) = (&self.state, &self.opts, &mut self.turns);
                 done = seat.start_next(&bus, state, opts, turns, &trees).await;
             }
@@ -751,6 +846,10 @@ impl Bridge {
     /// Whether another bridge of this host has the lock of the seat that a request is
     /// about.
     fn other_has(&self, body: &Value, seat: Option<&str>) -> Result<bool> {
+        if self.state.leaving {
+            // Also a seat that nobody has yet is the next bridge's to answer for.
+            return Ok(!self.still_has(body)?);
+        }
         let seat = match (body.get("wait"), seat) {
             (Some(wait), _) => serde_json::from_value(wait["seat"].clone())?,
             (None, Some(name)) if !self.runs(&body["turn"]) => seat::parts(name)?,
@@ -853,7 +952,7 @@ impl Bridge {
             kit::hub::Seat::Worker { .. } => self
                 .bound
                 .get(&key)
-                .filter(|b| b.serves(&self.opts.host))
+                .filter(|b| b.attends(&self.opts.host))
                 .map(|b| b.doc.clone()),
         })
     }
@@ -1157,7 +1256,7 @@ mod tests {
         let (bind, mut asked) = ask();
         assert!(requests.send(bind).await.is_ok());
         let (done, given) = oneshot::channel();
-        stops.send(done).await.unwrap();
+        assert!(stops.send(Stop::Leave(done)).await.is_ok());
         given.await.unwrap();
         // Closed, and not only empty: nobody waits for a reply any more.
         for reply in [&mut asked, &mut again] {
@@ -1825,6 +1924,7 @@ mod tests {
             delivery: Some(delivery),
             topic: None,
             claims: None,
+            login: Value::Null,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

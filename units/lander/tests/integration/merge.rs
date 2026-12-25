@@ -719,3 +719,126 @@ async fn an_override_of_a_change_that_crosses_units_names_each() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+#[tokio::test]
+async fn override_merge_tries_controls_how_many_attempts_are_made() -> Result<()> {
+    for (tries, lands) in [(1, false), (2, true)] {
+        let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+        fleet.figures(&format!("override_merge_tries={tries}"))?;
+        let hooks = fleet.rig.primary.path().join("hooks");
+        let refused = "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"main moved\"}\n";
+        std::fs::write(hooks.join("refuse"), refused)?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let reply = serving(&lander, ask).await?;
+        if lands {
+            assert_eq!(reply.state, Said::Done, "{reply:?}");
+            assert_eq!(stated(&hub, LANDED).len(), 1);
+            assert_eq!(attempts(&fleet.rig.primary).len(), 2);
+        } else {
+            let why = refusal(reply);
+            assert!(why.contains("main moved"), "{why}");
+            assert!(stated(&hub, LANDED).is_empty());
+            assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+        }
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lowering_override_merge_tries_during_the_first_push_stops_retries() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    fleet.figures("override_merge_tries=3")?;
+    let hooks = fleet.rig.primary.path().join("hooks");
+    let refused = "hgl-refused {\"nonce\":\"NONCE\",\"reason\":\"main moved\"}\n";
+    std::fs::write(hooks.join("refuse"), refused)?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let act = async {
+        let lower = async {
+            loop {
+                let written = hub.gate(&format!("wrote:{KEY}"));
+                written.reached().await;
+                let done = saved(&hub);
+                if done {
+                    fleet.figures("override_merge_tries=1")?;
+                }
+                written.open();
+                if done {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        };
+        let (reply, lowered) = tokio::join!(
+            biased;
+            fleet.ask("operator", over(&fleet, "merge-1")),
+            lower
+        );
+        lowered?;
+        reply
+    };
+    let why = refusal(serving(&lander, act).await?);
+    assert!(why.contains("main moved"), "{why}");
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(attempts(&fleet.rig.primary).len(), 1);
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: the lander's copy has the task that Forge named first. The one it names now is
+/// on EVT alone, as the copy cannot be saved.
+#[tokio::test]
+async fn an_override_states_the_task_that_forge_names_now() -> Result<()> {
+    let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    whole_unit(&mut fleet).await?;
+    let facts = fleet.facts().await?;
+    let named = facts.iter().find(|m| m.env.kind == "evt.forge.pr");
+    let mut early = named.unwrap().clone();
+    early.env.id = "early".into();
+    early.env.about.as_mut().unwrap().issue = Some(13);
+    fleet.publish(&[early]).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| id == "early"))
+        .await;
+    for _ in 0..20 {
+        hub.cut(EVIDENCE, 0);
+    }
+    fleet.publish(&facts).await?;
+    let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+    let reply = serving(&lander, ask).await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    let events = stated(&hub, LANDED);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.about.as_ref().unwrap().issue, Some(12));
+    running.stop().await?;
+    Ok(())
+}
+
+/// hgl-ai#5255: EVT is made again after the override began. Its task is not known then, and the
+/// next start takes it up.
+#[tokio::test]
+async fn an_override_is_not_pushed_once_evt_was_made_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    // It takes the lease before it stages the merge.
+    let lease = hub.gate(&format!("create:{KEY}"));
+    let act = async {
+        let ask = fleet.ask("operator", over(&fleet, "merge-1"));
+        let later = async {
+            lease.reached().await;
+            hub.remake_stream("EVT");
+            lease.open();
+            running.wait(|s| s.deferred.len() == 1).await;
+        };
+        tokio::select! {
+            biased;
+            reply = ask => anyhow::bail!("{reply:?}"),
+            () = later => Ok(()),
+        }
+    };
+    serving(&lander, act).await?;
+    assert!(!saved(&hub) && stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
