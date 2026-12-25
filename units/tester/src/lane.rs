@@ -25,6 +25,7 @@ use std::{
 
 pub(crate) mod cleanup;
 mod followed;
+pub(crate) mod scratch;
 use followed::{Followed, InForce};
 
 #[derive(Deserialize)]
@@ -40,11 +41,41 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+    /// The directory in which a run's scratch lives. Without it that is inside `root`.
+    /// A restart applies a change of this and the next two.
+    #[serde(default)]
+    pub scratch: Option<PathBuf>,
+    /// What must be free there when a run starts. 0: no limit.
+    #[serde(default = "scratch_free_gib")]
+    pub scratch_free_gib: u32,
+    /// How much of the host's memory `scratch` can take. 0: it is not in memory.
+    #[serde(default)]
+    pub scratch_memory_gib: u32,
+}
+fn scratch_free_gib() -> u32 {
+    2
+}
+impl Settings {
+    fn check_scratch(&self) -> std::result::Result<(), String> {
+        match &self.scratch {
+            Some(dir) if !dir.is_absolute() => Err("scratch is not an absolute path".into()),
+            _ => Ok(()),
+        }
+    }
+    /// The memory that is for scratch and not for steps, in bytes.
+    fn scratch_memory(&self) -> u64 {
+        match self.scratch {
+            Some(_) => u64::from(self.scratch_memory_gib) << 30,
+            None => 0,
+        }
+    }
 }
 pub struct Lane {
     pub cfg: Settings,
-    /// The root as set and as the system names it, the longest first.
+    /// The root and the scratch directory, each as set and as the system names it, the
+    /// longest first.
     roots: Vec<PathBuf>,
+    scratch: Option<scratch::Scratch>,
     pub launcher: Launcher,
     /// Held while a run's directory is made, and while a task's empty one is removed.
     task_dirs: Mutex<()>,
@@ -336,7 +367,16 @@ impl Lane {
         let rustup = cfg.figures.rustup_check(|name| std::env::var(name).ok());
         tracing::info!(check = %rustup.line(), "toolchain of the steps");
         fs::create_dir_all(&cfg.root)?;
-        let mut roots = vec![cfg.root.clone(), cfg.root.canonicalize()?];
+        let root = cfg.root.canonicalize()?;
+        let scratch = scratch::Scratch::new(&cfg, &root);
+        if let Some(scratch) = &scratch {
+            tracing::info!(check = %scratch.check().line(), "scratch of the runs");
+        }
+        let mut roots = vec![cfg.root.clone(), root];
+        if let Some(dir) = &cfg.scratch {
+            roots.push(dir.clone());
+            roots.extend(scratch::named(dir));
+        }
         roots.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
         roots.dedup();
         let records = cfg.root.join("records");
@@ -361,12 +401,34 @@ impl Lane {
             task_dirs: Mutex::default(),
             followed,
             roots,
+            scratch,
             cfg,
             admission,
             contracts: Mutex::new(build_contracts()?),
         })
     }
-    /// The names of this tester's directory, which no other host is told.
+    /// Where the scratch of the runs is, if that is set.
+    pub(crate) fn scratch_check(&self) -> Option<hgl_ai_kit::Check> {
+        self.scratch.as_ref().map(scratch::Scratch::check)
+    }
+    /// The place of a run's scratch outside `root`, made anew. An error is why the run
+    /// cannot start.
+    pub(crate) fn place(&self, id: &str) -> Result<Option<scratch::Place>> {
+        match &self.scratch {
+            Some(scratch) => scratch.place(id, &self.cfg.root.canonicalize()?),
+            None => Ok(None),
+        }
+    }
+    /// Remove the scratch outside `root` of the run `id`, or of every run. After a cap
+    /// that ended without its result a command may still use it, so it stays.
+    pub(crate) fn clear_scratch(&self, id: Option<&str>) {
+        if let Some(scratch) = &self.scratch
+            && !self.launcher.fenced()
+        {
+            scratch.clear(id);
+        }
+    }
+    /// The names of this tester's directories, which no other host is told.
     pub(crate) fn roots(&self) -> Vec<&Path> {
         self.roots.iter().map(PathBuf::as_path).collect()
     }
@@ -710,7 +772,11 @@ impl Lane {
         crate::plan::check_plan(r, &b)?;
         self.in_force(h, &b).await?;
         let under_test = self.under_test(h, r).await?;
-        let root = dir.join("work");
+        let place = self.place(id)?;
+        let base = place.as_ref().map_or(&dir, |place| &place.dir);
+        let root = base.join("work");
+        let tmp = base.join("scratch");
+        let out = base.join("output");
         let mut inputs = BTreeMap::new();
         fetch(h, &b, &root, &mut inputs, cancel, self).await?;
         let pack = root.join("artifacts/pack");
@@ -769,8 +835,6 @@ impl Lane {
         let (taken, rustup_home) = figures.taken_over(|name| std::env::var(name).ok());
         // The last value of a name counts: the tester's and the recipe's come after these.
         env = taken.into_iter().chain(env).collect();
-        let tmp = dir.join("scratch");
-        let out = dir.join("output");
         fs::create_dir(&tmp)?;
         fs::create_dir(&out)?;
         env.push(("HGL_AI_BUILD_DIR".into(), out.display().to_string()));
@@ -822,6 +886,7 @@ impl Lane {
         let exec = Local {
             launcher: self.launcher.clone(),
             input_root: root,
+            place,
             inputs,
             sdk: self.cfg.sdk.clone(),
             rustup_home,

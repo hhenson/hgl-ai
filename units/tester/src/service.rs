@@ -306,6 +306,7 @@ impl Unit for Tester {
             lane.figures_check(),
             lane.rustup_check(),
         ];
+        checks.extend(lane.scratch_check());
         if self.jobs.serving.lock().unwrap().is_none() {
             checks.push(Check::ok("standby", "no work until the other tester ends"));
         }
@@ -618,6 +619,9 @@ impl Worker {
             "cap takeover incomplete, retaining run claims (records {}): {RECOVERY}",
             survey.kept.join(" ")
         );
+        // What a kill left: the commands of those runs have ended.
+        let lane = self.lane.clone();
+        tokio::task::spawn_blocking(move || lane.clear_scratch(None)).await?;
         // This tester has the root alone and no run has begun, so a lock file that nobody
         // holds is what a stop left, also of a run whose directory is gone.
         if let Err(e) = self.lane.live.others() {
@@ -1042,6 +1046,8 @@ impl Worker {
         }
         .await;
         self.finish_job(h, id, result).await;
+        let (lane, id) = (self.lane.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || lane.clear_scratch(Some(&id))).await?;
         Ok(())
     }
 
