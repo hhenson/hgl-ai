@@ -686,7 +686,7 @@ impl Trees {
     /// number omitted.
     pub(super) fn edits(&self, src: &Path) -> Judged<(Vec<String>, usize)> {
         let mut paths = self.marked(src)?;
-        let marked = paths.len();
+        let marked: std::collections::HashSet<_> = paths.iter().cloned().collect();
         let args = [
             "status",
             "--porcelain",
@@ -710,7 +710,7 @@ impl Trees {
                     && (state == "??" || state.starts_with(' '))
                     && self.left_alone(src, path.trim_end_matches('/'))?
             };
-            if !clean && !paths[..marked].iter().any(|p| p == path) {
+            if !clean && !marked.contains(path) {
                 paths.push(path.to_owned());
             }
         }

@@ -1772,25 +1772,27 @@ impl Trees {
             &[],
         )?;
         let mut dirty: Vec<_> = nul_paths(&status)
-            .filter_map(|e| e.get(3..))
-            .filter(|p| !p.is_empty())
+            .filter_map(|e| Some((e.first()?, e.get(3..)?)))
+            .filter(|(_, p)| !p.is_empty())
             .collect();
         if self.has_modules(src)? {
-            // A submodule that waits for its pin is no edit: it follows after the merge.
+            // A submodule that waits for its pin is no edit: it follows after the merge. A
+            // staged pin is one, wherever the submodule itself stands.
             let mut edits = Vec::new();
-            for path in dirty {
-                let waits = theirs.iter().any(|p| collides(path, p))
+            for (index, path) in dirty {
+                let waits = matches!(index, b' ' | b'?' | b'!')
+                    && theirs.iter().any(|p| collides(path, p))
                     && match std::str::from_utf8(path) {
                         Ok(p) => self.left_alone(src, p.trim_end_matches('/'))?,
                         Err(_) => false,
                     };
                 if !waits {
-                    edits.push(path);
+                    edits.push((index, path));
                 }
             }
             dirty = edits;
         }
-        let (files, omitted_files) = colliding(dirty.into_iter(), &theirs);
+        let (files, omitted_files) = colliding(dirty.into_iter().map(|(_, path)| path), &theirs);
         if !files.is_empty() {
             return Ok(Refresh::Blocked {
                 why: format!(
