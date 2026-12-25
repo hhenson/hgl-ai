@@ -1044,7 +1044,16 @@ mod tests {
         assert_eq!(parse_life("0").unwrap(), 0);
         assert_eq!(parse_life("70").unwrap(), 70);
         assert_eq!(parse_life(&u64::MAX.to_string()).unwrap(), u64::MAX);
-        for bad in ["", "-1", "+1", "00", "01", "abc", " 0", "18446744073709551616"] {
+        for bad in [
+            "",
+            "-1",
+            "+1",
+            "00",
+            "01",
+            "abc",
+            " 0",
+            "18446744073709551616",
+        ] {
             assert!(parse_life(bad).is_err(), "{bad}");
         }
         let max_id = "a".repeat(160);

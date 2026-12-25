@@ -92,7 +92,10 @@ fn a_removal_of_an_absent_place_ends_its_life_without_lowering_a_later_mark() {
     let f = Fixture::new();
     f.topic();
     f.free(KEY, turn("impl"));
-    assert_eq!(f.ok(&["remove", KEY, "--life", "0"], Value::Null)["life"], 0);
+    assert_eq!(
+        f.ok(&["remove", KEY, "--life", "0"], Value::Null)["life"],
+        0
+    );
     f.err(&["remove", KEY, "--life", "70"], Value::Null, "gone");
     f.err(&["make"], of(70), "removed");
     let made = f.ok(&["make"], of(71));
@@ -139,7 +142,10 @@ fn a_removal_by_id_is_answered_from_its_record_across_lives_and_claims() {
     assert_eq!(again["salvage"], patch);
 
     // A plain request without `--salvage` never gets a salvage path back.
-    let (code, plain) = f.call(&["remove", KEY, "--life", "0", "--id", "req-0"], Value::Null);
+    let (code, plain) = f.call(
+        &["remove", KEY, "--life", "0", "--id", "req-0"],
+        Value::Null,
+    );
     assert_eq!((code, &plain["code"]), (1, &json!("gone")));
     assert!(plain.get("salvage").is_none(), "{plain}");
 
@@ -160,14 +166,20 @@ fn a_removal_by_id_is_answered_from_its_record_across_lives_and_claims() {
     assert!(second.join("src/README").is_file());
 
     // Life 70 is removed under its own id; both ids remain answerable afterwards.
-    let done70 = f.ok(&["remove", KEY, "--life", "70", "--id", "req-70"], Value::Null);
+    let done70 = f.ok(
+        &["remove", KEY, "--life", "70", "--id", "req-70"],
+        Value::Null,
+    );
     assert_eq!(done70["id"], "req-70");
     assert_eq!(done70["life"], 70);
     assert!(done70.get("repeated").is_none());
     let mut expected70 = done70.clone();
     expected70["repeated"] = true.into();
     assert_eq!(
-        f.ok(&["remove", KEY, "--life", "70", "--id", "req-70"], Value::Null),
+        f.ok(
+            &["remove", KEY, "--life", "70", "--id", "req-70"],
+            Value::Null
+        ),
         expected70
     );
     assert_eq!(
@@ -188,7 +200,10 @@ fn a_removal_by_id_is_answered_from_its_record_across_lives_and_claims() {
         again
     );
     assert_eq!(
-        f.ok(&["remove", KEY, "--life", "70", "--id", "req-70"], Value::Null),
+        f.ok(
+            &["remove", KEY, "--life", "70", "--id", "req-70"],
+            Value::Null
+        ),
         expected70
     );
     assert!(third.join("user.json").is_file());
@@ -211,7 +226,10 @@ fn a_refused_removal_records_no_id() {
         "not-on-forge",
     );
     fs::remove_file(worker.join("src/draft")).unwrap();
-    let done = f.ok(&["remove", KEY, "--life", "0", "--id", "req-1"], Value::Null);
+    let done = f.ok(
+        &["remove", KEY, "--life", "0", "--id", "req-1"],
+        Value::Null,
+    );
     assert_eq!(done["id"], "req-1");
     assert!(done.get("repeated").is_none());
 
@@ -312,11 +330,17 @@ fn a_main_tree_removal_supports_id_across_recreations_and_refuses_life() {
     assert!(first.get("repeated").is_none());
     let mut expected1 = first.clone();
     expected1["repeated"] = true.into();
-    assert_eq!(f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null), expected1);
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null),
+        expected1
+    );
 
     // Recreated and in use: `main-1` removes nothing.
     f.ok(&["make"], ask.clone());
-    assert_eq!(f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null), expected1);
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null),
+        expected1
+    );
     assert!(main.join("user.json").is_file());
     f.free(MAIN, build());
 
@@ -328,8 +352,14 @@ fn a_main_tree_removal_supports_id_across_recreations_and_refuses_life() {
 
     // Recreated again: both earlier ids still answer without removing the new tree.
     f.ok(&["make"], ask);
-    assert_eq!(f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null), expected1);
-    assert_eq!(f.ok(&["remove", MAIN, "--id", "main-2"], Value::Null), expected2);
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-1"], Value::Null),
+        expected1
+    );
+    assert_eq!(
+        f.ok(&["remove", MAIN, "--id", "main-2"], Value::Null),
+        expected2
+    );
     assert!(main.join("user.json").is_file());
 }
 
