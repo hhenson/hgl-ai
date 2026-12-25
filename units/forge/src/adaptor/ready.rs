@@ -1099,6 +1099,7 @@ async fn publish(
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
     ingress.pulls.due(name, number, hub.clock().now());
+    ingress.changed(name, number);
     record::resume(hub, &ingress.docs, &pending)
         .await
         .map_err(unfinished)?;

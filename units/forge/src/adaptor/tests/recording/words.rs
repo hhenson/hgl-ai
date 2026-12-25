@@ -247,6 +247,7 @@ async fn a_decision_is_one_comment_that_shows_whose_words_it_holds() {
     let shown = include_str!("../../../../tests/fixtures/decision.md");
     let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
     assert_eq!(rig.at(12), [format!("{}\n\n{marker}", shown.trim_end())]);
+    assert_eq!(rig.ingress.find.take_heard(), [("demo".to_owned(), 12)]);
     // The same event again, here and after a stop.
     assert_eq!(rig.give(&m).await, Handled::Done);
     rig.restart().await;

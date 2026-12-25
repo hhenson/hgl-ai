@@ -769,6 +769,8 @@ async fn record(
                 Err(Failed::Hub(why)) => return Err(why),
             }
         }
+        // Also where an earlier try wrote it and got no answer.
+        ingress.changed(&issue.repo, issue.issue);
         // At once, as a skip can end it before the others have it.
         if !noted && let Some(decision) = &entry.decision {
             let now = Placed {

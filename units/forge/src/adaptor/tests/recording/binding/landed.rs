@@ -179,6 +179,15 @@ impl Rig {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_what_a_ready_and_a_landing_wrote_on() {
+    let rig = Rig::bound().await;
+    let [task, pull] = [12, 40].map(|n| ("demo".to_owned(), n));
+    assert_eq!(rig.ingress.find.take_heard(), [pull.clone()]);
+    assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+    assert_eq!(rig.ingress.find.take_heard(), [task, pull]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_landing_closes_its_pull_request_and_issue_once() {
     let mut rig = Rig::bound().await;
     for _ in 0..2 {
