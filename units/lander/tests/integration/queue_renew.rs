@@ -1151,6 +1151,8 @@ async fn an_override_that_acted_is_not_refused_for_want_of_a_workspace() -> Resu
         let (lander, mut running) = fleet.start(fleet.site()).await?;
         let act = async {
             done(renewal(&fleet, at).await?);
+            // Put off by the lander before, it comes again at its time.
+            fleet.clock.advance(seconds(RETRY));
             reply_of(&fleet, &mut running, ask.as_mut()).await
         };
         let (reply, _) = serving(&lander, act).await?;

@@ -371,12 +371,14 @@ pub fn contract_of(unit: &str, kind: &str, v: u32) -> String {
 }
 
 /// The contract of a document that `unit` wrote, from those it provides. The kit's
-/// own: `aside.v1`, and `override-record.v1` for the record of an override.
+/// own: `aside.v1`, and `override-record.v1` and `override-part.v1` for the record of an
+/// override and a part of it.
 pub fn doc_contract_of(unit: &UnitToml, name: &str) -> Option<String> {
     let own = format!("doc.{}.", unit.name);
     match name.strip_prefix(&own)?.split('.').next()? {
         "aside" => return Some("aside.v1".into()),
         "override" => return Some("override-record.v1".into()),
+        "override-part" => return Some("override-part.v1".into()),
         _ => {}
     }
     longest_stem(unit.provides.iter().map(String::as_str), name)
@@ -1231,9 +1233,14 @@ impl Player {
             let own = key.is_some();
             // The kit's own private documents, which no contract names.
             if key.is_some_and(|k| {
-                ["override-claim.", "stuck.", "request-host."]
-                    .iter()
-                    .any(|p| k.starts_with(p))
+                [
+                    "override-claim.",
+                    "override-plan.",
+                    "stuck.",
+                    "request-host.",
+                ]
+                .iter()
+                .any(|p| k.starts_with(p))
             }) {
                 continue;
             }
@@ -1315,6 +1322,25 @@ mod tests {
         }
         // No examples is an answer that a test must not take for an empty set.
         assert!(own.examples("envelope.v1").is_err());
+    }
+
+    #[test]
+    fn a_documents_contract_is_found_for_the_kits_own() {
+        let unit: UnitToml = toml::from_str(
+            "name = \"sample\"\njob = \"j\"\nplatforms = []\nprovides = []\nconsumes = []\n",
+        )
+        .unwrap();
+        for (name, id) in [
+            ("doc.sample.override.o1", Some("override-record.v1")),
+            (
+                "doc.sample.override-part.o1.before.1",
+                Some("override-part.v1"),
+            ),
+            ("doc.sample.override-plan.o1", None),
+            ("doc.other.override-part.o1.before.1", None),
+        ] {
+            assert_eq!(doc_contract_of(&unit, name).as_deref(), id, "{name}");
+        }
     }
 
     /// A path leads to a file of the program or to none, and never to this host's.
