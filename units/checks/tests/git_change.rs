@@ -1246,3 +1246,50 @@ fn leading_checks_group_matches_direct_for_checkout_request_and_errors() {
         assert_output(repo.command().args(args).output().unwrap(), 1, &[fragment]);
     }
 }
+
+#[test]
+fn health_reports_git_one_area_and_schemas_in_both_forms() {
+    let repo = Fixture::new();
+    let direct_json = assert_output(
+        repo.command().args(["health", "--json"]).output().unwrap(),
+        0,
+        &[],
+    );
+    let grouped_json = assert_output(
+        repo.command()
+            .args(["checks", "health", "--json"])
+            .output()
+            .unwrap(),
+        0,
+        &[],
+    );
+    assert_eq!(grouped_json, direct_json);
+    let value: serde_json::Value = serde_json::from_str(&direct_json.0).unwrap();
+    assert_eq!(value["unit"], "checks");
+    let checks = value["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    for (i, name) in ["git", "one-area", "schemas"].into_iter().enumerate() {
+        assert_eq!(checks[i]["name"], name);
+        assert_eq!(checks[i]["level"], "ok");
+    }
+
+    let direct_text = assert_output(
+        repo.command().args(["health"]).output().unwrap(),
+        0,
+        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+    );
+    let grouped_text = assert_output(
+        repo.command().args(["checks", "health"]).output().unwrap(),
+        0,
+        &["ok   git:", "ok   one-area:", "ok   schemas:"],
+    );
+    assert_eq!(grouped_text, direct_text);
+
+    let bad_arg = repo
+        .command()
+        .args(["checks", "health", "extra"])
+        .output()
+        .unwrap();
+    let (stdout, _) = assert_output(bad_arg, 2, &["usage: hgl-ai checks health"]);
+    assert!(stdout.is_empty(), "{stdout}");
+}
