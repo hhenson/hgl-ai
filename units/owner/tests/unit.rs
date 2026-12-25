@@ -1263,7 +1263,12 @@ async fn the_operator_closes_a_thread() {
         fleet.texts(Q).await,
         ["closed by the operator: asked again"]
     );
-    assert!(fleet.sent("note.").is_empty());
+    let notes = fleet.sent("note.");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].1["kind"], "note.answer");
+    assert_eq!(notes[0].2["closed"], true);
+    assert!(notes[0].2["by"].is_null());
+    assert!(fleet.events().is_empty());
 }
 
 #[tokio::test]
