@@ -35,8 +35,9 @@ const KINDS = { html: "text/html; charset=utf-8", css: "text/css; charset=utf-8"
 const POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /** The page's files from `web`, and `api/live` as `say` writes it. `past`: what `api/ways` gives.
- *  `find` answers a search: it gives a status and a body, or a promise of them. */
-async function serve(web, session, past, find) {
+ *  `find` answers a search, and `say` a message: each gives a status and a body, or a promise of
+ *  them. */
+async function serve(web, session, past, find, say) {
   const streams = new Set();
   const [posted, answers, taps] = [[], [], []];
   const server = createServer((request, response) => {
@@ -58,11 +59,12 @@ async function serve(web, session, past, find) {
       response.end("{}");
       return;
     }
-    if (path === "/api/find") {
+    if (path === "/api/find" || path === "/api/chat") {
       let body = "";
+      request.setEncoding("utf8");
       request.on("data", (more) => { body += more; });
       request.on("end", async () => {
-        const [status, said] = await find(JSON.parse(body));
+        const [status, said] = await (path === "/api/find" ? find : say)(JSON.parse(body));
         response.writeHead(status, { "Content-Type": "application/json" });
         response.end(JSON.stringify(said));
       });
@@ -198,9 +200,9 @@ export function start(program) {
 
 /** The page, open in a window of `chrome` of its own and connected. `media`: the reader's settings;
  *  `session`: what `api/session` says of who is signed in; `past`: the versions of each line;
- *  `find`: what answers a search; `first`: what runs in the page before its own scripts. */
-export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], ...settings } = {}) {
-  const site = await serve(web, session, past, find);
+ *  `find`: what answers a search; `say`: what answers a message; `first`: what runs in the page before its own scripts. */
+export async function open(chrome, web, { session = { sign_in: false }, past = {}, find = () => [503, { error: "no hub" }], say = () => [503, { error: "no hub" }], ...settings } = {}) {
+  const site = await serve(web, session, past, find, say);
   try {
     return await show(chrome, site, settings);
   } catch (e) {

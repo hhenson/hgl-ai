@@ -577,7 +577,7 @@ function cost(rows, locale) {
 }
 
 /** A part of a document's name, as `key_token` of kit/src/hub/seat.rs writes a seat's. */
-const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+export const token = (name) => name.replace(/[^A-Za-z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
 /** The longest that notifier gathers events or has one wait, whatever the rules say
  *  (units/notifier/src/wake.rs). */
