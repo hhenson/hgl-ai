@@ -606,8 +606,12 @@ async fn per_key_read_errors_preserve_other_rows_and_list_unreachable_fails() {
     assert!(
         done.text.contains("hgl-ai#1 (rev 1)")
             && done.text.contains("hgl-ai#5 (rev 2)")
-            && done.text.contains(&format!("warning: unreadable document {key_b}:"))
-            && done.text.contains(&format!("warning: unreadable document {key_c}:")),
+            && done
+                .text
+                .contains(&format!("warning: unreadable document {key_b}:"))
+            && done
+                .text
+                .contains(&format!("warning: unreadable document {key_c}:")),
         "{}",
         done.text
     );
