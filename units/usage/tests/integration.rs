@@ -300,7 +300,7 @@ async fn live_task_cost_over_a_restart() {
     send("bound-2", bound("impl", 2, "claude-b")).await;
     send("run-2", run("v3-binding-2-other-account")).await;
     until(240_000).await;
-    daemon.stop();
+    drop(daemon);
     send("bound-3", bound("impl", 3, "claude-a")).await;
     send("run-3", run("v3-binding-3-back-on-the-first-account")).await;
     let _restarted = serve();
@@ -389,7 +389,7 @@ async fn live_seat_days_over_a_restart() {
     send("evt.roles.run", 2, "run-1", run(1)).await;
     send("evt.roles.run", 2, "run-2", run(2)).await;
     until("run-2").await;
-    daemon.stop();
+    drop(daemon);
     send("evt.bridge.turn", 3, "end-2", end(2, "wake")).await;
     let _restarted = serve();
 
@@ -498,7 +498,7 @@ async fn live_pr_cost_over_a_restart() {
             break;
         }
     }
-    daemon.stop();
+    drop(daemon);
 
     // Publish reviewer turn (no run -> unknown tokens), second receipt, landing, and
     // head-only escaped defect (by merge commit) while the daemon is down.
@@ -550,7 +550,7 @@ async fn live_pr_cost_over_a_restart() {
     // Stop the daemon and replay exact original events (original envelope IDs and places)
     // both directly through `UsageService::handle` and via a fresh daemon history backfill:
     // `doc.usage.cost.demo.40` must keep the exact same value and revision.
-    restarted.stop();
+    drop(restarted);
     let replay_hub: Arc<dyn Hub> = Arc::new(live.connect("usage", clock()).await.unwrap());
     let ctx = Ctx {
         unit: "usage".into(),
