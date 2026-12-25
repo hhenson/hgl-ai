@@ -935,10 +935,58 @@ async fn a_timed_out_check_takes_the_whole_group_with_it() {
         v = &mut version => panic!("ended before its limit: {v:?}"),
         s = started => assert_eq!(s.unwrap(), "started\n"),
     }
-    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::advance(cfg.usage_timeout()).await;
     tokio::time::resume();
     let why = version.await.unwrap_err().why;
     assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
+/// A sign-in that does not finish within `login_timeout` times out and kills its group.
+#[tokio::test]
+async fn a_timed_out_login_respects_configured_login_timeout() {
+    use hgl_ai_seat_agy::agy::login::{deadline, login};
+    use std::time::Duration;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let text = fs::read_to_string(&h.host_file).unwrap();
+    fs::write(&h.host_file, format!("{text}login_timeout = \"45s\"\n")).unwrap();
+    let _open = fifo(&h.root.join("helper"));
+    let cfg = config(&h);
+    assert_eq!(cfg.login_timeout(), Duration::from_secs(45));
+    let (shown_tx, shown_rx) = tokio::sync::oneshot::channel();
+    let mut shown_tx = Some(shown_tx);
+    tokio::time::pause();
+    let attempt = login(
+        &cfg,
+        "agy-a",
+        "pasted",
+        deadline(&cfg),
+        |line| {
+            if line["line"] != "code" {
+                return;
+            }
+            if let Some(tx) = shown_tx.take() {
+                let _ = tx.send(());
+            }
+        },
+        std::future::pending(),
+    );
+    tokio::pin!(attempt);
+    tokio::select! {
+        r = &mut attempt => panic!("ended before showing code: {r:?}"),
+        s = shown_rx => s.unwrap(),
+    }
+    tokio::select! {
+        biased;
+        r = &mut attempt => panic!("timed out before login_timeout: {r:?}"),
+        () = tokio::time::advance(Duration::from_secs(44)) => {}
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let failed = attempt.await.unwrap_err();
+    assert_eq!(failed.code, Some("timed-out"));
+    assert_eq!(failed.error, "the sign-in was not done in time");
     assert_groups_gone(&h, 1);
 }
 
