@@ -284,9 +284,11 @@ impl Preparer {
         }
         Run::read(doc.clone()).context("the new run")?;
         let key = run::key(repo)?;
+        if let Some(earlier) = &earlier {
+            past::settle(self.hub.as_ref(), repo, earlier).await?;
+        }
         // The earlier run is over. What it left that cannot be read would stop this one too.
         waits::clear(self.hub.as_ref(), repo).await?;
-        reviews::clear(self.hub.as_ref(), repo, &view.line).await?;
         match &earlier {
             None => self.hub.doc_create(&key, doc).await?,
             Some(earlier) => self.hub.doc_update(&key, doc, earlier.revision).await?,
