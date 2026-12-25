@@ -738,18 +738,12 @@ impl Sorter<'_> {
         }
         for ask in read_pages::<LandAsk>(hub, &plan.lost).await? {
             let id = ask.request.as_str();
-            let owed = find_owed(hub, self.repo, id).await?;
-            // Marked and not owed: a try before this one has told it.
-            if owed.doc.is_none() && owed.unread.is_none() && is_marked(hub, self.repo, id).await? {
-                continue;
-            }
+            // Nothing where a try before this one has told it.
             owe(hub, self.repo, &ask, true).await?;
-            let unstated = match find_owed(hub, self.repo, id).await?.doc {
-                Some(doc) => state_lost(hub, self.repo, id, doc).await?,
-                None => None,
-            };
-            if let Some(why) = unstated {
-                tracing::warn!(repo = self.repo, why = %redact(&why), "refusal owed");
+            for doc in find_owed(hub, self.repo, id).await?.docs {
+                if let Some(why) = state_lost(hub, self.repo, id, doc).await? {
+                    tracing::warn!(repo = self.repo, why = %redact(&why), "refusal owed");
+                }
             }
         }
         Ok(())
@@ -1072,10 +1066,10 @@ impl Sorter<'_> {
         for (id, k) in &mut all {
             let (hub, repo) = (self.hub.as_ref(), self.repo);
             let owed = find_owed(hub, repo, id).await?;
+            let mark = mark_of(hub, repo, id).await?;
+            let told = mark == Some(true) || told_refused(hub, id).await?;
             // Where a document cannot be read, nobody may have been told.
-            k.refused = told_refused(hub, id).await?
-                || owed.doc.is_some()
-                || owed.unread.is_none() && is_marked(hub, repo, id).await?;
+            k.refused = told || !owed.docs.is_empty() || owed.unread.is_none() && mark.is_some();
             if !k.refused {
                 continue;
             }
@@ -1084,8 +1078,8 @@ impl Sorter<'_> {
             let sent = sent.and_then(|sent| sent.asked(repo, id));
             let sure = sent.is_some();
             match sent.as_ref().or(k.ask.as_ref()) {
-                Some(ask) if owed.doc.is_some() => owe(hub, repo, ask, sure).await?,
-                _ => mark_lost(hub, repo, id).await?,
+                Some(ask) if !told && !owed.docs.is_empty() => owe(hub, repo, ask, sure).await?,
+                _ => mark_lost(hub, repo, id, told).await?,
             }
         }
         Ok(all)

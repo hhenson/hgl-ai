@@ -1194,11 +1194,12 @@ async fn a_landing_ends_the_refusal_that_is_owed_of_its_ask() -> Result<()> {
     Ok(())
 }
 
-/// The document that owes the refusal of 34 has lost the head, or names another pull request.
-/// The request in the damaged queue still says what it was for.
+/// The document that owes the refusal of 34 has lost the head, or names another pull request,
+/// also under a spare name whose first one is gone. The request in the damaged queue still says
+/// what it was for.
 #[tokio::test]
 async fn a_renewal_mends_an_owed_refusal_by_the_ask_that_reads() -> Result<()> {
-    for lost in [true, false] {
+    for (lost, name) in [(true, OWED), (false, OWED), (false, owed::SPARE)] {
         let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
         left_queued(&fleet).await?;
         let own = fleet.hub("lander");
@@ -1207,12 +1208,13 @@ async fn a_renewal_mends_an_owed_refusal_by_the_ask_that_reads() -> Result<()> {
             true => json!({"pr":34}),
             false => json!({"pr":35,"head":head,"issue":12}),
         };
-        own.doc_create(OWED, target).await?;
+        own.doc_create(name, target).await?;
+        own.doc_create(LOST, json!({"request":"land-34"})).await?;
         let (at, _) = edit(&fleet, |value| value["fences"] = json!(7)).await?;
         let (lander, running) = fleet.start(fleet.site()).await?;
         done(renewal(&fleet, at).await?);
         assert_eq!(fleet.asks().await?, json!([]));
-        let owed = own.doc_get(OWED).await?.unwrap().value;
+        let owed = own.doc_get(name).await?.unwrap().value;
         assert_eq!(owed, json!({"pr":34,"head":head,"issue":12}));
         let told = |hub: &MemoryHub| !refused(hub).is_empty();
         retried(&fleet, &lander, &hub, &idle, told).await;

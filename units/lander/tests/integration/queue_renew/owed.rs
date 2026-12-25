@@ -6,7 +6,7 @@ use hgl_ai_kit::{
     hub::{self, Revision, Revisions, SendReceipt, StreamState},
 };
 
-const SPARE: &str = "doc.lander.owed.demo.land-34.1";
+pub(super) const SPARE: &str = "doc.lander.owed.demo.land-34.1";
 
 /// The memory hub holds JSON only, so this one gives the error of the real one for [OWED].
 struct Garbled(Arc<dyn Hub>);
@@ -162,6 +162,33 @@ async fn a_renewal_owes_past_an_owed_document_that_is_no_json() -> Result<()> {
     assert_eq!(fleet.asks().await?, json!([]));
     assert!(refused(&hub).is_empty());
     assert_owed(&fleet).await?;
+    running.stop().await?;
+    Ok(())
+}
+
+/// The renewal told the refusal of 34 and stopped before the new queue was saved. The hub no
+/// longer has that event when the next lander goes on. The document that is no JSON is left.
+#[tokio::test]
+async fn a_told_refusal_is_not_owed_again_beside_a_document_that_is_no_json() -> Result<()> {
+    let (mut fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    left_queued(&fleet).await?;
+    garble(&mut fleet).await?;
+    let (at, _) = edit(&fleet, |value| value["accepted"]["land-34"] = json!(7)).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let ask = renewal(&fleet, at);
+    tokio::pin!(ask);
+    let told = |hub: &MemoryHub| !refused(hub).is_empty();
+    held_at(&hub, ask.as_mut(), &format!("put:{KEY}"), told).await;
+    assert_refusal_of_34(&fleet, &hub);
+    let own = fleet.hub("lander");
+    assert!(own.doc_get(SPARE).await?.is_none());
+    let (_lander, mut running) = restarted(&fleet, &hub, lander, running).await?;
+    hub.remove(&stated(&hub, REFUSED)[0].place);
+    let (reply, _) = reply_of(&fleet, &mut running, ask).await?;
+    done(reply);
+    assert!(refused(&hub).is_empty());
+    assert!(own.doc_get(SPARE).await?.is_none());
+    assert_eq!(fleet.asks().await?, json!([]));
     running.stop().await?;
     Ok(())
 }

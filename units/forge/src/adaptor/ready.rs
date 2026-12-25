@@ -35,7 +35,7 @@ pub(super) const SUBJECT: &str = "evt.roles.ready";
 pub(super) struct Turns(std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
 impl Turns {
-    async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = {
             let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
             turns.retain(|_, turn| turn.strong_count() > 0);

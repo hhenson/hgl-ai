@@ -524,38 +524,44 @@ fn lost_hub(e: &anyhow::Error) -> bool {
     !invalid && (e.is::<HubError>() || e.is::<LeaseError>())
 }
 
-/// What [queue::lost_key] holds.
-fn lost_mark(id: &str) -> Value {
-    json!({"request": id})
+/// What [queue::lost_key] holds. `told`: the refusal was stated, so it is owed no more, whatever
+/// document still says so.
+fn lost_mark(id: &str, told: bool) -> Value {
+    match told {
+        true => json!({"request": id, "told": true}),
+        false => json!({"request": id}),
+    }
 }
 
-/// Whether a document says that this ask was refused.
-async fn marked_lost(hub: &dyn Hub, repo: &str, id: &str) -> Result<bool> {
+/// Whether a document says that this ask was refused, and then whether that was told.
+async fn marked_lost(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<bool>> {
     let key = queue::lost_key(repo, id)?;
     let Some(doc) = hub.doc_get(&key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
-    match doc.value == lost_mark(id) {
-        true => Ok(true),
-        false => Err(anyhow::anyhow!("{key} does not name its ask").context(BESIDE)),
+    let mut marks = [false, true].into_iter();
+    match marks.find(|told| doc.value == lost_mark(id, *told)) {
+        Some(told) => Ok(Some(told)),
+        None => Err(anyhow::anyhow!("{key} does not name its ask").context(BESIDE)),
     }
 }
 
 /// [marked_lost]. A document that does not name this ask says nothing of it.
-async fn is_marked(hub: &dyn Hub, repo: &str, id: &str) -> Result<bool> {
+async fn mark_of(hub: &dyn Hub, repo: &str, id: &str) -> Result<Option<bool>> {
     match marked_lost(hub, repo, id).await {
-        Err(e) if e.is::<NotNow>() => Ok(false),
+        Err(e) if e.is::<NotNow>() => Ok(None),
         marked => marked,
     }
 }
 
-/// Keep for good that this ask was refused, so that it is not taken when it comes again.
-/// A document there that does not say so is written over.
-async fn mark_lost(hub: &dyn Hub, repo: &str, id: &str) -> Result<()> {
-    let (key, mark) = (queue::lost_key(repo, id)?, lost_mark(id));
+/// Keep for good that this ask was refused, so that it is not taken when it comes again, and
+/// whether that was told. A document there that does not say so is written over.
+async fn mark_lost(hub: &dyn Hub, repo: &str, id: &str, told: bool) -> Result<()> {
+    let (key, mark) = (queue::lost_key(repo, id)?, lost_mark(id, told));
     match hub.doc_get(&key).await? {
         None => write_once(hub, &key, mark).await?,
-        Some(doc) if doc.value == mark => {}
+        // What was told stays told.
+        Some(doc) if doc.value == mark || doc.value == lost_mark(id, true) => {}
         Some(doc) => {
             hub.doc_update(&key, mark, doc.revision).await?;
         }
@@ -573,33 +579,42 @@ async fn read_owed(hub: &dyn Hub, key: &str) -> Result<Option<std::result::Resul
     }
 }
 
-/// How many names one request can have ([queue::owed_key]).
-const SPARES: u32 = 100;
-
-/// Where the refusal of a request is owed.
+/// Where the refusal of a request is owed. Any of its names can be gone while a later one is
+/// there.
 struct Owed {
-    /// The first name whose document reads, or that has none.
-    key: String,
-    doc: Option<Doc>,
-    /// Why the first document before it cannot be read.
+    /// The documents that read.
+    docs: Vec<Doc>,
+    /// The first name that has no document.
+    free: Option<String>,
+    /// Why the first that does not read cannot be read.
     unread: Option<String>,
 }
 
 async fn find_owed(hub: &dyn Hub, repo: &str, id: &str) -> Result<Owed> {
-    let mut unread = None;
-    for spare in 0..SPARES {
-        let key = queue::owed_key(repo, id, spare)?;
-        let doc = match read_owed(hub, &key).await? {
+    let (under, first) = (queue::owed_under(repo)?, queue::owed_key(repo, id, 0)?);
+    let mut names = hub.doc_keys(&format!("{first}.")).await?;
+    names.retain(|name| queue::owed_id(&under, name) == Some(id));
+    names.insert(0, first);
+    let (mut docs, mut unread, mut taken) = (Vec::new(), None, BTreeSet::new());
+    for name in names {
+        match read_owed(hub, &name).await? {
+            None => continue,
+            Some(Ok(doc)) => docs.push(doc),
             Some(Err(why)) => {
                 unread.get_or_insert(why);
-                continue;
             }
-            Some(Ok(doc)) => Some(doc),
-            None => None,
-        };
-        return Ok(Owed { key, doc, unread });
+        }
+        taken.insert(name);
     }
-    Err(anyhow::anyhow!("no document can owe the refusal of {id}").context(BESIDE))
+    let mut free = None;
+    for spare in 0..queue::SPARES {
+        let name = queue::owed_key(repo, id, spare)?;
+        if !taken.contains(&name) {
+            free = Some(name);
+            break;
+        }
+    }
+    Ok(Owed { docs, free, unread })
 }
 
 /// This head landed, so what is owed of these requests, or of any other ask for it, has ended:
@@ -633,32 +648,38 @@ async fn end_doc(hub: &dyn Hub, doc: &Doc) -> Result<()> {
     }
 }
 
-/// This ask is lost: from now on it is refused, and that is to be stated ([state_lost]). It has
-/// a document of its own, so that no damage to the queue and no other ask touches it. `sure`:
-/// the ask is as it was accepted, so it also corrects what is there. Else it only mends what no
-/// longer names a head.
+/// This ask is lost: from now on it is refused, and that is to be stated ([state_lost]), unless
+/// it was. It has a document of its own, so that no damage to the queue and no other ask touches
+/// it. `sure`: the ask is as it was accepted, so it also corrects what is there. Else it only
+/// mends what no longer names a head.
 async fn owe(hub: &dyn Hub, repo: &str, ask: &LandAsk, sure: bool) -> Result<()> {
     let id = ask.request.as_str();
+    if mark_of(hub, repo, id).await? == Some(true) {
+        return Ok(());
+    }
     let target = json!({"pr": ask.pr, "head": ask.head, "issue": ask.issue});
-    let Owed { key, doc, .. } = find_owed(hub, repo, id).await?;
-    match doc {
-        None => write_once(hub, &key, target).await?,
-        Some(doc) if doc.value == target => {}
-        Some(doc) if !sure && LandAsk::named(repo, id, &doc.value).is_some() => {}
-        Some(doc) => {
-            hub.doc_update(&key, target, doc.revision).await?;
+    let Owed { docs, free, .. } = find_owed(hub, repo, id).await?;
+    if docs.is_empty() {
+        let none = || anyhow::anyhow!("no document can owe the refusal of {id}").context(BESIDE);
+        write_once(hub, &free.ok_or_else(none)?, target.clone()).await?;
+    }
+    for doc in docs {
+        let names = LandAsk::named(repo, id, &doc.value).is_some();
+        if doc.value != target && (sure || !names) {
+            hub.doc_update(&doc.name, target.clone(), doc.revision)
+                .await?;
         }
     }
-    // After it, so that a mark alone is of an ask that was told.
-    mark_lost(hub, repo, id).await
+    // After it, so that no mark is of an ask whose refusal nothing owes.
+    mark_lost(hub, repo, id, false).await
 }
 
 /// State the refusal that this document owes, and end it. The answer says why it cannot be
 /// stated. An error is of the hub.
 async fn state_lost(hub: &dyn Hub, repo: &str, id: &str, doc: Doc) -> Result<Option<String>> {
     // The lander can have stopped between the two.
-    mark_lost(hub, repo, id).await?;
-    if !told_refused(hub, id).await? {
+    mark_lost(hub, repo, id, false).await?;
+    if mark_of(hub, repo, id).await? != Some(true) && !told_refused(hub, id).await? {
         // The issue is left out where it is none.
         let Some(ask) = LandAsk::named(repo, id, &doc.value) else {
             return Ok(Some(format!(
@@ -679,6 +700,8 @@ async fn state_lost(hub: &dyn Hub, repo: &str, id: &str, doc: Doc) -> Result<Opt
             Err(e) => return Err(e),
         }
     }
+    // Before the document goes: another one of it can be left that nobody can read or end.
+    mark_lost(hub, repo, id, true).await?;
     end_doc(hub, &doc).await?;
     Ok(None)
 }
@@ -1048,11 +1071,11 @@ impl Journal {
     /// (hgl-ai#5258).
     async fn was_refused(&self, id: &str) -> Result<bool> {
         let hub = self.hub.as_ref();
-        if marked_lost(hub, &self.repo, id).await? {
+        if marked_lost(hub, &self.repo, id).await?.is_some() {
             return Ok(true);
         }
         match find_owed(hub, &self.repo, id).await? {
-            Owed { doc: Some(_), .. } => Ok(true),
+            Owed { docs, .. } if !docs.is_empty() => Ok(true),
             Owed {
                 unread: Some(why), ..
             } => Err(anyhow::Error::msg(why).context(BESIDE)),
@@ -1532,8 +1555,9 @@ impl Journal {
         let under = queue::owed_under(&repo)?;
         let keys = async { anyhow::Ok(hub.doc_keys(&under).await?) };
         let (mut left, mut unstated) = (false, Vec::new());
-        for key in self.while_held(keys).await? {
-            let Some(id) = queue::owed_id(&under, &key) else {
+        let keys = self.while_held(keys).await?;
+        for key in &keys {
+            let Some(id) = queue::owed_id(&under, key) else {
                 unstated.push(format!("{key} names no request"));
                 continue;
             };
@@ -1542,7 +1566,7 @@ impl Journal {
                 left = true;
                 continue;
             }
-            let mut doc = match self.while_held(read_owed(hub, &key)).await? {
+            let mut doc = match self.while_held(read_owed(hub, key)).await? {
                 None => continue,
                 Some(doc) => doc,
             };
@@ -1564,11 +1588,16 @@ impl Journal {
                 kept.queue.refuse(&ask)?;
                 self.save(kept).await?;
                 let owed = self.while_held(find_owed(hub, &repo, id)).await?;
-                if let Some(owed) = owed.doc.filter(|owed| owed.name != key) {
+                // What was there before has its own turn.
+                let new = owed
+                    .docs
+                    .into_iter()
+                    .filter(|doc| !keys.contains(&doc.name));
+                for owed in new {
                     let stated = state_lost(hub, &repo, id, owed);
                     unstated.extend(self.while_held(stated).await?);
                 }
-                match self.while_held(read_owed(hub, &key)).await? {
+                match self.while_held(read_owed(hub, key)).await? {
                     None => continue,
                     Some(now) => doc = now,
                 }

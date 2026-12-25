@@ -32,6 +32,10 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+Only `serve`, or no words at all, starts the adaptor, and it takes no `--json`.
+`--host-file FILE` and `--json` can stand before `forge`, `issues` or `help`. Any other flag
+there, also the front's `--config`, is a usage error.
+
 ## Ways out
 
 ```
@@ -496,7 +500,7 @@ While something could not be done, the health check `landed` names the pull requ
 the reason and the landing's ID, and it is tried again. Other events do not wait.
 `hgl-ai forge override skip` for that ID ends it, once a try has failed and the hub has
 settled the delivery: what is open stays open, and the issue is read again. `unskip`
-closes it then and there.
+closes it then and there, with the task's issue also where only the binding names it.
 
 ```toml
 [forge.landed]

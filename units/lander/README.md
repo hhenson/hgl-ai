@@ -96,8 +96,8 @@ it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
 aside to `doc.lander.dropped.<repo>.<override id>`. `doc.lander.lost.<repo>.<id>` says for good
-that a `queue-renew` refused the ask or found it refused, and `doc.lander.owed.<repo>.<id>`
-that this is still to be stated. Each write moves at most 32 of each, so the document of an
+that a `queue-renew` refused the ask or found it refused, with `told` once that was stated, and
+`doc.lander.owed.<repo>.<id>` that it is still to be stated. Each write moves at most 32 of each, so the document of an
 earlier lander gets smaller step by step (#3776).
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
@@ -444,8 +444,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   stays with the pull request, head and issue. Each round tries again, the health check says why,
   and no other ask waits. An entry of such an ask in the queue leaves it first, and mends a
   document that says otherwise what the ask was for. Where the document is not JSON, which the
-  hub cannot write over, `doc.lander.owed.<repo>.<id>.<n>` takes its place. A landing of the head
-  ends what is owed of it.
+  hub cannot write over, `doc.lander.owed.<repo>.<id>.<n>` takes its place, with `<n>` from 1 to
+  99. A landing of the head ends what is owed of it.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for

@@ -815,6 +815,31 @@ async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The lander writes no such names: each is reported, and ends no ask that is open.
+#[tokio::test]
+async fn an_owed_name_that_the_lander_never_writes_refuses_no_ask() -> anyhow::Result<()> {
+    for spare in ["0", "01", "100"] {
+        let (hub, _clock) = MemoryHub::scripted();
+        let h = std::sync::Arc::new(hub.connect("lander"));
+        let ttl = chrono::Duration::seconds(30);
+        let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+        journal.enqueue(&request(), intake()).await?;
+        let asks = journal.queue().asks().to_vec();
+        let ask = &asks[0];
+        let bad = format!("doc.lander.owed.hgl-ai.{}.{spare}", ask.request);
+        let target = json!({"pr":ask.pr,"head":ask.head,"issue":ask.issue});
+        h.doc_create(&bad, target).await?;
+        let why = journal.state_owed().await?;
+        assert!(why.is_some_and(|why| why.contains(&bad)), "{spare}");
+        assert_eq!(journal.queue().asks(), asks, "{spare}");
+        assert!(h.doc_get(&bad).await?.is_some(), "{spare}");
+        let events = hub.stored();
+        let mut events = events.iter().filter_map(|s| s.decode().ok());
+        assert!(!events.any(|m| m.env.kind == "evt.lander.refused"));
+    }
+    Ok(())
+}
+
 /// The refusals that are owed can take longer than a lease. One whose key names no request is
 /// reported, and the next is stated all the same.
 #[tokio::test]

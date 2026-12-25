@@ -306,6 +306,9 @@ pub(crate) fn owed_under(repo: &str) -> Result<String> {
     Ok(format!("doc.lander.owed.{}.", token(repo)?))
 }
 
+/// How many names one request can have ([owed_key]).
+pub(crate) const SPARES: u32 = 100;
+
 /// `spare`: counts from 1 the names that are used where those before cannot be read. An ID has
 /// no dot.
 pub(crate) fn owed_key(repo: &str, id: &str, spare: u32) -> Result<String> {
@@ -317,12 +320,16 @@ pub(crate) fn owed_key(repo: &str, id: &str, spare: u32) -> Result<String> {
     })
 }
 
-/// The request that an [owed_key] under `under` names.
+/// The request that a name under `under` is for, if [owed_key] makes that name.
 pub(crate) fn owed_id<'a>(under: &str, key: &'a str) -> Option<&'a str> {
     let name = key.strip_prefix(under)?;
     let id = match name.split_once('.') {
         Some((id, spare)) => {
-            spare.parse::<u32>().ok().filter(|n| *n > 0)?;
+            let n: u32 = spare.parse().ok()?;
+            // As it is written: no zero before it.
+            if !(1..SPARES).contains(&n) || n.to_string() != spare {
+                return None;
+            }
             id
         }
         None => name,
