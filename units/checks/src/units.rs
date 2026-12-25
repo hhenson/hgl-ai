@@ -1369,12 +1369,24 @@ fn eval_concat(
 fn include_path_arg(env: &ScanEnv<'_>, start: usize, end: usize) -> Option<(bool, String)> {
     let args = split_args(env.code, start, end);
     let &(first_start, first_end) = args.first()?;
-    let lit = single_literal(env.code, env.no_comments, env.literals, first_start, first_end);
+    let lit = single_literal(
+        env.code,
+        env.no_comments,
+        env.literals,
+        first_start,
+        first_end,
+    );
     if let Some(lit) = lit {
         return Some((false, lit.to_owned()));
     }
-    let (from_manifest, mut joined, truncated) =
-        eval_concat(env.code, env.no_comments, env.literals, first_start, first_end, 16)?;
+    let (from_manifest, mut joined, truncated) = eval_concat(
+        env.code,
+        env.no_comments,
+        env.literals,
+        first_start,
+        first_end,
+        16,
+    )?;
     if truncated {
         truncate_to_sep(&mut joined, env.windows);
     }
@@ -1604,8 +1616,7 @@ fn parse_anchored_root(
         let close = rust_source::matching_delimiter(env.code, open, b'(', b')')?;
         let args = split_args(env.code, open + 1, close);
         let &(a_start, a_end) = args.first()?;
-        if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, a_start, a_end)
-        {
+        if let Some(lit) = single_literal(env.code, env.no_comments, env.literals, a_start, a_end) {
             let parts = resolve_repo_path(rel_base, lit, env.windows)?;
             return Some((close + 1, parts, ends_with_sep(lit, env.windows)));
         }
@@ -1675,8 +1686,7 @@ fn walk_join_chain(
             let Some(&(a_start, a_end)) = args.first() else {
                 break;
             };
-            let Some(lit) =
-                single_literal(env.code, env.no_comments, env.literals, a_start, a_end)
+            let Some(lit) = single_literal(env.code, env.no_comments, env.literals, a_start, a_end)
             else {
                 break;
             };
@@ -1843,18 +1853,17 @@ fn collect_anchored_vars(env: &ScanEnv<'_>) -> Vec<AnchoredVar> {
         } else {
             (term_pos + 1, enclosing_block_end(env.code, stmt_start))
         };
-        let base = if let Some((after, parts, dir_ok)) =
-            parse_anchored_root(env, &env.unit_dir, rhs)
-        {
-            Some((after, parts, dir_ok))
-        } else if let Some(ic) = ident_re.captures(&env.code[rhs..term_pos])
-            && let Some(im) = ic.get(1)
-            && let Some((parts, dir_ok)) = lookup_anchored_var(&vars, im.as_str(), rhs)
-        {
-            Some((rhs + im.end(), parts.clone(), *dir_ok))
-        } else {
-            None
-        };
+        let base =
+            if let Some((after, parts, dir_ok)) = parse_anchored_root(env, &env.unit_dir, rhs) {
+                Some((after, parts, dir_ok))
+            } else if let Some(ic) = ident_re.captures(&env.code[rhs..term_pos])
+                && let Some(im) = ic.get(1)
+                && let Some((parts, dir_ok)) = lookup_anchored_var(&vars, im.as_str(), rhs)
+            {
+                Some((rhs + im.end(), parts.clone(), *dir_ok))
+            } else {
+                None
+            };
         let mut value = None;
         if let Some((after, parts, dir_ok)) = base {
             let (end_pos, resolved) = walk_join_chain(env, after, parts, dir_ok);
@@ -2206,7 +2215,13 @@ fn rust_unit_reads(
             let dir_ok = ends_with_sep(trimmed, windows);
             hits.path(m.start(), &env.unit_dir, trimmed, dir_ok, false);
         } else {
-            hits.path(m.start(), &file_dir, &raw, ends_with_sep(&raw, windows), false);
+            hits.path(
+                m.start(),
+                &file_dir,
+                &raw,
+                ends_with_sep(&raw, windows),
+                false,
+            );
         }
     }
 
@@ -2286,10 +2301,8 @@ fn rust_unit_reads(
     }
 
     // 3c. Qualified `fs::*` / `File::open` and imported unqualified `fs` calls (input arg 0).
-    let qual_fs_re = re!(
-        "(?:\\bFile::open|\\bfs::(?:read|read_to_string|read_dir\
-         |canonicalize|metadata|symlink_metadata|copy))\\s*\\("
-    );
+    let qual_fs_re = re!("(?:\\bFile::open|\\bfs::(?:read|read_to_string|read_dir\
+         |canonicalize|metadata|symlink_metadata|copy))\\s*\\(");
     for m in qual_fs_re.find_iter(&code) {
         if preceded_by_dot(&code, m.start()) {
             continue;
