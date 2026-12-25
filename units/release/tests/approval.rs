@@ -291,7 +291,7 @@ async fn the_approval_setting_defaults_to_none_validates_and_keeps_last_good() {
         ("[release.prepare\n".to_owned(), "cannot be read as TOML"),
     ] {
         // Use one `Live` across the good and bad reads, as the running service does.
-        let live = Live::new(Some(case.bench.file()));
+        let live: Live = Live::new(Some(case.bench.file()));
         assert_eq!(live.check(&case.bench.list).level, Level::Ok);
         fs::write(case.bench.file(), &bad).unwrap();
         let warn = live.check(&case.bench.list);
