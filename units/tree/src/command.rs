@@ -75,10 +75,6 @@ fn next_flag_value<'a>(
     }
 }
 
-fn valid_repo_filter(repo: &str) -> bool {
-    !repo.starts_with('-') && check_task_repo(repo).is_ok()
-}
-
 fn valid_written_seat(s: &str) -> bool {
     let Some((left, issue)) = s.rsplit_once('#') else {
         return false;
@@ -93,11 +89,19 @@ fn valid_written_seat(s: &str) -> bool {
     })
 }
 
+fn valid_seat_key(seat: &str) -> bool {
+    match hgl_ai_kit::Seat::from_key(seat) {
+        Ok(hgl_ai_kit::Seat::Worker { repo, .. } | hgl_ai_kit::Seat::Topic { repo, .. }) => {
+            check_task_repo(&repo).is_ok()
+        }
+        Ok(hgl_ai_kit::Seat::Control { .. }) => true,
+        Err(_) => false,
+    }
+}
+
 fn valid_seat_filter(seat: &str) -> bool {
     !seat.starts_with('-')
-        && (valid_name(seat, true)
-            || hgl_ai_kit::Seat::from_key(seat).is_ok()
-            || valid_written_seat(seat))
+        && (valid_name(seat, true) || valid_seat_key(seat) || valid_written_seat(seat))
 }
 
 impl<'a> ListAsk<'a> {
@@ -137,7 +141,7 @@ impl<'a> ListAsk<'a> {
                         return Err(list_usage("duplicate --repo"));
                     }
                     let value = next_flag_value(flag, inline, &mut iter)?;
-                    if !valid_repo_filter(value) {
+                    if check_task_repo(value).is_err() {
                         return Err(list_usage(format!("invalid --repo {value:?}")));
                     }
                     ask.filter.repo = Some(value);
@@ -189,6 +193,16 @@ impl Command for Tree {
         id.split('.').skip(1).take(2).map(str::to_owned).collect()
     }
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+        self.run_with_clock(ctx, chrono::Utc::now)
+    }
+}
+
+impl Tree {
+    fn run_with_clock(
+        &self,
+        ctx: &Ctx,
+        clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Done> {
         let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
         let usage = || {
             Usage(
@@ -237,7 +251,9 @@ impl Command for Tree {
                 let ask = list_ask.expect("list arguments parsed");
                 let after = settings::parse_duration(config.stale_after.as_deref().unwrap_or("3d"))
                     .ok_or_else(|| anyhow::anyhow!("invalid stale_after"))?;
-                trees.rows(ask.stale.then_some(after), ask.filter)
+                let stale = ask.stale.then_some(after);
+                let filter = ask.filter;
+                trees.rows_with_clock(clock, stale, filter, tree_sizes)
             }
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
@@ -391,10 +407,6 @@ impl Trees {
         Ok(json!({"key":key,"branch":branch}))
     }
 
-    fn rows(&self, stale: Option<std::time::Duration>, filter: ListFilter<'_>) -> Result<Value> {
-        self.rows_filtered(stale, filter, tree_sizes)
-    }
-
     /// Rows and users are read under each place's lock. The trees are measured
     /// after its release, so no command waits for a walk (#3892).
     #[cfg(test)]
@@ -403,25 +415,18 @@ impl Trees {
         stale: Option<std::time::Duration>,
         measure: impl FnMut(&Path) -> (u64, Option<u64>),
     ) -> Result<Value> {
-        self.rows_filtered(stale, ListFilter::default(), measure)
+        let now = chrono::Utc::now;
+        let filter = ListFilter::default();
+        self.rows_with_clock(now, stale, filter, measure)
     }
 
     /// Rows and users are read under each place's lock. Filtered-out rows are
-    /// dropped before measurement, and remaining trees are measured after the
-    /// lock's release, so no command waits for a walk (#3892).
-    pub(crate) fn rows_filtered(
+    /// dropped before measurement, `clock` is sampled once after row collection,
+    /// and remaining trees are measured after the lock's release, so no command
+    /// waits for a walk (#3892).
+    pub(crate) fn rows_with_clock(
         &self,
-        stale: Option<std::time::Duration>,
-        filter: ListFilter<'_>,
-        measure: impl FnMut(&Path) -> (u64, Option<u64>),
-    ) -> Result<Value> {
-        let now = chrono::Utc::now();
-        self.rows_filtered_at(now, stale, filter, measure)
-    }
-
-    pub(crate) fn rows_filtered_at(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
+        clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
         stale: Option<std::time::Duration>,
         filter: ListFilter<'_>,
         mut measure: impl FnMut(&Path) -> (u64, Option<u64>),
@@ -535,6 +540,7 @@ impl Trees {
                 found.push((tree.dir, row));
             }
         }
+        let now = clock();
         let mut rows = Vec::new();
         for (dir, mut row) in found {
             let age = row["created_at"]
@@ -714,7 +720,7 @@ mod tests {
         drop(lock_file);
     }
 
-    fn run_list(host: &Path, args: &[&str]) -> Value {
+    fn run_list(host: &Path, now: chrono::DateTime<chrono::Utc>, args: &[&str]) -> Value {
         let mut full = vec!["tree".to_owned(), "list".to_owned()];
         full.extend(args.iter().map(|a| (*a).to_owned()));
         let ctx = Ctx {
@@ -723,7 +729,7 @@ mod tests {
             args: full,
             ..Ctx::default()
         };
-        Tree.run(&ctx).unwrap().value
+        Tree.run_with_clock(&ctx, || now).unwrap().value
     }
 
     fn row_keys(rows: &Value) -> Vec<&str> {
@@ -818,17 +824,22 @@ mod tests {
             "seat_1",
             "controller",
             "impl-demo#12",
+            "impl--demo#12",
             "review-final-demo#12",
             "triage-my.repo#5",
             "worker.impl.demo.12",
+            "worker.impl.-demo.12",
             "topic.triage.demo.5",
             "control.controller",
         ] {
             let parsed = ListAsk::read(&["--seat", seat]).unwrap();
             assert_eq!(parsed.filter.seat, Some(seat), "{seat}");
         }
-        let repo = ListAsk::read(&["--repo=my_repo.v2"]).unwrap().filter.repo;
-        assert_eq!(repo, Some("my_repo.v2"));
+        for repo in ["my_repo.v2", "-demo"] {
+            let flag = format!("--repo={repo}");
+            let parsed = ListAsk::read(&[flag.as_str()]).unwrap();
+            assert_eq!(parsed.filter.repo, Some(repo), "{repo}");
+        }
 
         let invalid: &[&[&str]] = &[
             &["--unknown"],
@@ -844,8 +855,10 @@ mod tests {
             &["--repo", ""],
             &["--repo", "--stale"],
             &["--repo", "-x"],
-            &["--repo=-x"],
+            &["--repo", "-demo"],
             &["--repo", ".bad"],
+            &["--repo=.bad"],
+            &["--repo=demo."],
             &["--repo", "a/b"],
             &["--repo", "a", "--repo", "b"],
             &["--repo=a", "--repo", "b"],
@@ -858,6 +871,9 @@ mod tests {
             &["--seat", "BAD SEAT"],
             &["--seat", "impl-demo#0"],
             &["--seat", "worker.bad"],
+            &["--seat", "worker.impl.demo_2e.1"],
+            &["--seat", "worker.impl.a_2e_2eb.1"],
+            &["--seat", "topic.triage.demo_2e.1"],
             &["--seat", "w1", "--seat", "w2"],
             &["--kind"],
             &["--kind="],
@@ -1002,7 +1018,7 @@ mod tests {
         let query = |stale: Option<std::time::Duration>, filter: ListFilter<'_>| {
             let mut measured = Vec::new();
             let rows = trees
-                .rows_filtered_at(now, stale, filter, |dir| {
+                .rows_with_clock(|| now, stale, filter, |dir| {
                     measured.push(dir.to_path_buf());
                     (100, None)
                 })
@@ -1183,34 +1199,81 @@ mod tests {
     }
 
     #[test]
+    fn list_samples_clock_after_collection_and_place_lock_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let remote = Remote {
+            clone_url: format!("{}/{{repo}}.git", root.display()),
+            branch_prefix: String::new(),
+        };
+        let trees = Trees::with(
+            Layout::new(work.clone()).unwrap(),
+            "host-a",
+            &remote,
+            Git::default(),
+        );
+        let stamp = "20261225T120000Z";
+        let now = parse_stamp(stamp).unwrap();
+        let dir = work.join(".tasks/alpha#1/alpha#1");
+        write_v3_tree(&dir, "alpha", 1, false, stamp, None);
+
+        let place_root = dir.parent().unwrap().to_path_buf();
+        let clock_calls = std::cell::Cell::new(0usize);
+        let rows = trees
+            .rows_with_clock(
+                || {
+                    clock_calls.set(clock_calls.get() + 1);
+                    let free = lock::FileLock::try_turn(&work, &place_root).unwrap();
+                    assert!(free.is_some(), "place lock held");
+                    now
+                },
+                None,
+                ListFilter::default(),
+                |_| {
+                    assert_eq!(clock_calls.get(), 1);
+                    (10, None)
+                },
+            )
+            .unwrap();
+        assert_eq!(clock_calls.get(), 1);
+        assert_eq!(rows[0]["age_secs"], 0);
+    }
+
+    #[test]
     fn list_cli_executes_filters_and_stale_end_to_end() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let host = host_file(&root);
         let work = root.join("work");
 
-        let old = "20200101T000000Z";
-        let fresh = "20990101T000000Z";
+        let now = parse_stamp("20261225T120000Z").unwrap();
+        let old = "20261220T000000Z";
+        let fresh = "20261225T110000Z";
         let alpha_task = work.join(".tasks/alpha#1/alpha#1");
         let alpha_review = work.join(".tasks/alpha#2/alpha#2");
         write_v3_tree(&alpha_task, "alpha", 1, false, old, None);
         write_v3_tree(&alpha_review, "alpha", 2, true, fresh, None);
         std::fs::create_dir_all(work.join(".main/beta/src")).unwrap();
+        std::fs::create_dir_all(work.join(".main/-demo/src")).unwrap();
         write_legacy_tree(&work, "w1", "alpha", 10, false, old);
         write_legacy_tree(&work, "w1", "alpha", 11, false, fresh);
 
-        let all = run_list(&host, &[]);
-        assert_eq!(all.as_array().unwrap().len(), 5);
+        let all = run_list(&host, now, &[]);
+        assert_eq!(all.as_array().unwrap().len(), 6);
 
         let args = ["--local", "--repo", "alpha", "--kind", "review"];
-        let alpha_reviews = run_list(&host, &args);
+        let alpha_reviews = run_list(&host, now, &args);
         assert_eq!(row_keys(&alpha_reviews), ["host-a=alpha=2"]);
 
-        let beta_main = run_list(&host, &["--repo=beta", "--kind=main"]);
+        let beta_main = run_list(&host, now, &["--repo=beta", "--kind=main"]);
         assert_eq!(row_keys(&beta_main), ["host-a=beta"]);
 
+        let dash_main = run_list(&host, now, &["--repo=-demo", "--kind=main"]);
+        assert_eq!(row_keys(&dash_main), ["host-a=-demo"]);
+
         let args = ["--stale", "--repo", "alpha", "--seat", "w1"];
-        let stale_w1 = run_list(&host, &args);
+        let stale_w1 = run_list(&host, now, &args);
         assert_eq!(row_keys(&stale_w1), ["host-a.w1.alpha-10"]);
         assert_eq!(stale_w1[0]["stale"], "old");
     }
