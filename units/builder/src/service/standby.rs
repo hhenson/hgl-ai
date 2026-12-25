@@ -25,15 +25,9 @@ pub(crate) fn hub(hub: Arc<dyn Hub>, waits: Live) -> (Arc<dyn Hub>, watch::Sende
     (Arc::new(Standby { hub, live, waits }), open)
 }
 
-/// Wait for the lock on `path`. The wait has a thread of its own, which does not hold up
-/// the end of the program, as a blocking task of the runtime would. If nobody waits any
-/// longer, the thread lets the lock go.
+/// Wait for the lock on `path`. If nobody waits any longer, it is let go.
 pub(crate) async fn lock(path: PathBuf) -> std::io::Result<FileLock> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("lock".into())
-        .spawn(move || drop(tx.send(FileLock::lock(&path))))?;
-    rx.await.map_err(std::io::Error::other)?
+    crate::lock::apart(move || FileLock::lock(&path)).await?
 }
 
 /// The unit of a service that can start before its builder, which needs the lane.

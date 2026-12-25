@@ -14,21 +14,24 @@ on both platforms. `usage` checks `models` before the structured `/usage` call.
 Only the CLI's own request to sign in makes that `not-signed-in`: any other failure has
 no code, and ends a run as `spawn-failed` (#3031).
 
-Optional settings are `program` (default `agy` on PATH), `host` (hostname),
+Optional settings are `program` (default `agy` on PATH; must be a bare command
+name or an absolute path, #2816), `host` (hostname),
 `max_line` (16 MiB), `usage_timeout` (2m), `cleanup_timeout` (5s, for the CLI’s
 killed process group to go), `drain_timeout` (2s, for output still open after the
 CLI’s exit), `keep_transcripts` (14d, see below), `home` (the user’s absolute home, default `$HOME`) and `logins` (the
 binding root, the home’s `.config/hgl-ai/seat-agy/logins`). The native login
 stays under the home’s `.gemini/antigravity-cli`. `~/`, Cargo’s path and the
 default `RUSTUP_HOME` follow the home (an inherited absolute `CARGO_HOME` or
-`RUSTUP_HOME` wins). `login`, `usage` and the version check run with it as
-`HOME`; a turn and its `models` preflight use the binding’s directory, and the
-turn’s version probe an empty one. Set `home` where a confined launch replaces
-`HOME` with a scratch directory, as macOS Seatbelt does (#2793), so `where` and a
-confined command agree on the login. Cap already restores the service `HOME` for
-`run` only. Write `home` as cap’s service `HOME` is spelled: the adaptor refuses
-`.`, `..` and repeated or trailing `/`, and cap compares login link targets byte
-for byte, so a symlinked alias grants no token read. The adaptor checks
+`RUSTUP_HOME` wins). `login`, `usage` and `where`’s version check run with it as
+`HOME`; a turn and its `models` preflight use the binding’s directory; `describe`
+and a turn’s version probe run with a disposable empty `HOME` (#2847). Set `home`
+where a confined launch replaces `HOME` with a scratch directory, as macOS
+Seatbelt does (#2793), so `where` and a confined command agree on the login. Cap
+already restores the service `HOME` for `run` only. Write `home` as cap’s service
+`HOME` is spelled: the adaptor refuses `/`, `.`, `..`, repeated or trailing `/`,
+and symlinked path components (#2846), because cap compares login link targets
+byte for byte and opens them without following symlinks, so a symlinked alias
+grants no token read. The adaptor checks
 ownership, file type and write permissions. It then takes the token file that the
 CLI itself reads. Before 1.6 that is `antigravity-oauth-token`. From 1.6 on it is
 `antigravity-oauth-token-unified` while `antigravity-oauth-token-unified-session` is
@@ -45,10 +48,18 @@ group (#2804). `health` shows the times in force. A bad `cleanup_timeout` or
 updates that file reads the host file again under a lock, so an older value never
 replaces a newer one. `where` copies it into the binding for a confined run.
 
-`where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
-letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
-storage separates both homes and forgotten-session records. Only that directory
-becomes HOME for a turn, including its `models` preflight. It links the
+`where` prepares and returns `<logins>/<account>/sessions/<binding>` (use
+`where`’s answer rather than assembling the path). `<binding>` is the kit’s
+lowercase binding key (`<kind>.<role-or-name>.<repo>.<issue>.<number>`, or
+`control.<name>.<number>`); when the repository name contains uppercase letters,
+the key is lowercased with a `~<mask>` hex suffix encoding the uppercase
+positions so case-insensitive storage keeps session directories, locks
+(`sessions/.locks/<binding>`) and forgotten marks
+(`sessions/.forgotten/<binding>`) separate (#2765, #2769). Prior mixed-case
+session directories and forgotten marks written under the earlier
+`case-<sha256>` layout are not migrated automatically and are not read by the
+new key. Only that directory becomes HOME for a turn, including its `models`
+preflight. It links the
 selected native token, and with the unified one its session file. A confined turn
 reads them through cap, which grants the regular files that these links name
 (#2730). A denied read stops

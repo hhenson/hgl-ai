@@ -615,6 +615,9 @@ async fn execute(
     if j.has_lines() {
         return crate::lines::turn(env, j, out, control).await;
     }
+    if j.debugs() {
+        return crate::debug::turn(env, j, out, control).await;
+    }
     if j.test_writer() {
         return test_writer::turn(env, j, out, control).await;
     }

@@ -1,6 +1,6 @@
 # Lander
 
-The landing service of #2410. `hgl-ai-lander` runs it, `pending [REPO]` lists
+The landing service of #2410. `hgl-ai-lander` runs it, `pending` lists
 the open asks and `override` sends an operator's request. A forge without the
 receiver of #2962 gets no gate and no push. What can stall, and the way past it, is
 [below](#ways-out). See the limits too before live use.
@@ -949,6 +949,10 @@ A status line has at most 512 characters, whatever these allow.
 
 `pending`, `override` and `serve` also take the leading `land` that the front
 passes on. `land` alone is refused and never starts the service.
+`pending [REPO] [--repo REPO] [--overdue] [--limit N]` lists open asks oldest
+first: `REPO` or `--repo REPO` (not both) limits to one repository, `--overdue`
+keeps only overdue asks, and `--limit N` (a positive integer) keeps at most the
+oldest `N` matching asks.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
 from `pending`. `override set-aside`

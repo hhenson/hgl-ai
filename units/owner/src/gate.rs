@@ -669,7 +669,7 @@ async fn weigh(
         deputy: came.deputy,
         asked: asked || came.button,
         at_once: false,
-        page: console.map(|url| format!("{url}/t/{}", t.id)),
+        page: console.map(|url| format!("{url}/#thread/{}", t.id)),
         forge: None,
         tap: None,
         spent: Vec::new(),

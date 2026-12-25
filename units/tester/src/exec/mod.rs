@@ -312,6 +312,10 @@ pub trait Executor: Send + Sync {
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
     }
+    /// Why a failure of a step with the output `log` is the host's: its scratch had no room.
+    fn no_room(&self, _log: &[u8]) -> Option<String> {
+        None
+    }
     /// Give an attempt of `step` its workspace: the checkout with the changes of
     /// the steps it is declared to build on, and of no other step or attempt.
     fn attempt(

@@ -1585,7 +1585,15 @@ impl CapChild {
                         Phase::Term(since) => self.spec.kill_after.saturating_sub(since.elapsed()),
                         Phase::Kill(_) => Duration::ZERO,
                     };
-                    let drained = drain_session(me, remaining, self.subreaper, scope_cg.as_deref());
+                    #[cfg(target_os = "macos")]
+                    let refused = !procs::readable();
+                    #[cfg(not(target_os = "macos"))]
+                    let refused = false;
+                    let drained = if refused {
+                        drain_group(&mut self.child, remaining)
+                    } else {
+                        drain_session(me, remaining, self.subreaper, scope_cg.as_deref())
+                    };
                     if matches!(drained, Ok(true)) {
                         phase = Phase::Kill(Instant::now());
                     }
@@ -2091,6 +2099,39 @@ fn drain_session(
         members,
         |p: &procs::Process, sig| {
             let _ = p.signal(sig);
+        },
+        grace,
+        &draining::Polling::start(),
+    )
+}
+
+/// [`drain_session`] where the enclosing sandbox refuses process information: a cap in a
+/// single-user run on macOS (hgl-ai#5423). `leader` has exited and leads its group. It is
+/// reaped first (its status stays in `leader`): systems differ on what a signal to a
+/// group of zombies returns. While the group has a member the kernel gives its id to no
+/// other process, and only ESRCH shows that it has none: any other error is a failed
+/// look. A process that left the group is not seen here: the outer cap finds it by its
+/// profile and drains it.
+fn drain_group(leader: &mut std::process::Child, grace: Duration) -> io::Result<bool> {
+    let group = libc::pid_t::try_from(leader.id())
+        .map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+    leader.wait()?;
+    let signal = |sig| {
+        // SAFETY: killpg has no memory-safety preconditions.
+        if unsafe { libc::killpg(group, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    draining::term_then_kill(
+        || match signal(0) {
+            Ok(()) => Ok(vec![()]),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        },
+        |_, sig| {
+            let _ = signal(sig);
         },
         grace,
         &draining::Polling::start(),
@@ -2988,6 +3029,39 @@ mod tests {
                 assert_eq!(out.stderr, b"child\n");
                 let text = std::fs::read_to_string(report.path()).unwrap();
                 assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
+            }
+        }
+
+        /// Also inside a confined macOS step: this needs no profile of its own.
+        #[test]
+        fn a_group_is_drained_without_a_process_list() {
+            use std::io::Read;
+            use std::os::unix::process::CommandExt;
+            let guard = Duration::from_secs(60);
+            for (script, grace, killed) in [
+                ("exit 7", guard, false),
+                ("exec 3<&0; /bin/cat <&3 & exit 7", guard, false),
+                (
+                    "trap '' TERM; exec 3<&0; /bin/cat <&3 & exit 7",
+                    Duration::ZERO,
+                    true,
+                ),
+            ] {
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                // Only a signal ends the worker: its input stays open.
+                let input = child.stdin.take();
+                let mut output = child.stdout.take().unwrap();
+                assert_eq!(drain_group(&mut child, grace).unwrap(), killed, "{script}");
+                // The worker held it open.
+                assert_eq!(output.read_to_end(&mut Vec::new()).unwrap(), 0);
+                assert_eq!(child.wait().unwrap().code(), Some(7), "{script}");
+                drop(input);
             }
         }
 

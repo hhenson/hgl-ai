@@ -18,7 +18,7 @@ and launch boundaries are on #2406.
 | v2 source | Builder |
 | --- | --- |
 | build service, publication, admit and jobs | service, service/owner, lane, admit and the integration proof |
-| build driver, selection, exec, parse, summary, log, store, live and lock | same modules, including the scripted driver, executor and parser tests |
+| build driver, selection, exec, parse, summary, log, store and lock | same modules, including the scripted driver, executor and parser tests; live is rewritten (#4955) |
 | build-client recipe, request, summary and selection | recipe, request, client (including preflight) and placement |
 | cap remote helper, LAN resolver and process records | cap, lan, procs and exec |
 | build and builder commands, build speed | cli |
@@ -90,6 +90,19 @@ start that fails keeps the lock until the builds that it began have ended.
 The service manager must signal the builder alone and give it that time: with systemd
 `KillMode=mixed` and a long `TimeoutStopSec`. Else systemd also signals each cap, which
 ends its step, and kills what is left after 90 seconds.
+
+A builder holds a file in `live` of its `root` for itself, and one for each build that it
+runs: from before the record says `running` until the result is published and the checkout
+is free. A builder that starts and finds such a file held by another process leaves that
+build alone. It does not end, start or free it, and counts its place and its checkout as
+taken. Once the file is free it does for that build what a start does. If the other process
+is gone without letting the file go, it first ends the commands that were left. On Linux
+both have the same roots, so no build starts until those commands are ended. If one is not
+proven gone and may write there, the builder also waits for its running builds and then takes
+new roots. A builder that loses its hold on the owner document starts no build any more while
+others finish theirs. For now
+`builder.lock` keeps two builders from running builds at once, so this waits for the second
+part of #4955.
 
 From the signal until its last build ends the host starts no other build. So **the
 builder must not roll by itself** until the new one can build meanwhile (#4955).
@@ -210,6 +223,10 @@ purpose on this host, passed or failed. A step that was stopped does not count.
 - The limit that ends a step stays `memcap_gb` (32 GiB without it), on macOS at most the
   pool. A step that uses more than it reserved goes on, and its new peak counts from the
   next run.
+
+On macOS the pool counts each step's record. One of a builder that is gone, which holds no
+file in `ledger` any more, pauses the pool until its command is ended. One of a living
+builder whose ledger does not cover it closes the pool until a restart.
 
 An SDK installation reserves 32 GiB. Once its installer runs it is charged as a running
 step is: what it holds, and a share of the growth still expected.
@@ -762,7 +779,7 @@ and limits.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
+`list [UNIT]`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 `override fresh ID` builds again and replaces the result of `ID`. Other requests
@@ -771,6 +788,11 @@ it has asked for nothing since, is answered with the new result too (#3847). The
 override's record (`evt.builder.override`) names those builds in `after.answers`,
 and in `after.again` the old ones that this builder could not answer: run `build
 again` for each.
+`list` takes `--repo REPO`, `--status STATUS`, `--platform PLATFORM` and `--limit N`
+(#5379). A build is shown if it fits UNIT and each filter given, also a landed artifact
+that no builder has taken yet, whose status is `queued`. `--limit N` gives the N newest
+of these by the time in the ID, newest first; without it the order is not fixed. A bad
+value, a repeated flag or an unknown option is a usage error.
 `build --help` lists the commands and reads no setting. In a turn, where
 `HGL_AI_RELAY` is set, the commands that ask or read go to the turn's relay and
 read no host file. An override that names a host is refused there. `serve`,

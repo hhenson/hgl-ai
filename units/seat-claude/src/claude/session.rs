@@ -34,6 +34,8 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
+/// The most of a session tag read or written.
+pub const MAX_TAG: u64 = 256 * 1024;
 /// The most of a bundle read: a session file is text.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 /// The project directory an import puts a session in, until a run moves it to its cwd's.
@@ -102,15 +104,80 @@ pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Open and read a regular file without following symlinks or blocking on a FIFO,
+/// bounded to at most `limit` bytes.
+pub(crate) fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("expected a regular file"));
+    }
+    if meta.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("over {limit} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("over {limit} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn save(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let tmp = path.with_file_name(format!(".hgl-tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn encode_tag(tag: &Tag) -> std::io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(tag)?;
+    if bytes.len() as u64 > MAX_TAG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "session tag is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub fn read_tag(dir: &Path) -> Option<Tag> {
-    let bytes = std::fs::read(dir.join(TAG)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = read_regular(&dir.join(TAG), MAX_TAG).ok()?;
+    let tag: Tag = serde_json::from_slice(&bytes).ok()?;
+    (id_ok(&tag.id) && !tag.name.contains(['\r', '\n'])).then_some(tag)
 }
 
 pub fn write_tag(dir: &Path, tag: &Tag) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{TAG}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(tag)?)?;
-    std::fs::rename(tmp, dir.join(TAG))
+    let bytes = encode_tag(tag)?;
+    save(&dir.join(TAG), &bytes)
 }
 
 /// The binding's current session, where `session` is its name or id. It comes before the
@@ -218,16 +285,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
 }
 
 fn read_bounded(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut buf = Vec::new();
-    f.take(MAX_BUNDLE + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if buf.len() as u64 > MAX_BUNDLE {
-        return Err(format!("{} is over {MAX_BUNDLE} bytes", p.display()));
-    }
-    Ok(buf)
+    read_regular(p, MAX_BUNDLE).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// The CLI's version that a session file names (`version` of its entries).
@@ -323,6 +381,7 @@ pub fn import(
             (tag, text)
         }
     };
+    let encoded_tag = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
     // One copy of a session in a binding: an older one, in any project, is replaced.
     for old in copies(&dir, &tag.id) {
@@ -330,9 +389,9 @@ pub fn import(
     }
     let project = dir.join("projects").join(IMPORTED);
     private_dir(&project).map_err(|e| Refusal::io("the session's project", e))?;
-    std::fs::write(project.join(format!("{}.jsonl", tag.id)), text)
+    save(&project.join(format!("{}.jsonl", tag.id)), text.as_bytes())
         .map_err(|e| Refusal::io("writing the session", e))?;
-    write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
+    save(&dir.join(TAG), &encoded_tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
     let mark = forgotten_mark(login, b);
     if let Ok(text) = std::fs::read_to_string(&mark) {
@@ -341,7 +400,7 @@ pub fn import(
             .filter(|l| *l != tag.name && *l != tag.id)
             .map(|l| format!("{l}\n"))
             .collect();
-        std::fs::write(&mark, kept).map_err(|e| Refusal::io("the forgotten mark", e))?;
+        save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
     }
     Ok(tag)
 }
@@ -814,5 +873,116 @@ mod tests {
         let e = import(login, &one, bundle, Level::Replay, "m-a", "1", "m-b").unwrap_err();
         assert_eq!(e.code, Some("bad-bundle"));
         assert!(!binding_dir(login, &one).exists());
+    }
+
+    #[test]
+    fn write_tag_and_read_tag_are_atomic_private_and_bounded() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        // A pre-existing symlink at the old fixed `.tmp` name is ignored.
+        symlink(&outside, dir.join(format!("{TAG}.tmp"))).unwrap();
+
+        let tag = Tag {
+            name: session_name("claude-opus-5-5", "impl-demo#12"),
+            id: "id-1".into(),
+            model: "claude-opus-5-5".into(),
+            runtime_version: Some("2.1.0".into()),
+        };
+        write_tag(dir, &tag).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        let meta = std::fs::symlink_metadata(dir.join(TAG)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(read_tag(dir), Some(tag.clone()));
+
+        // Oversized writes fail and leave the existing tag intact.
+        let huge = Tag {
+            runtime_version: Some("v".repeat(MAX_TAG as usize)),
+            ..tag.clone()
+        };
+        assert!(write_tag(dir, &huge).is_err());
+        assert_eq!(read_tag(dir), Some(tag.clone()));
+
+        // `read_tag` refuses oversized files, symlinks, FIFOs, and malformed tags.
+        let valid_json = serde_json::to_vec(&tag).unwrap();
+        let target = dir.join("target.json");
+        std::fs::write(&target, &valid_json).unwrap();
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        symlink(&target, dir.join(TAG)).unwrap();
+        assert_eq!(read_tag(dir), None);
+
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        let fifo = dir.join(TAG);
+        let raw = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `raw` is a live NUL-terminated path in the test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_tag(dir), None);
+
+        std::fs::remove_file(dir.join(TAG)).unwrap();
+        let f = std::fs::File::create(dir.join(TAG)).unwrap();
+        f.set_len(MAX_TAG + 1).unwrap();
+        assert_eq!(read_tag(dir), None);
+
+        for bad in [
+            Tag {
+                id: "../escape".into(),
+                ..tag.clone()
+            },
+            Tag {
+                name: "m-[impl]\nextra".into(),
+                ..tag
+            },
+        ] {
+            std::fs::write(dir.join(TAG), serde_json::to_vec(&bad).unwrap()).unwrap();
+            assert_eq!(read_tag(dir), None);
+        }
+    }
+
+    #[test]
+    fn an_oversized_import_tag_preserves_the_prior_binding() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let dir = prepare(login, &one).unwrap();
+        session(&dir, "/w/src", "id-1", "claude-opus-5-5");
+        let original_tag = read_tag(&dir).unwrap();
+        let original_bytes = std::fs::read(find(&dir, "id-1").unwrap()).unwrap();
+
+        let huge_version = "v".repeat(MAX_TAG as usize);
+        for level in [Level::Full, Level::Replay] {
+            let err = import(
+                login,
+                &one,
+                &original_bytes,
+                level,
+                "claude-opus-5-5",
+                &huge_version,
+                "claude-opus-5-5",
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Some("not-accepted"));
+            assert_eq!(read_tag(&dir), Some(original_tag.clone()));
+            let kept = find(&dir, "id-1").unwrap();
+            assert_eq!(std::fs::read(kept).unwrap(), original_bytes);
+        }
+
+        // A fresh binding is not even created when the tag is oversized.
+        let two = binding(2);
+        let err = import(
+            login,
+            &two,
+            &original_bytes,
+            Level::Full,
+            "claude-opus-5-5",
+            &huge_version,
+            "claude-opus-5-5",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Some("not-accepted"));
+        assert!(!binding_dir(login, &two).exists());
     }
 }

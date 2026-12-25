@@ -1,277 +1,302 @@
-//! The runs a lane's builder processes execute now, on this host's disk (hgl-ai#1122).
+//! Which process of this host runs which build (hgl-ai#4955, before that hgl-ai#1122).
 //!
-//! During a handover an outgoing builder finishes its runs while the incoming one takes
-//! new jobs; both use the same job, log and cache roots. `<logs>.live/<run id>` is held
-//! with `flock` by the process executing that run and names its process and the job
-//! directories it uses. A process knows its own runs; every other held file is another
-//! process's, and a file nobody holds is left by a process that is gone. The lock goes with
-//! the process, so a crash leaves nothing that looks live.
+//! A builder that has stopped finishes its builds while the next one runs new ones, and both
+//! use the same root. In `<root>/live` each process holds a file of its own for its life, and
+//! one for each build that it runs, named by the build's ID and with the name of the
+//! process's file in it. All are held with `flock`, which goes with the process, so a crash
+//! leaves nothing that looks live. Whoever lets a build go empties its file first: one that
+//! still names its process was left by a process that is gone. The files of such a process
+//! and of its builds stay until its commands are ended ([`Live::forget`], [`Left`]), also
+//! over a crash meanwhile.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use crate::lock::FileLock;
+use crate::lock::{self, FileLock};
 
-/// Serializes adding a job directory with the startup cleanup of job directories.
-const GATE: &str = ".gate";
-/// Marks a run file of a process that releases the run before it acknowledges the job
-/// (hgl-ai#1530), followed by the stream sequence of the job's delivery: while the file is
-/// held, that delivery is still handed out on the hub, unless the stream no longer keeps
-/// it (r23, Forge 7789). An older builder acknowledges first; its files lack the line and
-/// prove nothing, as does the line without a sequence. Older readers take the line for a
-/// job directory name, which no cleanup finds.
-pub const RELEASED_FIRST: &str = "# released before ack";
+/// How the name of a process's file begins; its pid and a number follow.
+const PROCESS: &str = "process.";
+/// More than any name of a process's file.
+const NAME_BYTES: u64 = 256;
 
+fn dir(root: &Path) -> PathBuf {
+    root.join("live")
+}
+
+/// The pid in the name of a process's file.
+pub(crate) fn pid(process: &str) -> Option<u32> {
+    let (pid, number) = process.strip_prefix(PROCESS)?.split_once('.')?;
+    // The name can come from a file, and becomes a path.
+    number.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+/// The files that this process holds.
 pub struct Live {
     dir: PathBuf,
-    /// This process's runs and the job directories each uses.
-    own: Mutex<BTreeMap<String, Vec<String>>>,
+    own: Mutex<Own>,
 }
 
-/// One run of this process, registered until dropped.
-pub struct Run {
-    live: Arc<Live>,
-    id: String,
+#[derive(Default)]
+struct Own {
+    /// The process's own file, from its first use on.
+    process: Option<(String, FileLock)>,
+    builds: BTreeMap<String, FileLock>,
+}
+
+/// What other processes hold.
+#[derive(Default)]
+pub(crate) struct Others {
+    pub(crate) processes: Vec<String>,
+    /// The processes that are gone and whose commands nobody has ended yet.
+    pub(crate) gone: Vec<String>,
+    pub(crate) builds: Vec<Held>,
+}
+
+/// A build that another process runs.
+pub(crate) struct Held {
+    pub(crate) build: String,
+    path: PathBuf,
+    // Open from the first look on: a file that another reader removes later still says
+    // how its process let it go.
+    file: File,
+}
+
+/// The file of a build whose process is gone, or is going, and did not let it go itself.
+/// Dropped, it stays for the next look.
+pub(crate) struct Left {
+    /// The name of that process.
+    pub(crate) process: String,
+    path: PathBuf,
     lock: FileLock,
-    dirs: Vec<String>,
-    /// The stream sequence of the job's delivery.
-    seq: u64,
 }
 
-/// What other processes of the lane are running now.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Others {
-    /// Run id to the PID executing it.
-    pub runs: BTreeMap<String, u32>,
-    /// The job directories they use (names under `jobs/`).
-    pub dirs: BTreeSet<String>,
-    /// The delivery stream sequences of the `runs` of processes that release a run before
-    /// they acknowledge its job ([`RELEASED_FIRST`]): only those prove the job is still
-    /// handed out, while the stream keeps it.
-    pub released_first: Vec<u64>,
-    /// Delivery guards for subscribers count toward inbox credit, never slots.
-    subscribers: BTreeSet<String>,
+impl Left {
+    /// Remove the file. Only once the commands of the process are ended.
+    pub(crate) fn remove(self) -> io::Result<()> {
+        drop_stale(&self.path, &self.lock)
+    }
 }
 
-impl Others {
-    /// The outgoing process, where one runs anything: its PID and its runs.
-    pub fn outgoing(&self) -> Option<(u32, u32)> {
-        let pid = self
-            .runs
-            .iter()
-            .filter(|(id, _)| !self.subscribers.contains(*id))
-            .map(|(_, pid)| *pid)
-            .max()?;
-        Some((pid, (self.runs.len() - self.subscribers.len()) as u32))
+impl Held {
+    /// Wait until no process holds it. `None`: its process has let it go, and the file is
+    /// removed.
+    pub(crate) async fn released(self) -> io::Result<Option<Left>> {
+        lock::apart(move || {
+            let lock = FileLock::lock_open(self.file)?;
+            let process = lock.read(NAME_BYTES)?.trim().to_owned();
+            if process.is_empty() {
+                drop_stale(&self.path, &lock)?;
+                return Ok(None);
+            }
+            Ok(Some(Left {
+                process,
+                path: self.path,
+                lock,
+            }))
+        })
+        .await?
     }
+}
 
-    /// Runs of a process that acknowledges a job before it releases the run (an older
-    /// builder, or a file not yet written): whether their jobs are still handed out is
-    /// unknown until they end (hgl-ai#1530 r23).
-    pub fn legacy(&self) -> usize {
-        self.runs.len().saturating_sub(self.released_first.len())
+/// Remove the file `path`, which `lock` holds and no other process did.
+fn drop_stale(path: &Path, lock: &FileLock) -> io::Result<()> {
+    if !lock.is_at(path) {
+        return Ok(());
     }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What a look at a file finds.
+enum Found {
+    Nothing,
+    Held(File),
+    /// Nobody held it. This look does now.
+    Stale(FileLock),
+}
+
+fn look(path: &Path) -> io::Result<Found> {
+    let mut file = lock::open_existing(path)?;
+    Ok(match FileLock::try_file(&mut file)? {
+        Some(stale) => Found::Stale(stale),
+        None => file.map_or(Found::Nothing, Found::Held),
+    })
+}
+
+/// The names of the files here. None before the first use.
+fn names(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        names.extend(entry?.file_name().into_string().ok());
+    }
+    Ok(names)
+}
+
+/// Whether a builder of another process has `root` too.
+pub(crate) fn shared(root: &Path) -> io::Result<bool> {
+    let dir = dir(root);
+    for name in names(&dir)? {
+        let other = pid(&name).is_some_and(|pid| pid != std::process::id());
+        if other && matches!(look(&dir.join(name))?, Found::Held(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Live {
-    /// The registry of the lane whose logs are in `logs`.
-    pub fn new(logs: &Path) -> Arc<Live> {
-        Arc::new(Live {
-            dir: logs.with_extension("live"),
+    pub fn new(root: &Path) -> Live {
+        Live {
+            dir: dir(root),
             own: Mutex::default(),
-        })
-    }
-
-    fn content(&self, dirs: &[String], seq: u64) -> Vec<u8> {
-        let mut s = format!("pid {}\n{RELEASED_FIRST} {seq}\n", std::process::id());
-        for d in dirs {
-            s.push_str(d);
-            s.push('\n');
         }
-        s.into_bytes()
     }
 
-    /// The registry's directory, `<logs>.live`, where the step pools keep their ledger too.
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    fn own(&self) -> MutexGuard<'_, Own> {
+        self.own.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Hold run `id` for this process, the job delivered at stream sequence `seq`.
-    pub fn register(self: &Arc<Self>, id: &str, seq: u64) -> io::Result<Run> {
-        self.register_job(id, seq, false)
+    /// Hold the file of this process, before its first command, until it ends.
+    pub fn begin(&self) -> io::Result<()> {
+        self.begun(&mut self.own()).map(drop)
     }
 
-    pub(crate) fn register_job(
-        self: &Arc<Self>,
-        id: &str,
-        seq: u64,
-        subscriber: bool,
-    ) -> io::Result<Run> {
-        crate::build::check_build_id(id)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    fn begun(&self, own: &mut Own) -> io::Result<String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some((name, _)) = &own.process {
+            return Ok(name.clone());
+        }
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{PROCESS}{}.{n}", std::process::id());
+        let lock = FileLock::lock_file(&self.dir.join(&name))?;
+        own.process = Some((name.clone(), lock));
+        Ok(name)
+    }
+
+    /// Hold the build `id` until [`Live::release`]. `false`: another process has it.
+    pub fn take(&self, id: &str) -> io::Result<bool> {
+        // The ID becomes a file name, and `others` sees no other names.
+        crate::build::check_build_id(id).map_err(io::Error::other)?;
+        let mut own = self.own();
+        if own.builds.contains_key(id) {
+            return Ok(true);
+        }
+        let process = self.begun(&mut own)?;
         let path = self.dir.join(id);
         let lock = loop {
             match FileLock::try_lock(&path)? {
-                // A stale file removed between our open and our lock: open the new one.
-                Some(l) if !l.is_at(&path) => continue,
-                Some(l) => break l,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("run {id} is held by another builder process"),
-                    ));
-                }
+                // Another process has removed the stale file between the open and the lock.
+                Some(lock) if !lock.is_at(&path) => {}
+                Some(lock) => break lock,
+                None => return Ok(false),
             }
         };
-        let mut content = self.content(&[], seq);
-        if subscriber {
-            content.extend_from_slice(b"# subscriber\n");
+        lock.rewrite(process.as_bytes())?;
+        own.builds.insert(id.to_owned(), lock);
+        Ok(true)
+    }
+
+    /// Let the build `id` go: its result is stated and its checkout is free, or it is in the
+    /// queue again. Nothing happens for one that this process does not hold.
+    pub fn release(&self, id: &str) {
+        let Some(lock) = self.own().builds.remove(id) else {
+            return;
+        };
+        // One that still names this process is taken for one that it left. The next process
+        // then waits for the end of this one before it looks at the build.
+        let gone = lock
+            .rewrite(b"")
+            .and_then(|()| drop_stale(&self.dir.join(id), &lock));
+        if let Err(error) = gone {
+            tracing::warn!(%id, %error, "cannot remove the file of an ended build");
         }
-        lock.rewrite(&content)?;
-        self.own
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), Vec::new());
-        Ok(Run {
-            live: self.clone(),
-            id: id.to_string(),
-            lock,
-            dirs: Vec::new(),
-            seq,
-        })
     }
 
-    /// Exclude [`Self::add_dir`] while the caller cleans job directories.
-    pub fn gate(&self) -> io::Result<FileLock> {
-        FileLock::lock(&self.dir.join(GATE))
+    /// Let the file of the build `id` go as the system does for a process that is killed.
+    #[cfg(test)]
+    pub(crate) fn lose(&self, id: &str) {
+        drop(self.own().builds.remove(id).expect("it is held"));
     }
 
-    /// Record that `run` uses job directory `name`, before it is created.
-    pub fn add_dir(&self, run: &mut Run, name: &str) -> io::Result<()> {
-        if run.dirs.iter().any(|d| d == name) {
+    /// What other processes hold now, and which of them are gone. The file of a build that
+    /// nobody holds is removed, unless its process still held its own file: the system lets
+    /// the files of a killed process go one after the other, and the look can come between.
+    /// Such a build counts as held, so that its process is waited for first.
+    pub(crate) fn others(&self) -> io::Result<Others> {
+        let own = self.own();
+        let mut others = Others::default();
+        let mut stale = Vec::new();
+        for name in names(&self.dir)? {
+            let process = pid(&name).is_some();
+            let mine = match &own.process {
+                Some((own, _)) if process => *own == name,
+                _ => own.builds.contains_key(&name),
+            };
+            if mine || !process && crate::build::check_build_id(&name).is_err() {
+                continue;
+            }
+            let path = self.dir.join(&name);
+            match look(&path)? {
+                Found::Nothing => {}
+                Found::Held(_) if process => others.processes.push(name),
+                Found::Stale(_) if process => others.gone.push(name),
+                Found::Held(file) => {
+                    let build = name;
+                    others.builds.push(Held { build, path, file });
+                }
+                Found::Stale(lock) => stale.push((name, path, lock)),
+            }
+        }
+        for (build, path, lock) in stale {
+            // The process of any other is in `gone`, or its commands are ended already.
+            let process = lock.read(NAME_BYTES)?;
+            if others.processes.iter().any(|name| name == process.trim()) {
+                let file = lock.into_file()?;
+                others.builds.push(Held { build, path, file });
+            } else {
+                drop_stale(&path, &lock)?;
+            }
+        }
+        // The system has given its pid to another builder, so nothing of it is left, and
+        // the commands with that pid are the other one's.
+        let living: Vec<_> = others.processes.iter().map(|name| pid(name)).collect();
+        others.gone.retain(|name| !living.contains(&pid(name)));
+        Ok(others)
+    }
+
+    /// Remove the file of `process`, which is gone and whose commands are ended.
+    pub(crate) fn forget(&self, process: &str) {
+        if pid(process).is_none() {
+            return;
+        }
+        let path = self.dir.join(process);
+        let gone = FileLock::try_lock_existing(&path)
+            .and_then(|stale| stale.map_or(Ok(()), |stale| drop_stale(&path, &stale)));
+        if let Err(error) = gone {
+            // The next start finds it, and nothing more of that process.
+            tracing::warn!(%process, %error, "cannot remove the file of an ended builder");
+        }
+    }
+
+    /// Wait until the process whose file has the name `process` is gone.
+    pub(crate) async fn ended(&self, process: &str) -> io::Result<()> {
+        // From a file, so not every name is a process's.
+        if pid(process).is_none() {
             return Ok(());
         }
-        let _gate = self.gate()?;
-        run.dirs.push(name.to_string());
-        self.own
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(run.id.clone(), run.dirs.clone());
-        run.lock.rewrite(&self.content(&run.dirs, run.seq))
-    }
-
-    /// The job directories every process of the lane uses now, this one's included: what
-    /// a cleanup beside this process's own builds keeps (hgl-ai#1250). Call it under
-    /// [`Self::gate`], which orders it with [`Self::add_dir`].
-    pub fn in_use(&self) -> io::Result<BTreeSet<String>> {
-        let mut dirs = self.others()?.dirs;
-        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
-        dirs.extend(own.values().flatten().cloned());
-        Ok(dirs)
-    }
-
-    /// The runs other processes hold. Files no process holds are removed.
-    pub fn others(&self) -> io::Result<Others> {
-        let mut out = Others::default();
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
-            Err(e) => return Err(e),
-        };
-        let own: BTreeSet<String> = self
-            .own
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
-        for entry in entries {
-            let entry = entry?;
-            let Ok(id) = entry.file_name().into_string() else {
-                continue;
-            };
-            if crate::build::check_build_id(&id).is_err() || own.contains(&id) {
-                continue;
-            }
-            let path = entry.path();
-            match FileLock::try_lock(&path)? {
-                Some(stale) => {
-                    if stale.is_at(&path) {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-                None => {
-                    // A held run whose file cannot be read is an error, never a run that
-                    // proves nothing (hgl-ai#1530 r23): admission waits on it. A file gone
-                    // meanwhile is a run that ended.
-                    let text = match std::fs::read_to_string(&path) {
-                        Ok(t) => t,
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            return Err(io::Error::new(e.kind(), format!("reading run {id}: {e}")));
-                        }
-                    };
-                    let mut lines = text.lines();
-                    let pid = lines
-                        .next()
-                        .and_then(|l| l.strip_prefix("pid "))
-                        .and_then(|p| p.trim().parse().ok())
-                        .unwrap_or(0);
-                    // Other `#` lines (an older builder's step admission marker) name no
-                    // directory.
-                    for line in lines.filter(|l| !l.is_empty()) {
-                        if let Some(seq) = line.strip_prefix(RELEASED_FIRST) {
-                            // Without a sequence it proves nothing: a legacy run.
-                            if let Ok(seq) = seq.trim().parse() {
-                                out.released_first.push(seq);
-                            }
-                        } else if line == "# subscriber" {
-                            out.subscribers.insert(id.clone());
-                        } else if !line.starts_with('#') {
-                            out.dirs.insert(line.to_owned());
-                        }
-                    }
-                    out.runs.insert(id, pid);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Hold off a registration while checking or updating the hub record of this run.
-    pub fn try_idle(&self, id: &str) -> io::Result<Option<FileLock>> {
-        try_run_lock(&self.dir, id)
-    }
-}
-
-pub(crate) fn try_run_lock(dir: &Path, id: &str) -> io::Result<Option<FileLock>> {
-    crate::build::check_build_id(id)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let path = dir.join(id);
-    // A successor can replace a stale file between open and lock. Leave that
-    // invocation for the next check if the lock protects a different inode.
-    Ok(FileLock::try_lock(&path)?.filter(|lock| lock.is_at(&path)))
-}
-
-impl Run {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        // Removed while still held: a reader that opened it first finds it gone or held.
-        if self.lock.is_at(&self.live.dir.join(&self.id)) {
-            let _ = std::fs::remove_file(self.live.dir.join(&self.id));
-        }
-        self.live
-            .own
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        let path = self.dir.join(process);
+        lock::apart(move || FileLock::lock_existing(&path).map(drop)).await?
     }
 }
 
@@ -282,106 +307,175 @@ mod tests {
     const A: &str = "20261205-100000-aaaaaa";
     const B: &str = "20261205-100001-bbbbbb";
 
-    #[test]
-    fn subscribers_keep_inbox_credit_without_occupying_an_outgoing_slot() {
-        let dir = tempfile::tempdir().unwrap();
-        let logs = dir.path().join("lane");
-        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let leader = outgoing.register(A, 1).unwrap();
-        let _sub = outgoing.register_job(B, 2, true).unwrap();
-        let seen = incoming.others().unwrap();
-        assert_eq!(seen.outgoing(), Some((std::process::id(), 1)));
-        assert_eq!(seen.legacy(), 0);
-        assert_eq!(seen.released_first.len(), 2);
-        drop(leader);
-        assert_eq!(incoming.others().unwrap().outgoing(), None);
+    fn builds(live: &Live) -> Vec<String> {
+        let others = live.others().unwrap();
+        others.builds.into_iter().map(|held| held.build).collect()
     }
 
-    /// Two registries on one directory stand for two processes: each sees the other's
-    /// runs and directories, never its own, and a released run is gone for both.
+    /// Two registries on one root stand for two processes.
     #[test]
-    fn each_process_sees_only_the_others_runs() {
+    fn each_process_sees_only_what_the_others_hold() {
         let d = tempfile::tempdir().unwrap();
-        let logs = d.path().join("lab1");
-        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A, 1).unwrap();
-        outgoing.add_dir(&mut a, "cache-lab1.linux-x").unwrap();
-        outgoing.add_dir(&mut a, &format!("{A}-r1")).unwrap();
-        let b = incoming.register(B, 1).unwrap();
-        let seen = incoming.others().unwrap();
-        assert_eq!(
-            seen.runs,
-            BTreeMap::from([(A.to_string(), std::process::id())])
-        );
-        assert_eq!(
-            seen.dirs,
-            BTreeSet::from(["cache-lab1.linux-x".to_string(), format!("{A}-r1")])
-        );
-        assert_eq!(seen.outgoing(), Some((std::process::id(), 1)));
-        assert_eq!(
-            outgoing.others().unwrap().runs.keys().collect::<Vec<_>>(),
-            [B]
-        );
-        assert!(incoming.register(A, 1).is_err(), "one process per run");
-        drop(a);
-        assert_eq!(incoming.others().unwrap(), Others::default());
-        assert_eq!(incoming.others().unwrap().outgoing(), None);
-        drop(b);
-        assert!(
-            std::fs::read_dir(logs.with_extension("live"))
-                .unwrap()
-                .flatten()
-                .all(|e| e.file_name() == GATE)
-        );
+        let (old, new) = (Live::new(d.path()), Live::new(d.path()));
+        assert!(new.others().unwrap().processes.is_empty());
+        assert!(old.take(A).unwrap() && old.take(A).unwrap());
+        assert!(new.take(B).unwrap());
+        assert!(!new.take(A).unwrap(), "one process for each build");
+        assert_eq!(builds(&new), [A]);
+        assert_eq!(builds(&old), [B]);
+        let processes = new.others().unwrap().processes;
+        assert_eq!(processes.len(), 1, "the old one alone");
+        assert_eq!(pid(&processes[0]), Some(std::process::id()));
+        // Not another process of the system.
+        assert!(!shared(d.path()).unwrap());
+
+        new.release(A);
+        assert_eq!(builds(&new), [A], "it is not the new one's to let go");
+        old.release(A);
+        assert!(builds(&new).is_empty() && new.take(A).unwrap());
     }
 
-    /// hgl-ai#1250: a cleanup retried beside this process's builds keeps their job
-    /// directories as well as the other process's; a released run's are no longer kept.
     #[test]
-    fn in_use_holds_this_process_s_directories_too() {
+    fn a_build_file_that_nobody_holds_is_removed_and_any_other_stays() {
         let d = tempfile::tempdir().unwrap();
-        let logs = d.path().join("lab1");
-        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A, 1).unwrap();
-        outgoing.add_dir(&mut a, A).unwrap();
-        let mut b = incoming.register(B, 1).unwrap();
-        incoming.add_dir(&mut b, B).unwrap();
-        incoming.add_dir(&mut b, &format!("{B}-r1")).unwrap();
-        let both = BTreeSet::from([A.to_string(), B.to_string(), format!("{B}-r1")]);
-        assert_eq!(incoming.in_use().unwrap(), both);
-        assert_eq!(outgoing.in_use().unwrap(), both);
-        drop(b);
-        assert_eq!(incoming.in_use().unwrap(), BTreeSet::from([A.to_string()]));
-        drop(a);
-        assert!(incoming.in_use().unwrap().is_empty());
+        let place = |name: &str| dir(d.path()).join(name);
+        let live = Live::new(d.path());
+        live.begin().unwrap();
+        for name in [A, "process.1.0", "notes"] {
+            std::fs::write(place(name), "process.1.0").unwrap();
+        }
+        assert!(!shared(d.path()).unwrap());
+        // It is known until its commands are ended, also after a crash meanwhile.
+        for _ in 0..2 {
+            let others = live.others().unwrap();
+            assert!(others.processes.is_empty() && others.builds.is_empty());
+            assert_eq!(others.gone, ["process.1.0"]);
+        }
+        assert!(!place(A).exists() && place("notes").exists());
+        // Another builder has the pid by now.
+        let again = FileLock::lock_file(&place("process.1.1")).unwrap();
+        let others = live.others().unwrap();
+        assert_eq!(others.processes, ["process.1.1"]);
+        assert!(others.gone.is_empty());
+        live.forget("process.1.1");
+        assert!(place("process.1.1").exists(), "it is held");
+        drop(again);
+        live.forget("process.1.0");
+        live.forget("notes");
+        assert!(!place("process.1.0").exists() && place("notes").exists());
     }
 
-    /// hgl-ai#1530 r23 (Forge 7770): a held run file that cannot be read is an error, not a
-    /// run with nothing in it.
-    #[test]
-    fn a_held_run_that_cannot_be_read_is_an_error() {
+    /// The look comes between the two files of a process that is being killed.
+    #[tokio::test]
+    async fn a_build_counts_as_held_until_its_dying_process_is_gone() {
         let d = tempfile::tempdir().unwrap();
-        let logs = d.path().join("lab1");
-        let lock = FileLock::try_lock(&logs.with_extension("live").join(A))
-            .unwrap()
-            .unwrap();
-        lock.rewrite(b"pid 1\n\xff\n").unwrap();
-        let e = Live::new(&logs).others().unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-        assert!(e.to_string().contains(A), "{e}");
+        let (old, new) = (Live::new(d.path()), Live::new(d.path()));
+        assert!(old.take(A).unwrap() && old.take(B).unwrap());
+        old.lose(A);
+        // Another look changes nothing: the file stays until somebody follows the build.
+        assert_eq!(new.others().unwrap().builds.len(), 2);
+        let mut others = new.others().unwrap();
+        assert!(others.gone.is_empty());
+        let process = others.processes.pop().unwrap();
+        let at = others.builds.iter().position(|held| held.build == A);
+        let held = others.builds.remove(at.unwrap());
+        let left = held.released().await.unwrap().unwrap();
+        assert_eq!(left.process, process);
+        // Its follower is cut off before the commands are ended.
+        drop(left);
+        let mut others = new.others().unwrap();
+        let at = others.builds.iter().position(|held| held.build == A);
+        let held = others.builds.remove(at.unwrap());
+        let left = held.released().await.unwrap().unwrap();
+        left.remove().unwrap();
+        let mut ended = Box::pin(new.ended(&process));
+        assert!(futures::poll!(&mut ended).is_pending());
+        // The other order: its own file goes first.
+        old.own().process = None;
+        ended.await.unwrap();
+        let others = new.others().unwrap();
+        assert_eq!(others.gone, [process]);
+        assert_eq!(others.builds.len(), 1);
+        assert_eq!(others.builds[0].build, B);
     }
 
-    /// A file left by a process that is gone (no lock on it) is not a live run.
     #[test]
-    fn a_file_nobody_holds_is_removed() {
+    fn only_the_id_of_a_build_names_a_file() {
         let d = tempfile::tempdir().unwrap();
-        let logs = d.path().join("lab1");
-        let dir = logs.with_extension("live");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(A), "pid 1\njob\n").unwrap();
-        let live = Live::new(&logs);
-        assert_eq!(live.others().unwrap(), Others::default());
-        assert!(!dir.join(A).exists());
-        live.register(A, 1).unwrap();
+        let live = Live::new(d.path());
+        std::fs::write(d.path().join("other"), "data").unwrap();
+        for id in ["../other", "notes", "process.1.0", ""] {
+            assert!(live.take(id).is_err(), "{id}");
+        }
+        assert_eq!(std::fs::read(d.path().join("other")).unwrap(), b"data");
+        assert!(!dir(d.path()).exists());
+    }
+
+    #[test]
+    fn only_the_whole_name_of_a_process_names_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let live = Live::new(d.path());
+        assert_eq!(pid("process.12.3"), Some(12));
+        let other = d.path().join("other");
+        std::fs::write(&other, "data").unwrap();
+        // So that the path leads to `other`.
+        std::fs::create_dir_all(dir(d.path()).join("process.1.0")).unwrap();
+        for name in [
+            "process.1.0/../../other",
+            "process.1.x",
+            "process.1.",
+            "process.1",
+        ] {
+            assert_eq!(pid(name), None, "{name}");
+            live.forget(name);
+        }
+        assert!(other.exists());
+    }
+
+    /// The end of a process is told from a build that it let go, also by the second of two
+    /// that wait: the first one removes the file.
+    #[tokio::test]
+    async fn a_wait_for_a_build_says_whether_its_process_let_it_go() {
+        let d = tempfile::tempdir().unwrap();
+        let old = Live::new(d.path());
+        assert!(old.take(A).unwrap() && old.take(B).unwrap());
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            let next = Live::new(d.path());
+            let others = next.others().unwrap();
+            assert_eq!(others.builds.len(), 2);
+            for held in others.builds {
+                waits.push((held.build.clone(), Box::pin(held.released())));
+            }
+            let process = others.processes[0].clone();
+            assert_eq!(others.processes.len(), 1);
+            let mut ended = Box::pin(async move { next.ended(&process).await });
+            assert!(futures::poll!(&mut ended).is_pending());
+        }
+        for (_, wait) in &mut waits {
+            assert!(futures::poll!(wait).is_pending());
+        }
+        old.release(A);
+        let process = old.own().process.as_ref().unwrap().0.clone();
+        let next = Live::new(d.path());
+        let mut ended = Box::pin(next.ended(&process));
+        assert!(futures::poll!(&mut ended).is_pending());
+        // As the kernel does for a process that is killed.
+        drop(old);
+        ended.await.unwrap();
+        // Side by side: the first of two has the file until it removes it.
+        let waits = waits.into_iter().map(|(build, wait)| {
+            let process = &process;
+            async move {
+                let left = wait.await.unwrap();
+                let name = left.as_ref().map(|left| &left.process);
+                assert_eq!(name, (build == B).then_some(process), "{build}");
+                if let Some(left) = left {
+                    left.remove().unwrap();
+                }
+            }
+        });
+        futures::future::join_all(waits).await;
+        assert!(next.take(B).unwrap());
     }
 }

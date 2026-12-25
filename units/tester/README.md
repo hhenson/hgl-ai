@@ -465,13 +465,46 @@ the pool therefore waits for no more than comes free (hgl-ai#4604):
 - If less than half of the pool was free in those 30 minutes, and never enough for the
   step, it does not run, and its reason says so. The steps behind it go on.
 
+## The place of the scratch
+
+By default a run's scratch lies in its directory below `root`. `scratch` in `[tester]` names
+another directory for it, as on a disk in memory (hgl-ai#5453). There go the unpacked pack,
+the workspaces of the steps and their `TMPDIR` and `HOME`. The logs, the kept reports and all
+that a restart needs stay below `root`.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `scratch` | none | An absolute path. The tester does not make the directory. |
+| `scratch_free_gib` | 2 | What must be free there when a run starts. 0: no limit. |
+| `scratch_memory_gib` | 0 | How much of the host's memory the directory can take. 0: it is on no disk in memory. |
+
+These three are read at the start, so a change needs a restart. Without `scratch` the other
+two count for nothing, and all is as before.
+
+- **Together with `step_pool_gib`.** `scratch_memory_gib` is taken off the pool, after
+  `step_pool_gib` and `step_reserve_gib` have set its size. Set it to the size of the disk,
+  and `step_pool_gib` to what steps and scratch may take together: with 96 and 32 the steps
+  get 64 GiB. `hgl-ai test resources` shows the pool's bytes that are left. It is taken off
+  also while the directory is missing. If nothing is left for steps, the start is refused.
+- **Checked** at the start, before each run and in `health` (`scratch`): the directory is
+  there, can be written to and has room. If it is missing or cannot be written to, runs use
+  the default. `health` has one line that says so and the log one warning, until the
+  directory is there again.
+- **No room.** A run that finds less than `scratch_free_gib` free is not run, and its reason
+  says so. A step that fails is not run instead of failed if the directory is gone, if less
+  than 64 MiB is left there, or if its output has `No space left on device`. Only with
+  `scratch` set.
+- **Removed** when the run ends, also one that failed, and after a kill at the next start.
+  After a cap that ended without its result it stays until then, as a command may still use
+  it. Each `root` has a directory of its own in `scratch` and removes nothing else there.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
 section with `host` and `root`. It checks with the contracts that the
 program was built with (hgl-ai#4083) and reads no contract directory. A
 `contracts` setting, as the installer still writes it, is not read.
-`resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
+`resources`, `sdk` and [`scratch`](#the-place-of-the-scratch) are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
 one read is asked for before the run ends without a result. While the hub
@@ -534,7 +567,8 @@ not absolute, or whose directory holds the tester's `root`, is refused: the step
 with that reason. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
 read it only where cap lets every step read, as below `/usr`.
-Packed runs use a directory per run under the tester root. Task runs
+Packed runs use a directory per run under the tester root, and one in `scratch` if that is
+set. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
 records paths. An applied close or landing drains the runs and removes

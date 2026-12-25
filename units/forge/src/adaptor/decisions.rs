@@ -56,7 +56,7 @@ pub struct Figures {
     pub most_quoted: usize,
     /// The most characters of a title, an option line or a sanitized name.
     pub short: usize,
-    /// The console, whose `/t/<thread>` a comment links to.
+    /// The console, whose `/#thread/<thread>` a comment links to.
     pub console_url: Option<String>,
 }
 

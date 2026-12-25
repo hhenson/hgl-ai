@@ -2,6 +2,7 @@
 use super::*;
 mod askers;
 mod faulty;
+mod finishing;
 mod full_hub;
 mod hosts;
 #[cfg(feature = "integration")]

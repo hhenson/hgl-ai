@@ -17,6 +17,7 @@ mod ask;
 mod busy;
 mod close;
 mod conflict;
+mod debug;
 mod deputy;
 mod distil;
 mod ended;
@@ -88,6 +89,7 @@ struct Fixture {
     forge: PathBuf,
     git: Git,
     tree: CommandPlayer,
+    copy: CommandPlayer,
     free: CommandPlayer,
     remove: CommandPlayer,
     cap: CommandPlayer,
@@ -126,6 +128,7 @@ impl Fixture {
             p
         };
         let tree = player("tree", "cmd.tree.make.v1", "implement.json");
+        let copy = player("copy", "cmd.tree.copy.v1", "debug.json");
         let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let remove = player("remove", "cmd.tree.remove.v2", "removed.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
@@ -148,9 +151,17 @@ tree)
         if [ -f remove-answer ]; then cat remove-answer; exit "$(cat remove-exit)"; fi
         shift 2
         exec remove/program "$@"
+    elif [ "$2" = free ] && [ -f free-answer ]; then
+        # A refusal of the test's choice.
+        cat free-answer; exit 1
     elif [ "$2" = free ]; then
         free/program "$@" >released || { cat released; exit 1; }
         sed 's/=gate"/"/' released
+    elif [ "$2" = copy ]; then
+        if [ -f copy-answer ]; then cat copy-answer; exit 1; fi
+        exec copy/program "$@"
+    elif [ "$2" = list ]; then
+        cat list-answer
     elif [ -f make-answer ]; then
         # A refusal that tree's examples do not have.
         cat make-answer; exit 1
@@ -210,6 +221,7 @@ esac"#
             forge,
             git,
             tree,
+            copy,
             free,
             remove,
             cap,

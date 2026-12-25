@@ -120,14 +120,13 @@ impl Worker {
         let (rows, stated) = tokio::sync::watch::channel(None);
         let own = self.lane.clone();
         let running = tokio::task::spawn_blocking(move || {
-            let roots = own.roots();
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
             let mut stated = 0;
             let times = u64::from(job.opts.times);
             let mut progress = |s: &Summary| {
                 let _ = crate::store::write_status(&job.opts.log_dir, s);
-                rows.send_replace(Some(Rows::of(s, &roots)));
+                rows.send_replace(Some(own.with_roots(|roots| Rows::of(s, roots))));
                 let done = s
                     .steps
                     .iter()

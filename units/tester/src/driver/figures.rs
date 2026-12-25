@@ -134,6 +134,14 @@ impl Rules {
         })
     }
 
+    /// The same with a pool that leaves `scratch` bytes to scratch in memory.
+    pub fn without(self, scratch: u64) -> Result<Self, String> {
+        match self.total.saturating_sub(scratch) {
+            0 => Err("scratch_memory_gib leaves no memory for steps".into()),
+            total => Ok(Self { total, ..self }),
+        }
+    }
+
     /// A measured `peak` with its margin.
     pub fn above(&self, peak: u64) -> u64 {
         let share = peak.saturating_mul(self.margin.into()).div_ceil(100);

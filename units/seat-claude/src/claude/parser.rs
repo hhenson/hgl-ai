@@ -11,6 +11,9 @@ use super::command::DENIED_TOOLS;
 /// 9999-12-31T23:59:59Z: the last second a `YYYYMMDDTHHMMSSZ` stamp holds.
 const MAX_STAMP_SECONDS: i64 = 253_402_300_799;
 
+/// The longest CLI version string kept from a system event.
+const MAX_VERSION: usize = 256;
+
 /// Incremental parser of Claude Code's stream.
 #[derive(Debug, Default)]
 pub struct Parser {
@@ -81,8 +84,8 @@ impl Parser {
         match str_at(v, "type") {
             Some("system") => {
                 self.init |= str_at(v, "subtype") == Some("init");
-                if let Some(version) =
-                    str_at(v, "claude_code_version").filter(|s| !s.trim().is_empty())
+                if let Some(version) = str_at(v, "claude_code_version")
+                    .filter(|s| !s.trim().is_empty() && s.len() <= MAX_VERSION)
                 {
                     self.version = Some(version.to_string());
                 }
@@ -314,6 +317,13 @@ mod tests {
         let mut p = Parser::new();
         CLAUDE_QUOTA.lines().for_each(|l| p.line(l));
         assert_eq!(p.version.as_deref(), Some("2.1.332"));
+
+        let mut oversized = Parser::new();
+        let mut line = String::from(r#"{"type":"system","claude_code_version":""#);
+        line.push_str(&"v".repeat(MAX_VERSION + 1));
+        line.push_str(r#""}"#);
+        oversized.line(&line);
+        assert_eq!(oversized.version, None);
     }
 
     /// Review r28 5: empty strings are no session and no version, and a reset outside a

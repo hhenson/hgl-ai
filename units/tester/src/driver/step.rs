@@ -852,6 +852,14 @@ impl StepContext<'_> {
             st.status = StepStatus::NotRun;
             st.reason = Some("incomplete test output for verdict".into());
         }
+        if st.status == StepStatus::Fail
+            && *own
+            && !r.absent
+            && let Some(why) = exec.no_room(&bytes)
+        {
+            st.status = StepStatus::NotRun;
+            st.reason = Some(why);
+        }
         if self.opts.only.is_some() && parsed.tests.is_empty() && parsed.unnamed == (0, 0, 0) {
             match st.status {
                 StepStatus::Pass => parsed.unnamed.0 = 1,
@@ -1004,6 +1012,7 @@ fn packed_selected(
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),
@@ -1977,6 +1986,7 @@ esac
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),
