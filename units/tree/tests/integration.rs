@@ -2290,3 +2290,49 @@ fn a_pipe_in_the_place_of_a_staged_patch_is_reported() {
     fs::remove_file(&staged).unwrap();
     f.ok(&REOPEN, Value::Null);
 }
+
+#[test]
+fn free_in_use_names_the_holder_when_error_is_redacted() {
+    let f = Fixture::new();
+    let repo = format!("AKIA{}", "0".repeat(16));
+    testing::remote(&f.git, &f.root, &repo);
+    let key = format!("host-a={repo}=12");
+    let holder = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": repo,
+            "issue": 12
+        },
+        "turn": format!("20261219T103000Z-host-a-impl-{repo}-12-1-1")
+    });
+    let ask = json!({
+        "task": {"repo": repo, "issue": 12},
+        "create": {
+            "kind": "implement",
+            "title": "Fix",
+            "delivery": {"seq": 3, "stream_created": 42}
+        },
+        "user": holder
+    });
+    let tree = dir(&f.ok(&["make"], ask));
+
+    let (code, refused) = f.call(&["free"], json!({"key": key, "user": build()}));
+    assert_eq!((code, &refused["code"]), (1, &json!("in-use")), "{refused}");
+    assert_eq!(refused["holder"], holder, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(!error.contains(&repo), "{error}");
+    assert!(error.contains("[redacted]"), "{error}");
+
+    assert_eq!(f.free(&key, holder), true);
+    let build_ask = json!({
+        "task": {"repo": repo, "issue": 12},
+        "at": f.head(&tree),
+        "user": build()
+    });
+    f.ok(&["make"], build_ask);
+    let (code, refused) = f.call(&["free"], json!({"key": key, "user": turn("impl")}));
+    assert_eq!((code, &refused["code"]), (1, &json!("in-use")), "{refused}");
+    assert_eq!(refused["holder"], build(), "{refused}");
+}
