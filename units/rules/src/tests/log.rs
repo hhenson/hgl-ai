@@ -17,6 +17,15 @@ async fn change(ctx: &Ctx, id: &str, key: &str, value: Value) -> u64 {
         .unwrap()
 }
 
+async fn put(ctx: &Ctx, id: &str, key: &str, value: Value, by: &str) -> u64 {
+    let req = message(
+        "operator",
+        id,
+        json!({"key": key, "value": value, "by": by, "reason": "adjust"}),
+    );
+    ok(ctx, &req).await["revision"].as_u64().unwrap()
+}
+
 fn revisions(done: &Done) -> Vec<u64> {
     let events = done.value.as_array().unwrap();
     events
@@ -109,13 +118,78 @@ async fn no_change_to_show_is_said_in_words() {
 }
 
 #[tokio::test]
+async fn filters_by_actor_and_combines_with_key_limit_and_bounds() {
+    let (_, empty) = fixture();
+    let done = log(&empty, &["--by", "owner"]).await.unwrap();
+    assert_eq!(done.text, "no matching rules changes");
+    assert_eq!(done.value, json!([]));
+
+    let (_, ctx) = fixture();
+    let way = json!({"text": "Short.", "roles": ["all"]});
+    let ways = json!({"short": way});
+    let other = json!({"text": "Other.", "roles": ["all"]});
+    let a = put(&ctx, "1", "tasks_in_hand", json!(1), "owner").await;
+    let b = put(&ctx, "2", "ways", ways, "operator").await;
+    let c = put(&ctx, "3", "ways.other", other, "owner").await;
+    let d = put(&ctx, "4", "tasks_in_hand", json!(4), "deputy").await;
+    // An older archived event without a `by` field.
+    let missing = d + 1;
+    let legacy = json!({
+        "document": {},
+        "event": {
+            "revision": missing,
+            "keys": ["tasks_in_hand"],
+            "stamp": "20261218T160100Z",
+            "reason": "legacy"
+        }
+    });
+    let key = runbook::revision_key(missing);
+    ctx.hub.doc_create(&key, legacy).await.unwrap();
+
+    let all = log(&ctx, &[]).await.unwrap();
+    assert_eq!(revisions(&all), [a, b, c, d, missing]);
+
+    let from_b = b.to_string();
+    let cases: [(&[&str], &[u64]); 9] = [
+        (&["--by", "owner"], &[a, c]),
+        (&["--by", "operator"], &[b]),
+        (&["--by", "deputy"], &[d]),
+        (&["--by", "owner", "--key", "ways"], &[c]),
+        (&["--by", "owner", "--key", "tasks_in_hand"], &[a]),
+        (&["--by", "owner", "--limit", "1"], &[c]),
+        (&["--by", "owner", "--limit", "2"], &[a, c]),
+        (&["--by", "owner", "--from", &from_b], &[c]),
+        (&["--by", "owner", "--to", &from_b], &[a]),
+    ];
+    for (args, want) in cases {
+        let done = log(&ctx, args).await.unwrap();
+        assert_eq!(revisions(&done), want, "{args:?}");
+        assert_eq!(done.text.lines().count(), want.len(), "{args:?}");
+    }
+
+    // Non-matching actors, prefix-only names, missing-`by` placeholder, and disjoint filters.
+    let no_matches: [&[&str]; 4] = [
+        &["--by", "nobody"],
+        &["--by", "op"],
+        &["--by", "-"],
+        &["--by", "deputy", "--key", "ways"],
+    ];
+    for args in no_matches {
+        let done = log(&ctx, args).await.unwrap();
+        assert_eq!(done.text, "no matching rules changes", "{args:?}");
+        assert_eq!(done.value, json!([]), "{args:?}");
+    }
+}
+
+#[tokio::test]
 async fn invalid_flags_are_a_usage_error() {
     let (_, ctx) = fixture();
-    let cases: [&[&str]; 7] = [
+    let cases: [&[&str]; 8] = [
         &["--limit", "0"],
         &["--limit", "-1"],
         &["--limit", "many"],
         &["--key", ""],
+        &["--by", ""],
         &["--from", "x"],
         &["--from", "3", "--to", "2"],
         &["--since", "2"],
@@ -181,13 +255,18 @@ fn the_json_flag_prints_the_selected_events() {
         (ctx, stored)
     });
     let cmd = RulesCmd(ctx);
-    let cases: [(&[&str], Value); 3] = [
+    let cases: [(&[&str], Value); 5] = [
         (&["rules", "log", "--json"], json!(stored)),
         (
             &["rules", "log", "--key", "ways", "--limit", "1", "--json"],
             json!([stored[2]]),
         ),
         (&["rules", "log", "--key", "repos", "--json"], json!([])),
+        (
+            &["rules", "log", "--by", "op", "--limit", "1", "--json"],
+            json!([stored[3]]),
+        ),
+        (&["rules", "log", "--by", "owner", "--json"], json!([])),
     ];
     for (args, want) in cases {
         let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
