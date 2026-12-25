@@ -831,7 +831,7 @@ The prompt has, in this order:
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
 | the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
-| the standing instructions and the commands | `skills/deputy.md`, `skills/issue-show.md`, `skills/deputy-commands.md` |
+| the standing instructions, the acts and the commands | `skills/deputy.md`, `skills/deputy-acts.md`, `skills/issue-show.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
 | the note, and the owner's later messages that wait | the note, the record |
@@ -840,7 +840,7 @@ Rules, a layer, a record or a list that is not at hand holds up no answer: the p
 so. The bridge refuses `req.owner.find` until #3960, so until then that list is missing, and
 `thread find` and `thread show --at` fail in the run.
 
-**It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
+**It answers and proposes.** `ask reply` is taken for its own thread alone and without `--outcome`.
 `ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
 
 **A message has a link, or says why it has none** (#3962, `src/links.rs`). `ask reply` is
@@ -867,6 +867,42 @@ and decisions, the links of its messages, and what the text of the others names.
 deputy's own text does not count. A document of the day names what landed, and is no read
 of it.
 
+**What it wants done it proposes** (#3975, `src/act.rs`):
+
+```
+hgl-ai act ACT --thread ID --sentence TEXT [--replaces PROPOSAL] ... [--json]
+```
+
+`cmd.roles.act.v1` has the acts with their arguments. Each is one `evt.roles.proposed`, which
+the bridge publishes after the turn. Nothing is done before that: unit owner goes by the
+table of powers. The endpoint refuses the command in the turn of any other role, and outside
+a turn it is refused too, both with the code `not-the-deputy`. A wake turn of the deputy
+refuses it as well.
+
+| Checked in the turn | Against |
+| --- | --- |
+| the request | its contract, in the version that unit owner sends |
+| the value of a rule or a way | the contract of `doc.rules`. A new hold has the next id. An entry that says who made it gets the seat's name, as unit owner writes it |
+| `--to` | the seats of the architect and the designers in the rules |
+| `--message` | the owner's messages in the thread. One that the record leaves out is left to unit owner |
+| `--replaces` | the proposals of the thread that wait, and those of this turn |
+
+The contracts are those that the program was built with. The rules are read through the
+bridge for `rule`, `way` and `pass`. Where they are not at hand the act is proposed all the
+same, and the answer says why nothing was compared.
+
+The command prints the proposal's ID, that nothing is done yet, and what the card shows under
+the sentence, from the request alone, with a rule's value now. Unit owner adds the title of
+what an act names and the installed version. The texts are masked, and those of one line are
+checked before and after. A value of a rule, a way or a `--wait` that would need a mask, also
+in a name inside it, is refused, since the mask would be set.
+
+A proposal that replaces one of the same turn takes its place, and the first never goes out:
+the table could have both done. The same command again in a turn gets the same answer for as
+long as its proposal is to go out. Once another has its place, `--replaces` with the old ID is
+refused, and the first command without `--replaces` is a new proposal beside the other.
+A run that proposed something and gave no answer is said in the thread in words of its own.
+
 **One answer for all that is new.** The turn answers its note's message and each later one of
 the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for
 each of them before the answer's own links. The thread's record keeps these links, so a
@@ -888,7 +924,8 @@ answered runs no model, and the turn ends `clean`.
 ### An event that wakes it
 
 A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
-`skills/wake.md` in place of `skills/deputy.md`. The prompt has the event and its link as
+`skills/wake.md` in place of `skills/deputy.md` and `skills/deputy-acts.md`. The prompt has
+the event and its link as
 JSON, how many others were gathered, until when the event waits, and the question what
 matters in it. The run says what happened, what it proposes and what the owner must do. If
 that is nothing it says so with `--thread-only`. Its message has a link as any other of the

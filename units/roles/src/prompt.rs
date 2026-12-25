@@ -703,8 +703,9 @@ pub fn deputy(j: &Job, read: &deputy::Read, limits: &Limits, relay: bool) -> Str
     } else {
         let _ = write!(
             s,
-            "The owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. {NO_CHECKOUT}\n{}",
-            include_str!("../skills/deputy.md")
+            "The owner wrote to you in the thread {thread}, and you answer there: `hgl-ai ask reply {thread} --link TO=TEXT --body-file -`, the body on stdin. It goes out when this turn ends. This is a new session: what you know of the conversation is in this text. {NO_CHECKOUT}\n{}Propose what the owner wants done\n{}",
+            include_str!("../skills/deputy.md"),
+            include_str!("../skills/deputy-acts.md")
         );
     }
     s.push_str(&crate::open::told(j, limits));
