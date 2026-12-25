@@ -566,7 +566,7 @@ pub(crate) struct Caller {
 }
 
 /// What `[forge]` can have: the fields of the adaptor's `Settings`.
-const KEYS: [&str; 23] = [
+const KEYS: [&str; 24] = [
     "hub",
     "url",
     "events",
@@ -590,6 +590,7 @@ const KEYS: [&str; 23] = [
     "write",
     "receipt",
     "find",
+    "comparison",
 ];
 
 impl Caller {

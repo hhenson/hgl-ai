@@ -1,7 +1,9 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Kept, Live, Settings, Tuning, accounts, one_more, step, why};
+use hgl_ai_coordinator::{
+    Dispatch, Kept, Live, Settings, Tuning, accounts, health, one_more, step, why,
+};
 use hgl_ai_kit::{
-    Service, UtcClock, command,
+    Check, Service, UtcClock, command,
     hub::nats::NatsHub,
     settings::{self, HubSettings},
 };
@@ -45,7 +47,14 @@ impl command::Command for Coordinator {
         env!("CARGO_PKG_VERSION")
     }
 
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        health::checks(ctx)
+    }
+
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if health::asked(ctx)? {
+            return health::run(self, ctx);
+        }
         if let Some(asked) = accounts::asked(ctx)? {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -126,7 +135,7 @@ async fn serve(path: PathBuf) -> Result<()> {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(err) = accounts::check_raw(&args) {
+    if let Err(err) = accounts::check_raw(&args).and_then(|_| health::check_raw(&args)) {
         hgl_ai_kit::log::init("warn");
         let mut stdin = std::io::stdin().lock();
         let code = command::run_parsed(

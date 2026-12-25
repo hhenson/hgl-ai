@@ -28,11 +28,17 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `host` | the host name | a usage record's `host` |
 | `max_line` | 16 MiB | the longest line of the CLI's output kept |
 | `usage_timeout` | `2m` | one usage or version probe, one renewal, or one question for its account |
+| `cleanup_timeout` | `5s` | for the CLI's killed process group to go after exit |
+| `drain_timeout` | `2s` | for output still open after the CLI's exit |
 | `renew_before` | `30m` | how long before its end a login's sign-in is renewed, at most `4h` |
 | `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
 | `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
 
-Each command reads the file afresh. `renew_before` is at least `usage_every`,
+Each command reads the file afresh. A bad or zero `cleanup_timeout` or `drain_timeout`
+stops no command: the last good value stays in force (kept in `<logins>/.hgl-settings.json`,
+updated under a lock after re-reading the host file), and `health` reports the effective
+`usage_timeout`, `cleanup_timeout`, and `drain_timeout` without writing anything, warning
+on fallback. `renew_before` is at least `usage_every`,
 `usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
 worker's CLI renews by itself. A bad value stops no worker: the default is in force, or
 that least where it is more. `health` shows the value in force, the least, and what is

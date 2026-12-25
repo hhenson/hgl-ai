@@ -9643,3 +9643,213 @@ async fn status_usual_reads_one_or_all_repos_masks_secrets_and_rejects_bad_input
         assert!(msg.contains("[redacted]"), "{msg}");
     }
 }
+
+fn run_program_with(
+    line: &[&str],
+    stdin_text: &str,
+    env: BTreeMap<OsString, OsString>,
+) -> (i32, String, String) {
+    use hgl_ai_kit::command::{parse, run_parsed};
+    let line = args(line);
+    let mut input = stdin_text.as_bytes();
+    let parsed = parse(&line, &mut input).map(|mut ctx| {
+        ctx.env = env;
+        ctx
+    });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_parsed(&Program, &line, parsed, &mut input, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn state_health_checks_settings_credential_and_schemas_offline() {
+    use hgl_ai_kit::{
+        command::{EXIT_FAIL, EXIT_OK, EXIT_USAGE},
+        testing::{hub_process::OwnedDir, schema::Schemas},
+    };
+    use std::{fs, path::Path};
+
+    let mut schemas = Schemas::built();
+    let health_schema = Path::new("contracts/common/health.v1.schema.json");
+    let assert_health_v1 = |schemas: &mut Schemas, value: &Value| {
+        let errors = schemas.validate(health_schema, value);
+        assert!(errors.is_empty(), "{value}: {errors:?}");
+    };
+    let check_of = |value: &Value, name: &str| {
+        value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing check {name} in {value}"))
+    };
+
+    let dir = OwnedDir::new("state-health").unwrap();
+    let cred = dir.path().join("state.nk");
+    fs::write(&cred, "placeholder").unwrap();
+    let host_file = dir.path().join("host.toml");
+    let host_arg = host_file.to_str().unwrap();
+    let write_host = |url: &str, path: &Path| {
+        let body = format!("[state.hub]\nurl = {url:?}\ncredential = {path:?}\n");
+        fs::write(&host_file, body).unwrap();
+    };
+    let run = |line: &[&str]| run_program_with(line, "", BTreeMap::new());
+    let run_env = |line: &[&str], env| run_program_with(line, "", env);
+    write_host("nats://127.0.0.1:4222", &cred);
+
+    // Healthy config: both `health` and `state health` pass offline, plain and JSON.
+    let mut env = BTreeMap::new();
+    env.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+    let state_plain = ["state", "health", "--host-file", host_arg];
+    let health_json = ["health", "--json", "--host-file", host_arg];
+    let state_json = ["state", "health", "--json", "--host-file", host_arg];
+    let (code_a, text_a, err_a) = run_env(&["health", "--host-file", host_arg], env.clone());
+    let (code_b, text_b, err_b) = run_env(&state_plain, env.clone());
+    assert_eq!((code_a, &*err_a), (EXIT_OK, ""));
+    assert_eq!((code_b, &*err_b), (EXIT_OK, ""));
+    assert_eq!(text_a, text_b);
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        text_a.starts_with(&format!("state {version}\n")),
+        "{text_a}"
+    );
+    assert!(text_a.contains("ok   settings: [state.hub] loaded\n"));
+    assert!(text_a.contains("ok   credential: readable\n"));
+    assert!(text_a.contains("ok   schemas: "));
+
+    let (code_ja, out_ja, err_ja) = run_env(&health_json, env.clone());
+    let (code_jb, out_jb, err_jb) = run_env(&state_json, env);
+    assert_eq!((code_ja, &*err_ja), (EXIT_OK, ""));
+    assert_eq!((code_jb, &*err_jb), (EXIT_OK, ""));
+    let json_a: Value = serde_json::from_str(&out_ja).unwrap();
+    let json_b: Value = serde_json::from_str(&out_jb).unwrap();
+    assert_eq!(json_a, json_b);
+    assert_health_v1(&mut schemas, &json_a);
+    assert_eq!(json_a["unit"], "state");
+    assert_eq!(json_a["version"], version);
+    for name in ["settings", "credential", "schemas"] {
+        assert_eq!(check_of(&json_a, name)["level"], "ok", "{json_a}");
+    }
+
+    // Missing credential file fails only the `credential` check.
+    let missing_cred = dir.path().join("missing.nk");
+    write_host("nats://127.0.0.1:4222", &missing_cred);
+    for cmd in [&["health"][..], &["state", "health"][..]] {
+        let mut plain_args = cmd.to_vec();
+        plain_args.extend(["--host-file", host_arg]);
+        let (code, out, err) = run(&plain_args);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        assert!(out.contains("ok   settings: "), "{out}");
+        assert!(
+            out.contains("FAIL credential: ") && out.contains("; fix: "),
+            "{out}"
+        );
+        assert!(out.contains("ok   schemas: "), "{out}");
+
+        plain_args.push("--json");
+        let (code, out, err) = run(&plain_args);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(check_of(&report, "settings")["level"], "ok");
+        assert_eq!(check_of(&report, "credential")["level"], "fail");
+        assert!(check_of(&report, "credential")["fix"].is_string());
+        assert_eq!(check_of(&report, "schemas")["level"], "ok");
+    }
+
+    // Credential pointing to a directory fails `credential`.
+    write_host("nats://127.0.0.1:4222", dir.path());
+    let (code, out, _) = run(&state_json);
+    assert_eq!(code, EXIT_FAIL);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_health_v1(&mut schemas, &report);
+    assert_eq!(check_of(&report, "credential")["level"], "fail");
+
+    // Symlink to a regular credential file passes; symlink to a directory fails.
+    #[cfg(unix)]
+    {
+        let link_file = dir.path().join("cred-link.nk");
+        std::os::unix::fs::symlink(&cred, &link_file).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_file);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "ok");
+
+        let link_dir = dir.path().join("dir-link.nk");
+        std::os::unix::fs::symlink(dir.path(), &link_dir).unwrap();
+        write_host("nats://127.0.0.1:4222", &link_dir);
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_FAIL);
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(check_of(&report, "credential")["level"], "fail");
+    }
+
+    // Missing or bad `[state.hub]` fails `settings` while still verifying `schemas`.
+    let missing_file = dir.path().join("absent.toml");
+    let missing_arg = missing_file.to_str().unwrap();
+    for cmd in [&["health"][..], &["state", "health"][..]] {
+        let mut line = cmd.to_vec();
+        line.extend(["--json", "--host-file", missing_arg]);
+        let (code, out, err) = run(&line);
+        assert_eq!(code, EXIT_FAIL, "{cmd:?}");
+        assert_eq!(err, "state: a check failed\n");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(check_of(&report, "settings")["level"], "fail");
+        assert!(check_of(&report, "settings")["fix"].is_string());
+        assert_eq!(check_of(&report, "schemas")["level"], "ok");
+    }
+
+    for bad_toml in [
+        "[other]\nx = 1\n",
+        "[state\nbroken",
+        "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\n",
+        "[state.hub]\nurl = \"nats://127.0.0.1:4222\"\ncredential = \"x\"\nextra = 1\n",
+        "[state.hub]\nurl = \"   \"\ncredential = \"x\"\n",
+    ] {
+        fs::write(&host_file, bad_toml).unwrap();
+        let (code, out, _) = run(&state_json);
+        assert_eq!(code, EXIT_FAIL, "{bad_toml:?}");
+        let report: Value = serde_json::from_str(&out).unwrap();
+        assert_health_v1(&mut schemas, &report);
+        assert_eq!(
+            check_of(&report, "settings")["level"],
+            "fail",
+            "{bad_toml:?}"
+        );
+        assert_eq!(check_of(&report, "schemas")["level"], "ok", "{bad_toml:?}");
+    }
+
+    // Configured URL (including password-only userinfo) is never echoed in either format.
+    let secret = "pw".repeat(8);
+    for url in [
+        format!("nats://user:{secret}@127.0.0.1:4222"),
+        format!("nats://:{secret}@127.0.0.1:4222"),
+    ] {
+        write_host(&url, &cred);
+        for cmd in [&state_plain[..], &state_json[..]] {
+            let (code, out, _) = run(cmd);
+            assert_eq!(code, EXIT_OK);
+            assert!(!out.contains(&secret), "{out}");
+            assert!(!out.contains("127.0.0.1:4222"), "{out}");
+        }
+    }
+
+    // `state health` rejects extra arguments and `--request` with Usage (exit 2).
+    let (code, out, err) = run(&["state", "health", "extra", "--host-file", host_arg]);
+    assert_eq!((code, &*out), (EXIT_USAGE, ""));
+    assert!(!err.is_empty());
+
+    let req_args = ["state", "health", "--request", "-", "--host-file", host_arg];
+    let (code, out, err) = run_program_with(&req_args, "{}", BTreeMap::new());
+    assert_eq!((code, &*out), (EXIT_USAGE, ""));
+    assert!(!err.is_empty());
+}
