@@ -15,12 +15,14 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines, Take,
+};
 
+use super::child::Cli;
 use super::renewal::{Staged, signed_in};
 use super::{Config, VARIABLE, auth, keychain};
 use hgl_ai_kit::adaptor::binding::account_ok;
-use hgl_ai_kit::adaptor::proc;
 
 /// The most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -66,10 +68,50 @@ pub fn request(v: &Value) -> Result<(&str, &str), String> {
     Ok((account, by))
 }
 
+type Output<R> = Lines<BufReader<Take<R>>>;
+
+async fn read_prompt<R: AsyncRead + Unpin>(
+    lines: &mut Output<R>,
+) -> (Option<String>, Option<String>) {
+    let mut address = None;
+    let mut device_code = None;
+    for _ in 0..MAX_LINES {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if let Some(code) = line.strip_prefix("Device code: ").filter(|s| !s.is_empty()) {
+                    device_code = Some(code.to_owned());
+                }
+                if let Some(m) = ADDRESS.find(&line) {
+                    address = Some(m.as_str().to_string());
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (address, device_code)
+}
+
+async fn drain_prompt(
+    search: impl std::future::Future<Output = (Option<String>, Option<String>)>,
+    wait: Duration,
+) -> (Option<String>, Option<String>) {
+    tokio::time::timeout(wait, search).await.unwrap_or((None, None))
+}
+
+async fn drain<R: AsyncRead + Unpin>(lines: Output<R>) -> Result<(), Failed> {
+    let mut stream = lines.into_inner().into_inner().into_inner();
+    tokio::io::copy(&mut stream, &mut tokio::io::sink())
+        .await
+        .map_err(|e| local(format!("reading login output: {e}")))?;
+    Ok(())
+}
+
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
 /// line, `None` at the end of input), read off the runtime's thread so that the sign-in
 /// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
-/// for the program, an event for a test. The CLI is then killed and reaped.
+/// for the program, an event for a test. The CLI is then killed and reaped, and its exit
+/// ends the sign-in with whatever it left running.
 pub async fn login(
     cfg: &Config,
     account: &str,
@@ -103,57 +145,62 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
-    let base = keychain::command(&cfg.program, &cfg.env, None)
+    let cleanup = cfg.cleanup();
+    let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
-    let mut cmd = tokio::process::Command::from(base);
     cmd.env(VARIABLE, staged.dir())
         .args(["auth", "login"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| {
+        .stderr(Stdio::null());
+    let mut cli = Cli::spawn(cmd, cleanup).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             failed("not-available", "the CLI is not installed")
         } else {
             local(format!("could not start the CLI: {e}"))
         }
     })?;
-    // The CLI leads its own session (`unattended::command`), so its group is its id.
-    let group = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .filter(|g| *g > 1);
-    let mut stdin = child.stdin.take();
-    let stdout = child.stdout.take();
+    let mut stdin = cli.child.stdin.take();
+    let stdout = cli.child.stdout.take();
+    let waiting = |e| local(format!("waiting for the CLI: {e}"));
     let flow = async {
         let stdout = stdout.ok_or_else(|| failed("refused", "no output"))?;
         let mut lines = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
-        let mut address = None;
-        let mut device_code = None;
-        for _ in 0..MAX_LINES {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    if let Some(code) = line.strip_prefix("Device code: ").filter(|s| !s.is_empty())
-                    {
-                        device_code = Some(code.to_owned());
-                    }
-                    if let Some(m) = ADDRESS.find(&line) {
-                        address = Some(m.as_str().to_string());
-                        break;
-                    }
+        let mut exited_status = None;
+        let (address, device_code) = {
+            let search = read_prompt(&mut lines);
+            tokio::pin!(search);
+            tokio::select! {
+                found = &mut search => found,
+                // It may have shown the address just before its exit.
+                status = cli.wait() => {
+                    exited_status = Some(status.map_err(waiting)?);
+                    drain_prompt(search, cleanup.drain).await
                 }
-                _ => break,
             }
-        }
+        };
         let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
+        let sent = std::cell::Cell::new(false);
         let shown = if by == "device" {
             let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
             out(&json!({"line": "code", "address": address, "code": code}));
             drop(stdin.take());
+            sent.set(true);
             code
         } else {
             out(&json!({"line": "code", "address": address}));
+            address
+        };
+        if let Some(status) = exited_status {
+            if !sent.get() {
+                return Err(failed("refused", "the CLI ended before it had the code"));
+            }
+            return Ok::<_, Failed>((status.success(), shown));
+        }
+        let submit = async {
+            if by == "device" {
+                return Ok(());
+            }
             let code = pasted
                 .await
                 .map(|c| c.trim().to_string())
@@ -165,44 +212,40 @@ pub async fn login(
                     .map_err(|e| failed("refused", format!("giving the CLI the code: {e}")))?;
                 drop(w);
             }
-
-            address
+            sent.set(true);
+            Ok(())
         };
-        // Read on, so that the CLI is never stopped by a full pipe.
-        while let Ok(Some(_)) = lines.next_line().await {}
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
+        let talk = async { tokio::try_join!(submit, drain(lines)) };
+        // The exit ends it: no person is waited for, nor a helper that holds a pipe.
+        tokio::select! {
+            biased;
+            exited = cli.exited() => exited,
+            told = talk => {
+                told?;
+                cli.exited().await
+            }
+        }
+        .map_err(waiting)?;
+        if !sent.get() {
+            return Err(failed("refused", "the CLI ended before it had the code"));
+        }
+        let status = cli.wait().await.map_err(waiting)?;
         Ok::<_, Failed>((status.success(), shown))
     };
     let done = tokio::select! {
         r = flow => Some(r),
         () = give_up => None,
     };
-    if !matches!(done, Some(Ok(_))) {
-        // A sign-in that failed or was given up takes its CLI with it: its group killed
-        // while the CLI is not yet waited for (so the group is still its own), then the
-        // CLI waited for.
-        if let Some(g) = group {
-            // SAFETY: killpg(2) only sends a signal.
-            unsafe { libc::killpg(g, libc::SIGKILL) };
-        }
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        // And what is left of its group is gone before the login answers (v2's reap).
-        if group.is_some() {
-            let tree = proc::TreeId {
-                marker: None,
-                pgid: group,
-            };
-            let grace = cfg.limits.kill_grace;
-            proc::reap(&tree, Duration::ZERO, grace).await;
-        }
-    }
     let (ok, shown) = match done {
-        Some(r) => r?,
-        None => return Err(failed("timed-out", "the sign-in was not done in time")),
+        Some(Ok(ok)) => ok,
+        // A sign-in that failed or was given up takes its CLI with it.
+        failure => {
+            cli.kill().await;
+            return Err(match failure {
+                Some(Err(e)) => e,
+                _ => failed("timed-out", "the sign-in was not done in time"),
+            });
+        }
     };
     if !ok || !auth::present(staged.dir()) {
         return Err(failed("refused", "the CLI did not sign the login in"));
@@ -312,5 +355,31 @@ mod tests {
         assert_eq!(err.code, None, "{err:?}");
         assert!(err.error.contains("separate"), "{err:?}");
         assert!(!native.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_prompt_honors_drain_timeout_and_reads_buffered_prompt() {
+        for secs in [1u64, 6] {
+            let (_writer, reader) = tokio::io::duplex(64);
+            let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+            let before = tokio::time::Instant::now();
+            let got = drain_prompt(read_prompt(&mut lines), Duration::from_secs(secs)).await;
+            let after = tokio::time::Instant::now();
+            assert_eq!(got, (None, None));
+            assert_eq!(after.duration_since(before), Duration::from_secs(secs));
+        }
+
+        let (mut writer, reader) = tokio::io::duplex(128);
+        writer
+            .write_all(b"Device code: ABCD-EFGH\nhttps://login.example/device\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader.take(MAX_OUTPUT)).lines();
+        let before = tokio::time::Instant::now();
+        let got = drain_prompt(read_prompt(&mut lines), Duration::from_secs(6)).await;
+        let after = tokio::time::Instant::now();
+        let url = "https://login.example/device";
+        assert_eq!(got, (Some(url.into()), Some("ABCD-EFGH".into())));
+        assert_eq!(after.duration_since(before), Duration::ZERO);
     }
 }

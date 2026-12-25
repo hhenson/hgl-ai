@@ -289,6 +289,7 @@ pub struct Sources<'a> {
     pub claude: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
+    pub cleanup: super::child::Cleanup,
 }
 
 /// `usage`: the login's record. A login with no saved credentials is not signed in,
@@ -337,7 +338,7 @@ pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<Strin
     cmd.env(super::VARIABLE, src.dir)
         .args(args)
         .stderr(std::process::Stdio::null());
-    let (ok, bytes) = output(cmd, LIMIT, src.timeout).await.map_err(|e| {
+    let (ok, bytes) = output(cmd, LIMIT, src.timeout, src.cleanup).await.map_err(|e| {
         Skipped::new(match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => "CLI is not installed",
             Failure::Start(_) => "could not start CLI",

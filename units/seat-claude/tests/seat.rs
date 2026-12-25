@@ -1001,11 +1001,42 @@ fn describe_and_health_read_the_cli() {
     // hgl-ai#3765: the time in force is shown, and a bad one stops nothing.
     let shown = "the transcript of an ended task is kept for 14d";
     assert!(health.stdout.contains(shown), "{}", health.stdout);
+    let timeouts = "cleanup_timeout 5s, drain_timeout 2s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
     h.set("keep_transcripts = \"soon\"");
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     let shown = format!("{shown}: keep_transcripts is not a duration");
     assert!(health.stdout.contains(&shown), "{}", health.stdout);
+}
+
+#[test]
+fn bad_or_zero_cleanup_and_drain_timeouts_keep_last_good_and_never_stop_turns() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let base = std::fs::read_to_string(&h.host_file).unwrap();
+    let set = |extra: &str| {
+        std::fs::write(&h.host_file, format!("{base}{extra}\n")).unwrap();
+    };
+
+    set("cleanup_timeout = \"9s\"\ndrain_timeout = \"4s\"");
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let timeouts = "cleanup_timeout 9s, drain_timeout 4s";
+    assert!(health.stdout.contains(timeouts), "{}", health.stdout);
+
+    set("cleanup_timeout = \"0s\"\ndrain_timeout = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    for part in [
+        "cleanup_timeout: must be greater than 0s",
+        "drain_timeout: not a duration",
+        "cleanup_timeout 9s, drain_timeout 4s",
+    ] {
+        assert!(health.stdout.contains(part), "{}: {part}", health.stdout);
+    }
+    assert_eq!(h.run("claude-a", 1, OPUS, None, "do the task").code, 0);
 }
 
 /// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
