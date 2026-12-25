@@ -12,7 +12,7 @@ one at a time and a layer near its cap only calls for a back-test.
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name`, `test-sleeps` |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `level`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 | `layers` | `layer-head`, `layer-form`, `layer-record`, `layer-line`, `layer-glossary`, `layer-cap`, `layer-near-cap` |
@@ -23,6 +23,14 @@ value. A branch beside one that matches everything only rules out, so it may com
 list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b`; a reader
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
+
+`level` holds the state-level rule (hgl-ai#2445; `design/v3/3-contracts.md`, point 6;
+`contracts/README.md`): any top-level `description` containing `Level:` must declare
+`Level: the task's.` or `Level: the model's.` (explanatory text after it is allowed).
+Against `--base`, dropping an existing `Level:` declaration is refused, and every newly
+added task- or worker-state contract (`handoff.*`, `cmd.tree.*`, stateful `cmd.seat.*`,
+task/worker `doc.*`, or a new major version of a contract that declared `Level:`) must
+carry a valid one.
 
 Such a branch must ask for a property that is new. In a schema that others refer to, one is
 new where the schema did not name it before the change, and no caller names it before or
@@ -165,8 +173,7 @@ of `crates/`.
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
 on real time and timer loops in tests (a later task of this unit). The platform
-and release list checks of page 5 come with the release unit; the level rule
-of `contracts` (hgl-ai#2445) comes as a later change.
+and release list checks of page 5 come with the release unit.
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`

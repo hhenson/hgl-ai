@@ -829,6 +829,165 @@ fn find_open_lists(schema: &Value, at: &str, found: &mut Vec<OpenList>) {
     }
 }
 
+const LEVEL_TAG: &str = "Level:";
+const LEVEL_MSG: &str =
+    "top description Level: must read `Level: the task's.` or `Level: the model's.`";
+
+/// The two state levels a contract may declare (`design/v3/3-contracts.md`, point 6;
+/// `contracts/README.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Task,
+    Model,
+}
+
+/// What a schema's top-level `description` declares about its state level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLevel {
+    Absent,
+    Valid(Level),
+    Invalid(&'static str),
+}
+
+/// Reads the `Level:` declaration in a schema's top-level `description`, if present.
+pub fn state_level(schema: &Value) -> StateLevel {
+    let Some(text) = schema.get("description").and_then(Value::as_str) else {
+        return StateLevel::Absent;
+    };
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(LEVEL_TAG) {
+        let idx = offset + pos;
+        let next = idx + LEVEL_TAG.len();
+        if idx == 0 || text[..idx].ends_with(char::is_whitespace) {
+            found.push(&text[next..]);
+        }
+        offset = next;
+    }
+    let &[rest] = found.as_slice() else {
+        return if found.is_empty() {
+            StateLevel::Absent
+        } else {
+            StateLevel::Invalid("top description declares Level: more than once")
+        };
+    };
+    let (level, tail) = if let Some(tail) = rest.strip_prefix(" the task's") {
+        (Level::Task, tail)
+    } else if let Some(tail) = rest.strip_prefix(" the model's") {
+        (Level::Model, tail)
+    } else {
+        return StateLevel::Invalid(LEVEL_MSG);
+    };
+    if valid_level_tail(tail) {
+        StateLevel::Valid(level)
+    } else {
+        StateLevel::Invalid(LEVEL_MSG)
+    }
+}
+
+fn valid_level_tail(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    if let Some(after) = tail.strip_prefix('.') {
+        return after.is_empty() || after.starts_with(char::is_whitespace);
+    }
+    if let Some(after) = tail.strip_prefix([',', ';']) {
+        return after.starts_with(char::is_whitespace) && !after.trim().is_empty();
+    }
+    tail.starts_with(" (")
+}
+
+fn is_doc_state_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "task" | "worker" | "seat" | "handoff" | "bundle" | "pr" | "timeline" | "blocked"
+    )
+}
+
+fn is_doc_state_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "task" | "worker" | "workers" | "seat" | "seat_parts" | "binding" | "bindings" | "session"
+    )
+}
+
+fn is_seat_state_prop(name: &str) -> bool {
+    is_doc_state_prop(name) || name == "session_id"
+}
+
+/// Whether a newly added contract schema holds state of a task or of a worker and must
+/// declare `Level: the task's.` or `Level: the model's.` in its top `description`.
+pub fn requires_level(path: &str, schema: &Value) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let bare = file.strip_suffix(".schema.json").unwrap_or(file);
+    if bare.starts_with("handoff.") || bare.starts_with("cmd.tree.") {
+        return true;
+    }
+    if bare.starts_with("cmd.seat.") {
+        return has_seat_state(schema);
+    }
+    let Some(rest) = bare.strip_prefix("doc.") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('.').collect();
+    if parts.len() >= 3 && is_doc_state_kind(parts[1]) {
+        return true;
+    }
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    let top_ref = map.get("$ref").and_then(Value::as_str);
+    if top_ref.is_some_and(is_state_ref) {
+        return true;
+    }
+    if parts.len() >= 3 {
+        if has_any_key(map, is_doc_state_prop) {
+            return true;
+        }
+        let req = str_list(map, "required");
+        if req.contains(&"repo") && (req.contains(&"issue") || req.contains(&"pr")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_state_ref(reference: &str) -> bool {
+    let file = reference.split('#').next().unwrap_or(reference);
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let prefixes = ["handoff.", "binding.", "seat-parts."];
+    prefixes.iter().any(|p| name.starts_with(p))
+}
+
+fn has_any_key(map: &Map<String, Value>, matching: fn(&str) -> bool) -> bool {
+    let props = map.get("properties").and_then(Value::as_object);
+    let req = str_list(map, "required");
+    props.is_some_and(|p| p.keys().any(|k| matching(k))) || req.into_iter().any(matching)
+}
+
+fn has_seat_state(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    let top_ref = map.get("$ref").and_then(Value::as_str);
+    if top_ref.is_some_and(is_state_ref) || has_any_key(map, is_seat_state_prop) {
+        return true;
+    }
+    if let Some(props) = map.get("properties").and_then(Value::as_object)
+        && props.values().any(has_seat_state)
+    {
+        return true;
+    }
+    for word in ["items", "additionalProperties"] {
+        if map.get(word).is_some_and(has_seat_state) {
+            return true;
+        }
+    }
+    let branches = map.get("oneOf").and_then(Value::as_array);
+    branches.is_some_and(|list| list.iter().any(has_seat_state))
+}
+
 /// Whether `value`, an example, holds the property that `compare` listed in `added` by
 /// its path (`properties.a.properties.x`, through `items`, `additionalProperties` and
 /// the branches of `oneOf`), at that place and not elsewhere. An example that is a whole
@@ -1552,5 +1711,122 @@ mod tests {
             &map,
             "properties.m.oneOf[0].additionalProperties.properties.x"
         ));
+    }
+
+    #[test]
+    fn state_level_parses_valid_and_rejects_malformed_declarations() {
+        for absent in [
+            json!({}),
+            json!({"description": "A plain contract."}),
+            json!({"description": "Mentions `Level:` in prose."}),
+            json!({"description": "TopLevel: ignored."}),
+        ] {
+            assert_eq!(state_level(&absent), StateLevel::Absent, "{absent}");
+        }
+        for task in [
+            "Level: the task's.",
+            "doc.state.task: row. Level: the task's.",
+            "doc.state.task: row. Level: the task's",
+            "doc.forge.risk: row. Level: the task's.\n\nWriting.",
+            "evt.tester.run: row. Level: the task's, where it names a task.",
+            "doc.bridge.seat: row. Level: the task's (page 2, the two levels of state).",
+        ] {
+            let schema = json!({"description": task});
+            assert_eq!(
+                state_level(&schema),
+                StateLevel::Valid(Level::Task),
+                "{task}"
+            );
+        }
+        for model in [
+            "Level: the model's.",
+            "doc.bridge.bundle: row. Level: the model's, for `session`; task by ref.",
+            "cmd.seat.run: row. Level: the model's (the session it continues).",
+        ] {
+            let schema = json!({"description": model});
+            assert_eq!(
+                state_level(&schema),
+                StateLevel::Valid(Level::Model),
+                "{model}"
+            );
+        }
+        for bad in [
+            "Level: task.",
+            "Level: model.",
+            "Level: the fleet's.",
+            "Level: ",
+            "Level:the task's.",
+            "Level: the task's or the model's.",
+            "Level: the task's,",
+            "Level: the task's. Level: the model's.",
+        ] {
+            let schema = json!({"description": bad});
+            assert!(
+                matches!(state_level(&schema), StateLevel::Invalid(_)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_level_identifies_task_and_worker_state_contracts() {
+        for (path, schema) in [
+            ("contracts/roles/handoff.v2.schema.json", json!({})),
+            ("contracts/tree/cmd.tree.prune.v1.schema.json", json!({})),
+            (
+                "contracts/seat/cmd.seat.export.v2.schema.json",
+                json!({"properties": {"request": {"properties": {"binding": {}}}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.run.v2.schema.json",
+                json!({"oneOf": [{"$ref": "../bridge/seat-parts.v1.schema.json"}]}),
+            ),
+            (
+                "contracts/demo/doc.demo.task.v1.schema.json",
+                json!({"type": "object"}),
+            ),
+            (
+                "contracts/demo/doc.demo.worker.v1.schema.json",
+                json!({"type": "object"}),
+            ),
+            (
+                "contracts/demo/doc.demo.note.v1.schema.json",
+                json!({"properties": {"seat": {"type": "string"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.state.v1.schema.json",
+                json!({"required": ["repo", "issue"]}),
+            ),
+            (
+                "contracts/demo/doc.demo.summary.v1.schema.json",
+                json!({"$ref": "../roles/handoff.v1.schema.json"}),
+            ),
+        ] {
+            assert!(requires_level(path, &schema), "{path}");
+        }
+        for (path, schema) in [
+            (
+                "contracts/demo/evt.demo.done.v1.schema.json",
+                json!({"properties": {"task": {"type": "string"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.host.v1.schema.json",
+                json!({"required": ["host"], "properties": {"host": {"type": "string"}}}),
+            ),
+            (
+                "contracts/rules/doc.rules.v3.schema.json",
+                json!({"properties": {"seat": {"type": "object"}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.describe.v2.schema.json",
+                json!({"properties": {"args": {"type": "array"}, "exit": {"type": "integer"}}}),
+            ),
+            (
+                "contracts/demo/doc.demo.release.v1.schema.json",
+                json!({"required": ["repo"], "properties": {"repo": {}, "issue": {}}}),
+            ),
+        ] {
+            assert!(!requires_level(path, &schema), "{path}");
+        }
     }
 }
