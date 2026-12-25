@@ -21,10 +21,12 @@ impl Command for Cli {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
+        let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+        let rest = args.strip_prefix(&["deploy"]).unwrap_or(&args);
+        if ctx.request.is_some() && matches!(rest, ["override", ..]) {
+            return Err(cli::Usage("override takes no --request".into()).into());
+        }
         if let Some(done) = override_ways(&ctx.args) {
-            if ctx.request.is_some() {
-                return Err(cli::Usage("override takes no --request".into()).into());
-            }
             return Ok(done);
         }
         let options = Options::load(&ctx.host_file()?)?;
@@ -145,9 +147,20 @@ mod tests {
             assert_eq!(parsed, expected);
         }
 
-        let (code, out, err) = call(&["deploy", "override", "--request", "-"], "{}");
-        assert_eq!(code, cli::EXIT_USAGE);
-        assert!(out.is_empty(), "{out}");
-        assert!(err.contains("override takes no --request"), "{err}");
+        let want = "override takes no --request";
+        for line in [
+            "deploy override --request -",
+            "override --request -",
+            "deploy override skip msg-1 --reason stuck --request -",
+            "deploy override unskip msg-1 --reason retry --request -",
+            "override skip msg-1 --reason stuck --request -",
+            "override unskip msg-1 --reason retry --request -",
+        ] {
+            let args: Vec<&str> = line.split(' ').collect();
+            let (code, out, err) = call(&args, "{}");
+            assert_eq!(code, cli::EXIT_USAGE, "{line}");
+            assert!(out.is_empty(), "{line}: {out}");
+            assert!(err.contains(want), "{line}: {err}");
+        }
     }
 }

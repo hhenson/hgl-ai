@@ -1641,6 +1641,7 @@ impl Unit for Deploy {
 }
 
 const OVERRIDE_WAYS: [&str; 4] = ["roll", "end", SKIP, UNSKIP];
+const MAX_REASON_CHARS: usize = 4096;
 
 const OVERRIDE_USAGE: &str = "\
 usage: hgl-ai deploy override WAY ITEM --reason TEXT [--thread ID] [--id ID]
@@ -1687,6 +1688,9 @@ fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
         let [value, tail @ ..] = tail else {
             return Err(override_usage(format!("{flag} needs a value")));
         };
+        if value.starts_with("--") {
+            return Err(override_usage(format!("{flag} needs a value")));
+        }
         if slot.replace(*value).is_some() {
             return Err(override_usage(format!("{flag} is given twice")));
         }
@@ -1695,6 +1699,10 @@ fn skip_override_draft(way: &str, args: &[&str]) -> Result<Draft> {
     let reason = reason
         .filter(|r| !r.trim().is_empty())
         .ok_or_else(|| override_usage("--reason required"))?;
+    if reason.chars().count() > MAX_REASON_CHARS {
+        let why = format!("--reason is over {MAX_REASON_CHARS} characters");
+        return Err(override_usage(why));
+    }
     if let Some(id) = id.filter(|id| !is_id(id)) {
         return Err(override_usage(format!("--id {id:?} is not a request id")));
     }
@@ -1931,6 +1939,11 @@ mod tests {
             "deploy override skip msg-1 --build 20261218-021505-7f3a05 --reason a",
             "deploy override skip msg-1 --reason a --id bad.id",
             "deploy override skip msg-1 --reason a --thread not-a-thread",
+            "deploy override skip msg-1 --reason --id",
+            "deploy override unskip msg-1 --reason --thread",
+            "deploy override skip msg-1 --reason --id r1",
+            "deploy override skip msg-1 --thread --reason stuck",
+            "deploy override skip msg-1 --id --reason stuck",
         ] {
             let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
             let err = command(&hub, &args).await.unwrap_err();
@@ -1941,10 +1954,16 @@ mod tests {
         let blank_reason = words(&["deploy", "override", "unskip", "m", "--reason", "   "]);
         let mut long_id = words(&["deploy", "override", "skip", "m", "--reason", "stuck"]);
         long_id[3] = "x".repeat(161);
-        for args in [empty_id, blank_reason, long_id] {
+        let mut long_reason = words(&["deploy", "override", "skip", "m", "--reason", "r"]);
+        long_reason[5] = "r".repeat(MAX_REASON_CHARS + 1);
+        for args in [empty_id, blank_reason, long_id, long_reason] {
             let err = command(&hub, &args).await.unwrap_err();
             assert!(err.is::<Usage>(), "{args:?}: {err:#}");
         }
+
+        let max_reason = "r".repeat(MAX_REASON_CHARS);
+        let ok = skip_override_draft(SKIP, &["msg-1", "--reason", &max_reason]);
+        assert!(ok.is_ok(), "{ok:?}");
 
         let bogus = words(&["deploy", "override", "bogus"]);
         let err = command(&hub, &bogus).await.unwrap_err();
