@@ -1779,7 +1779,10 @@ mod tests {
         // Refused retry ID linked only via `retried` resolves to unit `tester`.
         let retry_line = text.lines().find(|l| l.contains(B_RETRY)).unwrap();
         assert!(retry_line.contains("tester"), "{retry_line}");
-        assert!(retry_line.contains("refused (still in force)"), "{retry_line}");
+        assert!(
+            retry_line.contains("refused (still in force)"),
+            "{retry_line}"
+        );
         assert!(text.contains("Units:\n"), "{text}");
         assert!(text.contains(&V_A[..12]), "{text}");
         assert!(text.contains(&V_0[..12]), "{text}");
@@ -2007,7 +2010,10 @@ mod tests {
         let full = status(&client, &[]).await;
         let text = render(&full);
         let line_a = find_line(&text, "host-a  builder");
-        assert!(line_a.contains(&format!("wanted build {B_BLD_2}")), "{line_a}");
+        assert!(
+            line_a.contains(&format!("wanted build {B_BLD_2}")),
+            "{line_a}"
+        );
         assert!(line_a.contains("waiting for host-a"), "{line_a}");
         let line_b = find_line(&text, "host-b  builder");
         assert!(line_b.ends_with("idle   -"), "{line_b}");
@@ -2153,7 +2159,10 @@ mod tests {
         let a = status(&client, &["--host", "host-a"]).await;
         assert!(a["set"]["blocked"].is_string());
         let a_text = render(&a);
-        assert!(a_text.contains("Blocked: host-a does not report"), "{a_text}");
+        assert!(
+            a_text.contains("Blocked: host-a does not report"),
+            "{a_text}"
+        );
         assert!(a_text.contains("signed build missing"), "{a_text}");
     }
 
@@ -2188,7 +2197,10 @@ mod tests {
         let val = status(&client, &["--waiting"]).await;
         assert_eq!(keys(&val["hosts"]), vec!["doc.deploy.host.host-a"]);
         let text = render(&val);
-        assert!(text.contains("Blocked: line1\\nline2\\tbad\\u{1b}[31m"), "{text}");
+        assert!(
+            text.contains("Blocked: line1\\nline2\\tbad\\u{1b}[31m"),
+            "{text}"
+        );
         assert!(text.contains("pending notify ord-99"), "{text}");
         assert!(!text.contains('\t'), "{text}");
         assert!(!text.contains('\x1b'), "{text}");
