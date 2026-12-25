@@ -244,19 +244,7 @@ async fn turn(
     // The tag names the session that this binding continues next. It is written before
     // `started` goes out, so that a run ended from outside (cap) after it still leaves
     // its session named for export, --resume and forget; again at the end if it changed.
-    let earlier = session::read_tag(&dir).and_then(|t| t.runtime_version);
-    let tag_of = |id: &str, version: Option<&String>| Tag {
-        name: r.binding.session_name(&r.model),
-        id: id.to_string(),
-        model: r.model.clone(),
-        runtime_version: version.cloned().or_else(|| earlier.clone()),
-    };
-    let write = |tag: &Tag| {
-        if let Err(e) = session::write_tag(&dir, tag) {
-            tracing::warn!("writing the session's tag: {e}");
-        }
-    };
-    let mut written: Option<Tag> = None;
+    let mut tags = TagState::new(&dir, &r.binding, &r.model);
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
@@ -277,10 +265,9 @@ async fn turn(
             && let Some(id) = parser.session_id()
         {
             started = true;
-            let tag = tag_of(id, parser.version.as_ref());
-            write(&tag);
-            written = Some(tag);
-            out(&json!({"line": "started", "session_id": id}));
+            if tags.record(id, parser.version.as_ref()) {
+                out(&json!({"line": "started", "session_id": id}));
+            }
         }
         let now = parser.limit();
         if now.is_some() && now != limit {
@@ -333,11 +320,9 @@ async fn turn(
     let version = parser.version.clone();
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if let Some(id) = &parsed.session_id {
-        let tag = tag_of(id, version.as_ref());
-        if written.as_ref() != Some(&tag) {
-            write(&tag);
-        }
+        tags.record(id, version.as_ref());
     }
+    tags.settle(&mut parsed);
     if let Some(why) = &denied {
         fail(&mut parsed, why);
     }
@@ -470,6 +455,61 @@ fn fail(parsed: &mut Parsed, why: &str) {
     }
     parsed.result_ok = Some(false);
     parsed.error = Some(why.chars().take(500).collect());
+}
+
+struct TagState<'a> {
+    dir: &'a Path,
+    name: String,
+    model: &'a str,
+    earlier: Option<String>,
+    written: Option<Tag>,
+    error: Option<std::io::Error>,
+}
+
+impl<'a> TagState<'a> {
+    fn new(dir: &'a Path, binding: &Binding, model: &'a str) -> Self {
+        let earlier = session::read_tag(dir).and_then(|t| t.runtime_version);
+        Self {
+            dir,
+            name: binding.session_name(model),
+            model,
+            earlier,
+            written: None,
+            error: None,
+        }
+    }
+
+    fn record(&mut self, id: &str, version: Option<&String>) -> bool {
+        let tag = Tag {
+            name: self.name.clone(),
+            id: id.to_string(),
+            model: self.model.to_string(),
+            runtime_version: version.cloned().or_else(|| self.earlier.clone()),
+        };
+        if self.written.as_ref() == Some(&tag) {
+            return true;
+        }
+        match session::write_tag(self.dir, &tag) {
+            Ok(()) => {
+                self.written = Some(tag);
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                tracing::warn!("writing the session's tag: {e}");
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+
+    fn settle(self, parsed: &mut Parsed) {
+        if let Some(e) = self.error {
+            // The CLI ran. Preserve its exit status but give roles no session proof.
+            parsed.session_id = None;
+            fail(parsed, &format!("writing the session's tag: {e}"));
+        }
+    }
 }
 
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
@@ -727,5 +767,56 @@ mod tests {
         symlink(outside.path(), &dir_link).unwrap();
         assert!(write_capture(&dir_link, &captured).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_tag_write_retries_and_fails_run_instead_of_pointing_to_old_session() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let b = Binding::from_value(&json!({
+            "seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12},
+            "number": 1,
+        }))
+        .unwrap();
+        let old = Tag {
+            name: b.session_name("claude-opus-5-5"),
+            id: "old-id".into(),
+            model: "claude-opus-5-5".into(),
+            runtime_version: Some("2.1.0".into()),
+        };
+        session::write_tag(dir, &old).unwrap();
+
+        let huge = "v".repeat(session::MAX_TAG as usize);
+        let mut tags = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!tags.record("new-id", Some(&huge)));
+        assert!(tags.written.is_none());
+        assert_eq!(session::read_tag(dir), Some(old.clone()));
+        // A second attempt still runs because the failed write was not recorded as complete.
+        assert!(!tags.record("new-id", Some(&huge)));
+        let mut parsed = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        tags.settle(&mut parsed);
+        assert!(!parsed.success(true));
+        assert_eq!(parsed.session_id, None);
+        let error = parsed.error.as_deref().unwrap();
+        assert!(error.starts_with("writing the session's tag:"));
+        assert_eq!(session::read_tag(dir), Some(old));
+
+        // If a retry succeeds with a bounded version, the new session is kept.
+        let mut recovered = TagState::new(dir, &b, "claude-opus-5-5");
+        assert!(!recovered.record("new-id", Some(&huge)));
+        assert!(recovered.record("new-id", Some(&"2.1.1".to_string())));
+        let mut ok = Parsed {
+            session_id: Some("new-id".into()),
+            result_ok: Some(true),
+            ..Default::default()
+        };
+        recovered.settle(&mut ok);
+        assert!(ok.success(true));
+        assert_eq!(ok.session_id.as_deref(), Some("new-id"));
+        assert_eq!(session::read_tag(dir).unwrap().id, "new-id");
     }
 }

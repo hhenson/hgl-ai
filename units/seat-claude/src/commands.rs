@@ -932,4 +932,72 @@ mod tests {
         let kept = session::find(&dir, "id-1").unwrap();
         assert_eq!(std::fs::read_to_string(kept).unwrap(), original);
     }
+
+    #[test]
+    fn where_and_forget_separate_mixed_case_bindings_from_unsuffixed_paths() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+
+        let d = tempfile::tempdir().unwrap();
+        let cfg = cfg(d.path());
+        let login = cfg.logins.create("claude-a").unwrap();
+
+        let legacy_dir = login.join("sessions/worker.impl.Demo.12.2");
+        private_dir(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("legacy.txt"), "legacy session").unwrap();
+        let legacy_mark = login.join("sessions/.forgotten/worker.impl.Demo.12.2");
+        private_dir(legacy_mark.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_mark, "legacy-id\n").unwrap();
+
+        let mixed = binding(json!({
+            "kind": "worker",
+            "role": "impl",
+            "repo": "Demo",
+            "issue": 12,
+        }));
+        let mixed_req = json!({"account": "claude-a", "binding": mixed});
+        let out = where_(&cfg, &mixed_req).unwrap();
+        let mixed_dir = PathBuf::from(out["dir"].as_str().unwrap());
+        assert!(mixed_dir.is_dir());
+        assert!(
+            mixed_dir.ends_with("sessions/worker.impl.demo.12.2~8"),
+            "{}",
+            mixed_dir.display()
+        );
+        let b = Binding::from_value(&mixed).unwrap();
+        session::write_tag(
+            &mixed_dir,
+            &session::Tag {
+                name: b.session_name("claude-opus-5-5"),
+                id: "mixed-id".into(),
+                model: "claude-opus-5-5".into(),
+                runtime_version: Some("2.1.0".into()),
+            },
+        )
+        .unwrap();
+
+        let forgotten = forget(&cfg, &mixed_req).unwrap();
+        assert_eq!(forgotten, json!({"forgotten": true}));
+        assert!(!mixed_dir.exists());
+        let mixed_mark = login.join("sessions/.forgotten/worker.impl.demo.12.2~8");
+        let mark_text = std::fs::read_to_string(&mixed_mark).unwrap();
+        assert!(mark_text.contains("mixed-id"));
+        let legacy_text = std::fs::read_to_string(legacy_dir.join("legacy.txt")).unwrap();
+        assert_eq!(legacy_text, "legacy session");
+        let legacy_mark_text = std::fs::read_to_string(&legacy_mark).unwrap();
+        assert_eq!(legacy_mark_text, "legacy-id\n");
+
+        // On case-insensitive volumes an unsuffixed legacy mixed-case entry aliases
+        // the all-lowercase binding's path; on case-sensitive volumes they stay separate.
+        let lower_path = login.join("sessions/worker.impl.demo.12.2");
+        let aliases_legacy = lower_path.exists();
+        let lower_req = json!({"account": "claude-a", "binding": worker()});
+        let out = where_(&cfg, &lower_req).unwrap();
+        let lower_dir = PathBuf::from(out["dir"].as_str().unwrap());
+        assert!(lower_dir.ends_with("sessions/worker.impl.demo.12.2"));
+        assert_ne!(lower_dir, mixed_dir);
+        assert_eq!(lower_dir.join("legacy.txt").exists(), aliases_legacy);
+        let forgotten = forget(&cfg, &lower_req).unwrap();
+        assert_eq!(forgotten, json!({"forgotten": true}));
+        assert_eq!(legacy_dir.exists(), !aliases_legacy);
+    }
 }

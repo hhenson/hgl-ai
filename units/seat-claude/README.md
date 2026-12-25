@@ -44,10 +44,13 @@ Ask `where` for a binding's directory rather than building the path by hand. It 
 positions when the repository name contains uppercase letters so case-insensitive storage
 keeps mixed-case bindings distinct (#2769). `forget` records forgotten sessions at
 `<login>/sessions/.forgotten/<key>` under the same key. Prior session directories and
-forgotten marks created under mixed-case names without `~<mask>` are not migrated and stay
-separate from the new paths. The binding's directory is the CLI's `CLAUDE_CONFIG_DIR` for
-that binding's runs and holds a copy of the login's saved credentials, so a binding signs
-in as its login and holds no other binding's session.
+forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
+stay separate from the new `~<mask>` mixed-case paths, but on case-insensitive storage an
+unsuffixed legacy mixed-case entry (such as `worker.impl.Demo.12.2`) aliases the
+all-lowercase binding's path (`worker.impl.demo.12.2`), so a lowercase binding can reuse
+its directory or mark, or remove the legacy directory on `forget`. The binding's directory
+is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the login's
+saved credentials, so a binding signs in as its login and holds no other binding's session.
 
 ## The transcript of an ended task
 
