@@ -37,6 +37,10 @@ account's apps, mail among them, `--disable plugins` those of plugins, and
 trust without which a checkout's `.codex/config.toml` is not read. No role's profile can
 name a server yet. The stand-in refuses a run without the three.
 
+Each run, fresh and resumed, passes `-c project_doc_max_bytes=0` (#5112) so the CLI does
+not load `AGENTS.md` from the working directory on top of the project's layer that roles
+gives it. The stand-in refuses a run without it.
+
 A result is `refused`, with the provider's message in `error`, where the provider refused
 the content, also after work (#3278), or rejected the turn before any work. Another failure
 after work is a crash.
