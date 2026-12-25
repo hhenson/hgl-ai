@@ -1,5 +1,5 @@
 //! A stop of the tester with runs under way (hgl-ai#4091).
-use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, until, waits};
+use super::stated::{CHECK, GATE_RUN, Gate, another, run_of, runs_unit, start_gated, until, waits};
 use super::*;
 
 /// One run runs, one waits for its place and one for its result. After the
@@ -15,7 +15,7 @@ async fn a_stop_finishes_what_runs_and_leaves_what_waits_to_the_next_start() {
     let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
     let (built, server) = pack_with(&p, own).await;
     let h = p.connect("tester");
-    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let (w, mut service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     deliver_build(&mut p, &mut service, &built).await;
     let first = format!("doc.tester.run.{GATE_RUN}");
     let mut first = h.doc_watch(&first).await.unwrap();
@@ -61,7 +61,7 @@ async fn a_stop_finishes_what_runs_and_leaves_what_waits_to_the_next_start() {
         assert_eq!(row["status"], "queued", "{row}");
     }
 
-    let (w, service) = start(&p, &e, dir.path()).await;
+    let (w, service) = start_gated(&p, &e, dir.path(), &[&gate]).await;
     until(&mut second, runs_unit).await;
     gate.open();
     until(&mut second, |r| r["status"] == "pass").await;
@@ -89,13 +89,20 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         let cfg = json!({"host":"test-a","root":dir.path()});
         let cfg = serde_json::from_value(cfg).unwrap();
         let (signal, signals) = futures::channel::mpsc::unbounded();
-        let served = tokio::spawn(crate::cli::serve(h.clone(), cfg, signals));
+        let pipes = gate.pipes();
+        let granted = |cfg| -> anyhow::Result<Lane> {
+            let mut lane = Lane::new(cfg)?;
+            lane.launcher.marks.push(pipes);
+            Ok(lane)
+        };
+        let served = tokio::spawn(crate::cli::serve_lane(h.clone(), cfg, signals, granted));
         let run = format!("doc.tester.run.{GATE_RUN}");
         let mut record = h.doc_watch(&run).await.unwrap();
         p.give_raw("evt.builder.built.v1", &built).unwrap();
         until(&mut record, runs_unit).await;
         // The signal finds the program at its gate.
-        gate.reached().await;
+        let ended = until(&mut record, |r| r["published"] == true);
+        gate.reached(ended).await;
         signal.unbounded_send(()).unwrap();
         if again {
             signal.unbounded_send(()).unwrap();
