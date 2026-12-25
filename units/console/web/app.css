@@ -57,12 +57,14 @@ td small, .facts small { display: block; color: var(--ink-2); }
 .badge { display: inline-block; padding: .05rem .55rem; border-radius: 1rem; background: var(--surface-2); font-weight: 600; }
 .badge.work { background: var(--accent-soft); color: var(--accent); }
 .badge.good { background: var(--good-soft); color: var(--ok-text); }
+.badge.warn { background: var(--warning-soft); color: var(--warning-text); }
 .badge.bad { background: var(--critical-soft); color: var(--critical-text); }
 .empty { margin: 0; padding: .75rem .9rem; color: var(--ink-2); }
 .facts { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin: .5rem 0 1rem; }
 .facts div { min-width: 8rem; }
 .facts dt { color: var(--ink-2); font-size: .8125rem; }
 .facts dd { margin: 0; }
+.facts dd > div + div { margin-top: .35rem; }
 nav { display: flex; flex-wrap: wrap; gap: 0 1rem; margin-right: auto; }
 nav a { white-space: nowrap; }
 nav a { color: var(--ink-2); text-decoration: none; padding: .15rem 0; border-bottom: 2px solid transparent; }
@@ -197,6 +199,7 @@ td .ready { color: var(--ok-text); font-weight: 600; }
 .wakes li { overflow-wrap: anywhere; }
 .wakes small { display: block; }
 .counts td { overflow-wrap: anywhere; }
+.schedules td, .screen-rules td, .repos td, .limits td { overflow-wrap: anywhere; }
 #words { width: 100%; margin-bottom: .75rem; padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface-1); color: inherit; font: inherit; }
 
 /* The threads: the box, the filters, and the days */
@@ -260,10 +263,13 @@ mark { border-radius: .2rem; background: var(--warning-soft); color: inherit; fo
 .thread .act li { margin: 0; padding: 0; background: none; }
 
 .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
-.strip li { padding: .65rem .85rem; }
+.strip li { padding: .65rem .85rem; overflow-wrap: anywhere; }
 .strip small { display: block; color: var(--ink-2); line-height: 1.45; }
+.strip .good, td .good { color: var(--ok-text); }
 .strip .bad, td .bad { color: var(--critical-text); }
 .strip .warn, td .warn { color: var(--warning-text); }
+.eligibility { margin: .25rem 0 .6rem; }
+section > div.card + div.card, section > p.card + div.card { margin-top: .75rem; }
 .strip .ends strong { font-size: 1.15rem; line-height: 1.3; }
 .bar { display: block; width: 100%; height: .75rem; margin: .3rem 0; }
 .bar .all { fill: var(--line); }

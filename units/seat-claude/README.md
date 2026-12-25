@@ -28,27 +28,50 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `host` | the host name | a usage record's `host` |
 | `max_line` | 16 MiB | the longest line of the CLI's output kept |
 | `usage_timeout` | `2m` | one usage or version probe, one renewal, or one question for its account |
+| `login_timeout` | `15m` | one sign-in, from the start of the CLI |
+| `cleanup_timeout` | `5s` | for the CLI's killed process group to go after exit |
+| `drain_timeout` | `2s` | for output still open after the CLI's exit |
 | `renew_before` | `30m` | how long before its end a login's sign-in is renewed, at most `4h` |
 | `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
 | `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
 
-Each command reads the file afresh. `renew_before` is at least `usage_every`,
-`usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
-worker's CLI renews by itself. A bad value stops no worker: the default is in force, or
-that least where it is more. `health` shows the value in force, the least, and what is
-wrong with the ones written.
+Each command reads the file afresh. A bad or zero `usage_timeout`, `login_timeout`,
+`cleanup_timeout`, or `drain_timeout` stops no command: the last good value stays in force
+(kept in `<logins>/.hgl-settings.json`, updated under a lock after re-reading the host
+file), and `health` reports the effective `usage_timeout`, `login_timeout`,
+`cleanup_timeout`, and `drain_timeout` without writing anything, warning on fallback.
+`renew_before` is at least `usage_every`, `usage_timeout` and 5 minutes together (22m), or
+no reading of the bridge comes before a worker's CLI renews by itself. A bad value stops no
+worker: the default is in force, or that least where it is more. `health` shows the value in force, the least, and what is
+wrong with the ones written. When `<logins>` exists, `health` also enumerates per-account
+directories, reports the count of healthy signed-in accounts (excluding accounts without
+`.credentials.json`), fails on symlinked or non-directory login entries, account
+directories that are not `0700` owned by the current user, and (on Unix) symlinked or
+group/world-accessible (`mode & 0o077 != 0`) credential/config files (including copies in
+binding and renewal/sign-in staging directories) without reading their contents, and warns
+on leftover `sessions/.ending/` entries or unlocked stale renewal, canonical
+`sign-in.<uuid>`, or `.hgl-tmp-<uuid>` import/session temp entries.
 
-A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<number>`.
-It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the
-login's saved credentials, so a binding signs in as its login and holds no other binding's
-session.
+Ask `where` for a binding's directory rather than building the path by hand. It lives at
+`<login>/sessions/<key>`, where `<key>` is the kit's binding key (`Binding::key`):
+`<seat parts>.<number>` in lowercase, with a `~<mask>` hex suffix recording uppercase
+positions when the repository name contains uppercase letters so case-insensitive storage
+keeps mixed-case bindings distinct (#2769). `forget` records forgotten sessions at
+`<login>/sessions/.forgotten/<key>` under the same key. Prior session directories and
+forgotten marks created under mixed-case names without `~<mask>` are not migrated: they
+stay separate from the new `~<mask>` mixed-case paths, but on case-insensitive storage an
+unsuffixed legacy mixed-case entry (such as `worker.impl.Demo.12.2`) aliases the
+all-lowercase binding's path (`worker.impl.demo.12.2`), so a lowercase binding can reuse
+its directory or mark, or remove the legacy directory on `forget`. The binding's directory
+is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the login's
+saved credentials, so a binding signs in as its login and holds no other binding's session.
 
 ## The transcript of an ended task
 
 `forget` moves the CLI's `projects/` of the binding to
-`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the copy
-of the sign-in too (hgl-ai#3765). A person reads the `.jsonl` files there. No run continues
-them, and links that a worker left among them are gone.
+`<login>/sessions/.ended/<key>.<end, UTC>/` and deletes the rest, the copy of the sign-in
+too (hgl-ai#3765). A person reads the `.jsonl` files there. No run continues them, and
+links that a worker left among them are gone.
 
 - `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
   bridge calls `usage` for each login every 15m. A new time holds for what is there already;
@@ -124,6 +147,25 @@ Roll back to a version before hgl-ai#3804, whose bindings need links, in this or
 In `cap` a binding that keeps its copy under the earlier version ends "not signed in".
 Without a sandbox it runs on that copy until the next renewal, which reaches no other.
 
+## A login on macOS
+
+There the CLI prefers the user's keychain, which on a single-user Mac is the person's own
+(hgl-ai#5426, `src/claude/keychain.rs`). A login is a file in its own directory all the same:
+
+- Each start of the CLI is under a Seatbelt profile that denies the users' keychains. The
+  CLI then keeps the sign-in in `.credentials.json`, as the vendor documents for a keychain
+  that rejects the write. If it does not, `login` fails and nobody is signed in.
+- In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
+  the keychains. In one that allows them no CLI starts, and the command says so.
+- `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
+  binding's copy. That the login was signed out since is then seen by `usage`, not by `run`.
+- The CLI's own renewal wants to write the keychain (2.1.354: "can't save to the Keychain").
+  So `where`, `usage` and `forget` renew by `claude auth login` with the refresh token in
+  `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, which asks no person. An answer 400 or 401 is a refusal.
+  All else under "One sign-in for a login's bindings" holds.
+- No setup token (v2's `claude.oauth`): its scope is `user:inference` alone, so `/usage` has
+  no figures for it, and the bridge starts no turn under a login without figures.
+
 ## MCP servers
 
 A run has none (hgl-ai#3661). A worker reads text that others wrote and runs with no
@@ -136,6 +178,19 @@ prompts, and the account's connectors can send mail.
   `claude -p /usage` has the flag too.
 
 The stand-in refuses a start without the first, and a run or `/usage` without the second.
+
+## Project instructions
+
+A run loads no project instructions by itself (hgl-ai#5118): **roles** gives the project's
+layer (`AGENTS.md`), and the CLI would otherwise load `AGENTS.md` or `CLAUDE.md` from the
+working directory on its own.
+
+- `pluginConfigs["cc-plugin-agents-md@builtin"].options.instructionFiles` is set to
+  `"managed-only"` in `--settings` (2.1.354), which leaves both `AGENTS.md` and `CLAUDE.md`
+  out.
+
+The stand-in refuses a run without this setting, and `tests/real/` checks it against the
+real CLI.
 
 ## The CLI's tools that reach other sessions
 
@@ -275,5 +330,7 @@ from the credentials that would override a login; a login is placed by its accou
   adaptor keeps the file in the binding directory even when given `HGL_AI_TASK_DIR`.
 - For #2450, on the real CLI: that it signs in without a terminal, and finds a session
   moved into its cwd's project for `--resume`.
-- On macOS a login's own directory is not available (v2: login profiles need Linux).
+- On macOS (hgl-ai#5426) nothing has run against the real CLI yet: that its sign-in falls
+  back to the file under the profile, that a running worker's CLI reads the file again after
+  a renewal, and that the sign-in of a run in `cap` is found.
 - `recipe.toml` and `tests.toml` have no settled format yet.

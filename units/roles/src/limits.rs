@@ -188,7 +188,14 @@ pub const RECORD_BYTES: Count = Count {
     least: 1 << 10,
     most: 1 << 20,
 };
-const COUNTS: [&Count; 9] = [
+/// The words that a question to the owner (`hgl-ai ask`) has at most (hgl-ai#5351).
+pub const ASK_WORDS: Count = Count {
+    name: "ask_words",
+    default: 150,
+    least: 10,
+    most: 2000,
+};
+const COUNTS: [&Count; 10] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
@@ -198,6 +205,7 @@ const COUNTS: [&Count; 9] = [
     &DIAGNOSTIC_BYTES,
     &TURN_GIB,
     &RECORD_BYTES,
+    &ASK_WORDS,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
@@ -328,6 +336,104 @@ impl Limits {
             text += &format!(", the last good value; the host file is refused: {why}");
         }
         text
+    }
+
+    /// Concise single-line summary of all effective `[roles]` settings without raw `clone_url`.
+    pub(crate) fn summary(&self) -> String {
+        let mut parts = Vec::with_capacity(ALL.len() + COUNTS.len() + 3);
+        for wait in ALL {
+            parts.push(format!("{}={}s", wait.name, self.get(wait).as_secs()));
+        }
+        for count in COUNTS {
+            parts.push(format!("{}={}", count.name, self.count(count)));
+        }
+        parts.push(format!("merge_main={}", self.off(&MERGE_MAIN).is_none()));
+        let clone_url = if self.forge().is_some() {
+            "set"
+        } else {
+            "unset"
+        };
+        parts.push(format!("clone_url={clone_url}"));
+        let repos: Vec<&str> = self.record_repos().collect();
+        parts.push(format_record_repos(&repos));
+        parts.join(" ")
+    }
+}
+
+const RECORD_REPOS_MAX_BYTES: usize = 160;
+
+fn format_record_repos(repos: &[&str]) -> String {
+    if repos.is_empty() {
+        return "record_repos=none".to_owned();
+    }
+    let joined = repos.join(",");
+    if joined.len() <= RECORD_REPOS_MAX_BYTES {
+        return format!("record_repos={joined}");
+    }
+    let total = repos.len();
+    let mut shown = String::new();
+    let mut count = 0usize;
+    for repo in repos {
+        let sep = usize::from(!shown.is_empty());
+        if count > 0 && shown.len() + sep + repo.len() > RECORD_REPOS_MAX_BYTES {
+            break;
+        }
+        if !shown.is_empty() {
+            shown.push(',');
+        }
+        shown.push_str(repo);
+        count += 1;
+    }
+    let omitted = total - count;
+    if omitted == 0 {
+        format!("record_repos={shown}")
+    } else {
+        format!("record_repos={shown} (+{omitted} more, {total} total)")
+    }
+}
+
+/// Result of read-only inspection of `[roles]` in a host configuration file.
+#[derive(Debug)]
+pub(crate) enum SettingsInspect {
+    /// File existed and `[roles]` validated cleanly.
+    Loaded(Limits),
+    /// File did not exist; defaults apply.
+    Absent(Limits),
+    /// File could not be read, is not a regular file, or `[roles]` failed validation.
+    Invalid(String),
+}
+
+/// Read and validate `[roles]` from `path` without touching kept state or blocking on FIFOs.
+pub(crate) fn inspect_file(path: &Path) -> SettingsInspect {
+    let text = match read_file(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return SettingsInspect::Absent(Limits::default());
+        }
+        Err(source) => {
+            let err = ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            }
+            .to_string();
+            let first = err.lines().next().unwrap_or_default().to_owned();
+            return SettingsInspect::Invalid(first);
+        }
+    };
+    let table: BTreeMap<String, Value> = match settings::parse_at(&text, path, "roles") {
+        Ok(table) => table,
+        Err(e) => {
+            let err = e.to_string();
+            let first = err.lines().next().unwrap_or_default().to_owned();
+            return SettingsInspect::Invalid(first);
+        }
+    };
+    match of(&table) {
+        Ok(set) => SettingsInspect::Loaded(Limits { set, refused: None }),
+        Err(why) => {
+            let msg = format!("[roles] of {}: {why}", path.display());
+            SettingsInspect::Invalid(msg)
+        }
     }
 }
 
@@ -706,6 +812,7 @@ mod tests {
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
             (&TURN_GIB, 16, 96, 1),
             (&RECORD_BYTES, 24576, 2048, 1023),
+            (&ASK_WORDS, 150, 80, 9),
         ] {
             let name = count.name;
             for (set, held) in [
@@ -717,5 +824,7 @@ mod tests {
                 assert_eq!(Limits::read(&env).count(count), held, "{set}");
             }
         }
+        now("ask_words = 2001");
+        assert_eq!(Limits::read(&env).count(&ASK_WORDS), 80);
     }
 }

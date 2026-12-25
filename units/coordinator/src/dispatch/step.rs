@@ -549,7 +549,8 @@ impl Handling<'_> {
             return refused(landed.what());
         }
         let tasks = self.reading.slots(hub, &mut s).await?;
-        let Some((_, state)) = tasks.iter().find(|(t, _)| t == task) else {
+        let docs = tasks.of(task);
+        let Some(state) = docs.first().map(|doc| &doc.value) else {
             return refused("state has no such task".into());
         };
         if state.get("closed_at").is_some() || state.get("landed").is_some() {

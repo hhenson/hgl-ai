@@ -27,8 +27,6 @@ pub(super) const SUBJECT: &str = "evt.lander.landed";
 const PREFIX: &str = "doc.forge.landed.";
 /// How far the landings in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.landings";
-/// The health check names so many issues that were left open.
-const NAMED: usize = 5;
 
 /// `[forge.landed]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -36,17 +34,22 @@ const NAMED: usize = 5;
 pub struct Figures {
     /// What could not be closed is tried again after this.
     pub retry_s: u32,
+    /// The health check names so many issues that were left open.
+    pub shown: usize,
 }
 
 impl Default for Figures {
     fn default() -> Self {
-        Self { retry_s: 30 }
+        Self {
+            retry_s: 30,
+            shown: 5,
+        }
     }
 }
 
 impl Figures {
     pub(super) fn valid(self) -> crate::Result<Self> {
-        if self.retry_s == 0 {
+        if self.retry_s == 0 || self.shown == 0 {
             return Err(crate::invalid("a figure of [forge.landed] is 0"));
         }
         Ok(self)
@@ -93,6 +96,17 @@ impl Landed {
 
     fn name(&self) -> String {
         format!("{}#{}", self.repo, self.pr)
+    }
+
+    fn found(&mut self, landings: &Landings, task: Task) {
+        self.left_open = matches!(task, Task::Left);
+        // Nothing is left to close, to tell of or to read again. A skip or an earlier landing
+        // can have told that it was left open.
+        if matches!(task, Task::Gone)
+            && let Some(issue) = self.issue.take()
+        {
+            landings.closed(&self.repo, issue);
+        }
     }
 
     /// In the comment, so that a repeat finds it.
@@ -208,7 +222,7 @@ impl Landings {
         }
     }
 
-    /// The forge shows this issue as closed.
+    /// The forge shows this issue as closed, or has it no more.
     pub fn closed(&self, repo: &str, issue: u64) {
         let mut last = self.last.lock().unwrap();
         if let Some(last) = last.get_mut(&(repo.to_owned(), issue)) {
@@ -227,12 +241,12 @@ impl Landings {
     }
 
     /// The issues that a landing left open, for the health check.
-    fn left(&self) -> Option<String> {
+    fn left(&self, shown: usize) -> Option<String> {
         let last = self.last.lock().unwrap();
         let mut open = last.iter().filter(|(_, last)| last.open);
         let named: Vec<_> = open
             .by_ref()
-            .take(NAMED)
+            .take(shown)
             .map(|((repo, issue), last)| format!("{repo}#{issue} by #{}", last.pr))
             .collect();
         if named.is_empty() {
@@ -258,12 +272,12 @@ impl Landings {
     }
 
     pub fn check(&self) -> Check {
-        let (Figures { retry_s }, wrong) = self.figures.now();
-        let figures = format!("retry_s {retry_s}");
+        let (Figures { retry_s, shown }, wrong) = self.figures.now();
+        let figures = format!("retry_s {retry_s}, shown {shown}");
         let gone = self.missed.gone();
         // To leave an issue open can be what its pull request asked for, so that alone
         // is no warning.
-        let told: String = [self.left(), gone.clone()]
+        let told: String = [self.left(shown), gone.clone()]
             .into_iter()
             .flatten()
             .map(|told| format!("; {told}"))
@@ -330,7 +344,10 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
             Ok(mut landed) => {
                 // The skip took it out of the document.
                 landed.given = given.given;
-                landed.issue = landed.issue.or(given.issue);
+                // One that was settled without a skip has none where the issue is gone.
+                if !landed.settled || landed.skipped {
+                    landed.issue = landed.issue.or(given.issue);
+                }
                 landed.at = landed.at.or(given.at).or(Some(doc.created));
                 (landed, Some(doc.revision), doc.created)
             }
@@ -352,7 +369,7 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, given: Landed) -> Handled {
     let closed = close(repo, writer, &ingress.main_branch, &landed, None).await;
     copy(ingress, &landed);
     match closed {
-        Ok(closed) => landed.left_open = !closed,
+        Ok(task) => landed.found(&ingress.landings, task),
         Err(why) => return Handled::Stuck(why),
     }
     (landed.settled, landed.skipped, landed.given) = (true, false, None);
@@ -523,7 +540,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
             let closed = close(repo, writer, main, &landed, held.as_mut()).await;
             copy(ingress, &landed);
             match closed {
-                Ok(closed) => landed.left_open = !closed,
+                Ok(task) => landed.found(&ingress.landings, task),
                 Err(mut why) => {
                     if let Some(given) = &landed.given {
                         // From here a skip can end it. The hub may not have settled the
@@ -610,22 +627,30 @@ pub(super) async fn left_open(
     Ok(true)
 }
 
-/// Whether the task's issue is known to be closed now. With `held` a skip that comes
-/// first stops each write that is still to come.
+/// What the forge shows of the task's issue once the landing is closed.
+enum Task {
+    Closed,
+    /// It is open, or the landing names none.
+    Left,
+    /// Somebody deleted it.
+    Gone,
+}
+
+/// With `held` a skip that comes first stops each write that is still to come.
 async fn close(
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
     landed: &Landed,
     mut held: Option<&mut ready::Held<'_>>,
-) -> Result<bool, String> {
+) -> Result<Task, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| PULL)? else {
         tracing::warn!(pr=%landed.name(), "a landed pull request is gone from the forge");
-        return Ok(false);
+        return Ok(Task::Left);
     };
     if pull["number"] != landed.pr {
         return Err("the forge answered with another pull request".into());
@@ -640,23 +665,31 @@ async fn close(
         shut(repo, &path, &what, held.as_deref_mut()).await?;
     }
     let Some(issue) = landed.issue else {
-        return Ok(false);
+        return Ok(Task::Left);
     };
     const ISSUE: &str = "the issue could not be read";
     let path = format!("{api}/issues/{issue}");
-    let row = repo.get("issue", &path, MAX_JSON).await;
-    let row = row.map_err(|_| ISSUE)?;
+    let row = repo.get_opt("issue", &path, MAX_JSON).await;
+    let Some(row) = row.map_err(|_| ISSUE)? else {
+        tracing::warn!(pr=%landed.name(), issue, "the issue of a landing is gone from the forge");
+        return Ok(Task::Gone);
+    };
     if row["number"] != issue {
         return Err("the forge answered with another issue".into());
     }
     if is_open(&row).ok_or(ISSUE)? {
+        // The forge has both under one kind of number, and closes either by this path.
+        if !row["pull_request"].is_null() {
+            tracing::warn!(pr=%landed.name(), issue, "a landing names a pull request as its issue");
+            return Ok(Task::Left);
+        }
         let closes = risk::closes(repo, landed.pr, issue).await;
         if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
-            return Ok(false);
+            return Ok(Task::Left);
         }
         shut(repo, &path, &format!("issue #{issue}"), held).await?;
     }
-    Ok(true)
+    Ok(Task::Closed)
 }
 
 fn is_open(row: &Value) -> Option<bool> {
@@ -747,12 +780,27 @@ pub(super) async fn write(
     body: &Value,
     what: &str,
 ) -> Result<(), String> {
+    taken(send(repo, method, path, body, what).await?, what)
+}
+
+/// The status of the forge's answer.
+pub(super) async fn send(
+    repo: &ForgejoForge,
+    method: Method,
+    path: &str,
+    body: &Value,
+    what: &str,
+) -> Result<u16, String> {
     let url = repo.url(path);
     let authorization = repo.read_authorization();
     let write = Request::write(method, &url, Some(body), Some(&authorization), MAX_JSON);
     let reply = repo.transport.send(write).await;
     let reply = reply.map_err(|_| format!("no answer to the write: {what}"))?;
-    match reply.status {
+    Ok(reply.status)
+}
+
+pub(super) fn taken(status: u16, what: &str) -> Result<(), String> {
+    match status {
         200 | 201 => Ok(()),
         status => Err(format!("the forge refused {what} (HTTP {status})")),
     }

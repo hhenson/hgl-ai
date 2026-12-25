@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 mod settings;
 pub use settings::host_settings;
+pub(crate) use settings::inspect_settings;
 
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
@@ -64,7 +65,7 @@ pub struct Settings {
 
 impl Settings {
     /// What caps of `bytes` together count against [`Settings::total`].
-    fn counted(&self, bytes: u64) -> u64 {
+    pub(crate) fn counted(&self, bytes: u64) -> u64 {
         let part = (u128::from(bytes) * u128::from(self.count_percent)).div_ceil(100);
         u64::try_from(part).unwrap_or(u64::MAX)
     }
@@ -78,7 +79,7 @@ impl Settings {
     }
 
     /// What must be available for a cap of this size to start.
-    fn needs(&self, bytes: u64) -> u64 {
+    pub(crate) fn needs(&self, bytes: u64) -> u64 {
         let start = (u128::from(bytes) * u128::from(self.start_percent)).div_ceil(100);
         self.reserve
             .saturating_add(u64::try_from(start).unwrap_or(u64::MAX))
@@ -200,6 +201,62 @@ pub enum Nested {
     Inside(Inside),
     /// In a cap without a slice: it needs a share, but must not wait for one.
     Loose,
+}
+
+/// Non-destructive preview of nesting in an outer cap (`SHARE_ENV` / `SLICE_ENV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewNested {
+    Outside,
+    Inside,
+    Loose,
+}
+
+/// Inspect whether this process is nested in a live outer cap without acquiring `gate`
+/// or binding any abstract socket.
+pub(crate) fn preview_nested(
+    share: Option<&str>,
+    slice: Option<&str>,
+) -> io::Result<PreviewNested> {
+    let Some(share) = share else {
+        return Ok(PreviewNested::Outside);
+    };
+    let (name, sliced) = match share.strip_suffix(SLICED) {
+        Some(name) => (name, true),
+        None => (share, false),
+    };
+    let Some(outer) = Entry::parse(name).filter(|e| e.running) else {
+        return Ok(PreviewNested::Outside);
+    };
+    if !sliced {
+        let table = std::fs::read("/proc/net/unix")?;
+        return Ok(
+            if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+                PreviewNested::Loose
+            } else {
+                PreviewNested::Outside
+            },
+        );
+    }
+    let level = cap_level(&outer.id());
+    let within = slice
+        .and_then(|s| s.strip_suffix(".slice"))
+        .is_some_and(|s| s.split('-').any(|l| l == level));
+    if !within {
+        return Ok(PreviewNested::Outside);
+    }
+    let table = std::fs::read("/proc/net/unix")?;
+    Ok(
+        if entries(parse_sockets(&table, PREFIX))?.contains(&outer) {
+            PreviewNested::Inside
+        } else {
+            PreviewNested::Outside
+        },
+    )
+}
+
+/// Read `MemTotal` from `/proc/meminfo` without modifying any state.
+pub(crate) fn host_ram() -> io::Result<u64> {
+    meminfo("MemTotal:")
 }
 
 /// Why a cap waits.

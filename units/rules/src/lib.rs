@@ -3,6 +3,7 @@ pub mod command;
 pub mod dispatch_hold;
 mod edit;
 mod fleet;
+pub mod health;
 mod hold;
 mod redact;
 mod review_policy;
@@ -14,6 +15,7 @@ pub mod screen;
 mod store;
 pub mod usage_dispatch;
 mod validate;
+mod view;
 mod ways;
 
 use hgl_ai_kit::{
