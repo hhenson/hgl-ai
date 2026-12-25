@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words; and, each optional (#3947), what a thread records for search and decisions; and (hgl-ai#3964) `proposals`; and (hgl-ai#5034) `asked_model` on a message. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
+  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words; and, each optional (#3947), what a thread records for search and decisions; and (hgl-ai#3964) `proposals`. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
   "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],
   "properties": {
@@ -81,7 +81,6 @@
           "unknown": { "description": "Added (#3947): true on a message that says \"I don't know\". It stands in place of a link.", "type": "boolean" },
           "asks_back": { "description": "Added (#3947): true on a message that asks a question back. It stands in place of a link.", "type": "boolean" },
           "model": { "description": "Added (#3947): the model that said it.", "type": "string", "minLength": 1 },
-          "asked_model": { "description": "Added (hgl-ai#5034): only on a message of the owner: the row in the rules' menu of models that the owner named with it, req.owner.answer's `model`. Absent: the owner named none, and the thread's `model` held, or else the menu's default; or an earlier version wrote the message. It is not `model`, the model that said a message.", "type": "string", "minLength": 1 },
           "left_out": { "description": "Added (#3947): true where pasted text was left out of it.", "type": "boolean" }
         }
       }
