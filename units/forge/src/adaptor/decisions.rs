@@ -43,8 +43,6 @@ const UNSURE: &str = "another comment of the same decision was sent, and the for
     say yet whether it is there";
 const PART: &str = "a later event of the same decision is not on its own issue yet: that one is \
     written or skipped first";
-/// The most that `quoted` may be.
-const MOST_QUOTED: usize = 20_000;
 
 /// `[forge.decided]` of the host file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -54,6 +52,10 @@ pub struct Figures {
     pub retry_s: u32,
     /// The most characters of one text that a comment quotes.
     pub quoted: usize,
+    /// The upper ceiling on `quoted`.
+    pub most_quoted: usize,
+    /// The most characters of a title, an option line or a sanitized name.
+    pub short: usize,
     /// The console, whose `/t/<thread>` a comment links to.
     pub console_url: Option<String>,
 }
@@ -63,6 +65,8 @@ impl Default for Figures {
         Self {
             retry_s: 30,
             quoted: 4000,
+            most_quoted: 20_000,
+            short: 400,
             console_url: None,
         }
     }
@@ -70,9 +74,14 @@ impl Default for Figures {
 
 impl Figures {
     pub(super) fn valid(mut self) -> crate::Result<Self> {
-        if self.retry_s == 0 || !(1..=MOST_QUOTED).contains(&self.quoted) {
+        if self.retry_s == 0
+            || self.most_quoted == 0
+            || self.short == 0
+            || !(1..=self.most_quoted).contains(&self.quoted)
+        {
             return Err(crate::invalid(format!(
-                "a figure of [forge.decided] is 0, or `quoted` is over {MOST_QUOTED}"
+                "a figure of [forge.decided] is 0, or `quoted` is over {}",
+                self.most_quoted
             )));
         }
         if let Some(url) = &mut self.console_url {
@@ -653,10 +662,15 @@ impl Decisions {
         let Figures {
             retry_s,
             quoted,
+            most_quoted,
+            short,
             console_url,
         } = figures;
         let console = console_url.as_deref().unwrap_or("not set");
-        let mut detail = format!("retry_s {retry_s}, quoted {quoted}, console_url {console}");
+        let mut detail = format!(
+            "retry_s {retry_s}, quoted {quoted}, most_quoted {most_quoted}, short {short}, \
+             console_url {console}"
+        );
         let mut fix = None;
         if let Some(((name, why), more)) = self.due.trouble() {
             detail += &format!("; owed: {name}: {why}; {more} more");

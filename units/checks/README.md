@@ -24,19 +24,19 @@ list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
-`level` holds the state-level rule (hgl-ai#2445; `design/v3/3-contracts.md`, point 6;
-`contracts/README.md`): any top-level `description` containing `Level:` must declare
-`Level: the task's.` or `Level: the model's.` (explanatory text after it is allowed).
-Against `--base`, dropping an existing `Level:` declaration is refused, and every newly
-added task- or worker-state contract (`handoff.*`, `cmd.tree.*`, stateful `cmd.seat.*`,
-task/worker `doc.*`, or a new major version of a contract that declared `Level:`) must
-carry a valid one.
-
 Such a branch must ask for a property that is new. In a schema that others refer to, one is
 new where the schema did not name it before the change, and no caller names it before or
 after: beside the reference, or in a choice or reference around it (`src/callers.rs`,
 hgl-ai#3095). A caller that has `additionalProperties` there, or that cannot be read, names
 every property.
+
+`level` holds the state-level rule (hgl-ai#2445; `design/v3/3-contracts.md`, point 6;
+`contracts/README.md`): any top-level `description` containing `Level:` must declare
+`Level: the task's.` or `Level: the model's.` (explanatory text after it is allowed).
+Against `--base`, dropping an existing `Level:` declaration is refused, and every newly
+added task- or worker-state contract (across contract kinds, including schemas that carry
+task/worker state fields or `$ref` state targets, or a new major version of a contract that
+declared `Level:`) must carry a valid one.
 
 `recipe` also refuses the recipe of a unit with the feature `integration` where, on a platform
 of its `unit.toml`, no step of a pull request runs exactly
@@ -112,15 +112,19 @@ when `"tool:git"` is also listed in `needs`.
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
-tier, gains no sleep, polling loop or time-out. v2 counts `crates/` and keeps a baseline
+tier, gains no sleep, polling loop, time-out or interval timer. v2 counts `crates/` and keeps a baseline
 file; here the base of the change is the baseline, so there is no file to keep. The counts
 are of one target, so a test may move between its files; a new file or unit starts at
 none, also where its tests are copied from v2. A rise is a finding on each file that rose.
 
 A time-out that only guards a hang around an event wait may stay (`docs/roles.md`). A new
 one is marked for the reviewer, `// test-sleeps: exception: <why>` on its line or above
-it, and is not counted. Real time, real processes and timer loops are still held by
-review.
+it, and is not counted. The same mark leaves out any other counted line.
+
+A timer is a call of `interval` or `interval_at`, also by a renamed import; a method or a
+type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
+polling loop, as with `Instant::now()` (hgl-ai#5350). Other reads of real time and real
+processes are still held by review.
 
 ## The native selection
 
@@ -172,7 +176,7 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time and timer loops in tests (a later task of this unit). The platform
+on other real time and real processes in tests (a later task of this unit). The platform
 and release list checks of page 5 come with the release unit.
 
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every

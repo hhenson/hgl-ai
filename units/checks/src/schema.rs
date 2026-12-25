@@ -857,11 +857,8 @@ pub fn state_level(schema: &Value) -> StateLevel {
     let mut found = Vec::new();
     let mut offset = 0;
     while let Some(pos) = text[offset..].find(LEVEL_TAG) {
-        let idx = offset + pos;
-        let next = idx + LEVEL_TAG.len();
-        if idx == 0 || text[..idx].ends_with(char::is_whitespace) {
-            found.push(&text[next..]);
-        }
+        let next = offset + pos + LEVEL_TAG.len();
+        found.push(&text[next..]);
         offset = next;
     }
     let &[rest] = found.as_slice() else {
@@ -895,7 +892,34 @@ fn valid_level_tail(tail: &str) -> bool {
     if let Some(after) = tail.strip_prefix([',', ';']) {
         return after.starts_with(char::is_whitespace) && !after.trim().is_empty();
     }
-    tail.starts_with(" (")
+    tail.strip_prefix(" (").is_some_and(valid_parenthetical)
+}
+
+fn valid_parenthetical(inner: &str) -> bool {
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = end else {
+        return false;
+    };
+    if inner[..close].trim().is_empty() {
+        return false;
+    }
+    let after = &inner[close + 1..];
+    let ok_punct = after.starts_with(['.', ',', ';']);
+    after.is_empty() || ok_punct || after.starts_with(char::is_whitespace)
 }
 
 fn is_doc_state_kind(kind: &str) -> bool {
@@ -905,87 +929,131 @@ fn is_doc_state_kind(kind: &str) -> bool {
     )
 }
 
-fn is_doc_state_prop(name: &str) -> bool {
+fn is_state_prop(name: &str) -> bool {
     matches!(
         name,
-        "task" | "worker" | "workers" | "seat" | "seat_parts" | "binding" | "bindings" | "session"
-    )
-}
-
-fn is_seat_state_prop(name: &str) -> bool {
-    is_doc_state_prop(name) || name == "session_id"
+        "task" | "worker" | "workers" | "seat" | "seat_parts" | "binding" | "bindings"
+    ) || matches!(name, "session" | "session_id" | "handoff")
 }
 
 /// Whether a newly added contract schema holds state of a task or of a worker and must
 /// declare `Level: the task's.` or `Level: the model's.` in its top `description`.
-pub fn requires_level(path: &str, schema: &Value) -> bool {
+/// `schemas` holds the head schemas (and resolved aliases) so `$ref` targets are followed.
+pub fn requires_level(path: &str, schema: &Value, schemas: &BTreeMap<&str, &Value>) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     let bare = file.strip_suffix(".schema.json").unwrap_or(file);
+    let exempt = ["file.", "override.", "doc.rules."];
+    if exempt.iter().any(|p| bare.starts_with(p)) {
+        return false;
+    }
     if bare.starts_with("handoff.") || bare.starts_with("cmd.tree.") {
         return true;
     }
-    if bare.starts_with("cmd.seat.") {
-        return has_seat_state(schema);
-    }
-    let Some(rest) = bare.strip_prefix("doc.") else {
-        return false;
-    };
-    let parts: Vec<&str> = rest.split('.').collect();
-    if parts.len() >= 3 && is_doc_state_kind(parts[1]) {
-        return true;
-    }
-    let Some(map) = schema.as_object() else {
-        return false;
-    };
-    let top_ref = map.get("$ref").and_then(Value::as_str);
-    if top_ref.is_some_and(is_state_ref) {
-        return true;
-    }
-    if parts.len() >= 3 {
-        if has_any_key(map, is_doc_state_prop) {
-            return true;
-        }
-        let req = str_list(map, "required");
-        if req.contains(&"repo") && (req.contains(&"issue") || req.contains(&"pr")) {
+    if let Some(rest) = bare.strip_prefix("doc.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() >= 3 && is_doc_state_kind(parts[1]) {
             return true;
         }
     }
-    false
+    let lookup = StateLookup {
+        root_path: path,
+        root: schema,
+        schemas,
+    };
+    let mut visited = BTreeSet::from([(path.to_owned(), String::new())]);
+    lookup.carries_state(path, schema, &mut visited)
 }
 
-fn is_state_ref(reference: &str) -> bool {
-    let file = reference.split('#').next().unwrap_or(reference);
-    let name = file.rsplit('/').next().unwrap_or(file);
+fn is_state_ref(name: &str) -> bool {
     let prefixes = ["handoff.", "binding.", "seat-parts."];
     prefixes.iter().any(|p| name.starts_with(p))
 }
 
-fn has_any_key(map: &Map<String, Value>, matching: fn(&str) -> bool) -> bool {
+fn has_state_key(map: &Map<String, Value>) -> bool {
     let props = map.get("properties").and_then(Value::as_object);
     let req = str_list(map, "required");
-    props.is_some_and(|p| p.keys().any(|k| matching(k))) || req.into_iter().any(matching)
+    if props.is_some_and(|p| p.keys().any(|k| is_state_prop(k))) {
+        return true;
+    }
+    if req.iter().any(|k| is_state_prop(k)) {
+        return true;
+    }
+    req.contains(&"repo") && (req.contains(&"issue") || req.contains(&"pr"))
 }
 
-fn has_seat_state(schema: &Value) -> bool {
-    let Some(map) = schema.as_object() else {
-        return false;
-    };
-    let top_ref = map.get("$ref").and_then(Value::as_str);
-    if top_ref.is_some_and(is_state_ref) || has_any_key(map, is_seat_state_prop) {
-        return true;
-    }
-    if let Some(props) = map.get("properties").and_then(Value::as_object)
-        && props.values().any(has_seat_state)
-    {
-        return true;
-    }
-    for word in ["items", "additionalProperties"] {
-        if map.get(word).is_some_and(has_seat_state) {
+struct StateLookup<'a> {
+    root_path: &'a str,
+    root: &'a Value,
+    schemas: &'a BTreeMap<&'a str, &'a Value>,
+}
+
+impl StateLookup<'_> {
+    fn carries_state(
+        &self,
+        path: &str,
+        node: &Value,
+        visited: &mut BTreeSet<(String, String)>,
+    ) -> bool {
+        let Some(map) = node.as_object() else {
+            return false;
+        };
+        if let Some(reference) = map.get("$ref").and_then(Value::as_str)
+            && self.ref_carries_state(path, reference, visited)
+        {
             return true;
         }
+        if has_state_key(map) {
+            return true;
+        }
+        if let Some(props) = map.get("properties").and_then(Value::as_object)
+            && props.values().any(|c| self.carries_state(path, c, visited))
+        {
+            return true;
+        }
+        for word in ["items", "additionalProperties"] {
+            if let Some(child) = map.get(word)
+                && self.carries_state(path, child, visited)
+            {
+                return true;
+            }
+        }
+        let branches = map.get("oneOf").and_then(Value::as_array);
+        branches.is_some_and(|list| list.iter().any(|b| self.carries_state(path, b, visited)))
     }
-    let branches = map.get("oneOf").and_then(Value::as_array);
-    branches.is_some_and(|list| list.iter().any(has_seat_state))
+
+    fn ref_carries_state(
+        &self,
+        path: &str,
+        reference: &str,
+        visited: &mut BTreeSet<(String, String)>,
+    ) -> bool {
+        let (file, pointer) = reference.split_once('#').unwrap_or((reference, ""));
+        let resolved = target_path(path, file);
+        let name = resolved.rsplit('/').next().unwrap_or(&resolved);
+        if name == "envelope.v1.schema.json" {
+            return false;
+        }
+        if is_state_ref(name) {
+            return true;
+        }
+        if !visited.insert((resolved.clone(), pointer.to_owned())) {
+            return false;
+        }
+        let target = match self.schemas.get(resolved.as_str()).copied() {
+            Some(target) => target,
+            None if resolved == self.root_path => self.root,
+            None => return false,
+        };
+        if pointer.is_empty() && state_level(target) != StateLevel::Absent {
+            return true;
+        }
+        let sub = if pointer.is_empty() {
+            Some(target)
+        } else {
+            target.pointer(pointer)
+        };
+        sub.is_some_and(|child| self.carries_state(&resolved, child, visited))
+    }
 }
 
 /// Whether `value`, an example, holds the property that `compare` listed in `added` by
@@ -1715,12 +1783,7 @@ mod tests {
 
     #[test]
     fn state_level_parses_valid_and_rejects_malformed_declarations() {
-        for absent in [
-            json!({}),
-            json!({"description": "A plain contract."}),
-            json!({"description": "Mentions `Level:` in prose."}),
-            json!({"description": "TopLevel: ignored."}),
-        ] {
+        for absent in [json!({}), json!({"description": "A plain contract."})] {
             assert_eq!(state_level(&absent), StateLevel::Absent, "{absent}");
         }
         for task in [
@@ -1730,6 +1793,7 @@ mod tests {
             "doc.forge.risk: row. Level: the task's.\n\nWriting.",
             "evt.tester.run: row. Level: the task's, where it names a task.",
             "doc.bridge.seat: row. Level: the task's (page 2, the two levels of state).",
+            "doc.bridge.seat: row. Level: the task's (note (nested)); more.",
         ] {
             let schema = json!({"description": task});
             assert_eq!(
@@ -1759,6 +1823,14 @@ mod tests {
             "Level: the task's or the model's.",
             "Level: the task's,",
             "Level: the task's. Level: the model's.",
+            "Row. (Level: unknown.)",
+            "Level: the task's. (Level: unknown.)",
+            "Mentions `Level:` in prose.",
+            "Level: the model's (",
+            "Level: the model's ()",
+            "Level: the model's (   )",
+            "Level: the model's (unclosed",
+            "Level: the model's (note)extra",
         ] {
             let schema = json!({"description": bad});
             assert!(
@@ -1770,12 +1842,24 @@ mod tests {
 
     #[test]
     fn requires_level_identifies_task_and_worker_state_contracts() {
+        let task_doc = json!({"description": "Task row. Level: the task's."});
+        let seat_run = json!({"description": "Run turn. Level: the model's."});
+        let envelope = json!({"properties": {"seat": {"type": "string"}}});
+        let schemas = BTreeMap::from([
+            ("contracts/state/doc.state.task.v3.schema.json", &task_doc),
+            ("contracts/seat/cmd.seat.run.v1.schema.json", &seat_run),
+            ("contracts/common/envelope.v1.schema.json", &envelope),
+        ]);
         for (path, schema) in [
             ("contracts/roles/handoff.v2.schema.json", json!({})),
             ("contracts/tree/cmd.tree.prune.v1.schema.json", json!({})),
             (
                 "contracts/seat/cmd.seat.export.v2.schema.json",
                 json!({"properties": {"request": {"properties": {"binding": {}}}}}),
+            ),
+            (
+                "contracts/seat/cmd.seat.resume.v1.schema.json",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
             ),
             (
                 "contracts/seat/cmd.seat.run.v2.schema.json",
@@ -1786,8 +1870,16 @@ mod tests {
                 json!({"type": "object"}),
             ),
             (
-                "contracts/demo/doc.demo.worker.v1.schema.json",
-                json!({"type": "object"}),
+                "contracts/state/doc.state.snapshot.v1.schema.json",
+                json!({"$ref": "./doc.state.task.v3.schema.json"}),
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1.schema.json",
+                json!({"properties": {"record": {"$ref": "../roles/handoff.v1.schema.json"}}}),
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1.schema.json",
+                json!({"oneOf": [{"properties": {"session": {"type": "string"}}}]}),
             ),
             (
                 "contracts/demo/doc.demo.note.v1.schema.json",
@@ -1798,16 +1890,16 @@ mod tests {
                 json!({"required": ["repo", "issue"]}),
             ),
             (
-                "contracts/demo/doc.demo.summary.v1.schema.json",
-                json!({"$ref": "../roles/handoff.v1.schema.json"}),
+                "contracts/usage/evt.usage.snapshot.v1.schema.json",
+                json!({"required": ["cost", "task", "workers"], "properties": {"task": {}}}),
             ),
         ] {
-            assert!(requires_level(path, &schema), "{path}");
+            assert!(requires_level(path, &schema, &schemas), "{path}");
         }
         for (path, schema) in [
             (
                 "contracts/demo/evt.demo.done.v1.schema.json",
-                json!({"properties": {"task": {"type": "string"}}}),
+                json!({"properties": {"id": {"type": "string"}}}),
             ),
             (
                 "contracts/demo/doc.demo.host.v1.schema.json",
@@ -1825,8 +1917,12 @@ mod tests {
                 "contracts/demo/doc.demo.release.v1.schema.json",
                 json!({"required": ["repo"], "properties": {"repo": {}, "issue": {}}}),
             ),
+            (
+                "contracts/demo/evt.demo.wrapped.v1.schema.json",
+                json!({"properties": {"env": {"$ref": "../common/envelope.v1.schema.json"}}}),
+            ),
         ] {
-            assert!(!requires_level(path, &schema), "{path}");
+            assert!(!requires_level(path, &schema, &schemas), "{path}");
         }
     }
 }

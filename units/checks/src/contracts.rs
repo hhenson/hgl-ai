@@ -283,22 +283,6 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     // The examples that this change adds, whole: a new property needs one that carries it.
     let mut new_examples: Vec<(String, Value)> = Vec::new();
     for path in &added {
-        if classify(path).is_some_and(|(_, kind)| kind == "schema") {
-            let Some(schema) = head_schemas.get(*path) else {
-                continue;
-            };
-            if schema::state_level(schema) == schema::StateLevel::Absent
-                && (schema::requires_level(path, schema)
-                    || prior_major_has_level(base.as_ref(), &base_paths, path)?)
-            {
-                report.push(Finding::new(
-                    "level",
-                    *path,
-                    "state contract must declare `Level: the task's.` or `Level: the model's.` in top description",
-                ));
-            }
-            continue;
-        }
         if !classify(path).is_some_and(|(_, kind)| kind == "ok") {
             continue;
         }
@@ -347,6 +331,24 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     }
     for (path, value) in head_aliases.iter().flatten() {
         new_schemas.insert(path, value);
+    }
+    for path in &added {
+        if !classify(path).is_some_and(|(_, kind)| kind == "schema") {
+            continue;
+        }
+        let Some(schema) = head_schemas.get(*path) else {
+            continue;
+        };
+        if schema::state_level(schema) == schema::StateLevel::Absent
+            && (schema::requires_level(path, schema, &new_schemas)
+                || prior_major_has_level(base.as_ref(), &base_paths, path)?)
+        {
+            report.push(Finding::new(
+                "level",
+                *path,
+                "state contract must declare `Level: the task's.` or `Level: the model's.` in top description",
+            ));
+        }
     }
     // A caller can start to constrain its target in this change.
     let mut shared = schema::shared_targets(&old_schemas);
@@ -1397,18 +1399,43 @@ mod tests {
 
     #[test]
     fn new_state_contracts_require_a_valid_level_against_base() {
-        let base = contract(&schema(""));
+        let mut base = contract(&schema(""));
         let add_contract = |mut files: Vec<(String, String)>, id: &str, sch: Value| {
             files.push((format!("{id}.schema.json"), sch.to_string()));
             files.push((format!("{id}.examples/ok/one.json"), "{}".into()));
             files.push((format!("{id}.examples/bad/one.json"), "1".into()));
             files
         };
+        base = add_contract(
+            base,
+            "contracts/state/doc.state.task.v3",
+            json!({"type": "object", "description": "Task row. Level: the task's."}),
+        );
+        base = add_contract(
+            base,
+            "contracts/seat/cmd.seat.run.v1",
+            json!({"type": "object", "description": "Run turn. Level: the model's."}),
+        );
         let state_cases = [
             (
                 "contracts/demo/doc.demo.task.v1",
                 json!({"type": "object", "properties": {"id": {"type": "string"}}}),
                 "Level: the task's.",
+            ),
+            (
+                "contracts/state/doc.state.snapshot.v1",
+                json!({"$ref": "./doc.state.task.v3.schema.json"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.checkpoint.v1",
+                json!({"type": "object", "properties": {"record": {"$ref": "../roles/handoff.v1.schema.json"}}}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/bridge/doc.bridge.session.v1",
+                json!({"type": "object", "oneOf": [{"properties": {"session": {"type": "string"}}}]}),
+                "Level: the model's.",
             ),
             (
                 "contracts/roles/handoff.v1",
@@ -1421,8 +1448,18 @@ mod tests {
                 "Level: the model's.",
             ),
             (
+                "contracts/seat/cmd.seat.resume.v1",
+                json!({"$ref": "./cmd.seat.run.v1.schema.json"}),
+                "Level: the model's.",
+            ),
+            (
                 "contracts/tree/cmd.tree.make.v1",
                 json!({"type": "object"}),
+                "Level: the task's.",
+            ),
+            (
+                "contracts/usage/evt.usage.snapshot.v1",
+                json!({"type": "object", "required": ["cost", "task", "workers"], "properties": {"task": {}}}),
                 "Level: the task's.",
             ),
         ];

@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub const TIMEOUT_S: u32 = 30;
+const TIMEOUT: Duration = Duration::from_secs(TIMEOUT_S as u64);
 
 /// The JSON media type.
 pub const JSON: &str = "application/json";
@@ -254,23 +255,27 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Self> {
-        Self::build(None)
+        Self::build(None, TIMEOUT)
+    }
+
+    pub fn with_timeout(timeout: Duration) -> Result<Self> {
+        Self::build(None, timeout)
     }
 
     /// One connection per request: a kept connection to a forge that was killed and started
     /// again is reset under the first request after the restart.
     pub fn without_idle_pool() -> Result<Self> {
-        Self::build(Some(0))
+        Self::build(Some(0), TIMEOUT)
     }
 
-    fn build(max_idle_per_host: Option<usize>) -> Result<Self> {
+    fn build(max_idle_per_host: Option<usize>, timeout: Duration) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .user_agent(concat!("hgl-ai/", env!("CARGO_PKG_VERSION")))
             // Let the connector report a stalled TCP/TLS setup before
             // the overall deadline loses the phase of the failure.
-            .connect_timeout(TIMEOUT / 2)
-            .timeout(TIMEOUT)
+            .connect_timeout(timeout / 2)
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(n) = max_idle_per_host {
             builder = builder.pool_max_idle_per_host(n);
