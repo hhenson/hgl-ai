@@ -30,7 +30,10 @@ pub(super) const TURN_ACCOUNT: &str = "account";
 /// Whether `value` is a vendor account fingerprint (`cmd.seat.usage.v1`,
 /// `evt.roles.run.v2`): 12 lowercase hex digits.
 pub(super) fn is_fingerprint(value: &str) -> bool {
-    value.len() == 12 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 12
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn login_name(cfg: &SeatConfig) -> Option<&str> {

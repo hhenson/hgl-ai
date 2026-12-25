@@ -2526,7 +2526,8 @@ mod relay_tests {
         for reading in [None, Some(usage_reading(LATER_FP, &at))] {
             let link = outage::Link::new(hub.clone(), Default::default());
             if let Some(found) = reading {
-                link.logins().set_reading("login", &login, true, Some(found));
+                link.logins()
+                    .set_reading("login", &login, true, Some(found));
             }
             let bus = Bus {
                 hub: hub.clone(),
@@ -2545,8 +2546,15 @@ mod relay_tests {
                 Default::default(),
             );
             handler.confirmed.store(true, Ordering::Release);
-            let sent = handler.send(&run_message(&p, "v3-binding-1")).await.unwrap();
-            let event = hub.fetch(sent["id"].as_str().unwrap()).await.unwrap().unwrap();
+            let sent = handler
+                .send(&run_message(&p, "v3-binding-1"))
+                .await
+                .unwrap();
+            let event = hub
+                .fetch(sent["id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(event.body["account"], FIRST_FP);
             let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
             assert!(errors.is_empty(), "{errors:?}");
@@ -2600,8 +2608,15 @@ mod relay_tests {
             Default::default(),
         );
         handler.confirmed.store(true, Ordering::Release);
-        let sent = handler.send(&run_message(&p, "v3-binding-1")).await.unwrap();
-        let event = hub.fetch(sent["id"].as_str().unwrap()).await.unwrap().unwrap();
+        let sent = handler
+            .send(&run_message(&p, "v3-binding-1"))
+            .await
+            .unwrap();
+        let event = hub
+            .fetch(sent["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(event.body["account"], LATER_FP);
         let errors = p.contracts.check("evt.roles.run.v2", &event.to_json());
         assert!(errors.is_empty(), "{errors:?}");
@@ -2742,7 +2757,11 @@ mod relay_tests {
 
             // The turn's end still goes out.
             if bound {
-                assert!(work::finish(&bus, &doc, &job.id, &out, false).await.unwrap());
+                assert!(
+                    work::finish(&bus, &doc, &job.id, &out, false)
+                        .await
+                        .unwrap()
+                );
             } else {
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat_rt = SeatRt {
