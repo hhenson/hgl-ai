@@ -2,6 +2,8 @@
   "args": [
     "release",
     "host-a=demo",
+    "--at",
+    "20261224-221000-ab12cd",
     "--reason",
     "the bridge's restart cut the turn and its claim stayed",
     "--json"
@@ -10,6 +12,7 @@
   "result": {
     "way": "release",
     "key": "host-a=demo",
+    "at": "20261224-221000-ab12cd",
     "released_at": "20261225T001500Z",
     "reason": "the bridge's restart cut the turn and its claim stayed",
     "user": {
