@@ -274,6 +274,9 @@ impl Fleet {
         let made = lander.stream_state("evt.forge.pr").await?.created;
         let seen =
             |pr| json!({"visit":visit_of(&rig.visit, pr),"after":0,"made":made,"told":u64::MAX});
+        // Its head is there before any other document. The next start adds the time of the seats.
+        let head = json!({"made":made,"through":0,"missing":[],"pages":[],"facts":0});
+        lander.doc_create(EVIDENCE, head).await?;
         lander
             .doc_create(VISITS, json!({"seen":{"34":seen(34),"35":seen(35)}}))
             .await?;

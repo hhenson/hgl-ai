@@ -379,7 +379,11 @@ places. No setting and no command declares it empty. A change lands past it only
 3. The bridge's stream is the one from before the loss. The copy keeps the time when the
    hub made it, and how far EVT had come then. A loss that begins earlier is never got
    past, nor is any if the time differs or was not saved. A time that could not be
-   saved at the start is tried again every `recheck_seconds`.
+   saved at the start is tried again every `recheck_seconds`. Where EVT was made again, the time
+   passes to the new copy only if that stream was there before the old EVT's first event (#5259).
+   That shows only while EVT still has place 1 as the time is saved, or if the stream is older
+   than EVT. Equal times show nothing. A time saved before #5259 passes only in the second case,
+   or if EVT was empty then. In a copy that already followed another one then, it counts no more.
 
 Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
 is not proved. The way out is a new task and pull request, or the operator's `merge`. `evidence` is a warning that
@@ -456,34 +460,35 @@ such copy.
 
 | Document | Rebuilt |
 | --- | --- |
-| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, if a page that it names is unreadable or gone, if a part of its index is lost or changed, or if it counts facts in an index and names no root |
+| `doc.lander.evidence`, the head | from the pages and EVT, as below. So too if it is gone, if a page that it names is unreadable or gone, if a part of its index is lost or changed, if it counts facts in an index and names no root, or if its missing ranges are not in order |
 | `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
-| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID |
+| `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID. The running lander forgets no `main` that it knew, also where EVT no longer has the merge, until it starts again. One goes if each merge event that told of it is set aside. That needs the events' IDs. A record from before #5259 has none, nor has one for a `main` with more than 2 KiB of them, or where they contradict each other: such a `main` stays known, and a head that holds it can wait, until the lander starts again on a rebuilt record |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
 
 The evidence head:
 
-- **Facts** are those of every page, except pages that a kept `doc.lander.evidence.before.*`
-  names, and those that say they are of another EVT. A page from before #4713 does not say it:
-  once EVT was made again, it counts only where the head of this EVT, or what is left of its
-  index, names it, and its facts go into new pages. The new head names the last 16 pages, and
-  a new index the others.
+- **Facts** are those of every page that says it is of this EVT. A page from before #4713 does
+  not say its EVT: it counts if no kept `doc.lander.evidence.before.*` names it. Once EVT was
+  made again, the head of this EVT, or what is left of its index, has to name it too, and its
+  facts go into new pages. The new head names the last 16 pages, and a new index the others.
 - **Places.** EVT is read again from its first kept place. A place that neither EVT nor a page
   shows is missing, as is one that the old head missed. So what the hub no longer has can count
   as a [loss](#a-loss). Past 4096 ranges some are made one, and the facts between them are
   given up: first the oldest from after the time in `seats` was saved, which the bridge's
   documents cover. The earlier ones go only where they alone are 4096 or more.
 - **`made`.** If it cannot be read, or a kept `before` cannot, only what EVT still has counts.
-  The other pages are named by `doc.lander.evidence.before.pages-<digest>`, at most 4096 in
-  each, so that none counts later. If `made` cannot be read and the pages do not show that EVT is the same, it counts as
-  made again.
+  Every other place stays missing. The pages that do not say their EVT are named by
+  `doc.lander.evidence.before.pages-<digest>`, at most 4096 in each, so that none counts later.
+  One that says it is of this EVT is not: another instance's head can rest on it (#5259).
+  If `made` cannot be read and the pages do not show that EVT is the same, it counts as made
+  again.
 - **`seats`**, the time of the bridge's stream, stays if it reads and is never read anew. It
   speaks for places from before it was saved only if the old head had read them, each fact that
   the old head counted is found again, and none from before that time is given up. Else, as where
   a page is lost whose places EVT no longer has, or `made` cannot be read, a loss of such places
   is never got past: nothing lands but by `merge`.
-- A head that is gone is told from a first start by the other evidence documents, or by the
-  events that the hub has as acknowledged by the lander. Without a page it counts as an EVT made
+- A head that is gone is told from a first start by any other document of the lander, or by the
+  places that the hub has as acknowledged by it, also where the events are gone. Without a page it counts as an EVT made
   again.
 - A start that rebuilds the head reads all of EVT first, one event at a time.
 

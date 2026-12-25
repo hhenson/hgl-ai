@@ -463,11 +463,13 @@ impl Caller {
     fn read(ctx: &Ctx) -> Result<Self> {
         let read = || -> Result<Self> {
             let file = ctx.host_file()?;
-            let all: BTreeMap<String, IgnoredAny> = settings::load_from(&file, "forge")?;
+            let text = std::fs::read_to_string(&file);
+            let text = text.with_context(|| format!("reading {}", file.display()))?;
+            let all: BTreeMap<String, IgnoredAny> = settings::parse_at(&text, &file, "forge")?;
             if let Some(key) = all.keys().find(|key| !KEYS.contains(&key.as_str())) {
                 bail!("[forge] of the host file has the unknown key {key:?}");
             }
-            let Self { find, write } = settings::load_from(&file, "forge")?;
+            let Self { find, write } = settings::parse_at(&text, &file, "forge")?;
             Ok(Self {
                 find: find.valid()?,
                 write: write.valid()?,

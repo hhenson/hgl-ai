@@ -998,7 +998,8 @@ async fn publish(
             r,
         ),
         prior => {
-            if again && existing.is_some() {
+            if again && let Some(pr) = existing {
+                ingress.changed(name, pr);
                 return Err(retry("the pull request has appeared on the forge just now"));
             }
             if let Some(pr) = existing {
