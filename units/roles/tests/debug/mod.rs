@@ -1,7 +1,9 @@
-//! hgl-ai#5371: a debugger's turn in the task's debug tree, with the bridge played.
+//! hgl-ai#5371, hgl-ai#5394: a debugger's turns in the task's debug tree, from the ask to the
+//! report, with the bridge played.
 use super::prepared::{ARGS, accept, serve};
 use super::relay::Taken;
 use super::*;
+use sha2::{Digest as _, Sha256};
 use std::net::TcpListener;
 
 const RUN: &str = "20261218-170500-9c2e41";
@@ -62,10 +64,18 @@ done
 if hgl-ai note send --kind ready --headline Sooner. --body no >no-ready 2>&1; then exit 1; fi
 if hgl-ai ask --title T --priority p2 --question Q >no-ask 2>&1; then exit 1; fi
 if hgl-ai roles merge-again >no-merge 2>&1; then exit 1; fi
+if hgl-ai roles run-tests --steps unit >no-tests 2>&1; then exit 1; fi
+if hgl-ai roles run-build --times 3 >no-times 2>&1; then exit 1; fi
 if [ -f before ]; then sh before; fi
-if [ ! -f silent ]; then
+if [ -f big ]; then cp big "$9/big"; fi
+if [ -f build ]; then
+    hgl-ai roles run-build $(cat build) --json >build-ack
+    if hgl-ai roles run-build >no-build 2>&1; then exit 1; fi
+    if hgl-ai note send --kind report --body early >no-second 2>&1; then exit 1; fi
+elif [ ! -f silent ]; then
     echo "Cause: a race." | hgl-ai note send --kind report --ask evt-0034-7c1e --body-file - --json >ack
     if hgl-ai note send --kind report --body again >no-second 2>&1; then exit 1; fi
+    if hgl-ai roles run-build >no-build 2>&1; then exit 1; fi
 fi
 exec run/program "$@"
 "#,
@@ -87,42 +97,91 @@ exec run/program "$@"
         doc
     }
 
-    /// Run `req` with the records that it reads.
+    /// Run `req`, the first turn of its ask, with the records that it reads.
     fn debugs(&self, req: &Value) -> Value {
+        self.debugs_from(req, &self.head(), true)
+    }
+
+    /// Run `req` with the tree at `start`. `reads`: this host does not know the ask yet.
+    fn debugs_from(&self, req: &Value, start: &str, reads: bool) -> Value {
         let first = |bridge: &TcpListener| {
-            if req["notes"][0]["note"]["body"]["run"].is_string() {
-                let run = json!({"id":RUN,"repo":"demo","build":BUILD});
-                gives(bridge, &format!("doc.tester.run.{RUN}"), &run);
+            if reads {
+                let notes = [&req["history"][0], &req["notes"][0]["note"]];
+                let mut asks = notes.iter().filter(|n| n["env"]["kind"] == "note.debug");
+                if asks.next().unwrap()["body"]["run"].is_string() {
+                    let run = json!({"id":RUN,"repo":"demo","build":BUILD});
+                    gives(bridge, &format!("doc.tester.run.{RUN}"), &run);
+                }
+                gives(bridge, &format!("doc.builder.build.{BUILD}"), &self.built());
             }
-            gives(bridge, &format!("doc.builder.build.{BUILD}"), &self.built());
             let prepared = serve(bridge, accept).unwrap();
             assert_eq!(prepared["writes"], false);
-            assert_eq!(prepared["start_head"], json!(self.head()));
+            assert_eq!(prepared["start_head"], json!(start));
         };
+        // Those of an earlier turn of the same fixture.
+        for name in ["held", "go"] {
+            let _ = fs::remove_file(self.root.join(name));
+        }
         self.while_held_with(req, &ARGS, first, |_| {})
     }
 
-    /// Nothing of the run is left in the tree, and none of it went to the forge.
-    fn as_before(&self, refs: &str) {
+    /// The commit of the ask's probe branch on the forge. The tree stands there, and nothing
+    /// that is in no commit is left in it.
+    fn tried(&self) -> String {
         let src = self.debug_src();
+        let git = |dir: &Path, args: &[&str]| self.git.run(dir, args).unwrap().trim().to_owned();
         let args = ["status", "--porcelain", "--untracked-files=all"];
-        assert_eq!(self.git.run(&src, args).unwrap(), "");
-        assert_eq!(fs::read_to_string(src.join("file")).unwrap(), "built");
+        assert_eq!(git(&src, &args), "");
         assert_eq!(fs::read_dir(src.join("dep")).unwrap().count(), 0);
-        assert_eq!(self.git.run(&self.forge, ["show-ref"]).unwrap(), refs);
+        assert_eq!(git(&src, &["branch", "--list", "probe/*"]), "");
+        let head = git(
+            &self.forge,
+            &["rev-parse", &format!("refs/heads/{}", branch())],
+        );
+        assert_eq!(git(&src, &["rev-parse", "HEAD"]), head);
+        // The task's branch has none of it.
+        assert_eq!(git(&self.forge, &["rev-parse", "q12-fix"]), self.head());
+        head
     }
 }
 
+/// The probe branch of the ask.
+fn branch() -> String {
+    let digest = format!("{:x}", Sha256::digest(ASK));
+    format!("probe/q12-debug-{}", &digest[..12])
+}
+
+/// The turn that brings the result of a test run.
+fn answered() -> Value {
+    let mut v = of_run();
+    v["turn_id"] = json!("20261218T181000Z-host-b-debug-demo-12-1-2");
+    let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
+    service::sent(&mut note);
+    note["env"]["about"] = json!({"repo":"demo","issue":12});
+    note["body"]["purpose"] = json!("custom");
+    note["body"]["kind"] = json!("custom");
+    v["notes"][0]["note"] = note;
+    v
+}
+
 #[test]
-fn a_debugger_reports_to_the_asker_and_leaves_nothing_else() {
+fn a_debugger_reports_to_the_asker_with_its_probe_branch() {
     for (req, field, work) in [(of_run(), "run", RUN), (of_build(), "build", BUILD)] {
         let f = Fixture::debugger();
-        let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
         let r = f.debugs(&req);
         assert_eq!(r["outcome"], "clean", "{r}");
-        assert!(r.get("round_end").is_none() && r.get("handoff").is_none());
         assert!(r.get("why").is_none(), "{r}");
-        f.as_before(&refs);
+        let head = f.tried();
+        assert_eq!(
+            r["round_end"],
+            json!({"head":head,"branch":"probe","commits":[head],"pushed":true})
+        );
+        assert_eq!(r["handoff"]["role"]["head"], head);
+        assert_eq!(r["record"]["can_write"], false);
+        // The branch has the edits of the tree and no file of the submodule.
+        let show = |path: &str| f.git.run(&f.forge, ["show", &format!("{head}:{path}")]);
+        assert_eq!(show("file").unwrap(), "builttrial\n");
+        assert_eq!(show("left").unwrap(), "new\n");
 
         let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
         assert_eq!(
@@ -148,7 +207,8 @@ fn a_debugger_reports_to_the_asker_and_leaves_nothing_else() {
         let report = find(&r, "note.report").unwrap();
         let asker = &req["notes"][0]["note"]["body"]["asker"];
         assert_eq!(&report["to"], asker);
-        let mut body = json!({"of":"debug","ask":ASK,"text":"Cause: a race.\n"});
+        let mut body = json!({"of":"debug","ask":ASK,"text":"Cause: a race.\n",
+            "branch":branch(),"head":head});
         body[field] = json!(work);
         assert_eq!(report["body"], body);
         let done = find(&r, "evt.roles.done").unwrap();
@@ -169,20 +229,22 @@ fn a_debugger_reports_to_the_asker_and_leaves_nothing_else() {
             assert!(said.contains("one report and nothing else"), "{said}");
         }
         let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
-        assert!(prompt.contains(work) && prompt.contains(&f.head()));
+        for part in [work, &f.head(), &branch(), "roles run-build"] {
+            assert!(prompt.contains(part), "{part}: {prompt}");
+        }
     }
 }
 
 #[test]
-fn a_debugger_without_a_report_fails_and_its_tree_is_put_back() {
+fn a_debugger_without_an_answer_fails_and_its_edits_are_kept() {
     let f = Fixture::debugger();
     fs::write(f.root.join("silent"), "").unwrap();
-    let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
     let r = f.debugs(&of_run());
     assert_eq!(r["outcome"], "failed", "{r}");
     names(&r, "gave no report", &[]);
+    assert_eq!(r["round_end"]["pushed"], true);
     assert!(find(&r, "note.report").is_none() && find(&r, "evt.roles.done").is_none());
-    f.as_before(&refs);
+    f.tried();
     assert_eq!(f.free.runs().len(), 1);
 }
 
@@ -217,11 +279,21 @@ impl Fixture {
         fs::write(src.join("left"), "new").unwrap();
         let req = of_run();
         let user = json!({"kind":"turn","seat":req["seat"],"turn":req["turn_id"]});
+        self.git
+            .run(&src, ["switch", "-q", "-c", &branch()])
+            .unwrap();
+        let place = src.parent().unwrap();
+        let stamp = json!({"seat":"debug-demo#12","family":"claude","model":"claude-opus-5-5"});
+        let journal = json!({ "stamp": stamp }).to_string();
+        fs::write(place.join("work.json"), journal).unwrap();
         let ask = json!({"task":{"repo":"demo","issue":12},"purpose":"debug","user":user,
             "from_build":BUILD,"at":self.head()});
         let state = self.root.join("state/hgl-ai/roles");
         fs::create_dir_all(&state).unwrap();
-        let kept = json!({"ask":ask,"src":src,"git":null,"open":true});
+        let work = json!({"note":req["notes"][0]["note"],
+            "at":{"from_build":BUILD,"at":self.head()},
+            "tested":{"head":self.head(),"unit":"demo"},"owes":self.head(),"binding":1});
+        let kept = json!({"ask":ask,"src":src,"git":null,"dir":place,"open":true,"work":work});
         fs::write(self.record_file(), kept.to_string()).unwrap();
         ask
     }
@@ -249,29 +321,35 @@ impl Fixture {
         fs::write(self.root.join("list-answer"), list["result"].to_string()).unwrap();
     }
 
-    fn paid(&self) -> Value {
-        json!({"turn":"evt-1","head":self.head(),"commits":[],"pushed":true})
+    /// A debt for which nothing had to be pushed, with the forge at `head`.
+    fn paid(&self, head: &str) -> Value {
+        json!({"turn":"evt-1","head":head,"branch":"probe","commits":[],"pushed":true})
     }
 }
 
 #[test]
-fn what_a_killed_turn_left_is_taken_out_by_the_owed_round_end() {
+fn what_a_killed_turn_left_is_pushed_by_the_owed_round_end() {
     // Tree gives the copy again, or says that it has edits, or another command holds the
     // place's lock for that moment alone.
     for refused in [None, Some("not-clean"), Some("in-use")] {
         let f = Fixture::debugger();
-        let refs = f.git.run(&f.forge, ["show-ref"]).unwrap();
         let ask = f.killed();
         if let Some(code) = refused {
             f.refuses("copy", &json!({"code":code,"error":"no copy"}));
             f.listed(Some(&ask["user"]));
         }
-        for _ in 0..2 {
-            let r = f.turn(&owed_alone());
-            assert_eq!(r["outcome"], "clean", "{refused:?}: {r}");
-            assert_eq!(r["owed_end"], f.paid());
-            f.as_before(&refs);
-        }
+        let r = f.turn(&owed_alone());
+        assert_eq!(r["outcome"], "clean", "{refused:?}: {r}");
+        let head = f.tried();
+        assert_ne!(head, f.head());
+        let mut paid = f.paid(&head);
+        paid["commits"] = json!([head]);
+        paid["committed"] = json!(head);
+        assert_eq!(r["owed_end"], paid);
+        assert_eq!(r["handoff"]["role"]["head"], head);
+        let r = f.turn(&owed_alone());
+        assert_eq!(r["outcome"], "clean", "{refused:?}: {r}");
+        assert_eq!(r["owed_end"], f.paid(&head));
         // The second time nothing was left to free.
         assert_eq!(f.free.runs().len(), 1);
         assert_eq!(f.free.runs()[0]["request"]["user"], ask["user"]);
@@ -313,7 +391,7 @@ fn a_tree_that_the_dead_turn_is_not_known_to_have_is_left_alone() {
     f.listed(Some(&json!({"kind":"build","build":BUILD})));
     let (r, open) = turn("in-use");
     assert_eq!(r["outcome"], "clean", "{r}");
-    assert_eq!(r["owed_end"], f.paid());
+    assert_eq!(r["owed_end"], f.paid(&f.head()));
     assert!(!open);
 }
 
@@ -326,13 +404,15 @@ fn a_tree_that_is_not_given_back_leaves_the_round_end_owed() {
     assert_eq!(r["outcome"], "failed", "{r}");
     names(&r, "the debug tree is not given back", &[]);
     assert!(find(&r, "note.report").is_some() && find(&r, "evt.roles.done").is_some());
-    assert_eq!(
-        r["round_end"],
-        json!({"head":f.head(),"branch":"probe","commits":[],"pushed":false,"refusal":"in-use"})
-    );
+    // The edits are on the forge all the same, and the report says where.
+    let head = f.tried();
+    assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], head);
+    let end = json!({"head":head,"branch":"probe","commits":[head],"pushed":false,
+        "refusal":"in-use"});
+    assert_eq!(r["round_end"], end);
     fs::remove_file(f.root.join("free-answer")).unwrap();
     let r = f.turn(&owed_alone());
-    assert_eq!(r["owed_end"], f.paid(), "{r}");
+    assert_eq!(r["owed_end"], f.paid(&head), "{r}");
     assert_eq!(read(f.record_file())["open"], false);
 }
 
@@ -346,6 +426,151 @@ fn a_debt_with_no_record_is_paid_by_the_next_ask() {
     req["owed"] = json!({"turn":"evt-1"});
     let r = f.debugs(&req);
     assert_eq!(r["outcome"], "clean", "{r}");
-    assert_eq!(r["owed_end"], f.paid());
-    assert!(r.get("round_end").is_none(), "{r}");
+    assert_eq!(r["owed_end"], f.paid(&f.head()));
+    assert_eq!(r["round_end"]["head"], f.tried());
+}
+
+#[test]
+fn a_build_of_the_edits_starts_the_next_turn_which_reports() {
+    let f = Fixture::debugger();
+    fs::write(f.root.join("build"), "--tests unit --times 3").unwrap();
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let head = f.tried();
+    let built = f.built();
+    let sent = find(&r, "req.builder.run").unwrap();
+    let body = &sent["body"];
+    assert_eq!(sent["about"], json!({"repo":"demo","issue":12}));
+    assert_eq!(
+        (&body["purpose"], &body["head"], &body["tree"]),
+        (&json!("iterate"), &json!(head), &json!(KEY))
+    );
+    assert_eq!(body["test"], json!({"steps":["unit"],"times":3}));
+    assert_eq!(
+        (&body["unit"], &body["platform"]),
+        (&built["unit"], &built["platform"])
+    );
+    assert!(body.get("for").is_none());
+    assert!(find(&r, "note.report").is_none() && find(&r, "evt.roles.done").is_none());
+    assert_eq!(read(f.root.join("build-ack"))["deferred"], true);
+    let build = body["id"].as_str().unwrap().to_owned();
+    // The tree is free for the builder.
+    assert_eq!(f.free.runs().len(), 1);
+
+    // The answer goes on from the edits, and reads no record again.
+    fs::remove_file(f.root.join("build")).unwrap();
+    let r = f.debugs_from(&answered(), &head, false);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let asked = f.copy.runs().last().unwrap()["request"].clone();
+    assert_eq!(
+        (&asked["at"], &asked["from_build"]),
+        (&json!(head), &json!(BUILD))
+    );
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains(&build) && prompt.contains("your edits so far"));
+    let next = f.tried();
+    assert_ne!(next, head);
+    assert_eq!(r["round_end"]["commits"], json!([next]));
+    let report = find(&r, "note.report").unwrap();
+    assert_eq!(report["to"], of_run()["notes"][0]["note"]["body"]["asker"]);
+    assert_eq!(
+        (&report["body"]["ask"], &report["body"]["run"]),
+        (&json!(ASK), &json!(RUN))
+    );
+    assert_eq!(report["body"]["head"], next);
+    assert!(find(&r, "evt.roles.done").is_some() && find(&r, "req.builder.run").is_none());
+}
+
+#[test]
+fn a_custom_build_is_against_the_build_that_was_tested() {
+    let f = Fixture::debugger();
+    fs::write(f.root.join("build"), "--custom --tests unit").unwrap();
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let body = &find(&r, "req.builder.run").unwrap()["body"];
+    assert_eq!(
+        (&body["purpose"], &body["for"]),
+        (&json!("custom"), &json!(BUILD))
+    );
+    assert_eq!(body["test"], json!({"steps":["unit"],"times":1}));
+}
+
+#[test]
+fn a_refused_push_keeps_the_report_and_the_next_turn_pays_it() {
+    let f = Fixture::debugger();
+    f.shut();
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    names(&r, "the edits are not on the forge", &[]);
+    assert_eq!(r["round_end"]["pushed"], false);
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    let body = &find(&r, "note.report").unwrap()["body"];
+    assert!(body.get("branch").is_none() && body.get("head").is_none());
+    let text = body["text"].as_str().unwrap();
+    assert!(text.starts_with("Cause: a race.") && text.contains("not pushed"));
+    // The tree stays with the turn, so nobody loses the commit.
+    assert!(f.free.runs().is_empty());
+    let left = r["round_end"]["head"].as_str().unwrap().to_owned();
+
+    // The same ask comes again, and goes on from those edits.
+    f.open();
+    let mut again = of_run();
+    again["turn_id"] = json!("20261218T181000Z-host-b-debug-demo-12-1-2");
+    again["owed"] = json!({"turn":"evt-1"});
+    let r = f.debugs_from(&again, &left, false);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(
+        (&r["owed_end"]["head"], &r["owed_end"]["pushed"]),
+        (&json!(left), &json!(true))
+    );
+    assert_eq!(find(&r, "note.report").unwrap()["body"]["head"], f.tried());
+}
+
+/// What the size limit refuses is refused at each try, so the round end drops it.
+#[test]
+fn a_refused_file_is_dropped_and_its_build_is_not_asked_for() {
+    let f = Fixture::debugger();
+    fs::write(f.root.join("big"), vec![0u8; 5_000_001]).unwrap();
+    fs::write(f.root.join("build"), "").unwrap();
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    names(&r, "no build was asked for", &[]);
+    assert!(find(&r, "req.builder.run").is_none());
+    let head = f.tried();
+    assert!(!f.debug_src().join("big").exists());
+
+    // The next try is told, and a report says it of its own files.
+    fs::remove_file(f.root.join("build")).unwrap();
+    let r = f.debugs_from(&of_run(), &head, false);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("Files of your last turn were refused"));
+    let body = &find(&r, "note.report").unwrap()["body"];
+    let text = body["text"].as_str().unwrap();
+    assert!(text.contains("the branch lacks them"), "{text}");
+    assert_eq!(body["head"], f.tried());
+}
+
+/// Another host has nothing of the ask but the request's history and handoff.
+#[test]
+fn a_worker_that_moved_goes_on_with_its_edits() {
+    let f = Fixture::debugger();
+    fs::write(f.root.join("build"), "").unwrap();
+    let r = f.debugs(&of_run());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let body = &find(&r, "req.builder.run").unwrap()["body"];
+    assert!(body.get("test").is_none());
+    let head = f.tried();
+    fs::remove_file(f.record_file()).unwrap();
+    fs::remove_file(f.root.join("build")).unwrap();
+
+    let mut next = answered();
+    next["binding"]["number"] = json!(2);
+    next["history"] = json!([of_run()["notes"][0]["note"]]);
+    next["handoff"] = json!({"revision":1,"record":r["handoff"]});
+    let r = f.debugs_from(&next, &head, true);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let report = &find(&r, "note.report").unwrap()["body"];
+    assert_eq!((&report["ask"], &report["run"]), (&json!(ASK), &json!(RUN)));
+    assert_eq!(report["head"], f.tried());
 }

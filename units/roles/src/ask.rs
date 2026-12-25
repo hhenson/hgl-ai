@@ -1240,6 +1240,7 @@ mod tests {
             dir: dir.path(),
             scope: None,
             tests: None,
+            debug: None,
             kept: &kept,
             out: Default::default(),
         };
@@ -1638,6 +1639,7 @@ Still inside a 4-backtick fence: #53
             scope: None,
             kept: &kept,
             tests: None,
+            debug: None,
             out: Default::default(),
         };
         let long = words(&[
