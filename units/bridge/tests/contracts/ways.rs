@@ -970,6 +970,12 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
     step["value"] = to.clone();
     let mut unknown = override_of("move", at("gone", "none"));
     unknown["value"] = to;
+    // Another seat would only let a wake go.
+    let hub = h.p.connect("notifier");
+    let note = Draft::new("note.wake", wake()).id("wake");
+    hub.send_note("deputy", note).await.unwrap();
+    let mut woken = override_of("move", at("wake", "none"));
+    woken["value"] = json!(seat("desk"));
     for (i, (body, why)) in [
         (
             override_of("drop", at("gone", "none")),
@@ -977,6 +983,7 @@ async fn a_way_acts_on_the_note_as_it_was_read_and_on_no_other() {
         ),
         (unknown, "no note gone is on the hub"),
         (step, "`hgl-ai coordinator override step`"),
+        (woken, "wakes the deputy, and no other seat takes it"),
         (override_of("deliver", at("step", 9)), "it is now --at none"),
         (
             override_of("ready", json!({"repo":"demo","issue":12,"head":H1})),

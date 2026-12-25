@@ -1,0 +1,109 @@
+//! The owner's ways of working (design/v3/9-chat.md, "What it remembers"; hgl-ai#3985): the
+//! rows of `ways` in the rules, as a turn's request gives them. [`ways`] is the unit's ways out.
+use super::*;
+use bindings::list;
+
+/// The lines of `ways` that are for `role`, and those for all.
+fn lines(ways: &Value, role: &str) -> Vec<Value> {
+    let ours = |row: &Value| {
+        let mut roles = list(row, "roles").iter();
+        roles.any(|of| *of == "all" || *of == role)
+    };
+    let rows = ways.as_object().into_iter().flatten();
+    rows.filter(|(_, row)| ours(row))
+        .map(|(id, row)| json!({"id":id,"text":row["text"]}))
+        .collect()
+}
+
+/// What a turn of `role` is given of `ways`, the section of the rules at `revision`: its
+/// lines whole. `binding` is the one that the turn runs under, where the seat has one. If its
+/// session goes on, `since` says what changed after what that session was given last. With
+/// every line taken back there are none, and `since` alone says so. None: there is nothing
+/// to say.
+pub(super) fn given(
+    ways: &Value,
+    revision: u64,
+    role: &str,
+    binding: Option<&Value>,
+) -> Option<Value> {
+    let lines = lines(ways, role);
+    let session = binding.filter(|b| b["session"].is_string());
+    let last = session.map_or(&[][..], |b| list(&b["ways"], "lines"));
+    if lines.is_empty() && last.is_empty() {
+        return None;
+    }
+    let mut given = json!({"revision":revision,"lines":lines});
+    let Some(session) = session else {
+        return Some(given);
+    };
+    let new = lines.iter().filter(|line| !last.contains(line));
+    let changed: Vec<_> = new.map(|line| &line["id"]).collect();
+    let stays = |old: &Value| lines.iter().any(|line| line["id"] == old["id"]);
+    let gone: Vec<_> = last.iter().filter(|old| !stays(old)).collect();
+    if !changed.is_empty() || !gone.is_empty() {
+        given["since"] = json!({"changed":changed,"gone":gone});
+        if let Some(at) = session["ways"].get("revision") {
+            given["since"]["revision"] = at.clone();
+        }
+    }
+    Some(given)
+}
+
+/// What the seat's document keeps of `given`, for the session's next turn. The texts too: the
+/// hub keeps few revisions of the rules.
+pub(super) fn kept(given: &Value) -> Value {
+    json!({"revision":given["revision"],"lines":given["lines"]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(id: &str, text: &str) -> Value {
+        json!({"id":id,"text":text})
+    }
+
+    #[test]
+    fn a_role_has_its_own_lines_and_those_for_all() {
+        let ways = json!({"a":{"text":"Plain.","roles":["all"]},
+            "b":{"text":"Short.","roles":["deputy","architect"]}});
+        let of = |role: &str| given(&ways, 4, role, None);
+        let (a, b) = (line("a", "Plain."), line("b", "Short."));
+        assert_eq!(of("deputy"), Some(json!({"revision":4,"lines":[a, b]})));
+        assert_eq!(of("reviewer"), Some(json!({"revision":4,"lines":[a]})));
+        let one = json!({"b":ways["b"]});
+        for none in [&one, &json!({}), &Value::Null] {
+            assert_eq!(given(none, 4, "reviewer", None), None);
+        }
+    }
+
+    #[test]
+    fn only_a_session_that_goes_on_is_told_what_changed() {
+        let ways = json!({"a":{"text":"Plain.","roles":["all"]}});
+        let a = line("a", "Plain.");
+        let whole = json!({"revision":7,"lines":[a]});
+        let to = |ways: &Value, binding: Value| given(ways, 7, "designer", Some(&binding));
+        let had = |lines: Value| json!({"session":"s","ways":{"revision":3,"lines":lines}});
+        let since = |changed: Value, gone: Value| {
+            let mut told = whole.clone();
+            told["since"] = json!({"revision":3,"changed":changed,"gone":gone});
+            told
+        };
+        // A new session, and one that has the same lines from an older revision.
+        assert_eq!(to(&ways, json!({"number":1})), Some(whole.clone()));
+        assert_eq!(to(&ways, had(json!([a]))), Some(whole.clone()));
+        // One that was never given any.
+        let mut first = whole.clone();
+        first["since"] = json!({"changed":["a"],"gone":[]});
+        assert_eq!(to(&ways, json!({"session":"s"})), Some(first));
+        let old = had(json!([line("a", "Fancy."), line("b", "Short.")]));
+        let told = since(json!(["a"]), json!([line("b", "Short.")]));
+        assert_eq!(to(&ways, old), Some(told));
+        // The last line was taken back. That is said once.
+        let mut none = since(json!([]), json!([a]));
+        none["lines"] = json!([]);
+        assert_eq!(to(&Value::Null, had(json!([a]))), Some(none.clone()));
+        let kept = json!({"session":"s","ways":kept(&none)});
+        assert_eq!(to(&Value::Null, kept), None);
+    }
+}

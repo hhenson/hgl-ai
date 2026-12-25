@@ -601,6 +601,13 @@ impl SeatRt {
         if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
+        if !deputy::takes(&self.cfg, msg) {
+            let (id, from, name) = (&msg.env.id, &msg.env.sender, &self.cfg.name);
+            tracing::warn!(
+                "{name} takes no wake {id} from {from}: it is the notifier's to the deputy"
+            );
+            return Ok(d.term().await?);
+        }
         match passed::arrived(bus, &self.cfg.name, &self.known, d).await? {
             Some((d, moved)) => self.take_in(bus, d, moved).await,
             None => Ok(()),
@@ -881,6 +888,11 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        // No session goes on here: roles starts one for each turn with no topic.
+        let ways = &state.rules["ways"];
+        if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
+            job.request["ways"] = ways;
+        }
         let mut again = false;
         if deputy {
             deputy::complete(bus, &mut job, msg, &before).await?;

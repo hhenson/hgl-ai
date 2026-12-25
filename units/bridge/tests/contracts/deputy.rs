@@ -219,6 +219,51 @@ async fn each_note_has_a_turn_with_its_own_binding_and_session() {
     w.check();
 }
 
+/// The notifier's wake has a turn as the owner's words have, on the menu's default, and the
+/// lines of the deputy's role with it. Another seat takes none, and neither does the deputy
+/// from another sender (hgl-ai#3985).
+#[tokio::test(start_paused = true)]
+async fn a_wake_starts_a_turn_of_the_deputy_alone() {
+    let mut rules = chat_rules();
+    rules["ways"] = json!({"short":{"text":"Short.","roles":["deputy"]}});
+    let mut w = chat(rules).await;
+    let running = w.start().await;
+    let send = async |from: &str, to: &str, id: &str| {
+        let hub = w.h.p.connect(from);
+        let note = Draft::new("note.wake", wake()).id(id);
+        hub.send_note(to, note).await.unwrap().place
+    };
+    for (from, to, id) in [("notifier", "desk", "astray"), ("owner", "deputy", "false")] {
+        let place = send(from, to, id).await;
+        w.h.p
+            .hub
+            .until(|hub| hub.events(&place).contains(&Ev::Term))
+            .await;
+    }
+    let woken = send("notifier", "deputy", "wake").await;
+    w.h.ack(&woken).await;
+    let said = w.said("said", CHAT, None).await;
+    w.h.ack(&said).await;
+    let desk = w.h.send("desk").await;
+    w.h.ack(&desk).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["wake", "said", "desk"]);
+    assert_eq!(runs[0]["notes"][0]["note"]["body"], wake());
+    assert_eq!(runs[0]["binding"]["account"], "login");
+    assert!(runs[0].get("owner_thread").is_none());
+    // Each turn of the deputy has a new session, so nothing changed in it.
+    for run in &runs[..2] {
+        assert_eq!(
+            run["ways"]["lines"],
+            json!([{"id":"short","text":"Short."}])
+        );
+        assert!(run["ways"].get("since").is_none());
+    }
+    assert!(runs[2].get("ways").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// Points 3 and 4: the first account is spent and the second free, then none is.
 #[tokio::test(start_paused = true)]
 async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {

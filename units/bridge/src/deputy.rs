@@ -10,6 +10,15 @@ pub(super) const ROLE: &str = "deputy";
 /// Which account the coordinator gives work, and why not and until when.
 const ACCOUNTS: &str = "doc.coordinator.accounts";
 
+/// The notifier's note that an event wants the deputy (`wakes` in the rules).
+pub(super) const WAKE: &str = "note.wake";
+
+/// Whether the seat takes a note of this kind from its sender. A wake is the notifier's, to
+/// the deputy alone.
+pub(super) fn takes(cfg: &SeatConfig, msg: &Message) -> bool {
+    msg.env.kind != WAKE || (is(cfg) && msg.env.sender == "notifier")
+}
+
 pub(super) fn is(cfg: &SeatConfig) -> bool {
     cfg.role == ROLE
 }

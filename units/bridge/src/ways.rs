@@ -701,6 +701,12 @@ impl Ways {
                  `hgl-ai bridge override drop {id}`, then `hgl-ai coordinator override step`"
             )));
         }
+        if msg.env.kind == deputy::WAKE {
+            return Ok(Err(format!(
+                "{id} wakes the deputy, and no other seat takes it: \
+                 `hgl-ai bridge override drop {id}` gives it up"
+            )));
+        }
         let to: Seat = serde_json::from_value(ov.value.clone().unwrap_or_default())?;
         let name = seat::key(&to)?;
         let from = found.seat()?;
@@ -1747,6 +1753,7 @@ mod tests {
             ready: None,
             again: false,
             rules,
+            ways: &Value::Null,
         };
         let bus = &m.ways[0].bus;
         let mut job = order.job(bus).await.unwrap().unwrap();
@@ -1816,6 +1823,7 @@ mod tests {
                 ready: None,
                 again: false,
                 rules,
+                ways: &Value::Null,
             };
             let mut job = order.job(bus).await.unwrap().unwrap();
             let begun = work::begin(bus, &doc, &mut job, Some(msg), rules, parent).await;

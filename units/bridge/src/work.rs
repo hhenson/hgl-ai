@@ -182,6 +182,8 @@ pub(super) struct Order<'a> {
     /// again, with no admission of its own.
     pub again: bool,
     pub rules: u64,
+    /// The owner's ways of working, the section of the rules at that revision.
+    pub ways: &'a Value,
 }
 
 /// The task's text. A long thread is kept in parts, all of one fold. A session
@@ -431,6 +433,14 @@ impl Order<'_> {
             request["topics"] = topics.clone();
             if control.role == "controller" {
                 request["rules"] = json!({"revision":self.rules,"text":control.text});
+            }
+        }
+        if models {
+            let binding = bindings::in_force(value);
+            let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
+            if let Some(ways) = given {
+                turn["ways"] = owner_ways::kept(&ways);
+                request["ways"] = ways;
             }
         }
         turn["start"] = start;
@@ -959,6 +969,8 @@ pub(super) async fn first(
         ready: None,
         again: false,
         rules,
+        // It runs no model.
+        ways: &Value::Null,
     };
     let Some(mut job) = order.job(bus).await? else {
         tracing::warn!("the run alone of {} waits for its inputs", cfg.name);
@@ -1464,6 +1476,10 @@ pub(super) fn ended(
     {
         if let Some(session) = result["run"].get("session") {
             bound["session"] = session.clone();
+            // A turn that ran no model gave its session nothing: the next one says it again.
+            if let Some(ways) = turn.get("ways") {
+                bound["ways"] = ways.clone();
+            }
         }
         if let Some(layers) = result.get("layers") {
             bound["layers"] = layers.clone();
