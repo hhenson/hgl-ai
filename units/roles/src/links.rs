@@ -56,7 +56,12 @@ static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[0-9]{8}-[0-9]{6}-[0-9
 
 /// The names of the records that the turn has read, or that stand in its thread.
 #[derive(Default)]
-pub struct Reads(RefCell<BTreeSet<String>>);
+pub struct Reads {
+    names: RefCell<BTreeSet<String>>,
+    /// Where the turn has no thread of its own: what stands in each one that the run read. It
+    /// counts for a message in that thread alone.
+    within: RefCell<BTreeMap<String, BTreeSet<String>>>,
+}
 
 /// Where a link goes.
 #[derive(Debug, PartialEq)]
@@ -239,7 +244,7 @@ fn target(limits: &Limits, to: &str) -> Result<Target, String> {
 
 impl Reads {
     fn add(&self, name: impl Into<String>) {
-        self.0.borrow_mut().insert(name.into());
+        self.names.borrow_mut().insert(name.into());
     }
 
     fn field(&self, name: &Value) {
@@ -321,6 +326,22 @@ impl Reads {
         }
     }
 
+    /// Let `take` add what the run read in `thread`: to all that the turn read where it is the
+    /// turn's own, and apart where the turn has none.
+    fn stood(&self, j: &Job, thread: &str, take: impl FnOnce(&Reads)) {
+        match crate::deputy::thread(j) {
+            Some(own) if own == thread => take(self),
+            Some(_) => {}
+            None => {
+                let there = Reads::default();
+                take(&there);
+                let mut within = self.within.borrow_mut();
+                let names = within.entry(thread.into()).or_default();
+                names.extend(there.names.into_inner());
+            }
+        }
+    }
+
     /// What the turn begins with: the thread, its record and the note.
     pub fn begin(&self, j: &Job) {
         if let Some(own) = crate::deputy::thread(j) {
@@ -354,9 +375,7 @@ impl Reads {
         self.add(doc);
         if let Some(thread) = doc.strip_prefix("doc.owner.thread.") {
             // It has the deputy's own text too.
-            if Some(thread) == crate::deputy::thread(j) {
-                self.thread(&j.seat["name"], value);
-            }
+            self.stood(j, thread, |to| to.thread(&j.seat["name"], value));
             return;
         }
         self.commits(value);
@@ -391,8 +410,9 @@ impl Reads {
             Some(THREADS) => {
                 self.rows(all("threads").chain(all("days")));
                 self.field(&value["thread"]);
-                if value["thread"].as_str() == crate::deputy::thread(j) {
-                    self.messages(&j.seat["name"], &value["messages"]);
+                if let Some(thread) = value["thread"].as_str() {
+                    let said = &value["messages"];
+                    self.stood(j, thread, |to| to.messages(&j.seat["name"], said));
                 }
             }
             // A log that went with its task has no bytes.
@@ -410,24 +430,43 @@ impl Reads {
         }
     }
 
-    fn records(&self, limits: &Limits) -> BTreeSet<String> {
-        let names = self.0.borrow();
-        let records = names.iter().filter_map(|name| match target(limits, name) {
-            Ok(Target::Record(key)) => Some(key),
-            _ => None,
-        });
+    /// The records that a message in `thread` may link.
+    fn records(&self, limits: &Limits, thread: Option<&str>) -> BTreeSet<String> {
+        let (names, within) = (self.names.borrow(), self.within.borrow());
+        let there = thread.and_then(|id| within.get(id)).into_iter().flatten();
+        let records = names
+            .iter()
+            .chain(there)
+            .filter_map(|name| match target(limits, name) {
+                Ok(Target::Record(key)) => Some(key),
+                _ => None,
+            });
         records.collect()
     }
 }
 
-/// Whether each link of `body` may stand, or why which of them may not.
-pub async fn check(j: &Job, stop: &Stop, body: &Value) -> Result<(), String> {
+/// Whether `to` is the link of the event that woke the turn, as the note has it. With no page
+/// for it the notifier gives the event's kind and ID, which is neither a record nor an address.
+fn of_event(j: &Job, to: &str) -> bool {
+    let mut links = j.items().iter();
+    links.any(|item| {
+        let link = item.note["body"]["event"]["link"].as_str();
+        // A message has its masks by now.
+        j.woken() && link.is_some_and(|link| redact(link).trim() == to)
+    })
+}
+
+/// Whether each link of `body`, a message in `thread`, may stand, or why which of them may not.
+pub async fn check(j: &Job, stop: &Stop, thread: Option<&str>, body: &Value) -> Result<(), String> {
     let limits = Limits::read(&stop.env);
-    let records = j.reads.records(&limits);
+    let records = j.reads.records(&limits, thread);
     let mut fetched = BTreeMap::new();
     let mut bad = Vec::new();
     for link in body["links"].as_array().into_iter().flatten() {
         let to = link["to"].as_str().unwrap_or_default();
+        if of_event(j, to) {
+            continue;
+        }
         let checked = match target(&limits, to) {
             Ok(Target::Record(key)) if stands(&records, &key) => Ok(()),
             Ok(Target::Record(_)) => {

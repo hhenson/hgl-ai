@@ -766,7 +766,9 @@ A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
 JSON, how many others were gathered, until when the event waits, and the question what
 matters in it. The run says what happened, what it proposes and what the owner must do. If
 that is nothing it says so with `--thread-only`. Its message has a link as any other of the
-deputy. What the event's title names, and its link, count as standing in the thread.
+deputy. What the event's title names counts as standing in the thread, and so does what
+the thread that the message goes to names, once the run has read that thread. The event's
+own link passes as the note has it. With no page set for it, that is the event's kind and ID.
 
 | The event's link | Where the run writes |
 | --- | --- |

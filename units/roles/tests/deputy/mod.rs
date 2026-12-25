@@ -609,6 +609,14 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
     let r = f.while_held_with(&req, &ARGS, not_yet, |held| {
         // An unrelated conversation, before any search and after one for something else.
         assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
+        // A search whose command is gone before the answer comes has found nothing.
+        let words = json!({"words":"lander"});
+        let asked = held.ask(json!({"send":{"kind":"req.owner.find","body":words}}));
+        let taken = held.taken();
+        drop(asked);
+        let reply = json!({"ok":{"id":"req-1","state":"done","value":&hit}});
+        taken.answer(&reply.to_string());
+        assert!(unfound(&held, THREAD).contains("found for the subject of the event"));
         search(&held, "the", &unrelated);
         let record = request()["owner_thread"]["record"].take();
         let why = write(&held, &record);
@@ -616,10 +624,14 @@ fn a_wake_writes_only_in_a_thread_that_it_found_for_the_subject() {
         assert!(why.contains("found for the subject of the event"), "{why}");
         search(&held, "lander", &hit);
         assert!(unfound(&held, "c-39470002").contains("found for the subject of the event"));
-        // The search gave this thread, and nothing has given demo#12.
+        // The search gave this thread, and the run has not read what the thread names.
         let why = error(linked(&held, json!([{"to":"demo#12"}])));
         assert!(why.contains("--link demo#12: this turn has not read it"));
-        let sent = answer(linked(&held, json!([{"to":THREAD}])));
+        let asked = held.ask(json!({"read":{"doc":format!("doc.owner.thread.{THREAD}")}}));
+        let read = json!({"ok":{"value":record,"revision":7}});
+        held.taken().answer(&read.to_string());
+        assert!(answer(asked).contains("demo#12"));
+        let sent = answer(linked(&held, json!([{"to":"demo#12"},{"to":THREAD}])));
         assert!(sent.contains(THREAD), "{sent}");
         assert!(unfound(&held, THREAD).contains("one message"));
     });

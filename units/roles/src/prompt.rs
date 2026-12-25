@@ -517,7 +517,9 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
     };
     let how = "`, the body on stdin. It goes out when this turn ends.";
     let subject = crate::deputy::subject(j).filter(|_| relay);
-    let _ = match (crate::deputy::thread(j), subject) {
+    let own = crate::deputy::thread(j);
+    let writes = own.is_some() || subject.is_some();
+    let _ = match (own, subject) {
         (Some(id), _) => writeln!(
             s,
             "It is of the thread {id}. Write there: `hgl-ai ask reply {id} --link TO=TEXT --body-file -{how} `hgl-ai thread show {id}` shows what was said there."
@@ -531,6 +533,12 @@ fn woken(j: &Job, relay: bool, s: &mut String) {
             "Its link names no thread, and this turn cannot look for one, or the title names no subject. So write in none, and say in your last sentence what matters."
         ),
     };
+    // Not where the flag or its quotes would cut the link.
+    let link = body["event"]["link"].as_str().unwrap_or_default();
+    let plain = |c: char| !c.is_control() && !"'=`".contains(c);
+    if writes && link.chars().all(plain) {
+        let _ = writeln!(s, "To link the event itself: `--link '{link}=The event'`.");
+    }
     s.push_str(include_str!("../skills/wake.md"));
 }
 

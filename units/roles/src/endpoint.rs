@@ -152,6 +152,10 @@ impl Endpoint {
         timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
         if let Some((name, value)) = read {
             handler.job.reads.reply(handler.job, &name, &value, &reply);
+            let (found, searched) = crate::deputy::found(handler.job, &value, &reply);
+            let mut out = handler.out.borrow_mut();
+            out.found.extend(found);
+            out.searched.extend(searched);
         }
         Ok(())
     }
@@ -184,13 +188,6 @@ impl Endpoint {
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
-                if let Some(line) = &line {
-                    // Before the run has the answer, so that it can write there at once.
-                    let (found, searched) = crate::deputy::found(handler.job, &value, line);
-                    let mut out = handler.out.borrow_mut();
-                    out.found.extend(found);
-                    out.searched.extend(searched);
-                }
                 if line.is_some() && handler.job.deputy() {
                     *read = Some((name, value));
                 }

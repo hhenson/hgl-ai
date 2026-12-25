@@ -446,7 +446,12 @@ impl TurnHandler<'_> {
                 // A check with nothing to fetch is over at once, and must not win from it.
                 biased;
                 () = gone => return Err("the command that asked is gone".into()),
-                checked = crate::links::check(j, &self.trees.git.stop, &words.body) => checked?,
+                checked = crate::links::check(
+                    j,
+                    &self.trees.git.stop,
+                    words.thread(),
+                    &words.body,
+                ) => checked?,
             }
             // Another message can have been taken while the links were looked up.
             may()?;
