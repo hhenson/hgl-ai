@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) enum Look {
-    /// The write is done. What its result has of its own.
+    /// The write is done. What its result has of its own. `created` and `closed` say here
+    /// whether a request under this key did it, whichever that was.
     There(Value),
     /// The new issue is there and was never given these labels: the forge leaves them out
     /// with no error where the account may not set them.
@@ -173,7 +174,6 @@ impl Target<'_> {
 
     pub async fn look(&self, record: &Record) -> std::result::Result<Look, Stop> {
         let sent = record.sent.as_ref();
-        let wrote = record.wrote(self.asked);
         match &self.asked.op {
             Op::Issue {
                 title,
@@ -188,7 +188,7 @@ impl Target<'_> {
                         number.ok_or_else(|| unread(resp("issues", "issue without a number")))?;
                     let lacks = self.lacks(number, &row, labels).await?;
                     return Ok(if lacks.is_empty() {
-                        Look::There(json!({"number":number,"created":wrote}))
+                        Look::There(json!({"number":number,"created":sent.is_some()}))
                     } else {
                         Look::Unlabelled(number, lacks)
                     });
@@ -343,7 +343,7 @@ impl Target<'_> {
         let (after, made) = self.recorded(number, sent).await?;
         // Somebody may have opened it again since: then it is not closed again.
         if closed || made {
-            return there(made && record.wrote(self.asked));
+            return there(made);
         }
         let mut plan = Plan::new(Method::Patch, issue, Some(json!({"state":"closed"})));
         plan.after = after;

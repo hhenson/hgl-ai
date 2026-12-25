@@ -539,7 +539,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   written on each that can be, and stays owed for the others. It holds only the later ones
   of those issues and of its decision. So the correction of a decision whose own issue can
   never be written waits until that decision is skipped. While the hub does not say where
-  the last comment of its decision is, an event holds every later one.
+  the last comment of its decision is, an event holds every later one, until it is skipped.
 - At the start it reads the events that EVT got since the last one that it saved or the
   last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
   start reads all of EVT, so it also writes the answers of the last days that a seat has

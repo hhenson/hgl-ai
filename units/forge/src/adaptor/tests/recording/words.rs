@@ -914,6 +914,81 @@ async fn a_skip_ends_one_that_is_owed_and_an_unskip_writes_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_skip_ends_one_whose_last_place_cannot_be_read() {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.bus.only("req.forge.*", &["operator"]);
+    // Only this document fails, and each time.
+    rig.ingress = start(&rig.bus, &rig.state);
+    let mut faults = FailReads::new(rig.ingress.hub.clone());
+    faults.invalid = Some(place_of("dec-1").leak());
+    Arc::get_mut(&mut rig.ingress).unwrap().hub = Arc::new(faults);
+    let mut running = serve(&rig.ingress).await;
+    let owner = rig.bus.connect("owner");
+    for (event, id, issue) in [
+        ("blocked", "dec-1", "demo#12"),
+        ("next", "dec-2", "demo#13"),
+    ] {
+        let body = with(decision(id), json!({"issue":issue}));
+        let event = draft(decisions::DECIDED, event, body, None);
+        owner.publish(event).await.unwrap();
+    }
+    running.wait(|s| s.handled.len() == 2).await;
+    rig.go();
+    rig.idle().await;
+    // Nothing says that it does not go to demo#13 too.
+    assert_eq!(rig.all(), 0);
+    has(&rig.owed().unwrap(), &["event blocked", "1 more"]);
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (0, 1));
+    assert_eq!(rig.owed(), None);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_holds_its_issue_for_a_correction_that_waits() {
+    let mut rig = Rig::new();
+    let faults = rig.faulty();
+    rig.bus.only("req.forge.*", &["operator"]);
+    let mut running = serve(&rig.ingress).await;
+    rig.rule(30).await;
+    let first = draft(decisions::DECIDED, "blocked", decision("dec-1"), None);
+    rig.bus.connect("owner").publish(first).await.unwrap();
+    running.wait(|s| s.handled.len() == 1).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+    // The correction finds no comment of its decision, and then its document fails.
+    rig.stop();
+    rig.events = 900;
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    let given = with(decision("dec-1"), given);
+    let given = rig.message(draft(decisions::DECIDED, "e-2", given, None));
+    let done = decisions::handle(&rig.ingress, rig.ingress.hub.as_ref(), &given).await;
+    assert_eq!(done, Handled::Done);
+    let recorded = format!("doc.forge.recorded.{}", crate::fact::digest(&"e-2"));
+    faults.reads.lock().unwrap().push_back(recorded);
+    rig.go();
+    rig.idle().await;
+    assert!(faults.reads.lock().unwrap().is_empty());
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!((rig.at(30).len(), rig.all()), (1, 1));
+    rig.decide("e-3", with(decision("dec-3"), json!({"issue":"demo#30"})))
+        .await;
+    assert_eq!(rig.all(), 1);
+    rig.later().await;
+    let texts = rig.at(30);
+    assert_eq!((texts.len(), rig.at(13).len(), rig.owed()), (3, 1, None));
+    has(&texts[1], &["Correction", "`dec-1`"]);
+    has(&texts[2], &["`dec-3`"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unskip_after_a_correction_says_that_the_later_one_holds() {
     let mut rig = Rig::new();
     rig.stop();

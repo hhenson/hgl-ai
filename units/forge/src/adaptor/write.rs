@@ -120,10 +120,23 @@ struct Sent {
 struct Settled {
     /// The request that it was settled for.
     request: String,
+    /// The request whose write made the issue or closed it. It can come again after another
+    /// one was answered. None: no request did, or the document is from before #5280.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
     value: Value,
     /// It is on the forge, and not as asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+}
+
+/// What the result says of the request's own part.
+fn own_part(op: &Op) -> Option<&'static str> {
+    match op {
+        Op::Issue { .. } => Some("created"),
+        Op::Close { .. } => Some("closed"),
+        _ => None,
+    }
 }
 
 type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
@@ -352,10 +365,18 @@ impl Saved<'_> {
         Ok(())
     }
 
-    async fn settle(&mut self, asked: &Asked, value: Value) -> Result<Reply, Stop> {
+    async fn settle(&mut self, asked: &Asked, mut value: Value) -> Result<Reply, Stop> {
+        let mut by = None;
+        if let Some(part) = own_part(&asked.op) {
+            if value[part] == true {
+                by = self.record.sent.as_ref().and_then(|s| s.request.clone());
+            }
+            value[part] = json!(by.as_ref() == Some(&asked.request));
+        }
         let reply = Reply::value(asked.value(&value));
         self.record.settled = Some(Settled {
             request: asked.request.clone(),
+            by,
             value,
             refused: None,
         });
@@ -420,6 +441,7 @@ async fn attempt(
                 let wrote = saved.record.wrote(asked);
                 saved.record.settled = Some(Settled {
                     request: asked.request.clone(),
+                    by: None,
                     value: json!({"number":number,"created":wrote}),
                     refused: Some(why.clone()),
                 });
@@ -492,11 +514,14 @@ async fn repeat(target: &Target<'_>, settled: &Settled) -> Result<Reply, Stop> {
     let asked = target.asked;
     let first = settled.request == asked.request;
     let mut value = settled.value.clone();
-    match asked.op {
-        Op::Wait { .. } => value = json!({"present":target.waits().await?}),
-        Op::Issue { .. } if !first => value["created"] = json!(false),
-        Op::Close { .. } if !first => value["closed"] = json!(false),
-        _ => (),
+    if matches!(asked.op, Op::Wait { .. }) {
+        value = json!({"present":target.waits().await?});
+    } else if let Some(part) = own_part(&asked.op) {
+        match &settled.by {
+            Some(by) => value[part] = json!(*by == asked.request),
+            None if !first => value[part] = json!(false),
+            None => (),
+        }
     }
     let reply = Reply::value(asked.value(&value));
     Ok(if first { reply.repeated() } else { reply })

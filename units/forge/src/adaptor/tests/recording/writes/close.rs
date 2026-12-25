@@ -131,6 +131,22 @@ async fn a_stop_at_any_point_of_a_close_makes_nothing_twice() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_request_that_closed_it_says_so_also_after_another_was_answered() {
+    let mut rig = Rig::new();
+    // It is closed, and the program stops before that is saved.
+    rig.bus
+        .cut(&format!("doc.forge.write.{}", crate::fact::digest("k")), 5);
+    let first = rig.v3("a", &close("k"));
+    assert!(poll(&mut rig.begin(first.clone())).is_none());
+    assert_eq!(rig.state(), "closed");
+    rig.restart();
+    assert!(!rig.closed("b", &close("k")));
+    assert!(is_closed(&rig.end(rig.begin(first))));
+    assert!(!rig.closed("b", &close("k")));
+    assert_eq!(rig.writes(), BOTH);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_issue_that_is_closed_already_gets_no_comment() {
     let rig = Rig::new();
     rig.set_state("closed");

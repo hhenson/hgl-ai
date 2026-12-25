@@ -901,14 +901,31 @@ async fn an_answer_that_proves_no_write_is_told_apart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_request_that_made_an_issue_says_so_also_after_another_was_answered() {
+    let mut rig = Rig::new();
+    let body = new_issue("k", &["triage"]);
+    // It is made, and the program stops before that is saved.
+    rig.bus
+        .cut(&format!("doc.forge.write.{}", crate::fact::digest("k")), 2);
+    let first = rig.message("a", "operator", &body);
+    assert!(poll(&mut rig.begin(first.clone())).is_none());
+    rig.restart();
+    assert_eq!(rig.done("b", "operator", &body)["created"], false);
+    let reply = rig.end(rig.begin(first));
+    assert_eq!(reply.value.unwrap()["created"], true);
+    assert_eq!(rig.done("b", "operator", &body)["created"], false);
+    assert_eq!(rig.writes(), ["POST issues"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_write_that_arrives_after_a_later_one_was_put_off_is_this_requests() {
     let rig = Rig::new();
     rig.board(|b| b.faults.extend([Fault::Lost, Fault::Status(429)]));
     let mut asked = rig.begin(rig.message("a", "operator", &new_issue("k", &[])));
-    for _ in 0..24 {
-        assert!(poll(&mut asked).is_none());
-        rig.clock.advance(chrono::Duration::seconds(5));
-    }
+    assert!(poll(&mut asked).is_none());
+    assert_eq!(rig.writes(), ["POST issues"]);
+    let settle = write::Figures::default().settle_s.into();
+    rig.clock.advance(chrono::Duration::seconds(settle));
     assert!(poll(&mut asked).is_none());
     assert_eq!(rig.writes(), ["POST issues", "POST issues"]);
     // The first one is there after all.

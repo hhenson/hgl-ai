@@ -153,6 +153,12 @@ impl Item {
         }
     }
 
+    /// In the order of the places, as the worker takes what is due at one time.
+    fn key(&self, id: &str) -> String {
+        let made = self.stream.timestamp_nanos_opt().unwrap_or_default();
+        format!("{made:020}.{:020}.{}", self.place.seq, digest(id))
+    }
+
     fn entry(&self) -> Option<Entry> {
         Entry::read(self.message.as_ref()?, self.made.as_deref())
     }
@@ -330,9 +336,7 @@ impl Decisions {
     }
 
     fn add(&self, item: &Item, entry: &Entry, now: Time) {
-        // In the order of the places, as the worker takes what is due at one time.
-        let made = item.stream.timestamp_nanos_opt().unwrap_or_default();
-        let key = format!("{made:020}.{:020}.{}", item.place.seq, digest(&entry.id));
+        let key = item.key(&entry.id);
         let mut to: BTreeSet<_> = item.to.iter().cloned().collect();
         to.extend(entry.stated.clone());
         to.extend(entry.was.clone());
@@ -381,26 +385,26 @@ impl Decisions {
         self.wake(key, now);
     }
 
-    /// This issue has it. The later ones of its decision go there too, which no other may
-    /// pass before they are tried. The first time, those that waited for that are tried at once.
+    /// The last comment of this decision is on this issue now. Its events after `key` go
+    /// there too, and no other may pass them there before they are tried.
+    fn moved(&self, key: &str, decision: &str, on: &Issue) {
+        let mut open = self.open.lock().unwrap();
+        let later = open.iter_mut().filter(|(other, _)| other.as_str() > key);
+        for (_, open) in later.filter(|(_, open)| open.decision.as_deref() == Some(decision)) {
+            if !open.has.contains(on) {
+                open.to.insert(on.clone());
+            }
+        }
+    }
+
+    /// This issue has it. The first time, those that waited for that are tried at once.
     /// Not at each try: they would be tried again without a pause.
     fn written(&self, key: &str, issue: &Issue, now: Time) {
         let mut new = false;
-        let mut decision = None;
         self.change(key, |open| {
             open.to.remove(issue);
             new = open.has.insert(issue.clone());
-            decision = open.decision.clone();
         });
-        if new && decision.is_some() {
-            let mut open = self.open.lock().unwrap();
-            let later = open.iter_mut().filter(|(other, _)| other.as_str() > key);
-            for (_, open) in later.filter(|(_, open)| open.decision == decision) {
-                if !open.has.contains(issue) {
-                    open.to.insert(issue.clone());
-                }
-            }
-        }
         if new {
             self.wake(key, now);
         }
@@ -577,11 +581,17 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Ok(());
     };
     let away = |_| (name.clone(), HUB.to_owned());
-    // Before all else that can fail: until this is known it holds back every later one.
+    // First, as until this is known it holds back every later one. Where it cannot be read
+    // the try fails below, so that a skip can end it.
+    let mut unread = false;
     if let Some(decision) = unplaced {
-        let last = last(hub, &decision).await.map_err(away)?;
-        let on = last.and_then(|(_, placed)| Some(placed?.on));
-        decisions.placed(key, on, hub.clock().now());
+        match last(hub, &decision).await {
+            Ok(last) => {
+                let on = last.and_then(|(_, placed)| Some(placed?.on));
+                decisions.placed(key, on, hub.clock().now());
+            }
+            Err(_) => unread = true,
+        }
     }
     let Some(doc) = hub.doc_get(&name).await.map_err(away)? else {
         tracing::warn!(%name, "the document of a decision or an answer is gone: it is not written");
@@ -625,17 +635,13 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     } else {
         None
     };
-    match record(
-        ingress,
-        hub,
-        &mut item,
-        &entry,
-        Some(key),
-        held.as_mut(),
-        doc,
-    )
-    .await
-    {
+    let outcome = if unread {
+        Err(HUB.to_owned())
+    } else {
+        let held = held.as_mut();
+        record(ingress, hub, &mut item, &entry, Some(key), held, doc).await
+    };
+    match outcome {
         Ok(()) => {
             decisions.over(key, hub.clock().now());
             Ok(())
@@ -814,6 +820,8 @@ async fn record(
                 };
                 saved.map_err(away)?;
             }
+            // Also from an unskip, which has no place in the queue.
+            decisions.moved(&item.key(&entry.id), decision, issue);
             noted = true;
         }
         if let Some(key) = key {
