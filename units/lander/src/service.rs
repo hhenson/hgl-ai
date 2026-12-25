@@ -1915,14 +1915,14 @@ impl Lander {
         // One that no builder takes is asked for again when that is due, and has no place: it
         // would keep that from those behind it for as long as its builder is away.
         let taken = !lane.untaken.contains(&ask.request);
-        let refused = judged.gating && !judged.running && !taken;
-        let placed = lacks_gate && !refused && ahead.left > 0;
+        let untaken = judged.gating && !judged.running && !taken;
+        let placed = lacks_gate && !untaken && ahead.left > 0;
         ahead.left -= u32::from(placed);
-        let gates = placed || lacks_gate && refused;
+        let gates = placed || lacks_gate && untaken;
         let change = judged.change.take();
         if let Some(change) = &change {
             let ready = judged.standing.holds() || judged.standing.only_gate_open();
-            if end.is_none() && ready && judged.stands && !refused {
+            if end.is_none() && ready && judged.stands && !untaken {
                 lane.stack.add(&ask.request, ask.pr, &ask.head, change);
             }
             lane.changes.insert(ask.request.clone(), change.clone());
