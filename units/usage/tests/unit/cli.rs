@@ -1207,6 +1207,7 @@ fn usage_health_reports_healthy_config_plain_and_json() {
     assert_eq!(lines[1], "ok   settings: seat_days = 92");
     assert_eq!(lines[2], "ok   credential: readable");
     assert!(lines[3].starts_with("ok   schemas: "), "{out_a}");
+    assert!(!out_a.contains("SUAA-placeholder"));
 
     fn check_name(c: &Value) -> &str {
         c["name"].as_str().unwrap()
@@ -1339,6 +1340,23 @@ fn usage_health_detects_bad_settings_seat_days_credential_and_usage_errors() {
             .unwrap()
             .contains("not a regular file")
     );
+
+    // On Linux, a regular file that opens cleanly but fails on read must fail credential.
+    #[cfg(target_os = "linux")]
+    {
+        let proc_mem = Path::new("/proc/self/mem");
+        if std::fs::File::open(proc_mem).is_ok() {
+            let mem_cfg = format!(
+                "[usage.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {proc_mem:?}\n"
+            );
+            fs::write(&host, mem_cfg).unwrap();
+            let (code, out, _) = run_usage_health(&host, &["usage", "health", "--json"], "");
+            assert_eq!(code, EXIT_FAIL);
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["checks"][1]["name"], "credential");
+            assert_eq!(v["checks"][1]["level"], "fail");
+        }
+    }
 
     // Missing host file and missing [usage.hub] fail settings while still reporting schemas.
     let missing_host = dir.path().join("absent.toml");

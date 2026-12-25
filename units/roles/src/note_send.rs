@@ -309,6 +309,8 @@ pub struct Outbox {
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.
     pub tests: Option<crate::test_writer::End>,
+    /// The build that a debugger's turn ends with.
+    pub build: Option<crate::debug::Wanted>,
     /// The threads that a woken deputy found for the subject of its event.
     pub found: std::collections::BTreeSet<String>,
     /// Every thread that its searches returned.
@@ -327,6 +329,8 @@ pub struct TurnHandler<'a> {
     pub kept: &'a crate::work::WorkRecord,
     /// The ask that a test writer works on.
     pub tests: Option<&'a crate::test_writer::Open>,
+    /// The ask that a debugger works on.
+    pub debug: Option<&'a crate::debug::Asked>,
     pub out: RefCell<Outbox>,
 }
 
@@ -361,7 +365,10 @@ impl TurnHandler<'_> {
         let (j, b) = (self.job, &self.job.binding);
         check_report(d, asked)?;
         let mut out = self.out.borrow_mut();
-        ensure!(out.messages.is_empty(), "this turn has given its report");
+        ensure!(
+            out.messages.is_empty() && out.build.is_none(),
+            "this turn has given its report or asked for its build"
+        );
         let message = crate::debug::report(j, asked, &redact(&d.body));
         let to = &asked.asker;
         let named = to["name"].as_str().or(to["role"].as_str());
@@ -397,7 +404,7 @@ impl TurnHandler<'_> {
         if j.triage.is_some() {
             return self.count(d);
         }
-        if let Some(asked) = &j.debug {
+        if let Some(asked) = self.debug {
             return self.report(&d, asked);
         }
         if j.test_writer() {
@@ -631,6 +638,7 @@ mod tests {
             work: "20261218-170500-9c2e41".into(),
             ask: "evt-0034-7c1e".into(),
             asker: json!({"kind":"control","name":"designer"}),
+            pr: None,
         };
         let checked = |text: &str| {
             let args = format!("{text} --body x")

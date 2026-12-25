@@ -144,7 +144,10 @@ fn check_credential(hub: &settings::HubSettings) -> Check {
         let detail = format!("{} is not a regular file", path.display());
         return Check::fail("credential", detail, CREDENTIAL_FIX);
     }
-    match std::fs::File::open(&path).with_context(said) {
+    match std::fs::File::open(&path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()))
+        .with_context(said)
+    {
         Ok(_) => Check::ok("credential", "readable"),
         Err(e) => Check::fail("credential", format!("{e:#}"), CREDENTIAL_FIX),
     }
