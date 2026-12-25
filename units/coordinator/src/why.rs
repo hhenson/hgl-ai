@@ -16,8 +16,6 @@ use std::{collections::BTreeMap, fmt::Write};
 
 const USAGE: &str = "usage: hgl-ai coordinator why REPO#N";
 const DECISION: &str = "evt.coordinator.decision";
-/// EVT places asked for at once.
-const AHEAD: usize = 64;
 
 /// The task that the arguments ask about, or none where they start the
 /// service. Any other invocation fails, before a file or the hub is read. The
@@ -94,7 +92,7 @@ async fn at(hub: &dyn Hub, seq: u64) -> hgl_ai_kit::hub::Result<EventStep> {
 /// and says only which event of the task came last, not how far state has read.
 /// So read every EVT place after that one. A record that cannot be read hides
 /// no other.
-async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
+async fn record(hub: &dyn Hub, task: &Task, reads: usize) -> Result<Record> {
     let first = hub.doc_get(&timeline::key(task)).await?;
     ensure!(
         first.is_some_and(|d| d.value["withdrawn"] != true),
@@ -107,7 +105,7 @@ async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
     let mut record = Record::default();
     let mut known = futures::stream::iter(rows)
         .map(|(id, seq)| async move { (id, seq, at(hub, seq).await) })
-        .buffered(AHEAD);
+        .buffered(reads);
     while let Some((id, seq, step)) = known.next().await {
         let why = match step? {
             EventStep::Event(m) if m.env.id == id => {
@@ -133,7 +131,7 @@ async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
     };
     let mut steps = futures::stream::iter(from..tail.seq)
         .map(|before| at(hub, before + 1))
-        .buffered(AHEAD);
+        .buffered(reads);
     while let Some(step) = steps.next().await {
         match step? {
             EventStep::Event(m) => record.add(task, *m),
@@ -264,9 +262,10 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
     Ok(value)
 }
 
-/// The result, and a line for each decision that it could not show.
-pub async fn why(hub: &dyn Hub, task: &Task) -> Result<(Done, Vec<String>)> {
-    let Record { decisions, beside } = record(hub, task).await?;
+/// The result, and a line for each decision that it could not show. It asks for
+/// this many EVT places at once.
+pub async fn why(hub: &dyn Hub, task: &Task, reads: usize) -> Result<(Done, Vec<String>)> {
+    let Record { decisions, beside } = record(hub, task, reads).await?;
     let blocked = blocked(hub, task).await?;
     let mut out = format!(
         "{}#{}: {} decision(s)\n",

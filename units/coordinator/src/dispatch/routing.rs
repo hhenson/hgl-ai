@@ -81,13 +81,14 @@ pub(super) struct Routing {
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
     #[serde(default)]
-    unbound: Option<sendback::Unbound>,
+    // Boxed, as `land` below.
+    unbound: Option<Box<sendback::Unbound>>,
     #[serde(default)]
     // Boxed: a row lies on the stack of each step that loads it.
     pub(super) land: Option<Box<landing::Land>>,
     // The designer's read of a contract change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    read: Option<contract_read::Read>,
+    read: Option<Box<contract_read::Read>>,
     // The review request whose turn ran out of allowance or failed, until one
     // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1465,7 +1466,8 @@ impl Handling<'_> {
                         j.save(hub, Some(rev)).await?;
                         bail!("the bind was not taken in time: trying again");
                     } else if !reviewing && !waits {
-                        j.row.routing.unbound = Some(sendback::Unbound::new(&order, &why, &tuning));
+                        let unbound = sendback::Unbound::new(&order, &why, &tuning);
+                        j.row.routing.unbound = Some(Box::new(unbound));
                         j.save(hub, Some(rev)).await?;
                         return Ok(ControlFlow::Continue(()));
                     }

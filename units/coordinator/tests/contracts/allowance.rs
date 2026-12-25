@@ -64,7 +64,10 @@ async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
 
 /// The one decision that the watcher publishes after this change.
 async fn reset(p: &Player, ctx: &Ctx, change: impl Future<Output = ()>) -> Message {
-    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(
+        ctx.hub.clone(),
+        Default::default(),
+    ));
     change.await;
     p.hub.until(|_| !resets(p).is_empty()).await;
     watch.abort();
