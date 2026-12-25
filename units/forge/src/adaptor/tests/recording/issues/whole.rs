@@ -288,17 +288,34 @@ async fn whole_issue_parts_follow_configured_answer_bytes() {
     assert_eq!(texts.len(), 1);
     assert_eq!(texts[0]["text"], body);
 
-    // A page budget that cannot fit the envelope, metadata, and minimum content is refused.
-    let small = FindFigures {
-        answer_bytes: 160,
+    // Cursor sizing follows the actual cut: 283 bytes fits a 1-byte first page with `-0-1`,
+    // while 282 and 160 bytes cannot fit minimum content and are refused.
+    let tight = FindFigures {
+        answer_bytes: 283,
         ..FindFigures::default()
     };
     let repo = provider(rig.script.clone());
     let dir = Some(rig.dir.path().to_owned());
-    rig.texts = find::Texts::new(vec![repo], dir, small, None);
+    rig.texts = find::Texts::new(vec![repo], dir, tight, None);
     rig.once().await;
-    let why = rig.why(json!({"issue":{"repo":"alpha","number":50}})).await;
-    assert!(why.contains("answer_bytes"), "{why}");
+    let first = rig.v2(json!({"issue":{"repo":"alpha","number":50}})).await;
+    assert_eq!(first.to_string().len(), 283, "{first}");
+    assert_eq!(first["issue"]["texts"][0]["text"], "a");
+    let next = first["next"].as_str().unwrap();
+    assert!(next.ends_with("-0-1"), "{first}");
+
+    for small in [282, 160] {
+        let figures = FindFigures {
+            answer_bytes: small,
+            ..FindFigures::default()
+        };
+        let repo = provider(rig.script.clone());
+        let dir = Some(rig.dir.path().to_owned());
+        rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+        rig.once().await;
+        let why = rig.why(json!({"issue":{"repo":"alpha","number":50}})).await;
+        assert!(why.contains("answer_bytes"), "{small}: {why}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

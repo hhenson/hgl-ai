@@ -1029,10 +1029,19 @@ async fn search_and_list_bound_the_whole_answer_and_keep_or_refuse_hits() {
     assert!(hit["before"].as_str().unwrap().starts_with('\u{2026}'));
     assert!(hit["after"].as_str().unwrap().ends_with('\u{2026}'));
 
-    // When even a minimal hit cannot fit on a single-row page, refuse instead of omitting hits.
-    set(&mut rig, 150);
+    // Exact match without context fits at 156 bytes, while 151 bytes refuses rather than
+    // silently shortening "needle" to "n".
+    set(&mut rig, 156);
     rig.once().await;
-    let reply = rig.ask("bridge.host-a", json!({"words":"needle"})).await;
-    assert_eq!(reply.state, State::Refused);
-    assert!(reply.reason.unwrap().contains("answer_bytes"));
+    let found = rig.found(json!({"words":"needle"})).await;
+    assert!(found.to_string().len() <= 156, "{found}");
+    assert_eq!(found["issues"][0]["hits"][0]["hit"], "needle");
+
+    for small in [150, 151] {
+        set(&mut rig, small);
+        rig.once().await;
+        let reply = rig.ask("bridge.host-a", json!({"words":"needle"})).await;
+        assert_eq!(reply.state, State::Refused, "{small}: {reply:?}");
+        assert!(reply.reason.unwrap().contains("answer_bytes"));
+    }
 }

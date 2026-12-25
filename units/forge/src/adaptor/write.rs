@@ -113,9 +113,9 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sent {
     at: Time,
-    /// `at` was updated to the time of HTTP dispatch after the pre-send hub save.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    dispatched: bool,
+    /// Confirmed time of HTTP dispatch, or recovery time when dispatch was uncertain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatched_at: Option<Time>,
     /// The request that it was sent for. None: the document is from before #5280.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
@@ -426,7 +426,6 @@ async fn attempt(
     let name = asked.document();
     let doc = hub.doc_get(&name).await.map_err(|_| again(HUB))?;
     let doc = doc.ok_or_else(|| refused("the document of the key is gone"))?;
-    let doc_created = doc.created;
     let record = serde_json::from_value::<Record>(doc.value).ok();
     let record = record
         .filter(|record| record.bound == asked.bound)
@@ -495,17 +494,31 @@ async fn attempt(
             }
             Look::Absent(plan) => plan,
         };
-        if let Some(sent) = &saved.record.sent {
-            if sent.answered {
+        let sent = saved
+            .record
+            .sent
+            .as_ref()
+            .map(|s| (s.answered, s.dispatched_at));
+        if let Some((answered, dispatched_at)) = sent {
+            if answered {
                 return Err(again("the forge took the write and does not show it"));
             }
             let settle = ingress.writes.figures.now().0.settle_s;
-            let recorded = if sent.dispatched {
-                sent.at
-            } else {
-                sent.at.max(doc_created)
+            let since = match dispatched_at.or(*dispatched) {
+                Some(at) => at,
+                None => {
+                    // Dispatch time was never persisted (e.g. a stop during a delayed hub save
+                    // or HTTP call, or a failed timestamp save): anchor settlement at recovery
+                    // so a second send cannot race inside an in-flight HTTP window.
+                    let now = clock.now();
+                    *dispatched = Some(now);
+                    if let Some(sent) = &mut saved.record.sent {
+                        sent.dispatched_at = Some(now);
+                    }
+                    let _ = saved.save().await;
+                    now
+                }
             };
-            let since = recorded.max(dispatched.unwrap_or(recorded));
             if clock.now() < since + chrono::Duration::seconds(settle.into()) {
                 return Err(again(
                     "the forge gave no answer to the write and does not show it",
@@ -517,11 +530,18 @@ async fn attempt(
                 "the time of the request is over, and the forge does not show the write",
             ));
         }
+        let effective_skew = saved
+            .record
+            .skew_s
+            .unwrap_or(Figures::default().skew_s)
+            .max(ingress.writes.figures.now().0.skew_s);
+        saved.record.skew_s = Some(effective_skew);
+        target.skew = chrono::Duration::seconds(effective_skew.into());
         let earlier = saved.record.sent.take();
         *dispatched = None;
         saved.record.sent = Some(Sent {
             at: clock.now(),
-            dispatched: false,
+            dispatched_at: None,
             request: Some(asked.request.clone()),
             after: plan.after,
             label: plan.label,
@@ -537,11 +557,8 @@ async fn attempt(
             }
             Ok(Sending::Lost) => {
                 *dispatched = Some(sent_at);
-                if let Some(sent) = &mut saved.record.sent
-                    && sent_at > sent.at
-                {
-                    sent.at = sent_at;
-                    sent.dispatched = true;
+                if let Some(sent) = &mut saved.record.sent {
+                    sent.dispatched_at = Some(sent_at);
                     let _ = saved.save().await;
                 }
                 return Err(again("the forge gave no answer to the write"));
@@ -550,7 +567,7 @@ async fn attempt(
                 // An earlier one can still be found. It is old enough to hold back no try.
                 // Where this is not saved, the next try only waits longer.
                 saved.record.sent = earlier.map(|mut sent| {
-                    sent.dispatched = true;
+                    sent.dispatched_at.get_or_insert(sent.at);
                     sent
                 });
                 let _ = saved.save().await;
@@ -559,6 +576,7 @@ async fn attempt(
         };
         let made = target.made(&plan, &answer);
         if let Some(sent) = &mut saved.record.sent {
+            sent.dispatched_at = Some(sent_at);
             sent.answered = true;
             sent.made = made;
         }

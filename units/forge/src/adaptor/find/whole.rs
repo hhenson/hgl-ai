@@ -26,7 +26,7 @@ fn given(texts: &[(Option<u64>, &Text)], (text, byte): Place) -> String {
 const TOO_SMALL: &str = "the issue does not fit in [forge.find] answer_bytes: raise answer_bytes";
 
 /// The bytes of `s` from its start that take at most `room` bytes in JSON.
-pub(super) fn fitting(s: &str, room: usize) -> usize {
+fn fitting(s: &str, room: usize) -> usize {
     let mut size = 0;
     let over = s.char_indices().find(|(_, c)| {
         size += match c {
@@ -98,9 +98,10 @@ pub(super) fn part(
         value["filling"] = json!(true);
     }
     let base_len = value.to_string().len();
-    let max_body = texts.iter().map(|(_, t)| t.body.len()).max().unwrap_or(0);
-    let max_next = format!("{fields}-{}-{}-{max_body}", "0".repeat(16), texts.len());
-    let next_overhead = r#","next":"#.len() + max_next.len() + 2;
+    let next_len = |text_idx: usize, byte_pos: usize| {
+        let cursor = format!("{fields}-{}-{text_idx}-{byte_pos}", "0".repeat(16));
+        r#","next":"#.len() + json!(cursor).to_string().len()
+    };
     let (mut shown, mut end, mut used) = (Vec::new(), None, 0);
     for (n, (id, text)) in texts.iter().enumerate().skip(first) {
         let rest = &text.body[byte..];
@@ -116,7 +117,7 @@ pub(super) fn part(
             }
         }
         let whole_head = row.to_string().len();
-        let whole_next = if is_last { 0 } else { next_overhead };
+        let whole_next = if is_last { 0 } else { next_len(n + 1, 0) };
         let whole_needed = base_len + used + sep + whole_head + whole_next;
         let fits_all = whole_needed <= answer_bytes
             && fitting(rest, answer_bytes - whole_needed) == rest.len();
@@ -136,12 +137,20 @@ pub(super) fn part(
         }
         row["goes_on"] = json!(true);
         let split_head = row.to_string().len();
-        let split_needed = base_len + used + sep + split_head + next_overhead;
-        let fits = if split_needed <= answer_bytes {
-            fitting(rest, answer_bytes - split_needed)
+        let min_needed = base_len + used + sep + split_head + next_len(n, byte + 1);
+        let mut fits = if min_needed <= answer_bytes {
+            fitting(rest, answer_bytes - min_needed)
         } else {
             0
         };
+        while fits > 0 {
+            let needed = base_len + used + sep + split_head + next_len(n, byte + fits);
+            let next_fits = fitting(rest, answer_bytes.saturating_sub(needed));
+            if next_fits == fits {
+                break;
+            }
+            fits = next_fits;
+        }
         if fits == 0 {
             if !shown.is_empty() {
                 end = Some((n, byte));

@@ -298,8 +298,8 @@ fn trim_right(s: &str, room: usize) -> String {
 }
 
 /// Fit non-empty match `hits` (encoded as `,"hits":[...]`) within `budget` bytes by dropping
-/// secondary hits, then trimming context, then truncating the hit text. Never returns an empty
-/// hit list for a body match.
+/// secondary hits and trimming context. Never returns an empty hit list or truncates the match
+/// itself without a marker; returns `false` if the match cannot fit.
 fn fit_hits(hits: &mut Vec<Value>, budget: usize) -> bool {
     const FIELD: usize = r#","hits":"#.len();
     let fits = |hits: &[Value]| FIELD + json!(hits).to_string().len() <= budget;
@@ -318,76 +318,58 @@ fn fit_hits(hits: &mut Vec<Value>, budget: usize) -> bool {
     let before = obj
         .remove("before")
         .and_then(|v| v.as_str().map(str::to_owned));
-    let after = obj
-        .remove("after")
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let core_len = FIELD + json!(hits).to_string().len();
-    if core_len <= budget {
-        let mut rem = budget - core_len;
-        let count = usize::from(before.is_some()) + usize::from(after.is_some());
-        let share = if count == 2 { rem / 2 } else { rem };
-        if let Some(before) = before {
-            let full = r#","before":"#.len() + json!(&before).to_string().len();
-            let chosen = if full <= share {
-                Some((before, full))
-            } else {
-                let overhead = r#","before":"#.len() + 2;
-                let trimmed = trim_left(&before, share.saturating_sub(overhead));
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    let cost = r#","before":"#.len() + json!(&trimmed).to_string().len();
-                    (cost <= rem).then_some((trimmed, cost))
-                }
-            };
-            if let Some((text, cost)) = chosen {
-                hits[0]["before"] = json!(text);
-                rem -= cost;
-            }
-        }
-        if let Some(after) = after {
-            let full = r#","after":"#.len() + json!(&after).to_string().len();
-            let chosen = if full <= rem {
-                Some(after)
-            } else {
-                let overhead = r#","after":"#.len() + 2;
-                let trimmed = trim_right(&after, rem.saturating_sub(overhead));
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    let cost = r#","after":"#.len() + json!(&trimmed).to_string().len();
-                    (cost <= rem).then_some(trimmed)
-                }
-            };
-            if let Some(text) = chosen {
-                hits[0]["after"] = json!(text);
-            }
-        }
-        return fits(hits);
-    }
-    let Some(text) = hits[0]["hit"].as_str().map(str::to_owned) else {
-        return false;
+    // Preserve an `after: "…"` truncation marker set by `hit_chars`.
+    let keep_after = obj.get("after").and_then(Value::as_str) == Some("\u{2026}");
+    let after = if keep_after {
+        None
+    } else {
+        obj.remove("after")
+            .and_then(|v| v.as_str().map(str::to_owned))
     };
-    hits[0]["hit"] = json!("");
-    let empty_len = FIELD + json!(hits).to_string().len();
-    if empty_len >= budget {
+    let core_len = FIELD + json!(hits).to_string().len();
+    if core_len > budget {
         return false;
     }
-    let room = budget - empty_len;
-    let ellipsis_field = r#","after":"#.len() + 2 + "\u{2026}".len();
-    if room > ellipsis_field {
-        let cut = whole::fitting(&text, room - ellipsis_field);
-        if cut > 0 {
-            hits[0]["hit"] = json!(&text[..cut]);
-            hits[0]["after"] = json!("\u{2026}");
-            return fits(hits);
+    let mut rem = budget - core_len;
+    let count = usize::from(before.is_some()) + usize::from(after.is_some());
+    let share = if count == 2 { rem / 2 } else { rem };
+    if let Some(before) = before {
+        let full = r#","before":"#.len() + json!(&before).to_string().len();
+        let chosen = if full <= share {
+            Some((before, full))
+        } else {
+            let overhead = r#","before":"#.len() + 2;
+            let trimmed = trim_left(&before, share.saturating_sub(overhead));
+            if trimmed.is_empty() {
+                None
+            } else {
+                let cost = r#","before":"#.len() + json!(&trimmed).to_string().len();
+                (cost <= rem).then_some((trimmed, cost))
+            }
+        };
+        if let Some((text, cost)) = chosen {
+            hits[0]["before"] = json!(text);
+            rem -= cost;
         }
     }
-    let cut = whole::fitting(&text, room);
-    if cut == 0 {
-        return false;
+    if let Some(after) = after {
+        let full = r#","after":"#.len() + json!(&after).to_string().len();
+        let chosen = if full <= rem {
+            Some(after)
+        } else {
+            let overhead = r#","after":"#.len() + 2;
+            let trimmed = trim_right(&after, rem.saturating_sub(overhead));
+            if trimmed.is_empty() {
+                None
+            } else {
+                let cost = r#","after":"#.len() + json!(&trimmed).to_string().len();
+                (cost <= rem).then_some(trimmed)
+            }
+        };
+        if let Some(text) = chosen {
+            hits[0]["after"] = json!(text);
+        }
     }
-    hits[0]["hit"] = json!(&text[..cut]);
     fits(hits)
 }
 
