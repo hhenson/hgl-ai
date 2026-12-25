@@ -191,6 +191,7 @@ fn a_closing_turn_has_the_layer_that_it_proposes_a_change_to() {
     ordered(
         &prompt,
         &[
+            "Whether the core layer changed is not known",
             "Whether the layer of the role architect changed is not known",
             "You are seat",
             "does not have the current text of the layer",
