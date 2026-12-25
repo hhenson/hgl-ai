@@ -367,20 +367,26 @@ impl Notify {
                 let Some(s) = item.stall.as_ref() else {
                     break;
                 };
-                let (drop_it, live_detail) = match scope {
+                let (drop_it, live_detail, refresh) = match scope {
                     Reconcile::DropKey(k) => {
                         if s.key != k {
                             break;
                         }
-                        (true, None)
+                        (true, None, None)
                     }
-                    Reconcile::RetitleKey { key, detail } => {
+                    Reconcile::RefreshKey {
+                        key,
+                        detail,
+                        obs_id,
+                        obs_seq,
+                        snap,
+                    } => {
                         if s.key != key {
                             break;
                         }
-                        (false, Some(detail.to_owned()))
+                        (false, Some(detail.to_owned()), Some((obs_id, obs_seq, snap)))
                     }
-                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None),
+                    Reconcile::Tick(resolved) if resolved.contains(&s.key) => (true, None, None),
                     Reconcile::Tick(_) => {
                         let checked = stall::check_target(
                             hub,
@@ -391,20 +397,20 @@ impl Notify {
                         )
                         .await?;
                         match checked {
-                            stall::StateCheck::Resolved => (true, None),
+                            stall::StateCheck::Resolved => (true, None, None),
                             stall::StateCheck::Active {
                                 detail,
                                 live_fields,
                             } => {
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &live_fields).await?;
-                                (!still, still.then_some(detail).flatten())
+                                (!still, still.then_some(detail).flatten(), None)
                             }
                             stall::StateCheck::Unknown => {
                                 let empty = BTreeMap::new();
                                 let still =
                                     stall::is_ref_still_urgent(hub, s, rows, &empty).await?;
-                                (!still, None)
+                                (!still, None, None)
                             }
                         }
                     }
@@ -421,15 +427,44 @@ impl Notify {
                         Err(HubError::Conflict { .. }) => {}
                         Err(e) => return Err(e),
                     }
-                } else if let Some(detail) = live_detail {
-                    let want = shown(
-                        &format!("stall still open: {detail}"),
-                        settings.tuning.title_chars as usize,
-                    );
-                    if item.title == want {
+                } else {
+                    let mut changed = false;
+                    if let Some(detail) = live_detail {
+                        let want = shown(
+                            &format!("stall still open: {detail}"),
+                            settings.tuning.title_chars as usize,
+                        );
+                        if item.title != want {
+                            item.title = want;
+                            changed = true;
+                        }
+                    }
+                    if let Some((obs_id, obs_seq, snap)) = refresh
+                        && let Some(s) = item.stall.as_mut()
+                    {
+                        // Refresh reconciliation evidence from the newer observation while
+                        // preserving the reminder's original `event_id` / `event_seq` provenance.
+                        let next_obs_id = Some(obs_id.to_owned());
+                        let next_obs_seq = Some(obs_seq);
+                        if s.obs_event_id != next_obs_id
+                            || s.obs_event_seq != next_obs_seq
+                            || s.fields != snap.fields
+                            || s.fields_complete != snap.complete
+                            || s.matched_rows != snap.matched_rows
+                            || s.overflow_bloom != snap.overflow_bloom
+                        {
+                            s.obs_event_id = next_obs_id;
+                            s.obs_event_seq = next_obs_seq;
+                            s.fields = snap.fields.clone();
+                            s.fields_complete = snap.complete;
+                            s.matched_rows = snap.matched_rows.clone();
+                            s.overflow_bloom = snap.overflow_bloom.clone();
+                            changed = true;
+                        }
+                    }
+                    if !changed {
                         break;
                     }
-                    item.title = want;
                     let value = to_value(&item).expect("an item is JSON");
                     match hub.doc_update(&name, value, doc.revision).await {
                         Ok(_) => {
@@ -439,8 +474,6 @@ impl Notify {
                         Err(HubError::Conflict { .. }) => {}
                         Err(e) => return Err(e),
                     }
-                } else {
-                    break;
                 }
             }
         }
@@ -808,9 +841,13 @@ impl Unit for Notify {
             } else if !pushed && !stall::state_target(&msg.body).is_gate() {
                 let k = stall::key(&msg.body);
                 let summary = stall::summary_for(msg, settings.tuning.title_chars as usize);
-                let scope = Reconcile::RetitleKey {
+                let snap = stall::extract_fields(&msg.body, &rows);
+                let scope = Reconcile::RefreshKey {
                     key: &k,
                     detail: &summary,
+                    obs_id: &msg.env.id,
+                    obs_seq: msg.place.seq,
+                    snap: &snap,
                 };
                 if let Err(e) = self
                     .reconcile_reminders(hub, scope, &rules, &rows, &settings)
@@ -844,7 +881,13 @@ impl Unit for Notify {
 enum Reconcile<'a> {
     Tick(&'a BTreeSet<String>),
     DropKey(&'a str),
-    RetitleKey { key: &'a str, detail: &'a str },
+    RefreshKey {
+        key: &'a str,
+        detail: &'a str,
+        obs_id: &'a str,
+        obs_seq: u64,
+        snap: &'a stall::FieldSnapshot,
+    },
 }
 
 fn list(mut kinds: Vec<String>) -> String {

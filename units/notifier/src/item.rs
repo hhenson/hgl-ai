@@ -83,15 +83,21 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
-/// For a stall reminder: which active stall it belongs to, which event it came from, and
-/// the state target + matching snapshot needed to reconcile or drop it independently of
-/// `doc.notifier.stalls`.
+/// For a stall reminder: which active stall it belongs to, its original event provenance,
+/// and the state target + reconciliation snapshot needed to reconcile or drop it
+/// independently of `doc.notifier.stalls`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StallRef {
     pub key: String,
     pub event_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<u64>,
+    /// Latest observation id/seq used for rule reconciliation (kept separate from original
+    /// `event_id`/`event_seq` provenance when a suppressed report refreshes the reminder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs_event_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "stall::StateTarget::is_none")]
     pub target: stall::StateTarget,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -104,6 +110,8 @@ pub struct StallRef {
     pub fields_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_bloom: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,17 +194,20 @@ impl Item {
             (title, Priority::Urgent, link)
         };
         let stall = (msg.env.kind == stall::KIND && repeat).then(|| {
-            let (fields, fields_complete, matched_rows) = stall::extract_fields(&msg.body, rows);
+            let snap = stall::extract_fields(&msg.body, rows);
             StallRef {
                 key: stall::key(&msg.body),
                 event_id: msg.env.id.clone(),
                 event_seq: Some(msg.place.seq),
+                obs_event_id: None,
+                obs_event_seq: None,
                 target: stall::state_target(&msg.body),
                 named_ids: stall::gate_ids(&msg.body),
                 state_backed,
-                fields,
-                fields_complete,
-                matched_rows,
+                fields: snap.fields,
+                fields_complete: snap.complete,
+                matched_rows: snap.matched_rows,
+                overflow_bloom: snap.overflow_bloom,
             }
         });
         Self {
@@ -251,12 +262,15 @@ impl Item {
                 key: stall_key.to_owned(),
                 event_id: entry.event_id.clone(),
                 event_seq: entry.event_seq,
+                obs_event_id: None,
+                obs_event_seq: None,
                 target: entry.target.clone(),
                 named_ids: entry.named_ids.clone(),
                 state_backed: entry.state_backed,
                 fields: entry.fields.clone(),
                 fields_complete: entry.fields_complete,
                 matched_rows: entry.matched_rows.clone(),
+                overflow_bloom: entry.overflow_bloom.clone(),
             }),
             state: ItemState::Unsent,
             channel: None,
@@ -405,11 +419,11 @@ impl Row {
             })
     }
 
-    /// Stable digest of this row, used as a compact fallback when a matching row names
-    /// more fields than fit in a stall's per-entry field budget.
-    pub fn digest(&self) -> String {
+    /// Stable 64-hex sha256 digest of this row, used for compact matching-row tags and
+    /// fixed-size Bloom filter fallback when a stall matches many rows.
+    pub fn digest_hex(&self) -> String {
         let json = serde_json::to_vec(self).expect("a row is JSON");
-        format!("sha256:{}", sha256_hex(&json))
+        sha256_hex(&json)
     }
 
     /// Whether `field = value` satisfies this row's `when` constraint on `field` (if any).

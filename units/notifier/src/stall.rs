@@ -2,7 +2,10 @@
 //! (`evt.scheduler.tick.v1`): initial urgent push, deduplication, doubling repeat wait,
 //! current-state verification via `doc.state.*`, and clearing once resolved.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use hgl_ai_kit::{
     About, Check, Hub, HubError, Message, Place, Revision, Time,
@@ -28,7 +31,9 @@ pub const RECORD: &str = "doc.notifier.stalls";
 const KEPT: usize = 256;
 const MOST_BYTES: usize = MAX_MESSAGE_BYTES;
 const MAX_FIELDS_BYTES: usize = 1024;
-const MAX_MATCHED_ROWS: usize = 8;
+const MAX_MATCHED_ROWS: usize = 64;
+const BLOOM_BYTES: usize = 128;
+const BLOOM_HASHES: usize = 4;
 const MAX_IDS: usize = 64;
 
 /// Core short scalar identifiers retained alongside fields explicitly named in
@@ -148,6 +153,8 @@ pub struct ActiveStall {
     pub fields_complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_rows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_bloom: Option<String>,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<About>,
@@ -229,9 +236,10 @@ fn add_wait(at: Time, wait: chrono::Duration) -> Time {
 }
 
 impl Ledger {
-    /// Whether `key` was evicted from `active` under size pressure rather than cleared.
+    /// Whether `key` is specifically recorded as evicted under size pressure rather than
+    /// cleared or resolved. Never falls back to the lifetime `dropped` counter.
     pub fn was_evicted(&self, key: &str) -> bool {
-        self.evicted.iter().any(|k| k == key) || (self.dropped as usize) > self.evicted.len()
+        self.evicted.iter().any(|k| k == key)
     }
 
     /// Keep the ledger within `most` bytes while preserving active deduplication state and
@@ -363,6 +371,15 @@ pub(crate) async fn decide(
     }
 }
 
+/// Bounded rule-matching projection extracted from an `evt.watcher.stall` body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSnapshot {
+    pub fields: BTreeMap<String, String>,
+    pub complete: bool,
+    pub matched_rows: Vec<String>,
+    pub overflow_bloom: Option<String>,
+}
+
 /// Bounded one-line detail text for `msg`, matching what `ActiveStall.detail` stores.
 pub fn summary_for(msg: &Message, title_chars: usize) -> String {
     let clean_about = about(msg);
@@ -382,7 +399,7 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     let clean_about = about(msg);
     let on = crate::item::about(clean_about.as_ref());
     let summary = shown(&detail(&on, &msg.body), input.tuning.title_chars as usize);
-    let (fields, fields_complete, matched_rows) = extract_fields(&msg.body, input.rows);
+    let snap = extract_fields(&msg.body, input.rows);
     let kind = text(&msg.body, "kind").to_owned();
     let rule_every = rule_every_secs(input.rules, &kind);
     let ids = gate_ids(&msg.body);
@@ -410,9 +427,10 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                 if input.pushed {
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
-                    entry.fields = fields.clone();
-                    entry.fields_complete = fields_complete;
-                    entry.matched_rows = matched_rows.clone();
+                    entry.fields = snap.fields.clone();
+                    entry.fields_complete = snap.complete;
+                    entry.matched_rows = snap.matched_rows.clone();
+                    entry.overflow_bloom = snap.overflow_bloom.clone();
                     entry.detail = summary.clone();
                     entry.about = clean_about.clone();
                     entry.target = target.clone();
@@ -426,13 +444,14 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                     let wait = input.tuning.stall_backoff(entry.pushed, rule_every);
                     entry.next_push = add_wait(base, wait);
                 } else if !matches!(entry.target, StateTarget::PrGate { .. }) {
-                    // Refresh live readings (e.g. current disk free_gb) even inside backoff,
-                    // while leaving gate subsets untouched so saved provenance/detail stay intact.
+                    // Refresh live readings (e.g. current disk free_gb or custom tags) even
+                    // inside backoff, while leaving gate subsets untouched.
                     entry.event_id = msg.env.id.clone();
                     entry.event_seq = Some(msg.place.seq);
-                    entry.fields = fields.clone();
-                    entry.fields_complete = fields_complete;
-                    entry.matched_rows = matched_rows.clone();
+                    entry.fields = snap.fields.clone();
+                    entry.fields_complete = snap.complete;
+                    entry.matched_rows = snap.matched_rows.clone();
+                    entry.overflow_bloom = snap.overflow_bloom.clone();
                     entry.detail = summary.clone();
                 }
             }
@@ -445,9 +464,10 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
                         event_id: msg.env.id.clone(),
                         event_seq: Some(msg.place.seq),
                         kind: kind.clone(),
-                        fields: fields.clone(),
-                        fields_complete,
-                        matched_rows: matched_rows.clone(),
+                        fields: snap.fields.clone(),
+                        fields_complete: snap.complete,
+                        matched_rows: snap.matched_rows.clone(),
+                        overflow_bloom: snap.overflow_bloom.clone(),
                         detail: summary.clone(),
                         about: clean_about.clone(),
                         target: target.clone(),
@@ -470,10 +490,54 @@ pub async fn record(hub: &dyn Hub, input: RecordInput<'_>) -> hub::Result<()> {
     .map(drop)
 }
 
+fn bloom_bits(digest_hex: &str) -> [usize; BLOOM_HASHES] {
+    let bytes = digest_hex.as_bytes();
+    let mut bits = [0_usize; BLOOM_HASHES];
+    for (i, slot) in bits.iter_mut().enumerate() {
+        let off = i * 4;
+        let chunk = std::str::from_utf8(&bytes[off..off + 4]).unwrap_or("0000");
+        let n = u16::from_str_radix(chunk, 16).unwrap_or(0) as usize;
+        *slot = n % (BLOOM_BYTES * 8);
+    }
+    bits
+}
+
+fn bloom_insert(bloom: &mut Option<Vec<u8>>, digest_hex: &str) {
+    let buf = bloom.get_or_insert_with(|| vec![0_u8; BLOOM_BYTES]);
+    for bit in bloom_bits(digest_hex) {
+        buf[bit / 8] |= 1_u8 << (bit % 8);
+    }
+}
+
+fn bloom_contains(hex: &str, digest_hex: &str) -> bool {
+    if hex.len() != BLOOM_BYTES * 2 {
+        return false;
+    }
+    for bit in bloom_bits(digest_hex) {
+        let byte_idx = bit / 8;
+        let Ok(byte) = u8::from_str_radix(&hex[byte_idx * 2..byte_idx * 2 + 2], 16) else {
+            return false;
+        };
+        if (byte & (1_u8 << (bit % 8))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn matches_projected(
     fields: &BTreeMap<String, String>,
     fields_complete: bool,
     matched_rows: &[String],
+    overflow_bloom: Option<&str>,
     rows: &[Row],
     live_fields: &BTreeMap<String, String>,
 ) -> bool {
@@ -485,9 +549,14 @@ fn matches_projected(
         if r.matches_fields(KIND, &merged) {
             return true;
         }
-        !fields_complete
-            && matched_rows.contains(&r.digest())
-            && live_fields.iter().all(|(k, v)| r.allows_field(k, v))
+        if fields_complete || r.event != KIND {
+            return false;
+        }
+        let full = r.digest_hex();
+        let tag = &full[..16];
+        let known = matched_rows.iter().any(|d| d == tag)
+            || overflow_bloom.is_some_and(|b| bloom_contains(b, &full));
+        known && live_fields.iter().all(|(k, v)| r.allows_field(k, v))
     })
 }
 
@@ -519,8 +588,9 @@ async fn matches_from_stream(
 
 /// Whether a tracked stall still matches any `urgent` rule row, overlaying live measured
 /// fields from `doc.state.*` (such as updated `free_gb`). When the per-stall field budget
-/// overflowed (`!entry.fields_complete`), re-evaluates the full event from `EVENTS` so
-/// matching stays exact across arbitrarily many rows.
+/// overflowed (`!entry.fields_complete`), re-evaluates the full event from `EVENTS` when
+/// available and falls back to exact compact row tags + fixed-size Bloom filter across
+/// event expiry while always enforcing `live_fields`.
 pub async fn is_still_urgent(
     hub: &dyn Hub,
     entry: &ActiveStall,
@@ -537,40 +607,43 @@ pub async fn is_still_urgent(
         &entry.fields,
         entry.fields_complete,
         &entry.matched_rows,
+        entry.overflow_bloom.as_deref(),
         rows,
         live_fields,
     ))
 }
 
 /// Whether a queued reminder still matches any `urgent` rule row using its own `StallRef`
-/// evidence (independent of `doc.notifier.stalls`, falling back to `EVENTS` if its field
-/// projection overflowed or was omitted on a legacy item).
+/// reconciliation evidence (latest observation id/seq and snapshot, independent of
+/// `doc.notifier.stalls`, falling back across event expiry via row tags + Bloom filter).
 pub async fn is_ref_still_urgent(
     hub: &dyn Hub,
     stall_ref: &StallRef,
     rows: &[Row],
     live_fields: &BTreeMap<String, String>,
 ) -> hub::Result<bool> {
+    let obs_id = stall_ref
+        .obs_event_id
+        .as_deref()
+        .unwrap_or(&stall_ref.event_id);
+    let obs_seq = stall_ref.obs_event_seq.or(stall_ref.event_seq);
     let need_stream = !stall_ref.fields_complete || stall_ref.fields.is_empty();
     if need_stream
-        && let Some(matched) = matches_from_stream(
-            hub,
-            &stall_ref.event_id,
-            stall_ref.event_seq,
-            rows,
-            live_fields,
-        )
-        .await?
+        && let Some(matched) = matches_from_stream(hub, obs_id, obs_seq, rows, live_fields).await?
     {
         return Ok(matched);
     }
-    if stall_ref.fields.is_empty() && stall_ref.matched_rows.is_empty() {
+    if stall_ref.fields.is_empty()
+        && stall_ref.matched_rows.is_empty()
+        && stall_ref.overflow_bloom.is_none()
+    {
         return Ok(rows.iter().any(|r| r.event == KIND));
     }
     Ok(matches_projected(
         &stall_ref.fields,
         stall_ref.fields_complete,
         &stall_ref.matched_rows,
+        stall_ref.overflow_bloom.as_deref(),
         rows,
         live_fields,
     ))
@@ -809,6 +882,7 @@ pub async fn finish_tick(
         }
         push_capped(&mut ledger.seen_ticks, tick_id.to_owned(), KEPT);
         ledger.active.retain(|k, _| !resolved.contains(k));
+        ledger.evicted.retain(|k| !resolved.contains(k));
         for (k, entry) in &mut ledger.active {
             entry.seen_in_cycle = false;
             if let Some(item_id) = pushed.get(k) {
@@ -896,24 +970,33 @@ fn raw_scalar(v: &Value) -> Option<String> {
 
 /// Extract canonical scalar fields for `urgent` rule matching within a strict per-stall
 /// byte budget (`MAX_FIELDS_BYTES`). Arbitrarily long field names and scalar values are
-/// canonically hashed (`sha256:`) so exact matching is preserved. When matching rows
-/// reference more fields than fit in budget, `fields_complete` is `false` so live checks
-/// re-evaluate the full event from `EVENTS` (falling back to `matched_rows` if expired).
-pub(crate) fn extract_fields(
-    body: &Value,
-    rows: &[Row],
-) -> (BTreeMap<String, String>, bool, Vec<String>) {
+/// canonically hashed (`sha256:`) so exact matching is preserved. All matching rows are
+/// also recorded as compact 16-hex tags (up to `MAX_MATCHED_ROWS`) plus a fixed-size
+/// Bloom filter (`overflow_bloom`) so live-field predicates stay intact even after the
+/// original event expires from `EVENTS`.
+pub(crate) fn extract_fields(body: &Value, rows: &[Row]) -> FieldSnapshot {
     let Some(map) = body.as_object() else {
-        return (BTreeMap::new(), true, Vec::new());
+        return FieldSnapshot {
+            fields: BTreeMap::new(),
+            complete: true,
+            matched_rows: Vec::new(),
+            overflow_bloom: None,
+        };
     };
     let mut out = BTreeMap::new();
     let mut used = 0_usize;
     let mut complete = true;
     let mut matched_rows = Vec::new();
+    let mut bloom: Option<Vec<u8>> = None;
     for row in rows.iter().filter(|r| r.matches(KIND, body)) {
-        let digest = row.digest();
-        if matched_rows.len() < MAX_MATCHED_ROWS && !matched_rows.contains(&digest) {
-            matched_rows.push(digest);
+        let full = row.digest_hex();
+        let tag = full[..16].to_owned();
+        if !matched_rows.contains(&tag) {
+            if matched_rows.len() < MAX_MATCHED_ROWS {
+                matched_rows.push(tag);
+            } else {
+                bloom_insert(&mut bloom, &full);
+            }
         }
         for name in row.when_fields() {
             let key = canonical_token(name);
@@ -948,7 +1031,12 @@ pub(crate) fn extract_fields(
             used += cost;
         }
     }
-    (out, complete, matched_rows)
+    FieldSnapshot {
+        fields: out,
+        complete,
+        matched_rows,
+        overflow_bloom: bloom.as_deref().map(encode_hex),
+    }
 }
 
 fn seat_doc_key(b: &Value, field: &str) -> Option<String> {
@@ -1632,39 +1720,58 @@ mod tests {
         }))
         .unwrap();
         let body = Value::Object(obj);
-        let (fields, complete, matched_rows) = extract_fields(&body, &rows);
-        assert!(complete);
-        assert!(!fields.contains_key("a00"));
-        assert_eq!(fields["reference"], canonical_token(&"r".repeat(321)));
-        assert!(rows[0].matches_fields(KIND, &fields));
-        assert_eq!(matched_rows.len(), 1);
+        let snap = extract_fields(&body, &rows);
+        assert!(snap.complete);
+        assert!(!snap.fields.contains_key("a00"));
+        assert_eq!(snap.fields["reference"], canonical_token(&"r".repeat(321)));
+        assert!(rows[0].matches_fields(KIND, &snap.fields));
+        assert_eq!(snap.matched_rows.len(), 1);
+        assert!(snap.overflow_bloom.is_none());
 
-        // Many short referenced fields stay within MAX_FIELDS_BYTES and preserve match via digest.
+        // 80 matching rows with distinct 65-byte field names overflow BOTH MAX_FIELDS_BYTES
+        // and MAX_MATCHED_ROWS, yet row 80 stays matched via overflow_bloom with live_fields!
         let mut big_obj = serde_json::Map::new();
-        let mut when = serde_json::Map::new();
+        let mut urgent = Vec::new();
         big_obj.insert("kind".into(), json!("disk"));
-        for n in 0..120 {
-            let k = format!("f{n:03}");
-            let v = format!("val-{n:03}-abcdefghij");
-            big_obj.insert(k.clone(), json!(v));
-            when.insert(k, json!([v]));
+        big_obj.insert("free_gb".into(), json!(12));
+        for n in 0..80_usize {
+            let k = format!("f{n:02}_{}", "z".repeat(61));
+            big_obj.insert(k.clone(), json!("yes"));
+            let free = if n == 79 {
+                json!(["12", "50"])
+            } else {
+                json!(["12"])
+            };
+            let mut when = serde_json::Map::new();
+            when.insert("kind".into(), json!(["disk"]));
+            when.insert("free_gb".into(), free);
+            when.insert(k, json!(["yes"]));
+            urgent.push(json!({ "event": "evt.watcher.stall", "when": when }));
         }
-        let big_rows = crate::item::rows(&json!({
-            "urgent": [{ "event": "evt.watcher.stall", "when": when }]
-        }))
-        .unwrap();
-        let (big_fields, big_complete, big_matched) =
-            extract_fields(&Value::Object(big_obj), &big_rows);
-        assert!(!big_complete);
-        let total: usize = big_fields.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let big_rows = crate::item::rows(&json!({ "urgent": urgent })).unwrap();
+        let big = extract_fields(&Value::Object(big_obj), &big_rows);
+        assert!(!big.complete);
+        let total: usize = big.fields.iter().map(|(k, v)| k.len() + v.len()).sum();
         assert!(total <= MAX_FIELDS_BYTES);
-        assert_eq!(big_matched.len(), 1);
+        assert_eq!(big.matched_rows.len(), MAX_MATCHED_ROWS);
+        assert!(big.overflow_bloom.is_some());
+        let at_50 = BTreeMap::from([("free_gb".into(), "50".into())]);
+        let at_80 = BTreeMap::from([("free_gb".into(), "80".into())]);
         assert!(matches_projected(
-            &big_fields,
-            big_complete,
-            &big_matched,
+            &big.fields,
+            big.complete,
+            &big.matched_rows,
+            big.overflow_bloom.as_deref(),
             &big_rows,
-            &BTreeMap::new(),
+            &at_50,
+        ));
+        assert!(!matches_projected(
+            &big.fields,
+            big.complete,
+            &big.matched_rows,
+            big.overflow_bloom.as_deref(),
+            &big_rows,
+            &at_80,
         ));
     }
 
@@ -1686,6 +1793,7 @@ mod tests {
                     ]),
                     fields_complete: true,
                     matched_rows: Vec::new(),
+                    overflow_bloom: None,
                     detail: "x".repeat(200),
                     about: None,
                     target: StateTarget::None,

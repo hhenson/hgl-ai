@@ -102,11 +102,11 @@ impl Fleet {
         self.bus.inject(stall::KIND, bytes)
     }
 
-    async fn publish_stall(&self, id: &str, about: About, body: Value) {
+    async fn publish_stall(&self, id: &str, about: About, body: Value) -> hgl_ai_kit::Place {
         let mut draft = Draft::new(stall::KIND, body).id(id);
         (draft.v, draft.about) = (2, Some(about));
         let watcher = self.bus.connect("watcher");
-        watcher.publish(draft).await.unwrap();
+        watcher.publish(draft).await.unwrap().place
     }
 
     async fn stall_tick(&self, id: &str, schedule: &str, seq: u64, not_after_secs: i64) {
@@ -1028,6 +1028,40 @@ async fn evicted_stall_reminder_stays_live_on_restart_and_drops_when_resolved() 
     fleet.after(3600);
     fleet.check("delivery").await;
     assert!(fleet.attempts.try_recv().is_err());
+
+    // Even if `evicted` becomes empty (e.g. after the evicted key reports again) while
+    // lifetime `dropped` stays 1, another unrelated absent `Unknown` reminder STILL drops!
+    up.stop().await;
+    let doc = hub.doc_get(stall::RECORD).await.unwrap().unwrap();
+    let mut ledger = doc.value;
+    ledger["evicted"] = json!([]);
+    ledger["dropped"] = json!(1);
+    hub.doc_update(stall::RECORD, ledger, doc.revision)
+        .await
+        .unwrap();
+    let cleared_rem2 = stall::reminder_id("tick-old-quiet-2", "queued_build:old-2");
+    let cleared_doc2 = json!({
+        "id": cleared_rem2,
+        "title": "stall still open: build old-2 queued",
+        "priority": "urgent",
+        "link": "https://console.example/",
+        "stall": {
+            "key": "queued_build:old-2",
+            "event_id": "old-ev-2",
+            "fields": { "kind": "queued_build" }
+        },
+        "state": "unsent",
+        "created_at": utc_stamp(fleet.clock.now()),
+        "next_at": utc_stamp(fleet.clock.now()),
+    });
+    hub.doc_create(&format!("doc.notifier.item.{cleared_rem2}"), cleared_doc2)
+        .await
+        .unwrap();
+    let _up = fleet.start().await;
+    fleet.after(120);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&cleared_rem2).await.unwrap()["state"], "dropped");
 }
 
 /// Evicted disk reminder under `free_gb=["12"]` is still dropped on both tick and restart
@@ -1190,13 +1224,16 @@ async fn evicted_and_pending_disk_reminders_reconcile_on_live_state_and_reports(
     );
 }
 
-/// Even with 20 valid matching rows using distinct 65-byte field names (exceeding both
-/// `MAX_FIELDS_BYTES` and `MAX_MATCHED_ROWS`), where the first 19 accept `free_gb=12` and
-/// the 20th accepts `12` or `50`, changing the host to `50 GB free` preserves the 20th row's
-/// match across ticks and clears once it reaches `80 GB free`.
+/// Even with 70 valid matching rows using distinct 65-byte field names (exceeding both
+/// `MAX_FIELDS_BYTES` and `MAX_MATCHED_ROWS`), where the first 69 accept `free_gb=12` and
+/// the 70th accepts `12` or `50`, removing the original event via `MemoryHub::remove`
+/// (simulating 14-day expiry) still preserves row 70's match at `50 GB free` (for both
+/// ledger ticks and pending reminders) and clears once it reaches `80 GB free`.
 #[tokio::test]
 async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
-    let mut fleet = Fleet::new(&[]).await;
+    // 1st attempt (initial push) ok; 2nd attempt (50 GB tick reminder) fails so we also
+    // exercise pending-item urgency across event expiry on restart.
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
     let mut urgent_rows = Vec::new();
     let mut body = serde_json::Map::new();
     body.insert("kind".into(), json!("disk"));
@@ -1204,11 +1241,11 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
     body.insert("level".into(), json!("critical"));
     body.insert("free_gb".into(), json!(12));
     body.insert("min_free_gb".into(), json!(200));
-    for n in 0..20_usize {
+    for n in 0..70_usize {
         let name = format!("f{n:02}_{}", "x".repeat(61));
         assert_eq!(name.len(), 65);
         body.insert(name.clone(), json!("yes"));
-        let free_vals = if n == 19 {
+        let free_vals = if n == 69 {
             json!(["12", "50"])
         } else {
             json!(["12"])
@@ -1228,37 +1265,162 @@ async fn many_long_named_matching_rows_preserve_match_across_live_changes() {
         .await;
     let mut up = fleet.start().await;
 
-    fleet
-        .publish_stall("disk-20rows", About::default(), Value::Object(body))
+    let body_val = Value::Object(body);
+    let place = fleet
+        .publish_stall("disk-70rows", About::default(), body_val.clone())
         .await;
     fleet.attempts.recv().await.unwrap();
-    assert_eq!(handled(&mut up, "disk-20rows").await, Handled::Done);
+    assert_eq!(handled(&mut up, "disk-70rows").await, Handled::Done);
+    fleet.settled("disk-70rows", "sent", "").await;
 
-    // At 50 GB free: first 19 rows fail, 20th row still matches -> MUST repeat `50 GB free`!
+    // Expire the original event from `EVENTS` BEFORE the 50 GB tick!
+    fleet.bus.remove(&place);
+
+    // At 50 GB free (with source event gone!): first 69 rows fail, 70th STILL matches ->
+    // repeats `50 GB free` (fails on channel to test pending reminder recovery too).
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 50, 200))
         .await;
     fleet.after(3600);
-    fleet.stall_tick("tick-20-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-70-1", "watch", 1, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
-    assert_eq!(
-        repush.title,
-        "stall still open: host-m disk critical (50 GB free, min 200 GB)"
-    );
-    assert_eq!(handled(&mut up, "tick-20-1").await, Handled::Done);
+    let want_50 = "stall still open: host-m disk critical (50 GB free, min 200 GB)";
+    assert_eq!(repush.title, want_50);
+    assert_eq!(handled(&mut up, "tick-70-1").await, Handled::Done);
+    let rem_70 = stall::reminder_id("tick-70-1", &stall::key(&body_val));
+    fleet.settled(&rem_70, "unsent", "down").await;
 
-    // At 80 GB free: all 20 rows fail -> clears cleanly!
+    // Restart while still at 50 GB (and source event expired): pending reminder stays live
+    // and delivers on channel recovery!
+    up.stop().await;
+    let mut up = fleet.start().await;
+    fleet.after(60);
+    let recovered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(recovered.title, want_50);
+    fleet.settled(&rem_70, "sent", "").await;
+
+    // At 80 GB free: all 70 rows fail -> clears cleanly!
     fleet
         .set_state_doc("doc.state.host.host-m", host_doc("host-m", 80, 200))
         .await;
     fleet.after(7200);
-    fleet.stall_tick("tick-20-2", "watch", 2, 300).await;
-    assert_eq!(handled(&mut up, "tick-20-2").await, Handled::Done);
+    fleet.stall_tick("tick-70-2", "watch", 2, 300).await;
+    assert_eq!(handled(&mut up, "tick-70-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
         fleet.check("stalls").await,
         (Level::Ok, "no active stall".into())
     );
+}
+
+/// A suppressed fresh non-gate report refreshes the pending reminder's reconciliation
+/// evidence (`fields`, `obs_event_id`) alongside its title while keeping original
+/// `event_id` provenance separate, so narrowing rules before tick or restart behaves
+/// accurately in both directions.
+#[tokio::test]
+async fn suppressed_report_refreshes_pending_reminder_evidence_keeping_provenance() {
+    // 1st attempt (initial push) ok; 2nd (1h reminder) fails; 3rd (recovery after restart) ok.
+    let mut fleet = Fleet::new(&[None, Some("down")]).await;
+    fleet
+        .rule(
+            "urgent",
+            json!([{
+                "event": "evt.watcher.stall",
+                "when": { "kind": ["disk"], "host": ["host-t"], "tag": ["A", "B"] }
+            }]),
+        )
+        .await;
+    fleet
+        .set_state_doc("doc.state.host.host-t", host_doc("host-t", 12, 200))
+        .await;
+    let mut up = fleet.start().await;
+
+    let disk_a = json!({
+        "kind": "disk", "host": "host-t", "level": "critical",
+        "free_gb": 12, "min_free_gb": 200, "tag": "A"
+    });
+    fleet
+        .publish_stall("disk-tag-init", About::default(), disk_a.clone())
+        .await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "disk-tag-init").await, Handled::Done);
+    fleet.settled("disk-tag-init", "sent", "").await;
+
+    // t = 1h: reminder fails and waits 30s for retry.
+    fleet.after(3600);
+    fleet.stall_tick("tick-tag-1", "watch", 1, 300).await;
+    fleet.attempts.recv().await.unwrap();
+    assert_eq!(handled(&mut up, "tick-tag-1").await, Handled::Done);
+    let rem_id = stall::reminder_id("tick-tag-1", &stall::key(&disk_a));
+    fleet.settled(&rem_id, "unsent", "down").await;
+
+    // Suppressed fresh report changes `tag` from A -> B and `free_gb` 12 -> 50.
+    fleet.after(5);
+    fleet
+        .publish_stall(
+            "disk-tag-b",
+            About::default(),
+            json!({
+                "kind": "disk", "host": "host-t", "level": "critical",
+                "free_gb": 50, "min_free_gb": 200, "tag": "B"
+            }),
+        )
+        .await;
+    assert_eq!(handled(&mut up, "disk-tag-b").await, Handled::Done);
+    let item = fleet.item(&rem_id).await.unwrap();
+    let want = "stall still open: host-t disk critical (50 GB free, min 200 GB)";
+    assert_eq!(item["title"], want);
+    assert_eq!(item["stall"]["event_id"], "disk-tag-init");
+    assert_eq!(item["stall"]["obs_event_id"], "disk-tag-b");
+    assert_eq!(item["stall"]["fields"]["tag"], "B");
+
+    // Case A: narrow rule to `tag: ["B"]` before restart -> MUST stay live and deliver!
+    up.stop().await;
+    fleet
+        .set_state_doc("doc.state.host.host-t", host_doc("host-t", 50, 200))
+        .await;
+    fleet
+        .rule(
+            "urgent",
+            json!([{
+                "event": "evt.watcher.stall",
+                "when": { "kind": ["disk"], "host": ["host-t"], "tag": ["B"] }
+            }]),
+        )
+        .await;
+    let up = fleet.start().await;
+    fleet.after(60);
+    let delivered = fleet.attempts.recv().await.unwrap();
+    assert_eq!(delivered.title, want);
+    fleet.settled(&rem_id, "sent", "").await;
+
+    // Case B: narrow rule to `tag: ["A"]` while a refreshed `tag: "B"` reminder is unsent ->
+    // MUST drop on tick/restart instead of restoring a stale `tag: "A"` match!
+    up.stop().await;
+    let rem_b = stall::reminder_id("tick-tag-2", &stall::key(&disk_a));
+    let mut refreshed_doc = item;
+    refreshed_doc["id"] = json!(rem_b);
+    refreshed_doc["state"] = json!("unsent");
+    refreshed_doc["next_at"] = json!(utc_stamp(fleet.clock.now()));
+    fleet
+        .notifier()
+        .doc_create(&format!("doc.notifier.item.{rem_b}"), refreshed_doc)
+        .await
+        .unwrap();
+    fleet
+        .rule(
+            "urgent",
+            json!([{
+                "event": "evt.watcher.stall",
+                "when": { "kind": ["disk"], "host": ["host-t"], "tag": ["A"] }
+            }]),
+        )
+        .await;
+    let _up = fleet.start().await;
+    fleet.after(120);
+    fleet.check("delivery").await;
+    assert!(fleet.attempts.try_recv().is_err());
+    assert_eq!(fleet.item(&rem_b).await.unwrap()["state"], "dropped");
 }
 
 /// Current-state verification clears obsolete conditions: a `low` disk alert clears when
