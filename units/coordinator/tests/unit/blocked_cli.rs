@@ -1,12 +1,14 @@
 //! `hgl-ai coordinator blocked` CLI parsing, filtering, rendering and relay read (#5533).
 use hgl_ai_coordinator::blocked::{self, Asked};
-use hgl_ai_kit::{
-    Hub, command,
-    hub::{key_token, memory::MemoryHub},
-    testing::relay::PlayedRelay,
+use hgl_ai_kit::clock::{Clock, Time};
+use hgl_ai_kit::command;
+use hgl_ai_kit::hub::{
+    self, Answer, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions, Seat,
+    SendReceipt, key_token, memory::MemoryHub,
 };
+use hgl_ai_kit::testing::relay::PlayedRelay;
 use serde_json::{Value, json};
-use std::{io, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 fn ctx(args: &[&str]) -> command::Ctx {
     command::Ctx {
@@ -124,6 +126,20 @@ fn argument_parsing_accepts_valid_forms_and_rejects_bad_invocations_with_usage()
             repo: Some("alpha.repo_1".into()),
         })
     );
+    // Leading hyphen is valid in kit::hub::is_repo and doc.coordinator.blocked.v1.
+    for args in [
+        &["blocked", "--repo", "-leading"][..],
+        &["blocked", "--repo=-leading"],
+    ] {
+        let got = blocked::asked(&ctx(args)).unwrap();
+        assert_eq!(
+            got,
+            Some(Asked {
+                repo: Some("-leading".into()),
+            }),
+            "{args:?}"
+        );
+    }
 
     // Unrelated verbs return None so other handlers run.
     for other in [
@@ -151,10 +167,9 @@ fn argument_parsing_accepts_valid_forms_and_rejects_bad_invocations_with_usage()
         &["blocked", "--repo"][..],
         &["blocked", "--repo", ""],
         &["blocked", "--repo="],
-        &["blocked", "--repo", "-bad"],
-        &["blocked", "--repo=-bad"],
         &["blocked", "--repo", "a/b"],
         &["blocked", "--repo", ".hidden"],
+        &["blocked", "--repo=a*b"],
         &["blocked", "--repo", "hgl-ai", "--repo", "other"],
         &["blocked", "--json=true"],
         &["blocked", "--unknown"],
@@ -331,6 +346,21 @@ async fn skips_withdrawn_and_deleted_docs_and_surfaces_invalid_docs_without_hidi
     let mismatch = waits_doc("hgl-ai", 999, "hgl-ai#1");
     coord.doc_create(&key, mismatch).await.unwrap();
 
+    // Assignment missing required nullable handoff_seq field.
+    let key = blocked_key("hgl-ai", 17);
+    let mut missing_handoff = held_doc("hgl-ai", 17, "build-1", "impl-1");
+    missing_handoff["assignment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("handoff_seq");
+    coord.doc_create(&key, missing_handoff).await.unwrap();
+
+    // Assignment with negative handoff_seq violates minimum: 0.
+    let key = blocked_key("hgl-ai", 18);
+    let mut neg_handoff = held_doc("hgl-ai", 18, "build-1", "impl-1");
+    neg_handoff["assignment"]["handoff_seq"] = json!(-1);
+    coord.doc_create(&key, neg_handoff).await.unwrap();
+
     // Invalid key under the prefix.
     let bad_key = "doc.coordinator.blocked.hgl-ai.notanumber";
     let stub = json!({ "state": "blocked" });
@@ -353,6 +383,8 @@ async fn skips_withdrawn_and_deleted_docs_and_surfaces_invalid_docs_without_hidi
             "doc.coordinator.blocked.hgl-ai.14",
             "doc.coordinator.blocked.hgl-ai.15",
             "doc.coordinator.blocked.hgl-ai.16",
+            "doc.coordinator.blocked.hgl-ai.17",
+            "doc.coordinator.blocked.hgl-ai.18",
             "doc.coordinator.blocked.hgl-ai.notanumber",
             "doc.coordinator.blocked.other.20",
         ]
@@ -380,8 +412,218 @@ async fn skips_withdrawn_and_deleted_docs_and_surfaces_invalid_docs_without_hidi
         .iter()
         .map(|e| e["key"].as_str().unwrap())
         .collect();
-    assert_eq!(filtered_keys.len(), 5);
+    assert_eq!(filtered_keys.len(), 7);
     assert!(!filtered_keys.contains(&"doc.coordinator.blocked.other.20"));
+}
+
+#[tokio::test]
+async fn leading_hyphen_repo_can_be_listed_and_filtered() {
+    let (memory, _) = MemoryHub::scripted();
+    let coord = memory.connect("coordinator");
+    let reader = memory.connect("operator");
+
+    let key = blocked_key("-leading", 3);
+    let doc = waits_doc("-leading", 3, "-leading#2");
+    coord.doc_create(&key, doc).await.unwrap();
+
+    let key = blocked_key("other", 4);
+    let doc = waits_doc("other", 4, "other#1");
+    coord.doc_create(&key, doc).await.unwrap();
+
+    let filter = blocked::asked(&ctx(&["blocked", "--repo=-leading"]))
+        .unwrap()
+        .unwrap();
+    let done = blocked::show(&reader, &filter).await.unwrap();
+    let list = done.value["blocked"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["task"], json!({ "repo": "-leading", "issue": 3 }));
+    assert!(done.text.contains("-leading#3 (rev 1)"), "{}", done.text);
+}
+
+struct FaultyReadHub {
+    inner: Arc<dyn Hub>,
+    list_error: Option<HubError>,
+    extra_keys: Vec<String>,
+    faults: BTreeMap<String, HubError>,
+}
+
+#[async_trait::async_trait]
+impl Hub for FaultyReadHub {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.inner.host()
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.inner.clock()
+    }
+
+    async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
+        self.inner.publish(event).await
+    }
+
+    async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
+        self.inner.send_note(seat, note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> hub::Result<SendReceipt> {
+        self.inner.send_note_to(seat, note).await
+    }
+
+    async fn request(&self, request: Draft, until: Time) -> hub::Result<Answer> {
+        self.inner.request(request, until).await
+    }
+
+    async fn requests(&self, unit: &str) -> hub::Result<Deliveries> {
+        self.inner.requests(unit).await
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> hub::Result<SendReceipt> {
+        self.inner.pass(request, host).await
+    }
+
+    async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.inner.answer(request, body).await
+    }
+
+    async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
+        self.inner.consume(durable, filters).await
+    }
+
+    async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
+        self.inner.fetch(id).await
+    }
+
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
+        self.inner.settled(identity, durable, place).await
+    }
+
+    async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        if let Some(err) = self.faults.get(name) {
+            return Err(err.clone());
+        }
+        self.inner.doc_get(name).await
+    }
+
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
+        self.inner.doc_get_at(name, revision).await
+    }
+
+    async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
+        self.inner.doc_create(name, value).await
+    }
+
+    async fn doc_update(
+        &self,
+        name: &str,
+        value: Value,
+        revision: Revision,
+    ) -> hub::Result<Revision> {
+        self.inner.doc_update(name, value, revision).await
+    }
+
+    async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
+        self.inner.doc_watch(name).await
+    }
+
+    async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        if let Some(err) = &self.list_error {
+            return Err(err.clone());
+        }
+        let mut keys = self.inner.doc_keys(prefix).await?;
+        for extra in &self.extra_keys {
+            if extra.starts_with(prefix) && !keys.contains(extra) {
+                keys.push(extra.clone());
+            }
+        }
+        Ok(keys)
+    }
+}
+
+#[tokio::test]
+async fn per_key_read_errors_preserve_other_rows_and_list_unreachable_fails() {
+    let (memory, _) = MemoryHub::scripted();
+    let coord = memory.connect("coordinator");
+
+    let key_a = blocked_key("hgl-ai", 1);
+    let doc_a = waits_doc("hgl-ai", 1, "hgl-ai#100");
+    coord.doc_create(&key_a, doc_a).await.unwrap();
+
+    let key_e = blocked_key("hgl-ai", 5);
+    let doc_e = waits_doc("hgl-ai", 5, "hgl-ai#101");
+    coord.doc_create(&key_e, doc_e).await.unwrap();
+
+    let key_b = blocked_key("hgl-ai", 2);
+    let key_c = blocked_key("hgl-ai", 3);
+    let key_d = blocked_key("hgl-ai", 4);
+
+    let mut faults = BTreeMap::new();
+    faults.insert(
+        key_b.clone(),
+        HubError::Unreachable {
+            url: "relay://turn".into(),
+            reason: "the relay closed without an answer".into(),
+        },
+    );
+    faults.insert(
+        key_c.clone(),
+        HubError::Denied {
+            subject: key_c.clone(),
+            who: "operator".into(),
+        },
+    );
+
+    let inner: Arc<dyn Hub> = Arc::new(memory.connect("operator"));
+    let hub = FaultyReadHub {
+        inner: inner.clone(),
+        list_error: None,
+        extra_keys: vec![key_b.clone(), key_c.clone(), key_d],
+        faults,
+    };
+
+    let done = blocked::show(&hub, &Asked::default()).await.unwrap();
+    let issues: Vec<u64> = done.value["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["task"]["issue"].as_u64().unwrap())
+        .collect();
+    assert_eq!(issues, [1, 5]);
+
+    let errors = done.value["errors"].as_array().unwrap();
+    let err_keys: Vec<&str> = errors.iter().map(|e| e["key"].as_str().unwrap()).collect();
+    assert_eq!(err_keys, [key_b.as_str(), key_c.as_str()]);
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("closed without an answer"),
+        "{errors:?}"
+    );
+    assert!(
+        done.text.contains("hgl-ai#1 (rev 1)")
+            && done.text.contains("hgl-ai#5 (rev 2)")
+            && done.text.contains(&format!("warning: unreadable document {key_b}:"))
+            && done.text.contains(&format!("warning: unreadable document {key_c}:")),
+        "{}",
+        done.text
+    );
+
+    // If listing keys itself fails with Unreachable, the command still returns EXIT_UNREACHABLE.
+    let down = FaultyReadHub {
+        inner,
+        list_error: Some(HubError::Unreachable {
+            url: "nats://hub".into(),
+            reason: "connection refused".into(),
+        }),
+        extra_keys: Vec::new(),
+        faults: BTreeMap::new(),
+    };
+    let err = blocked::show(&down, &Asked::default()).await.unwrap_err();
+    assert_eq!(command::exit_code_for(&err), command::EXIT_UNREACHABLE);
 }
 
 #[tokio::test]
@@ -426,6 +668,8 @@ async fn untrusted_text_is_redacted_and_escaped_in_text_and_json() {
     assert!(!json_text.contains('\x1b'), "{json_text}");
 }
 
+// PlayedRelay exercises coordinator's command::hub turn-relay transport without a host file;
+// live bridge relay policy for doc.coordinator.blocked.* is tracked separately in #5569.
 #[tokio::test]
 async fn works_through_a_turns_relay_without_a_host_file() {
     let (memory, _) = seeded_hub().await;

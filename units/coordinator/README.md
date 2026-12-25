@@ -1670,6 +1670,7 @@ each reason (`code`, `reference`, `since`, `detail`, `clears`), single-line
 sanitized via `redact::line`, or `no blocked tasks` when none match. `--json`
 returns `{"blocked": [...], "errors": [...]}` with each record's `revision`. It
 connects through the turn's relay where set, else `[coordinator.hub]` or
-`[hub]` of the host file. `--request`, duplicate global flags (`--json`,
-`--host-file`), and unknown arguments fail with a usage error before reading
-files, standard input, or the hub.
+`[hub]` of the host file (live turn-relay reads of `doc.coordinator.blocked.*`
+also require bridge relay access; tracked separately in #5569). `--request`,
+duplicate global flags (`--json`, `--host-file`), and unknown arguments fail
+with a usage error before reading files, standard input, or the hub.

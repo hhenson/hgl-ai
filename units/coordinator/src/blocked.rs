@@ -6,7 +6,7 @@ use crate::{Task, redact};
 use anyhow::{Error, Result};
 use futures::StreamExt;
 use hgl_ai_kit::{
-    Doc, Hub, HubError,
+    Doc, Hub,
     command::{self, Done, Usage},
     hub::{is_repo, is_seat, key_token, read_key_token},
 };
@@ -120,7 +120,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                         (*value, next)
                     }
                 };
-                if value.starts_with('-') || !is_repo(value) {
+                if !is_repo(value) {
                     return Err(usage(&format!("invalid repository {value:?}")));
                 }
                 filter.repo = Some(value.to_owned());
@@ -152,8 +152,7 @@ struct RawBlockedDoc {
 struct RawAssignment {
     seat: String,
     tree_host: String,
-    #[serde(default)]
-    handoff_seq: Option<u64>,
+    handoff_seq: Value,
     created_at: String,
 }
 
@@ -262,22 +261,32 @@ fn decode(key_task: Option<Task>, doc: Doc) -> Result<BlockedRow, String> {
     if raw.start.as_ref().is_some_and(|v| !v.is_null()) {
         return Err("start must be null while blocked".into());
     }
-    if let Some(a) = &raw.assignment
-        && !is_seat(&a.seat)
-    {
-        return Err("invalid assignment seat".into());
-    }
+    let assignment = match raw.assignment {
+        Some(a) => {
+            if !is_seat(&a.seat) {
+                return Err("invalid assignment seat".into());
+            }
+            let handoff_seq = if a.handoff_seq.is_null() {
+                None
+            } else if let Some(seq) = a.handoff_seq.as_u64() {
+                Some(seq)
+            } else {
+                return Err("invalid assignment handoff_seq".into());
+            };
+            Some(AssignmentRow {
+                seat: redact::line(&a.seat),
+                tree_host: redact::line(&a.tree_host),
+                handoff_seq,
+                created_at: redact::line(&a.created_at),
+            })
+        }
+        None => None,
+    };
     for r in &raw.reasons {
         if !is_compact_stamp(&r.since) {
             return Err("invalid reason timestamp".into());
         }
     }
-    let assignment = raw.assignment.map(|a| AssignmentRow {
-        seat: redact::line(&a.seat),
-        tree_host: redact::line(&a.tree_host),
-        handoff_seq: a.handoff_seq,
-        created_at: redact::line(&a.created_at),
-    });
     let reasons = raw
         .reasons
         .iter()
@@ -392,7 +401,6 @@ pub async fn show(hub: &dyn Hub, filter: &Asked) -> Result<Done> {
                     error: redact::line(&why),
                 }),
             },
-            Err(e @ HubError::Unreachable { .. }) => return Err(e.into()),
             Err(e) => errors.push(DocError {
                 key: redact::line(&key),
                 error: redact::line(&e.to_string()),
