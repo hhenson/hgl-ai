@@ -901,7 +901,7 @@ mod tests {
         // Its script is there, with no right to it, and one process runs.
         let script = host.dir.path().join("land.sh");
         fs::write(&script, "").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o000)).unwrap();
         fs::create_dir_all(host.dir.path().join("proc/7/fd")).unwrap();
         fs::create_dir_all(host.dir.path().join("proc/sys")).unwrap();
         fs::write(host.dir.path().join("proc/7/cmdline"), "sh\0other.sh\0").unwrap();
