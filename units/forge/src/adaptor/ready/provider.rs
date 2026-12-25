@@ -203,7 +203,7 @@ impl Ready<'_> {
             }
         }
         // Issues and pull requests are numbered in one row.
-        let after = known.unwrap_or(self.work.issue).max(self.past);
+        let after = known.unwrap_or(self.work.issue);
         for pull in &self.pulls_after(&pulls, after).await? {
             let Some(number) = self.own(pull)? else {
                 continue;
@@ -338,10 +338,11 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(unusable)?;
-        if number <= self.past {
+        let open = pull["state"] == "open";
+        if !open && self.past.contains(&number) {
             return Ok(None);
         }
-        if pull["state"] != "open" {
+        if !open {
             return Err(refuse(
                 Cause::Branch,
                 format!(

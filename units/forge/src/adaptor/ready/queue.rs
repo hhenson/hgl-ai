@@ -10,7 +10,10 @@ use super::{
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::stream::{FuturesUnordered, StreamExt};
-use hgl_ai_kit::{Aside, Check, Place, Revision, Revisions, hub::is_id};
+use hgl_ai_kit::{
+    Aside, Check, Place, Revision, Revisions,
+    hub::{EVENTS, is_id},
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -388,6 +391,12 @@ impl<'a> Held<'a> {
             record,
             revision,
         }))
+    }
+
+    /// The place of the original in EVT.
+    pub(super) fn event(&self) -> Option<u64> {
+        let place = serde_json::from_value::<Place>(self.record["place"].clone()).ok()?;
+        (place.stream == EVENTS).then_some(place.seq)
     }
 
     async fn set(&mut self, hold: &str) -> Result<()> {

@@ -300,7 +300,7 @@ async fn concurrent_claim(other_assignment: bool) {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-fn settle() -> chrono::Duration {
+pub(super) fn settle() -> chrono::Duration {
     chrono::Duration::seconds(WriteFigures::default().settle_s.into())
 }
 
@@ -433,6 +433,55 @@ async fn a_rejected_second_create_refuses_nothing_if_the_first_has_arrived() {
     assert_eq!(state.lock().unwrap().posts, 2);
 }
 
+/// The look for the first create fails after the second one's rejection.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_is_kept_until_the_forge_shows_whether_the_first_create_arrived() {
+    for arrived in [false, true] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        {
+            let mut f = state.lock().unwrap();
+            f.delay_commit = false;
+            f.rejected = Some(Ok(Reply::new(422, "")));
+            // The look before the claim, the one before the create, and the one after it.
+            f.change = Some(("pulls/main/", 3, |f| f.fail_after_post = true));
+        }
+        // Also after a stop, and however long it lasts.
+        for _ in 0..3 {
+            clock.advance(settle());
+            let service = start(&bus, &state);
+            assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+            assert_eq!(state.lock().unwrap().posts, 2);
+        }
+        clock.advance(settle());
+        {
+            let mut f = state.lock().unwrap();
+            assert!(f.change.is_none());
+            f.fail_after_post = false;
+            let first = f.in_flight.take().unwrap();
+            if arrived {
+                f.pulls.push(first);
+            }
+        }
+        let outcome = apply(&service, &msg).await;
+        if arrived {
+            assert_eq!(outcome, Handled::Done);
+        } else {
+            assert!(
+                matches!(&outcome, Handled::Refused(why) if why.contains("HTTP 422")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(state.lock().unwrap().posts, 2);
+    }
+}
+
 /// The branch was at the tips before it when it had no pull request.
 #[tokio::test(start_paused = true)]
 async fn a_pull_request_of_the_second_create_has_no_move_from_before_it() {
@@ -466,6 +515,31 @@ async fn a_pull_request_of_the_second_create_has_no_move_from_before_it() {
     assert_eq!(state.lock().unwrap().posts, 2);
 }
 
+/// The first create arrives between the two looks for it that come before the second one.
+#[tokio::test(start_paused = true)]
+async fn a_create_that_arrives_before_it_is_sent_again_is_read_into_the_copy() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(service.find.take_heard().is_empty());
+    state.lock().unwrap().change = Some(("pulls/main/", 2, |f| {
+        let first = f.in_flight.take().unwrap();
+        f.pulls.push(first);
+    }));
+    clock.advance(settle());
+    let Handled::Stuck(why) = apply(&service, &msg).await else {
+        panic!("not stuck")
+    };
+    assert!(why.contains("appeared on the forge just now"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(service.find.take_heard(), [("demo".to_owned(), 40)]);
+}
+
 /// A claim from before the time was saved waits from the first look at it.
 #[tokio::test(start_paused = true)]
 async fn a_lost_create_of_an_older_version_is_sent_again_too() {
@@ -489,4 +563,121 @@ async fn a_lost_create_of_an_older_version_is_sent_again_too() {
     clock.advance(settle());
     assert_eq!(apply(&service, &msg).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_first_doc_create_does_not_leak_branch_claim() {
+    for doc_get_ok in [true, false] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let mut service = start(&bus, &state);
+        bind(&bus, "demo", 13, "host-a").await;
+        let key12 = binding_key();
+        let first = super::taken::ready(&service, "first", 12, BRANCH, "host-a");
+        if doc_get_ok {
+            bus.cut(&key12, 0);
+            let outcome = apply(&service, &first).await;
+            assert!(matches!(outcome, Handled::Stuck(_)), "{doc_get_ok}");
+        } else {
+            let away = Arc::new(skip::fault::FailReads::new(service.hub.clone()));
+            Arc::get_mut(&mut service).unwrap().hub = away.clone();
+            let creating = bus.gate(&format!("create:{key12}"));
+            let fail = async {
+                creating.reached().await;
+                away.reads.lock().unwrap().push_back(key12.clone());
+                bus.cut(&key12, 0);
+                creating.open();
+            };
+            let (outcome, ()) = tokio::join!(apply(&service, &first), fail);
+            assert!(
+                matches!(outcome, Handled::Stuck(_)),
+                "{doc_get_ok}: {outcome:?}"
+            );
+        }
+        assert!(service.hub.doc_get(&key12).await.unwrap().is_none());
+        assert_eq!(state.lock().unwrap().posts, 0);
+
+        // Without restarting the adaptor, another task can now claim the branch.
+        {
+            let mut f = state.lock().unwrap();
+            f.task = Task {
+                issue: 13,
+                branch: BRANCH,
+                pr: 41,
+            };
+            f.issue = json!({"number":13,"state":"open","labels":[{"name":"unit:demo"}]});
+        }
+        let second = super::taken::ready(&service, "second", 13, BRANCH, "host-a");
+        let outcome = apply(&service, &second).await;
+        assert_eq!(outcome, Handled::Done, "doc_get_ok={doc_get_ok}");
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_first_open_allows_a_later_ready_on_a_corrected_branch() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(422, ""))),
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let hub = service.hub.as_ref();
+    let first = super::taken::ready(&service, "first", 12, BRANCH, "host-a");
+    let outcome = ready::handle(&service, hub, &first).await;
+    assert!(matches!(&outcome, Handled::Refused(why) if why.contains("HTTP 422")));
+
+    // Replaying the refused Ready stays refused without posting again.
+    let replay = ready::handle(&service, hub, &first).await;
+    assert!(matches!(&replay, Handled::Refused(why) if why.contains("HTTP 422")));
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    // A later Ready from the worker on a corrected branch succeeds.
+    const FIXED: &str = "tasks/demo-12-fixed";
+    state.lock().unwrap().task.branch = FIXED;
+    let second = super::taken::ready(&service, "second", 12, FIXED, "host-a");
+    assert_eq!(ready::handle(&service, hub, &second).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    let saved = hub.doc_get(&binding_key()).await.unwrap().unwrap().value;
+    assert_eq!(saved["branch"], FIXED);
+    assert_eq!(saved["unsent"], false);
+    assert_eq!(saved["pr"], 40);
+
+    // Once a PR exists on FIXED, switching to another branch is refused.
+    let third = super::taken::ready(&service, "third", 12, "tasks/demo-12-other", "host-a");
+    let Handled::Refused(why) = ready::handle(&service, hub, &third).await else {
+        panic!("expected branch refusal");
+    };
+    let expected = "the task's branch is tasks/demo-12-fixed, not tasks/demo-12-other";
+    assert!(why.contains(expected), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_ready_without_branch_reuses_an_unsent_saved_branch() {
+    for failure in [Ok(Reply::new(422, "")), Err(crate::Error::NotSent)] {
+        let (bus, _) = MemoryHub::scripted();
+        let rejected = failure.is_ok();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(failure),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let first = super::taken::ready(&service, "first", 12, BRANCH, "host-a");
+        let outcome = apply(&service, &first).await;
+        if rejected {
+            let ok = matches!(outcome, Handled::Refused(_));
+            assert!(ok, "{outcome:?}");
+        } else {
+            let ok = matches!(outcome, Handled::Stuck(_));
+            assert!(ok, "{outcome:?}");
+        }
+        let saved = hub.doc_get(&binding_key()).await.unwrap().unwrap().value;
+        assert_eq!(saved["unsent"], true);
+
+        let mut second = super::taken::ready(&service, "second", 12, BRANCH, "host-a");
+        second.body = json!({"text": "Ready"});
+        assert_eq!(ready::handle(&service, hub, &second).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 2);
+    }
 }

@@ -1,14 +1,14 @@
 //! The claim of a task that was opened again. The claim is one document for all
 //! lives of the task. A later life starts it anew, on any branch, once the pull
 //! request of the life before is closed.
-use super::{BTreeMap, BTreeSet, Cause, Hub, Intent, Ready, Result, Revision, hub_away, new_id};
-use super::{refuse, retry, unread};
+use super::{BTreeMap, BTreeSet, Cause, Hub, Intent, Life, Past, Ready, Result, Revision};
+use super::{hub_away, new_id, refuse, retry, unread};
 use crate::MAX_JSON;
 use serde_json::json;
 
 impl Ready<'_> {
-    /// A claim of this life that has sent nothing yet.
-    pub(super) fn claim(&self, life: u64, past: Vec<u64>) -> Intent {
+    /// A claim that has sent nothing yet, of the first life until it adopts another.
+    pub(super) fn claim(&self, past: Vec<Past>) -> Intent {
         Intent {
             repository: self.repo.full(&self.work.repo),
             issue: self.work.issue,
@@ -26,34 +26,36 @@ impl Ready<'_> {
             tips: Vec::new(),
             starts: Vec::new(),
             sent: None,
-            life,
+            rejected: None,
+            life: 0,
+            begun: BTreeMap::new(),
             past,
         }
     }
 
     /// The claim for `life`, from the saved one of a life before, and whether it is a
     /// new one, which only the create saves. An open pull request goes on in the later
-    /// life: the forge takes no second one of its branch.
+    /// life: the forge takes no second one of its branch. The caller adopts the life for
+    /// that one, once the Ready has passed: a refused one must not bind it to this life.
     pub(super) async fn reopened(
         &self,
         hub: &dyn Hub,
         key: &str,
         mut intent: Intent,
-        revision: Revision,
-        life: u64,
+        mut revision: Revision,
+        life: &Life,
     ) -> Result<(Intent, Revision, bool)> {
-        let last = match intent.pr.or(intent.created) {
+        let last = match intent.pr {
             Some(pr) => Some((pr, self.is_open(pr).await?)),
-            None if intent.is_lost() => {
-                let lost = self.lost(&intent).await?;
-                let settle = chrono::Duration::seconds(self.settle_s.into());
-                let now = hub.clock().now();
-                if lost.is_none() && intent.sent.is_some_and(|sent| now - sent < settle) {
+            // The number in the create's answer is no proof: only the marker is.
+            None if !intent.unsent => {
+                let made = self.lost(&intent).await?;
+                if made.is_none() && self.settling(hub, key, &mut intent, &mut revision).await? {
                     return Err(retry(
                         "the pull request of the task's ended life can still appear on the forge",
                     ));
                 }
-                lost
+                made
             }
             None => None,
         };
@@ -67,16 +69,43 @@ impl Ready<'_> {
                     ),
                 ));
             }
-            intent.life = life;
-            let saved = hub.doc_update(key, json!(intent), revision).await;
-            return Ok((intent, saved.map_err(|_| hub_away())?, false));
+            return Ok((intent, revision, false));
         }
         let mut past = intent.past;
-        past.extend(last.map(|(pr, _)| pr));
-        Ok((self.claim(life, past), revision, true))
+        if let Some((pr, _)) = last {
+            let created = intent.created;
+            let empty_opening = intent.empty_opening.filter(|_| created == Some(pr));
+            past.push(Past { pr, empty_opening });
+        }
+        let mut claim = self.claim(past);
+        (claim.life, claim.begun) = (intent.life, intent.begun);
+        claim.adopt(life, &self.work.worker);
+        Ok((claim, revision, true))
     }
 
-    /// Not if the forge has it no more.
+    /// Whether a create with no known pull request can still arrive. A claim from before
+    /// the time was saved counts from now.
+    pub(super) async fn settling(
+        &self,
+        hub: &dyn Hub,
+        key: &str,
+        intent: &mut Intent,
+        revision: &mut Revision,
+    ) -> Result<bool> {
+        let now = hub.clock().now();
+        let sent = match intent.sent {
+            Some(sent) => sent,
+            None => {
+                intent.sent = Some(now);
+                let saved = hub.doc_update(key, json!(intent), *revision).await;
+                *revision = saved.map_err(|_| hub_away())?;
+                now
+            }
+        };
+        Ok(now - sent < chrono::Duration::seconds(self.settle_s.into()))
+    }
+
+    /// Of a verified one. Not if the forge has it no more.
     async fn is_open(&self, pr: u64) -> Result<bool> {
         let unusable = || unread("the pull request of the task's ended life");
         let path = format!("{}/pulls/{pr}", self.api()?);

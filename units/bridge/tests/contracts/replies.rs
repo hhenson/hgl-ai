@@ -1555,3 +1555,54 @@ async fn a_reply_ends_its_wait_once_wherever_the_bridge_stops() {
         }
     }
 }
+
+/// A `note.answer` with `closed: true` and no `by` ends a waiting `question` ask
+/// and starts a turn (#4731, #5359).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_closed_without_an_answer_note_ends_a_question_wait_and_starts_a_turn() {
+    let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
+    for to in [desk(), parts] {
+        let case = to["kind"].clone();
+        let mut h = H::new(json!([])).await;
+        let other = json!({"kind":"question","id":"q-fedcba98","task":task()});
+        let ask = json!({"kind":"question","id":"q-feedf00d","task":task()});
+        let (seat, doc) = if to["kind"] == "control" {
+            waiting(&h, json!([other, ask])).await;
+            ("desk", SEAT)
+        } else {
+            let bridge = h.p.connect(&h.p.identity("bridge"));
+            let own = json!({"seat":desk(),"asks":[],"topics":[to]});
+            bridge.doc_create(SEAT, own).await.unwrap();
+            let topic = json!({"seat":to,"repo":"demo","issue":12,"bindings":[],"turns":[],
+                "asks":[other, ask]});
+            bridge.doc_create(TOPIC, topic).await.unwrap();
+            ("topic.desk.demo.12", TOPIC)
+        };
+        let running = h.start().await;
+        h.state("idle", None).await;
+        let (examples, _) = h.p.contracts.examples("note.answer.v1").unwrap();
+        let answer = examples
+            .into_iter()
+            .find(|e| e.file.ends_with("closed-without-an-answer.json"))
+            .unwrap()
+            .value;
+        assert_eq!(answer["env"]["about"]["ask"], "q-feedf00d", "{case}");
+        assert_eq!(answer["body"]["closed"], true, "{case}");
+        assert!(answer["body"].get("by").is_none(), "{case}");
+        h.p.seat = seat.into();
+        let (id, place) = h.p.give(&answer, false).unwrap();
+        h.ack(&place).await;
+        assert_eq!(h.doc(doc).await["asks"], json!([other]), "{case}");
+        let runs = h.roles.runs();
+        assert_eq!(runs.len(), 1, "{case}");
+        let delivered = &runs[0]["request"]["notes"][0]["note"];
+        assert_eq!(delivered["env"]["id"], id, "{case}");
+        assert_eq!(delivered["env"]["kind"], "note.answer", "{case}");
+        assert_eq!(delivered["env"]["sender"], "owner", "{case}");
+        assert_eq!(delivered["env"]["about"], answer["env"]["about"], "{case}");
+        assert_eq!(delivered["body"], answer["body"], "{case}");
+        running.stop().await.unwrap();
+        h.check();
+    }
+}

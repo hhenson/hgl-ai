@@ -306,6 +306,30 @@ async fn a_pass_that_the_one_ahead_will_void_is_replaced_before_that_lands() -> 
     Ok(())
 }
 
+/// The gate of the second was on `main`, from before the figure was raised. The first is an
+/// input of it, and can mend what failed.
+#[tokio::test]
+async fn a_failure_on_main_ends_no_ask_that_one_ahead_holds_up() -> Result<()> {
+    for work in [Work::BuildFails, Work::NotRun] {
+        let run = begun(&SAME, (6, 0), "").await?;
+        run.until(|hub| gates(hub).len() == 3).await?;
+        figures(&run.fleet, 6, 3)?;
+        end(&run, 35, work).await?;
+        run.until_or_refused(|hub| gates(hub).len() == 4).await?;
+        assert!(stated(&run.hub, REFUSED).is_empty());
+        let (pr, base) = gates(&run.hub).remove(3);
+        assert_eq!(pr, 35);
+        is_on(&run, &base, &first(&run), 34).await?;
+        end(&run, 35, Work::Pass).await?;
+        end(&run, 34, Work::Pass).await?;
+        run.until_or_refused(|hub| landings(hub).len() == 3).await?;
+        assert_eq!(landings(&run.hub), [34, 35, 36]);
+        assert_eq!(asked_for(&run.hub), [34, 35, 36, 35]);
+        run.running.stop().await?;
+    }
+    Ok(())
+}
+
 /// Its build was replaced, so its gate is to be asked for again.
 #[tokio::test]
 async fn nothing_new_is_asked_for_past_a_figure_that_fell() -> Result<()> {

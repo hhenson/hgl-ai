@@ -4,17 +4,17 @@ use super::taken::{ready, record};
 use super::*;
 
 const LIFE: u64 = 500;
-const LATER: &str = "tasks/demo-12-again";
+pub(super) const LATER: &str = "tasks/demo-12-again";
 
 /// A Ready of the later life, by its place in EVT.
-fn later(ingress: &Ingress, id: &str, branch: &str, host: &str) -> Message {
+pub(super) fn later(ingress: &Ingress, id: &str, branch: &str, host: &str) -> Message {
     let mut msg = ready(ingress, id, 12, branch, host);
     msg.place = Place::new("EVT", LIFE + 100);
     msg
 }
 
 /// The bridge binds the worker again, here on this host.
-async fn reopen(bus: &MemoryHub, host: &str) {
+pub(super) async fn reopen(bus: &MemoryHub, host: &str) {
     record(bus, |doc| {
         let bindings = doc["bindings"].as_array_mut().unwrap();
         bindings.push(json!({"number":2,"host":host,"again":true,"life":LIFE}));
@@ -23,7 +23,7 @@ async fn reopen(bus: &MemoryHub, host: &str) {
 }
 
 /// The forge answers for the pull request of the later life from here on.
-fn next_pull(state: &StdMutex<Forge>, branch: &'static str) {
+pub(super) fn next_pull(state: &StdMutex<Forge>, branch: &'static str) {
     state.lock().unwrap().task = Task {
         issue: 12,
         branch,
@@ -37,7 +37,7 @@ fn close(state: &StdMutex<Forge>) {
     f.pulls[1]["merged"] = json!(true);
 }
 
-async fn claim(ingress: &Ingress) -> Value {
+pub(super) async fn claim(ingress: &Ingress) -> Value {
     let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
     ingress.hub.doc_get(&key).await.unwrap().unwrap().value
 }
@@ -99,7 +99,7 @@ async fn a_later_life_gets_its_own_pull_request_on_a_new_or_the_same_branch() {
         let saved = claim(&ingress).await;
         assert_eq!(
             (&saved["pr"], &saved["branch"], &saved["past"]),
-            (&json!(41), &json!(branch), &json!([40]))
+            (&json!(41), &json!(branch), &json!([{"pr":40}]))
         );
         assert_eq!(saved["life"], LIFE);
         assert_ne!(saved["marker"], marker);
@@ -128,6 +128,161 @@ async fn a_pull_request_that_is_still_open_goes_on_in_the_later_life() {
     let saved = claim(&ingress).await;
     assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
     assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+/// The first life's pull request is #40. Each later one has the binding that began it.
+#[tokio::test(start_paused = true)]
+async fn a_life_that_no_bind_names_gets_its_own_pull_request_too() {
+    const THIRD: &str = "tasks/demo-12-third";
+    // Whether the bind of the second life names it. That of the third one never does.
+    for named in [false, true] {
+        let (bus, state, _) = super::transitions::opened().await;
+        for (number, branch) in [(2, LATER), (3, THIRD)] {
+            {
+                let mut f = state.lock().unwrap();
+                let last = f.pulls.last_mut().unwrap();
+                last["state"] = json!("closed");
+                f.task = Task {
+                    issue: 12,
+                    branch,
+                    pr: 39 + number,
+                };
+            }
+            record(&bus, |doc| {
+                let mut binding = json!({"number":number,"host":"host-b","again":true});
+                if named && number == 2 {
+                    binding["life"] = json!(LIFE);
+                }
+                doc["bindings"].as_array_mut().unwrap().push(binding);
+            })
+            .await;
+            let ingress = start(&bus, &state);
+            let msg = later(&ingress, &format!("first-{number}"), branch, "host-b");
+            let outcome = apply(&ingress, &msg).await;
+            assert_eq!(outcome, Handled::Done, "{named} {number}");
+            // The life has it now, and goes on with it.
+            let more = later(&ingress, &format!("more-{number}"), branch, "host-b");
+            assert_eq!(apply(&ingress, &more).await, Handled::Done);
+            let saved = claim(&ingress).await;
+            assert_eq!(saved["pr"], 39 + number, "{named} {number}");
+            assert_eq!(state.lock().unwrap().posts as u64, number);
+        }
+    }
+}
+
+/// It must not bind the pull request of the life before to this one.
+#[tokio::test(start_paused = true)]
+async fn a_refused_ready_does_not_take_the_open_pull_request_into_the_later_life() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    reopen(&bus, "host-b").await;
+    let mut wrong = later(&ingress, "wrong", BRANCH, "host-b");
+    wrong.env.about.as_mut().unwrap().pr = Some(39);
+    let why = refusal(apply(&ingress, &wrong).await);
+    assert!(why.contains("is #40, not #39"), "{why}");
+    close(&state);
+    next_pull(&state, LATER);
+    let msg = later(&ingress, "right", LATER, "host-b");
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(41), &json!(LIFE)));
+}
+
+/// The branch of the later life has an open one to another base, with a lower number
+/// than the last pull request of the life before.
+#[tokio::test(start_paused = true)]
+async fn an_older_foreign_pull_request_of_the_new_branch_is_seen() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    close(&state);
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let mut foreign = pull(35, LATER);
+    foreign["base"]["ref"] = json!("other");
+    state.lock().unwrap().pulls.push(foreign);
+    let msg = later(&ingress, "second", LATER, "host-b");
+    let why = refusal(apply(&ingress, &msg).await);
+    assert!(why.contains("has pull request #35"), "{why}");
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+/// The answer to the create names #39, which is another's.
+#[tokio::test(start_paused = true)]
+async fn only_a_verified_pull_request_of_an_ended_life_is_the_tasks() {
+    // Whether the forge has the one that the create made.
+    for made in [true, false] {
+        let (bus, clock) = MemoryHub::scripted();
+        let answer = json!({"number":39}).to_string();
+        let state = Arc::new(StdMutex::new(Forge {
+            after_create: Some(Reply::new(201, answer)),
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+        assert_eq!(claim(&ingress).await["created"], 39);
+        {
+            let mut f = state.lock().unwrap();
+            f.pulls[0]["state"] = json!("closed");
+            f.pulls[1]["state"] = json!("closed");
+            if !made {
+                f.pulls.pop();
+            }
+        }
+        reopen(&bus, "host-b").await;
+        next_pull(&state, LATER);
+        let msg = later(&ingress, "second", LATER, "host-b");
+        if !made {
+            // It can still appear.
+            assert!(matches!(apply(&ingress, &msg).await, Handled::Stuck(_)));
+            clock.advance(super::claim::settle());
+        }
+        assert_eq!(apply(&ingress, &msg).await, Handled::Done, "{made}");
+        let past = if made { vec![40, 41] } else { vec![41] };
+        let past = past.into_iter().map(|pr| (REPO.to_owned(), pr, 12));
+        let bound = ready::bindings(ingress.hub.as_ref()).await.unwrap();
+        assert_eq!(bound, past.collect::<Vec<_>>());
+    }
+}
+
+/// A claim from before the time of the create was saved.
+#[tokio::test(start_paused = true)]
+async fn a_lost_create_without_its_time_can_still_arrive_after_the_opening() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    let hub = ingress.hub.clone();
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+    assert!(doc.value.as_object_mut().unwrap().remove("sent").is_some());
+    let marker = doc.value["marker"].clone();
+    hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+    {
+        let mut f = state.lock().unwrap();
+        f.delay_commit = false;
+        f.in_flight = None;
+    }
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let msg = later(&ingress, "second", LATER, "host-b");
+    for wait in [
+        super::claim::settle() - chrono::Duration::seconds(1),
+        chrono::Duration::seconds(1),
+    ] {
+        let outcome = apply(&ingress, &msg).await;
+        assert!(
+            matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
+            "{outcome:?}"
+        );
+        assert_eq!(claim(&ingress).await["marker"], marker);
+        assert_eq!(state.lock().unwrap().posts, 1);
+        clock.advance(wait);
+    }
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
 }
 
 #[tokio::test(start_paused = true)]

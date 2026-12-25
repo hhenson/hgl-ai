@@ -3,11 +3,11 @@
 //! rows and the installed `checks`, again at each check of an attempt. No ask,
 //! label or result adds a target or takes one away.
 use crate::{
-    git::GitWorkspace,
+    git::{GitWorkspace, MOST_LIST, small_enough},
     journal::{GateUnit, platforms},
     landing::Staged,
     plan::{self, KIT, RELEASE, REPOSITORY},
-    standing::{blocked, fails, on},
+    standing::{Unmet, blocked, fails, on},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -142,22 +142,29 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
 }
 
 /// The file at this path of a commit, as it is. `None`: there is no such file.
-/// An error is git's alone, never one of what is in the tree.
+/// An [Unmet] says that it is too large to be read. Any other error is git's alone, never
+/// one of what is in the tree.
 async fn blob(ws: &GitWorkspace, commit: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let args = ["ls-tree", "-z", "--full-tree", commit, "--", path];
-    let entry = ws.run_checked(&args, None, None).await?;
-    let mut fields = entry.split(['\t', ' ']);
-    let (kind, object) = (fields.nth(1), fields.next());
+    let args = ["ls-tree", "-l", "-z", "--full-tree", commit, "--", path];
+    let entry = ws.run_checked_limited(&args, path, MOST_LIST).await?;
+    // The size is set in with blanks.
+    let mut fields = entry.split(['\t', ' ']).filter(|field| !field.is_empty());
+    let (kind, object, size) = (fields.nth(1), fields.next(), fields.next());
     let Some(object) = object.filter(|_| kind == Some("blob")) else {
         return Ok(None);
     };
+    let size = size
+        .and_then(|size| size.parse().ok())
+        .context("git ls-tree gave no size")?;
+    small_enough(path, size)?;
     let args = ["cat-file", "blob", object];
-    let out = ws.run_raw(&args, None, None).await?;
+    let out = ws.run_raw_limited(&args, path, size as usize).await?;
     ensure!(out.status.success(), "git cat-file failed");
     Ok(Some(out.stdout))
 }
 
-/// The `unit.toml` of each of these units, as it is. An error is git's alone,
+/// The `unit.toml` of each of these units, as it is. One that is too large to be read counts
+/// as none. An error is git's alone,
 /// never one of what another lander let in.
 async fn manifests(
     ws: &GitWorkspace,
@@ -166,7 +173,14 @@ async fn manifests(
 ) -> Result<Vec<Option<Vec<u8>>>> {
     let mut found = Vec::new();
     for unit in units {
-        found.push(blob(ws, commit, &format!("units/{unit}/unit.toml")).await?);
+        let text = match blob(ws, commit, &format!("units/{unit}/unit.toml")).await {
+            Err(e) if e.is::<Unmet>() => {
+                tracing::warn!(why = %e, "a unit of a merge is not recorded");
+                None
+            }
+            text => text?,
+        };
+        found.push(text);
     }
     Ok(found)
 }
@@ -340,7 +354,7 @@ impl Source<'_> {
     async fn confirm(&self, program: &Path, primary: &str) -> Result<()> {
         let list = self
             .ws
-            .run_checked(
+            .run_checked_limited(
                 &[
                     "diff",
                     "-z",
@@ -352,8 +366,8 @@ impl Source<'_> {
                     &self.staged.merge,
                     "--",
                 ],
-                None,
-                None,
+                "the change's path list",
+                MOST_LIST,
             )
             .await?;
         // A renamed file is in both trees, under each name once. The rule reads
@@ -399,27 +413,17 @@ impl Source<'_> {
         Ok(())
     }
 
-    async fn tree(&self, commit: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
-        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
-        let args = [&args[..], &[commit, "--", "units/"]].concat();
-        let files = self.ws.run_checked(&args, None, None).await?;
-        let mut units = BTreeMap::<String, BTreeSet<String>>::new();
-        for path in files.split_terminator('\0') {
-            let below = path.strip_prefix("units/").and_then(|p| p.split_once('/'));
-            let Some((unit, file)) = below else { continue };
-            let found = units.entry(unit.into()).or_default();
-            if MANIFESTS.contains(&file) {
-                found.insert(file.into());
-            }
-        }
-        Ok(units)
-    }
-
     /// Every unit of the merge, by its tree and by the owner's rows, with the
     /// platforms of its manifest on main.
     async fn units(&self, rows: &Value) -> Result<Vec<(String, Vec<String>)>> {
-        let there = self.tree(&self.staged.merge).await?;
-        let before = self.tree(&self.staged.main).await?;
+        let there = self
+            .ws
+            .unit_manifests(&self.staged.merge, "units/ in the merge", &MANIFESTS)
+            .await?;
+        let before = self
+            .ws
+            .unit_manifests(&self.staged.main, "units/ in main", &MANIFESTS)
+            .await?;
         if before != there {
             let names: BTreeSet<_> = before.keys().chain(there.keys()).collect();
             let moved = names
@@ -450,7 +454,6 @@ impl Source<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standing::Unmet;
 
     fn ends_ask(e: &anyhow::Error) -> bool {
         e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end)

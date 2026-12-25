@@ -28,6 +28,9 @@ pub(super) const NO_APPS: &[&str] = &["--disable", "apps", "--disable", "plugins
 /// `config.toml` either. That file also holds the trust without which a project's servers
 /// do not start. `app-server` does not take this flag.
 const NO_USER_CONFIG: &str = "--ignore-user-config";
+/// The role gives `AGENTS.md` as the project's layer, so the CLI does not load the
+/// working directory's again (hgl-ai#5112).
+const NO_PROJECT_DOC: &str = "project_doc_max_bytes=0";
 
 /// The command line; the caller adds the login's directory.
 pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
@@ -44,6 +47,7 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     s(&mut a, &[NO_USER_CONFIG]);
     s(&mut a, &["-m", t.model]);
     s(&mut a, &["-c", super::FILE_STORE]);
+    s(&mut a, &["-c", NO_PROJECT_DOC]);
     if let Some(e) = t.effort {
         s(&mut a, &["-c", &format!("model_reasoning_effort={e}")]);
     }
@@ -149,6 +153,8 @@ mod tests {
             "-c",
             r#"cli_auth_credentials_store="file""#,
             "-c",
+            "project_doc_max_bytes=0",
+            "-c",
             "model_reasoning_effort=high",
             "-c",
             "model_reasoning_summary=concise",
@@ -178,6 +184,8 @@ mod tests {
             "gpt-6.1-sol",
             "-c",
             r#"cli_auth_credentials_store="file""#,
+            "-c",
+            "project_doc_max_bytes=0",
             "-c",
             "model_reasoning_summary=concise",
             "--dangerously-bypass-approvals-and-sandbox",

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 const SEATS: &str = "doc.bridge.seat.";
 
-/// What is read of a worker's `doc.bridge.seat.v2`. What the contract requires has
+/// What is read of a worker's `doc.bridge.seat.v3`. What the contract requires has
 /// no default: a record without it is not readable.
 #[derive(Deserialize)]
 struct Record {
@@ -35,27 +35,48 @@ struct Binding {
     again: bool,
 }
 
+/// The task's life now, as one worker's record has it.
+pub(super) struct Life {
+    /// Its place in EVT, 0 for the first. A Ready from before it is of an ended life.
+    pub place: u64,
+    /// The number of the binding that began it, where that names no place, else 0. It
+    /// counts in this worker's record only.
+    pub begun: u64,
+}
+
 impl Record {
     fn is_of(&self, worker: &Seat, work: &Work) -> bool {
         self.seat == *worker && self.repo == work.repo && self.issue == work.issue
     }
 
-    /// The task's life now, 0 for the first, and the number of its first binding.
-    /// The bindings of the lives before stay in the record.
-    fn life(&self) -> (u64, u64) {
-        let life = self.bindings.iter().filter_map(|b| b.life).max();
-        let named = self.bindings.iter().filter(|b| b.life == life);
-        let named = life.and_then(|_| named.map(|b| b.number).min());
-        let again = self.bindings.iter().filter(|b| b.again);
-        let again = again.map(|b| b.number).max();
-        (life.unwrap_or(0), named.max(again).unwrap_or(0))
+    /// The task's life now, and the number of its first binding. The bindings of the
+    /// lives before stay in the record.
+    fn life(&self) -> (Life, u64) {
+        let place = self.bindings.iter().filter_map(|b| b.life).max();
+        let named = self.bindings.iter().filter(|b| b.life == place);
+        let named = place.and_then(|_| named.map(|b| b.number).min());
+        let again = || self.bindings.iter().filter(|b| b.again);
+        let begun = again().filter(|b| b.life.is_none());
+        let begun = begun.map(|b| b.number).max();
+        let begun = begun.filter(|&number| Some(number) > named);
+        let first = named.max(again().map(|b| b.number).max());
+        let life = Life {
+            place: place.unwrap_or(0),
+            begun: begun.unwrap_or(0),
+        };
+        (life, first.unwrap_or(0))
     }
 }
 
 /// The task's life now, if the worker of it sent the Ready. An earlier binding of
 /// that life counts too: a Ready can wait while its task moves to another host.
-/// Whether it is current is for the check of the live head.
-pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Result<u64> {
+/// Whether it is current is for the check of the live head. `place`: the Ready's in EVT.
+pub(super) async fn check(
+    hub: &dyn Hub,
+    work: &Work,
+    place: Option<u64>,
+    attempt: Attempt,
+) -> Result<Life> {
     let worker = Seat::Worker {
         role: work.worker.clone(),
         repo: work.repo.clone(),
@@ -87,7 +108,7 @@ pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Resul
     }
     let (life, first) = record.life();
     // Also from a host that has the task again.
-    if work.place.is_some_and(|place| place < life) {
+    if place.is_some_and(|place| place < life.place) {
         return Err(refuse(
             Cause::Unbound,
             format!(

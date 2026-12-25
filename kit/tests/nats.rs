@@ -24,7 +24,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout, Target, UnitRights};
-use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
+use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State, WayOutcome};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -199,6 +199,27 @@ async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
 }
 
+/// The suite's fetches by the reads of each unit, on a layout with units (hgl-ai#5184).
+#[tokio::test]
+async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
+    let (hub_tomls, unit_tomls) = hub_suite::units_that_fetch();
+    let texts: Vec<String> = hub_tomls.into_iter().map(|(_, text)| text).collect();
+    let layout = layout(&texts).with_units(&unit_tomls).unwrap();
+    let ids = ["teller", "sender", "asker", "reader"];
+    let hub = LaidOut::start(&layout, &ids).await;
+    let clock = ScriptedClock::at_epoch();
+    let connect = async |id: &str| {
+        let clock: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, clock).await.unwrap());
+        hub
+    };
+    let events = hub.admin().get_stream("EVT").await.unwrap();
+    let remove = async |place: &Place| {
+        events.delete_message(place.seq).await.unwrap();
+    };
+    hub_suite::fetches_by_the_reads_of_its_unit(connect, remove).await;
+}
+
 /// A bounded read leaves no consumer behind and moves none, with the rights that the
 /// layout already gives every unit.
 #[tokio::test]
@@ -348,25 +369,21 @@ async fn a_later_fetch_reads_only_what_is_new() {
     assert_eq!(place(&hub, "a").await, Some(copy));
 }
 
-/// What a [`lossy`] line does at the delivery that it loses.
-#[derive(Clone, Copy, Debug)]
-enum Loss {
-    Skip,
-    Cut,
-}
-
 /// A line to the hub at `url` that loses the first delivery with the header line `mark`, and
-/// whether it has: the delivery alone, or the connection with it.
-async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
+/// whether it has. `goes`: the message of that stream and sequence is deleted once the hub
+/// has made a reader and counted what it is to give, before the reader is asked for any.
+async fn lossy(url: &str, mark: &str, goes: Option<(Stream, u64)>) -> (String, Arc<AtomicBool>) {
     let to = url.strip_prefix("nats://").unwrap().to_owned();
     let mark = format!("{mark}\r\n").into_bytes();
     let lost = Arc::new(AtomicBool::new(false));
     let seen = lost.clone();
+    let goes = Arc::new(tokio::sync::Mutex::new(goes));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let (to, mark, seen) = (to.clone(), mark.clone(), seen.clone());
+            let goes = goes.clone();
             tokio::spawn(async move {
                 let (mut from_client, mut to_client) = client.into_split();
                 let hub = TcpStream::connect(to).await.unwrap();
@@ -386,12 +403,14 @@ async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
                             frame.resize(end, 0);
                             from_hub.read_exact(&mut frame[start..]).await?;
                         }
-                        let marked = frame.windows(mark.len()).any(|w| w == mark);
-                        if marked && !seen.swap(true, Ordering::SeqCst) {
-                            match loss {
-                                Loss::Skip => continue,
-                                Loss::Cut => return Ok(()),
-                            }
+                        let has = |text: &[u8]| frame.windows(text.len()).any(|w| w == text);
+                        if has(b"consumer_create_response")
+                            && let Some((stream, seq)) = goes.lock().await.take()
+                        {
+                            assert!(stream.delete_message(seq).await.unwrap());
+                        }
+                        if has(&mark) && !seen.swap(true, Ordering::SeqCst) {
+                            continue;
                         }
                         to_client.write_all(&frame).await?;
                     }
@@ -412,36 +431,61 @@ async fn lossy(url: &str, mark: &str, loss: Loss) -> (String, Arc<AtomicBool>) {
 /// there. The next one reads on from the lost message (hgl-ai#4308).
 #[tokio::test]
 async fn a_fetch_after_a_broken_read_goes_on_from_the_lost_message() {
-    for loss in [Loss::Skip, Loss::Cut] {
-        let f = Nats::start().await;
-        let direct = f.connect("fetch").await;
-        let mut seqs = Vec::new();
-        for id in ["a", "b", "c"] {
-            let event = Draft::new("evt.fetch.x", json!({})).id(id);
-            seqs.push(direct.publish(event).await.unwrap().place.seq);
-        }
-        let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: b", loss).await;
-        let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
-        let key = f.hub.credential("fetch");
-        let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
-        let broken = hub.fetch("c").await;
-        assert!(lost.load(Ordering::SeqCst), "{loss:?}");
-        assert!(
-            matches!(broken, Err(HubError::Unreachable { .. })),
-            "{loss:?}: {broken:?}"
-        );
-        for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
-            let found = hub.fetch(id).await.unwrap();
-            assert_eq!(found.map(|m| m.place.seq), Some(seq), "{loss:?}: {id}");
-        }
-        let stream = f.hub.admin().get_stream("EVT").await.unwrap();
-        let start_sequence = seqs[1];
-        assert_eq!(
-            starts(&stream).await.last(),
-            Some(&DeliverPolicy::ByStartSequence { start_sequence }),
-            "{loss:?}"
-        );
+    let f = Nats::start().await;
+    let direct = f.connect("fetch").await;
+    let mut seqs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        seqs.push(direct.publish(event).await.unwrap().place.seq);
     }
+    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: b", None).await;
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let key = f.hub.credential("fetch");
+    let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+    let broken = hub.fetch("c").await;
+    assert!(lost.load(Ordering::SeqCst));
+    assert!(
+        matches!(broken, Err(HubError::Unreachable { .. })),
+        "{broken:?}"
+    );
+    for (id, seq) in ["b", "c", "a"].into_iter().zip([seqs[1], seqs[2], seqs[0]]) {
+        let found = hub.fetch(id).await.unwrap();
+        assert_eq!(found.map(|m| m.place.seq), Some(seq), "{id}");
+    }
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+    let start_sequence = seqs[1];
+    assert_eq!(
+        starts(&stream).await.last(),
+        Some(&DeliverPolicy::ByStartSequence { start_sequence })
+    );
+}
+
+/// A read that ends early since a message was deleted meanwhile, and that lost its last one,
+/// does not say that the last one is not there (hgl-ai#4424): nothing after it tells of it.
+#[tokio::test]
+async fn a_fetch_whose_read_ends_early_reads_on() {
+    let f = Nats::start().await;
+    let direct = f.connect("fetch").await;
+    let mut seqs = Vec::new();
+    for id in ["a", "b", "c"] {
+        let event = Draft::new("evt.fetch.x", json!({})).id(id);
+        seqs.push(direct.publish(event).await.unwrap().place.seq);
+    }
+    let stream = f.hub.admin().get_stream("EVT").await.unwrap();
+    let goes = Some((stream.clone(), seqs[0]));
+    let (url, lost) = lossy(f.hub.url(), "Nats-Msg-Id: c", goes).await;
+    let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
+    let key = f.hub.credential("fetch");
+    let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
+    let found = hub.fetch("c").await.unwrap();
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(found.map(|m| m.place.seq), Some(seqs[2]));
+    assert_eq!(hub.fetch("a").await.unwrap(), None);
+    // One reader more, from the message that was lost.
+    let start_sequence = seqs[2];
+    let last = DeliverPolicy::ByStartSequence { start_sequence };
+    let all = starts(&stream).await;
+    assert_eq!((all.len(), all.last()), (2, Some(&last)));
 }
 
 /// A held set whose read lost the last delivery, a deletion's marker, does not end there.
@@ -455,7 +499,7 @@ async fn a_held_set_misses_no_lost_deletion() {
         .await
         .unwrap();
     let mark = "KV-Operation: PURGE";
-    let (url, lost) = lossy(f.hub.url(), mark, Loss::Skip).await;
+    let (url, lost) = lossy(f.hub.url(), mark, None).await;
     let clock: Arc<dyn Clock> = Arc::new(f.clock.clone());
     let key = f.hub.credential("shelf");
     let hub = NatsHub::connect_with(&url, key, clock).await.unwrap();
@@ -1339,7 +1383,7 @@ async fn the_sample_unit_runs_under_its_own_identity() {
     )
     .await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub
@@ -1409,6 +1453,102 @@ async fn set_full(f: &Nats, stream: &str, full: bool) {
         DiscardPolicy::Old
     };
     f.hub.admin().update_stream(config).await.unwrap();
+}
+
+/// A unit whose way `loosen` gives its values, and gives none when it is run again.
+struct Rewrites([serde_json::Value; 2], AtomicBool);
+
+#[async_trait]
+impl hgl_ai_kit::Unit for Rewrites {
+    async fn way(&self, _: &hgl_ai_kit::Ctx, _: &Message, _: &hgl_ai_kit::Override) -> WayOutcome {
+        if self.1.swap(true, Ordering::SeqCst) {
+            return WayOutcome::Refused("it ran twice".into());
+        }
+        let [before, after] = self.0.clone().map(Some);
+        WayOutcome::Done(hgl_ai_kit::Changed {
+            before,
+            after,
+            ..Default::default()
+        })
+    }
+}
+
+/// The record of an override on a real hub (hgl-ai#2719): small values are inline, those
+/// that an event has no room for are in parts and read back whole, and a request over a
+/// bound is refused with a record. Asked again, each is answered as before.
+#[tokio::test]
+async fn an_override_of_any_size_is_recorded_and_answered_again() {
+    use hgl_ai_kit::way::Side;
+    let f = Nats::start().await;
+    let hub = f.connect("aside").await;
+    let asker = f.connect("asker").await;
+    let key = f.hub.credential("asker").public_key();
+    let text = |n: usize| json!({ "text": "\u{e9}\"".repeat(n) });
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let mut wide = body.clone();
+    wide["item"]["more"] = json!("x".repeat(1_000_000));
+    let over = Reply::refused("its item is over 16384 bytes");
+    let events = f.hub.admin().get_stream("EVT").await.unwrap();
+    for (id, values, body, first, in_parts) in [
+        (
+            "small",
+            [json!(1), json!(null)],
+            &body,
+            Reply::done(),
+            false,
+        ),
+        (
+            "large",
+            [text(600_000), text(400_000)],
+            &body,
+            Reply::done(),
+            true,
+        ),
+        ("over", [json!(1), json!(2)], &wide, over, false),
+    ] {
+        let unit = Rewrites(values.clone(), AtomicBool::new(false));
+        let mut service = hgl_ai_kit::Service::new("aside", "v1", hub.clone())
+            .boot(f.clock.now(), None)
+            .ways(&["loosen"])
+            .start(unit)
+            .await
+            .unwrap();
+        let until = f.clock.now() + chrono::Duration::seconds(30);
+        for (settled, want) in [(1, first.clone()), (2, first.clone().repeated())] {
+            if settled == 2 {
+                // The hub takes no repeat of the ask itself so soon after it.
+                let kind = "req.aside.override";
+                let time = hgl_ai_kit::clock::utc_stamp(f.clock.now());
+                let env = json!({ "id": id, "kind": kind, "v": 1, "time": time,
+                    "sender": "asker", "until": hgl_ai_kit::clock::utc_stamp(until),
+                    "reply": reply_subject("aside", &key, kind, id) });
+                let again = json!({ "env": env, "body": body });
+                f.inject(kind, serde_json::to_vec(&again).unwrap()).await;
+                service.wait(|s| s.settled.len() == settled).await;
+            }
+            let ask = Draft::new("req.aside.override", body.clone()).id(id);
+            let Answer::Reply(reply) = asker.request(ask, until).await.unwrap() else {
+                panic!("no reply")
+            };
+            assert_eq!(Reply::of(&reply.body).unwrap().1, want, "{id}");
+            service.wait(|s| s.settled.len() == settled).await;
+        }
+        service.stop().await.unwrap();
+        let name = format!("doc.aside.override.{id}");
+        let kept = hub.doc_get(&name).await.unwrap().unwrap().value;
+        let event = events.get_last_raw_message_by_subject("evt.aside.override");
+        let event = event.await.unwrap();
+        let event = Message::decode(&event.payload, Place::new("EVT", event.sequence)).unwrap();
+        assert!(event.body == kept, "{id}");
+        assert_eq!(kept.get("before_parts").is_some(), in_parts, "{id}");
+        let refused = first.state == State::Refused;
+        assert_eq!(kept.get("cut").is_some(), refused, "{id}");
+        let record: hgl_ai_kit::Record = serde_json::from_value(kept).unwrap();
+        for (side, value) in [Side::Before, Side::After].into_iter().zip(values) {
+            let read = record.value(&*hub, "aside", side).await.unwrap();
+            assert!(read == (!refused).then_some(value), "{id} {side:?}");
+        }
+    }
 }
 
 /// A reply that the hub cannot store now keeps its request: the service ends, and the
@@ -1550,7 +1690,7 @@ impl hgl_ai_kit::Unit for Checked {
 async fn health_names_which_of_two_live_processes_answered() {
     let hub = LaidOut::start(&layout(&[unit("sample", "")]), &["sample", "operator"]).await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub
@@ -1942,7 +2082,7 @@ async fn a_consumer_of_alive_reads_every_units_sign_and_nothing_else() {
     let layout = layout(&units).with_units(&files).unwrap();
     let hub = LaidOut::start(&layout, &["one", "two.host-b", "page"]).await;
     let clock = ScriptedClock::at_epoch();
-    let as_ = async |id: &str| -> Arc<dyn Hub> {
+    let as_ = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
         hub

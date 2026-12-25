@@ -614,9 +614,11 @@ precedes the note. Replay checks both IDs.
 A missing route records one `escalate` decision for the controller with
 the rule, stage and constraint, unless a place or an allowance is all that is
 short (see `for` above). Changes to the explanation keep the same
-step under that head and policy. Live delivery stays pending until #2947
-and its readers land. A played recipient checks the note and lost reply.
-An assignment would change task admission.
+step under that head and policy. Where the rules name one controller seat, the
+live service sends one `note.escalate.v1` under the decision's ID; otherwise it
+stays a decision only. Pending orders from before #3677 send their note once at
+the task's next visit if they still stand. An assignment would change task
+admission.
 
 Receipts must match the sent request and its historical binding. Compare
 the fixed envelope without the event ID and the complete body for
@@ -660,6 +662,14 @@ always taken up, and `cleared` removes the record.
 
 A change to `contracts/`, in a repository with units, needs the designer's read
 before its last review, so before the only review of a one-stage path (#2693).
+So does a change with a path that starts with an entry of `read_paths`, in any
+repository (#5144). That is a list of the repository's row in the landing
+settings, `github.gate.<repo>`, compared as `signoff_paths` is and over the same
+paths. It adds to `contracts/`. Absent or empty, it asks for nothing. An empty
+entry makes the file invalid. All below holds for both, also the rule's name. The
+texts say "the change" where no contract is touched. Restart the coordinator after
+a change of the setting.
+
 It adapts `plan_item`, `review_note` and `decision_event` of
 `crates/gh/src/routing.rs` and `routing/events.rs` at `9fb8f993`. The control
 step is new. It is no reviewer kind and no receipt: it binds nobody and takes no
@@ -697,12 +707,9 @@ asked for again, once: an answer to the early one that comes later asks for no
 third. Its receipt can still take an earlier stage. The same holds for a first
 review from before the read that a change of the policy makes the last.
 
-**Not ready for a rollout.** The tests play the designer. Today's roles cannot
-complete the read: `units/roles/src/job.rs` takes a topic turn of the architect
-alone, and `units/roles/src/note_send.rs` puts no `step` on a done, and no `pr`
-outside a review. A live contract change would end in a `contract-read`
-`escalate`, and a new head would only repeat it. Roles must first run the
-designer's topic turn and send that `about`.
+The tests play the designer. The roles' part of the read is in `units/roles/README.md`
+("Contract read"). The owner writes `read_paths` only when the coordinator, the
+lander (#5145) and roles all serve it (`file.lander.landing.v1`).
 
 ### The area of a change
 
@@ -849,17 +856,21 @@ the task's newest Ready and the task is not over:
 
 - `to` is `worker` and the implementor is bound: one `note.sendback` with the
   line and the paths, then its decision.
-- Otherwise: one `escalate` for the controller with the line. Its note waits,
-  as every escalation's does, for a live service that sends `note.escalate`.
+- Otherwise: one `escalate` for the controller with the line, and its
+  `note.escalate` where the rules name one controller seat.
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
-out. Until it is out, a newer Ready or the task's end takes it back. A note
-that is out still gets its decision. If EVT no longer holds the Ready, the
-refusal counts if its head is that of the newest Ready in the row. If the
-worker already has a note of the same cause at the same head, the next such
-refusal goes to the controller, whatever other causes came in between. A refusal
-does not stop the review of a pull request that is open at the same head.
+out. Until it is out, a newer Ready or the task's end takes it back. A pending
+controller escalation whose decision is already out (as before #3677) is also
+dropped with no note if a later turn of the implementor has started or the
+rules no longer name that single controller seat; a worker send-back is not
+dropped by a turn start. A note that is out still gets its decision. If EVT no
+longer holds the Ready, the refusal counts if its head is that of the newest
+Ready in the row. If the worker already has a note of the same cause at the
+same head, the next such refusal goes to the controller, whatever other causes
+came in between. A refusal does not stop the review of a pull request that is
+open at the same head.
 
 ### A worker that stands still
 
@@ -898,9 +909,10 @@ where a turn names the task that the owner's thread is about. A task whose
 turns name it as a writer gets no review and no landing.
 
 IDs come from the event's place. What to say is saved in the task's row with
-the event, and the task's end takes back what is not out. The note is kept
-back, as every escalation's is, until a live service sends `note.escalate`. It
-then goes out, unless the worker's next turn has started.
+the event, and the task's end takes back what is not out. Where the rules name
+one controller seat, each sends one `note.escalate`. One whose note was held
+back before #3677 goes out at the task's next visit unless the task has ended
+or the worker's next turn has started.
 
 ### One more turn at the controller's word
 
@@ -927,11 +939,14 @@ It is refused, with the reason, if
 - the landing settings follow the repository. The controller is still told of a
   worker there, and the text names no command.
 
-An implementor's head is where its last turn ended, a reviewer's the one that it
-is asked to review. One that cannot be read counts as the same. If a turn was
-given at such a head, the next event that states where it started fills it in.
-An implementor that had such a turn and says that it is blocked can still move
-its head in that turn, so the escalation is judged and told at the turn's end.
+An implementor's head is the last head stated by its turns (a turn that ends
+with no `end_head` keeps the known head, and a `round-end-done` of an earlier
+turn than the last that could write does not count), a reviewer's the one that
+it is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states a head (`start_head`, or
+`end_head` where `start_head` is absent) fills it in. An implementor that had
+such a turn and says that it is blocked can still move its head in that turn, so
+the escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes
@@ -965,6 +980,14 @@ spent allowance (`quota`) goes its own way and counts as no failure.
 
 A turn that the provider refused (`ending.kind` `refused`, `evt.bridge.turn.v3`)
 is a failed turn like any other. The escalation gives the provider's message.
+
+A review turn that fails twice for the same stated reason (`error`,
+`ending.why`, `ending.reason`, or `ending.limit`) since its reviewer's last
+clean turn stops at the second failure and gives the `turn-failed` escalation
+instead of asking again (#5302). The escalation names the `review` override
+step if the review is still owed. A bare crash or bridge restart with no stated
+reason is not matched as a repeated reason, and a clean turn that took in a
+note resets the per-reason counts.
 
 A turn that ended `prep-failed` did not run: the role could not prepare it, for
 example its checkout (#4419). It is treated as a failed turn, but the second one
@@ -1381,8 +1404,8 @@ settled first: written or void. Its note then never goes out.
 | refused, with no value | the request cannot be read, or its outcome is not known: it can come again under its ID |
 
 The row keeps the first answer to each ID, through every life of U. A bind with
-no answer is not yet for its request. It is tried again by itself, and the next
-request then gets the review.
+no answer is not yet for its request: its open bind is settled without sending a
+note, and the next request asks anew.
 
 ## Ways out
 

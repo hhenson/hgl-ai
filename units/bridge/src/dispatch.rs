@@ -511,7 +511,7 @@ impl SeatRt {
         if let Some(d) = &old
             && value.get("serving").is_some()
             && value["serving"] != opts.host
-            && now - d.created < activity::GAP
+            && now - d.created < opts.tuning.seat_lease()
         {
             return Ok(None);
         }
@@ -1053,7 +1053,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = Options {
+        let mut opts = Options {
             host: "third".into(),
             roles: "roles".into(),
             data_dir: dir.path().into(),
@@ -1131,6 +1131,11 @@ mod tests {
             .unwrap();
 
         cfg.binding["host"] = json!("third");
+        let taken = SeatRt::take_seat(&opts, &bus, cfg.clone()).await;
+        assert!(taken.unwrap().is_none());
+        // The host's own figure says how long it waits for the lease of another.
+        opts.tuning.seat_lease_s = 180;
+        p.clock.advance(chrono::Duration::seconds(179));
         assert!(SeatRt::take_seat(&opts, &bus, cfg).await.unwrap().is_none());
         let live = bus.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.revision, refreshed);

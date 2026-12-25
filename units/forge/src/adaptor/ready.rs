@@ -6,7 +6,8 @@ use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use axum::http::StatusCode;
 use hgl_ai_kit::{
     About, Doc, Handled, Hub, Message, Revision, Time,
-    hub::{EVENTS, Seat, is_host, is_id, is_repo, new_id},
+    hub::{EVENTS, Seat, is_host, is_repo, new_id},
+    redact::redact,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -28,6 +29,7 @@ pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
 pub use rows::Row;
 pub(super) use rows::{Rows, valid};
+use worker::Life;
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
@@ -36,7 +38,7 @@ pub(super) const SUBJECT: &str = "evt.roles.ready";
 pub(super) struct Turns(std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
 impl Turns {
-    async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = {
             let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
             turns.retain(|_, turn| turn.strong_count() > 0);
@@ -113,12 +115,34 @@ struct Intent {
     /// When the create was sent last. None also in a claim from before this was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Time>,
+    /// The rejection of a create that was sent again, until the forge shows whether
+    /// the one before it made the pull request. Nothing is sent until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected: Option<Rejected>,
     /// The task's life that it is of, as the bridge's record has it; 0 for the first.
     #[serde(default, skip_serializing_if = "is_first")]
     life: u64,
-    /// The pull requests of the lives before, oldest first. Each is closed.
+    /// By the worker's role, [`Life::begun`] of the life that it is of.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    begun: BTreeMap<String, u64>,
+    /// The verified pull requests of the lives before, oldest first. Each was closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    past: Vec<u64>,
+    past: Vec<Past>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Rejected {
+    /// The Ready's id.
+    ready: String,
+    refusal: Refusal,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Past {
+    pr: u64,
+    /// As the claim's: it can have closed before anything else on the hub had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_opening: Option<String>,
 }
 
 fn is_first(life: &u64) -> bool {
@@ -129,23 +153,24 @@ impl Intent {
     async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
         self.unsent = true;
         self.sent = None;
-        self.settle(hub, key, claim).await
+        self.settle(hub, key, claim).await?;
+        Ok(())
     }
 
     // A later delivery cannot reconstruct the proof of non-creation.
     // Retry an interrupted reset only at the original claim revision.
-    async fn settle(&self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
+    async fn settle(&self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<Revision> {
         let reset = json!(self);
         loop {
             match hub.doc_update(key, reset.clone(), claim).await {
-                Ok(_) => return Ok(()),
+                Ok(revision) => return Ok(revision),
                 Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
                 Err(hgl_ai_kit::HubError::Conflict { .. }) => {
                     // A lost acknowledgement can hide a committed reset.
                     // Verify the entire binding without taking a newer revision.
                     let current = lookup(hub, key).await?.ok_or_else(hub_away)?;
                     if current.revision > claim && current.value == reset {
-                        return Ok(());
+                        return Ok(current.revision);
                     }
                     return Err(hub_away());
                 }
@@ -160,7 +185,31 @@ impl Intent {
 
     /// The verified pull requests of the task, in all its lives.
     fn prs(&self) -> impl Iterator<Item = u64> + '_ {
-        self.past.iter().copied().chain(self.pr)
+        self.past.iter().map(|past| past.pr).chain(self.pr)
+    }
+
+    /// Whether it is of a life before the one that this worker's record has.
+    fn is_before(&self, life: &Life, worker: &str) -> bool {
+        let begun = self.begun.get(worker).copied().unwrap_or(0);
+        self.life < life.place || (self.life == life.place && begun < life.begun)
+    }
+
+    fn adopt(&mut self, life: &Life, worker: &str) {
+        if self.life < life.place {
+            self.begun.clear();
+        }
+        self.life = life.place;
+        if life.begun > 0 {
+            self.begun.insert(worker.to_owned(), life.begun);
+        }
+    }
+
+    /// The saved rejection stands: its Ready is refused.
+    fn refuse_rejected(&mut self) -> Option<Rejected> {
+        let Rejected { ready, refusal } = self.rejected.take()?;
+        self.refused.insert(ready.clone());
+        self.reasons.insert(ready.clone(), refusal.clone());
+        Some(Rejected { ready, refusal })
     }
 
     /// Of the create that is sent now. The landing closes the task's issue if the pull
@@ -229,9 +278,8 @@ struct Ready<'a> {
     quoted: usize,
     /// Of `[forge.write]`.
     settle_s: u32,
-    /// The newest pull request of the task's ended lives, or 0. Up to there none is
-    /// looked at.
-    past: u64,
+    /// The pull requests of the task's ended lives. A closed one of them is not looked at.
+    past: Vec<u64>,
 }
 
 struct Tracking<'a> {
@@ -352,6 +400,8 @@ fn reject(why: &str) -> Stop {
 /// of it ([`Figures`]), and no control character. A checked branch or repository
 /// needs neither.
 fn shown(text: &str, quoted: usize) -> String {
+    // Masked first: a secret that is cut in two would not be known as one.
+    let text = redact(text);
     let mut line = text.chars().take(quoted).collect::<String>();
     if line.len() < text.len() {
         line.push('…');
@@ -365,37 +415,13 @@ const IMPL: &str = "impl";
 
 /// Its host, and the role of the worker seat that it must come from.
 fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
-    let host = msg.env.sender.strip_prefix("bridge.");
-    let Some(host) = host.filter(|host| is_host(host)) else {
-        return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
-    };
+    let headline = msg.body["headline"].as_str();
     if msg.env.kind != SUBJECT
         || msg.env.v != 1
-        || !msg.body["text"].as_str().is_some_and(|s| !s.is_empty())
-        || msg
-            .body
-            .get("override")
-            .is_some_and(|v| !v.as_str().is_some_and(is_id))
+        || !crate::schema::accepts("evt.roles.ready.v1", &msg.body)
+        || headline.is_some_and(|s| s.contains(char::is_control))
     {
         return Err(reject("the message is no valid evt.roles.ready.v1"));
-    }
-    let role = msg.env.role.as_deref();
-    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
-        return Err(refuse(
-            Cause::Unbound,
-            "the Ready is not from an implementor or a pin updater",
-        ));
-    };
-    if let Some(branch) = msg.body.get("branch")
-        && !branch.as_str().is_some_and(branch_ok)
-    {
-        return Err(refuse(
-            Cause::Branch,
-            format!(
-                "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
-                shown(&branch.to_string(), quoted)
-            ),
-        ));
     }
     // Compatibility with v1 examples. Authorship never grants ownership.
     if let Some(row) = msg.body.get("ready_authors") {
@@ -403,19 +429,31 @@ fn check(msg: &Message, quoted: usize) -> Result<(&str, &'static str)> {
         let about = msg.env.about.as_ref().ok_or_else(wrong)?;
         if row["task"]["repo"].as_str() != about.repo.as_deref()
             || row["task"]["issue"].as_u64() != about.issue
-            || !row["families"].as_array().is_some_and(|a| {
-                a.iter().all(|v| {
-                    v.as_str().is_some_and(|s| {
-                        s.len() <= 23
-                            && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                            && s.bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    })
-                })
-            })
         {
             return Err(wrong());
         }
+    }
+    let host = msg.env.sender.strip_prefix("bridge.");
+    let Some(host) = host.filter(|host| is_host(host)) else {
+        return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
+    };
+    let role = msg.env.role.as_deref();
+    let Some((_, worker)) = SENDERS.into_iter().find(|(from, _)| role == Some(*from)) else {
+        return Err(refuse(
+            Cause::Unbound,
+            "the Ready is not from an implementor or a pin updater",
+        ));
+    };
+    if let Some(branch) = msg.body["branch"].as_str()
+        && !branch_ok(branch)
+    {
+        return Err(refuse(
+            Cause::Branch,
+            format!(
+                "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
+                shown(branch, quoted)
+            ),
+        ));
     }
     Ok((host, worker))
 }
@@ -843,23 +881,35 @@ async fn publish(
         base: &ingress.main_branch,
         quoted: ingress.refusals.quoted(),
         settle_s: ingress.writes.settle_s(),
-        past: 0,
+        past: Vec::new(),
     };
     let full = repo.full(name);
     let saved = match read_doc(hub, &key, attempt).await? {
         Some(doc) => {
-            let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+            let mut intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+            let rejected = intent.rejected.as_mut().map(|r| &mut r.refusal);
+            for refusal in intent.reasons.values_mut().chain(rejected) {
+                refusal.mask();
+            }
             // The reply to its creation can have been lost.
-            ingress.claims.add(&key, &intent);
+            ingress.claims.keep(&key, &intent);
             Some((intent, doc.revision))
         }
-        None => None,
+        None => {
+            ingress.claims.remove(&key);
+            None
+        }
     };
-    let life = worker::check(hub, work, attempt).await?;
-    // A new claim takes its branch when it is saved.
-    let mut fresh = saved.is_none();
+    // The original of a queued Ready has the place that an older slot lacks.
+    let original = || held.as_deref().and_then(queue::Held::event);
+    let place = work.place.or_else(original);
+    let life = worker::check(hub, work, place, attempt).await?;
+    // It is of a new life. Only its create saves it.
+    let mut fresh = false;
+    // It goes on in a later life, which is saved once the Ready has passed.
+    let mut adopted = false;
     let saved = match saved {
-        Some((intent, _)) if intent.life > life => {
+        Some((intent, _)) if intent.life > life.place => {
             return Err(refuse(
                 Cause::Unbound,
                 format!(
@@ -868,19 +918,22 @@ async fn publish(
                 ),
             ));
         }
-        Some((intent, revision)) if intent.life < life && intent.repository == full => {
-            let claim = ready.reopened(hub, &key, intent, revision, life).await?;
+        Some((intent, revision))
+            if intent.is_before(&life, &work.worker) && intent.repository == full =>
+        {
+            let claim = ready.reopened(hub, &key, intent, revision, &life).await?;
             fresh = claim.2;
+            adopted = !fresh;
             Some((claim.0, claim.1))
         }
         saved => saved,
     };
     let (mut intent, mut revision) = match saved {
         Some((intent, revision)) if fresh => {
-            ingress.claims.is_free(&key, &intent)?;
+            ingress.claims.is_free(hub, &key, &intent).await?;
             (intent, Some(revision))
         }
-        Some((intent, revision)) => {
+        Some((mut intent, revision)) => {
             if intent.refused.contains(&work.id) {
                 let unknown = || {
                     let why = "Ready was previously refused by the forge: send a new Ready";
@@ -890,30 +943,35 @@ async fn publish(
                 return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {
-                let closed = match intent.pr.or(intent.created) {
-                    Some(pr) => record::closed(hub, name, pr)
-                        .await
-                        .map_err(|_| hub_away())?
-                        .then_some(pr),
-                    None if intent.is_lost() => ready.lost_closed(&intent).await?,
-                    None => None,
-                };
-                if let Some(pr) = closed {
+                if intent.unsent && intent.pr.is_none() && intent.created.is_none() {
+                    intent.branch = work.branch.clone();
+                    intent.tips.clear();
+                } else {
+                    let closed = match intent.pr.or(intent.created) {
+                        Some(pr) => record::closed(hub, name, pr)
+                            .await
+                            .map_err(|_| hub_away())?
+                            .then_some(pr),
+                        None if intent.is_lost() => ready.lost_closed(&intent).await?,
+                        None => None,
+                    };
+                    if let Some(pr) = closed {
+                        return Err(refuse(
+                            Cause::Branch,
+                            format!(
+                                "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
+                                intent.branch
+                            ),
+                        ));
+                    }
                     return Err(refuse(
                         Cause::Branch,
                         format!(
-                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to open it again on the forge, then send a new Ready. Another branch does not help",
-                            intent.branch
+                            "the task's branch is {}, not {}: push the work there",
+                            intent.branch, work.branch
                         ),
                     ));
                 }
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "the task's branch is {}, not {}: push the work there",
-                        intent.branch, work.branch
-                    ),
-                ));
             }
             if intent.repository != full
                 || intent.issue != issue
@@ -930,15 +988,19 @@ async fn publish(
             {
                 return Err(other_pr(own, named));
             }
+            if intent.unsent {
+                ingress.claims.is_free(hub, &key, &intent).await?;
+            }
             (intent, Some(revision))
         }
         None => {
-            let intent = ready.claim(life, Vec::new());
-            ingress.claims.is_free(&key, &intent)?;
+            let mut intent = ready.claim(Vec::new());
+            intent.adopt(&life, &work.worker);
+            ingress.claims.is_free(hub, &key, &intent).await?;
             (intent, None)
         }
     };
-    ready.past = intent.past.iter().copied().max().unwrap_or(0);
+    ready.past = intent.past.iter().map(|past| past.pr).collect();
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
@@ -957,6 +1019,16 @@ async fn publish(
             );
         }
         let found = ready.branch_pr(known).await?;
+        if found.is_none()
+            && let Some(rejected) = intent.refuse_rejected()
+        {
+            let prior = revision.ok_or_else(hub_away)?;
+            let saved = hub.doc_update(&key, json!(intent), prior).await;
+            revision = Some(saved.map_err(|_| hub_away())?);
+            if rejected.ready == work.id {
+                return Err(Stop::Refused(rejected.refusal));
+            }
+        }
         if let Some(pr) = found {
             if pr == issue {
                 return Err(own_number(pr));
@@ -964,29 +1036,23 @@ async fn publish(
             if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
                 return Err(other_pr(pr, own));
             }
+            // The answer to its creation can have been lost.
+            ingress.changed(name, pr);
         } else if let Some(own) = known {
             return Err(retry(format_args!(
                 "the forge does not show pull request #{own} yet. If it was deleted there, make \
                  a new issue for the work"
             )));
         } else {
-            let now = hub.clock().now();
-            let settle_s = ready.settle_s;
-            let settle = chrono::Duration::seconds(settle_s.into());
-            if intent.sent.is_none() {
-                // A claim from before the time was saved. It counts from now.
-                intent.sent = Some(now);
-                let prior = revision.ok_or_else(hub_away)?;
-                hub.doc_update(&key, json!(intent), prior)
-                    .await
-                    .map_err(|_| hub_away())?;
-            }
-            if intent.sent.is_none_or(|sent| now - sent < settle) {
+            let mut prior = revision.ok_or_else(hub_away)?;
+            if ready.settling(hub, &key, &mut intent, &mut prior).await? {
                 return Err(retry(format_args!(
                     "the forge does not show the pull request yet. Its creation is sent again \
-                     {settle_s} seconds after the last try"
+                     {} seconds after the last try",
+                    ready.settle_s
                 )));
             }
+            revision = Some(prior);
             again = true;
         }
         found
@@ -1065,7 +1131,8 @@ async fn publish(
             r,
         ),
         prior => {
-            if again && existing.is_some() {
+            if again && let Some(pr) = existing {
+                ingress.changed(name, pr);
                 return Err(retry("the pull request has appeared on the forge just now"));
             }
             if let Some(pr) = existing {
@@ -1092,15 +1159,22 @@ async fn publish(
             if let Some(held) = held.as_deref_mut() {
                 held.writing().await?;
             }
-            if fresh {
-                ingress.claims.reserve(&key, &intent)?;
-            }
+            let reservation = if prior.is_none() || intent.unsent {
+                Some(ingress.claims.begin(hub, &key, &intent).await?)
+            } else {
+                None
+            };
             let available = match prior {
                 Some(revision) => revision,
-                None => {
-                    let created = hub.doc_create(&key, json!(intent)).await;
-                    created.map_err(|_| hub_away())?
-                }
+                None => match hub.doc_create(&key, json!(intent)).await {
+                    Ok(revision) => revision,
+                    Err(err) => {
+                        if let Some(reservation) = reservation {
+                            reservation.release(hub, &err).await;
+                        }
+                        return Err(hub_away());
+                    }
+                },
             };
             intent.unsent = false;
             let last = intent.sent.replace(hub.clock().now());
@@ -1108,10 +1182,20 @@ async fn publish(
                 // The first one can still have made a pull request, so its tips stay.
                 intent.starts.push(intent.tips.len());
             }
-            let claim = hub
-                .doc_update(&key, json!(intent), available)
-                .await
-                .map_err(|_| hub_away())?;
+            let claim = match hub.doc_update(&key, json!(intent), available).await {
+                Ok(claim) => {
+                    if let Some(reservation) = reservation {
+                        reservation.confirm();
+                    }
+                    claim
+                }
+                Err(err) => {
+                    if let Some(reservation) = reservation {
+                        reservation.release(hub, &err).await;
+                    }
+                    return Err(hub_away());
+                }
+            };
             match ready.open(&mut intent, &base, &files).await {
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => {
@@ -1128,19 +1212,28 @@ async fn publish(
                 }
                 Err(provider::OpenFailure::NotCreated(reason)) if again => {
                     intent.starts.pop();
-                    // A refusal is for good, unless the first one is there by now.
-                    if let Stop::Refused(why) = &reason
-                        && matches!(ready.branch_pr(None).await, Ok(None))
-                    {
-                        intent.refused.insert(work.id.clone());
-                        intent.reasons.insert(work.id.clone(), why.clone());
-                        // This one made nothing, so a new Ready does not wait for it.
-                        intent.sent = last;
-                        intent.settle(hub, &key, claim).await?;
-                        return Err(reason);
+                    let why = match reason {
+                        Stop::Refused(why) => why,
+                        other => {
+                            intent.settle(hub, &key, claim).await?;
+                            return Err(sent_again(other));
+                        }
+                    };
+                    // This one made nothing, so a new Ready does not wait for it.
+                    intent.sent = last;
+                    // A refusal is for good, unless the first one is there by now. It is
+                    // saved before that look, which can fail.
+                    intent.rejected = Some(Rejected {
+                        ready: work.id.clone(),
+                        refusal: why.clone(),
+                    });
+                    let saved = intent.settle(hub, &key, claim).await?;
+                    if !matches!(ready.branch_pr(None).await, Ok(None)) {
+                        return Err(sent_again(Stop::Refused(why)));
                     }
-                    intent.settle(hub, &key, claim).await?;
-                    return Err(sent_again(reason));
+                    intent.refuse_rejected();
+                    intent.settle(hub, &key, saved).await?;
+                    return Err(Stop::Refused(why));
                 }
                 Err(
                     provider::OpenFailure::NotCreated(reason)
@@ -1151,8 +1244,13 @@ async fn publish(
                         intent.reasons.insert(work.id.clone(), why.clone());
                     }
                     intent.restore(hub, &key, claim).await?;
+                    ingress.claims.keep(&key, &intent);
                     return Err(reason);
                 }
+            }
+            // Whatever becomes of this Ready, the forge has the pull request.
+            if let Some(pr) = intent.created {
+                ingress.changed(name, pr);
             }
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
@@ -1234,10 +1332,14 @@ async fn publish(
         .bind(hub, name, number, issue)
         .await
         .map_err(|_| hub_away())?;
-    if intent.pr.is_none() {
+    if intent.pr.is_none() || adopted {
+        if adopted {
+            intent.adopt(&life, &work.worker);
+        }
         intent.pr = Some(number);
         intent.tips.clear();
         intent.starts.clear();
+        intent.rejected = None;
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| hub_away())?;
