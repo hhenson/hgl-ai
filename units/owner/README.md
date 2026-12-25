@@ -60,7 +60,10 @@ message, request, health check or start. The health check `inputs` names what is
 
 `evt.release.question` becomes a thread as a seat's question does (`src/release.rs`,
 hgl-ai#4346). Its `seat` is `release`. Its `context` is made from the parts of the release,
-with what is missing first, and a `context` of the question's own comes after them.
+with what is missing first, and a `context` of the question's own comes after them. Its
+`context` is bounded by `record_kib` rather than `text_kib`, so a long release note or list
+of what is missing stays in the record for the page; anything past `record_kib` is shortened
+at its end, and `thread show` reads it whole.
 
 - **A yes is taken from the console alone, with `session`,** the name of a session that a passkey
   opened (`req.owner.answer.v2`). From Slack, relayed, or from a page that gives no session it is
@@ -539,7 +542,7 @@ shows the values in force.
 | `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
 | `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
 | `proposals_kept` | 50 | 1 to 500 | The proposals in a record, the oldest that have ended dropped first; with as many open, one more is refused |
-| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message |
+| `text_kib` | 16 | 1 to 64 | One text in a record, and the links of one message (a release question's `context` uses `record_kib` instead) |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |
