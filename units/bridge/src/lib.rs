@@ -612,6 +612,8 @@ impl Bridge {
                             seat.failed(&bus, error).await?;
                         }
                     }
+                    // A reply that waits for the history of its work can be proven now.
+                    () = self.bus.bound.kin.moved() => {}
                     // A login that was read may let a note that waits start.
                     () = self.state.logins.changed() => {}
                     Some(done) = self.chores.join_next() => {
@@ -665,6 +667,7 @@ impl Bridge {
                         }
                     }
                 }
+                self.bus.bound.kin.pass();
                 self.reconcile().await?;
                 Ok::<_, anyhow::Error>(true)
             };

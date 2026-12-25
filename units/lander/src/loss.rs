@@ -3,7 +3,7 @@
 //! that could write began after the loss, so did the head, and nothing lost
 //! can be about it. A carried head can be older, so a task that starts from one
 //! waits. What is lost stays missing in the copy (`history.rs`).
-use crate::{evidence::bridge, schema};
+use crate::{evidence, schema};
 use anyhow::Result;
 use hgl_ai_kit::{
     Hub, HubError, Message, Time,
@@ -57,7 +57,7 @@ impl Turn {
     }
 
     fn is_of(&self, m: &Message) -> bool {
-        bridge(m, "evt.bridge.turn")
+        evidence::turn(m)
             && m.body["id"] == *self.id
             && serde_json::from_value::<Seat>(m.body["seat"].clone())
                 .is_ok_and(|seat| seat == self.seat)
@@ -112,7 +112,8 @@ pub(crate) async fn turns(hub: &dyn Hub, lost: &Lost, repo: &str, issue: u64) ->
 /// bridge rewrote without all its turns (`renewed`) would hide a turn (#4396).
 fn writing(doc: &Value, key: &str) -> Option<Vec<Turn>> {
     let seat: Seat = serde_json::from_value(doc["seat"].clone()).ok()?;
-    if !schema::accepts("doc.bridge.seat.v2", doc) || seat.key().ok()? != key {
+    let known = ["doc.bridge.seat.v2", "doc.bridge.seat.v3"];
+    if !known.iter().any(|id| schema::accepts(id, doc)) || seat.key().ok()? != key {
         return None;
     }
     let mut renewed = doc["renewed"].as_array().into_iter().flatten();

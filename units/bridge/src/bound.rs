@@ -15,11 +15,15 @@ const ANY_TREE: &str = "*";
 /// One record per bound document in this process, so its writers take turns.
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
-pub(super) struct Documents(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>);
+pub(super) struct Documents {
+    open: Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>,
+    /// What the builder's and the tester's records are of, for the replies to asks.
+    pub kin: replies::Kin,
+}
 
 impl Documents {
     pub fn open(&self, name: &str) -> Document {
-        let mut open = self.0.lock().unwrap();
+        let mut open = self.open.lock().unwrap();
         if let Some(doc) = open.get(name).and_then(Weak::upgrade) {
             return doc;
         }
@@ -1048,10 +1052,13 @@ impl Bound {
         let owing = bindings::owing(&self.seen, host).last();
         let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
         let mut i = 0;
+        // An `assign` is not known to end the waits yet: the later ones wait behind it.
+        let mut unproven = false;
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
             let passes = self.known.delivers(msg);
             if self.owed.holds(msg, now)
+                || (unproven && dispatch::assigns(&self.seen, msg))
                 || self.known.stays(msg)
                 || (held && !passes)
                 || (dispatch::waits(&bus.senders, &self.seen, msg) && !self.gives_up(msg))
@@ -1130,6 +1137,10 @@ impl Bound {
                 }
                 // The watch gives the write that came between.
                 work::Begun::Not => i += 1,
+                work::Begun::Unproven => {
+                    unproven |= dispatch::assigns(&self.seen, &whole);
+                    i += 1;
+                }
             }
         }
         Ok(())
@@ -1141,8 +1152,10 @@ impl Bound {
     async fn judge(&mut self, bus: &Bus) {
         let value = &self.seen;
         let (mut ended, mut given_up) = (Vec::new(), Vec::new());
+        // Whether the work is over is the same for each of them, however many wait. The
+        // admission asks for its own.
         let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-        let assigned = notes.any(|msg| dispatch::assigns(value, msg));
+        let assign = notes.find(|msg| dispatch::assigns(value, msg));
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
                 let proven = match replies::prove(bus, value, ask, msg).await {
@@ -1157,7 +1170,11 @@ impl Bound {
                     break;
                 }
             }
-            if assigned && !ended.contains(&ask["id"]) && replies::fruitless(bus, value, ask).await
+            if ended.contains(&ask["id"]) {
+                continue;
+            }
+            if let Some(msg) = assign
+                && replies::gives_up(bus, value, ask, msg).await
             {
                 ended.push(ask["id"].clone());
                 given_up.push(ask["id"].clone());
