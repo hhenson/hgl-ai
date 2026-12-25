@@ -63,6 +63,35 @@ pub use write::Figures as WriteFigures;
 
 pub const ROLE: &str = "forge";
 
+/// `[forge.http]` of the host file. Read at the start only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpFigures {
+    /// How long one HTTP request to the forge may take.
+    pub timeout_s: u32,
+}
+
+impl Default for HttpFigures {
+    fn default() -> Self {
+        Self {
+            timeout_s: crate::http::TIMEOUT_S,
+        }
+    }
+}
+
+impl HttpFigures {
+    pub(crate) fn valid(self) -> Result<Self> {
+        if self.timeout_s == 0 {
+            return Err(invalid("a figure of [forge.http] is 0"));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn timeout(self) -> Duration {
+        Duration::from_secs(self.timeout_s.into())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -83,6 +112,10 @@ pub struct Settings {
     #[serde(default)]
     pub landing_settings: Option<String>,
     pub review_bot: String,
+    #[serde(default)]
+    pub http: HttpFigures,
+    #[serde(default, rename = "override")]
+    pub overrides: crate::way::Figures,
     #[serde(default)]
     pub risk: Figures,
     #[serde(default)]
@@ -176,6 +209,8 @@ impl Receiver {
         {
             return Err(invalid("no supported webhook subscriptions"));
         }
+        let http_figures = cfg.http.valid()?;
+        cfg.overrides.valid()?;
         let rows = ready::Rows::new(ready::valid(cfg)?, file.clone())
             .following(followed::Followed::open(cfg.landing_settings.as_deref())?);
         let refusals = ready::Refusals::new(cfg.refused.valid()?, file.clone());
@@ -185,7 +220,11 @@ impl Receiver {
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
         let decided = cfg.decided.clone().valid()?;
         let decisions = decisions::Decisions::new(decided, file.clone());
-        let writes = write::Writes::new(cfg.write.valid()?, file.clone());
+        let writes = write::Writes::new(
+            cfg.write.valid_for(http_figures.timeout_s)?,
+            http_figures.timeout_s,
+            file.clone(),
+        );
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let texts = cfg.find.clone().valid()?;
         let (addr, path) = endpoint(&cfg.url)?;
@@ -217,7 +256,7 @@ impl Receiver {
         {
             return Err(invalid("missing or invalid forge repository settings"));
         }
-        let http: Arc<dyn Transport> = Arc::new(Http::new()?);
+        let http: Arc<dyn Transport> = Arc::new(Http::with_timeout(http_figures.timeout())?);
         let others = find::Others::default();
         let transport = Arc::new(find::Counted {
             inner: http.clone(),
