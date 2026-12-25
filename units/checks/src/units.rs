@@ -1978,72 +1978,43 @@ impl<T: Ord + Clone> CandidateSet<T> {
             self.overflow = true;
         }
     }
-
-    fn merge_from(&mut self, other: &Self) {
-        self.overflow |= other.overflow;
-        for item in &other.items {
-            self.insert(item.clone());
-        }
-    }
 }
-
-type PathSet = CandidateSet<Option<(PathVal, bool)>>;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CmdState {
-    cwd: Option<Vec<String>>,
-    args: CandidateSet<(PathVal, bool)>,
-    dirty: bool,
+enum SingleVal {
+    Uninit,
+    Unknown,
+    Path(PathVal, bool),
+    OpenOptions,
+    Command {
+        decl_off: usize,
+        cwd: Option<Vec<String>>,
+        args: CandidateSet<(PathVal, bool)>,
+        dirty: bool,
+    },
 }
 
-impl CmdState {
-    fn new(unit_dir: Vec<String>) -> Self {
-        Self {
+impl SingleVal {
+    fn new_command(decl_off: usize, unit_dir: Vec<String>) -> Self {
+        Self::Command {
+            decl_off,
             cwd: Some(unit_dir),
             args: CandidateSet::default(),
             dirty: false,
         }
     }
-}
 
-#[derive(Clone)]
-enum VarVal {
-    Path(PathSet),
-    OpenOptions,
-    Command {
-        decl_off: usize,
-        states: CandidateSet<CmdState>,
-    },
-}
-
-impl VarVal {
-    fn is_uninit(&self) -> bool {
-        matches!(self, Self::Path(set) if set.items.is_empty() && !set.overflow)
-    }
-
-    fn merge_from(&mut self, other: &Self) {
-        if self.is_uninit() {
-            *self = other.clone();
-            return;
-        }
-        if other.is_uninit() {
-            return;
-        }
-        match (self, other) {
-            (Self::Path(a), Self::Path(b)) => a.merge_from(b),
-            (Self::Command { states: a, .. }, Self::Command { states: b, .. }) => a.merge_from(b),
-            (Self::OpenOptions, Self::OpenOptions) => {}
-            (slot, _) => *slot = Self::Path(CandidateSet::singleton(None)),
-        }
+    fn is_path_like(&self) -> bool {
+        matches!(self, Self::Uninit | Self::Unknown | Self::Path(..))
     }
 }
 
-#[derive(Clone)]
-struct FlowState {
-    scopes: Vec<BTreeMap<String, VarVal>>,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct World {
+    scopes: Vec<BTreeMap<String, SingleVal>>,
 }
 
-impl FlowState {
+impl World {
     fn new() -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
@@ -2054,13 +2025,13 @@ impl FlowState {
         self.scopes.push(BTreeMap::new());
     }
 
-    fn define(&mut self, name: &str, val: VarVal) {
-        if let Some(frame) = self.scopes.last_mut() {
-            frame.insert(name.to_owned(), val);
-        }
+    fn define(&mut self, name: &str, val: SingleVal) -> Option<SingleVal> {
+        self.scopes
+            .last_mut()
+            .and_then(|frame| frame.insert(name.to_owned(), val))
     }
 
-    fn assign(&mut self, name: &str, val: VarVal) {
+    fn assign(&mut self, name: &str, val: SingleVal) {
         for frame in self.scopes.iter_mut().rev() {
             if let Some(slot) = frame.get_mut(name) {
                 *slot = val;
@@ -2072,7 +2043,7 @@ impl FlowState {
         }
     }
 
-    fn get(&self, name: &str) -> Option<&VarVal> {
+    fn get(&self, name: &str) -> Option<&SingleVal> {
         for frame in self.scopes.iter().rev() {
             if let Some(val) = frame.get(name) {
                 return Some(val);
@@ -2081,13 +2052,65 @@ impl FlowState {
         None
     }
 
-    fn get_mut(&mut self, name: &str) -> Option<&mut VarVal> {
+    fn get_mut(&mut self, name: &str) -> Option<&mut SingleVal> {
         for frame in self.scopes.iter_mut().rev() {
             if let Some(val) = frame.get_mut(name) {
                 return Some(val);
             }
         }
         None
+    }
+}
+
+/// Set of reachable correlated variable worlds (`<= MAX_PATH_CANDIDATES`) plus the set of
+/// variable names that differed when world deduplication hit the candidate cap.
+#[derive(Clone, PartialEq, Eq)]
+struct FlowState {
+    worlds: CandidateSet<World>,
+    overflowed: BTreeSet<String>,
+}
+
+impl FlowState {
+    fn new() -> Self {
+        Self {
+            worlds: CandidateSet::singleton(World::new()),
+            overflowed: BTreeSet::new(),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            worlds: CandidateSet::default(),
+            overflowed: BTreeSet::new(),
+        }
+    }
+
+    fn insert_world(&mut self, world: World) {
+        if self.worlds.items.contains(&world) {
+            return;
+        }
+        if self.worlds.items.len() < MAX_PATH_CANDIDATES {
+            self.worlds.items.insert(world);
+            return;
+        }
+        self.worlds.overflow = true;
+        if let Some(first) = self.worlds.items.first() {
+            for (f1, f2) in first.scopes.iter().zip(world.scopes.iter()) {
+                for k in f1.keys().chain(f2.keys()) {
+                    if f1.get(k) != f2.get(k) {
+                        self.overflowed.insert(k.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.worlds.overflow |= other.worlds.overflow;
+        self.overflowed.extend(other.overflowed.iter().cloned());
+        for w in &other.worlds.items {
+            self.insert_world(w.clone());
+        }
     }
 
     fn merge(branches: Vec<Self>) -> Self {
@@ -2096,22 +2119,88 @@ impl FlowState {
             return Self::new();
         };
         for branch in iter {
-            for (dst, src) in merged.scopes.iter_mut().zip(branch.scopes.iter()) {
-                for (name, val) in src {
-                    if let Some(existing) = dst.get_mut(name) {
-                        existing.merge_from(val);
-                    } else {
-                        dst.insert(name.clone(), val.clone());
-                    }
-                }
-            }
+            merged.merge_from(&branch);
         }
         merged
     }
+
+    fn push_scope(&mut self) {
+        let mut next = CandidateSet {
+            items: BTreeSet::new(),
+            overflow: self.worlds.overflow,
+        };
+        for w in &self.worlds.items {
+            let mut nw = w.clone();
+            nw.push_scope();
+            next.insert(nw);
+        }
+        self.worlds = next;
+    }
+
+    fn drop_top_scope(&mut self) {
+        let mut next = FlowState::empty();
+        next.worlds.overflow = self.worlds.overflow;
+        next.overflowed = self.overflowed.clone();
+        for w in &self.worlds.items {
+            let mut nw = w.clone();
+            nw.scopes.pop();
+            next.insert_world(nw);
+        }
+        *self = next;
+    }
+
+    fn has_var(&self, name: &str) -> bool {
+        self.worlds.items.iter().any(|w| w.get(name).is_some())
+    }
+
+    fn has_path_like(&self, name: &str) -> bool {
+        self.worlds
+            .items
+            .iter()
+            .any(|w| w.get(name).is_some_and(SingleVal::is_path_like))
+    }
+
+    fn has_open_options(&self, name: &str) -> bool {
+        self.worlds
+            .items
+            .iter()
+            .any(|w| matches!(w.get(name), Some(SingleVal::OpenOptions)))
+    }
+
+    fn has_command(&self, name: &str) -> bool {
+        self.worlds
+            .items
+            .iter()
+            .any(|w| matches!(w.get(name), Some(SingleVal::Command { .. })))
+    }
+}
+
+struct BlockOutcome {
+    falls_through: bool,
+    breaks: Vec<FlowState>,
+    continues: Vec<FlowState>,
+}
+
+impl BlockOutcome {
+    fn fallthrough() -> Self {
+        Self {
+            falls_through: true,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        }
+    }
+}
+
+fn next_char_pos(s: &str, pos: usize) -> usize {
+    let mut next = pos + 1;
+    while next < s.len() && !s.is_char_boundary(next) {
+        next += 1;
+    }
+    next
 }
 
 fn ident_at(code: &str, pos: usize, end: usize) -> Option<&str> {
-    if pos >= end {
+    if pos >= end || !code.is_char_boundary(pos) {
         return None;
     }
     let b = code.as_bytes()[pos];
@@ -2203,7 +2292,7 @@ fn find_stmt_semi(code: &str, start: usize, end: usize) -> Option<usize> {
 
 /// Find the end of a general statement in `code[start..end]`: stops at outer `;` or after
 /// an outer `{ ... }` block that is not continued by an operator/method suffix.
-fn find_stmt_end(code: &str, no_comments: &str, start: usize, end: usize) -> usize {
+fn find_stmt_end(code: &str, start: usize, end: usize) -> usize {
     let bytes = code.as_bytes();
     let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
     let mut pos = start;
@@ -2222,7 +2311,7 @@ fn find_stmt_end(code: &str, no_comments: &str, start: usize, end: usize) -> usi
                 }
                 brace -= 1;
                 if paren == 0 && bracket == 0 && brace == 0 {
-                    let next = rust_source::skip_space(no_comments, pos + 1);
+                    let next = rust_source::skip_space(code, pos + 1);
                     if next >= end {
                         return pos + 1;
                     }
@@ -2294,8 +2383,8 @@ fn find_assign_eq(code: &str, start: usize, end: usize) -> Option<usize> {
     None
 }
 
-/// Split `code[start..end]` on top-level `&&` (outside `()`, `[]`, `{}`).
-fn split_and_chain(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+/// Split `code[start..end]` on a top-level two-byte operator `op` (e.g. `b"&&"` or `b"||"`).
+fn split_top_op(code: &str, start: usize, end: usize, op: &[u8; 2]) -> Vec<(usize, usize)> {
     let bytes = code.as_bytes();
     let mut out = Vec::new();
     let mut cur = start;
@@ -2305,7 +2394,7 @@ fn split_and_chain(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> 
         match bytes[pos] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'&' if depth == 0 && bytes.get(pos + 1) == Some(&b'&') => {
+            _ if depth == 0 && bytes.get(pos..pos + 2) == Some(op.as_slice()) => {
                 out.push((cur, pos));
                 pos += 2;
                 cur = pos;
@@ -2321,15 +2410,11 @@ fn split_and_chain(code: &str, start: usize, end: usize) -> Vec<(usize, usize)> 
 
 /// Walk chained `.method(...)` calls (and `?`) starting at `pos`.
 /// Returns `(method_name, arg_start, arg_end, method_offset)` for each call.
-fn method_chain<'a>(
-    code: &'a str,
-    no_comments: &str,
-    mut pos: usize,
-) -> Vec<(&'a str, usize, usize, usize)> {
+fn method_chain<'a>(code: &'a str, mut pos: usize) -> Vec<(&'a str, usize, usize, usize)> {
     let call_re = re!(r"^\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(");
     let mut calls = Vec::new();
     loop {
-        let next = rust_source::skip_space(no_comments, pos);
+        let next = rust_source::skip_space(code, pos);
         if next >= code.len() {
             break;
         }
@@ -2353,13 +2438,6 @@ fn method_chain<'a>(
     calls
 }
 
-/// End offset after the last call in `calls` (or `default_pos` when empty).
-fn chain_end_pos(calls: &[(&str, usize, usize, usize)], default_pos: usize) -> usize {
-    calls
-        .last()
-        .map_or(default_pos, |&(_, _, close, _)| close + 1)
-}
-
 /// Whether `env.code[start..end]` is a pure path-constructing expression (literal or path
 /// root/local chained only with path-manipulation methods such as `join`, `with_extension`,
 /// `with_file_name`, `parent`, `to_path_buf`, etc., with literal/empty args) — safe to
@@ -2375,14 +2453,14 @@ fn is_pure_path_dest(env: &ScanEnv<'_>, state: &FlowState, (start, end): (usize,
     let after = if let Some((a, _, _)) = parse_path_root(env, pos) {
         a
     } else if let Some(ident) = ident_at(env.code, pos, end)
-        && matches!(state.get(ident), Some(VarVal::Path(_)))
+        && state.has_path_like(ident)
     {
         pos + ident.len()
     } else {
         return false;
     };
     let mut cur = after;
-    for (name, a_start, a_end, _) in method_chain(env.code, env.no_comments, after) {
+    for (name, a_start, a_end, _) in method_chain(env.code, after) {
         if a_end >= end {
             return false;
         }
@@ -2429,11 +2507,13 @@ fn in_spans(spans: &[(usize, usize)], pos: usize) -> bool {
 
 enum UnitReadHit {
     Read {
+        offset: usize,
         line: usize,
         target: String,
         raw: String,
     },
     Overflow {
+        offset: usize,
         line: usize,
         detail: String,
     },
@@ -2451,6 +2531,7 @@ impl ReadHits<'_> {
         if let Some(other) = referenced_unit(parts, self.own_unit, self.units, dir_ok, known) {
             let line = line_of(self.text, offset);
             self.hits.push(UnitReadHit::Read {
+                offset,
                 line,
                 target: other.to_owned(),
                 raw: raw.to_owned(),
@@ -2475,6 +2556,7 @@ impl ReadHits<'_> {
     fn overflow(&mut self, offset: usize, what: &str) {
         let line = line_of(self.text, offset);
         self.hits.push(UnitReadHit::Overflow {
+            offset,
             line,
             detail: format!(
                 "{what} exceeded the {MAX_PATH_CANDIDATES}-candidate analysis limit; \
@@ -2484,6 +2566,22 @@ impl ReadHits<'_> {
     }
 }
 
+fn is_cmd_builder_method(name: &str) -> bool {
+    matches!(
+        name,
+        "arg"
+            | "args"
+            | "current_dir"
+            | "env"
+            | "envs"
+            | "env_clear"
+            | "env_remove"
+            | "stdin"
+            | "stdout"
+            | "stderr"
+    )
+}
+
 /// Forward lexical-scope and control-flow scanner for unit-anchored path expressions,
 /// `fs::*`/`File::open`, `OpenOptions`, and `Command` builders.
 struct FlowScanner<'a, 'b, 'c> {
@@ -2491,6 +2589,7 @@ struct FlowScanner<'a, 'b, 'c> {
     mods: &'a [(usize, usize, String)],
     imported_fs: &'a [(String, String, usize, usize)],
     is_build_rs: bool,
+    emit: bool,
     hits: &'b mut ReadHits<'c>,
 }
 
@@ -2499,42 +2598,118 @@ impl FlowScanner<'_, '_, '_> {
         self.env.unit_dir.iter().map(|&s| s.to_owned()).collect()
     }
 
-    fn flush_frame(&mut self, frame: BTreeMap<String, VarVal>) {
-        for val in frame.into_values() {
-            if let VarVal::Command {
-                decl_off,
-                mut states,
-            } = val
-                && states.items.iter().any(|st| st.dirty)
-            {
-                self.exec_cmd(&mut states, decl_off, true);
+    fn record_parts(&mut self, offset: usize, parts: &[String], raw: &str, dir_ok: bool) {
+        if self.emit {
+            self.hits.parts(
+                offset,
+                parts,
+                raw,
+                self.is_build_rs || dir_ok,
+                !self.is_build_rs,
+            );
+        }
+    }
+
+    fn record_path(&mut self, offset: usize, base: &[&str], raw: &str, dir_ok: bool, win: bool) {
+        if self.emit {
+            self.hits.path(
+                offset,
+                base,
+                raw,
+                self.is_build_rs || dir_ok,
+                !self.is_build_rs,
+                win,
+            );
+        }
+    }
+
+    fn record_overflow(&mut self, offset: usize, what: &str) {
+        if self.emit {
+            self.hits.overflow(offset, what);
+        }
+    }
+
+    fn check_command_val(&mut self, val: &mut SingleVal, off: usize, only_dirty: bool) {
+        let SingleVal::Command {
+            cwd, args, dirty, ..
+        } = val
+        else {
+            return;
+        };
+        if !only_dirty || *dirty {
+            let cwd_refs: Option<Vec<&str>> = cwd
+                .as_ref()
+                .map(|parts| parts.iter().map(String::as_str).collect());
+            for (path_val, dir_ok) in &args.items {
+                let resolved = match (&cwd_refs, path_val) {
+                    (Some(base), _) => path_val.resolve(base),
+                    (None, PathVal::Anchored(parts)) => Some(parts.clone()),
+                    (None, PathVal::Relative(_)) => None,
+                };
+                if let Some(parts) = resolved {
+                    let raw = parts.join("/");
+                    self.record_parts(off, &parts, &raw, *dir_ok);
+                }
             }
+            if args.overflow {
+                self.record_overflow(off, "Command state");
+            }
+        }
+        *dirty = false;
+    }
+
+    fn flush_cmd_val(&mut self, mut val: SingleVal) {
+        if let SingleVal::Command {
+            decl_off, dirty, ..
+        } = val
+            && dirty
+        {
+            self.check_command_val(&mut val, decl_off, true);
         }
     }
 
     fn pop_scope(&mut self, state: &mut FlowState) {
-        if let Some(frame) = state.scopes.pop() {
-            self.flush_frame(frame);
+        let mut next = FlowState::empty();
+        next.worlds.overflow = state.worlds.overflow;
+        next.overflowed = state.overflowed.clone();
+        for w in &state.worlds.items {
+            let mut nw = w.clone();
+            if let Some(frame) = nw.scopes.pop() {
+                for val in frame.into_values() {
+                    self.flush_cmd_val(val);
+                }
+            }
+            next.insert_world(nw);
         }
+        *state = next;
     }
 
     fn pop_all(&mut self, state: &mut FlowState) {
-        while let Some(frame) = state.scopes.pop() {
-            self.flush_frame(frame);
+        let depth = state.worlds.items.first().map_or(0, |w| w.scopes.len());
+        for _ in 0..depth {
+            self.pop_scope(state);
         }
     }
 
-    /// Evaluate a path expression `env.code[start..end]` in `state`.
-    /// Returns `Some((path_set, is_derived))` when the entire slice is a pure path expression;
-    /// `is_derived` is true for path roots (`Path::new`, etc.) and `.join`/`.canonicalize`
-    /// chains, false for plain variable copies (`p`, `p.clone()`).
-    fn eval_path_expr(
-        &self,
+    fn unwind_outcome(&mut self, outcome: &mut BlockOutcome) {
+        for b in &mut outcome.breaks {
+            self.pop_scope(b);
+        }
+        for c in &mut outcome.continues {
+            self.pop_scope(c);
+        }
+    }
+
+    /// Evaluate a pure path expression `env.code[start..end]` in one `World`.
+    /// Returns `Some((resolved_val, is_derived, source_var))` when the entire slice is a pure
+    /// path expression, or `None` if it contains non-path syntax (such as nested reads).
+    fn eval_path_in_world<'s>(
+        &'s self,
+        world: &World,
         start: usize,
         end: usize,
-        state: &FlowState,
         allow_literal: bool,
-    ) -> Option<(PathSet, bool)> {
+    ) -> Option<(Option<(PathVal, bool)>, bool, Option<&'s str>)> {
         let pos = strip_ref_prefix(self.env.code, self.env.no_comments, start, end);
         if pos >= end {
             return None;
@@ -2551,21 +2726,22 @@ impl FlowScanner<'_, '_, '_> {
         {
             let val =
                 PathVal::from_relative(lit, windows).map(|v| (v, ends_with_sep(lit, windows)));
-            return Some((CandidateSet::singleton(val), true));
+            return Some((val, true, None));
         }
         if let Some((after, val, dir_ok)) = parse_path_root(self.env, pos) {
             let (chain_end, resolved) = walk_join_chain(self.env, after, val, dir_ok);
             if chain_end <= end && self.env.code[chain_end..end].trim().is_empty() {
-                return Some((CandidateSet::singleton(resolved), true));
+                return Some((resolved, true, None));
             }
             return None;
         }
         let ident = ident_at(self.env.code, pos, end)?;
-        let Some(VarVal::Path(var_set)) = state.get(ident) else {
+        let var = world.get(ident)?;
+        if !var.is_path_like() {
             return None;
-        };
+        }
         let after = pos + ident.len();
-        let calls = method_chain(self.env.code, self.env.no_comments, after);
+        let calls = method_chain(self.env.code, after);
         let derived = calls
             .iter()
             .any(|&(name, _, a_end, _)| a_end < end && matches!(name, "join" | "canonicalize"));
@@ -2574,44 +2750,32 @@ impl FlowScanner<'_, '_, '_> {
         if dummy_end > end || !self.env.code[dummy_end..end].trim().is_empty() {
             return None;
         }
-        let mut out = PathSet {
-            items: BTreeSet::new(),
-            overflow: var_set.overflow,
-        };
-        for item in &var_set.items {
-            match item {
-                Some((val, dir_ok)) => {
-                    let (chain_end, resolved) =
-                        walk_join_chain(self.env, after, val.clone(), *dir_ok);
-                    if chain_end > end || !self.env.code[chain_end..end].trim().is_empty() {
-                        return None;
-                    }
-                    out.insert(resolved);
+        match var {
+            SingleVal::Path(val, dir_ok) => {
+                let (chain_end, resolved) = walk_join_chain(self.env, after, val.clone(), *dir_ok);
+                if chain_end > end || !self.env.code[chain_end..end].trim().is_empty() {
+                    return None;
                 }
-                None => out.insert(None),
+                Some((resolved, derived, Some(ident)))
             }
+            SingleVal::Uninit | SingleVal::Unknown => Some((None, derived, Some(ident))),
+            SingleVal::OpenOptions | SingleVal::Command { .. } => None,
         }
-        Some((out, derived))
     }
 
-    fn check_path_set(&mut self, off: usize, base: &[&str], set: &PathSet) {
-        for item in &set.items {
-            if let Some((val, dir_ok)) = item
-                && let Some(parts) = val.resolve(base)
-            {
-                let raw = parts.join("/");
-                self.hits.parts(
-                    off,
-                    &parts,
-                    &raw,
-                    self.is_build_rs || *dir_ok,
-                    !self.is_build_rs,
-                );
-            }
-        }
-        if set.overflow {
-            self.hits.overflow(off, "path expression");
-        }
+    fn is_pure_path_across(
+        &self,
+        state: &FlowState,
+        start: usize,
+        end: usize,
+        allow_lit: bool,
+    ) -> bool {
+        !state.worlds.items.is_empty()
+            && state
+                .worlds
+                .items
+                .iter()
+                .all(|w| self.eval_path_in_world(w, start, end, allow_lit).is_some())
     }
 
     fn check_path_arg(
@@ -2621,138 +2785,121 @@ impl FlowScanner<'_, '_, '_> {
         (start, end): (usize, usize),
         state: &mut FlowState,
     ) {
-        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
-            self.check_path_set(off, base, &set);
-        } else {
-            self.scan_expr(start, end, state);
-        }
-    }
-
-    fn eval_cmd_cwd(
-        &mut self,
-        (start, end): (usize, usize),
-        state: &mut FlowState,
-    ) -> CandidateSet<Option<Vec<String>>> {
-        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
-            let mut out = CandidateSet {
-                items: BTreeSet::new(),
-                overflow: set.overflow,
-            };
-            for item in &set.items {
-                let resolved = item
-                    .as_ref()
-                    .and_then(|(val, _)| val.resolve(&self.env.unit_dir));
-                out.insert(resolved);
-            }
-            if out.items.is_empty() && !out.overflow {
-                out.insert(None);
-            }
-            out
-        } else {
-            self.scan_expr(start, end, state);
-            CandidateSet::singleton(None)
-        }
-    }
-
-    fn eval_cmd_arg(
-        &mut self,
-        (start, end): (usize, usize),
-        state: &mut FlowState,
-    ) -> CandidateSet<(PathVal, bool)> {
-        if let Some((set, _)) = self.eval_path_expr(start, end, state, true) {
-            let mut out = CandidateSet {
-                items: BTreeSet::new(),
-                overflow: set.overflow,
-            };
-            for pair in set.items.iter().flatten() {
-                out.insert(pair.clone());
-            }
-            out
-        } else {
-            self.scan_expr(start, end, state);
-            CandidateSet::default()
-        }
-    }
-
-    fn apply_cmd_cwd(
-        cmd_set: &mut CandidateSet<CmdState>,
-        next_cwds: &CandidateSet<Option<Vec<String>>>,
-    ) {
-        let mut next = CandidateSet {
-            items: BTreeSet::new(),
-            overflow: cmd_set.overflow || next_cwds.overflow,
-        };
-        for st in &cmd_set.items {
-            for cwd in &next_cwds.items {
-                next.insert(CmdState {
-                    cwd: cwd.clone(),
-                    args: st.args.clone(),
-                    dirty: true,
-                });
-            }
-        }
-        *cmd_set = next;
-    }
-
-    fn apply_cmd_arg(
-        cmd_set: &mut CandidateSet<CmdState>,
-        arg_vals: &CandidateSet<(PathVal, bool)>,
-    ) {
-        if arg_vals.items.is_empty() && !arg_vals.overflow {
-            return;
-        }
-        let mut next = CandidateSet {
-            items: BTreeSet::new(),
-            overflow: cmd_set.overflow,
-        };
-        for st in &cmd_set.items {
-            let mut updated = st.clone();
-            updated.args.merge_from(arg_vals);
-            updated.dirty = true;
-            next.insert(updated);
-        }
-        *cmd_set = next;
-    }
-
-    fn exec_cmd(&mut self, cmd_set: &mut CandidateSet<CmdState>, off: usize, only_dirty: bool) {
-        let mut next = CandidateSet {
-            items: BTreeSet::new(),
-            overflow: cmd_set.overflow,
-        };
-        let mut saw_overflow = cmd_set.overflow;
-        for st in &cmd_set.items {
-            if !only_dirty || st.dirty {
-                let cwd_refs: Option<Vec<&str>> = st
-                    .cwd
-                    .as_ref()
-                    .map(|parts| parts.iter().map(String::as_str).collect());
-                for (val, dir_ok) in &st.args.items {
-                    let resolved = match (&cwd_refs, val) {
-                        (Some(base), _) => val.resolve(base),
-                        (None, PathVal::Anchored(parts)) => Some(parts.clone()),
-                        (None, PathVal::Relative(_)) => None,
-                    };
-                    if let Some(parts) = resolved {
+        if self.is_pure_path_across(state, start, end, true) {
+            let mut saw_overflow = false;
+            for w in &state.worlds.items {
+                if let Some((resolved, _, src_var)) = self.eval_path_in_world(w, start, end, true) {
+                    if let Some((val, dir_ok)) = resolved
+                        && let Some(parts) = val.resolve(base)
+                    {
                         let raw = parts.join("/");
-                        self.hits.parts(
-                            off,
-                            &parts,
-                            &raw,
-                            self.is_build_rs || *dir_ok,
-                            !self.is_build_rs,
-                        );
+                        self.record_parts(off, &parts, &raw, dir_ok);
+                    }
+                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
+                        saw_overflow = true;
                     }
                 }
-                saw_overflow |= st.args.overflow;
             }
-            let mut cleared = st.clone();
-            cleared.dirty = false;
-            next.insert(cleared);
+            if saw_overflow {
+                self.record_overflow(off, "path expression");
+            }
+        } else {
+            self.scan_expr(start, end, state);
         }
-        if saw_overflow {
-            self.hits.overflow(off, "Command state");
+    }
+
+    fn apply_cmd_cwd_span(
+        &mut self,
+        cmd_var: &str,
+        (a_start, a_end): (usize, usize),
+        state: &mut FlowState,
+    ) {
+        if self.is_pure_path_across(state, a_start, a_end, true) {
+            let mut next = FlowState::empty();
+            next.worlds.overflow = state.worlds.overflow;
+            next.overflowed = state.overflowed.clone();
+            for w in &state.worlds.items {
+                let mut nw = w.clone();
+                if let Some((resolved, _, src_var)) =
+                    self.eval_path_in_world(w, a_start, a_end, true)
+                {
+                    let new_cwd = resolved.and_then(|(val, _)| val.resolve(&self.env.unit_dir));
+                    if let Some(SingleVal::Command { cwd, dirty, .. }) = nw.get_mut(cmd_var) {
+                        *cwd = new_cwd;
+                        *dirty = true;
+                    }
+                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
+                        next.overflowed.insert(cmd_var.to_owned());
+                    }
+                }
+                next.insert_world(nw);
+            }
+            *state = next;
+        } else {
+            self.scan_expr(a_start, a_end, state);
+            let mut next = FlowState::empty();
+            next.worlds.overflow = state.worlds.overflow;
+            next.overflowed = state.overflowed.clone();
+            for w in &state.worlds.items {
+                let mut nw = w.clone();
+                if let Some(SingleVal::Command { cwd, dirty, .. }) = nw.get_mut(cmd_var) {
+                    *cwd = None;
+                    *dirty = true;
+                }
+                next.insert_world(nw);
+            }
+            *state = next;
         }
-        *cmd_set = next;
+    }
+
+    fn apply_cmd_arg_span(
+        &mut self,
+        cmd_var: &str,
+        (a_start, a_end): (usize, usize),
+        state: &mut FlowState,
+    ) {
+        if self.is_pure_path_across(state, a_start, a_end, true) {
+            let mut next = FlowState::empty();
+            next.worlds.overflow = state.worlds.overflow;
+            next.overflowed = state.overflowed.clone();
+            for w in &state.worlds.items {
+                let mut nw = w.clone();
+                if let Some((resolved, _, src_var)) =
+                    self.eval_path_in_world(w, a_start, a_end, true)
+                    && let Some(SingleVal::Command { args, dirty, .. }) = nw.get_mut(cmd_var)
+                {
+                    if let Some(pair) = resolved {
+                        args.insert(pair);
+                        *dirty = true;
+                    }
+                    if src_var.is_some_and(|v| state.overflowed.contains(v)) {
+                        args.overflow = true;
+                        *dirty = true;
+                    }
+                }
+                next.insert_world(nw);
+            }
+            *state = next;
+        } else {
+            self.scan_expr(a_start, a_end, state);
+        }
+    }
+
+    fn exec_cmd_var(&mut self, cmd_var: &str, off: usize, state: &mut FlowState) {
+        let mut next = FlowState::empty();
+        next.worlds.overflow = state.worlds.overflow;
+        next.overflowed = state.overflowed.clone();
+        for w in &state.worlds.items {
+            let mut nw = w.clone();
+            if let Some(val) = nw.get_mut(cmd_var) {
+                self.check_command_val(val, off, false);
+            }
+            next.insert_world(nw);
+        }
+        if state.overflowed.contains(cmd_var) {
+            self.record_overflow(off, "Command state");
+        }
+        *state = next;
     }
 
     fn handle_fs_call(
@@ -2769,13 +2916,11 @@ impl FlowScanner<'_, '_, '_> {
                 single_literal(self.env.code, self.env.no_comments, self.env.literals, s, e)
             {
                 let win = self.env.windows_at(call_pos);
-                let allow_dir = self.is_build_rs || ends_with_sep(lit, win);
-                self.hits.path(
+                self.record_path(
                     call_pos,
                     &self.env.unit_dir,
                     lit,
-                    allow_dir,
-                    !self.is_build_rs,
+                    ends_with_sep(lit, win),
                     win,
                 );
             } else {
@@ -2790,14 +2935,58 @@ impl FlowScanner<'_, '_, '_> {
         }
     }
 
-    fn eval_binding_rhs(&mut self, start: usize, end: usize, state: &mut FlowState) -> VarVal {
-        let pos = rust_source::skip_space(self.env.no_comments, start);
+    fn bind_in_state(
+        &mut self,
+        name: &str,
+        is_define: bool,
+        vals: Vec<(World, SingleVal)>,
+        overflow: bool,
+        overflowed: BTreeSet<String>,
+        state: &mut FlowState,
+    ) {
+        let mut next = FlowState::empty();
+        next.worlds.overflow = overflow;
+        next.overflowed = overflowed;
+        for (mut w, val) in vals {
+            if is_define {
+                if let Some(prev) = w.define(name, val) {
+                    self.flush_cmd_val(prev);
+                }
+            } else {
+                w.assign(name, val);
+            }
+            next.insert_world(w);
+        }
+        *state = next;
+    }
+
+    /// Evaluate `rhs = env.code[start..end]` and bind or assign it to `target` (or return the
+    /// per-world values for a condition `let` binding when `is_define` is `None`).
+    fn eval_and_bind(
+        &mut self,
+        target: &str,
+        is_define: bool,
+        start: usize,
+        end: usize,
+        state: &mut FlowState,
+    ) {
+        let pos = rust_source::skip_space(self.env.code, start);
         if pos >= end {
-            return VarVal::Path(CandidateSet::singleton(None));
+            let vals: Vec<_> = state
+                .worlds
+                .items
+                .iter()
+                .cloned()
+                .map(|w| (w, SingleVal::Unknown))
+                .collect();
+            let mut ov = state.overflowed.clone();
+            ov.remove(target);
+            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+            return;
         }
         let oo_re = re!(r"^(?:(?:(?:::)?std::)?fs::)?OpenOptions::new\s*\(\s*\)");
         if let Some(m) = oo_re.find(&self.env.code[pos..end]) {
-            let calls = method_chain(self.env.code, self.env.no_comments, pos + m.end());
+            let calls = method_chain(self.env.code, pos + m.end());
             let mut opened = false;
             let mut chain_end = pos + m.end();
             for (name, a_start, a_end, off) in calls {
@@ -2812,17 +3001,28 @@ impl FlowScanner<'_, '_, '_> {
                     self.scan_expr(a_start, a_end, state);
                 }
             }
-            if !opened
-                && self.env.code[chain_end..end]
-                    .trim_matches(|c: char| c.is_whitespace() || c == '?')
-                    .is_empty()
-            {
-                return VarVal::OpenOptions;
-            }
-            if chain_end < end {
+            let trailing_empty = self.env.code[chain_end..end]
+                .trim_matches(|c: char| c.is_whitespace() || c == '?')
+                .is_empty();
+            if !trailing_empty {
                 self.scan_expr(chain_end, end, state);
             }
-            return VarVal::Path(CandidateSet::singleton(None));
+            let val = if !opened && trailing_empty {
+                SingleVal::OpenOptions
+            } else {
+                SingleVal::Unknown
+            };
+            let vals: Vec<_> = state
+                .worlds
+                .items
+                .iter()
+                .cloned()
+                .map(|w| (w, val.clone()))
+                .collect();
+            let mut ov = state.overflowed.clone();
+            ov.remove(target);
+            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+            return;
         }
         let cmd_re = re!(r"^(?:(?:(?:::)?std::)?process::)?Command::new\s*\(");
         if let Some(m) = cmd_re.find(&self.env.code[pos..end]) {
@@ -2831,8 +3031,18 @@ impl FlowScanner<'_, '_, '_> {
                 && close < end
             {
                 self.scan_expr(open + 1, close, state);
-                let mut cmd_set = CandidateSet::singleton(CmdState::new(self.unit_vec()));
-                let calls = method_chain(self.env.code, self.env.no_comments, close + 1);
+                let tmp = "$cmd_tmp";
+                let unit = self.unit_vec();
+                let mut tmp_state = FlowState::empty();
+                tmp_state.worlds.overflow = state.worlds.overflow;
+                tmp_state.overflowed = state.overflowed.clone();
+                for w in &state.worlds.items {
+                    let mut nw = w.clone();
+                    nw.push_scope();
+                    nw.define(tmp, SingleVal::new_command(pos, unit.clone()));
+                    tmp_state.insert_world(nw);
+                }
+                let calls = method_chain(self.env.code, close + 1);
                 let mut ran = false;
                 let mut chain_end = close + 1;
                 for (name, a_start, a_end, off) in calls {
@@ -2841,120 +3051,311 @@ impl FlowScanner<'_, '_, '_> {
                     }
                     chain_end = a_end + 1;
                     if name == "current_dir" {
-                        let cwds = self.eval_cmd_cwd((a_start, a_end), state);
-                        Self::apply_cmd_cwd(&mut cmd_set, &cwds);
+                        self.apply_cmd_cwd_span(tmp, (a_start, a_end), &mut tmp_state);
                     } else if name == "arg" {
-                        let args = self.eval_cmd_arg((a_start, a_end), state);
-                        Self::apply_cmd_arg(&mut cmd_set, &args);
+                        self.apply_cmd_arg_span(tmp, (a_start, a_end), &mut tmp_state);
                     } else if matches!(name, "status" | "output" | "spawn") {
-                        self.exec_cmd(&mut cmd_set, off, false);
+                        self.exec_cmd_var(tmp, off, &mut tmp_state);
                         ran = true;
+                    } else {
+                        self.scan_expr(a_start, a_end, &mut tmp_state);
+                    }
+                }
+                let trailing_empty = self.env.code[chain_end..end]
+                    .trim_matches(|c: char| c.is_whitespace() || c == '?')
+                    .is_empty();
+                if !trailing_empty {
+                    self.scan_expr(chain_end, end, &mut tmp_state);
+                }
+                let tmp_ov = tmp_state.overflowed.remove(tmp);
+                let mut ov = tmp_state.overflowed.clone();
+                if tmp_ov && !ran && trailing_empty {
+                    ov.insert(target.to_owned());
+                } else {
+                    ov.remove(target);
+                }
+                let mut vals = Vec::new();
+                for w in &tmp_state.worlds.items {
+                    let mut nw = w.clone();
+                    let cmd_val = nw
+                        .scopes
+                        .pop()
+                        .and_then(|mut f| f.remove(tmp))
+                        .unwrap_or(SingleVal::Unknown);
+                    if !ran && trailing_empty {
+                        vals.push((nw, cmd_val));
+                    } else {
+                        if !ran {
+                            self.flush_cmd_val(cmd_val);
+                        }
+                        vals.push((nw, SingleVal::Unknown));
+                    }
+                }
+                self.bind_in_state(target, is_define, vals, tmp_state.worlds.overflow, ov, state);
+                return;
+            }
+        }
+        // Chained builder mutation returning `&mut Command` / `&mut OpenOptions`, e.g.
+        // `let c = c.arg("../cap/unit.toml");`.
+        if let Some(src) = ident_at(self.env.code, pos, end)
+            && (state.has_command(src) || state.has_open_options(src))
+        {
+            let calls = method_chain(self.env.code, pos + src.len());
+            let chain_end = calls
+                .iter()
+                .take_while(|&&(_, _, a_end, _)| a_end < end)
+                .last()
+                .map_or(pos + src.len(), |&(_, _, a_end, _)| a_end + 1);
+            let trailing_empty = self.env.code[chain_end..end]
+                .trim_matches(|c: char| c.is_whitespace() || c == '?')
+                .is_empty();
+            if state.has_command(src) {
+                let mut pure_builder = trailing_empty;
+                for &(name, a_start, a_end, off) in &calls {
+                    if a_end >= end {
+                        break;
+                    }
+                    if name == "current_dir" {
+                        self.apply_cmd_cwd_span(src, (a_start, a_end), state);
+                    } else if name == "arg" {
+                        self.apply_cmd_arg_span(src, (a_start, a_end), state);
+                    } else if matches!(name, "status" | "output" | "spawn") {
+                        self.exec_cmd_var(src, off, state);
+                        pure_builder = false;
+                    } else {
+                        if !is_cmd_builder_method(name) {
+                            pure_builder = false;
+                        }
+                        self.scan_expr(a_start, a_end, state);
+                    }
+                }
+                if !trailing_empty {
+                    self.scan_expr(chain_end, end, state);
+                }
+                let src_ov = state.overflowed.contains(src);
+                let mut ov = state.overflowed.clone();
+                if pure_builder && src_ov {
+                    ov.insert(target.to_owned());
+                } else {
+                    ov.remove(target);
+                }
+                let mut vals = Vec::new();
+                for w in &state.worlds.items {
+                    let mut nw = w.clone();
+                    let new_val = if pure_builder {
+                        let cloned = nw.get(src).cloned().unwrap_or(SingleVal::Unknown);
+                        if src == target
+                            && let Some(SingleVal::Command { dirty, .. }) = nw.get_mut(src)
+                        {
+                            *dirty = false;
+                        }
+                        cloned
+                    } else {
+                        SingleVal::Unknown
+                    };
+                    vals.push((nw, new_val));
+                }
+                self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+                return;
+            }
+            if state.has_open_options(src) {
+                let mut opened = false;
+                for &(name, a_start, a_end, off) in &calls {
+                    if a_end >= end {
+                        break;
+                    }
+                    if name == "open" {
+                        opened = true;
+                        self.check_path_arg(off, &self.env.unit_dir, (a_start, a_end), state);
                     } else {
                         self.scan_expr(a_start, a_end, state);
                     }
                 }
-                if !ran
-                    && self.env.code[chain_end..end]
-                        .trim_matches(|c: char| c.is_whitespace() || c == '?')
-                        .is_empty()
-                {
-                    return VarVal::Command {
-                        decl_off: pos,
-                        states: cmd_set,
-                    };
-                }
-                if !ran && cmd_set.items.iter().any(|st| st.dirty) {
-                    self.exec_cmd(&mut cmd_set, pos, true);
-                }
-                if chain_end < end {
+                if !trailing_empty {
                     self.scan_expr(chain_end, end, state);
                 }
-                return VarVal::Path(CandidateSet::singleton(None));
+                let val = if !opened && trailing_empty {
+                    SingleVal::OpenOptions
+                } else {
+                    SingleVal::Unknown
+                };
+                let vals: Vec<_> = state
+                    .worlds
+                    .items
+                    .iter()
+                    .cloned()
+                    .map(|w| (w, val.clone()))
+                    .collect();
+                let mut ov = state.overflowed.clone();
+                ov.remove(target);
+                self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+                return;
             }
         }
-        if let Some((path_set, derived)) = self.eval_path_expr(pos, end, state, false) {
-            if derived {
-                self.check_path_set(pos, &self.env.unit_dir, &path_set);
+        if self.is_pure_path_across(state, pos, end, false) {
+            let mut vals = Vec::new();
+            let mut src_overflowed = false;
+            let mut derived_overflow = false;
+            for w in &state.worlds.items {
+                if let Some((resolved, derived, src_var)) =
+                    self.eval_path_in_world(w, pos, end, false)
+                {
+                    let ov = src_var.is_some_and(|v| state.overflowed.contains(v));
+                    src_overflowed |= ov;
+                    if derived {
+                        if let Some((val, dir_ok)) = &resolved
+                            && let Some(parts) = val.resolve(&self.env.unit_dir)
+                        {
+                            let raw = parts.join("/");
+                            self.record_parts(pos, &parts, &raw, *dir_ok);
+                        }
+                        if ov {
+                            derived_overflow = true;
+                        }
+                    }
+                    let sv = match resolved {
+                        Some((v, d)) => SingleVal::Path(v, d),
+                        None => SingleVal::Unknown,
+                    };
+                    vals.push((w.clone(), sv));
+                }
             }
-            return VarVal::Path(path_set);
+            if derived_overflow {
+                self.record_overflow(pos, "path expression");
+            }
+            let mut ov = state.overflowed.clone();
+            if src_overflowed {
+                ov.insert(target.to_owned());
+            } else {
+                ov.remove(target);
+            }
+            self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
+            return;
         }
         self.scan_expr(pos, end, state);
-        VarVal::Path(CandidateSet::singleton(None))
+        let vals: Vec<_> = state
+            .worlds
+            .items
+            .iter()
+            .cloned()
+            .map(|w| (w, SingleVal::Unknown))
+            .collect();
+        let mut ov = state.overflowed.clone();
+        ov.remove(target);
+        self.bind_in_state(target, is_define, vals, state.worlds.overflow, ov, state);
     }
 
-    fn eval_cond(
+    /// Evaluate a boolean / `let`-chain condition `env.code[start..end]` with exact `&&` and
+    /// `||` short-circuiting. Returns `(arm_true_state, false_fallthrough_state)` where
+    /// `arm_true_state` ALREADY has its inner scope pushed with any `if let` bindings defined.
+    fn eval_cond(&mut self, start: usize, end: usize, state: &FlowState) -> (FlowState, FlowState) {
+        let mut true_arms = Vec::new();
+        let mut cur_false = state.clone();
+        for (or_s, or_e) in split_top_op(self.env.code, start, end, b"||") {
+            let mut and_cur = cur_false.clone();
+            let mut arm_state = cur_false.clone();
+            arm_state.push_scope();
+            let mut and_false_exits = Vec::new();
+            for (seg_s, seg_e) in split_top_op(self.env.code, or_s, or_e, b"&&") {
+                let p = rust_source::skip_space(self.env.code, seg_s);
+                if p >= seg_e {
+                    continue;
+                }
+                if ident_at(self.env.code, p, seg_e) == Some("let") {
+                    let mut cur = rust_source::skip_space(self.env.code, p + 3);
+                    if ident_at(self.env.code, cur, seg_e) == Some("mut") {
+                        cur = rust_source::skip_space(self.env.code, cur + 3);
+                    }
+                    if let Some(ident) = ident_at(self.env.code, cur, seg_e) {
+                        let after_ident = rust_source::skip_space(self.env.code, cur + ident.len());
+                        let simple = self
+                            .env
+                            .code
+                            .as_bytes()
+                            .get(after_ident)
+                            .is_some_and(|&b| b == b'=' || b == b':');
+                        if simple
+                            && let Some(eq) = find_assign_eq(self.env.code, after_ident, seg_e)
+                        {
+                            if ident == "_" {
+                                self.scan_expr(eq + 1, seg_e, &mut arm_state);
+                            } else {
+                                self.eval_and_bind(ident, true, eq + 1, seg_e, &mut arm_state);
+                            }
+                            let mut popped = arm_state.clone();
+                            popped.drop_top_scope();
+                            and_cur = popped;
+                            and_false_exits.push(and_cur.clone());
+                            continue;
+                        }
+                    }
+                    if let Some(eq) = find_assign_eq(self.env.code, p + 3, seg_e) {
+                        self.scan_expr(eq + 1, seg_e, &mut arm_state);
+                    }
+                    let mut popped = arm_state.clone();
+                    popped.drop_top_scope();
+                    and_cur = popped;
+                    and_false_exits.push(and_cur.clone());
+                    continue;
+                }
+                self.scan_expr(p, seg_e, &mut arm_state);
+                let mut popped = arm_state.clone();
+                popped.drop_top_scope();
+                and_cur = popped;
+                and_false_exits.push(and_cur.clone());
+            }
+            true_arms.push(arm_state);
+            cur_false = if and_false_exits.is_empty() {
+                and_cur
+            } else {
+                FlowState::merge(and_false_exits)
+            };
+        }
+        (FlowState::merge(true_arms), cur_false)
+    }
+
+    fn scan_if_chain(
         &mut self,
         start: usize,
         end: usize,
         state: &mut FlowState,
-    ) -> Vec<(String, VarVal)> {
-        let mut bindings = Vec::new();
-        for (seg_s, seg_e) in split_and_chain(self.env.code, start, end) {
-            let p = rust_source::skip_space(self.env.no_comments, seg_s);
-            if p >= seg_e {
-                continue;
-            }
-            if ident_at(self.env.code, p, seg_e) == Some("let") {
-                let mut cur = rust_source::skip_space(self.env.no_comments, p + 3);
-                if ident_at(self.env.code, cur, seg_e) == Some("mut") {
-                    cur = rust_source::skip_space(self.env.no_comments, cur + 3);
-                }
-                if let Some(ident) = ident_at(self.env.code, cur, seg_e) {
-                    let after_ident =
-                        rust_source::skip_space(self.env.no_comments, cur + ident.len());
-                    let simple = self
-                        .env
-                        .code
-                        .as_bytes()
-                        .get(after_ident)
-                        .is_some_and(|&b| b == b'=' || b == b':');
-                    if simple && let Some(eq) = find_assign_eq(self.env.code, after_ident, seg_e) {
-                        let val = self.eval_binding_rhs(eq + 1, seg_e, state);
-                        if ident != "_" {
-                            bindings.push((ident.to_owned(), val));
-                        }
-                        continue;
-                    }
-                }
-                if let Some(eq) = find_assign_eq(self.env.code, p + 3, seg_e) {
-                    self.scan_expr(eq + 1, seg_e, state);
-                }
-                continue;
-            }
-            self.scan_expr(p, seg_e, state);
-        }
-        bindings
-    }
-
-    fn scan_if_chain(&mut self, start: usize, end: usize, state: &mut FlowState) -> usize {
+    ) -> (usize, BlockOutcome) {
         let mut fallthrough = state.clone();
         let mut arm_states = Vec::new();
+        let mut combined = BlockOutcome {
+            falls_through: false,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        };
         let mut cur = start;
         loop {
             let after_if = cur + 2;
             let Some((b'{', open)) = find_expr_end(self.env.code, after_if, end) else {
                 self.scan_expr(after_if, end, &mut fallthrough);
                 *state = fallthrough;
-                return end;
+                combined.falls_through = true;
+                return (end, combined);
             };
             let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}')
             else {
-                return end;
+                combined.falls_through = true;
+                return (end, combined);
             };
             let close = close.min(end);
-            let bindings = self.eval_cond(after_if, open, &mut fallthrough);
-            let mut arm = fallthrough.clone();
-            arm.push_scope();
-            for (name, val) in bindings {
-                arm.define(&name, val);
+            let (mut arm, next_false) = self.eval_cond(after_if, open, &fallthrough);
+            fallthrough = next_false;
+            let mut arm_out = self.scan_block(open + 1, close, &mut arm);
+            self.unwind_outcome(&mut arm_out);
+            combined.breaks.extend(arm_out.breaks);
+            combined.continues.extend(arm_out.continues);
+            if arm_out.falls_through {
+                self.pop_scope(&mut arm);
+                arm_states.push(arm);
             }
-            self.scan_block(open + 1, close, &mut arm);
-            self.pop_scope(&mut arm);
-            arm_states.push(arm);
 
-            let next = rust_source::skip_space(self.env.no_comments, close + 1);
+            let next = rust_source::skip_space(self.env.code, close + 1);
             if next < end && ident_at(self.env.code, next, end) == Some("else") {
-                let after_else = rust_source::skip_space(self.env.no_comments, next + 4);
+                let after_else = rust_source::skip_space(self.env.code, next + 4);
                 if after_else < end && ident_at(self.env.code, after_else, end) == Some("if") {
                     cur = after_else;
                     continue;
@@ -2963,30 +3364,48 @@ impl FlowScanner<'_, '_, '_> {
                     let Some(else_close) =
                         rust_source::matching_delimiter(self.env.code, after_else, b'{', b'}')
                     else {
-                        *state = FlowState::merge(arm_states);
-                        return end;
+                        if !arm_states.is_empty() {
+                            *state = FlowState::merge(arm_states);
+                            combined.falls_through = true;
+                        }
+                        return (end, combined);
                     };
                     let else_close = else_close.min(end);
                     fallthrough.push_scope();
-                    self.scan_block(after_else + 1, else_close, &mut fallthrough);
-                    self.pop_scope(&mut fallthrough);
-                    arm_states.push(fallthrough);
-                    *state = FlowState::merge(arm_states);
-                    return else_close + 1;
+                    let mut else_out =
+                        self.scan_block(after_else + 1, else_close, &mut fallthrough);
+                    self.unwind_outcome(&mut else_out);
+                    combined.breaks.extend(else_out.breaks);
+                    combined.continues.extend(else_out.continues);
+                    if else_out.falls_through {
+                        self.pop_scope(&mut fallthrough);
+                        arm_states.push(fallthrough);
+                    }
+                    if !arm_states.is_empty() {
+                        *state = FlowState::merge(arm_states);
+                        combined.falls_through = true;
+                    }
+                    return (else_close + 1, combined);
                 }
             }
             arm_states.insert(0, fallthrough);
             *state = FlowState::merge(arm_states);
-            return close + 1;
+            combined.falls_through = true;
+            return (close + 1, combined);
         }
     }
 
-    fn scan_match(&mut self, open: usize, close: usize, state: &mut FlowState) {
+    fn scan_match(&mut self, open: usize, close: usize, state: &mut FlowState) -> BlockOutcome {
         let bytes = self.env.code.as_bytes();
         let mut arm_states = Vec::new();
+        let mut combined = BlockOutcome {
+            falls_through: false,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        };
         let mut cur = open + 1;
         while cur < close {
-            cur = rust_source::skip_space(self.env.no_comments, cur);
+            cur = rust_source::skip_space(self.env.code, cur);
             if cur >= close {
                 break;
             }
@@ -3027,19 +3446,19 @@ impl FlowScanner<'_, '_, '_> {
             if let Some(if_pos) = guard_if {
                 self.scan_expr(if_pos + 2, arrow_pos, &mut arm);
             }
-            let body_start = rust_source::skip_space(self.env.no_comments, arrow_pos + 2);
+            let body_start = rust_source::skip_space(self.env.code, arrow_pos + 2);
             if body_start >= close {
                 self.pop_scope(&mut arm);
                 arm_states.push(arm);
                 break;
             }
-            if bytes[body_start] == b'{'
+            let mut arm_out = if bytes[body_start] == b'{'
                 && let Some(body_close) =
                     rust_source::matching_delimiter(self.env.code, body_start, b'{', b'}')
             {
                 let body_close = body_close.min(close);
-                self.scan_block(body_start + 1, body_close, &mut arm);
                 cur = body_close + 1;
+                self.scan_block(body_start + 1, body_close, &mut arm)
             } else {
                 let mut d = 0usize;
                 let mut body_end = close;
@@ -3056,19 +3475,26 @@ impl FlowScanner<'_, '_, '_> {
                     }
                     q += 1;
                 }
-                self.scan_expr(body_start, body_end, &mut arm);
                 cur = if body_end < close {
                     body_end + 1
                 } else {
                     close
                 };
+                self.scan_block(body_start, body_end, &mut arm)
+            };
+            self.unwind_outcome(&mut arm_out);
+            combined.breaks.extend(arm_out.breaks);
+            combined.continues.extend(arm_out.continues);
+            if arm_out.falls_through {
+                self.pop_scope(&mut arm);
+                arm_states.push(arm);
             }
-            self.pop_scope(&mut arm);
-            arm_states.push(arm);
         }
         if !arm_states.is_empty() {
             *state = FlowState::merge(arm_states);
+            combined.falls_through = true;
         }
+        combined
     }
 
     fn scan_loop_like(
@@ -3077,41 +3503,89 @@ impl FlowScanner<'_, '_, '_> {
         start: usize,
         end: usize,
         state: &mut FlowState,
-    ) -> usize {
+    ) -> (usize, bool) {
         let after_kw = start + kw.len();
         let Some((b'{', open)) = find_expr_end(self.env.code, after_kw, end) else {
-            return end;
+            return (end, true);
         };
         let Some(close) = rust_source::matching_delimiter(self.env.code, open, b'{', b'}') else {
-            return end;
+            return (end, true);
         };
         let close = close.min(end);
-        let bindings = if kw == "while" {
-            self.eval_cond(after_kw, open, state)
-        } else if kw == "for" {
-            if let Some(m) = re!(r"\bin\b").find(&self.env.code[after_kw..open]) {
-                self.scan_expr(after_kw + m.end(), open, state);
-            }
-            Vec::new()
-        } else {
-            Vec::new()
-        };
-        let mut body_state = state.clone();
-        body_state.push_scope();
-        for (name, val) in bindings {
-            body_state.define(&name, val);
+        if kw == "for"
+            && let Some(m) = re!(r"\bin\b").find(&self.env.code[after_kw..open])
+        {
+            self.scan_expr(after_kw + m.end(), open, state);
         }
-        self.scan_block(open + 1, close, &mut body_state);
-        self.pop_scope(&mut body_state);
-        *state = FlowState::merge(vec![state.clone(), body_state]);
-        close + 1
+        let saved_emit = self.emit;
+        self.emit = false;
+        let mut head = state.clone();
+        for _ in 0..(MAX_PATH_CANDIDATES + 2) {
+            let mut body_state = if kw == "while" {
+                let (arm, _) = self.eval_cond(after_kw, open, &head);
+                arm
+            } else {
+                let mut s = head.clone();
+                s.push_scope();
+                s
+            };
+            let mut out = self.scan_block(open + 1, close, &mut body_state);
+            self.unwind_outcome(&mut out);
+            let mut back_edges = Vec::new();
+            if out.falls_through {
+                self.pop_scope(&mut body_state);
+                back_edges.push(body_state);
+            }
+            back_edges.extend(out.continues);
+            if back_edges.is_empty() {
+                break;
+            }
+            let mut next_head = head.clone();
+            for b in back_edges {
+                next_head.merge_from(&b);
+            }
+            if next_head == head {
+                break;
+            }
+            head = next_head;
+        }
+        self.emit = saved_emit;
+
+        let (mut body_state, cond_false) = if kw == "while" {
+            let (arm, f) = self.eval_cond(after_kw, open, &head);
+            (arm, Some(f))
+        } else {
+            let mut s = head.clone();
+            s.push_scope();
+            (s, None)
+        };
+        let mut out = self.scan_block(open + 1, close, &mut body_state);
+        self.unwind_outcome(&mut out);
+        if out.falls_through {
+            self.pop_scope(&mut body_state);
+        }
+        let mut exits = Vec::new();
+        if kw == "while" {
+            if let Some(f) = cond_false {
+                exits.push(f);
+            }
+        } else if kw == "for" {
+            exits.push(head);
+        }
+        exits.extend(out.breaks);
+        if exits.is_empty() {
+            return (close + 1, false);
+        }
+        *state = FlowState::merge(exits);
+        (close + 1, true)
     }
 
-    fn scan_block(&mut self, start: usize, end: usize, state: &mut FlowState) {
+    fn scan_block(&mut self, start: usize, end: usize, state: &mut FlowState) -> BlockOutcome {
         let bytes = self.env.code.as_bytes();
+        let mut outcome = BlockOutcome::fallthrough();
         let mut pos = start;
         while pos < end {
-            pos = rust_source::skip_space(self.env.no_comments, pos);
+            pos = rust_source::skip_space(self.env.code, pos);
             if pos >= end {
                 break;
             }
@@ -3125,7 +3599,7 @@ impl FlowScanner<'_, '_, '_> {
                 if bytes.get(cur) == Some(&b'!') {
                     cur += 1;
                 }
-                cur = rust_source::skip_space(self.env.no_comments, cur);
+                cur = rust_source::skip_space(self.env.code, cur);
                 if cur < end
                     && bytes[cur] == b'['
                     && let Some(close) =
@@ -3134,7 +3608,7 @@ impl FlowScanner<'_, '_, '_> {
                     pos = (close + 1).min(end);
                     continue;
                 }
-                pos += 1;
+                pos = next_char_pos(self.env.code, pos);
                 continue;
             }
             if bytes[pos] == b'\'' {
@@ -3142,7 +3616,7 @@ impl FlowScanner<'_, '_, '_> {
                 while cur < end && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
                     cur += 1;
                 }
-                cur = rust_source::skip_space(self.env.no_comments, cur);
+                cur = rust_source::skip_space(self.env.code, cur);
                 if cur < end && bytes[cur] == b':' {
                     pos = cur + 1;
                     continue;
@@ -3153,16 +3627,23 @@ impl FlowScanner<'_, '_, '_> {
                 {
                     let close = close.min(end);
                     state.push_scope();
-                    self.scan_block(pos + 1, close, state);
+                    let mut inner = self.scan_block(pos + 1, close, state);
+                    self.unwind_outcome(&mut inner);
+                    outcome.breaks.extend(inner.breaks);
+                    outcome.continues.extend(inner.continues);
+                    if !inner.falls_through {
+                        outcome.falls_through = false;
+                        break;
+                    }
                     self.pop_scope(state);
                     pos = close + 1;
                     continue;
                 }
-                pos += 1;
+                pos = next_char_pos(self.env.code, pos);
                 continue;
             }
             if let Some(word) = ident_at(self.env.code, pos, end) {
-                let after = rust_source::skip_space(self.env.no_comments, pos + word.len());
+                let after = rust_source::skip_space(self.env.code, pos + word.len());
                 match word {
                     "pub" => {
                         if after < end
@@ -3180,14 +3661,6 @@ impl FlowScanner<'_, '_, '_> {
                         if ident_at(self.env.code, after, end) == Some("crate") {
                             let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
                             pos = (semi + 1).min(end);
-                            continue;
-                        }
-                        if after < end && self.env.no_comments.as_bytes()[after] == b'"' {
-                            let mut cur = after + 1;
-                            while cur < end && self.env.no_comments.as_bytes()[cur] != b'"' {
-                                cur += 1;
-                            }
-                            pos = (cur + 1).min(end);
                             continue;
                         }
                         pos = after;
@@ -3229,8 +3702,10 @@ impl FlowScanner<'_, '_, '_> {
                             {
                                 let close = close.min(end);
                                 let mut fresh = FlowState::new();
-                                self.scan_block(term_pos + 1, close, &mut fresh);
-                                self.pop_all(&mut fresh);
+                                let inner = self.scan_block(term_pos + 1, close, &mut fresh);
+                                if inner.falls_through {
+                                    self.pop_all(&mut fresh);
+                                }
                                 pos = close + 1;
                                 continue;
                             }
@@ -3261,10 +3736,10 @@ impl FlowScanner<'_, '_, '_> {
                         continue;
                     }
                     "macro_rules" if after < end && bytes[after] == b'!' => {
-                        let name_pos = rust_source::skip_space(self.env.no_comments, after + 1);
+                        let name_pos = rust_source::skip_space(self.env.code, after + 1);
                         let after_name = ident_at(self.env.code, name_pos, end)
                             .map_or(name_pos, |n| name_pos + n.len());
-                        let delim = rust_source::skip_space(self.env.no_comments, after_name);
+                        let delim = rust_source::skip_space(self.env.code, after_name);
                         if delim < end && matches!(bytes[delim], b'{' | b'(' | b'[') {
                             let open_b = bytes[delim];
                             let close_b = closing_delimiter(open_b);
@@ -3274,20 +3749,64 @@ impl FlowScanner<'_, '_, '_> {
                                 open_b,
                                 close_b,
                             ) {
-                                pos = (close + 1).min(end);
+                                let close = close.min(end);
+                                let mut fresh = FlowState::new();
+                                self.scan_expr(delim + 1, close, &mut fresh);
+                                self.pop_all(&mut fresh);
+                                pos = close + 1;
                                 continue;
                             }
                         }
+                    }
+                    "return" => {
+                        let stmt_end = find_stmt_end(self.env.code, after, end);
+                        if after < stmt_end {
+                            self.scan_expr(after, stmt_end, state);
+                        }
+                        outcome.falls_through = false;
+                        break;
+                    }
+                    "break" => {
+                        let mut cur = after;
+                        if cur < end && bytes[cur] == b'\'' {
+                            cur += 1;
+                            while cur < end
+                                && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_')
+                            {
+                                cur += 1;
+                            }
+                            cur = rust_source::skip_space(self.env.code, cur);
+                        }
+                        let stmt_end = find_stmt_end(self.env.code, cur, end);
+                        if cur < stmt_end {
+                            self.scan_expr(cur, stmt_end, state);
+                        }
+                        outcome.breaks.push(state.clone());
+                        outcome.falls_through = false;
+                        break;
+                    }
+                    "continue" => {
+                        outcome.continues.push(state.clone());
+                        outcome.falls_through = false;
+                        break;
+                    }
+                    "panic" | "unreachable" | "todo" | "unimplemented"
+                        if after < end && bytes[after] == b'!' =>
+                    {
+                        let stmt_end = find_stmt_end(self.env.code, pos, end);
+                        self.scan_expr(pos, stmt_end, state);
+                        outcome.falls_through = false;
+                        break;
                     }
                     "let" => {
                         let semi = find_stmt_semi(self.env.code, after, end).unwrap_or(end);
                         let mut cur = after;
                         if ident_at(self.env.code, cur, semi) == Some("mut") {
-                            cur = rust_source::skip_space(self.env.no_comments, cur + 3);
+                            cur = rust_source::skip_space(self.env.code, cur + 3);
                         }
                         if let Some(ident) = ident_at(self.env.code, cur, semi) {
                             let after_ident =
-                                rust_source::skip_space(self.env.no_comments, cur + ident.len());
+                                rust_source::skip_space(self.env.code, cur + ident.len());
                             let simple = after_ident >= semi
                                 || matches!(bytes[after_ident], b';' | b':' | b'=');
                             if simple {
@@ -3295,11 +3814,26 @@ impl FlowScanner<'_, '_, '_> {
                                     if ident == "_" {
                                         self.scan_expr(eq + 1, semi, state);
                                     } else {
-                                        let val = self.eval_binding_rhs(eq + 1, semi, state);
-                                        state.define(ident, val);
+                                        self.eval_and_bind(ident, true, eq + 1, semi, state);
                                     }
                                 } else if ident != "_" {
-                                    state.define(ident, VarVal::Path(CandidateSet::default()));
+                                    let vals: Vec<_> = state
+                                        .worlds
+                                        .items
+                                        .iter()
+                                        .cloned()
+                                        .map(|w| (w, SingleVal::Uninit))
+                                        .collect();
+                                    let mut ov = state.overflowed.clone();
+                                    ov.remove(ident);
+                                    self.bind_in_state(
+                                        ident,
+                                        true,
+                                        vals,
+                                        state.worlds.overflow,
+                                        ov,
+                                        state,
+                                    );
                                 }
                                 pos = (semi + 1).min(end);
                                 continue;
@@ -3312,11 +3846,24 @@ impl FlowScanner<'_, '_, '_> {
                         continue;
                     }
                     "if" => {
-                        pos = self.scan_if_chain(pos, end, state);
+                        let (next_pos, if_out) = self.scan_if_chain(pos, end, state);
+                        outcome.breaks.extend(if_out.breaks);
+                        outcome.continues.extend(if_out.continues);
+                        if !if_out.falls_through {
+                            outcome.falls_through = false;
+                            break;
+                        }
+                        pos = next_pos;
                         continue;
                     }
                     "while" | "for" | "loop" => {
-                        pos = self.scan_loop_like(word, pos, end, state);
+                        let (next_pos, falls_through) =
+                            self.scan_loop_like(word, pos, end, state);
+                        if !falls_through {
+                            outcome.falls_through = false;
+                            break;
+                        }
+                        pos = next_pos;
                         continue;
                     }
                     "match" => {
@@ -3326,7 +3873,13 @@ impl FlowScanner<'_, '_, '_> {
                         {
                             let close = close.min(end);
                             self.scan_expr(after, open, state);
-                            self.scan_match(open, close, state);
+                            let m_out = self.scan_match(open, close, state);
+                            outcome.breaks.extend(m_out.breaks);
+                            outcome.continues.extend(m_out.continues);
+                            if !m_out.falls_through {
+                                outcome.falls_through = false;
+                                break;
+                            }
                             pos = close + 1;
                             continue;
                         }
@@ -3338,15 +3891,14 @@ impl FlowScanner<'_, '_, '_> {
                         {
                             let stmt_end =
                                 find_stmt_semi(self.env.code, after + 1, end).unwrap_or(end);
-                            let val = self.eval_binding_rhs(after + 1, stmt_end, state);
-                            state.assign(word, val);
+                            self.eval_and_bind(word, false, after + 1, stmt_end, state);
                             pos = (stmt_end + 1).min(end);
                             continue;
                         }
                     }
                 }
             }
-            let stmt_end = find_stmt_end(self.env.code, self.env.no_comments, pos, end);
+            let stmt_end = find_stmt_end(self.env.code, pos, end);
             self.scan_expr(pos, stmt_end, state);
             pos = if stmt_end < end && bytes[stmt_end] == b';' {
                 stmt_end + 1
@@ -3354,9 +3906,10 @@ impl FlowScanner<'_, '_, '_> {
                 stmt_end
             };
             if pos <= prev_pos {
-                pos = prev_pos + 1;
+                pos = next_char_pos(self.env.code, prev_pos);
             }
         }
+        outcome
     }
 
     fn scan_expr(&mut self, start: usize, end: usize, state: &mut FlowState) {
@@ -3369,7 +3922,7 @@ impl FlowScanner<'_, '_, '_> {
         );
         let mut pos = start;
         while pos < end {
-            pos = rust_source::skip_space(self.env.no_comments, pos);
+            pos = rust_source::skip_space(self.env.code, pos);
             if pos >= end {
                 break;
             }
@@ -3382,24 +3935,28 @@ impl FlowScanner<'_, '_, '_> {
                     if is_closure {
                         let mut body_state = state.clone();
                         body_state.push_scope();
-                        self.scan_block(pos + 1, close, &mut body_state);
-                        self.pop_scope(&mut body_state);
-                        *state = FlowState::merge(vec![state.clone(), body_state]);
+                        let inner = self.scan_block(pos + 1, close, &mut body_state);
+                        if inner.falls_through {
+                            self.pop_scope(&mut body_state);
+                            *state = FlowState::merge(vec![state.clone(), body_state]);
+                        }
                     } else {
                         state.push_scope();
-                        self.scan_block(pos + 1, close, state);
-                        self.pop_scope(state);
+                        let inner = self.scan_block(pos + 1, close, state);
+                        if inner.falls_through {
+                            self.pop_scope(state);
+                        }
                     }
                     pos = close + 1;
                     continue;
                 }
-                pos += 1;
+                pos = next_char_pos(self.env.code, pos);
                 continue;
             }
             if !preceded_by_dot(self.env.code, pos) {
                 let slice = &self.env.code[pos..end];
                 if let Some(m) = oo_re.find(slice) {
-                    let calls = method_chain(self.env.code, self.env.no_comments, pos + m.end());
+                    let calls = method_chain(self.env.code, pos + m.end());
                     let mut chain_end = pos + m.end();
                     for (name, a_start, a_end, off) in calls {
                         if a_end >= end {
@@ -3422,8 +3979,18 @@ impl FlowScanner<'_, '_, '_> {
                         && close < end
                     {
                         self.scan_expr(open + 1, close, state);
-                        let mut cmd_set = CandidateSet::singleton(CmdState::new(self.unit_vec()));
-                        let calls = method_chain(self.env.code, self.env.no_comments, close + 1);
+                        let tmp = "$cmd_tmp";
+                        let unit = self.unit_vec();
+                        let mut tmp_state = FlowState::empty();
+                        tmp_state.worlds.overflow = state.worlds.overflow;
+                        tmp_state.overflowed = state.overflowed.clone();
+                        for w in &state.worlds.items {
+                            let mut nw = w.clone();
+                            nw.push_scope();
+                            nw.define(tmp, SingleVal::new_command(pos, unit.clone()));
+                            tmp_state.insert_world(nw);
+                        }
+                        let calls = method_chain(self.env.code, close + 1);
                         let mut chain_end = close + 1;
                         for (name, a_start, a_end, off) in calls {
                             if a_end >= end {
@@ -3431,20 +3998,18 @@ impl FlowScanner<'_, '_, '_> {
                             }
                             chain_end = a_end + 1;
                             if name == "current_dir" {
-                                let cwds = self.eval_cmd_cwd((a_start, a_end), state);
-                                Self::apply_cmd_cwd(&mut cmd_set, &cwds);
+                                self.apply_cmd_cwd_span(tmp, (a_start, a_end), &mut tmp_state);
                             } else if name == "arg" {
-                                let args = self.eval_cmd_arg((a_start, a_end), state);
-                                Self::apply_cmd_arg(&mut cmd_set, &args);
+                                self.apply_cmd_arg_span(tmp, (a_start, a_end), &mut tmp_state);
                             } else if matches!(name, "status" | "output" | "spawn") {
-                                self.exec_cmd(&mut cmd_set, off, false);
+                                self.exec_cmd_var(tmp, off, &mut tmp_state);
                             } else {
-                                self.scan_expr(a_start, a_end, state);
+                                self.scan_expr(a_start, a_end, &mut tmp_state);
                             }
                         }
-                        if cmd_set.items.iter().any(|st| st.dirty) {
-                            self.exec_cmd(&mut cmd_set, pos, true);
-                        }
+                        self.pop_scope(&mut tmp_state);
+                        tmp_state.overflowed.remove(tmp);
+                        *state = tmp_state;
                         pos = chain_end;
                         continue;
                     }
@@ -3471,13 +4036,7 @@ impl FlowScanner<'_, '_, '_> {
                         && let Some(parts) = final_val.resolve(&self.env.unit_dir)
                     {
                         let raw = parts.join("/");
-                        self.hits.parts(
-                            pos,
-                            &parts,
-                            &raw,
-                            self.is_build_rs || final_dir_ok,
-                            !self.is_build_rs,
-                        );
+                        self.record_parts(pos, &parts, &raw, final_dir_ok);
                     }
                     pos = chain_end.min(end);
                     continue;
@@ -3488,11 +4047,13 @@ impl FlowScanner<'_, '_, '_> {
                 if !preceded_by_dot_or_colon(self.env.code, pos) {
                     match word {
                         "if" => {
-                            pos = self.scan_if_chain(pos, end, state);
+                            let (next_pos, _) = self.scan_if_chain(pos, end, state);
+                            pos = next_pos;
                             continue;
                         }
                         "while" | "for" | "loop" => {
-                            pos = self.scan_loop_like(word, pos, end, state);
+                            let (next_pos, _) = self.scan_loop_like(word, pos, end, state);
+                            pos = next_pos;
                             continue;
                         }
                         "match" => {
@@ -3509,7 +4070,7 @@ impl FlowScanner<'_, '_, '_> {
                         }
                         _ => {}
                     }
-                    let next = rust_source::skip_space(self.env.no_comments, word_end);
+                    let next = rust_source::skip_space(self.env.code, word_end);
                     if next < end
                         && bytes[next] == b'('
                         && !self.imported_fs.is_empty()
@@ -3528,78 +4089,59 @@ impl FlowScanner<'_, '_, '_> {
                         pos = close + 1;
                         continue;
                     }
-                    if let Some(kind) = state.get(word).cloned() {
-                        match kind {
-                            VarVal::OpenOptions => {
-                                let calls =
-                                    method_chain(self.env.code, self.env.no_comments, word_end);
-                                let mut chain_end = word_end;
-                                for (name, a_start, a_end, off) in calls {
-                                    if a_end >= end {
-                                        break;
-                                    }
-                                    chain_end = a_end + 1;
-                                    if name == "open" {
-                                        self.check_path_arg(
-                                            off,
-                                            &self.env.unit_dir,
-                                            (a_start, a_end),
-                                            state,
-                                        );
-                                    } else {
-                                        self.scan_expr(a_start, a_end, state);
-                                    }
+                    if state.has_var(word) {
+                        if state.has_open_options(word) {
+                            let calls = method_chain(self.env.code, word_end);
+                            let mut chain_end = word_end;
+                            for (name, a_start, a_end, off) in calls {
+                                if a_end >= end {
+                                    break;
                                 }
-                                pos = chain_end;
-                                continue;
-                            }
-                            VarVal::Command { .. } => {
-                                let calls =
-                                    method_chain(self.env.code, self.env.no_comments, word_end);
-                                let mut chain_end = word_end;
-                                for (name, a_start, a_end, off) in calls {
-                                    if a_end >= end {
-                                        break;
-                                    }
-                                    chain_end = a_end + 1;
-                                    if name == "current_dir" {
-                                        let cwds = self.eval_cmd_cwd((a_start, a_end), state);
-                                        if let Some(VarVal::Command { states, .. }) =
-                                            state.get_mut(word)
-                                        {
-                                            Self::apply_cmd_cwd(states, &cwds);
-                                        }
-                                    } else if name == "arg" {
-                                        let args = self.eval_cmd_arg((a_start, a_end), state);
-                                        if let Some(VarVal::Command { states, .. }) =
-                                            state.get_mut(word)
-                                        {
-                                            Self::apply_cmd_arg(states, &args);
-                                        }
-                                    } else if matches!(name, "status" | "output" | "spawn") {
-                                        if let Some(VarVal::Command { states, .. }) =
-                                            state.get_mut(word)
-                                        {
-                                            let mut copy = states.clone();
-                                            self.exec_cmd(&mut copy, off, false);
-                                            *states = copy;
-                                        }
-                                    } else {
-                                        self.scan_expr(a_start, a_end, state);
-                                    }
+                                chain_end = a_end + 1;
+                                if name == "open" {
+                                    self.check_path_arg(
+                                        off,
+                                        &self.env.unit_dir,
+                                        (a_start, a_end),
+                                        state,
+                                    );
+                                } else {
+                                    self.scan_expr(a_start, a_end, state);
                                 }
-                                pos = chain_end;
-                                continue;
                             }
-                            VarVal::Path(var_set) => {
-                                let calls =
-                                    method_chain(self.env.code, self.env.no_comments, word_end);
-                                let has_join = calls.iter().any(|&(name, _, a_end, _)| {
-                                    a_end < end && matches!(name, "join" | "canonicalize")
-                                });
-                                if has_join {
-                                    let mut chain_end = word_end;
-                                    for (val, dir_ok) in var_set.items.iter().flatten() {
+                            pos = chain_end;
+                            continue;
+                        }
+                        if state.has_command(word) {
+                            let calls = method_chain(self.env.code, word_end);
+                            let mut chain_end = word_end;
+                            for (name, a_start, a_end, off) in calls {
+                                if a_end >= end {
+                                    break;
+                                }
+                                chain_end = a_end + 1;
+                                if name == "current_dir" {
+                                    self.apply_cmd_cwd_span(word, (a_start, a_end), state);
+                                } else if name == "arg" {
+                                    self.apply_cmd_arg_span(word, (a_start, a_end), state);
+                                } else if matches!(name, "status" | "output" | "spawn") {
+                                    self.exec_cmd_var(word, off, state);
+                                } else {
+                                    self.scan_expr(a_start, a_end, state);
+                                }
+                            }
+                            pos = chain_end;
+                            continue;
+                        }
+                        if state.has_path_like(word) {
+                            let calls = method_chain(self.env.code, word_end);
+                            let has_join = calls.iter().any(|&(name, _, a_end, _)| {
+                                a_end < end && matches!(name, "join" | "canonicalize")
+                            });
+                            if has_join {
+                                let mut chain_end = word_end;
+                                for w in &state.worlds.items {
+                                    if let Some(SingleVal::Path(val, dir_ok)) = w.get(word) {
                                         let (ce, resolved) = walk_join_chain(
                                             self.env,
                                             word_end,
@@ -3612,24 +4154,18 @@ impl FlowScanner<'_, '_, '_> {
                                                 final_val.resolve(&self.env.unit_dir)
                                         {
                                             let raw = parts.join("/");
-                                            self.hits.parts(
-                                                pos,
-                                                &parts,
-                                                &raw,
-                                                self.is_build_rs || final_dir_ok,
-                                                !self.is_build_rs,
-                                            );
+                                            self.record_parts(pos, &parts, &raw, final_dir_ok);
                                         }
                                     }
-                                    if var_set.overflow {
-                                        self.hits.overflow(pos, "path expression");
-                                    }
-                                    if chain_end == word_end {
-                                        chain_end = chain_end_pos(&calls, word_end).min(end);
-                                    }
-                                    pos = chain_end;
-                                    continue;
                                 }
+                                if state.overflowed.contains(word) {
+                                    self.record_overflow(pos, "path expression");
+                                }
+                                // Only advance over literal `.join(...)`/`.canonicalize()`
+                                // segments consumed by `walk_join_chain`, so any following
+                                // `.join(nested_expr)` still has its argument scanned.
+                                pos = chain_end;
+                                continue;
                             }
                         }
                     }
@@ -3637,9 +4173,9 @@ impl FlowScanner<'_, '_, '_> {
                 pos = word_end;
                 continue;
             }
-            pos += 1;
+            pos = next_char_pos(self.env.code, pos);
             if pos <= prev_pos {
-                pos = prev_pos + 1;
+                pos = next_char_pos(self.env.code, prev_pos);
             }
         }
     }
@@ -3746,11 +4282,14 @@ fn rust_unit_reads(
         mods: &mods,
         imported_fs: &imported_fs,
         is_build_rs: rel == "build.rs",
+        emit: true,
         hits: &mut hits,
     };
     let mut state = FlowState::new();
-    scanner.scan_block(0, code.len(), &mut state);
-    scanner.pop_all(&mut state);
+    let out = scanner.scan_block(0, code.len(), &mut state);
+    if out.falls_through {
+        scanner.pop_all(&mut state);
+    }
 
     hits.hits
 }
@@ -4106,22 +4645,32 @@ pub fn check(input: &Input) -> Result<Report> {
             }
         } else {
             let file_hits = rust_unit_reads(path, unit, rel, &text, &units, windows);
-            let mut reported_lines: BTreeSet<usize> = BTreeSet::new();
+            let mut reported_reads: BTreeSet<(usize, String)> = BTreeSet::new();
+            let mut reported_offsets: BTreeSet<usize> = BTreeSet::new();
             for hit in &file_hits {
-                if let UnitReadHit::Read { line, target, raw } = hit
+                if let UnitReadHit::Read {
+                    offset,
+                    line,
+                    target,
+                    raw,
+                } = hit
                     && !declared(unit, target)
+                    && reported_reads.insert((*offset, target.clone()))
                 {
                     let msg = unit_read_message(target, raw);
                     out.push(Finding::new("unit-read", path, msg).at(*line));
-                    reported_lines.insert(*line);
+                    reported_offsets.insert(*offset);
                 }
             }
             for hit in file_hits {
-                if let UnitReadHit::Overflow { line, detail } = hit
-                    && !reported_lines.contains(&line)
+                if let UnitReadHit::Overflow {
+                    offset,
+                    line,
+                    detail,
+                } = hit
+                    && reported_offsets.insert(offset)
                 {
                     out.push(Finding::new("unit-read", path, detail).at(line));
-                    reported_lines.insert(line);
                 }
             }
         }
@@ -5068,6 +5617,36 @@ mod tests {
             ),
             (
                 "units/tree/build.rs",
+                "macro_rules! load { () => { std::fs::read_to_string(\"../cap/unit.toml\") } }\nfn main() { let _ = load!(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main(temp: &tempfile::TempDir) { let base = temp.path(); let _ = base.join(std::fs::read_to_string(\"../cap/unit.toml\").unwrap()); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main() { let mut p = std::path::PathBuf::from(\"src\"); for _ in 0..2 { let _ = std::fs::read(p.join(\"cap/unit.toml\")); p = std::path::PathBuf::from(\"..\"); } }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
+                "fn main(flag: bool) { let mut p = std::path::PathBuf::from(\"src\"); match flag { true => p = std::path::PathBuf::from(\"..\"), false => p = std::path::PathBuf::from(\"tests\") } let _ = std::fs::read(p.join(\"cap/unit.toml\")); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t() { let mut c = std::process::Command::new(\"cat\"); let c = c.arg(\"../cap/unit.toml\"); let _ = c.status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/tests/integration.rs",
+                "fn t(flag: bool) { let mut c = std::process::Command::new(\"cat\"); if flag && c.current_dir(\"src\").status().is_ok() {} let _ = c.arg(\"../cap/unit.toml\").status(); }\n",
+                "`cap`",
+            ),
+            (
+                "units/tree/build.rs",
                 "fn main() { let _ = std::fs::copy(\"input\", std::fs::read_to_string(std::path::Path::new(\"../cap/unit.toml\")).unwrap()); }\n",
                 "`cap`",
             ),
@@ -5216,6 +5795,25 @@ mod tests {
             assert!(found[0].2.contains(needle), "{found:?}");
         }
 
+        // A concrete undeclared read and an independent overflowing command on the same line
+        // both report findings (deduplicated by expression offset, not line).
+        let mut same_line = String::from(
+            "fn t(flag: bool) {\n    let mut c = std::process::Command::new(\"cat\");\n",
+        );
+        for i in 0..32 {
+            same_line.push_str(&format!("    if flag {{ c.current_dir(\"d{i:02}\"); }}\n"));
+        }
+        same_line.push_str("    if flag { c.current_dir(\"..\"); }\n");
+        same_line.push_str(
+            "    let _ = std::fs::read(\"../cap/unit.toml\"); let _ = c.arg(\"cap/unit.toml\").status();\n}\n",
+        );
+        let mut mem = with_unit_reads(None);
+        set(&mut mem, "units/tree/tests/integration.rs", &same_line);
+        let found = findings(mem);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().any(|f| f.2.contains("`cap`")), "{found:?}");
+        assert!(found.iter().any(|f| f.2.contains("limit")), "{found:?}");
+
         // Declaring `tree -> cap` in `units/checks/unit-reads.tsv` permits all of those reads.
         let mut declared = with_unit_reads(Some("# declared\ntree\tcap\tshared test fixture\n"));
         set(
@@ -5297,7 +5895,9 @@ mod tests {
              const WIN_DRV: &str = include_str!(\"C:/units/cap/unit.toml\");\n\
              const WIN_UNC: &str = include_str!(r\"\\\\server\\share\\cap\\unit.toml\");\n\
              const PARTIAL: &str = include_str!(concat!(\"../../ca\", env!(\"X\")));\n\
-             fn isolated(temp: &tempfile::TempDir, other: &mut MyStore, flag: bool, a: bool, b: bool) {\n\
+             fn isolated(temp: &tempfile::TempDir, other: &mut MyStore, flag: bool, a: bool, b: bool, digest: &str) {\n\
+                 let end = format!(\"…{}\", &digest[..16]);\n\
+                 let _ = end;\n\
                  let _ = temp.path().join(\"../cap/unit.toml\");\n\
                  let _ = std::path::Path::new(\"src\").join(\"../cap/unit.toml\");\n\
                  let _ = other.open(\"../cap/unit.toml\");\n\
@@ -5311,11 +5911,18 @@ mod tests {
                  let mut nested = std::path::PathBuf::from(\"..\");\n\
                  if a { if b { nested = std::path::PathBuf::from(\"src\"); } else { nested = std::path::PathBuf::from(\"tests\"); } } else { nested = std::path::PathBuf::from(\"data\"); }\n\
                  let _ = std::fs::read(nested.join(\"cap/unit.toml\"));\n\
+                 let mut looped = std::path::PathBuf::from(\"..\");\n\
+                 loop { looped = std::path::PathBuf::from(\"src\"); break; }\n\
+                 let _ = std::fs::read(looped.join(\"cap/unit.toml\"));\n\
                  let mut c1 = std::process::Command::new(\"cat\");\n\
                  if flag { c1.current_dir(\"..\"); } else { c1.current_dir(\"src\"); c1.arg(\"cap/unit.toml\"); }\n\
                  let _ = c1.status();\n\
                  let mut c2 = std::process::Command::new(\"cat\");\n\
                  if a { if b { c2.current_dir(\"..\"); } else { let _ = c2.arg(\"cap/unit.toml\").status(); } }\n\
+                 let mut c3 = std::process::Command::new(\"cat\");\n\
+                 let corr;\n\
+                 if flag { c3.current_dir(\"..\"); corr = std::path::PathBuf::from(\"tree/unit.toml\"); } else { c3.current_dir(\"src\"); corr = std::path::PathBuf::from(\"cap/unit.toml\"); }\n\
+                 let _ = c3.arg(corr).status();\n\
                  let mut two = std::path::PathBuf::from(\"src\");\n\
                  if flag { two = std::path::PathBuf::from(\"..\"); two = std::path::PathBuf::from(\"tests\"); }\n\
                  let _ = std::fs::read(two.join(\"cap/unit.toml\"));\n\
@@ -5325,6 +5932,11 @@ mod tests {
                  let _ = std::fs::read(cloned.join(\"cap/unit.toml\"));\n\
                  if let local = std::path::PathBuf::from(\"..\") { let _ = local; }\n\
                  let _ = local.join(\"cap/unit.toml\");\n\
+             }\n\
+             fn early_return(flag: bool) {\n\
+                 let mut p = std::path::PathBuf::from(\"src\");\n\
+                 if flag { p = std::path::PathBuf::from(\"..\"); return; }\n\
+                 let _ = std::fs::read(p.join(\"cap/unit.toml\"));\n\
              }\n",
         );
         assert_eq!(judged(mem), []);
