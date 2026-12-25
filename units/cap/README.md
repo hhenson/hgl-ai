@@ -198,6 +198,21 @@ fetch profile also denies `.git`, after every grant, and uses a private writable
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
 
+On macOS cap adds the single-user rules (`profiles/single-user.sb`, for a seat also
+`single-user-seat.sb`) to every profile when `single-user` in its `HOME` is a directory,
+which only the single-user install makes (hgl-ai#5423). It adds none only when that `HOME`
+is there and has no such entry. No `HOME`, one that cannot be read, or a `single-user`
+that is a link or a file is an error, and the command does not start. The rules deny
+`/bin/launchctl`, the account's preferences and all process information. A seat then
+connects on loopback to one port only: that of `HGL_AI_NOTE_ENDPOINT`, its turn's bridge,
+or 443 without it. An endpoint that is not a loopback address is an error.
+
+Cap counts and limits such a run as any other, since it is itself outside the rules. A
+plain cap inside the run cannot read its processes. Its result, time limit and stop work as
+elsewhere, but its memory limit does not act and it reports no peak: the outer limit holds.
+When its command ends it signals what is left of the command's process group. A process
+that left the group stays until the outer cap drains the run.
+
 On macOS, while a sandboxed command runs, a process count that a fork or an exit made
 incomplete is a lower bound: the memory limit applies to what it saw. Two settings in
 `[cap]` of the host file govern such counts. `census_limit` (`"60s"`, `"0"` never) stops

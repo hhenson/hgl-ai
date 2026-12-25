@@ -185,6 +185,9 @@ impl crate::plan::Manager for Host<'_> {
     fn health(&self, paths: &Paths) -> Result<()> {
         health(self.profile, paths)
     }
+    fn live_limits(&self, p: &Profile, paths: &Paths) -> Result<()> {
+        live_limits(p, paths)
+    }
     fn loaded(&self) -> Result<String> {
         loaded(self.profile)
     }
@@ -313,13 +316,17 @@ fn check_varz(varz: &serde_json::Value, p: &Profile, store: &Path) -> Result<()>
     Ok(())
 }
 
+pub fn live_limits(p: &Profile, paths: &Paths) -> Result<()> {
+    let store = paths.root.join("store/jetstream");
+    check_varz(&monitor(p, "varz")?, p, &store)
+}
+
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
     ensure!(
         monitor(p, "healthz?js-enabled-only=true")?["status"] == "ok",
         "JetStream health failed"
     );
-    let store = paths.root.join("store/jetstream");
-    check_varz(&monitor(p, "varz")?, p, &store)?;
+    live_limits(p, paths)?;
     report!("server healthy, storage bounds verified");
     Ok(())
 }

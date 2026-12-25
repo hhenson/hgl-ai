@@ -1,11 +1,13 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor or reviewer turn, or an
+`roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread or says what matters in an event. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread or says what matters in
+an event, or a debugger's for one failed build or test run. The bridge supplies the binding,
+deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -26,7 +28,8 @@ the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 An Agy run gets cap's `--terminal`, since Agy opens a pseudo-terminal for
-each command of its agent. It then reaches every terminal of its account
+each command of its agent, and so does a debugger's, for the program that it
+starts. It then reaches every terminal of its account
 (units/cap/README.md), so nobody works by hand in that account's own login.
 The settings are `[roles]` of the host file, read again whenever one
 acts. A bad table is refused whole, the last good one stays in force, and
@@ -305,6 +308,34 @@ can be corrected, and at the pushed commit, which decides.
 choice is of a build. It names no host, and the lander's gates stay as
 they are.
 
+## Tests by a test writer
+
+A `note.write-tests.v1` starts a turn of the worker `test` with the role `test-writer`
+(#5372, workflow 9). `times` is 1 where the note has none.
+
+| Step | What the role does |
+| --- | --- |
+| The commit | reads `doc.builder.build.<build>` through the bridge |
+| The tree | `tree copy` with purpose `test`, at that commit, or at the merge that a gate built; for an ask that has pushed tests, at those |
+| Leave to run | `prepared` with `writes` false: a probe branch is not the task's |
+| The round end | one commit, pushed to `probe/q<issue>-tests-<digest of the ask>` |
+| `hgl-ai roles run-tests --steps A,B` | after the push, a `custom` `req.builder.run` for the build under test, in the test tree, with the `times` of the ask |
+| `note send --kind report` | after the push, a `note.report` to the asker with branch and head, then `evt.roles.done` with the ask |
+
+A turn has exactly one of the last two or a `blocked` note, and fails without any. Where the
+push is refused or the run fails, neither goes out. A `note.build` or `note.test`
+starts the next turn of the ask. Every other kind of `note send` is refused, and so is
+`hgl-ai ask`. A new ask takes the place of the one before it.
+
+The open ask is kept in `<tree>.ask.json` in the role's state directory, since `tree
+copy` needs the commit before it names the place. It also says where a run began whose
+work is not pushed. The next turn commits and pushes that first. Files that the commit's
+check refuses are dropped then: `tree copy` moves no tree that has them. After a new
+binding, perhaps on another host, the ask comes from the request's `history` and the
+head of its tests from the handoff.
+
+No unit sends the note yet, and an implementor's `--kind write-tests` stays refused.
+
 ## Asking the owner
 
 Inside a turn of an implementor (#3860), or of an architect, a designer or a
@@ -368,7 +399,8 @@ contract read a question is no answer to the request: the turn still needs one,
 and fails without it. The question goes out all the same.
 
 A reviewer is refused, and so are a triage pass, a turn for a layer's lines and a
-control seat's last turn on a task. Their turns never get the answer.
+control seat's last turn on a task. Their turns never get the answer. A test writer is
+refused too: its question goes in its report.
 
 ## Reaching the hub from a turn
 
@@ -473,8 +505,8 @@ and the repositories.
 
 The implementor's prompt says how to ask for a Ready build, how the answers
 come, and what is not available. `note send --kind debug` and `--kind
-write-tests` are refused in the turn with the reason (#4206): no part of the
-farm starts a debugger or a test writer yet, so such an ask would wait for
+write-tests` are refused in the turn with the reason (#4206): the coordinator
+routes no ask to a debugger or a test writer yet, so such an ask would wait for
 nobody. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
@@ -676,6 +708,48 @@ the note's ID in `about` of both. The coordinator and the lander match the
 answer by them. It leaves only after a successful run and a final checkout
 check. It is no receipt and no sign-off, and ends no helper's ask. The bridge
 passes `about` on as it is and does not check the step yet (#2691).
+
+## A debugger's turn
+
+A worker with the role `debugger` takes one `note.debug.v1` from the coordinator
+(#5371, workflow 10). It names one build or one test run, the ask and the seat that
+asked, which is a control seat, or a worker or topic of the same task. The turn's
+target is the task's debug tree, `HOST=REPO=N=debug`. Any other note, sender, task or
+tree is refused.
+
+The note has no commit. The role reads it through its bridge from
+`doc.builder.build.<id>`, for a test run by the `build` of `doc.tester.run.<id>`, so
+the turn needs `--prepared-v1`. `tree copy` then puts the tree at that commit, or for a
+gate's build at the merge of the two commits that its record names. Without a record,
+or with one that does not show that the work is of this task, or of a build that has not
+ended, the turn is `prep-failed`. In a gate's request the body's `issue` is the pull request,
+so a gate's build is known by `about`: its issue, or the pull request that the note names.
+
+Cap runs it in the profile `debugger`, with the checkout and the session writable, the
+tree's `build` directory readable, so that it can run what is built, and `--terminal`. The
+author can have a turn in the task's own tree meanwhile: the locks are of the debug tree.
+
+The run may send one `note send --kind report [--ask ID]`. The role adds the asker, the
+ask and the work, and after a run that ended well the `evt.roles.done` with `for` and
+`ask`. Every other kind and `ask` are refused. Without a report the turn fails. A turn whose
+run failed sends neither. One that fails only because the tree was not given back sends both.
+
+Nothing is committed or pushed. A turn that gave the tree back has no `round_end`, none has
+a `handoff`, and `prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
+the checkout back to its commit and empties each submodule's directory, which `tree copy`
+fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
+role's state directory says what a killed turn left. The next turn, or a round end that is
+owed alone, takes that out first and states it as `owed_end`. It first asks `tree copy`
+again for the same user. Where tree refuses that, the role takes the edits out only if
+`tree list` names the dead turn as the tree's user. Where it names another user, or has no
+such tree, the record is closed and the files stay. Where it names nobody, the files and the
+record stay: after `in-use` the turn is `busy`, else it fails with the operator's way out.
+`tree free` counts as done where it answers, or names another holder. Where the tree is not
+given back after a run, the turn fails with `round_end` at `pushed: false`, so the bridge has
+it tried again. The report and the done still go out.
+
+Not here yet: builds and tests of the debugger's own edits, and the probe branch that
+they need (workflow 10).
 
 ## Escalation
 
@@ -1089,7 +1163,8 @@ For #2676 the platform names come from `Target::from_str` and
 `RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
 `auto` is left out: that is what no flag means here. The instructions
 replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
-choose a platform after the turn, and has no test or debug skill.
+choose a platform after the turn, and has no test or debug skill. So a debugger's
+turn (#5371) has no v2 source either.
 
 For #2690 the platform rule of #2676 is used as it is. The target of a change
 comes from the builder, so `changed_from` and the owner tests of
