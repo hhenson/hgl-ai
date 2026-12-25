@@ -9,7 +9,9 @@
     {
       "platform": "linux-x86_64",
       "state": "passed",
-      "integration": "passed"
+      "integration": {
+        "run": "passed"
+      }
     }
   ]
 }

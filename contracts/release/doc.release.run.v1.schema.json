@@ -182,9 +182,15 @@
             "minLength": 1
           },
           "integration": {
-            "description": "Added (hgl-ai#5152), in the place of `build` and `run` where the list's row has `integration`: the `run` of the last `doc.integration.run` at the cut.",
-            "type": "string",
-            "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            "description": "Added (hgl-ai#5152): marks the row of the list that has `integration`, from the start. The proof is then a passed run of the unit `integration` at the cut, in the place of `build` and `run`. A row without it is a build's or a status's, also where it has no `build` yet, so one platform can have a row of each kind.",
+            "type": "object",
+            "properties": {
+              "run": {
+                "description": "The `run` of `doc.integration.run` at the cut. Absent until one is known.",
+                "type": "string",
+                "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+              }
+            }
           },
           "url": {
             "type": "string"

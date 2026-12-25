@@ -15,7 +15,9 @@
     {
       "platform": "linux-x86_64",
       "state": "failed",
-      "integration": "20261226-093000-3c4d5e"
+      "integration": {
+        "run": "20261226-093000-3c4d5e"
+      }
     }
   ]
 }
