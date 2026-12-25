@@ -833,13 +833,14 @@ without a turn. Where it is lost, the next turn gives each layer whole.
 
 ## Lines for a layer
 
-An architect's turn takes one `note.distil.v1` from a bridge (#3433): the lines
-that a worker's handoff held for a context layer. The note names no task, so the
-turn has no topic, tree, round end or handoff, and its usage and record name no
-task. It runs as an escalation does, in an empty directory and the `seat`
-profile, always in a new session. The seat adaptor needs a number to keep the
-session under: it is the note's `seq`, so each note has a directory of its own
-and a run finds nothing of another's. The bridge does not have it forgotten yet.
+An architect's turn takes 1 to 50 `note.distil.v1` notes from bridges (#3433,
+#5110): the lines that workers' handoffs held for context layers. Any other note
+kind among them is refused. The notes name no task, so the turn has no topic,
+tree, round end or handoff, and its usage and record name no task. It runs as an
+escalation does, in an empty directory and the `seat` profile, always in a new
+session. The seat adaptor needs a number to keep the session under: it is the
+first note's `seq`, so each batch has a directory of its own and a run finds
+nothing of another's. The bridge does not have it forgotten yet.
 
 | Layer | Its repository |
 | --- | --- |
@@ -847,19 +848,34 @@ and a run finds nothing of another's. The bridge does not have it forgotten yet.
 | role | `context.layers.ROLE` in `doc.rules`, read through the relay before the run |
 | core | `context.core` there |
 
-Without that row, or without a bridge, the turn is `prep-failed` with the
-reason, and no model runs.
+A layer without a place in `doc.rules` (or when `doc.rules` cannot be read,
+beside a project note) does not end the turn: the prompt names it with the
+reason, and the other layers go on. Only where no layer can be used, or without
+a bridge, is the turn `prep-failed` with no model run.
 
-The prompt has `skills/lines.md` and the note. The run proposes a change with
-`hgl-ai issue new`, or none. The endpoint passes a new issue in the layer's
-repository, without a label, and puts above the text its origin and the mark of a
-change to a layer, so that the last turn on that task proposes nothing more. It refuses every
-other write. `note send` and `ask` are refused. The turn changes no file: the
-change is made under the task that it opened.
+Before the run, the role searches open issues in each usable layer's repository
+(`req.forge.find` with `state: "open"`, following `next` pages) for its title
+prefix and `Layer:` line, confirms the standalone `Layer:` line in
+`doc.state.thread`, and picks the lowest matching issue number if several are
+open. Where the search or check gives no answer, the prompt says so and the turn
+goes on.
 
-The prompt starts with the [context layers](#context-layers). The project's is
-that of the project that the lines are for, or else of the worker that sent
-them. Then come the layer that the lines are for and the seat's open `topics`.
+The prompt starts with the core and architect [context layers](#context-layers),
+then each usable layer named by the notes once (unreferenced layers are not
+loaded, also for one note), then the seat's open `topics`, `skills/lines.md`,
+and the notes grouped and sorted by layer.
+
+The run proposes at most one change per layer with `hgl-ai issue new --layer
+LAYER` (`core`, `project:REPO`, or `role:ROLE`; optional when only one layer is
+in the turn; `--unit` is refused). The endpoint takes the repository from the
+layer, refuses layers not named by the turn's notes, and holds at most one write
+per layer (identical retries send the same write; a second different proposal is
+refused). Where an open task was found for that layer before the run, the
+endpoint sends `post_comment` on it and returns `commented`; otherwise it sends
+`create_issue` with the layer title prefix, `<!-- hgl-ai:layer-change -->`, the
+standalone `Layer:` line, and the origin naming that layer's notes. Every other
+write, `note send`, and `ask` are refused. The turn changes no file: the change
+is made under the task for the layer.
 
 ## Triage pass
 
