@@ -112,6 +112,13 @@ pub struct Session {
     pub passkey: String,
     pub began_at: i64,
     pub expires_at: i64,
+    /// Bulk revocation generation at sign-in; compared against `all` and `user:<email>` cutoffs.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev_gen: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// `doc.console.session.<sha256 of the id>`: a session's document on the hub.
@@ -460,7 +467,13 @@ impl Auth {
 
     // ---- sessions ----
 
-    fn new_session(&self, user: String, via: String, passkey: String) -> Session {
+    fn new_session(
+        &self,
+        user: String,
+        via: String,
+        passkey: String,
+    ) -> Result<Session, AuthError> {
+        let rev_gen = self.files()?.revocation_gen()?;
         let now = self.clock.now();
         let s = Session {
             id: random_hex(),
@@ -469,6 +482,7 @@ impl Auth {
             passkey,
             began_at: now.timestamp(),
             expires_at: (now + self.set().figures.session()).timestamp(),
+            rev_gen,
         };
         let key = session_key(&s.id);
         self.sessions
@@ -476,7 +490,7 @@ impl Auth {
             .expect("sessions")
             .insert(key.clone(), s.clone());
         self.persist(Persist::Put(key, s.clone()));
-        s
+        Ok(s)
     }
 
     /// Whether a session still lets its user in: neither over nor signed out, and both the
@@ -1048,7 +1062,7 @@ impl Auth {
             Ok(())
         })?;
         tracing::info!(%user, %via, "registered a passkey");
-        Ok(self.new_session(user, via, id))
+        self.new_session(user, via, id)
     }
 
     /// The passkeys of the user of `s`.
@@ -1184,7 +1198,7 @@ impl Auth {
         cred: &PublicKeyCredential,
     ) -> Result<Session, AuthError> {
         let (user, passkey) = self.proved(login, cred)?;
-        Ok(self.new_session(user, PASSKEY.into(), passkey))
+        self.new_session(user, PASSKEY.into(), passkey)
     }
 
     /// Whose passkey answered the challenge `login`, once, and its short name.
@@ -1514,7 +1528,9 @@ mod tests {
         let mut other = settings(d.path());
         other.sign_in.users[0].email = "other@example.com".into();
         let (_, b) = with(other);
-        let s = b.new_session(OWNER.into(), PASSKEY.into(), s.passkey);
+        let s = b
+            .new_session(OWNER.into(), PASSKEY.into(), s.passkey)
+            .unwrap();
         assert!(session(&b, &s).is_none(), "removed from users");
     }
 
@@ -1624,8 +1640,9 @@ mod tests {
             google: None,
         });
         let (clock, a) = with(cfg.clone());
-        let hub = MemoryHub::new(Arc::new(clock.clone())).connect("console");
-        let live = Live::fixed(cfg);
+        let memory = MemoryHub::new(Arc::new(clock.clone()));
+        let hub = memory.connect("console");
+        let live = Live::fixed(cfg.clone());
 
         // Both sign-ins exist in memory with pending Persist::Put writes not yet on the hub.
         let (mut owner_dev, owner_pending) = device(&a);
@@ -1637,42 +1654,77 @@ mod tests {
         assert!(session(&a, &owner_pending).is_some());
         assert!(session(&a, &other_pending).is_some());
 
-        // `--user` records a cutoff in `dir` even with 0 hub docs, rejecting Owner immediately.
-        let ask = sessions::parse(&["revoke", "--user", OWNER]).unwrap();
-        let done = ask.run(&hub, &live).await.unwrap();
-        assert_eq!(done.value["revoked"], 0);
-        assert_eq!(done.value["signed_out"], true);
-        assert_eq!(session(&a, &owner_pending), None);
-        assert!(session(&a, &other_pending).is_some());
-
-        // Delivering the queued writes must not publish Owner's revoked session, while Other's
-        // still reaches the hub.
-        while let Ok(p) = rx.try_recv() {
-            keep::write(&a, &hub, p).await.unwrap();
-        }
         let owner_key = session_key(&owner_pending.id);
         let other_key = session_key(&other_pending.id);
+        let mut owner_put = None;
+        let mut other_put = None;
+        while let Ok(p) = rx.try_recv() {
+            match &p {
+                Persist::Put(k, _) if k == &owner_key => owner_put = Some(p),
+                Persist::Put(k, _) if k == &other_key => other_put = Some(p),
+                _ => {}
+            }
+        }
+        let owner_put = owner_put.expect("owner put");
+        let other_put = other_put.expect("other put");
+
+        // Hold Owner's in-flight put at `create:<key>` (after `holds` and empty `get`), run
+        // `--user` revocation to completion, then release the gate. `keep::write` must
+        // reconcile by deleting the newly created document immediately.
+        let create_gate = memory.gate(&format!("create:{owner_key}"));
+        let revoke_owner = async {
+            create_gate.reached().await;
+            let ask = sessions::parse(&["revoke", "--user", OWNER]).unwrap();
+            let done = ask.run(&hub, &live).await.unwrap();
+            create_gate.open();
+            done
+        };
+        let (wrote, done) = tokio::join!(keep::write(&a, &hub, owner_put), revoke_owner);
+        wrote.unwrap();
+        assert_eq!(done.value["revoked"], 0);
+        assert_eq!(done.value["signed_out"], true);
+        assert!(done.text.contains("revoked 0 stored sessions\n"));
+        assert!(done.text.contains("sign-out cutoff recorded in dir"));
+        assert_eq!(session(&a, &owner_pending), None);
         assert_eq!(hub.doc_get(&owner_key).await.unwrap(), None);
+        let list = sessions::parse(&[]).unwrap();
+        let listed = list.run(&hub, &live).await.unwrap();
+        assert!(listed.value.as_array().unwrap().is_empty());
+
+        // Other's queued put is unaffected and still reaches the hub.
+        assert!(session(&a, &other_pending).is_some());
+        keep::write(&a, &hub, other_put).await.unwrap();
         assert!(hub.doc_get(&other_key).await.unwrap().is_some());
 
-        // A later sign-in by Owner (after the cutoff second) is accepted again.
-        clock.advance(Duration::seconds(1));
+        // A fresh passkey login in the SAME UTC second (no clock advance) is immediately
+        // accepted and survives a console restart.
         let fresh = sign_in(&a, &mut owner_dev).unwrap();
+        assert_eq!(fresh.began_at, owner_pending.began_at);
         assert!(session(&a, &fresh).is_some());
+        let (_, restarted) = with(cfg);
+        let fresh_key = session_key(&fresh.id);
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        restarted.attach(vec![(fresh_key.clone(), fresh.clone())], tx2);
+        assert!(session(&restarted, &fresh).is_some());
 
-        // `--all` revokes both the hub-stored session and Owner's pending put.
+        // `--all` in the SAME UTC second revokes both the hub-stored session and Owner's
+        // pending put, and a subsequent login in the same second still works.
         let all = sessions::parse(&["revoke", "--all"]).unwrap();
         let done = all.run(&hub, &live).await.unwrap();
         assert_eq!(done.value["revoked"], 1);
         assert_eq!(done.value["signed_out"], true);
+        assert!(done.text.contains("revoked 1 stored session\n"));
         assert_eq!(session(&a, &fresh), None);
         assert_eq!(session(&a, &other_pending), None);
         while let Ok(p) = rx.try_recv() {
             keep::write(&a, &hub, p).await.unwrap();
         }
-        let fresh_key = session_key(&fresh.id);
         assert_eq!(hub.doc_get(&fresh_key).await.unwrap(), None);
         assert_eq!(hub.doc_get(&other_key).await.unwrap(), None);
+
+        let after_all = sign_in(&a, &mut owner_dev).unwrap();
+        assert_eq!(after_all.began_at, owner_pending.began_at);
+        assert!(session(&a, &after_all).is_some());
     }
 
     #[test]

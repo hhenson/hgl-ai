@@ -270,12 +270,16 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   ID, user, `via`, passkey, begin, end and state, and `--all` those too whose time is over.
   The state is by the time alone. `sessions revoke ID` ends one, `sessions revoke --user USER`
   ends every sign-in of `USER`, and `sessions revoke --all` ends every sign-in: each is written
-  to `dir` as a sign-out (and a cutoff for `--user` or `--all`, covering sign-ins not yet on the
-  hub), so a console that runs refuses its cookie from the next request on, and its document is
-  deleted. The passkey stays and can sign in again: for a lost device remove that. Run both as `passkeys` above; they reach the hub by `[console.hub]`.
-  The ID is the document's hash, which opens nothing. Without a `dir` only the document is
-  deleted, and the answer says so (`signed_out` is false). `--json` gives the same fields
-  (`revoked`, `signed_out` and `sessions` for `--user` and `--all`).
+  to `dir` as a sign-out (and a revocation generation cutoff for `--user` or `--all`, covering
+  in-memory sign-ins not yet on the hub while letting later sign-ins proceed even in the same
+  second), so a console that runs refuses its cookie from the next request on, and its document is
+  deleted. The passkey stays and can sign in again: for a lost device remove that. Run both as
+  `passkeys` above; they reach the hub by `[console.hub]`. The ID is the document's hash, which
+  opens nothing. Without a `dir` only the document is deleted, and the answer says so
+  (`signed_out` is false). `--json` gives the same fields (`revoked`, `signed_out` and `sessions`
+  for `--user` and `--all`, where `revoked` and `sessions` count the stored hub documents deleted,
+  while `signed_out: true` means the cutoff in `dir` also rejects matching in-memory sessions not
+  yet written to the hub).
 - **While `passkeys.json` or `signed-out.json` in `dir` cannot be read,** nobody is let in and no
   session ends. The health check `sign-in` names the file.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's

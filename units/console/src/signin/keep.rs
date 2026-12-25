@@ -74,10 +74,28 @@ pub(super) async fn write(auth: &Auth, hub: &dyn Hub, p: Persist) -> Result<(), 
     match (p, now) {
         (Persist::Put(k, s), now) => {
             let value = serde_json::to_value(&s).map_err(|e| HubError::Invalid(e.to_string()))?;
-            match now {
-                Some(doc) if doc.value == value => {}
-                Some(doc) => drop(hub.doc_update(&k, value, doc.revision).await?),
-                None => drop(hub.doc_create(&k, value).await?),
+            let rev = match now {
+                Some(doc) if doc.value == value => doc.revision,
+                Some(doc) => hub.doc_update(&k, value, doc.revision).await?,
+                None => hub.doc_create(&k, value).await?,
+            };
+            // Re-check after writing: if a concurrent sign-out or bulk cutoff landed while the
+            // put was in flight, delete the document we just wrote (retrying on conflict).
+            match auth.holds(&k, &s) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut current = Some(rev);
+                    while let Some(r) = current {
+                        current = match hub.doc_delete(&k, r).await {
+                            Ok(()) => None,
+                            Err(HubError::Conflict { .. }) => {
+                                hub.doc_get(&k).await?.map(|doc| doc.revision)
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    }
+                }
+                Err(e) => return Err(HubError::Invalid(e.to_string())),
             }
         }
         (Persist::Del(k), Some(doc)) => hub.doc_delete(&k, doc.revision).await?,

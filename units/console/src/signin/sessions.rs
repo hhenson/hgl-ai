@@ -361,9 +361,16 @@ async fn revoke_many(hub: &dyn Hub, live: &Live, user: Option<&str>) -> Result<D
         let _ = writeln!(text, "revoked {}  {}  {}", r.id, r.user, r.via);
     }
     let count = rows.len();
-    let unit = if count == 1 { "session" } else { "sessions" };
+    let unit = if count == 1 {
+        "stored session"
+    } else {
+        "stored sessions"
+    };
     let _ = writeln!(text, "revoked {count} {unit}");
-    if !rows.is_empty() && dir.is_none() {
+    if dir.is_some() {
+        text += "sign-out cutoff recorded in dir: matching in-memory sessions not yet on the hub \
+            are rejected too\n";
+    } else if !rows.is_empty() {
         text += "only on the hub: [console.sign_in] has no dir to keep the sign-out in\n";
     }
     let value = serde_json::to_value(BulkRevoked {
@@ -395,6 +402,7 @@ mod tests {
             passkey: String::new(),
             began_at: now.timestamp(),
             expires_at: (now + Duration::days(1)).timestamp(),
+            rev_gen: 0,
         }
     }
 
@@ -580,7 +588,16 @@ mod tests {
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(rows.iter().all(|r| r["state"] == "revoked"));
         assert!(rows.iter().all(|r| r["user"] == "alice@example.com"));
-        assert!(done.text.contains("revoked 3 sessions\n"), "{}", done.text);
+        assert!(
+            done.text.contains("revoked 3 stored sessions\n"),
+            "{}",
+            done.text
+        );
+        assert!(
+            done.text.contains("sign-out cutoff recorded in dir"),
+            "{}",
+            done.text
+        );
         assert!(!done.text.contains("only on the hub"), "{}", done.text);
         assert!(!done.text.contains(&bob.name()), "{}", done.text);
 
@@ -591,6 +608,7 @@ mod tests {
         assert!(hub.doc_get(&odd).await.unwrap().is_some());
 
         let out = signed_out_keys(dir.path());
+        assert!(out.contains(&"gen".to_owned()), "{out:?}");
         assert!(
             out.contains(&"user:alice@example.com".to_owned()),
             "{out:?}"
@@ -606,7 +624,16 @@ mod tests {
             empty.value,
             serde_json::json!({"revoked": 0, "signed_out": true, "sessions": []})
         );
-        assert_eq!(empty.text, "revoked 0 sessions\n");
+        assert!(
+            empty.text.starts_with("revoked 0 stored sessions\n"),
+            "{}",
+            empty.text
+        );
+        assert!(
+            empty.text.contains("sign-out cutoff recorded in dir"),
+            "{}",
+            empty.text
+        );
     }
 
     #[tokio::test]
@@ -620,7 +647,7 @@ mod tests {
             empty.value,
             serde_json::json!({"revoked": 0, "signed_out": false, "sessions": []})
         );
-        assert_eq!(empty.text, "revoked 0 sessions\n");
+        assert_eq!(empty.text, "revoked 0 stored sessions\n");
 
         let old = session("old", "alice@example.com", hub.clock().now());
         keep(&hub, &old).await;
@@ -655,7 +682,11 @@ mod tests {
         assert_eq!(done.value["sessions"].as_array().unwrap().len(), 2);
         assert!(done.text.contains(&old.name()), "{}", done.text);
         assert!(done.text.contains(&active.name()), "{}", done.text);
-        assert!(done.text.contains("revoked 2 sessions\n"), "{}", done.text);
+        assert!(
+            done.text.contains("revoked 2 stored sessions\n"),
+            "{}",
+            done.text
+        );
         assert!(done.text.contains("only on the hub"), "{}", done.text);
         assert_eq!(hub.doc_get(&session_key(&old.id)).await.unwrap(), None);
         assert_eq!(hub.doc_get(&session_key(&active.id)).await.unwrap(), None);
@@ -675,9 +706,19 @@ mod tests {
         let one = Ask::RevokeAll.run(&hub, &with_dir).await.unwrap();
         assert_eq!(one.value["revoked"], 1);
         assert_eq!(one.value["signed_out"], true);
-        assert!(one.text.contains("revoked 1 session\n"), "{}", one.text);
+        assert!(
+            one.text.contains("revoked 1 stored session\n"),
+            "{}",
+            one.text
+        );
+        assert!(
+            one.text.contains("sign-out cutoff recorded in dir"),
+            "{}",
+            one.text
+        );
         assert!(!one.text.contains("only on the hub"), "{}", one.text);
         let out = signed_out_keys(dir.path());
+        assert!(out.contains(&"gen".to_owned()), "{out:?}");
         assert!(out.contains(&"all".to_owned()), "{out:?}");
         assert!(out.contains(&session_key(&single.id)), "{out:?}");
     }
