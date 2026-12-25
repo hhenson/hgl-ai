@@ -492,6 +492,7 @@ in the thread is kept as a plain message. Only the seat that asked withdraws a q
 
 ```
 hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
+                   [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                    [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
@@ -516,6 +517,12 @@ hgl-ai thread serve | health
 operator relays them, with `--user` (default `owner`), `--handle` and `--id`. They and `override` connect with `[hub]` of
 the host file, and `serve` with `[owner.hub]`. With no answer in time the outcome is not known:
 ask again with the `--id` that the command prints.
+
+`list` gives the threads that match all of its flags, the most urgent first. `--repo` and `--issue`
+go by the issue that the thread is linked to, in upper or lower case; `find --project` also finds a
+repository that only a message or a change names. `--decided` keeps a thread whose record has a
+decision that is neither struck nor replaced. `--limit`, 1 or more, keeps the first N of what is
+left. `unreadable` names every record that cannot be read, whatever the flags.
 
 `find` and `show --at` ask the unit. D is a day of the machine's own zone, `YYYY-MM-DD`, or a time,
 `YYYYMMDDTHHMMSSZ`; `--to` a day has that day too, and `--around` a day is its noon. `--project` and

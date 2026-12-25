@@ -10,14 +10,14 @@ use hgl_ai_kit::{
     Hub,
     clock::{parse_stamp, utc_stamp},
     command::{Done, MAX_REQUEST_BYTES, Usage, WithValue},
-    hub::is_id,
+    hub::{is_id, is_repo},
 };
 use serde_json::{Value, json};
 
 use crate::{
     event::check_handle,
     links,
-    model::{ThreadKind, check_id, day_title},
+    model::{Decision, Thread, ThreadKind, check_id, day_title, issue_ref},
     old, schema,
     since::{MAX_NEXT_BYTES, Start},
     store,
@@ -26,6 +26,7 @@ use crate::{
 };
 
 const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
+                          [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
        hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
        hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
                           [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
@@ -47,6 +48,9 @@ The operator relays the owner's words with answer, say, start, close, accept,
 decline, decide, correct and strike. `show` has the ids of decisions and proposals, and
 with --json those of messages. --shown is the value that the card of a rule showed, null for
 none; it is needed once such a card was shown again.
+`list` has the most urgent first, and --limit keeps the first N of those that match. --repo and
+--issue go by the issue that a thread is linked to, and --decided by a decision in its record
+that is neither struck nor replaced.
 `import` brings in v2's threads, as its `thread list --json` prints them, and old decisions.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
@@ -82,12 +86,50 @@ pub enum Cmd {
     },
     /// Words of the terminal, asked too, and kept on this machine until they are recorded.
     Record(Words),
-    List {
-        open: bool,
-        kind: Option<ThreadKind>,
-        search: Option<String>,
-    },
+    List(Filter),
     Show(String),
+}
+
+/// Which threads `list` gives: those that match all of it, the most urgent first.
+#[derive(Debug, Default, PartialEq)]
+pub struct Filter {
+    open: bool,
+    kind: Option<ThreadKind>,
+    search: Option<String>,
+    /// The repository of the thread's issue.
+    repo: Option<String>,
+    /// The thread's issue, `repo#n`.
+    issue: Option<String>,
+    /// With a decision that holds.
+    decided: bool,
+    limit: Option<usize>,
+}
+
+impl Filter {
+    fn has(&self, t: &Thread) -> bool {
+        let of_repo = |repo: &str| {
+            t.repo_issue()
+                .is_some_and(|(of, _)| of.eq_ignore_ascii_case(repo))
+        };
+        let of_issue = |issue: &str| {
+            let of = t.issue.as_deref().and_then(issue_ref);
+            of.is_some_and(|of| of.eq_ignore_ascii_case(issue))
+        };
+        (!self.open || t.is_open())
+            && self.kind.is_none_or(|k| t.kind == k)
+            && self.search.as_deref().is_none_or(|q| t.matches(q))
+            && self.repo.as_deref().is_none_or(of_repo)
+            && self.issue.as_deref().is_none_or(of_issue)
+            && (!self.decided || t.decisions.iter().any(Decision::holds))
+    }
+
+    fn rows(&self, all: Vec<Thread>) -> Vec<Thread> {
+        store::by_urgency(all)
+            .into_iter()
+            .filter(|t| self.has(t))
+            .take(self.limit.unwrap_or(usize::MAX))
+            .collect()
+    }
 }
 
 /// The value of each flag given, once, and the words that are none.
@@ -205,22 +247,7 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
         ["show", thread, rest @ ..] => place(id(thread)?, rest),
         ["find", rest @ ..] => find(rest, &Local),
         ["since", rest @ ..] => since(rest),
-        ["list", rest @ ..] => {
-            let open = rest.contains(&"--open");
-            let rest: Vec<_> = rest.iter().copied().filter(|a| *a != "--open").collect();
-            let flags = Flags::read(&rest, &["--kind", "--search"])?;
-            if let [word, ..] = flags.words[..] {
-                return Err(usage(format!("unexpected argument {word:?}")));
-            }
-            Ok(Cmd::List {
-                open,
-                kind: match flags.get("--kind") {
-                    Some(kind) => Some(kind.parse().map_err(usage)?),
-                    None => None,
-                },
-                search: flags.get("--search").map(str::to_owned),
-            })
-        }
+        ["list", rest @ ..] => list(rest),
         [
             verb @ ("answer" | "say" | "start" | "close" | "accept" | "decline" | "decide"
             | "correct" | "strike"),
@@ -254,6 +281,48 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
              `hgl-ai ask withdraw ID`",
         )),
         _ => Err(usage("no such command")),
+    }
+}
+
+fn list(args: &[&str]) -> Result<Cmd> {
+    let (open, decided) = (args.contains(&"--open"), args.contains(&"--decided"));
+    let args = args.iter().copied();
+    let args: Vec<_> = args
+        .filter(|a| !["--open", "--decided"].contains(a))
+        .collect();
+    let known = ["--kind", "--search", "--repo", "--issue", "--limit"];
+    let flags = Flags::read(&args, &known)?;
+    if let [word, ..] = flags.words[..] {
+        return Err(usage(format!("unexpected argument {word:?}")));
+    }
+    let repo = flags.get("--repo");
+    if let Some(repo) = repo.filter(|r| !is_repo(r)) {
+        return Err(usage(format!("--repo {repo:?} is no repository's name")));
+    }
+    let issue = flags.get("--issue");
+    // As it is written, so neither `demo#012` nor `demo#+12`.
+    if let Some(issue) = issue.filter(|i| issue_ref(i).as_deref() != Some(*i)) {
+        return Err(usage(format!("--issue {issue:?} is not REPO#N")));
+    }
+    Ok(Cmd::List(Filter {
+        open,
+        kind: match flags.get("--kind") {
+            Some(kind) => Some(kind.parse().map_err(usage)?),
+            None => None,
+        },
+        search: flags.get("--search").map(str::to_owned),
+        repo: repo.map(str::to_owned),
+        issue: issue.map(str::to_owned),
+        decided,
+        limit: limit(&flags)?,
+    }))
+}
+
+/// `--limit`, 1 or more.
+fn limit(flags: &Flags) -> Result<Option<usize>> {
+    match flags.number("--limit")? {
+        Some(0) => Err(usage("--limit 0 is no list")),
+        n => Ok(n.map(|n| usize::try_from(n).unwrap_or(usize::MAX))),
     }
 }
 
@@ -474,10 +543,7 @@ fn since(args: &[&str]) -> Result<Cmd> {
         }
         _ => return Err(usage("since takes one time, or --after-file")),
     };
-    let limit = match flags.number("--limit")? {
-        Some(0) => return Err(usage("--limit 0 is no list")),
-        n => n.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
-    };
+    let limit = limit(&flags)?;
     Ok(Cmd::Since { start, limit })
 }
 
@@ -556,18 +622,11 @@ fn record(args: &[&str], left_out: bool) -> Result<Cmd> {
 /// known; its value, and the columns of `list`, stay as the record has them.
 pub async fn read(hub: &dyn Hub, cmd: &Cmd, forge: Option<&str>) -> Result<Done> {
     match cmd {
-        Cmd::List { open, kind, search } => {
+        Cmd::List(filter) => {
             let (all, bad) = store::list(hub).await?;
-            let rows: Vec<_> = store::by_urgency(all)
-                .into_iter()
-                .filter(|t| {
-                    (!open || t.is_open())
-                        && kind.is_none_or(|k| t.kind == k)
-                        && search.as_deref().is_none_or(|q| t.matches(q))
-                })
-                .collect();
+            let rows = filter.rows(all);
             let mut text: String = rows.iter().map(|t| store::line(t) + "\n").collect();
-            if *open && rows.iter().any(|t| t.kind == ThreadKind::Question) {
+            if filter.open && rows.iter().any(|t| t.kind == ThreadKind::Question) {
                 text.push_str(&format!(
                     "The operator ends a question that nothing will answer with {}\n",
                     way::close("ID")
@@ -591,8 +650,166 @@ pub async fn read(hub: &dyn Hub, cmd: &Cmd, forge: Option<&str>) -> Result<Done>
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
+    use hgl_ai_kit::hub::memory::MemoryHub;
 
     use super::*;
+
+    /// `base` with the fields of `more`.
+    fn with(mut base: Value, more: Value) -> Value {
+        let more = more.as_object().unwrap().clone();
+        base.as_object_mut().unwrap().extend(more);
+        base
+    }
+
+    /// Records of threads, the most urgent first.
+    fn records() -> [Value; 5] {
+        let record = |id: &str, state: &str, at: &str, more: Value| {
+            let kind = match id.starts_with("q-") {
+                true => "question",
+                false => "conversation",
+            };
+            let base = json!({ "id": id, "kind": kind, "title": format!("About {id}"),
+                "state": state, "seat": "seat-ctl", "created_at": at, "updated_at": at,
+                "messages": [], "seq": 1 });
+            with(base, more)
+        };
+        let decision = |id: &str| json!({ "id": id, "at": "20261210T100000Z", "line": "Weekly.", "by": "owner" });
+        let struck = with(decision("d-1"), json!({ "struck_at": "20261211T100000Z" }));
+        let newer = json!({ "thread": "c-00000004", "id": "d-2" });
+        let replaced = with(decision("d-1"), json!({ "replaced_by": newer }));
+        [
+            record(
+                "q-00000001",
+                "open",
+                "20261209T100000Z",
+                json!({ "priority": "p1", "issue": "demo#12", "decisions": [struck] }),
+            ),
+            record(
+                "q-00000002",
+                "open",
+                "20261203T100000Z",
+                json!({ "priority": "p2", "issue": "demo#1",
+                    "decisions": [struck, decision("d-3")] }),
+            ),
+            record(
+                "c-00000003",
+                "open",
+                "20261204T100000Z",
+                json!({ "issue": "demo-two#12", "decisions": [replaced] }),
+            ),
+            record(
+                "c-00000004",
+                "closed",
+                "20261208T100000Z",
+                json!({ "issue": "demo#12", "decisions": [decision("d-2")] }),
+            ),
+            record(
+                "c-00000005",
+                "closed",
+                "20261207T100000Z",
+                json!({ "issue": "demo/rule-7" }),
+            ),
+        ]
+    }
+
+    /// The last digit of each thread that `list` gives with `args`.
+    fn listed(args: &[&str]) -> String {
+        let Cmd::List(filter) = parse(&[&["list"], args].concat()).unwrap() else {
+            panic!("no list")
+        };
+        let all = records().map(|t| serde_json::from_value::<Thread>(t).unwrap());
+        let rows = filter.rows(all.into_iter().rev().collect());
+        rows.iter().map(|t| &t.id[t.id.len() - 1..]).collect()
+    }
+
+    #[test]
+    fn a_list_has_what_each_filter_keeps() {
+        for (args, ids) in [
+            (&["--open"][..], "123"),
+            (&[], "12345"),
+            (&["--repo", "demo"], "124"),
+            (&["--repo", "Demo"], "124"),
+            (&["--repo", "demo-two"], "3"),
+            (&["--repo", "dem"], ""),
+            (&["--issue", "demo#12"], "14"),
+            (&["--issue", "demo#1"], "2"),
+            (&["--issue", "demo#2"], ""),
+            // Neither one that is struck nor one that is replaced holds.
+            (&["--decided"], "24"),
+            (&["--limit", "1"], "1"),
+            (&["--limit", "3"], "123"),
+            (&["--limit", "5"], "12345"),
+            (&["--limit", "18446744073709551615"], "12345"),
+        ] {
+            assert_eq!(listed(args), ids, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_has_what_all_its_filters_keep() {
+        for (args, ids) in [
+            (&["--repo", "demo", "--open"][..], "12"),
+            (&["--issue", "demo#12", "--kind", "conversation"], "4"),
+            (&["--repo", "demo-two", "--issue", "demo#12"], ""),
+            (&["--decided", "--repo", "demo", "--search", "0002"], "2"),
+            // The limit counts what is left, not what was looked at.
+            (&["--limit", "1", "--decided"], "2"),
+            (&["--limit", "2", "--kind", "conversation"], "34"),
+        ] {
+            assert_eq!(listed(args), ids, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_refuses_a_bad_filter() {
+        for bad in [
+            &["--limit", "0"][..],
+            &["--limit", "-1"],
+            &["--limit", "1.5"],
+            &["--limit", "ten"],
+            &["--limit", ""],
+            &["--limit", "18446744073709551616"],
+            &["--limit"],
+            &["--limit", "1", "--limit", "2"],
+            &["--issue", "demo"],
+            &["--issue", "#12"],
+            &["--issue", "demo#"],
+            &["--issue", "demo#0"],
+            &["--issue", "demo#012"],
+            &["--issue", "demo#+12"],
+            &["--issue", "demo#x"],
+            &["--issue", "team/demo#12"],
+            &["--issue", " demo#12"],
+            &["--repo", ""],
+            &["--repo", "demo#12"],
+            &["--repo", "team/demo"],
+            &["--repo"],
+            &["demo"],
+        ] {
+            let why = parse(&[&["list"], bad].concat()).unwrap_err();
+            assert!(why.downcast_ref::<Usage>().is_some(), "{bad:?}: {why}");
+        }
+    }
+
+    /// The whole records, under the same two names, with no flag and with one.
+    #[tokio::test]
+    async fn the_value_of_a_list_stays_as_it_was() {
+        let (bus, _clock) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        let records = records();
+        for t in &records {
+            let name = format!("{}{}", store::THREAD, t["id"].as_str().unwrap());
+            hub.doc_create(&name, t.clone()).await.unwrap();
+        }
+        let all = read(&hub, &parse(&["list"]).unwrap(), None).await.unwrap();
+        assert_eq!(all.value, json!({ "threads": records, "unreadable": [] }));
+        assert_eq!(all.text.lines().count(), 5);
+        let one = parse(&["list", "--limit", "1"]).unwrap();
+        let one = read(&hub, &one, None).await.unwrap();
+        let first = json!({ "threads": [records[0]], "unreadable": [] });
+        assert_eq!(one.value, first);
+        assert_eq!(one.text.lines().count(), 1);
+    }
 
     /// A day is the owner's, not UTC's, and `--to` has it whole.
     #[test]
