@@ -2494,7 +2494,7 @@ mod tests {
         }
 
         /// Write the owner's file, with one change.
-        fn plan(&self, change: impl Fn(&mut toml::Table)) {
+        pub(super) fn plan(&self, change: impl Fn(&mut toml::Table)) {
             let program = |name: &str| {
                 let path = self.file(name);
                 let sha256 = digest(&fs::read(&path).unwrap());
