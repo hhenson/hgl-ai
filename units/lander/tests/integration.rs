@@ -1315,5 +1315,23 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     Ok(())
 }
 
+/// hgl-ai#5254.
+#[tokio::test]
+async fn highest_pr_reads_the_maximum_pull_head_ref_on_the_forge() -> Result<()> {
+    let r = Rig::new().await?;
+    assert_eq!(r.remote.highest_pr().await?, 34);
+    for name in [
+        "refs/pull/50/head",
+        "refs/pull/99/merge",
+        "refs/pull/bad/head",
+    ] {
+        r.primary
+            .run_checked(&["update-ref", name, &r.staged.head], None, None)
+            .await?;
+    }
+    assert_eq!(r.remote.highest_pr().await?, 50);
+    Ok(())
+}
+
 #[path = "integration/fences.rs"]
 mod fences;

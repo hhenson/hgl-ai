@@ -92,6 +92,19 @@ A run starts the MCP servers that its checkout names in `.agents/mcp_config.json
 `.agents/plugins/*/mcp_config.json`. The operator accepted this (hgl-ai#3661): the
 checkouts are our own repositories, and no account app is involved.
 
+## Known limit: a checkout's `AGENTS.md`
+
+A run loads `AGENTS.md`, `GEMINI.md` and `.agents/rules/*.md` from the checkout up to
+the repository root, so in a session where `roles` supplies the project's layer, the
+model also gets the checkout's `AGENTS.md` from the CLI (hgl-ai#5119). `seat-agy` pins
+no CLI version of its own (`containers/versions.toml` pins `1.5.20` for v2's
+`Containerfile.seats`); v3 tracks the host's 1.6 CLI (`1.6.1`, `1.6.4`; #5171, #5313).
+Checked on `agy` 1.6.4 (1.5.x was not checked): no CLI flag, `settings.json` key,
+environment variable or global `rules.json` entry turns this off, `agy inspect` does
+not exist in 1.6.4, and a custom `--agent` with `inheritCustomizations: false` or
+`inheritScopes: none` replaces the built-in coding agent's system prompt and drops its
+file-edit and shell tools.
+
 ## Source and proof
 
 Copied from v2 at `3ad794f3b9aeb4e8bd601d1fae9444c0cd456b8e` with Agy’s tests

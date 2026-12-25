@@ -45,6 +45,10 @@ struct Refused {
 struct Unsure {
     made: Time,
     after: u64,
+    /// Pull requests up to this number already existed on the forge when the bound was read,
+    /// so only a higher number is proved to have been created since the rebuild.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    above: Option<u64>,
 }
 
 impl Unsure {
@@ -52,6 +56,7 @@ impl Unsure {
         Self {
             made: evt.created,
             after: evt.last,
+            above: None,
         }
     }
 }
@@ -162,26 +167,34 @@ impl Visits {
         row.is_some_and(|r| r.told >= told && r.made == evt.created)
     }
 
-    /// Whether an opening at `opened` proves that this pull request opened after
-    /// the rebuild recorded in `self.unsure`, or nothing is unsure.
-    fn opened_after(&self, opened: Option<(Time, u64)>, evt: &StreamState) -> bool {
-        let Some(at) = self.unsure else {
-            return true;
+    /// Whether the forge has yet to be asked for the highest existing pull request number.
+    pub fn needs_bound(&self) -> bool {
+        self.unsure.is_some_and(|at| at.above.is_none())
+    }
+
+    /// Record that pull requests up to `highest` already existed on the forge, so only a
+    /// higher number is proved to have been created since the rebuild.
+    pub async fn bound(&mut self, highest: u64) -> Result<()> {
+        let Some(mut at) = self.unsure else {
+            return Ok(());
         };
-        opened.is_some_and(|(made, seq)| made == evt.created && (made, seq) > (at.made, at.after))
+        if at.above.is_some() {
+            return Ok(());
+        }
+        let known = self.pulls().into_iter().max().unwrap_or(0);
+        at.above = Some(highest.max(known));
+        self.unsure = Some(at);
+        Ok(self.save(self.seen.clone()).await?)
+    }
+
+    /// Whether `pr` could have had a row lost when the visits document was rebuilt.
+    fn is_unsure(&self, pr: u64) -> bool {
+        self.unsure.is_some_and(|at| at.above.is_none_or(|n| pr <= n))
     }
 
     /// Keep that the receiver does not answer about this pull request.
-    /// `opened`: the EVT and place of its first opening, if known.
-    pub async fn refuse(
-        &mut self,
-        pr: u64,
-        told: u64,
-        evt: &StreamState,
-        opened: Option<(Time, u64)>,
-    ) -> Result<()> {
-        let unsure =
-            !self.opened_after(opened, evt) || self.refused.get(&pr).is_some_and(|r| r.unsure);
+    pub async fn refuse(&mut self, pr: u64, told: u64, evt: &StreamState) -> Result<()> {
+        let unsure = self.is_unsure(pr) || self.refused.get(&pr).is_some_and(|r| r.unsure);
         let made = evt.created;
         let row = Refused { told, made, unsure };
         self.refused.insert(pr, row);
@@ -189,15 +202,8 @@ impl Visits {
     }
 
     /// The place after which evidence counts for `visit`, which the receiver
-    /// has just named. It is saved before it is used. `opened`: the EVT and
-    /// place of the pull request's first opening, if known.
-    pub async fn note(
-        &mut self,
-        pr: u64,
-        visit: &str,
-        told: u64,
-        opened: Option<(Time, u64)>,
-    ) -> Result<u64> {
+    /// has just named. It is saved before it is used.
+    pub async fn note(&mut self, pr: u64, visit: &str, told: u64) -> Result<u64> {
         let evt = self.evt().await?;
         // It answers now.
         let refused = self.refused.remove(&pr);
@@ -207,7 +213,7 @@ impl Visits {
             return Ok(old.after);
         }
         let after = old.map_or(evt.last, |old| old.after);
-        let unsure = !self.opened_after(opened, &evt) || refused.is_some_and(|r| r.unsure);
+        let unsure = self.is_unsure(pr) || refused.is_some_and(|r| r.unsure);
         let new = !unsure && !self.seen.contains_key(&pr);
         let first = old.map_or(new, |old| old.first);
         let mut seen = self.seen.clone();
@@ -282,15 +288,6 @@ pub struct Pull {
     /// open there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     head: Option<(u64, bool)>,
-    /// The first place that opened this pull request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    opened: Option<u64>,
-    /// The first place of any pull-request event for this pull request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    first: Option<u64>,
-    /// Whether this pull request was closed or merged at any place in this copy.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    closed: bool,
     /// The first read, for one that was open before the hub was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<u64>,
@@ -311,19 +308,15 @@ impl Pull {
         }
         let name = (a.repo.clone()?, a.pr?);
         let seq = m.place.seq;
-        let kind = m.body["kind"].as_str();
-        let (head, read) = match kind {
+        let (head, read) = match m.body["kind"].as_str() {
             Some("pull-request-closed" | "pull-request-merged") => (Some((seq, false)), None),
             Some("pull-request-opened" | "pull-request-synchronized") => (Some((seq, true)), None),
             Some("pull-request-read") => (None, Some(seq)),
             _ => (None, None),
         };
-        let edited = kind == Some("pull-request-edited") && m.body["base_changed"] != false;
+        let edited = m.body["kind"] == "pull-request-edited" && m.body["base_changed"] != false;
         let pull = Self {
             head,
-            opened: (kind == Some("pull-request-opened")).then_some(seq),
-            first: Some(seq),
-            closed: matches!(kind, Some("pull-request-closed" | "pull-request-merged")),
             read,
             base: edited.then_some(seq),
             task: a.issue.map(|task| (seq, task)),
@@ -331,39 +324,11 @@ impl Pull {
         Some((name, pull))
     }
 
-    fn earliest(&self) -> Option<u64> {
-        [
-            self.first,
-            self.opened,
-            self.read,
-            self.head.map(|(seq, _)| seq),
-            self.base,
-            self.task.map(|(seq, _)| seq),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
     pub fn add(&mut self, other: &Self) {
-        self.first = [self.earliest(), other.earliest()]
-            .into_iter()
-            .flatten()
-            .min();
         self.head = self.head.max(other.head);
-        self.opened = self.opened.into_iter().chain(other.opened).min();
-        self.closed |= other.closed;
         self.read = self.read.into_iter().chain(other.read).min();
         self.base = self.base.max(other.base);
         self.task = self.task.max(other.task);
-    }
-
-    /// The place where this pull request was opened, if it was never closed in this copy
-    /// and no earlier pull-request event preceded that opening.
-    pub fn opened(&self) -> Option<u64> {
-        (!self.closed)
-            .then_some(self.opened?)
-            .filter(|&at| self.earliest() == Some(at))
     }
 
     /// The task that was named last.

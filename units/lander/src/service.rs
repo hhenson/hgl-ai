@@ -1727,11 +1727,16 @@ impl Lander {
         let known = self.visits(seen, repo).await?.pulls();
         let (pulls, whole) = {
             let mut history = self.history.lock().await;
-            (
-                history.told_opened(repo, &known).await?,
-                history.whole_through(),
-            )
+            (history.told(repo, &known).await?, history.whole_through())
         };
+        if self.visits(seen, repo).await?.needs_bound() {
+            let highest = remotes.highest_pr().await?;
+            let highest = pulls.keys().copied().max().unwrap_or(0).max(highest);
+            if let Err(e) = self.visits(seen, repo).await?.bound(highest).await {
+                *seen = None;
+                return Err(e);
+            }
+        }
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
             *seen = None;
@@ -1739,16 +1744,14 @@ impl Lander {
         }
         let evt = known.evt().await?;
         let (mut unseen, mut unanswered) = (Ok(()), Ok(()));
-        let open = pulls.into_iter().filter_map(|(pr, info)| Some((pr, info?)));
-        for (pr, (told, opened)) in open {
+        let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
+        for (pr, told) in open {
             let known = self.visits(seen, repo).await?;
             if known.knows(pr, told, &evt) {
                 continue;
             }
             if !known.refused(pr, told, &evt) {
-                let asked = self
-                    .asked(seen, repo, remotes, (pr, &[]), told, opened)
-                    .await;
+                let asked = self.asked(seen, repo, remotes, (pr, &[]), told).await;
                 let Err(e) = asked else { continue };
                 // Without a receiver the others need no question.
                 remotes.identity().await?;
@@ -1759,12 +1762,7 @@ impl Lander {
                 };
                 let said = cut(said, LINE);
                 tracing::warn!(repo, pr, %said, "the receiver does not answer about it");
-                if let Err(e) = self
-                    .visits(seen, repo)
-                    .await?
-                    .refuse(pr, told, &evt, opened)
-                    .await
-                {
+                if let Err(e) = self.visits(seen, repo).await?.refuse(pr, told, &evt).await {
                     *seen = None;
                     return Err(e);
                 }
@@ -1804,12 +1802,11 @@ impl Lander {
         remotes: &Remotes,
         about: (u64, &[u64]),
         told: u64,
-        opened: Option<(Time, u64)>,
     ) -> Result<(String, Asked)> {
         let answer = remotes.ask(Some(about)).await?;
         let source = answer.source.context("the receiver named no source")?;
         let known = self.visits(seen, repo).await?;
-        let after = match known.note(about.0, &source.visit, told, opened).await {
+        let after = match known.note(about.0, &source.visit, told).await {
             Ok(after) => after,
             Err(e) => {
                 *seen = None;
@@ -1848,21 +1845,8 @@ impl Lander {
         let full = s.full(&ask.repo);
         let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
         let named: Vec<_> = own.into_iter().collect();
-        let opened = self
-            .history
-            .lock()
-            .await
-            .opened_of(&ask.repo, ask.pr)
-            .await?;
         let asked = match self
-            .asked(
-                &mut lane.visits,
-                &lane.repo,
-                remotes,
-                (ask.pr, &named),
-                0,
-                opened,
-            )
+            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
             .await
         {
             Ok((head, asked)) if head == ask.head => Ok(asked),

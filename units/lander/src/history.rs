@@ -800,7 +800,10 @@ impl History {
         pulls(self.recent.values().map(|(_, m)| m))
     }
 
-    async fn read_pulls(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Pull>> {
+    /// The pull requests of a repository that Forge has told of, each with the
+    /// newest place that told of its head. `None`: it is over. That is said of
+    /// `known` ones and of those told of lately.
+    pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
         let recent = self.recent_pulls();
         let mut prs: BTreeSet<u64> = known.iter().copied().collect();
         prs.extend(recent.keys().filter(|(r, _)| r == repo).map(|(_, pr)| *pr));
@@ -808,56 +811,17 @@ impl History {
         for (key, _) in self.index.under(self.head.root.as_ref(), &open).await? {
             prs.insert(number(&key, '#')?);
         }
-        let mut found = BTreeMap::new();
+        let mut told = BTreeMap::new();
         for pr in prs {
             let mut pull = self.indexed_pull(repo, pr).await?;
             if let Some(new) = recent.get(&(repo.to_owned(), pr)) {
                 pull.add(new);
             }
-            found.insert(pr, pull);
-        }
-        Ok(found)
-    }
-
-    /// The pull requests of a repository that Forge has told of, each with the
-    /// newest place that told of its head. `None`: it is over. That is said of
-    /// `known` ones and of those told of lately.
-    pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
-        let mut told = BTreeMap::new();
-        for (pr, pull) in self.read_pulls(repo, known).await? {
             if let Some(at) = pull.told() {
                 told.insert(pr, at);
             }
         }
         Ok(told)
-    }
-
-    /// [Self::told], with the EVT and place of each open pull request's first opening
-    /// when it was never closed in this copy and no earlier event preceded it.
-    pub(crate) async fn told_opened(
-        &mut self,
-        repo: &str,
-        known: &[u64],
-    ) -> Result<BTreeMap<u64, Option<(u64, Option<(Time, u64)>)>>> {
-        let made = self.head.made;
-        let mut told = BTreeMap::new();
-        for (pr, pull) in self.read_pulls(repo, known).await? {
-            if let Some(at) = pull.told() {
-                let opened = pull.opened().map(|seq| (made, seq));
-                told.insert(pr, at.map(|seq| (seq, opened)));
-            }
-        }
-        Ok(told)
-    }
-
-    /// The EVT and place where this pull request was opened, if that was its first
-    /// event in this copy and it was never closed here.
-    pub async fn opened_of(&mut self, repo: &str, pr: u64) -> Result<Option<(Time, u64)>> {
-        let mut pull = self.indexed_pull(repo, pr).await?;
-        if let Some(new) = self.recent_pulls().get(&(repo.to_owned(), pr)) {
-            pull.add(new);
-        }
-        Ok(pull.opened().map(|seq| (self.head.made, seq)))
     }
 
     /// The task that Forge last named for this pull request.
