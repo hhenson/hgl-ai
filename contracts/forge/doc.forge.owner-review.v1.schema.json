@@ -41,7 +41,7 @@
         },
         "decision": {
           "type": "object",
-          "description": "The owner's decision in force on the pull request (v2's latest_owner_review). The adaptor takes the whole review list, keeps the submitted reviews of the owner that decide, and of those takes the greatest review id, the forge's own order. It does so across the pull request, dismissed ones included, before it looks at any commit: no older approval at this head stands behind a newer decision at another, or behind a dismissal. Where the newest was deleted, a new whole list can show an older approval that stands: that read establishes it anew. The order in which webhooks came, or came again, chooses nothing. A draft, a comment, and any review of another account or of a bot decide nothing.",
+          "description": "The owner's decision in force on the pull request (v2's latest_owner_review). The adaptor takes the whole review list, keeps the submitted reviews of the owner that decide, and of those takes the greatest review id, the forge's own order. It does so across the pull request, dismissed ones included, before it looks at any commit: no older approval at this head stands behind a newer decision at another, or behind a dismissal. Where the newest was deleted, a new whole list can show an older approval that stands: that read establishes it anew. The order in which webhooks came, or came again, chooses nothing. A draft, a comment that is not dismissed, and any review of another account or of a bot decide nothing. A dismissed comment of the owner decides, as `other`, and supersedes an earlier approval.",
           "properties": {
             "state": {
               "enum": [
@@ -62,7 +62,7 @@
                 "changes-requested",
                 "other"
               ],
-              "description": "What was submitted (v2's ReviewState). `other`: a dismissed review of another kind, which v2 counts as a decision too."
+              "description": "What was submitted (v2's ReviewState). `other`: a dismissed review of another kind, such as a comment, which v2 counts as a decision too. It approves nothing."
             },
             "dismissed": {
               "type": "boolean",

@@ -1466,3 +1466,48 @@ fn a_failure_to_take_an_address_is_no_repair() {
     f.ok(&["make"], again());
     assert_eq!(origin(&w, &tree), moved.to_str().unwrap());
 }
+
+/// hgl-ai#3088: the staged pin is all that is in the way. The submodule is as tree left it.
+#[test]
+fn a_recovery_names_a_submodule_whose_pin_is_staged() {
+    let w = world();
+    let f = &w.f;
+    let src = f.topic().join("src");
+    f.git.run(&src, ["checkout", "--detach"]).unwrap();
+    let pin = rev(f, &w.core, "HEAD~1");
+    let entry = format!("160000,{pin},{CORE}");
+    f.git
+        .run(&src, ["update-index", "--cacheinfo", &entry])
+        .unwrap();
+    let mut ask = again();
+    ask["recover"] = json!({"turn":ask["user"]["turn"]});
+    ask["user"]["turn"] = "20261219T114500Z-impl".into();
+    let made = f.ok(&["make"], ask);
+    assert_eq!(made["refresh"]["files"], json!([CORE]));
+    let staged = f.git.run(&src, ["rev-parse", &format!(":{CORE}")]);
+    assert_eq!(staged.unwrap().trim(), pin);
+}
+
+/// The same on the tree's own branch, where a push moves the pin to a third commit.
+#[test]
+fn a_recovery_names_a_staged_pin_that_a_push_changes() {
+    let w = world();
+    let f = &w.f;
+    let tree = f.topic();
+    let src = tree.join("src");
+    let pin = rev(f, &w.core, "HEAD~1");
+    w.pin("topic", &w.next_core());
+    let entry = format!("160000,{pin},{CORE}");
+    f.git
+        .run(&src, ["update-index", "--cacheinfo", &entry])
+        .unwrap();
+    w.error(&["make"], again(), "not-clean");
+    let mut ask = again();
+    ask["recover"] = json!({"turn":ask["user"]["turn"]});
+    ask["user"]["turn"] = "20261219T114500Z-impl".into();
+    let made = f.ok(&["make"], ask);
+    assert_eq!(made["refresh"]["files"], json!([CORE]));
+    assert_eq!(f.head(&tree), f.head);
+    let staged = f.git.run(&src, ["rev-parse", &format!(":{CORE}")]);
+    assert_eq!(staged.unwrap().trim(), pin);
+}
