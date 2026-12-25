@@ -647,6 +647,7 @@ impl Bridge {
                         }
                     }
                 }
+                self.bus.bound.kin.pass();
                 self.reconcile().await?;
                 Ok::<_, anyhow::Error>(true)
             };

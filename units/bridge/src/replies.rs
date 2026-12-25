@@ -10,9 +10,23 @@ use std::{cell::Cell, collections::BTreeSet, path::Path};
 use tokio::sync::{Notify, watch};
 
 /// How long the proofs that a note's looks were given are kept after the last of them. It
-/// drops what an admission left that never came to its end. While a look for the note still
-/// waits for one, however long the hub's list takes, all of them stay.
+/// drops what an admission left that never came to its end. However long the hub's lists
+/// take, they stay while a look for the note still waits for one, and for the next pass of
+/// the seat loop; a first look's stay as long as each pass looks for that note again.
 const KEPT: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// When a proof was given, and the pass in which it was given or last served.
+#[derive(Clone, Copy)]
+struct Proof {
+    at: Time,
+    pass: u64,
+}
+
+impl Proof {
+    fn holds(self, now: Time, passes: u64) -> bool {
+        passes - self.pass <= 1 || now - self.at < KEPT
+    }
+}
 
 /// The admission that a look at the records is for.
 struct Look {
@@ -72,6 +86,8 @@ pub(super) struct Kin {
 #[derive(Default)]
 struct Known {
     followed: bool,
+    /// The passes of the seat loop.
+    passes: u64,
     /// By the prefix of the records.
     of: BTreeMap<String, Index>,
 }
@@ -103,9 +119,9 @@ struct Index {
     asks: u64,
     /// What those need, by the count at the first of them.
     awaited: BTreeMap<Need, u64>,
-    /// Every record from before the need was stated is here. With the time of the last
-    /// such proof for the same note.
-    granted: BTreeMap<Need, Time>,
+    /// Every record from before the need was stated is here. With the last such proof for
+    /// the same note.
+    granted: BTreeMap<Need, Proof>,
 }
 
 impl Index {
@@ -136,6 +152,11 @@ impl Kin {
         self.moved.notified().await;
     }
 
+    /// A pass of the seat loop begins, which looks at each note that can go.
+    pub fn pass(&self) {
+        self.known.lock().unwrap().passes += 1;
+    }
+
     fn change<T>(&self, of: &str, change: impl FnOnce(&mut Index) -> T) -> T {
         let mut known = self.known.lock().unwrap();
         change(known.of.entry(of.into()).or_default())
@@ -155,6 +176,11 @@ impl Kin {
     /// `asked`. Whether a look waited for that.
     fn grant(&self, of: &str, created: Time, through: u64, asked: u64, now: Time) -> bool {
         let mut known = self.known.lock().unwrap();
+        let passes = known.passes;
+        let proof = Proof {
+            at: now,
+            pass: passes,
+        };
         let index = known.of.entry(of.into()).or_default();
         index.created = Some(created);
         index.through = through;
@@ -163,16 +189,16 @@ impl Kin {
         let (had, later): (BTreeMap<_, _>, _) = awaited.partition(|(_, n)| *n <= asked);
         index.awaited = later;
         let notes: BTreeSet<String> = had.keys().map(|need| need.1.clone()).collect();
-        let had = had.into_keys().map(|need| (need, now));
+        let had = had.into_keys().map(|need| (need, proof));
         index.granted.extend(had);
         let awaited = known.of.values().flat_map(|index| index.awaited.keys());
         let waits: BTreeSet<String> = awaited.map(|need| need.1.clone()).collect();
         for index in known.of.values_mut() {
-            index.granted.retain(|need, at| {
+            index.granted.retain(|need, given| {
                 if notes.contains(&need.1) {
-                    *at = now;
+                    *given = proof;
                 }
-                waits.contains(&need.1) || now - *at < KEPT
+                waits.contains(&need.1) || given.holds(now, passes)
             });
         }
         !notes.is_empty()
@@ -198,22 +224,33 @@ impl Kin {
         let names = {
             let mut known = self.known.lock().unwrap();
             let waits = known.awaits(&note, false);
+            let passes = known.passes;
             let index = known.of.entry(of.into()).or_default();
             // What the last look was given is newer than what the first one needs.
             let granted = [last, true].iter().any(|last| {
                 let need = (kin.to_owned(), note.clone(), *last);
-                let at = index.granted.get(&need);
-                at.is_some_and(|at| waits || now - *at < KEPT)
+                let given = index.granted.get(&need);
+                given.is_some_and(|given| waits || given.holds(now, passes))
             });
             let same = index.created == Some(state.created);
-            if same && (index.through >= state.last || granted) {
+            let names = if same && (index.through >= state.last || granted) {
                 Some(index.of(kin))
             } else {
                 index.asks += 1;
-                let need = (kin.to_owned(), note, last);
+                let need = (kin.to_owned(), note.clone(), last);
                 index.awaited.entry(need).or_insert(index.asks);
                 None
+            };
+            // The note is still looked for, so what its first looks were given serves on.
+            for index in known.of.values_mut() {
+                for (need, given) in &mut index.granted {
+                    let first = need.1 == note && !need.2;
+                    if first && (waits || given.holds(now, passes)) {
+                        given.pass = passes;
+                    }
+                }
             }
+            names
         };
         if names.is_none() {
             // A look for no note has none.
@@ -1086,16 +1123,23 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
 /// where one may still have its reply, and the note waits as any other.
 pub(super) async fn given_up(bus: &Bus, value: &Value, msg: &Message) -> Vec<Value> {
     let mut ids = Vec::new();
-    if dispatch::assigns(value, msg) && !too_early(bus, msg) {
+    if dispatch::assigns(value, msg) {
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
-            let look = Box::pin(fruitless(bus, value, ask));
-            if !looking(bus, msg, false, look).await {
+            if !gives_up(bus, value, ask, msg).await {
                 return Vec::new();
             }
             ids.push(ask["id"].clone());
         }
     }
     ids
+}
+
+/// Whether the `assign` `msg` ends the wait `ask`, whose work is over with no result
+/// ([`fruitless`]). The judgment of the waits and the admission ask this for the one note,
+/// so they share the proof that the records are all there.
+pub(super) async fn gives_up(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> bool {
+    let look = Box::pin(fruitless(bus, value, ask));
+    !too_early(bus, msg) && looking(bus, msg, false, look).await
 }
 
 /// Whether the `assign` `msg` still ends the waits `ids` that it was found to end
@@ -1172,22 +1216,33 @@ async fn attempts(
         }
     }
     for (_, replaced) in &gone {
-        let by = replaced["by"].as_str().context("replaced by no work")?;
-        let Some(fresh) = record(bus, of, by).await? else {
-            return Ok(Vec::new());
-        };
-        // Another asker's `fresh` gives no reply here: an attempt that was made
-        // again from the replaced one does.
-        let others = !ours(&fresh);
+        let mut by = replaced["by"].clone();
         // Two attempts at this ask can have had the one result. It is asked
         // again for one of them, which answers for both.
-        let again = |r: &Value| {
-            gone.iter()
-                .any(|(old, other)| other["by"] == by && made_from(of, other, old, r))
-        };
-        let taken_over = found.iter().any(|r| r["id"] == by || (others && again(r)));
-        if !taken_over {
-            return Ok(Vec::new());
+        let same = gone.iter().filter(|(_, other)| other["by"] == by);
+        let mut made: Vec<_> = same.map(|(old, r)| ((*old).clone(), r.clone())).collect();
+        let mut seen = Vec::new();
+        loop {
+            let id = by.as_str().context("replaced by no work")?;
+            let Some(fresh) = record(bus, of, id).await? else {
+                return Ok(Vec::new());
+            };
+            if found.iter().any(|r| r["id"] == by) {
+                break;
+            }
+            // Another asker's `fresh` gives no reply here: an attempt that was made
+            // again from the replaced one does.
+            let again = |r: &Value| made.iter().any(|(old, why)| made_from(of, why, old, r));
+            if !ours(&fresh) && found.iter().any(again) {
+                break;
+            }
+            // So does the one that replaced that `fresh` in turn, as in [`follows`].
+            let next = fresh.get("replaced").filter(|_| !ours(&fresh));
+            let Some(next) = next.filter(|_| !seen.contains(&by)) else {
+                return Ok(Vec::new());
+            };
+            made = vec![(fresh["id"].clone(), next.clone())];
+            seen.push(std::mem::replace(&mut by, next["by"].clone()));
         }
     }
     Ok(current)
@@ -2610,6 +2665,47 @@ mod tests {
         }
     }
 
+    /// The admission of one note takes a list that is longer than an unused proof is kept.
+    /// Another note that every pass looks for keeps its own, and one that none does loses it.
+    #[tokio::test(start_paused = true)]
+    async fn a_note_that_is_looked_for_keeps_its_proof_through_the_list_of_another() {
+        let rig = Rig::new();
+        let (value, one) = retried(&rig).await;
+        let two = sent(&one, |m| m["env"]["id"] = json!("n-2"));
+        let _index = follow(&rig.bus);
+        let kin = &rig.bus.bound.kin;
+        let beats = Cell::new(0);
+        let beat = async || {
+            beats.set(beats.get() + 1);
+            let other = format!("doc.builder.control.other-{}", beats.get());
+            rig.builder.doc_create(&other, json!({})).await.unwrap();
+        };
+        let of = (OF, &value);
+        let first = async |note: &Message| {
+            beat().await;
+            admit(&rig.bus, of, None, note).await.unwrap().flatten()
+        };
+        let long = KEPT + chrono::Duration::seconds(1);
+        assert!(first(&one).await.is_none() && first(&two).await.is_none());
+        kin.moved().await;
+        kin.pass();
+        assert!(first(&two).await.is_some());
+        let found = first(&one).await.unwrap();
+        let last = async || {
+            beat().await;
+            stands(&rig.bus, of, None, &one, &found).await.unwrap()
+        };
+        assert!(!last().await);
+        rig.clock.advance(long);
+        kin.moved().await;
+        kin.pass();
+        assert!(first(&two).await.is_some() && last().await);
+        rig.clock.advance(long);
+        kin.pass();
+        kin.pass();
+        assert!(first(&two).await.is_none(), "no pass looked for it");
+    }
+
     /// The seats share the thread of the follower, so a long history is compared in parts.
     #[tokio::test(start_paused = true)]
     async fn other_work_goes_on_while_a_long_history_is_compared() {
@@ -2650,6 +2746,15 @@ mod tests {
         others["replacement"] = json!({"id":last,"build":FIRST,"asked":next["asked"]});
         rig.put(RUNS, &others).await;
         assert!(rig.proves(&ask, &of(&next)).await.is_some());
+        // Without a result of it no reply comes for the wait.
+        for (status, over) in [("running", false), ("stopped", true), ("not-run", true)] {
+            let next = changed(&next, |r| r["status"] = json!(status));
+            rig.put(RUNS, &next).await;
+            assert_eq!(fruitless(&rig.bus, &desk(), &ask).await, over, "{status}");
+        }
+        others.as_object_mut().unwrap().remove("replaced");
+        rig.put(RUNS, &others).await;
+        assert!(!fruitless(&rig.bus, &desk(), &ask).await, "not replaced");
     }
 
     /// A new try that the hub has and the index does not is under way all the same, also

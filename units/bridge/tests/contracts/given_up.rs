@@ -111,6 +111,55 @@ async fn an_assign_ends_the_wait_for_work_that_was_not_run() {
     }
 }
 
+/// The builder writes another record while each list of the builds is read, and a list
+/// takes longer than an unused proof is kept. The judgment of the waits and the admission
+/// share theirs, so one list serves the first look and one the last.
+#[tokio::test(start_paused = true)]
+async fn an_assign_goes_though_each_list_of_the_builds_takes_long() {
+    use crate::outage::Away;
+    use std::sync::Arc;
+    let mut w = W::new().await;
+    let (running, _) = waits(&w, Of::Build, "not-run").await;
+    running.stop().await.unwrap();
+    let plain = w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host));
+    let hub = Away::over(Arc::new(plain), false);
+    let (opts, now) = (w.h.opts.clone(), w.h.p.clock.now());
+    let running = Bridge::start(Arc::new(hub.clone()), opts, now, None)
+        .await
+        .unwrap();
+    hub.lists(1).await;
+    w.beats(1).await;
+    hub.lists_slowly();
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let (examples, _) =
+        w.h.p
+            .contracts
+            .examples("doc.builder.resources.v1")
+            .unwrap();
+    let other = examples.into_iter().next().unwrap().value;
+    let write = async |n: usize| {
+        let name = format!("doc.builder.resources.other-{n}");
+        builder.doc_create(&name, other.clone()).await.unwrap();
+    };
+    write(0).await;
+    let place = w.assign("override").await;
+    for n in [1, 2] {
+        hub.lists(n).await;
+        write(n).await;
+        w.beats(2).await;
+        assert!(w.roles.runs().is_empty(), "list {n}");
+        hub.let_go(n);
+    }
+    tokio::select! {
+        biased;
+        () = w.h.ack(&place) => {}
+        () = hub.lists(3) => panic!("the looks ask in turn"),
+    }
+    assigned(&w, &place, "override").await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// The live case: the assign came first, and the last try ended after it.
 #[tokio::test(start_paused = true)]
 async fn an_assign_waits_for_a_try_under_way_and_goes_at_its_end() {

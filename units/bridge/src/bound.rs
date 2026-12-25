@@ -1145,8 +1145,8 @@ impl Bound {
     async fn judge(&mut self, bus: &Bus) {
         let value = &self.seen;
         let (mut ended, mut given_up) = (Vec::new(), Vec::new());
-        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
-        let assigned = notes.any(|msg| dispatch::assigns(value, msg));
+        let notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        let assigns: Vec<_> = notes.filter(|m| dispatch::assigns(value, m)).collect();
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
                 let proven = match replies::prove(bus, value, ask, msg).await {
@@ -1161,10 +1161,15 @@ impl Bound {
                     break;
                 }
             }
-            if assigned && !ended.contains(&ask["id"]) && replies::fruitless(bus, value, ask).await
-            {
-                ended.push(ask["id"].clone());
-                given_up.push(ask["id"].clone());
+            if ended.contains(&ask["id"]) {
+                continue;
+            }
+            for msg in &assigns {
+                if replies::gives_up(bus, value, ask, msg).await {
+                    ended.push(ask["id"].clone());
+                    given_up.push(ask["id"].clone());
+                    break;
+                }
             }
         }
         self.ended = ended;

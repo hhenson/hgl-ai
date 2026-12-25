@@ -11,7 +11,7 @@ type At = Box<dyn FnMut(&str, &Value) -> bool + Send>;
 
 /// The bridge's connection, which goes away at a call and comes back when told.
 #[derive(Clone)]
-struct Away {
+pub(super) struct Away {
     hub: Arc<dyn Hub>,
     down: Arc<Mutex<Option<At>>>,
     /// Whether the hub does what the first call asks, and only its answer is lost.
@@ -19,17 +19,35 @@ struct Away {
     is_down: Arc<Mutex<bool>>,
     /// How many calls the hub did not answer.
     failed: Arc<watch::Sender<usize>>,
+    /// The lists of the build records that were begun, and how many of them may end.
+    lists: Arc<watch::Sender<(usize, usize)>>,
 }
 
 impl Away {
     fn new(h: &H, done: bool) -> Self {
+        Self::over(h.p.connect(&h.p.identity("bridge")), done)
+    }
+    pub(super) fn over(hub: Arc<dyn Hub>, done: bool) -> Self {
         Self {
-            hub: h.p.connect(&h.p.identity("bridge")),
+            hub,
             down: Default::default(),
             done,
             is_down: Default::default(),
             failed: Arc::new(watch::Sender::new(0)),
+            lists: Arc::new(watch::Sender::new((0, usize::MAX))),
         }
+    }
+    /// Each later list of the build records takes until it is let go.
+    pub(super) fn lists_slowly(&self) {
+        self.lists.send_replace((0, 0));
+    }
+    /// Wait until `n` of those lists were begun.
+    pub(super) async fn lists(&self, n: usize) {
+        let mut lists = self.lists.subscribe();
+        lists.wait_for(|(begun, _)| *begun >= n).await.unwrap();
+    }
+    pub(super) fn let_go(&self, n: usize) {
+        self.lists.send_modify(|(_, ends)| *ends = n);
     }
     /// Go away at the first call for which `at` holds.
     fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
@@ -170,6 +188,26 @@ impl Hub for Away {
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.call(id, &Value::Null, self.hub.fetch(id)).await
     }
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<hub::NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+    async fn read_at(&self, place: &Place) -> hub::Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn events_tail(&self) -> hub::Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> hub::Result<hub::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> hub::Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
         self.hub.settled(identity, durable, place).await
     }
@@ -197,6 +235,12 @@ impl Hub for Away {
         self.hub.doc_watch_all(prefix).await
     }
     async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        if prefix == "doc.builder.build." {
+            self.lists.send_modify(|(begun, _)| *begun += 1);
+            let mut lists = self.lists.subscribe();
+            let n = lists.borrow().0;
+            lists.wait_for(|(_, ends)| *ends >= n).await.unwrap();
+        }
         self.call(prefix, &Value::Null, self.hub.doc_keys(prefix))
             .await
     }
