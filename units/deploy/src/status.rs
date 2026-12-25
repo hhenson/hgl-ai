@@ -84,7 +84,7 @@ fn row4(a: &str, b: &str, c: &str, d: &str) -> Vec<String> {
 }
 
 pub fn is_status_args(args: &[String]) -> bool {
-    matches!(args.as_slice(), [a, b, ..] if a == "deploy" && b == "status")
+    matches!(args, [a, b, ..] if a == "deploy" && b == "status")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1396,7 +1396,8 @@ mod tests {
             let (code, json_out, err) = invoke(&cli, &json_args);
             assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{base:?}");
             let parsed: Value = serde_json::from_str(&json_out).unwrap();
-            let fut = command(&cli.client, &words(&base));
+            let req = words(&base);
+            let fut = command(&cli.client, &req);
             let direct = cli.runtime.block_on(fut).unwrap();
             assert_eq!(parsed, direct, "JSON parity failed for {base:?}");
 
