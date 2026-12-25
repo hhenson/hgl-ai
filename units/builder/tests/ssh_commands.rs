@@ -472,6 +472,31 @@ fn a_step_whose_session_is_lost_on_a_healthy_connection_stays_tracked() {
     assert!(!runs(&nonce));
 }
 
+/// hgl-ai#5004: the session is lost, and the question whether the remote answers hangs.
+#[test]
+fn a_stop_ends_the_question_whether_a_steps_connection_is_lost() {
+    let remote = Remote::new();
+    let ssh = remote.ssh(1);
+    let (nonce, run) = remote.step(&ssh, |_, pid, cancel| {
+        // Open before the question can start, so its word is not missed.
+        let events = fs::File::open(remote.root.join("started")).unwrap();
+        remote.set("answer-hangs", "");
+        kill_waiting_helper(pid);
+        let mut line = String::new();
+        BufReader::new(events).read_line(&mut line).unwrap();
+        assert!(line.starts_with("answer-hangs "), "{line}");
+        cancel.cancel();
+    });
+    assert!(run.stopped && !run.unreachable, "{run:?}");
+    assert!(run.error.is_none() && run.limit.is_none(), "{run:?}");
+    assert_eq!(run.exit, Some(143));
+    assert!(runs(&nonce));
+    // It stayed tracked, and the connection was not marked down: that would refuse this.
+    remote.unset("answer-hangs");
+    ssh.settle(None).unwrap();
+    assert!(!runs(&nonce));
+}
+
 /// The limit is the host file's, also after a change while the builder runs.
 #[test]
 fn a_step_whose_output_stays_open_names_the_limit_in_force() {
