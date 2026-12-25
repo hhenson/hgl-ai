@@ -747,6 +747,7 @@ impl SeatRt {
                 turn.remove("spoke");
                 turn.remove("again");
                 turn.remove("more");
+                turn.remove(gather::ABOUTS);
                 turn.remove(gather::ENDED_BY);
                 // Private to the bridge, for evt.roles.run (hgl-ai#5247).
                 turn.remove(accounts::TURN_ACCOUNT);

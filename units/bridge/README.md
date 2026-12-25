@@ -543,7 +543,7 @@ It names no task, and its turn is the seat's own.
   the turn. After a stop between them the next bridge writes the ones that are missing. A note
   that was dropped or moved first is taken out of the turn. `more` in the turn has the notices of
   the notes after the first one. The turn's events are about a repository only where all its notes
-  name that one.
+  name that one. `abouts` has what each is about, for when one is taken out.
 - **No other note waits behind it,** and it is no stall: it is not counted in `held.queued`, and
   `notes` does not list it. `bridge status` has it as `busy`, with the time of the next tick
   where the rules' schedule gives one (`src/cadence.rs`). `deliver` lets one note go alone.

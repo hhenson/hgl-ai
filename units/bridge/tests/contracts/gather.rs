@@ -44,6 +44,17 @@ impl W {
         self.sends_lines("desk", id, body()).await
     }
 
+    /// The same from a worker of `repo`.
+    async fn lines_of(&self, id: &str, repo: &str) -> Place {
+        let about = kit::About {
+            repo: Some(repo.into()),
+            ..Default::default()
+        };
+        let hub = self.h.p.connect("bridge.second");
+        let note = Draft::new("note.distil", body()).id(id).about(about);
+        hub.send_note("desk", note).await.unwrap().place
+    }
+
     async fn sends_lines(&self, to: &str, id: &str, body: Value) -> Place {
         let hub = self.h.p.connect("bridge.second");
         let note = Draft::new("note.distil", body).id(id);
@@ -443,12 +454,14 @@ async fn a_turn_that_a_person_ended_does_not_run_again() {
 #[tokio::test(start_paused = true)]
 async fn a_stop_after_some_of_the_notes_have_their_end_leaves_none_out() {
     let ids = ["one", "two", "three", "four"];
+    // The one that is dropped is of another repository.
+    let repo = |id: &str| if id == "three" { "other" } else { "demo" };
     // The turn as a bridge writes it.
     let first = W::gathers(gathering()).await;
     first.roles.hold(1);
     let running = first.start().await;
     for id in ids {
-        first.lines(id).await;
+        first.lines_of(id, repo(id)).await;
     }
     first.wait_with(&ids).await;
     first.later(1);
@@ -459,12 +472,13 @@ async fn a_stop_after_some_of_the_notes_have_their_end_leaves_none_out() {
         })
         .await;
     let turn = doc["turn"].clone();
+    assert!(turn.get("about").is_none());
     running.stop().await.unwrap();
 
     let mut w = W::gathers(gathering()).await;
     let mut places = Vec::new();
     for id in ids {
-        places.push(w.lines(id).await);
+        places.push(w.lines_of(id, repo(id)).await);
     }
     let writer = w.h.p.connect(&w.h.p.identity("bridge"));
     let seat = json!({"kind":"control","name":"desk"});
@@ -500,6 +514,11 @@ async fn a_stop_after_some_of_the_notes_have_their_end_leaves_none_out() {
     assert_eq!(cut[0].body["id"], turn["id"]);
     assert_eq!(cut[0].body["ending"], json!({"kind":"restart"}));
     assert_eq!(cut[0].body["notes"].as_array().unwrap().len(), 3);
+    for event in w.h.events("evt.bridge.turn") {
+        let about = event.env.about.as_ref();
+        let repo = about.and_then(|about| about.repo.as_deref());
+        assert_eq!(repo, Some("demo"), "{}", event.body["phase"]);
+    }
     running.stop().await.unwrap();
     w.check();
 }
@@ -805,6 +824,53 @@ async fn an_end_that_was_kept_is_accepted_though_the_hubs_answer_is_lost() {
     w.h.ack(&one).await;
     assert_eq!(w.roles.runs().len(), 1);
     assert!(w.h.doc(SEAT).await.get("again").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A person drops the note of another repository between the write that starts the turn and
+/// those of its notes' ends. The turn goes on with the others, and is about theirs.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_loses_a_note_as_it_begins_is_about_the_others() {
+    use futures::FutureExt;
+    let mut w = W::gathers(gathering()).await;
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    let away = outage::Away::over(hub.clone(), false);
+    away.at(move |point, value| {
+        let notes = value["turn"]["notes"].as_array();
+        if point == SEAT && notes.is_some_and(|notes| notes.len() == 3) {
+            let drop = json!({"note":"two","seat":{"kind":"control","name":"desk"},
+                "end":{"kind":"drop","request":"r1"}});
+            // The hub in memory answers at once. A later write finds it there.
+            let _ = hub.doc_create(&note_doc("two"), drop).now_or_never();
+        }
+        false
+    });
+    let (link, opts) = (std::sync::Arc::new(away), w.h.opts.clone());
+    let running = Bridge::start(link, opts, w.h.p.clock.now(), None)
+        .await
+        .unwrap();
+    let mut places = Vec::new();
+    for (id, repo) in [("one", "demo"), ("two", "other"), ("three", "demo")] {
+        places.push(w.lines_of(id, repo).await);
+    }
+    w.wait_with(&["one", "two", "three"]).await;
+    w.later(1);
+    w.ticks("tick").await;
+    for place in &places {
+        w.h.ack(place).await;
+    }
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(taken(&runs[0]), ["one", "three"]);
+    let events = w.h.events("evt.bridge.turn");
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event.body["notes"].as_array().unwrap().len(), 2);
+        let about = event.env.about.as_ref();
+        let repo = about.and_then(|about| about.repo.as_deref());
+        assert_eq!(repo, Some("demo"), "{}", event.body["phase"]);
+    }
     running.stop().await.unwrap();
     w.check();
 }

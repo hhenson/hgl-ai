@@ -19,6 +19,9 @@ const NOTE: &str = "note.distil";
 /// The most notes of one turn, as roles takes them (units/roles/src/lines.rs `MAX_NOTES`).
 const MOST: usize = 50;
 
+/// In a turn on several notes: what each is about, by its id.
+pub(super) const ABOUTS: &str = "abouts";
+
 /// In a turn on workers' lines: who asked for its end.
 pub(super) const ENDED_BY: &str = "ended_by";
 
@@ -767,6 +770,36 @@ pub(super) fn requeue(
     }
 }
 
+/// Keep what the note `id` is about, which was just added to the turn. The first one has the
+/// turn's own `about` until then.
+pub(super) fn add_about(turn: &mut Value, id: &str, about: Value) {
+    if turn.get(ABOUTS).is_none()
+        && let Some(first) = ids(turn).first()
+    {
+        turn[ABOUTS] = json!({first: turn["about"]});
+    }
+    turn[ABOUTS][id] = about;
+    share_about(turn);
+}
+
+/// The turn's events are about what all its notes are about, or about nothing.
+fn share_about(turn: &mut Value) {
+    let Some(abouts) = turn.get(ABOUTS) else {
+        return;
+    };
+    let notes = ids(turn);
+    let mut of = notes.iter().map(|id| &abouts[id.as_str()]);
+    let shared = of.next().filter(|first| of.all(|about| about == *first));
+    match shared.filter(|about| about.is_object()).cloned() {
+        Some(about) => turn["about"] = about,
+        None => {
+            if let Some(fields) = turn.as_object_mut() {
+                fields.remove("about");
+            }
+        }
+    }
+}
+
 /// Take the notes `gone` out of a turn, which has others.
 pub(super) fn trim(turn: &mut Value, gone: &[String]) {
     let stays = |id: &Value| !gone.iter().any(|gone| id == gone.as_str());
@@ -791,6 +824,7 @@ pub(super) fn trim(turn: &mut Value, gone: &[String]) {
     if !more.is_empty() {
         turn["more"] = json!(more);
     }
+    share_about(turn);
 }
 
 /// Whether the end in a note's document is by `turn`, or by the one that it runs again.
@@ -1238,6 +1272,10 @@ mod tests {
                 job.add(&cfg, &msg, completion::note_row(&msg, 1));
             }
             assert_eq!(job.turn["about"], expected, "{repos:?}");
+            // The second one was dropped or moved as the turn began.
+            job.trim(&["b".into()]);
+            let left = (first == third && first.is_some()).then(|| json!({"repo":"demo"}));
+            assert_eq!(job.turn.get("about"), left.as_ref(), "{repos:?}");
         }
     }
 

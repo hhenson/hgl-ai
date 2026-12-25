@@ -77,13 +77,8 @@ impl Job {
         push(&mut self.turn["start"], "notes", start);
         push(&mut self.turn, "notes", id);
         push(&mut self.turn, "more", notice(&cfg.seat(), msg));
-        // The turn's events are about what all its notes are about, or about nothing.
-        let about = turn_about(msg, &self.turn["task"]).map(|about| json!(about));
-        if self.turn.get("about") != about.as_ref()
-            && let Some(turn) = self.turn.as_object_mut()
-        {
-            turn.remove("about");
-        }
+        let about = json!(turn_about(msg, &self.turn["task"]));
+        gather::add_about(&mut self.turn, &msg.env.id, about);
     }
 
     /// Take the notes `gone` out of the turn, which has others.
