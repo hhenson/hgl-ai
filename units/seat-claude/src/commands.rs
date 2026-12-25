@@ -708,6 +708,43 @@ enum LockProbe {
     Unknown(String),
 }
 
+enum StageLockState {
+    Active,
+    Stale,
+    Unknown(String),
+}
+
+fn classify_staged_sign_in(
+    login_fd: std::os::fd::BorrowedFd<'_>,
+    stage_fd: std::os::fd::BorrowedFd<'_>,
+    login_lock: &LockProbe,
+    probe_child: impl FnOnce(std::os::fd::BorrowedFd<'_>) -> LockProbe,
+) -> StageLockState {
+    // Acquire and retain the parent `.sign-in.lock` probe before probing the child
+    // `.renewal.lock`, matching `Staged::new`'s handoff order (parent -> child ->
+    // drop parent) so an in-progress creation cannot slip between the two probes.
+    let making_reprobe = if matches!(login_lock, LockProbe::Unlocked { _guard: None }) {
+        Some(probe_lock_at(login_fd, ".sign-in.lock"))
+    } else {
+        None
+    };
+    let making = making_reprobe.as_ref().unwrap_or(login_lock);
+    let stage_lock = match making {
+        LockProbe::Held => LockProbe::Held,
+        _ => probe_child(stage_fd),
+    };
+    let state = match (making, &stage_lock) {
+        (LockProbe::Held, _) | (_, LockProbe::Held) => StageLockState::Active,
+        (LockProbe::Unknown(why), _) | (_, LockProbe::Unknown(why)) => {
+            StageLockState::Unknown(why.clone())
+        }
+        (LockProbe::Unlocked { .. }, LockProbe::Unlocked { .. }) => StageLockState::Stale,
+    };
+    drop(stage_lock);
+    drop(making_reprobe);
+    state
+}
+
 fn count_word(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -1039,21 +1076,16 @@ fn inspect_staging_dir(
             }
         }
     } else {
-        let stage_lock = probe_lock_at(stage_fd.as_fd(), ".renewal.lock");
-        let making_reprobe = if matches!(login_lock, LockProbe::Unlocked { _guard: None }) {
-            Some(probe_lock_at(login_fd, ".sign-in.lock"))
-        } else {
-            None
-        };
-        let making = making_reprobe.as_ref().unwrap_or(login_lock);
-        match (making, &stage_lock) {
-            (LockProbe::Held, _) | (_, LockProbe::Held) => {}
-            (LockProbe::Unknown(why), _) | (_, LockProbe::Unknown(why)) => {
+        match classify_staged_sign_in(login_fd, stage_fd.as_fd(), login_lock, |fd| {
+            probe_lock_at(fd, ".renewal.lock")
+        }) {
+            StageLockState::Active => {}
+            StageLockState::Unknown(why) => {
                 let msg = format!("{label} (sign-in lock status unknown: {why})");
                 report.leftovers.push(msg);
                 report.has_unknown_lock = true;
             }
-            (LockProbe::Unlocked { .. }, LockProbe::Unlocked { .. }) => {
+            StageLockState::Stale => {
                 report
                     .leftovers
                     .push(format!("{label} (stale sign-in directory)"));
@@ -2174,5 +2206,80 @@ mod tests {
                 "{leftovers:?}"
             );
         }
+    }
+
+    #[test]
+    fn health_retains_parent_sign_in_lock_guard_across_child_probe_handoff() {
+        use hgl_ai_kit::adaptor::login::private_dir;
+        use rustix::fs::CWD;
+        use std::os::fd::AsFd as _;
+
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path());
+        let login = c.logins.create("claude-a").unwrap();
+        write_private(&login.join(".credentials.json"), "{}", 0o600);
+
+        let stage_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let stage_name = format!("sign-in.{stage_uuid}");
+        let stage_dir = login.join(&stage_name);
+        private_dir(&stage_dir).unwrap();
+
+        // 1. Mid-creation handoff: parent `.sign-in.lock` is held and child `.renewal.lock`
+        // does not exist yet. Health must treat the stage as active, not stale.
+        let parent_lock_path = login.join(".sign-in.lock");
+        let parent_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&parent_lock_path)
+            .unwrap();
+        parent_lock.lock().unwrap();
+
+        let mid = checks(Ok(c.clone()));
+        assert!(mid.iter().all(|ch| ch.name != "login-leftovers"), "{mid:?}");
+
+        // 2. Prove the parent retry is acquired before the child probe and its shared
+        // guard stays held during the child probe when `.sign-in.lock` was initially absent.
+        drop(parent_lock);
+        let login_fd = open_dir_nofollow(CWD, &login).unwrap();
+        let stage_fd = open_dir_nofollow(login_fd.as_fd(), Path::new(&stage_name)).unwrap();
+        let initial = LockProbe::Unlocked { _guard: None };
+        let mut parent_guard_held_during_child = false;
+        let state = classify_staged_sign_in(login_fd.as_fd(), stage_fd.as_fd(), &initial, |fd| {
+            let probe_ex = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&parent_lock_path)
+                .unwrap();
+            parent_guard_held_during_child =
+                matches!(probe_ex.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+            probe_lock_at(fd, ".renewal.lock")
+        });
+        assert!(parent_guard_held_during_child);
+        assert!(matches!(state, StageLockState::Stale));
+
+        // 3. Post-handoff: parent `.sign-in.lock` is unlocked while child `.renewal.lock`
+        // is held. Both the direct handoff helper and full `checks()` treat it as active.
+        let child_held = renewal::Held::lock(&stage_dir).unwrap();
+        let post_state =
+            classify_staged_sign_in(login_fd.as_fd(), stage_fd.as_fd(), &initial, |fd| {
+                probe_lock_at(fd, ".renewal.lock")
+            });
+        assert!(matches!(post_state, StageLockState::Active));
+        let post = checks(Ok(c.clone()));
+        assert!(
+            post.iter().all(|ch| ch.name != "login-leftovers"),
+            "{post:?}"
+        );
+
+        // 4. Once child lock is released, the abandoned stage is reported as stale.
+        drop(child_held);
+        let after = checks(Ok(c));
+        let leftovers = check_of(&after, "login-leftovers");
+        assert!(
+            leftovers
+                .detail
+                .contains(&format!("claude-a/{stage_name} (stale sign-in directory)")),
+            "{leftovers:?}"
+        );
     }
 }
