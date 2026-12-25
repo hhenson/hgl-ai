@@ -12,13 +12,61 @@ use hgl_ai_kit::{
     settings,
     way::{SKIP, UNSKIP},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) const READ: &str = "read";
 const WAYS: [&str; 3] = [READ, SKIP, UNSKIP];
-/// How long the command waits for the answer, as the other units' do.
-const WAIT: Duration = Duration::minutes(5);
+
+/// `[forge.override]` of the host file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Figures {
+    /// How long `hgl-ai forge override` waits for the answer.
+    pub answer_wait_s: u32,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self { answer_wait_s: 300 }
+    }
+}
+
+impl Figures {
+    pub(crate) fn valid(self) -> crate::Result<Self> {
+        if self.answer_wait_s == 0 {
+            return Err(crate::invalid("a figure of [forge.override] is 0"));
+        }
+        Ok(self)
+    }
+
+    /// The figures of the host file for one command run. Most operator hosts have no
+    /// `[forge]`, and a bad table must not hold up a way out, so defaults stay in force
+    /// with the reason why.
+    pub(crate) fn for_command(file: &Path) -> (Self, Option<String>) {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Table {
+            #[serde(rename = "override")]
+            overrides: Figures,
+        }
+        if !file.exists() {
+            return (Self::default(), None);
+        }
+        let read = settings::load_from::<Table>(file, "forge")
+            .map_err(|e| e.to_string())
+            .and_then(|table| table.overrides.valid().map_err(|e| e.to_string()));
+        match read {
+            Ok(figures) => (figures, None),
+            Err(why) => {
+                let first = why.lines().next().unwrap_or_default().to_owned();
+                (Self::default(), Some(first))
+            }
+        }
+    }
+}
 
 const TEXT: &str =
     "usage: hgl-ai forge override read REPO N --reason REASON [--thread ID] [--id ID]
@@ -113,17 +161,23 @@ impl Order {
     }
 
     /// Send it as `hub`'s identity, which has to be the operator's, and wait for the answer.
-    pub async fn send(&self, hub: &dyn Hub) -> Result<Done> {
+    pub async fn send(&self, hub: &dyn Hub, wait: &(Figures, Option<String>)) -> Result<Done> {
         let mut draft = Draft::new("req.forge.override", self.body.clone());
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let until = hub.clock().now() + WAIT;
+        let until = hub.clock().now() + Duration::seconds(wait.0.answer_wait_s.into());
         let (id, reply) = match hub.request(draft, until).await? {
             Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
             Answer::NoAnswer { id } => {
                 let id = plain(&id, false);
-                bail!("no answer to {id}, so its outcome is not known: ask again with --id {id}")
+                let wrong = wait.1.as_ref().map(|why| format!(", the default: {why}"));
+                bail!(
+                    "no answer to {id} in {} s ([forge.override] answer_wait_s{}), so its \
+                     outcome is not known: ask again with --id {id}",
+                    wait.0.answer_wait_s,
+                    wrong.unwrap_or_default()
+                )
             }
         };
         let value = reply.body(&id);
@@ -170,14 +224,16 @@ impl Command for Forge {
         };
         // The hub takes an override from the operator alone, so it goes with the caller's
         // own `[hub]` and never by a seat's relay.
-        let cfg: settings::HubSettings = settings::load_from(&ctx.host_file()?, "hub")?;
+        let host = ctx.host_file()?;
+        let cfg: settings::HubSettings = settings::load_from(&host, "hub")?;
+        let wait = Figures::for_command(&host);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let hub =
                     NatsHub::connect(&cfg.url, &cfg.credential_path()?, Arc::new(UtcClock)).await?;
-                order.send(&hub).await
+                order.send(&hub, &wait).await
             })
     }
 }
@@ -228,7 +284,8 @@ mod tests {
             let reply = Reply::refused("not \u{1b}[2J\u{202e}now\nread demo#12 done");
             forge.answer(&msg, reply.body(&msg.env.id)).await.unwrap();
         };
-        let (sent, ()) = tokio::join!(order.send(&operator), served);
+        let wait = (Figures::default(), None);
+        let (sent, ()) = tokio::join!(order.send(&operator, &wait), served);
         assert_eq!(
             sent.unwrap_err().to_string(),
             "read demo#12 refused: not  [2J now read demo#12 done (o-1)"
@@ -253,6 +310,57 @@ mod tests {
             &["renew", "demo", "--reason", "x"],
         ] {
             assert!(parse(args).unwrap_err().is::<Usage>(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn override_figures_are_validated_and_bad_host_files_fall_back_to_defaults() {
+        assert_eq!(Figures::default().valid().unwrap().answer_wait_s, 300);
+        assert!(Figures { answer_wait_s: 0 }.valid().is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        assert_eq!(Figures::for_command(&missing), (Figures::default(), None));
+
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[forge.override]\nanswer_wait_s = 45\n").unwrap();
+        assert_eq!(
+            Figures::for_command(&file),
+            (Figures { answer_wait_s: 45 }, None)
+        );
+
+        for bad in [
+            "[forge.override]\nanswer_wait_s = 0\n",
+            "[forge.override]\nanswer_wait_s = 'x'\n",
+            "[forge.override]\nunknown = 1\n",
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            let (figures, wrong) = Figures::for_command(&file);
+            assert_eq!(figures, Figures::default(), "{bad}");
+            assert!(wrong.is_some(), "{bad}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_does_not_come_waits_as_the_setting_says() {
+        let (bus, clock) = MemoryHub::scripted();
+        bus.only("req.forge.override", &["operator"]);
+        let order = parse(&["skip", "m-1", "--reason", "r", "--id", "o-1"]).unwrap();
+        let operator = bus.connect("operator");
+        let wait = (Figures { answer_wait_s: 20 }, Some("it is bad".to_owned()));
+        let mut sent = std::pin::pin!(order.send(&operator, &wait));
+        clock.advance(Duration::zero());
+        assert!(futures::poll!(sent.as_mut()).is_pending());
+        clock.advance(Duration::seconds(19));
+        assert!(futures::poll!(sent.as_mut()).is_pending());
+        clock.advance(Duration::seconds(1));
+        let error = sent.await.unwrap_err().to_string();
+        for part in [
+            "in 20 s",
+            "[forge.override] answer_wait_s, the default: it is bad",
+            "--id o-1",
+        ] {
+            assert!(error.contains(part), "{error}");
         }
     }
 }
