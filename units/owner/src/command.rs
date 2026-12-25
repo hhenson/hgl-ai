@@ -7,10 +7,10 @@ use std::{fs::File, io::Read as _, os::fd::AsFd as _};
 use anyhow::{Context, Result, anyhow};
 use chrono::{Duration, Local, NaiveDate, TimeZone, Utc};
 use hgl_ai_kit::{
-    Hub,
+    Hub, Seat,
     clock::{parse_stamp, utc_stamp},
     command::{Done, MAX_REQUEST_BYTES, Usage, WithValue},
-    hub::{is_id, is_repo},
+    hub::{is_id, is_repo, is_seat},
 };
 use serde_json::{Value, json};
 
@@ -26,7 +26,7 @@ use crate::{
 };
 
 const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
-                          [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
+                          [--repo REPO] [--issue REPO#N] [--seat SEAT] [--decided] [--limit N | --count]
        hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
        hgl-ai thread show ID [--tail N | --decisions-only]
        hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
@@ -52,8 +52,9 @@ none; it is needed once such a card was shown again.
 `show --tail` leaves out all messages but the newest N, and says how many. --decisions-only gives
 the decisions in the thread's record and nothing else, with those struck or replaced marked.
 `list` has the most urgent first, and --limit keeps the first N of those that match. --repo and
---issue go by the issue that a thread is linked to, and --decided by a decision in its record
-that is neither struck nor replaced.
+--issue go by the issue that a thread is linked to, --seat by the seat that asked or is talked to,
+and --decided by a decision in its record that is neither struck nor replaced. --count prints only
+how many match, and does not go with --limit.
 `import` brings in v2's threads, as its `thread list --json` prints them, and old decisions.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
@@ -115,9 +116,13 @@ pub struct Filter {
     repo: Option<String>,
     /// The thread's issue, `repo#n`.
     issue: Option<String>,
+    /// The thread's seat, as it is written.
+    seat: Option<String>,
     /// With a decision that holds.
     decided: bool,
     limit: Option<usize>,
+    /// Give only how many match.
+    count: bool,
 }
 
 impl Filter {
@@ -135,6 +140,7 @@ impl Filter {
             && self.search.as_deref().is_none_or(|q| t.matches(q))
             && self.repo.as_deref().is_none_or(of_repo)
             && self.issue.as_deref().is_none_or(of_issue)
+            && self.seat.as_deref().is_none_or(|s| t.seat == s)
             && (!self.decided || t.decisions.iter().any(Decision::holds))
     }
 
@@ -298,13 +304,50 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
     }
 }
 
+/// A control seat name, or a worker or topic seat as it is written (`<role|name>-<repo>#<issue>`).
+fn valid_seat(s: &str) -> bool {
+    if is_seat(s) {
+        return true;
+    }
+    let Some((lhs, number)) = s.split_once('#') else {
+        return false;
+    };
+    if number.starts_with(['0', '+']) {
+        return false;
+    }
+    let Ok(issue) = number.parse::<u64>() else {
+        return false;
+    };
+    lhs.match_indices('-').any(|(i, _)| {
+        let (head, repo) = (&lhs[..i], &lhs[i + 1..]);
+        let worker = Seat::Worker {
+            role: head.into(),
+            repo: repo.into(),
+            issue,
+        };
+        let topic = Seat::Topic {
+            name: head.into(),
+            repo: repo.into(),
+            issue,
+        };
+        worker.check().is_ok() || topic.check().is_ok()
+    })
+}
+
 fn list(args: &[&str]) -> Result<Cmd> {
     let (open, decided) = (args.contains(&"--open"), args.contains(&"--decided"));
-    let args = args.iter().copied();
+    let (only, args): (Vec<_>, Vec<_>) = args.iter().copied().partition(|a| *a == "--count");
+    if only.len() > 1 {
+        return Err(usage("--count is given twice"));
+    }
+    let count_only = !only.is_empty();
     let args: Vec<_> = args
+        .into_iter()
         .filter(|a| !["--open", "--decided"].contains(a))
         .collect();
-    let known = ["--kind", "--search", "--repo", "--issue", "--limit"];
+    let known = [
+        "--kind", "--search", "--repo", "--issue", "--seat", "--limit",
+    ];
     let flags = Flags::read(&args, &known)?;
     if let [word, ..] = flags.words[..] {
         return Err(usage(format!("unexpected argument {word:?}")));
@@ -318,6 +361,14 @@ fn list(args: &[&str]) -> Result<Cmd> {
     if let Some(issue) = issue.filter(|i| issue_ref(i).as_deref() != Some(*i)) {
         return Err(usage(format!("--issue {issue:?} is not REPO#N")));
     }
+    let seat = flags.get("--seat");
+    if let Some(seat) = seat.filter(|s| !valid_seat(s)) {
+        return Err(usage(format!("--seat {seat:?} is no seat's name")));
+    }
+    let limit = count(&flags, "--limit")?;
+    if count_only && limit.is_some() {
+        return Err(usage("--count and --limit do not go together"));
+    }
     Ok(Cmd::List(Filter {
         open,
         kind: match flags.get("--kind") {
@@ -327,8 +378,10 @@ fn list(args: &[&str]) -> Result<Cmd> {
         search: flags.get("--search").map(str::to_owned),
         repo: repo.map(str::to_owned),
         issue: issue.map(str::to_owned),
+        seat: seat.map(str::to_owned),
         decided,
-        limit: count(&flags, "--limit")?,
+        limit,
+        count: count_only,
     }))
 }
 
@@ -664,15 +717,20 @@ pub async fn read(hub: &dyn Hub, cmd: &Cmd, forge: Option<&str>) -> Result<Done>
     match cmd {
         Cmd::List(filter) => {
             let (all, bad) = store::list(hub).await?;
-            let rows = filter.rows(all);
-            let mut text: String = rows.iter().map(|t| store::line(t) + "\n").collect();
-            if filter.open && rows.iter().any(|t| t.kind == ThreadKind::Question) {
-                text.push_str(&format!(
-                    "The operator ends a question that nothing will answer with {}\n",
-                    way::close("ID")
-                ));
-            }
-            let value = json!({ "threads": rows, "unreadable": bad });
+            let (value, text) = if filter.count {
+                let n = all.iter().filter(|t| filter.has(t)).count();
+                (json!({ "count": n, "unreadable": bad }), format!("{n}\n"))
+            } else {
+                let rows = filter.rows(all);
+                let mut text: String = rows.iter().map(|t| store::line(t) + "\n").collect();
+                if filter.open && rows.iter().any(|t| t.kind == ThreadKind::Question) {
+                    text.push_str(&format!(
+                        "The operator ends a question that nothing will answer with {}\n",
+                        way::close("ID")
+                    ));
+                }
+                (json!({ "threads": rows, "unreadable": bad }), text)
+            };
             if bad.is_empty() {
                 return Ok(Done::new(value, text));
             }
@@ -742,7 +800,8 @@ mod tests {
                 "q-00000001",
                 "open",
                 "20261209T100000Z",
-                json!({ "priority": "p1", "issue": "demo#12", "decisions": [struck] }),
+                json!({ "priority": "p1", "issue": "demo#12", "seat": "impl-demo#12",
+                    "decisions": [struck] }),
             ),
             record(
                 "q-00000002",
@@ -755,7 +814,7 @@ mod tests {
                 "c-00000003",
                 "open",
                 "20261204T100000Z",
-                json!({ "issue": "demo-two#12", "decisions": [replaced] }),
+                json!({ "issue": "demo-two#12", "seat": "desk-demo#7", "decisions": [replaced] }),
             ),
             record(
                 "c-00000004",
@@ -767,7 +826,7 @@ mod tests {
                 "c-00000005",
                 "closed",
                 "20261207T100000Z",
-                json!({ "issue": "demo/rule-7" }),
+                json!({ "issue": "demo/rule-7", "seat": "release" }),
             ),
         ]
     }
@@ -794,6 +853,13 @@ mod tests {
             (&["--issue", "demo#12"], "14"),
             (&["--issue", "demo#1"], "2"),
             (&["--issue", "demo#2"], ""),
+            (&["--seat", "impl-demo#12"], "1"),
+            (&["--seat", "seat-ctl"], "24"),
+            (&["--seat", "desk-demo#7"], "3"),
+            (&["--seat", "release"], "5"),
+            (&["--seat", "review-security-hgl-ai#12"], ""),
+            (&["--seat", "impl-Demo#12"], ""),
+            (&["--seat", "other-seat"], ""),
             // Neither one that is struck nor one that is replaced holds.
             (&["--decided"], "24"),
             (&["--limit", "1"], "1"),
@@ -812,6 +878,11 @@ mod tests {
             (&["--issue", "demo#12", "--kind", "conversation"], "4"),
             (&["--repo", "demo-two", "--issue", "demo#12"], ""),
             (&["--decided", "--repo", "demo", "--search", "0002"], "2"),
+            (&["--open", "--seat", "seat-ctl"], "2"),
+            (&["--seat", "impl-demo#12", "--repo", "demo"], "1"),
+            (&["--seat", "seat-ctl", "--decided"], "24"),
+            (&["--seat", "seat-ctl", "--kind", "conversation"], "4"),
+            (&["--open", "--seat", "release"], ""),
             // The limit counts what is left, not what was looked at.
             (&["--limit", "1", "--decided"], "2"),
             (&["--limit", "2", "--kind", "conversation"], "34"),
@@ -844,6 +915,25 @@ mod tests {
             &["--repo", "demo#12"],
             &["--repo", "team/demo"],
             &["--repo"],
+            &["--seat"],
+            &["--seat", ""],
+            &["--seat", "Bad.Seat"],
+            &["--seat", "UPPER"],
+            &["--seat", " seat-ctl"],
+            &["--seat", "demo#12"],
+            &["--seat", "impl-demo#0"],
+            &["--seat", "impl-demo#012"],
+            &["--seat", "impl-demo#+12"],
+            &["--seat", "impl-demo#"],
+            &["--seat", "impl-team/demo#12"],
+            &["--seat", "worker.impl.demo.12"],
+            &["--seat", "seat-ctl", "--seat", "release"],
+            &["--seat", "--count"],
+            &["--count", "--count"],
+            &["--count", "--limit", "1"],
+            &["--limit", "1", "--count"],
+            &["--limit", "--count"],
+            &["--count", "5"],
             &["demo"],
         ] {
             let why = parse(&[&["list"], bad].concat()).unwrap_err();
@@ -869,6 +959,44 @@ mod tests {
         let first = json!({ "threads": [records[0]], "unreadable": [] });
         assert_eq!(one.value, first);
         assert_eq!(one.text.lines().count(), 1);
+        let by_seat = parse(&["list", "--seat", "seat-ctl"]).unwrap();
+        let by_seat = read(&hub, &by_seat, None).await.unwrap();
+        let kept = json!({ "threads": [records[1], records[3]], "unreadable": [] });
+        assert_eq!(by_seat.value, kept);
+        assert_eq!(by_seat.text.lines().count(), 2);
+    }
+
+    /// `--count` gives only how many match, in text and `--json`, with no extra hint line.
+    #[tokio::test]
+    async fn a_list_count_prints_only_how_many_match() {
+        let (bus, _clock) = MemoryHub::scripted();
+        let hub = bus.connect("owner");
+        for t in &records() {
+            let name = format!("{}{}", store::THREAD, t["id"].as_str().unwrap());
+            hub.doc_create(&name, t.clone()).await.unwrap();
+        }
+        for (args, want) in [
+            (&["list", "--count"][..], 5),
+            (&["list", "--open", "--count"], 3),
+            (&["list", "--open", "--seat", "seat-ctl", "--count"], 1),
+            (&["list", "--open", "--seat", "impl-demo#12", "--count"], 1),
+            (&["list", "--open", "--seat", "release", "--count"], 0),
+        ] {
+            let done = read(&hub, &parse(args).unwrap(), None).await.unwrap();
+            let expected = json!({ "count": want, "unreadable": [] });
+            assert_eq!(done.value, expected, "{args:?}");
+            assert_eq!(done.text, format!("{want}\n"), "{args:?}");
+        }
+        // Unreadable records still fail the command while carrying the count and names.
+        let bad = format!("{}q-bad00001", store::THREAD);
+        let value = json!({ "id": "q-bad00001" });
+        hub.doc_create(&bad, value).await.unwrap();
+        let cmd = parse(&["list", "--open", "--seat", "seat-ctl", "--count"]).unwrap();
+        let err = read(&hub, &cmd, None).await.unwrap_err();
+        let with = err.downcast_ref::<WithValue>().unwrap();
+        assert_eq!(with.value["count"], json!(1));
+        assert_eq!(with.value["unreadable"].as_array().unwrap().len(), 1);
+        assert_eq!(with.text, "1\n");
     }
 
     const C: &str = "c-00000004";
