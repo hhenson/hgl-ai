@@ -980,14 +980,10 @@ fn describe_and_health_read_the_cli() {
     assert_eq!(r["runtime"], "claude");
     assert_eq!(r["version"], "2.1.0");
     assert_eq!(r["proven"], json!([]));
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            r["login_dir"],
-            json!({"available": true, "how": "env", "name": "CLAUDE_CONFIG_DIR"})
-        );
-    } else {
-        assert_eq!(r["login_dir"], json!({"available": false}));
-    }
+    assert_eq!(
+        r["login_dir"],
+        json!({"available": true, "how": "env", "name": "CLAUDE_CONFIG_DIR"})
+    );
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-claude");
@@ -1001,6 +997,39 @@ fn describe_and_health_read_the_cli() {
     assert!(health.stdout.contains(&shown), "{}", health.stdout);
 }
 
+/// hgl-ai#5426: the CLI can neither read nor write a user's keychain, and still reaches the
+/// login's directory. A sandbox around the test takes the place of the adaptor's own.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_start_of_the_cli_reaches_a_keychain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if hgl_ai_seat_claude::claude::keychain::confined() {
+        eprintln!("skipped: already in a sandbox");
+        return;
+    }
+    let h = Host::new();
+    let keychains = h.root.join("Library/Keychains");
+    std::fs::create_dir_all(&keychains).unwrap();
+    std::fs::write(keychains.join("login.keychain-db"), "theirs").unwrap();
+    let cli = h.root.join("claude");
+    let script = r#"#!/bin/sh
+k=$HOME/Library/Keychains
+read=no wrote=no
+cat "$k/login.keychain-db" >/dev/null 2>&1 && read=yes
+(echo ours >"$k/new") 2>/dev/null && wrote=yes
+echo "$read $wrote" >"$HOME/reached"
+echo "2.1.0 (Claude Code)"
+"#;
+    std::fs::write(&cli, script).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.set_program(&cli);
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.result()["version"], "2.1.0", "{}", out.stdout);
+    let reached = std::fs::read_to_string(h.root.join("reached")).unwrap();
+    assert_eq!(reached, "no no\n");
+    assert!(!keychains.join("new").exists());
+}
+
 #[test]
 fn login_signs_a_login_in_by_its_pasted_code() {
     let h = Host::new();
@@ -1008,14 +1037,6 @@ fn login_signs_a_login_in_by_its_pasted_code() {
     let file = h.root.join("login-req.json");
     std::fs::write(&file, req.to_string()).unwrap();
     let args = ["login", "--request", file.to_str().unwrap(), "--json"];
-    if !cfg!(target_os = "linux") {
-        let out = h.call(&args, b"good-code\n");
-        assert_eq!(
-            (out.code, &out.result()["code"]),
-            (1, &json!("not-available"))
-        );
-        return;
-    }
     let bad = h.call(&args, b"wrong-code\n");
     assert_eq!(bad.code, 1, "{}{}", bad.stdout, bad.stderr);
     assert_eq!(bad.lines[0]["line"], "code");
@@ -1114,7 +1135,7 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     std::fs::rename(h.root.join("saved"), login.join(".credentials.json")).unwrap();
     assert_eq!(h.call(&["usage", "--json"], b"").code, 1);
 
-    // login: 1 not-available (device); 1 refused or, off Linux, not-available; 2.
+    // login: 1 not-available (device); 1 refused; 2.
     let device = h.request("login", json!({"account": "claude-b", "by": "device"}));
     assert_eq!(exits(&device), (1, code("not-available")));
     bad("login");

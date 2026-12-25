@@ -238,6 +238,7 @@ async fn turn(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
+    super::keychain::keep_out(&mut spec);
     let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
 

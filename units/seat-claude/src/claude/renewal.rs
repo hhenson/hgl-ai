@@ -21,6 +21,9 @@
 //! - [`settle`] does so with each offer, renews a login that ends within `renew_before`,
 //!   before the CLI of any worker would ([`CLI_RENEWS`]), and gives the login's file to
 //!   every binding. A running CLI reads its file again before each request (2.1.354).
+//! - Where the CLI prefers a keychain, which no start of it reaches ([`super::keychain`]),
+//!   its own renewal wants to write there. A renewal is then a sign-in with the refresh
+//!   token ([`exchange`]), whose result the CLI keeps in the file (hgl-ai#5426).
 //! - A person signs in in a directory apart ([`Staged`]), and [`signed_in`] makes that the
 //!   login's, with its account, under the lock (hgl-ai#4670).
 //!
@@ -44,7 +47,7 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 use super::Config;
 use super::auth::{self, FILE};
-use super::usage::{Sources, USAGE, run_claude};
+use super::usage::{Skipped, Sources, USAGE, run_claude};
 
 /// How long before its end the CLI of a worker renews a sign-in by itself (2.1.354).
 pub const CLI_RENEWS: Duration = Duration::from_secs(5 * 60);
@@ -414,15 +417,21 @@ impl<'a> Held<'a> {
     async fn renew(&self, cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Outcome> {
         remove(dir)?;
         private_dir(dir)?;
-        let mut value = sign_in.value.clone();
-        value["claudeAiOauth"]["expiresAt"] = ENDED.into();
-        write_new(&dir.join(FILE), &serde_json::to_vec(&value)?)?;
-        let ran = run_claude(&sources(cfg, dir), &["auth", "status"]).await;
+        let ran = if cfg.keychain {
+            exchange(cfg, sign_in, dir).await?
+        } else {
+            let mut value = sign_in.value.clone();
+            value["claudeAiOauth"]["expiresAt"] = ENDED.into();
+            write_new(&dir.join(FILE), &serde_json::to_vec(&value)?)?;
+            let ran = run_claude(&sources(cfg, dir), &["auth", "status"]).await;
+            ran.map(|_| false)
+        };
         let outcome = match SignIn::copy(&dir.join(FILE)) {
             Some(new) if new.renewable() && new.ends().is_some_and(|e| e > ENDED) => {
                 return Ok(Outcome::Renewed(new));
             }
             Some(new) if !new.renewable() => Outcome::Refused,
+            _ if matches!(ran, Ok(true)) => Outcome::Refused,
             _ => {
                 let why = ran
                     .err()
@@ -619,6 +628,68 @@ fn sources<'a>(cfg: &'a Config, dir: &'a Path) -> Sources<'a> {
         env: &cfg.env,
         dir,
         timeout: cfg.usage_timeout,
+    }
+}
+
+/// The scopes that the CLI must be told, where a sign-in does not say its own.
+const SCOPES: &str = "user:profile user:inference user:sessions:claude_code";
+/// What the CLI says on stderr, in the directory of the renewal.
+const SAID: &str = "said";
+
+/// Have the CLI sign in in `dir` with the refresh token of `sign_in` and no browser: the
+/// vendor's documented use of these two variables. `Ok(true)`: the vendor refused it, which
+/// the CLI (2.1.354) says as the status of the answer.
+async fn exchange(cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Result<bool, Skipped>> {
+    use super::child::{Failure, output};
+    const LIMIT: usize = 128 * 1024;
+    let scopes: Vec<&str> = sign_in.value["claudeAiOauth"]["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let scopes = match scopes.join(" ") {
+        none if none.is_empty() => SCOPES.to_owned(),
+        scopes => scopes,
+    };
+    let said = dir.join(SAID);
+    write_new(&said, b"")?;
+    let mut cmd = super::keychain::command(&cfg.program, &cfg.env)?;
+    cmd.env(super::VARIABLE, dir)
+        .env(
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            sign_in.token("refreshToken").unwrap_or_default(),
+        )
+        .env("CLAUDE_CODE_OAUTH_SCOPES", scopes)
+        .args(["auth", "login"])
+        .stderr(OpenOptions::new().append(true).open(&said)?)
+        .current_dir(dir);
+    let ran = output(cmd, LIMIT, cfg.usage_timeout).await;
+    // Never relayed: it can hold a credential.
+    let mut text = auth::read_with(&said, libc::O_NOFOLLOW).unwrap_or_default();
+    remove(&said)?;
+    let failed = |why: &str| {
+        Ok(Err(Skipped {
+            why: why.into(),
+            code: None,
+        }))
+    };
+    let ok = match ran {
+        Ok((ok, stdout)) => {
+            text.extend(stdout);
+            ok
+        }
+        Err(Failure::TimedOut) => return failed("the CLI's sign-in timed out"),
+        Err(_) => return failed("the CLI's sign-in could not run"),
+    };
+    let text = String::from_utf8_lossy(&text);
+    let refused = ["status code 400", "status code 401"]
+        .iter()
+        .any(|status| text.contains(status));
+    match (ok, refused) {
+        (true, _) => Ok(Ok(false)),
+        (false, true) => Ok(Ok(true)),
+        (false, false) => failed("the CLI's sign-in failed"),
     }
 }
 

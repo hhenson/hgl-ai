@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::renewal::{Staged, signed_in};
-use super::{Config, VARIABLE, auth};
+use super::{Config, VARIABLE, auth, keychain};
 use hgl_ai_kit::adaptor::binding::account_ok;
-use hgl_ai_kit::adaptor::{proc, unattended};
+use hgl_ai_kit::adaptor::proc;
 
 /// The most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -81,7 +81,7 @@ pub async fn login(
     if !cfg.login_dir {
         return Err(failed(
             "not-available",
-            "a login directory of its own needs Linux on this adaptor",
+            "a login directory of its own needs Linux or macOS on this adaptor",
         ));
     }
     if by != "pasted" && !cfg.device {
@@ -103,7 +103,7 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
-    let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
+    let base = keychain::command(&cfg.program, &cfg.env)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     cmd.env(VARIABLE, staged.dir())

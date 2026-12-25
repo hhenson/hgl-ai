@@ -632,7 +632,7 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
     } else {
         Check::warn(
             "login-dir",
-            "a login directory of its own needs Linux on this adaptor",
+            "a login directory of its own needs Linux or macOS on this adaptor",
             "serve one login on this host",
         )
     });
@@ -783,7 +783,7 @@ mod tests {
         }
         assert_eq!(
             describe_value(None, crate::claude::LOGIN_DIR, PROVEN)["login_dir"]["available"],
-            cfg!(target_os = "linux")
+            cfg!(any(target_os = "linux", target_os = "macos"))
         );
     }
 
