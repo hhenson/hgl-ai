@@ -964,6 +964,7 @@ async fn an_unskip_sees_the_correction_that_the_worker_is_writing() {
         biased;
         () = &mut work => unreachable!(),
         () = stall.reached.notified() => (),
+        () = rig.idle() => panic!("the forge held no comment"),
     }
     // The kit gives the first one again while the forge holds the correction.
     let leased = rig.bus.gate("wrote:doc.forge.aside.blocked");
