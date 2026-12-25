@@ -5,9 +5,9 @@
 //! - `settings`: `[roles]` host-file settings parse cleanly and report active tuning values.
 //! - `tools`: sibling `tree` / `cap` tools and `HGL_AI_ROOT` / `PATH` layout resolve.
 
-use anyhow::Result;
 use crate::limits::{self, Limits, SettingsInspect};
 use crate::{Env, Git, TreeError, redact};
+use anyhow::Result;
 use hgl_ai_kit::command::{Command, Ctx, Done, Usage, WithValue, run_parsed};
 use hgl_ai_kit::settings;
 use hgl_ai_kit::way::{self, Check};
