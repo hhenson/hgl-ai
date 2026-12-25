@@ -172,7 +172,8 @@ target_budget_gb = 50                  # decimal GB before a task tree's build d
 # turn_cpus = 4                        # cores of one agent turn's tree on Linux (its slice); default no limit
 
 # [cap]                                # when `hgl-ai cap` starts a command (Linux, ROLE-17); read live
-# total_gib = 400                      # GiB all running caps may ask for together
+# total_gib = 400                      # GiB all running caps may hold together,
+# count_percent = 40                   # each counted at this part of its size
 # reserve_gib = 20                     # GiB available when a cap starts, beside
 # start_percent = 25                   # this part of its size
 # block_for = "300s"                   # a waiting cap keeps later ones from starting this long; "0" is off

@@ -1,0 +1,26 @@
+{
+  "context": {
+    "core": {
+      "repo": "hgl-project",
+      "path": "context/core.md"
+    },
+    "layers": {
+      "architect": {
+        "repo": "hgl-project",
+        "path": "context/roles/architect.md"
+      },
+      "deputy": {
+        "repo": "hgl-project",
+        "path": "context/roles/deputy.md"
+      },
+      "implementor": {
+        "repo": "hgl-project",
+        "path": "context/roles/implementor.md"
+      },
+      "reviewer": {
+        "repo": "hgl-project",
+        "path": "context/roles/reviewer.md"
+      }
+    }
+  }
+}

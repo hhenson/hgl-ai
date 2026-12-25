@@ -494,7 +494,8 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "clear-reads"] => {
             let js = plan::admin(&plan::profile(&home()?)?.1).await?;
-            return whole(reads::run(&js).await);
+            // Not `whole`, which would lose the exit code of an unreachable hub.
+            return reads::run(&js).await;
         }
         ["install", "admission"] => {
             let stated = request()?;
