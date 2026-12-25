@@ -607,7 +607,9 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
             .await;
         fleet.after(3600);
         let tick_id = format!("tick-handover-{idx}");
-        fleet.stall_tick(&tick_id, "watch", (idx + 3) as u64, 300).await;
+        fleet
+            .stall_tick(&tick_id, "watch", (idx + 3) as u64, 300)
+            .await;
         assert_eq!(handled(&mut up, &tick_id).await, Handled::Done);
         assert!(fleet.attempts.try_recv().is_err());
         assert_eq!(
