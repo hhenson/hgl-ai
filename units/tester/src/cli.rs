@@ -1296,7 +1296,14 @@ mod list_and_speed {
             &["test", "speed", "a", "b"],
             &["test", "speed", "--platform"],
             &["test", "speed", "--platform", "plan9"],
-            &["test", "speed", "--platform", "linux", "--platform", "macos"],
+            &[
+                "test",
+                "speed",
+                "--platform",
+                "linux",
+                "--platform",
+                "macos",
+            ],
         ];
         for case in cases {
             let args = words(case);
