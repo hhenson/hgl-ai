@@ -183,7 +183,12 @@ async fn another_writer_is_a_conflict_and_a_reload_sees_its_facts() {
     let second = event(&hub, "evt.forge.pr", 1).await;
     let (mut a, mut b) = (load(&hub).await, load(&hub).await);
     a.take(&first, &page(BIG)).await.unwrap();
-    assert!(b.take(&first, &page(BIG)).await.unwrap_err().is::<HubError>());
+    assert!(
+        b.take(&first, &page(BIG))
+            .await
+            .unwrap_err()
+            .is::<HubError>()
+    );
     let mut b = load(&hub).await;
     assert!(!b.take(&first, &page(BIG)).await.unwrap());
     b.take(&second, &page(BIG)).await.unwrap();
@@ -247,7 +252,10 @@ async fn a_lost_page_or_fact_is_an_error_and_never_a_passed_place() {
             let empty = json!({"facts":[]});
             own.doc_update(&last, empty, revision).await.unwrap();
         }
-        let e = History::load(Arc::new(own), &Figures::default()).await.err().unwrap();
+        let e = History::load(Arc::new(own), &Figures::default())
+            .await
+            .err()
+            .unwrap();
         assert!(e.to_string().starts_with("lost evidence"), "{e}");
     }
 }
@@ -275,7 +283,11 @@ async fn the_time_evt_was_made_is_saved_before_the_first_event_and_kept() {
     let mut value = doc.value;
     value.as_object_mut().unwrap().remove("made");
     own.doc_update(HEAD, value, doc.revision).await.unwrap();
-    assert!(History::load(Arc::new(own), &Figures::default()).await.is_err());
+    assert!(
+        History::load(Arc::new(own), &Figures::default())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -287,7 +299,11 @@ async fn two_first_starts_agree_on_one_time() {
     let (hub, _) = MemoryHub::scripted();
     hub.cut("stream:EVT", 0);
     let own = hub.connect("lander");
-    assert!(History::open(Arc::new(own), &Figures::default()).await.is_err());
+    assert!(
+        History::open(Arc::new(own), &Figures::default())
+            .await
+            .is_err()
+    );
     assert!(hub.writes().is_empty());
 }
 
@@ -933,7 +949,11 @@ async fn a_repair_that_stops_after_it_named_the_old_pages_ends_the_same() {
     spoil(&hub, HEAD, |head| head["made"] = json!(1)).await;
     hub.cut(HEAD, 0);
     let own = Arc::new(hub.connect("lander"));
-    assert!(History::open(own.clone(), &Figures::default()).await.is_err());
+    assert!(
+        History::open(own.clone(), &Figures::default())
+            .await
+            .is_err()
+    );
     // As if it had stopped before it wrote any new page.
     for name in own.doc_keys(PAGES).await.unwrap() {
         if !old.head.pages.iter().any(|id| name.ends_with(id)) {
@@ -1084,7 +1104,9 @@ async fn a_lost_or_changed_index_is_made_anew_and_later_pages_are_put_away() {
         let failed = event(&hub, "evt.forge.comment", 9).await;
         let e = h.take(&failed, &page(1)).await.unwrap_err();
         assert!(e.to_string().starts_with("lost evidence"), "{e}");
-        let mut h = History::reload(Arc::new(own), &Figures::default()).await.unwrap();
+        let mut h = History::reload(Arc::new(own), &Figures::default())
+            .await
+            .unwrap();
         assert!(h.mended().unwrap().1.contains("lost evidence"));
         assert!(h.missing().is_empty());
         // The repair read EVT to its tail, and this one with it.

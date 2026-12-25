@@ -1331,20 +1331,24 @@ async fn dispatch_compaction_honors_the_configured_batch_size() -> anyhow::Resul
         let drops = doc["drops"].as_array().map_or(0, Vec::len);
         Ok((accepted, fences, drops))
     };
-    journal.enqueue(&ask(11, "ask-11", 11, "a"), intake()).await?;
+    journal
+        .enqueue(&ask(11, "ask-11", 11, "a"), intake())
+        .await?;
     assert_eq!(counts().await?, (10 - 2 + 1, 3, 3));
-    journal.enqueue(&ask(12, "ask-12", 12, "a"), intake()).await?;
+    journal
+        .enqueue(&ask(12, "ask-12", 12, "a"), intake())
+        .await?;
     assert_eq!(counts().await?, (9 - 2 + 1, 1, 1));
     journal.compact_batch(10);
-    journal.enqueue(&ask(13, "ask-13", 13, "a"), intake()).await?;
+    journal
+        .enqueue(&ask(13, "ask-13", 13, "a"), intake())
+        .await?;
     assert_eq!(counts().await?, (3, 0, 0));
     let made = h.stream_state("evt.>").await?.created;
     for n in 1..=5 {
         assert!(journal.dropped_by(&format!("drop-{n}")).await?.is_some());
         assert_eq!(
-            journal
-                .dropped_at(n, n, &format!("{n:040x}"), made)
-                .await?,
+            journal.dropped_at(n, n, &format!("{n:040x}"), made).await?,
             Some(n)
         );
     }

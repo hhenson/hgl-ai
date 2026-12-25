@@ -1332,13 +1332,9 @@ impl Lander {
             let mut slot = match self.open_slot(&r, &lane.repo, &s.figures).await {
                 Ok(slot) => slot,
                 Err(e) => {
-                    return Err(renewable(
-                        &lane.repo,
-                        remotes,
-                        e,
-                        s.figures.receiver_error_chars,
-                    )
-                    .await);
+                    return Err(
+                        renewable(&lane.repo, remotes, e, s.figures.receiver_error_chars).await,
+                    );
                 }
             };
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
