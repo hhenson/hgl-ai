@@ -484,7 +484,9 @@ async fn the_page_has_usual_step_durations() {
         // A document that breaks its contract is refused and removed from the page.
         let bad = example("state/doc.state.usual.v1.examples/bad/waiting-without-for.json");
         let at = state.doc_update(name, bad, at).await.unwrap();
-        let update = reader.until(|u| u["status"]["refused"] == json!([name])).await;
+        let update = reader
+            .until(|u| u["status"]["refused"] == json!([name]))
+            .await;
         assert_eq!(update["docs"], json!({ name: null }));
 
         state.doc_update(name, usual, at).await.unwrap();
