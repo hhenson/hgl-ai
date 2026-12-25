@@ -1,8 +1,16 @@
-use std::sync::Arc;
+use std::{
+    io::{BufRead, Write},
+    sync::Arc,
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
-use hgl_ai_notifier::{sender, service, settings::Live, wake, way};
+use hgl_ai_notifier::{
+    report::{self, BODY_BYTES, Body, Cmd},
+    sender, service,
+    settings::Live,
+    wake, way,
+};
 
 #[derive(serde::Deserialize)]
 struct Settings {
@@ -24,6 +32,51 @@ fn reader(ctx: &command::Ctx) -> Result<settings::HubSettings> {
     })
 }
 
+/// `hgl-ai report`. A report is this unit's own document, which the hub lets no other write:
+/// `post` goes with `[notifier.hub]`, and `list` reads as [`reader`] has it.
+fn report(ctx: &command::Ctx, stdin: &mut dyn BufRead) -> Result<command::Done> {
+    if ctx.request.is_some() {
+        return Err(command::Usage("report takes no --request".into()).into());
+    }
+    let seat = ctx.env.get(std::ffi::OsStr::new("HGL_AI_SEAT"));
+    let seat = seat.and_then(|s| s.to_str());
+    let args: Vec<&str> = ctx.args.iter().skip(1).map(String::as_str).collect();
+    // The arguments and the body are read whole before the hub is reached.
+    let cmd = report::parse(&args, seat)?;
+    let body = match &cmd {
+        Cmd::Post { body, .. } => Some(match body {
+            Body::Text(text) => text.clone(),
+            Body::File(file) if file == "-" => {
+                command::read_bounded(stdin, "standard input", BODY_BYTES)?
+            }
+            Body::File(file) => {
+                let read = std::fs::File::open(file).with_context(|| format!("opening {file}"))?;
+                command::read_bounded(read, file, BODY_BYTES)?
+            }
+        }),
+        _ => None,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (Cmd::Post { from, .. }, Some(body)) = (&cmd, body) else {
+                let hub = command::hub(ctx, || reader(ctx)).await?;
+                return report::list(hub.as_ref(), &cmd).await;
+            };
+            let hub = command::hub(ctx, || {
+                Ok(settings::load_from::<Settings>(&ctx.host_file()?, "notifier")?.hub)
+            })
+            .await?;
+            let posted = report::post(hub.as_ref(), from, &body)
+                .await
+                .context("posting the report as the notifier, with [notifier.hub]")?;
+            let seq = posted.reports.last().map_or(0, |r| r.seq);
+            let value = serde_json::json!({ "seq": seq, "at": posted.at });
+            Ok(command::Done::new(value, format!("seq {seq}\n")))
+        })
+}
+
 struct Notifier;
 
 impl command::Command for Notifier {
@@ -33,6 +86,18 @@ impl command::Command for Notifier {
 
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    fn run_with_io(
+        &self,
+        ctx: &command::Ctx,
+        stdin: &mut dyn BufRead,
+        _out: &mut dyn Write,
+    ) -> Result<command::Done> {
+        match ctx.args.first().map(String::as_str) {
+            Some("report") => report(ctx, stdin),
+            _ => self.run(ctx),
+        }
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {

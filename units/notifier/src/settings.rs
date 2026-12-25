@@ -10,7 +10,11 @@ use std::{
     time::Duration,
 };
 
-use hgl_ai_kit::{Check, hub::About, settings};
+use hgl_ai_kit::{
+    Check,
+    hub::{About, is_repo},
+    settings,
+};
 use toml::{Table, Value};
 
 use crate::{
@@ -174,7 +178,17 @@ pub struct Settings {
     pub console_url: Option<String>,
     /// Where an issue or a pull request is read, with `{repo}` and `{n}`.
     pub issue_url: Option<String>,
+    /// The repositories of the hourly gate-speed report. The first is the release
+    /// repository, whose times end the freeze. None: there is no such report.
+    pub gate_speed: Vec<String>,
     pub tuning: Tuning,
+}
+
+fn repositories(v: &Value) -> Result<Vec<String>, String> {
+    let name = |v: &Value| v.as_str().filter(|s| is_repo(s)).map(str::to_owned);
+    v.as_array()
+        .and_then(|list| list.iter().map(name).collect())
+        .ok_or_else(|| "gate_speed is not a list of repositories".into())
 }
 
 fn channels(v: &Value) -> Result<Vec<Notify>, String> {
@@ -224,8 +238,20 @@ impl Settings {
                 Some(Err(why)) => bad.push(why),
             }
         }
+        match table.get("gate_speed").map(repositories) {
+            None => self.gate_speed.clear(),
+            Some(Ok(repos)) => self.gate_speed = repos,
+            Some(Err(why)) => bad.push(why),
+        }
         self.tuning.apply(table.get("tuning"), &mut bad);
-        let known = ["hub", "notify", "console_url", "issue_url", "tuning"];
+        let known = [
+            "hub",
+            "notify",
+            "console_url",
+            "issue_url",
+            "gate_speed",
+            "tuning",
+        ];
         unknown(table, |name| known.contains(&name), &mut bad);
         bad
     }
@@ -260,13 +286,17 @@ impl Settings {
             .collect();
         let url = |v: &Option<String>| v.as_deref().map_or("none".into(), shown_url);
         format!(
-            "channels: {}; console_url {}, issue_url {}, {}",
+            "channels: {}; console_url {}, issue_url {}, gate_speed {}, {}",
             match channels.is_empty() {
                 true => "none".into(),
                 false => channels.join(", "),
             },
             url(&self.console_url),
             self.issue_url.as_deref().unwrap_or("none"),
+            match self.gate_speed.is_empty() {
+                true => "none".into(),
+                false => self.gate_speed.join(", "),
+            },
             self.tuning.shown()
         )
     }
@@ -456,6 +486,22 @@ mod tests {
             }
             assert!(k.range.contains((k.slot)(&mut Tuning::default())));
         }
+    }
+
+    #[test]
+    fn the_repositories_of_the_gate_speed_report() {
+        let mut s = Settings::default();
+        let good = table("gate_speed = [\"demo\", \"tools\"]");
+        assert!(s.apply(&good).is_empty());
+        assert_eq!(s.gate_speed, ["demo", "tools"]);
+        for bad in ["\"demo\"", "[\"demo\", 1]", "[\"a b\"]"] {
+            let found = s.apply(&table(&format!("gate_speed = {bad}")));
+            assert_eq!(found, ["gate_speed is not a list of repositories"]);
+            assert_eq!(s.gate_speed, ["demo", "tools"], "{bad}");
+        }
+        assert!(s.shown().contains("gate_speed demo, tools,"));
+        assert!(s.apply(&Table::new()).is_empty());
+        assert!(s.gate_speed.is_empty());
     }
 
     /// v2's `p1_backoff`: it doubles after a failure, up to the maximum.

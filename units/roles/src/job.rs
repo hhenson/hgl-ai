@@ -70,9 +70,9 @@ pub struct Job {
     /// Each `note.pin` of a pin updater's turn, in delivery order.
     #[serde(skip)]
     pub pins: Vec<crate::pin::Pin>,
-    /// Where the layer of a `note.distil` is, once the turn has found it.
+    /// The layers of a `note.distil` turn, once the turn has prepared them.
     #[serde(skip)]
-    pub layer: std::cell::OnceCell<crate::lines::Place>,
+    pub lines: std::cell::OnceCell<crate::lines::Plan>,
     /// The layers that its session starts from.
     #[serde(skip)]
     pub base: std::cell::OnceCell<crate::base::Base>,
@@ -455,7 +455,7 @@ impl Job {
     pub fn deputy(&self) -> bool {
         self.role == crate::deputy::ROLE
     }
-    /// Whether the architect runs the turn, for one `note.distil`.
+    /// Whether the architect runs the turn, for `note.distil` notes.
     pub fn has_lines(&self) -> bool {
         self.taskless() && self.triage.is_none() && !self.owners_words()
     }

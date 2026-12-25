@@ -104,15 +104,19 @@ when `"tool:git"` is also listed in `needs`.
 ## Waits in tests
 
 `test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
-tier, gains no sleep, polling loop or time-out. v2 counts `crates/` and keeps a baseline
+tier, gains no sleep, polling loop, time-out or interval timer. v2 counts `crates/` and keeps a baseline
 file; here the base of the change is the baseline, so there is no file to keep. The counts
 are of one target, so a test may move between its files; a new file or unit starts at
 none, also where its tests are copied from v2. A rise is a finding on each file that rose.
 
 A time-out that only guards a hang around an event wait may stay (`docs/roles.md`). A new
 one is marked for the reviewer, `// test-sleeps: exception: <why>` on its line or above
-it, and is not counted. Real time, real processes and timer loops are still held by
-review.
+it, and is not counted. The same mark leaves out any other counted line.
+
+A timer is a call of `interval` or `interval_at`, also by a renamed import; a method or a
+type's own function of that name is not one. A loop that checks `SystemTime::now()` is a
+polling loop, as with `Instant::now()` (hgl-ai#5350). Other reads of real time and real
+processes are still held by review.
 
 ## The native selection
 
@@ -164,7 +168,7 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time and timer loops in tests (a later task of this unit). The platform
+on other real time and real processes in tests (a later task of this unit). The platform
 and release list checks of page 5 come with the release unit; the level rule
 of `contracts` (hgl-ai#2445) comes as a later change.
 

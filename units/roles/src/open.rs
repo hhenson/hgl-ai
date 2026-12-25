@@ -80,15 +80,23 @@ fn printed(sent: &Value) -> String {
 
 /// The repositories that the turn may read: its own first, and those of the setting.
 pub fn readable(j: &Job, limits: &Limits) -> Vec<String> {
-    let own = match j.layer.get() {
-        Some(place) => place.repo.as_str(),
-        None => j.repo(),
-    };
     let mut repos: Vec<String> = Vec::new();
-    for repo in std::iter::once(own).chain(limits.record_repos()) {
+    let mut add = |repo: &str| {
         if !repo.is_empty() && repos.iter().all(|r| r != repo) {
             repos.push(repo.into());
         }
+    };
+    if let Some(plan) = j.lines.get() {
+        for group in &plan.groups {
+            if let Ok(usable) = &group.state {
+                add(&usable.place.repo);
+            }
+        }
+    } else {
+        add(j.repo());
+    }
+    for repo in limits.record_repos() {
+        add(repo);
     }
     repos
 }

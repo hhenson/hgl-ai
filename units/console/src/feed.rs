@@ -178,7 +178,7 @@ const SOURCES: [Source; 15] = [
         ],
     ),
     all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
-    // One document. It tells which accounts are signed out.
+    // One document: whether each account gets work now, and if not why.
     all(
         "doc.coordinator.accounts",
         "doc.coordinator.accounts.v1",

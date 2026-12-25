@@ -30,7 +30,7 @@ pub const WRITE: &str = "req.forge.write";
 /// the logs of its own task alone (hgl-ai#4334).
 const WORKER: [&str; 4] = ["req.builder.log", "req.tester.log", FIND, WRITE];
 /// What every control seat may send. The architect's turn for a layer's lines may send
-/// [`WRITE`] too, as [`crate::lines::proposal`] has it.
+/// [`WRITE`] too, as [`crate::lines::send`] has it.
 const ANY: [&str; 3] = ["req.builder.log", "req.tester.log", FIND];
 /// What the controller may send as well.
 const CONTROLLER: [&str; 4] = [
@@ -159,21 +159,17 @@ pub async fn pass(
     operation: &str,
     value: &Value,
 ) -> Result<Option<Vec<u8>>, String> {
-    let proposal;
-    let value = if job.has_lines() && operation == "send" && value["kind"] == WRITE {
-        proposal = crate::lines::proposal(job, value)?;
-        &proposal
-    } else {
-        if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
-            return Err(why);
-        }
-        if job.closes()
-            && let Some(why) = closing_refusal(&job.role, operation, value)
-        {
-            return Err(why);
-        }
-        value
-    };
+    if job.has_lines() && operation == "send" && value["kind"] == WRITE {
+        return crate::lines::send(bridge, job, value).await;
+    }
+    if let Some(why) = refusal(job.control(), &job.role, job.repo(), operation, value) {
+        return Err(why);
+    }
+    if job.closes()
+        && let Some(why) = closing_refusal(&job.role, operation, value)
+    {
+        return Err(why);
+    }
     let bridge = bridge.ok_or("this turn has no bridge to pass it to")?;
     own(bridge, operation, value).await
 }

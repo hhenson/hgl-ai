@@ -77,10 +77,10 @@ pub struct Settings {
 
 #[async_trait]
 pub trait Notes: Send + Sync {
-    // Only the played controller has a non-assigning inbox until #2947
-    // and its readers land. Keep the order pending in the live service.
-    fn escalation(&self, _body: Value) -> Option<hgl_ai_kit::Draft> {
-        None
+    /// Draft `note.escalate.v1` for an `escalate` decision. Overridden only in
+    /// tests that replay pending orders from before it was sent.
+    fn escalation(&self, body: Value) -> Option<hgl_ai_kit::Draft> {
+        Some(hgl_ai_kit::Draft::new("note.escalate", body))
     }
 
     async fn send(

@@ -122,6 +122,18 @@ fn profile_policy(
     Ok(!confined()?)
 }
 
+fn check_canonical(path: &Path) -> io::Result<()> {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(io::Error::other("a resolved grant must be canonical"));
+    }
+    Ok(())
+}
+
 /// Resolve the supervisor's parent, but never follow a writable grant itself
 /// to a different tree between launches.
 pub(crate) fn writable_root(path: &Path) -> io::Result<PathBuf> {
@@ -444,6 +456,27 @@ impl Launch {
         Ok(())
     }
 
+    /// Deny a canonical subtree after all grants, whether or not it exists yet.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn deny_resolved_tree(&mut self, path: &Path) -> io::Result<()> {
+        check_canonical(path)?;
+        let key = format!("DENY{}", self.params.len());
+        self.params.push((key.clone(), path.as_os_str().to_owned()));
+        self.final_rules.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"{key}\")))\n"
+        ));
+        if let Ok(real) = path.canonicalize()
+            && real != path
+        {
+            let key = format!("DENY{}", self.params.len());
+            self.params.push((key.clone(), real.into_os_string()));
+            self.final_rules.push_str(&format!(
+                "(deny file-read* file-write* (subpath (param \"{key}\")))\n"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set_env(&mut self, key: &str, val: impl AsRef<OsStr>) {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
@@ -495,15 +528,21 @@ impl Launch {
     }
 
     fn resolved_root(&mut self, path: &Path, ops: &str) -> io::Result<()> {
-        use std::path::Component;
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        {
-            return Err(io::Error::other("a resolved grant must be canonical"));
-        }
+        check_canonical(path)?;
         self.push_root(path, ops);
+        Ok(())
+    }
+
+    /// A read-only grant of one literal path, already canonical (no `.` or `..`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn grant_resolved_file(&mut self, path: &Path) -> io::Result<()> {
+        check_canonical(path)?;
+        let key = format!("FILE{}", self.params.len());
+        self.params.push((key.clone(), path.as_os_str().into()));
+        self.profile.push_str(&format!(
+            "(allow file-read* (literal (param \"{key}\")))\n\
+             (allow file-read-metadata (path-ancestors (param \"{key}\")))\n",
+        ));
         Ok(())
     }
 

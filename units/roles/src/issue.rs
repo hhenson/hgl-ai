@@ -1,6 +1,7 @@
 //! `hgl-ai issue new` (`cmd.roles.issue.v1`, hgl-ai#4456): a worker proposes a follow-up
-//! issue from its turn, and the architect a change to a layer (hgl-ai#3433). It is one `req.forge.write` through the turn's relay, and the
-//! bridge checks it again and says in the text who proposed it.
+//! issue from its turn, and the architect a change to a layer (hgl-ai#3433, hgl-ai#5110). It is
+//! one `req.forge.write` through the turn's relay, and the bridge checks it again and says in
+//! the text who proposed it.
 use crate::{
     ask::Flags,
     job,
@@ -18,7 +19,13 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{ffi::OsStr, future::Future, io, io::BufRead, net::SocketAddr};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    future::Future,
+    io::{self, BufRead},
+    net::SocketAddr,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -27,14 +34,26 @@ use tokio::{
 /// The turn's ID. An adaptor gives `HGL_AI_TURN` a value of its own, as the marker of the
 /// run's processes, so a command cannot take the turn from there.
 pub const TURN_ENV: &str = "HGL_AI_TURN_ID";
-/// The repository of the turn's task, or of the layer that a `note.distil` is for. `HGL_AI_SEAT` is a name to show, and nothing reads it.
+/// The repository of a worker's task. `HGL_AI_SEAT` is a name to show, and nothing reads it.
 pub const REPO_ENV: &str = "HGL_AI_TURN_REPO";
+/// The layers of an architect's `note.distil` turn, as a JSON map from `--layer` name to
+/// repository (or null where the layer cannot be used).
+pub const LAYERS_ENV: &str = "HGL_AI_TURN_LAYERS";
 
-/// The worker's turn that the command runs in.
+enum Mode {
+    Worker {
+        repo: String,
+    },
+    Lines {
+        layers: BTreeMap<String, Option<String>>,
+    },
+}
+
+/// The turn that the command runs in.
 struct Turn {
     address: SocketAddr,
     id: String,
-    repo: String,
+    mode: Mode,
 }
 
 impl Turn {
@@ -52,11 +71,23 @@ impl Turn {
             address.ip().is_loopback(),
             "{RELAY_ENV} is no loopback address"
         );
-        Ok(Self {
-            address,
-            id: get(TURN_ENV)?.into(),
-            repo: get(REPO_ENV)?.into(),
-        })
+        let id = get(TURN_ENV)?.into();
+        let mode = match env
+            .get(OsStr::new(LAYERS_ENV))
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => {
+                let layers: BTreeMap<String, Option<String>> = serde_json::from_str(raw)
+                    .with_context(|| format!("{LAYERS_ENV} is invalid"))?;
+                ensure!(!layers.is_empty(), "{LAYERS_ENV} names no layer");
+                Mode::Lines { layers }
+            }
+            None => Mode::Worker {
+                repo: get(REPO_ENV)?.into(),
+            },
+        };
+        Ok(Self { address, id, mode })
     }
 }
 
@@ -65,10 +96,11 @@ struct Proposal {
     title: String,
     body: String,
     unit: Option<String>,
+    layer: Option<String>,
 }
 
 fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Proposal> {
-    let known = ["--title", "--body", "--body-file", "--unit"];
+    let known = ["--title", "--body", "--body-file", "--unit", "--layer"];
     let mut flags = Flags::read(args, &known, &[], input)?;
     let title = flags.get("--title").context("missing --title")?;
     let title = redact(title.trim());
@@ -85,7 +117,16 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Proposal> {
         unit.as_ref().is_none_or(name),
         "--unit takes the name of one unit, without `unit:`"
     );
-    Ok(Proposal { title, body, unit })
+    let layer = flags.get("--layer");
+    if let Some(layer) = &layer {
+        crate::lines::Layer::parse(layer).map_err(anyhow::Error::msg)?;
+    }
+    Ok(Proposal {
+        title,
+        body,
+        unit,
+        layer,
+    })
 }
 
 /// The turn's start, by its ID, as the forge writes a time.
@@ -103,18 +144,71 @@ pub fn started(turn: &str) -> Option<String> {
     ))
 }
 
-/// The write. The same command in the same turn gives the same one, key and time included:
-/// the forge adaptor binds a key to the whole of it, and never frees it. So the unit is in
-/// the key too. Else a label that the forge does not have could not be put right.
-fn write(turn: &Turn, p: &Proposal) -> Result<Value> {
+/// The repository and the relay `send` request. The same command in the same turn gives the
+/// same write, key and time included: the forge adaptor binds a key to the whole of it, and
+/// never frees it. In a layer-lines turn the layer is in the key (same key whether `--layer`
+/// names it or the sole note does), so the same text for two layers of one repository is two
+/// writes.
+fn write(turn: &Turn, p: &Proposal) -> Result<(String, Value)> {
     let first = started(&turn.id).with_context(|| format!("{TURN_ENV} is no turn's ID"))?;
-    let all = json!([turn.id, turn.repo, p.title, p.body, p.unit]).to_string();
-    let key = format!("issue:{:x}", Sha256::digest(all));
-    let labels: Vec<_> = p.unit.iter().map(|unit| format!("unit:{unit}")).collect();
-    Ok(
-        json!({"op":"create_issue","key":key,"repo":turn.repo,"title":p.title,"body":p.body,
-        "labels":labels,"first_attempt":first}),
-    )
+    match &turn.mode {
+        Mode::Worker { repo } => {
+            ensure!(
+                p.layer.is_none(),
+                "--layer is only for the architect's turn for layer lines"
+            );
+            let all = json!([turn.id, repo, p.title, p.body, p.unit]).to_string();
+            let key = format!("issue:{:x}", Sha256::digest(all));
+            let labels: Vec<_> = p.unit.iter().map(|unit| format!("unit:{unit}")).collect();
+            let body = json!({
+                "op": "create_issue",
+                "key": key,
+                "repo": repo,
+                "title": p.title,
+                "body": p.body,
+                "labels": labels,
+                "first_attempt": first
+            });
+            Ok((repo.clone(), json!({"kind": WRITE, "body": body})))
+        }
+        Mode::Lines { layers } => {
+            ensure!(
+                p.unit.is_none(),
+                "a task for a layer takes no label: leave out --unit"
+            );
+            let layer = match &p.layer {
+                Some(layer) => layer.clone(),
+                None if layers.len() == 1 => layers.keys().next().unwrap().clone(),
+                None => {
+                    let named = layers.keys().cloned().collect::<Vec<_>>().join(", ");
+                    anyhow::bail!(
+                        "missing --layer: name which layer this proposal is for ({named})"
+                    );
+                }
+            };
+            let repo = match layers.get(&layer) {
+                Some(Some(repo)) => repo.clone(),
+                Some(None) => {
+                    anyhow::bail!("no task can be opened for layer `{layer}` in this turn");
+                }
+                None => {
+                    anyhow::bail!("this turn has no note for layer `{layer}`");
+                }
+            };
+            let all = json!([turn.id, layer, p.title, p.body]).to_string();
+            let key = format!("issue:{:x}", Sha256::digest(all));
+            let body = json!({
+                "op": "create_issue",
+                "key": key,
+                "repo": repo,
+                "title": p.title,
+                "body": p.body,
+                "labels": [],
+                "first_attempt": first
+            });
+            Ok((repo, json!({"kind": WRITE, "layer": layer, "body": body})))
+        }
+    }
 }
 
 pub async fn send_in_turn(
@@ -124,10 +218,12 @@ pub async fn send_in_turn(
 ) -> Result<Done> {
     let token = TurnSend::detect(env, "issue new")?.token();
     let turn = Turn::detect(env)?;
-    let body = write(&turn, &parse(args, input)?)?;
-    let made = ask(TcpStream::connect(turn.address), token, &body).await?;
-    let mut text = format!("{}#{}", turn.repo, made["number"]);
-    if made["created"] == false {
+    let (repo, send) = write(&turn, &parse(args, input)?)?;
+    let made = ask(TcpStream::connect(turn.address), token, &send).await?;
+    let mut text = format!("{repo}#{}", made["number"]);
+    if made.get("commented").is_some() {
+        text += "\nAdded as a comment on the open task.";
+    } else if made["created"] == false {
         text += "\nAn earlier try had made it, and nothing was written now.";
     }
     Ok(Done::new(made, text))
@@ -160,13 +256,13 @@ fn unanswered(why: &str, id: Option<&str>) -> anyhow::Error {
 async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
     connect: impl Future<Output = io::Result<S>>,
     token: &str,
-    body: &Value,
+    send: &Value,
 ) -> Result<Value> {
-    let send = json!({"kind":WRITE,"body":body});
+    let body = &send["body"];
     let mut written = false;
     let came = async {
         let stream = connect.await?;
-        exchange(stream, token, ("send", &send), MAX_REPLY, &mut written).await
+        exchange(stream, token, ("send", send), MAX_REPLY, &mut written).await
     }
     .await;
     let line = match came {
@@ -194,7 +290,12 @@ async fn ask<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(refused(&reply.with_reason().reason.unwrap_or_default()));
     }
     let made = reply.value.unwrap_or_default();
-    if made["key"] != body["key"] || made["number"].as_u64().is_none_or(|n| n == 0) {
+    let number = made["number"].as_u64().filter(|n| *n > 0);
+    let commented = made.get("commented");
+    if made["key"] != body["key"]
+        || number.is_none()
+        || commented.is_some_and(|c| c.as_u64() != number)
+    {
         return Err(unanswered("the reply names no issue", None));
     }
     Ok(made)
@@ -217,9 +318,24 @@ mod tests {
         let turn = Turn {
             address: ([127, 0, 0, 1], 9).into(),
             id: turn.into(),
-            repo: "demo".into(),
+            mode: Mode::Worker {
+                repo: "demo".into(),
+            },
         };
-        write(&turn, &proposal(args).unwrap()).unwrap()
+        write(&turn, &proposal(args).unwrap()).unwrap().1["body"].clone()
+    }
+
+    fn for_layers(layers: &[(&str, Option<&str>)], args: &[&str]) -> Result<(String, Value)> {
+        let map = layers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect();
+        let turn = Turn {
+            address: ([127, 0, 0, 1], 9).into(),
+            id: TURN.into(),
+            mode: Mode::Lines { layers: map },
+        };
+        write(&turn, &proposal(args)?)
     }
 
     #[test]
@@ -256,6 +372,82 @@ mod tests {
     }
 
     #[test]
+    fn layer_flag_belongs_to_the_architect_s_turn_and_keys_each_layer_apart() {
+        // Worker turn refuses --layer.
+        let worker = Turn {
+            address: ([127, 0, 0, 1], 9).into(),
+            id: TURN.into(),
+            mode: Mode::Worker {
+                repo: "demo".into(),
+            },
+        };
+        let p = proposal(&["--title", "A", "--body", "x", "--layer", "core"]).unwrap();
+        assert!(
+            write(&worker, &p)
+                .unwrap_err()
+                .to_string()
+                .contains("--layer")
+        );
+
+        // Single layer: same write and key with or without --layer.
+        let one = [("role:reviewer", Some("wrapper"))];
+        let implicit = for_layers(&one, &["--title", "A", "--body", "x"]).unwrap();
+        let explicit = for_layers(
+            &one,
+            &["--title", "A", "--body", "x", "--layer", "role:reviewer"],
+        )
+        .unwrap();
+        assert_eq!(implicit, explicit);
+        assert_eq!(implicit.0, "wrapper");
+        assert_eq!(implicit.1["layer"], "role:reviewer");
+
+        // Two layers in one repository: --layer is required, and same text gives two keys.
+        let two = [
+            ("core", Some("wrapper")),
+            ("role:reviewer", Some("wrapper")),
+            ("role:designer", None),
+        ];
+        assert!(
+            for_layers(&two, &["--title", "A", "--body", "x"])
+                .unwrap_err()
+                .to_string()
+                .contains("missing --layer")
+        );
+        let core = for_layers(&two, &["--title", "A", "--body", "x", "--layer", "core"]).unwrap();
+        let rev = for_layers(
+            &two,
+            &["--title", "A", "--body", "x", "--layer", "role:reviewer"],
+        )
+        .unwrap();
+        assert_ne!(core.1["body"]["key"], rev.1["body"]["key"]);
+
+        // Refused: --unit, unknown layer, unusable layer, bad --layer syntax.
+        for (args, why) in [
+            (
+                &[
+                    "--title", "A", "--body", "x", "--layer", "core", "--unit", "roles",
+                ][..],
+                "--unit",
+            ),
+            (
+                &["--title", "A", "--body", "x", "--layer", "project:demo"],
+                "no note for layer",
+            ),
+            (
+                &["--title", "A", "--body", "x", "--layer", "role:designer"],
+                "no task can be opened",
+            ),
+            (
+                &["--title", "A", "--body", "x", "--layer", "session"],
+                "expected --layer",
+            ),
+        ] {
+            let e = for_layers(&two, args).unwrap_err().to_string();
+            assert!(e.contains(why), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
     fn a_bad_command_line_is_refused_before_anything_is_sent() {
         let whole = ["--title", "A", "--body", "x"];
         for (args, why) in [
@@ -273,6 +465,10 @@ mod tests {
                 "one unit",
             ),
             (&[&whole[..], &["--unit", ""]].concat()[..], "one unit"),
+            (
+                &[&whole[..], &["--layer", "bad"]].concat()[..],
+                "expected --layer",
+            ),
             (
                 &[&whole[..], &["--repo", "other"]].concat()[..],
                 "unexpected",
@@ -309,6 +505,12 @@ mod tests {
             let why = Turn::detect(&env(&some)).err().unwrap().to_string();
             assert!(why.contains("needs a worker's turn"), "{why}");
         }
+        let layers = [
+            (RELAY_ENV, "127.0.0.1:9"),
+            (TURN_ENV, TURN),
+            (LAYERS_ENV, r#"{"core":"wrapper"}"#),
+        ];
+        assert!(Turn::detect(&env(&layers)).is_ok());
         let mut away = all;
         away[0].1 = "192.0.2.1:9";
         assert!(Turn::detect(&env(&away)).is_err());
@@ -317,6 +519,7 @@ mod tests {
     /// The outcome where the relay takes the request and gives `line`.
     async fn answered(line: &str) -> Result<Value> {
         let body = written(TURN, &["--title", "A", "--body", "x"]);
+        let send = json!({"kind": WRITE, "body": body});
         let line = line.replace("KEY", body["key"].as_str().unwrap());
         let (theirs, ours) = duplex(4096);
         let relay = async {
@@ -326,11 +529,8 @@ mod tests {
             theirs.write_all(line.as_bytes()).await.unwrap();
             serde_json::from_str::<Value>(&asked).unwrap()
         };
-        let (made, asked) = tokio::join!(ask(async { Ok(ours) }, "secret", &body), relay);
-        assert_eq!(
-            asked,
-            json!({"token":"secret","send":{"kind":"req.forge.write","body":body}})
-        );
+        let (made, asked) = tokio::join!(ask(async { Ok(ours) }, "secret", &send), relay);
+        assert_eq!(asked, json!({"token":"secret","send":send}));
         made
     }
 
@@ -341,6 +541,17 @@ mod tests {
              \"key\":\"KEY\",\"number\":13,\"created\":true}}}\n",
         );
         assert_eq!(made.await.unwrap()["number"], 13);
+
+        let commented = answered(
+            "{\"ok\":{\"id\":\"r1\",\"state\":\"done\",\"value\":{\
+             \"key\":\"KEY\",\"number\":42,\"commented\":42}}}\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (&commented["number"], &commented["commented"]),
+            (&json!(42), &json!(42))
+        );
 
         let whole = "the key is another sender's: \"a\\b\"\na new write takes a new key";
         for line in [
@@ -363,6 +574,10 @@ mod tests {
             ("{\"ok\":{\"id\":\"r1\",\"state\":\"accepted\"}}\n", None),
             (
                 "{\"ok\":{\"id\":\"r1\",\"state\":\"done\",\"value\":{\"key\":\"other\",\"number\":1}}}\n",
+                None,
+            ),
+            (
+                "{\"ok\":{\"id\":\"r1\",\"state\":\"done\",\"value\":{\"key\":\"KEY\",\"number\":42,\"commented\":43}}}\n",
                 None,
             ),
             (

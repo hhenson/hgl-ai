@@ -283,6 +283,10 @@ Each state in which the unit refuses, waits or stops, against the card in
 | The count of the cards, `doc.owner.acts` | the health check `acts` | it goes on by itself. Nothing waits for it |
 | A document of this unit that is not JSON at all | the log, or no start | **none yet**: the kit gives neither its bytes nor its revision |
 
+- **`close` ends an open question's wait** by sending the seat that asked one `note.answer` with
+  `closed` true, no `by` and no `evt.owner.answer`, so its bridge ends the wait and starts a turn
+  (hgl-ai#4731). A question of unit release, an open thread of v2, a conversation, or a thread that
+  already had its end sends no note. The same request again sends no second note.
 - **`close` ends the open proposals of its thread,** those on their way too. Whether such an act was
   done is not known: its request is not taken back, and what its event says later is not recorded.
   The same tap or button again is told so. Where the record lost the card of an act, its end is
@@ -459,7 +463,7 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.proposed.<thread>.<proposal>` | A proposal whole, what the rules made of it, its tap, and the taps after which its card was shown again; what its cards are counted by; its last state once the record has dropped it |
 | `doc.owner.doing.<thread>.<proposal>` | An act on its way, as it goes out, and what its events said so far |
 | `doc.owner.gone.<thread>.<proposal>` | The end that a `close` gave to an act whose proposal is gone or cannot be read, so that it is not asked for anew |
-| `doc.owner.closing.<request>` | The record that a `close` writes, and the revision that it writes over |
+| `doc.owner.closing.<request>` | The record that a `close` writes, the revision that it writes over, and the seat waiting on an open question that it closes |
 | `doc.owner.closed-over.<request>` | The thread's record before that `close`, as the hub had it |
 | `doc.owner.unread.<request>.<key>` | `doc.owner.<key>` as it was before that `close` mended it, as it could not be read or was not of its key. It stays |
 | `doc.owner.mended.<request>.<key>` | `doc.owner.<key>` as that `close` left it; none where it is gone then. It stays |

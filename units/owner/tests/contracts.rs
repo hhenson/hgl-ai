@@ -284,6 +284,28 @@ fn the_results_examples_are_read_as_the_contract_has_them() {
     assert!(seen[0] > 0 && seen[1] > 0);
 }
 
+/// The kit and the unit read `note.answer.v1` alike, including `closed` without `by`.
+#[test]
+fn the_note_answer_examples_are_read_as_the_contract_has_them() {
+    let id = "note.answer.v1";
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir.path().join(format!("contracts/roles/{id}.schema.json"));
+    let mut seen = [0, 0];
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("roles/note.answer.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        let body = &value["body"];
+        let ok = rest.starts_with("ok/");
+        assert_eq!(schema::accepts(id, body), ok, "{name}");
+        assert_eq!(schemas.validate(&schema, body).is_empty(), ok, "{name}");
+        seen[usize::from(ok)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0);
+}
+
 /// The commands ask what `req.owner.find.v1` allows.
 #[test]
 fn the_search_commands_match_their_contract() {

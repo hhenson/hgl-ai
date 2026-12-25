@@ -38,6 +38,16 @@ enum Cli {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// Scope projected read-only Git views to commands targeting their checkout.
+    #[command(name = sandbox::GIT_SHIM, hide = true)]
+    GitShim {
+        #[arg(long)]
+        map: PathBuf,
+        #[arg(long)]
+        git: PathBuf,
+        #[arg(last = true)]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -233,6 +243,10 @@ fn main() -> ExitCode {
         } => {
             let status =
                 sandbox::confine_and_exec(ruleset, refused, supervisor, no_network, &command);
+            return ExitCode::from(status as u8);
+        }
+        Cli::GitShim { map, git, args } => {
+            let status = sandbox::run_git_shim(&map, &git, &args);
             return ExitCode::from(status as u8);
         }
     };
