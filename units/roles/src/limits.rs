@@ -135,6 +135,13 @@ pub const COMMENT_BYTES: Count = Count {
     least: 1 << 10,
     most: 8 << 20,
 };
+/// The bytes that the deputy's prompt has at most of what was done since its last turn.
+pub const SINCE_BYTES: Count = Count {
+    name: "since_bytes",
+    default: 32 << 10,
+    least: 1 << 10,
+    most: 1 << 20,
+};
 /// Between two looks at whether a run that outlived its role is gone, in milliseconds.
 pub const RUN_POLL_MS: Count = Count {
     name: "run_poll_ms",
@@ -164,10 +171,11 @@ pub const TURN_GIB: Count = Count {
     least: 2,
     most: 512,
 };
-const COUNTS: [&Count; 7] = [
+const COUNTS: [&Count; 8] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
+    &SINCE_BYTES,
     &RUN_POLL_MS,
     &GIT_BUSY_TRIES,
     &DIAGNOSTIC_BYTES,
@@ -614,6 +622,7 @@ mod tests {
             assert_eq!(Limits::read(&env).count(&COMMENT_BYTES), bytes, "{set}");
         }
         for (count, default, good, bad) in [
+            (&SINCE_BYTES, 32768, 2048, 1023),
             (&RUN_POLL_MS, 50, 100, 9),
             (&GIT_BUSY_TRIES, 200, 5, 0),
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),

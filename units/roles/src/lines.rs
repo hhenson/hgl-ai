@@ -132,14 +132,15 @@ async fn prepare(env: &Env, j: &Job, control: &mut Control<'_>) -> Result<()> {
         Err(e) => return Err(e),
     };
     let own = place(j, &rules)?;
-    let base = base::load(env, j, &rules, &own, control).await;
+    let base = base::load(env, j, &rules, Some(&own), control).await;
     // The turn runs once, so nothing was set before.
     let _ = j.layer.set(own);
     let _ = j.base.set(base);
     Ok(())
 }
 
-async fn rules(j: &Job, control: &mut Control<'_>) -> Result<Value> {
+/// The rules document, read through the turn's relay.
+pub async fn rules(j: &Job, control: &mut Control<'_>) -> Result<Value> {
     let bridge = control.bridge.clone();
     let asked = json!({"doc":"doc.rules"});
     let read = relay::pass(bridge.as_ref(), j, "read", &asked);
