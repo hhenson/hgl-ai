@@ -1339,7 +1339,11 @@ mod tests {
         let mut over = question(RELEASE, huge);
         over.bound(&limits);
         assert!(over.cut);
-        assert!(over.encoded_len() <= limits.record, "{}", over.encoded_len());
+        assert!(
+            over.encoded_len() <= limits.record,
+            "{}",
+            over.encoded_len()
+        );
         assert!(over.context.len() > limits.text);
         assert!(over.context.starts_with("Missing:\n- item\n\n"));
         assert!(over.context.ends_with(SHORTENED));
@@ -1359,7 +1363,11 @@ mod tests {
             revision: None,
         });
         over.bound(&limits);
-        assert!(over.encoded_len() <= limits.record, "{}", over.encoded_len());
+        assert!(
+            over.encoded_len() <= limits.record,
+            "{}",
+            over.encoded_len()
+        );
         assert!(over.context.ends_with(SHORTENED));
         assert_eq!(over.context.matches("[... shortened").count(), 1);
 

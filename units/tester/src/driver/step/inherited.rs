@@ -29,6 +29,7 @@ fn drive(recipe: &str, script: &str) -> (tempfile::TempDir, crate::build::Summar
         launcher,
         input_root: root.clone(),
         inputs: Default::default(),
+        place: None,
         sdk: Default::default(),
         rustup_home: None,
         states: Default::default(),
