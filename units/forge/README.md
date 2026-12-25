@@ -551,10 +551,11 @@ try has failed and the hub has settled the delivery. `unskip` writes it then and
 after the one that the worker is writing just then.
 If a later event of the same decision is written already, the comment says that that one
 holds, and where it is. The answer to a comment can be lost, so `doc.forge.decided.*` names
-each one before it is sent, and a skip does not take it out. Before an older event is written,
-the forge is asked for those. While it does not answer, or for `settle_s` of `[forge.write]`
-after one was sent that it does not show, the older one is not written and `unskip` is
-refused: ask again later.
+each one before it is sent, with its issue, and a skip does not take it out. Before an older
+event is written, the forge is asked for those, and before the issues of a correction are fixed,
+for the earlier ones on other issues: where one is found, the correction goes too. While the
+forge does not answer, or for `settle_s` of `[forge.write]` after one was sent that it does not
+show, the event is not written and `unskip` is refused: ask again later.
 
 ```toml
 [forge.decided]

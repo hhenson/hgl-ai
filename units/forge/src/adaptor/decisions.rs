@@ -38,7 +38,7 @@ const RULES: &str = "doc.rules.rules";
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
 const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
-const UNSURE: &str = "a later comment of the same decision was sent, and the forge does not \
+const UNSURE: &str = "another comment of the same decision was sent, and the forge does not \
     say yet whether it is there";
 /// The most that `quoted` may be.
 const MOST_QUOTED: usize = 20_000;
@@ -182,7 +182,7 @@ struct Placed {
 struct Begun {
     event: String,
     at: At,
-    /// The issues that it goes to.
+    /// The issues that it was sent to, in any try.
     to: Vec<Issue>,
     /// When it was last sent.
     sent: Time,
@@ -240,14 +240,27 @@ impl<'a> Words<'a> {
         self.known.placed.as_ref().filter(|p| p.at > *at)
     }
 
-    /// Before the comment is sent.
-    async fn begin(&mut self, begun: Begun) -> Result<(), HubError> {
+    /// Before the comment of this event is sent there.
+    async fn begin(&mut self, event: &str, at: &At, on: &Issue) -> Result<(), HubError> {
         let mut known = self.known.clone();
-        if known.placed.as_ref().is_some_and(|p| p.at >= begun.at) {
+        if known.placed.as_ref().is_some_and(|p| p.at >= *at) {
             return Ok(());
         }
-        known.begun.retain(|other| other.at != begun.at);
-        known.begun.push(begun);
+        let sent = self.hub.clock().now();
+        match known.begun.iter_mut().find(|begun| begun.at == *at) {
+            Some(begun) => {
+                begun.sent = sent;
+                if !begun.to.contains(on) {
+                    begun.to.push(on.clone());
+                }
+            }
+            None => known.begun.push(Begun {
+                event: event.to_owned(),
+                at: at.clone(),
+                to: vec![on.clone()],
+                sent,
+            }),
+        }
         self.save(known).await
     }
 
@@ -262,6 +275,27 @@ impl<'a> Words<'a> {
         self.save(known).await
     }
 
+    /// Whether the forge has this comment there. An error: it does not say yet.
+    async fn there(&self, ingress: &Ingress, begun: &Begun, on: &Issue) -> Result<bool, String> {
+        let settle = chrono::Duration::seconds(ingress.writes.settle_s().into());
+        // One with no answer can still arrive for so long, also after the forge has read
+        // its answer to this question. So the time before the question counts.
+        let over = self.hub.clock().now() >= begun.sent + settle;
+        match lacking(ingress, on, &marker(&begun.event)).await {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) if over => Ok(false),
+            _ => Err(UNSURE.into()),
+        }
+    }
+
+    /// Each comment of an earlier event that may be on an issue other than these.
+    fn earlier(&self, at: &At, but: &[Issue]) -> Vec<(Begun, Issue)> {
+        let begun = self.known.begun.iter().filter(|begun| begun.at < *at);
+        let all = begun.flat_map(|begun| begun.to.iter().map(move |on| (begun, on)));
+        let others = all.filter(|(_, on)| !but.contains(on));
+        others.map(|(b, on)| (b.clone(), on.clone())).collect()
+    }
+
     /// Ask the forge for each comment that may be there and is of a later event than this
     /// and than the newest known one. An error: it cannot be said yet which is the newest.
     async fn reconcile(&mut self, ingress: &Ingress, at: &At) -> Result<(), String> {
@@ -269,23 +303,20 @@ impl<'a> Words<'a> {
         let begun = self.known.begun.iter().filter(|begun| begun.at > *from);
         let mut begun: Vec<Begun> = begun.cloned().collect();
         begun.sort_by(|a, b| b.at.cmp(&a.at));
-        let settle = chrono::Duration::seconds(ingress.writes.settle_s().into());
         for begun in begun {
-            let marker = marker(&begun.event);
-            let mut unread = false;
+            let mut unsure = None;
             for issue in &begun.to {
-                match lacking(ingress, issue, &marker).await {
-                    Ok(None) => {
+                match self.there(ingress, &begun, issue).await {
+                    Ok(true) => {
                         let placed = self.place(issue, &begun.at).await;
                         return placed.map_err(|_| HUB.into());
                     }
-                    Ok(Some(_)) => (),
-                    Err(_) => unread = true,
+                    Ok(false) => (),
+                    Err(why) => unsure = Some(why),
                 }
             }
-            // One with no answer can still arrive for so long.
-            if unread || self.hub.clock().now() < begun.sent + settle {
-                return Err(UNSURE.into());
+            if let Some(why) = unsure {
+                return Err(why);
             }
         }
         Ok(())
@@ -476,6 +507,14 @@ impl Decisions {
         if let Some(open) = self.open.lock().unwrap().get_mut(key) {
             change(open);
         }
+    }
+
+    /// The issues that it goes to, or may go to.
+    fn aim<'a>(&self, key: &str, to: impl Iterator<Item = &'a Issue>) {
+        self.change(key, |open| {
+            let left = to.filter(|issue| !open.has.contains(*issue));
+            open.to = left.cloned().collect();
+        });
     }
 
     /// Whether an earlier one that is like this is not settled.
@@ -815,20 +854,33 @@ async fn record(
         let before = placed.filter(|placed| placed.at <= at);
         item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
     }
+    // An earlier one can be on an issue that nothing names, as its answer was lost. An
+    // unskip can have sent it after the issues of this one were fixed.
+    let earlier = words.as_ref().map(|words| words.earlier(&at, &item.to));
+    let earlier = earlier.unwrap_or_default();
     // Where v3 only follows, nothing is written and nothing is owed.
     let followed = ingress.rows.followed();
-    let all = item.to.iter().cloned();
-    let (unwritten, to): (Vec<_>, Vec<_>) = all.partition(|issue| followed.has(&issue.repo));
     if let Some(key) = key {
         // Before anything can fail, so that no later one comes first on any of them.
-        decisions.change(key, |open| {
-            let left = to.iter().filter(|issue| !open.has.contains(*issue));
-            open.to = left.cloned().collect();
-        });
+        let may = item.to.iter().chain(earlier.iter().map(|(_, on)| on));
+        let may = may.filter(|issue| !followed.has(&issue.repo));
+        decisions.aim(key, may);
         let same = |open: &Open| open.decision.is_some() && open.decision == entry.decision;
         if decisions.after(key, same) {
             return Err(BEHIND.into());
         }
+    }
+    if let Some(words) = &words {
+        for (begun, on) in &earlier {
+            if !item.to.contains(on) && words.there(ingress, begun, on).await? {
+                item.to.push(on.clone());
+            }
+        }
+    }
+    let all = item.to.iter().cloned();
+    let (unwritten, to): (Vec<_>, Vec<_>) = all.partition(|issue| followed.has(&issue.repo));
+    if let Some(key) = key {
+        decisions.aim(key, to.iter());
     }
     let mut later = None;
     if let Some(words) = &mut words {
@@ -890,13 +942,8 @@ async fn record(
     for (issue, lacks) in free {
         if let Some(lacks) = lacks {
             if !noted && let Some(words) = &mut words {
-                let begun = Begun {
-                    event: entry.id.clone(),
-                    at: at.clone(),
-                    to: to.clone(),
-                    sent: hub.clock().now(),
-                };
-                words.begin(begun).await.map_err(away)?;
+                let begun = words.begin(&entry.id, &at, issue).await;
+                begun.map_err(away)?;
             }
             match post(&lacks, &text, held.as_deref_mut()).await {
                 Ok(()) => (),
