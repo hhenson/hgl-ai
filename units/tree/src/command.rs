@@ -3016,12 +3016,12 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         let secret = format!("AKIA{}", "0".repeat(16));
         let host = root.join("host.toml");
+        let work_toml = serde_json::to_string(&work.display().to_string()).unwrap();
         std::fs::write(
             &host,
             format!(
-                "[tree]\nhost='host-a'\nwork_root={:?}\n\
-                 clone_url='https://{secret}@example.invalid/{{repo}}.git'\n",
-                work.display().to_string()
+                "[tree]\nhost='host-a'\nwork_root={work_toml}\n\
+                 clone_url='https://{secret}@example.invalid/{{repo}}.git'\n"
             ),
         )
         .unwrap();
@@ -3030,6 +3030,8 @@ mod tests {
         let (code, out, err) = run_stub_health(&stub, &host, &["tree", "health"], "");
         assert_eq!((code, err.as_str()), (0, ""), "{out}");
         assert_eq!(out.lines().count(), 5, "{out}");
+        assert!(out.contains(r"\nFAIL git: forged"), "{out}");
+        assert!(out.contains(r"\u{1b}"), "{out}");
         assert!(!out.contains('\x1b'), "{out}");
         assert!(!out.contains(&secret), "{out}");
     }

@@ -96,6 +96,31 @@ impl Kept {
         self.good.iter().any(|(name, d)| last.get(name) != Some(d))
     }
 
+    /// For a reader that keeps nothing: say what would stop the next command from keeping
+    /// the values in `dir`, as [`lock`] and [`Kept::keep`] would find it.
+    pub fn foresee(&mut self, dir: &Path) {
+        use rustix::{
+            fs::{Access, access},
+            io::Errno,
+        };
+        let file = dir.join(LOCK);
+        let lock = match file.symlink_metadata() {
+            Ok(m) if m.is_file() => access(&file, Access::WRITE_OK),
+            Ok(_) => Err(Errno::INVAL),
+            Err(_) => Ok(()),
+        };
+        self.unsure = match access(dir, Access::WRITE_OK | Access::EXEC_OK) {
+            // The next command makes it.
+            Err(Errno::NOENT) => None,
+            Err(e) => Some(format!("the settings cannot be kept: {e}")),
+            Ok(()) if lock.is_err() => Some("the kept settings cannot be locked".into()),
+            Ok(()) if dir.join(FILE).symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                Some("the settings cannot be kept: a directory has the file's name".into())
+            }
+            Ok(()) => None,
+        };
+    }
+
     /// Keep in `dir` what is good now, read under its `lock`.
     pub fn keep(&mut self, dir: &Path, _lock: &Lock) {
         let kept = tempfile::NamedTempFile::new_in(dir).and_then(|mut tmp| {
