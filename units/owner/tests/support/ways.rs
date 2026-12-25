@@ -953,46 +953,50 @@ async fn two_messages_with_one_id_both_stay() {
     }
 }
 
-/// The hub goes away once the owner's message has the id, and before the other one is kept under its
-/// new one. The same close still has all of its words.
+/// The hub goes away before the other message is kept under its new id, when nothing is kept by the
+/// old one any more, or right after that, when the owner's is. The same close still has all of its
+/// words.
 #[tokio::test]
 async fn a_message_with_a_new_id_keeps_its_words() {
-    let fleet = Fleet::new().await;
-    let one = Tuning {
-        messages_kept: 1,
-        ..Tuning::default()
-    };
-    let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
-    let mut up = started.unwrap();
-    fleet.question(&mut up).await;
-    fleet.said("r-2", accept(Q)).await;
-    let owners = fleet.thread(Q).await["messages"][0].clone();
-    let words = "w".repeat(20 << 10);
-    let mut other = json!({ "id": "r-2", "sender": "impl-demo#12", "at": owners["at"],
-        "body": words });
-    let hub = fleet.owner();
-    let name = format!("doc.owner.whole.{Q}.r-2");
-    let whole = json!({ "message": other, "n": null });
-    hub.doc_create(&name, whole).await.unwrap();
-    let short = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
-    other["body"] = json!(format!("www{short}"));
-    let change = json!({ "messages": [owners, other] });
-    fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
+    for (after, by) in [(0, Value::Null), (1, json!("owner"))] {
+        let fleet = Fleet::new().await;
+        let one = Tuning {
+            messages_kept: 1,
+            ..Tuning::default()
+        };
+        let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+        let mut up = started.unwrap();
+        fleet.question(&mut up).await;
+        fleet.said("r-2", accept(Q)).await;
+        let owners = fleet.thread(Q).await["messages"][0].clone();
+        let words = "w".repeat(20 << 10);
+        let mut other = json!({ "id": "r-2", "sender": "impl-demo#12", "at": owners["at"],
+            "body": words });
+        let hub = fleet.owner();
+        let name = format!("doc.owner.whole.{Q}.r-2");
+        let whole = json!({ "message": other, "n": null });
+        hub.doc_create(&name, whole).await.unwrap();
+        let short = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+        other["body"] = json!(format!("www{short}"));
+        let change = json!({ "messages": [owners, other] });
+        fleet.breaks(&format!("doc.owner.thread.{Q}"), change).await;
 
-    let new = hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-2.0"));
-    fleet.bus.cut(&format!("doc.owner.whole.{Q}.{new}"), 0);
-    let back = async {
-        up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
-        let now = hub.doc_get(&name).await.unwrap().unwrap().value;
-        assert_eq!(now["message"]["sender"], "owner");
-        fleet.clock.advance(Duration::seconds(30));
-    };
-    let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
-    assert_eq!(done.state, State::Done, "{done:?}");
-    let shown = fleet.show(&["show", Q]).await.unwrap().value;
-    let all = shown["messages"].as_array().unwrap();
-    assert_eq!((&all[0]["id"], &all[1]["id"]), (&json!("r-2"), &json!(new)));
-    assert!(all[1]["body"] == json!(words));
+        let new = hgl_ai_owner::model::derived("message-again", &format!("{Q}.r-2.0"));
+        fleet.bus.cut(&format!("doc.owner.whole.{Q}.{new}"), after);
+        let back = async {
+            up.wait(|s| s.deferred.iter().any(|id| id == "o-1")).await;
+            let now = hub.doc_get(&name).await.unwrap();
+            let now = now.map_or(Value::Null, |doc| doc.value["message"]["sender"].clone());
+            assert_eq!(now, by, "{after}");
+            fleet.clock.advance(Duration::seconds(30));
+        };
+        let (done, ()) = tokio::join!(fleet.closes("o-1", Q), back);
+        assert_eq!(done.state, State::Done, "{after}: {done:?}");
+        let shown = fleet.show(&["show", Q]).await.unwrap().value;
+        let all = shown["messages"].as_array().unwrap();
+        assert_eq!((&all[0]["id"], &all[1]["id"]), (&json!("r-2"), &json!(new)));
+        assert!(all[1]["body"] == json!(words), "{after}");
+    }
 }
 
 /// A close whose request has the id of a message is refused, and is not taken for one that is done.

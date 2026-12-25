@@ -2,8 +2,7 @@
 //! changed rule of a day (hgl-ai#3950). The day is that of the hub's time, in
 //! UTC, which the index keeps, so a replay gives the same days.
 use super::*;
-use crate::redact::redact;
-use hgl_ai_kit::clock::parse_stamp;
+use hgl_ai_kit::{clock::parse_stamp, redact::redact};
 use serde::{Deserialize, Serialize};
 
 /// How long the hub keeps an event. A day that began before that cannot be

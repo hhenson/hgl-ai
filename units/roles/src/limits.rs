@@ -156,13 +156,22 @@ pub const DIAGNOSTIC_BYTES: Count = Count {
     least: 100,
     most: 2048,
 };
-const COUNTS: [&Count; 6] = [
+/// The memory limit of a turn, in GiB. cap counts all of it as held for as long as the
+/// turn runs, against what every cap of the host may have together (cap's ADMISSION.md).
+pub const TURN_GIB: Count = Count {
+    name: "turn_gib",
+    default: 16,
+    least: 2,
+    most: 512,
+};
+const COUNTS: [&Count; 7] = [
     &BUNDLE_LEAST,
     &BUNDLE_MOST,
     &COMMENT_BYTES,
     &RUN_POLL_MS,
     &GIT_BUSY_TRIES,
     &DIAGNOSTIC_BYTES,
+    &TURN_GIB,
 ];
 
 /// Counts that a kept file of an earlier version may have. The coordinator acts on them now
@@ -608,6 +617,7 @@ mod tests {
             (&RUN_POLL_MS, 50, 100, 9),
             (&GIT_BUSY_TRIES, 200, 5, 0),
             (&DIAGNOSTIC_BYTES, 300, 1000, 4096),
+            (&TURN_GIB, 16, 96, 1),
         ] {
             let name = count.name;
             for (set, held) in [
