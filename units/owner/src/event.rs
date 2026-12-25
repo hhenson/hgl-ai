@@ -111,7 +111,9 @@ pub enum Body {
         /// The model for this message, and with `model_stays` for the thread from now on.
         #[serde(default)]
         model: Option<String>,
-        #[serde(default)]
+        /// Never read with the rest of a body: v1 has no such field, so the unit takes it from
+        /// v2 alone.
+        #[serde(skip)]
         model_stays: bool,
     },
     Start {

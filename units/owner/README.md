@@ -42,8 +42,8 @@ message, request, health check or start. The health check `inputs` names what is
 - `note.said` has its `thread` and `message`, and to the deputy the `model`: the one chosen for
   that message, or else the thread's: the one that the conversation was started with, or that of
   the newest message with `model_stays`. One that is not in `deputy.models` is refused, and so is
-  `model_stays` with no `model`. Where the thread's row has gone from the menu since, the note names
-  none and the menu's default answers.
+  `model_stays` with no `model`. In v1 `model_stays` means nothing. Where the thread's row has
+  gone from the menu since, the note names none and the menu's default answers.
 - In a thread of the deputy's no other seat is heard (`may_speak`, `src/store.rs`), but for one
   to which a question of it was passed (below). The deputy is known by
   its role, and its notes go to the name that the rules give it now. So a new name keeps the open
