@@ -1,7 +1,7 @@
 //! The claim of a task that was opened again. The claim is one document for all
 //! lives of the task. A later life starts it anew, on any branch, once the pull
 //! request of the life before is closed.
-use super::{BTreeMap, BTreeSet, Cause, Hub, Intent, Life, Past, Ready, Result, Revision};
+use super::{BTreeMap, BTreeSet, Cause, Hub, Intent, Life, Past, Ready, Result, Revision, Time};
 use super::{hub_away, new_id, refuse, retry, unread};
 use crate::MAX_JSON;
 use serde_json::{Value, json};
@@ -52,11 +52,16 @@ impl Ready<'_> {
             Some(pr) => Some((pr, self.is_open(pr).await?)),
             // The number in the create's answer is no proof: only the marker is.
             None if !intent.unsent => {
+                let read_at = hub.clock().now();
                 let mut made = self.reported(&intent).await?;
                 if made.is_none() {
                     made = self.lost(&intent).await?;
                 }
-                if made.is_none() && self.settling(hub, key, &mut intent, &mut revision).await? {
+                if made.is_none()
+                    && self
+                        .settling(hub, key, &mut intent, &mut revision, read_at)
+                        .await?
+                {
                     return Err(retry(
                         "the pull request of the task's ended life can still appear on the forge",
                     ));
@@ -97,26 +102,28 @@ impl Ready<'_> {
         Ok((claim, revision, true))
     }
 
-    /// Whether a create with no known pull request can still arrive. A claim from before
-    /// the time was saved counts from now.
+    /// Whether a create with no known pull request can still arrive, measured at `read_at`
+    /// (the start of the absence read). A claim without a persisted dispatch time counts
+    /// from recovery.
     pub(super) async fn settling(
         &self,
         hub: &dyn Hub,
         key: &str,
         intent: &mut Intent,
         revision: &mut Revision,
+        read_at: Time,
     ) -> Result<bool> {
-        let now = hub.clock().now();
         let sent = match intent.sent {
             Some(sent) => sent,
             None => {
+                let now = hub.clock().now();
                 intent.sent = Some(now);
                 let saved = hub.doc_update(key, json!(intent), *revision).await;
                 *revision = saved.map_err(|_| hub_away())?;
                 now
             }
         };
-        Ok(now - sent < chrono::Duration::seconds(self.settle_s.into()))
+        Ok(read_at < sent + chrono::Duration::seconds(self.settle_s.into()))
     }
 
     /// The one that the create's answer named, if the marker proves it, and whether it is

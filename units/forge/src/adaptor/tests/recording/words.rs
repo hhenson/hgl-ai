@@ -1908,3 +1908,122 @@ async fn a_comment_that_an_unskip_finds_has_its_issue_read_again() {
     assert_eq!(rig.ingress.find.take_heard(), both);
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn decisions_settle_clock_starts_at_http_dispatch() {
+    let figures = WriteFigures {
+        settle_s: 31,
+        ..Default::default()
+    };
+    let place = place_of("dec-1");
+    for point in ["put", "wrote"] {
+        let mut rig = Rig::new();
+        rig.stop();
+        rig.ingress = start(&rig.bus, &rig.state);
+        Arc::get_mut(&mut rig.ingress).unwrap().writes =
+            write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+        rig.bus.only("req.forge.*", &["operator"]);
+        let mut running = serve(&rig.ingress).await;
+        let owner = rig.bus.connect("owner");
+        for (event, body) in corrected() {
+            owner
+                .publish(draft(decisions::DECIDED, event, body, None))
+                .await
+                .unwrap();
+        }
+        running.wait(|s| s.handled.len() == 2).await;
+        rig.forge(|f| f.answers = [Some(503)].into());
+        rig.go();
+        rig.idle().await;
+        rig.stop();
+        assert_eq!(ask(&rig.bus, "skip").await, "done", "{point}");
+        let wait = DecidedFigures::default().retry_s.into();
+        rig.clock.advance(chrono::Duration::seconds(wait));
+
+        // Delay `later`'s pre-dispatch hub save by 5 s before HTTP dispatch (503).
+        rig.forge(|f| f.answers = [Some(503)].into());
+        let saving = rig.bus.gate(&format!("{point}:{place}"));
+        rig.go();
+        saving.reached().await;
+        rig.clock.advance(chrono::Duration::seconds(5));
+        saving.open();
+        rig.idle().await;
+
+        assert_eq!(ask_for(&rig.bus, "skip", "later").await, "done", "{point}");
+        // 30 s after dispatch (35 s after pre-save): `blocked` must still wait.
+        rig.later().await;
+        assert_eq!(ask(&rig.bus, "unskip").await, "refused", "{point}");
+        assert_eq!(rig.all(), 0, "{point}");
+        // 31 s after dispatch: settlement has elapsed and `blocked` can be written.
+        rig.clock.advance(chrono::Duration::seconds(1));
+        assert_eq!(ask(&rig.bus, "unskip").await, "done", "{point}");
+        assert_eq!(rig.at(12).len(), 1, "{point}");
+        assert!(!rig.at(12)[0].contains("newest word"), "{point}");
+        running.stop().await.unwrap();
+    }
+
+    // Restart after a delayed pre-dispatch save before `dispatched_at` is persisted:
+    // recovery anchors settlement rather than letting an unskip ignore an in-flight comment.
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    rig.bus.only("req.forge.*", &["operator"]);
+    let mut running = serve(&rig.ingress).await;
+    let owner = rig.bus.connect("owner");
+    for (event, body) in corrected() {
+        owner
+            .publish(draft(decisions::DECIDED, event, body, None))
+            .await
+            .unwrap();
+    }
+    running.wait(|s| s.handled.len() == 2).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    rig.stop();
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    let wait = DecidedFigures::default().retry_s.into();
+    rig.clock.advance(chrono::Duration::seconds(wait));
+
+    rig.forge(|f| f.answers = [Some(503)].into());
+    let saving = rig.bus.gate(&format!("wrote:{place}"));
+    rig.go();
+    saving.reached().await;
+    rig.clock.advance(chrono::Duration::seconds(5));
+    let persist = rig.bus.gate(&format!("put:{place}"));
+    saving.open();
+    persist.reached().await;
+    rig.stop();
+    let stored = rig.ingress.hub.doc_get(&place).await.unwrap().unwrap();
+    let later_entry = stored.value["begun"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["event"] == "later")
+        .unwrap();
+    assert!(later_entry.get("dispatched_at").is_none());
+
+    running.stop().await.unwrap();
+    rig.ingress = start(&rig.bus, &rig.state);
+    Arc::get_mut(&mut rig.ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    decisions::load(&rig.ingress).await.unwrap();
+    let running = serve(&rig.ingress).await;
+    // Recover at t1 + 31 s (only 26 s after dispatch at t1 + 5 s): must anchor and wait 31 s.
+    rig.clock.advance(chrono::Duration::seconds(26));
+    assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+    assert_eq!(rig.all(), 0);
+    for step in [4, 26] {
+        rig.clock.advance(chrono::Duration::seconds(step));
+        assert_eq!(ask(&rig.bus, "unskip").await, "refused");
+        assert_eq!(rig.all(), 0);
+    }
+    // 31 s after recovery anchor: settlement elapses and `blocked` can be written.
+    rig.clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!(rig.at(12).len(), 1);
+    assert!(!rig.at(12)[0].contains("newest word"));
+    running.stop().await.unwrap();
+}

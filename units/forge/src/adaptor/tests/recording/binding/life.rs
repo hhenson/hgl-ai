@@ -860,3 +860,53 @@ async fn an_open_pull_request_goes_on_also_if_the_answer_named_another() {
         assert_eq!(state.lock().unwrap().posts, 1);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn reopened_settlement_is_measured_at_absence_read_start() {
+    let (bus, clock) = MemoryHub::scripted();
+    let figures = WriteFigures {
+        settle_s: 31,
+        ..Default::default()
+    };
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let mut ingress = start(&bus, &state);
+    Arc::get_mut(&mut ingress).unwrap().writes =
+        write::Writes::new(figures, crate::http::TIMEOUT_S, None);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        f.delay_commit = false;
+        f.in_flight = None;
+    }
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let stall = super::skip::stall::Stall::over(&mut ingress, "/pulls?state=all", false);
+    let msg = later(&ingress, "second", LATER, "host-b");
+
+    // Begin the ended-life absence read 1 s before the 31 s deadline, finishing 1 s after.
+    clock.advance(chrono::Duration::seconds(30));
+    stall.on.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut second = Box::pin(apply(&ingress, &msg));
+    tokio::select! {
+        biased;
+        outcome = &mut second => panic!("{outcome:?} before the forge answered"),
+        () = stall.reached.notified() => (),
+    }
+    clock.advance(chrono::Duration::seconds(2));
+    stall.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    stall.release.notify_waiters();
+    let outcome = second.await;
+    assert!(
+        matches!(&outcome, Handled::Stuck(why) if why.contains("can still appear")),
+        "{outcome:?}"
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    // A fresh absence read started after the deadline permits the later life's PR.
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+}

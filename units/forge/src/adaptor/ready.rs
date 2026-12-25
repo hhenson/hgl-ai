@@ -115,7 +115,8 @@ struct Intent {
     /// before. The pull request's marker says which create made it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     starts: Vec<usize>,
-    /// When the create was sent last. None also in a claim from before this was saved.
+    /// Confirmed time of HTTP dispatch, or recovery anchor when dispatch was uncertain.
+    /// None also before dispatch time is persisted or in a claim from before this was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent: Option<Time>,
     /// The rejection of a create that was sent again, until the forge shows whether
@@ -1145,6 +1146,7 @@ async fn publish(
                     .map_err(|_| hub_away())?,
             );
         }
+        let read_at = hub.clock().now();
         let found = ready.branch_pr(known).await?;
         if found.is_none()
             && let Some(rejected) = intent.refuse_rejected()
@@ -1172,7 +1174,10 @@ async fn publish(
             )));
         } else {
             let mut prior = revision.ok_or_else(hub_away)?;
-            if ready.settling(hub, &key, &mut intent, &mut prior).await? {
+            if ready
+                .settling(hub, &key, &mut intent, &mut prior, read_at)
+                .await?
+            {
                 return Err(retry(format_args!(
                     "the forge does not show the pull request yet. Its creation is sent again \
                      {} seconds after the last try",
@@ -1304,7 +1309,7 @@ async fn publish(
                 },
             };
             intent.unsent = false;
-            let last = intent.sent.replace(hub.clock().now());
+            let last = intent.sent.take();
             if again {
                 // The first one can still have made a pull request, so its tips stay.
                 intent.starts.push(intent.tips.len());
@@ -1323,9 +1328,15 @@ async fn publish(
                     return Err(hub_away());
                 }
             };
-            match ready.open(&mut intent, &base, &files).await {
+            match ready
+                .open(hub.clock().as_ref(), &mut intent, &base, &files)
+                .await
+            {
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => {
+                    // Best-effort: if this save fails or is cut short, `sent` stays None so
+                    // recovery anchors settlement rather than racing an in-flight HTTP call.
+                    let _ = hub.doc_update(&key, json!(intent), claim).await;
                     return Err(retry(
                         "the answer to the creation of the pull request was lost",
                     ));
