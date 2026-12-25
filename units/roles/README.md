@@ -186,8 +186,13 @@ merges exactly it before launch, without a commit. The prompt lists each
 conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left, also in a
 file that `.gitattributes` keeps out of the diff, under any name and with any
-marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line. A `===` line left
-alone is not told from a heading's, and passes (#5056). A conflict without markers takes the file as it stands, or its deletion.
+marker size (#4997). A marker is a `<<<`, `|||` or `>>>` line, or a `===` line with
+the merged commit behind it. The role writes that commit there when it merges, as a
+bare `===` line is not told from a heading's (#5056). Where a side's text has the same
+line, Git's is the one between lines of the base and lines of main; where that does
+not tell, each gets the label. A merge with such a conflict in a file over 64 MiB is
+not kept, and the prompt says so. A conflict without markers takes the file as it
+stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. One
 whose commit is in the journal stays, and the next step finishes that commit.

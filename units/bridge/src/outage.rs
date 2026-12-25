@@ -25,6 +25,8 @@ enum SeatLoop {
 pub(super) struct Link {
     hub: Arc<dyn Hub>,
     shown: tuning::Shown,
+    /// What the loop knows of the logins, for an admission.
+    logins: accounts::Shown,
     seats: Arc<watch::Sender<SeatLoop>>,
     /// Set by a stop: no call is made again from then on, unless a turn runs.
     stopping: Arc<AtomicBool>,
@@ -100,6 +102,7 @@ impl Link {
         Self {
             hub,
             shown,
+            logins: Default::default(),
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Default::default(),
             runs: Default::default(),
@@ -108,6 +111,10 @@ impl Link {
             fault: Default::default(),
             standby: false,
         }
+    }
+
+    pub fn logins(&self) -> &accounts::Shown {
+        &self.logins
     }
 
     /// The link of a standby: no seat loop is behind it, so no call waits.

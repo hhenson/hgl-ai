@@ -943,6 +943,7 @@ impl SeatRt {
         let topics = if deputy { &none } else { &before["topics"] };
         let now = bus.hub.clock().now();
         let mut job = Job::new(&cfg, topics, state.revision, msg, d.delivered, now);
+        let thread = deputy::thread_of(msg).map(str::to_owned);
         // No session goes on here: roles starts one for each turn with no topic.
         let ways = &state.rules["ways"];
         if let Some(ways) = owner_ways::given(ways, state.revision, &cfg.role, None) {
@@ -966,9 +967,10 @@ impl SeatRt {
         doc.save(bus, next.clone()).await?;
         note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
         ways::settle(&mut note, "done");
-        // A rule or the reply's work changed during admission. Process it in
-        // watch order.
+        // A rule, the login's allowance or the reply's work changed during admission.
+        // Process it in watch order.
         let changed = !current(bus, state.revision).await?
+            || accounts::unheard(bus, &cfg.binding["account"]).await?
             || match &found {
                 Some(found) => {
                     !replies::stands(bus, (&doc.name, &doc.value), None, msg, found).await?
@@ -1004,19 +1006,21 @@ impl SeatRt {
         job.publish(bus).await?;
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
-        let relay = crate::note_send::Handler::new(
+        let mut relay = crate::note_send::Handler::new(
             bus.direct(),
             cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
+        relay.thread = thread;
         self.running = Some(RunningTurn {
             id: job.id.clone(),
             job: job.id.clone(),
             delivery: Some(d),
             topic: None,
             claims: None,
+            login: cfg.binding["account"].clone(),
             decision,
             warning,
             ending: false,

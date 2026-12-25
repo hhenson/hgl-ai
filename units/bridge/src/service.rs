@@ -311,7 +311,7 @@ pub(super) async fn start(
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
-    let mut reports = accounts::Accounts::default();
+    let mut reports = accounts::Accounts::of(link.logins().clone());
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
     let accounts = reports.shown();
     state.logins = accounts.clone();
@@ -1922,6 +1922,7 @@ mod tests {
             delivery: Some(delivery),
             topic: None,
             claims: None,
+            login: Value::Null,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

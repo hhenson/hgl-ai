@@ -560,6 +560,75 @@ async fn a_last_turn_that_spends_the_allowance_holds_the_next_bridges_notes() {
     w.check();
 }
 
+/// The old bridge tells of a spent allowance while the new one is at the note that would
+/// start a turn. That step ends in no turn, though the loop has not heard yet.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_allowance_spent_during_an_admission_starts_no_turn() {
+    for desk in [true, false] {
+        let mut w = W::new().await;
+        w.roles.answers(quiet());
+        let mut running = w.start().await;
+        w.bind("impl", 1).await;
+        w.h.p
+            .hub
+            .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+            .await;
+        w.h.check_loop(&mut running).await;
+        let step = w.h.p.hub.gate("get:doc.bridge.note.late");
+        let place = if desk {
+            w.h.send("late").await
+        } else {
+            w.assign("late").await
+        };
+        step.reached().await;
+        let at = kit::clock::utc_stamp(w.h.p.clock.now());
+        let told = json!({"login":{"ended_at":at,"ran_out_at":at}});
+        let old = w.h.p.connect(&w.h.p.identity("bridge"));
+        let name = format!("doc.bridge.last-turns.{PLAYED_HOST}");
+        old.doc_create(&name, told).await.unwrap();
+        step.open();
+        w.h.state("limited", None).await;
+        w.h.check_loop(&mut running).await;
+        assert!(w.h.events("evt.bridge.turn").is_empty(), "{desk}");
+        assert!(w.roles.runs().is_empty(), "{desk}");
+        assert!(!w.h.p.hub.events(&place).contains(&Ev::Ack), "{desk}");
+        let doc = w.h.doc(if desk { SEAT } else { DOC }).await;
+        assert!(doc.get("turn").is_none(), "{doc}");
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
+/// A bind gives the worker another login while its last turn still ends. That turn spent
+/// the one that it ran under.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_displaced_last_turn_tells_of_the_login_that_it_ran_under() {
+    let mut w = W::new().await;
+    let mut spent = wrote(H1);
+    spent["outcome"] = json!("quota");
+    spent["why"] = json!("allowance spent");
+    spent["run"]["result_ok"] = json!(false);
+    w.roles.answer(1, spent);
+    let r = rolled(&w).await;
+    let (other, _theirs) = w.second().await;
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    r.first.await.unwrap().unwrap();
+    let told =
+        w.h.doc(&format!("doc.bridge.last-turns.{PLAYED_HOST}"))
+            .await;
+    assert!(told["login"]["ran_out_at"].is_string(), "{told}");
+    assert!(told.get("other").is_none(), "{told}");
+    r.stop.send(()).unwrap();
+    r.second.await.unwrap().unwrap();
+    other.stop().await.unwrap();
+    w.check();
+}
+
 /// A stop waits an outage out while a turn runs. The second one does not, and that is no
 /// failure either.
 #[cfg(feature = "integration")]

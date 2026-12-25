@@ -7,6 +7,8 @@ mod keep;
 mod lock;
 mod model;
 mod place;
+mod processes;
+mod release;
 mod reopen;
 mod retire;
 mod task_tree;

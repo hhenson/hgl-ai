@@ -407,6 +407,8 @@ struct RunningTurn {
     topic: Option<Document>,
     /// The task tree that a topic's turn has to itself, as a worker's has.
     claims: Option<String>,
+    /// The account that it was admitted under. Null where it has none.
+    login: Value,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
@@ -651,7 +653,7 @@ impl Bridge {
                     }
                     // Before anything that lets a note start.
                     next = last_turns.next() => {
-                        self.accounts.heard(&next.context("last turns closed")??.value);
+                        self.accounts.heard(next.context("last turns closed")??.value);
                     }
                     next = rules.next() => {
                         self.reload(next.context("rules watch ended")??).await?;
@@ -760,7 +762,7 @@ impl Bridge {
     async fn turn_over(&mut self, bus: &Bus, (name, out): (String, Result<TurnOut>)) -> Result<()> {
         let spent = out.as_ref().is_ok_and(|out| out.outcome == "quota");
         let now = self.bus.hub.clock().now();
-        let login = self.account_of(&name);
+        let login = self.login_of_turn(&name);
         // Before its end is out: the next bridge reads the logins now.
         if self.state.leaving
             && let Err(error) = accounts::tell(bus, &login, now, spent).await
@@ -790,17 +792,12 @@ impl Bridge {
         leaving::return_notes(held, self.state.tuning.return_after()).await;
     }
 
-    /// The login of the turn that a seat here ran last.
-    fn account_of(&self, name: &str) -> Value {
-        let bound = self
-            .bound
-            .get(name)
-            .and_then(|b| bindings::in_force(&b.seen));
-        let binding = bound.or_else(|| {
-            let seat = self.seats.get(name)?;
-            Some(seat.desk.running.as_ref().unwrap_or(&seat.cfg.binding))
-        });
-        binding.map_or(Value::Null, |b| b["account"].clone())
+    /// The login that the turn of a seat here was admitted under. A bind can have given
+    /// the seat another one since.
+    fn login_of_turn(&self, name: &str) -> Value {
+        let bound = self.bound.get(name).and_then(|b| b.running.as_ref());
+        let run = bound.or_else(|| self.seats.get(name)?.running.as_ref());
+        run.map_or(Value::Null, |run| run.login.clone())
     }
 
     /// A bind whose outcome is unknown is decided again from the document. At

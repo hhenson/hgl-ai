@@ -105,7 +105,9 @@ seat's.
 - An outage of the hub is waited out up to the lease while a turn runs, and not at all
   without one or after the second signal: the exit is 0 all the same.
 - The next bridge reads the logins. The old one tells it of each last turn, and whether it
-  spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out.
+  spent the allowance, in `doc.bridge.last-turns.HOST`, before the turn's end is out. An
+  admission reads that once its turn is written, and takes the turn back where it does not
+  know of a spent allowance yet.
 - What is owed when a seat is let go, as a draft that was not confirmed, a clearing or a
   session to forget, is in its documents, and the next bridge does it.
 - After a crash of either bridge the other one goes on. The new one recovers the seats of an
@@ -340,7 +342,8 @@ hgl-ai bridge status [--json]
 
 `bridge end` sends `req.bridge.run` (`src/ending.rs`, #4388): it ends one running turn, or
 one wait for a build or a test run. A control seat's wait names its task too. A turn that
-runs nowhere is an error, since nothing was ended.
+runs nowhere is an error, since nothing was ended. Unit **owner** sends the same request for an
+act of a thread (#3971): from it only an end is taken, of a run or a wait, with no `warning`.
 
 `bridge status` (`src/status.rs`, #4379) reads the hub alone, so it needs no bridge to
 answer. It has each host with its seats, and each note that waits, with its `--at`, why, and
@@ -583,8 +586,11 @@ and writes no handoff.
   stays in the document until all this is done, where a control seat else keeps its newest
   alone. A seat that is served no more settles this before its release, also after a stop in
   between: `doc.bridge.recovery.<seat>` says whose that is.
-- **It may send** `evt.roles.question` of type `message`, `evt.roles.run`, `req.owner.find`, `req.forge.find` and
-  the two requests for a log, and nothing else.
+- **It may send** `evt.roles.question` of type `message`, `evt.roles.proposed`, `evt.roles.run`,
+  `req.owner.find`, `req.forge.find` and the two requests for a log, and nothing else.
+- **A proposal** (`evt.roles.proposed`, #3971) is the deputy's alone. The bridge writes the id of
+  the turn's note into it as `note`, and refuses one in which the role wrote a `note`, or that
+  names another thread than that note's. It is staged and sent again as a message is.
 - **It may read,** beside what every role reads, `doc.usage.account.*`, `doc.usage.seat.*`,
   `doc.lander.queue.*`, `doc.deploy.host.*`, `doc.notifier.wakes` and
   `doc.coordinator.accounts`. Every other document of these units is private: among them
@@ -597,7 +603,10 @@ read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
 thread and the notes before beside a saved session too: roles decides whether
 its round starts anew. An author (`impl`) is given the thread beside a saved
-session, for the comments made since, and not the notes (#3795). A turn's
+session, for the comments made since, and not the notes (#3795). A turn with a
+saved session is given the versions of the context layers that its binding
+keeps (`layers`); one with a new session has none, and roles reads `main`. So has a reviewer's
+first round, a retry too, which roles starts anew beside a saved session. A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
