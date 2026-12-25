@@ -192,8 +192,11 @@ impl Preparer {
         // Before `main` is read: the change that mended one that is gone here is there then.
         *step = "blockers";
         let blockers = if blockers_aside {
+            // Verify persistent issue history is readable even under a `blockers` waiver.
+            let _ = waits::issues_of(hub, repo).await?;
             None
         } else {
+            let mut history = waits::issues_of(hub, repo).await?;
             let found = self.blockers(repo, figures, &mut notes).await?;
             if let Some(open) = &found
                 && (!open.blocker_label.is_empty()
@@ -201,7 +204,6 @@ impl Preparer {
                     || !open.p1_title.is_empty()
                     || !open.other.is_empty())
             {
-                let mut history = waits::issues_of(hub, repo).await?;
                 remember_blockers(&mut history.history, open);
                 history.save(hub).await?;
             }
@@ -1119,56 +1121,120 @@ impl Preparer {
         let mut told = false;
         // Any blocker that appears or is reopened before the tag is recorded at once, even under
         // a `blockers` waiver, so if it is closed by hand after a newer landing, the run moves
-        // the cut to present `main` (hgl-ai#4524, point A).
+        // the cut to present `main` (hgl-ai#4524, point A). Where a potential blocker event
+        // cannot be ruled out (for example a bare `issue-opened` for a previously unseen issue
+        // already closed on the forge, or a live lookup timeout), keep it in
+        // `unverified_blockers` so a subsequent `issue-closed` still holds safely.
         if let Some(num) = number
             && let Some(cut) = &run.commit
-            && !w
-                .waits
-                .causes
-                .iter()
-                .any(|c| c.step == "blockers" && c.issue == Some(num))
         {
-            let mut is_blocker = match kind {
-                "issue-labelled" => {
-                    labelled(BLOCKER) || (labelled(BUG) && history.history.p1.contains(&num))
-                }
-                "issue-edited" => title.is_some_and(is_p1) && history.history.bugs.contains(&num),
-                "issue-opened" => {
-                    history.history.blockers.contains(&num)
-                        || (history.history.bugs.contains(&num)
-                            && history.history.p1.contains(&num))
-                }
-                _ => false,
-            };
-            let maybe_blocker = kind == "issue-opened"
-                || (kind == "issue-edited" && title.is_some_and(is_p1))
-                || (kind == "issue-labelled" && labelled(BUG));
-            if !is_blocker && maybe_blocker {
-                let figures = self.figures();
-                if figures.serves(repo) {
-                    let mut ignored = Vec::new();
-                    if let Some(open) = self.blockers(repo, &figures, &mut ignored).await? {
-                        remember_blockers(&mut history.history, &open);
-                        history.save(self.hub.as_ref()).await?;
-                        is_blocker = open.holding.contains_key(&num);
-                    }
-                }
+            if kind == "issue-labelled" && !labelled(BLOCKER) && !labelled(BUG) {
+                w.waits.unverified_blockers.remove(&num);
             }
-            if is_blocker {
+            if kind == "issue-closed"
+                && w.waits.unverified_blockers.remove(&num)
+                && !w
+                    .waits
+                    .causes
+                    .iter()
+                    .any(|c| c.step == "blockers" && c.issue == Some(num))
+            {
                 w.waits.take_up(cut, &utc_stamp(self.now()));
                 w.waits.causes.push(Cause {
                     key: format!("issue:{num}"),
                     step: "blockers".into(),
-                    what: format!("issue {repo}#{num} blocks the release"),
+                    what: format!("issue {repo}#{num} may have blocked the release"),
                     stands: None,
                     issue: Some(num),
                     asked: None,
-                    ended: None,
+                    ended: Some(self.ended(How::Closed)),
                     open_at: None,
                     reopened: true,
                     never: false,
                 });
                 told = true;
+            }
+            let tracked =
+                run.issue == Some(num) || w.waits.causes.iter().any(|c| c.issue == Some(num));
+            let has_blocker_cause = w
+                .waits
+                .causes
+                .iter()
+                .any(|c| c.step == "blockers" && c.issue == Some(num));
+            if !has_blocker_cause {
+                let mut is_blocker = match kind {
+                    "issue-labelled" => {
+                        labelled(BLOCKER) || (labelled(BUG) && history.history.p1.contains(&num))
+                    }
+                    "issue-edited" => {
+                        title.is_some_and(is_p1) && history.history.bugs.contains(&num)
+                    }
+                    "issue-opened" => {
+                        history.history.blockers.contains(&num)
+                            || (history.history.bugs.contains(&num)
+                                && history.history.p1.contains(&num))
+                    }
+                    _ => false,
+                };
+                let maybe_blocker = kind == "issue-opened"
+                    || (kind == "issue-edited" && title.is_some_and(is_p1))
+                    || (kind == "issue-labelled" && labelled(BUG));
+                if !is_blocker && maybe_blocker && !tracked {
+                    let figures = self.figures();
+                    let looked = if figures.serves(repo) {
+                        let mut ignored = Vec::new();
+                        match self.blockers(repo, &figures, &mut ignored).await {
+                            Ok(open) => open,
+                            Err(e) if e.is::<HubError>() => return Err(e),
+                            Err(e) => {
+                                tracing::warn!(
+                                    %repo,
+                                    issue = num,
+                                    why = %line(&format!("{e:#}")),
+                                    "blocker lookup failed; preserving unresolved issue"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    match looked {
+                        Some(open) => {
+                            remember_blockers(&mut history.history, &open);
+                            history.save(self.hub.as_ref()).await?;
+                            if open.holding.contains_key(&num) {
+                                is_blocker = true;
+                            } else if open.other.contains(&num) {
+                                w.waits.unverified_blockers.remove(&num);
+                            } else {
+                                w.waits.take_up(cut, &utc_stamp(self.now()));
+                                w.waits.unverified_blockers.insert(num);
+                            }
+                        }
+                        None => {
+                            w.waits.take_up(cut, &utc_stamp(self.now()));
+                            w.waits.unverified_blockers.insert(num);
+                        }
+                    }
+                }
+                if is_blocker {
+                    w.waits.unverified_blockers.remove(&num);
+                    w.waits.take_up(cut, &utc_stamp(self.now()));
+                    w.waits.causes.push(Cause {
+                        key: format!("issue:{num}"),
+                        step: "blockers".into(),
+                        what: format!("issue {repo}#{num} blocks the release"),
+                        stands: None,
+                        issue: Some(num),
+                        asked: None,
+                        ended: None,
+                        open_at: None,
+                        reopened: true,
+                        never: false,
+                    });
+                    told = true;
+                }
             }
         }
         let its = |c: &&mut Cause| c.issue.is_some() && c.issue == number;

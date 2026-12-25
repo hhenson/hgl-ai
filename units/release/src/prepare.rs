@@ -1002,6 +1002,16 @@ impl Preparer {
         figures: &Figures,
     ) -> Result<Option<Time>> {
         let (now, repo) = (self.now(), held.run.repo.clone());
+        // Never overwrite an explicit `set_aside` waiver with a transient retry/stop; track
+        // retries on `recheck` instead.
+        let name = match held
+            .run
+            .step(name)
+            .is_some_and(|s| s.state == StepState::SetAside)
+        {
+            true => RECHECK,
+            false => name,
+        };
         let step = held.run.step(name).filter(|s| s.state == StepState::Open);
         let tries = step.and_then(|s| s.tries).unwrap_or(0) + 1;
         // Without a try that failed it is the limit of a workflow.

@@ -67,7 +67,8 @@ pub async fn issues_of(hub: &dyn Hub, repo: &str) -> Result<HeldIssues> {
             key,
         });
     };
-    let history = serde_json::from_value::<IssueHistory>(doc.value).unwrap_or_default();
+    let history: IssueHistory = serde_json::from_value(doc.value)
+        .map_err(|_| wrong(format!("{key}, the issue history, cannot be read")))?;
     Ok(HeldIssues {
         saved: Some((history.clone(), doc.revision)),
         history,
@@ -101,6 +102,11 @@ pub struct Waits {
     /// same id and withdraws it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<AskedQuestion>,
+    /// Issues that saw a potential blocker event (`issue-opened`, `issue-edited` with P1 title,
+    /// or `issue-labelled` with `bug`) whose status could not be ruled out as a non-blocker; if
+    /// one is closed before the tag, it is promoted to a closed blocker cause (#4524 point A).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unverified_blockers: BTreeSet<u64>,
 }
 
 /// The question that this run asked, written before its event goes out and after it.
@@ -240,6 +246,7 @@ impl Waits {
         if self.cut != cut {
             (self.cut, self.since) = (cut.into(), now.into());
             self.notes.retain(|note| note.stop.is_some());
+            self.unverified_blockers.clear();
         }
     }
 }

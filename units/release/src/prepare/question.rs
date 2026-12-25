@@ -154,11 +154,7 @@ fn apply_rechecked(
     at: &str,
 ) -> bool {
     let mut changed = restore_reviews(held, at);
-    let proof_aside = held
-        .run
-        .step("proof")
-        .is_some_and(|s| s.state == StepState::SetAside);
-    if !proof_aside && held.run.proofs != proofs {
+    if held.run.proofs != proofs {
         held.value["proofs"] = json!(proofs);
         changed = true;
     }
@@ -470,7 +466,7 @@ impl Preparer {
         step: &mut &'static str,
     ) -> Result<Decided> {
         *step = RECHECK;
-        let figures = self.figures();
+        let mut figures = self.figures();
         if !self.figures.taken() {
             return Ok(Decided::Done);
         }
@@ -495,8 +491,25 @@ impl Preparer {
             return Ok(Decided::Reopened);
         }
 
-        let checked = self.recheck(r, &held.run, &figures, step).await?;
-        *step = RECHECK;
+        // Re-read settings after remote recheck reads: if `gate` or `status_by` changed while
+        // recheck was in flight, re-run recheck against the current requirements before saving.
+        let checked = loop {
+            let checked = self.recheck(r, &held.run, &figures, step).await?;
+            *step = RECHECK;
+            let Recheck::Ready { .. } = &checked else {
+                break checked;
+            };
+            let current = self.figures();
+            if !self.figures.taken() {
+                return Ok(Decided::Done);
+            }
+            if current.gate(r) != figures.gate(r) || current.status_by != figures.status_by {
+                figures = current;
+                continue;
+            }
+            figures = current;
+            break checked;
+        };
         match checked {
             Recheck::Tagged => Ok(Decided::Done),
             Recheck::Wrong(reason) => {
@@ -542,12 +555,6 @@ impl Preparer {
                 known_bugs,
                 missing,
             } => {
-                // Re-read the setting after the remote recheck reads so any change made while
-                // recheck was in flight takes effect before the decision is saved.
-                let figures = self.figures();
-                if !self.figures.taken() {
-                    return Ok(Decided::Done);
-                }
                 let approval = figures.approval(&r.repo);
                 let overridden = is_overridden(&held.run);
                 let needs_yes = overridden || approval == Approval::Owner;
@@ -758,11 +765,11 @@ impl Preparer {
             }
             *step = RECHECK;
         } else {
-            *step = "reviews";
+            // Keep `*step = RECHECK` when `reviews` is waived so a transient landing-row read
+            // failure never overwrites `reviews = set_aside` with `open`.
             let revoked = self.rules.now().map_or(Revoked::Unknown, Revoked::Rows);
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
-                    *step = RECHECK;
                     return Ok(Recheck::Wrong(
                         "a landing is not on the forge's main".into(),
                     ));
@@ -787,7 +794,6 @@ impl Preparer {
                 };
                 unreviewed_missing.push(item);
             }
-            *step = RECHECK;
         }
 
         let mut proof_waiver_missing = Vec::new();
@@ -875,7 +881,7 @@ impl Preparer {
             }
             checked
         } else {
-            match figures.gate(r) {
+            let mut rows = match figures.gate(r) {
                 Some(gate) => {
                     let wanted = proof::wanted(r, gate);
                     let mut required = Vec::with_capacity(wanted.len());
@@ -896,7 +902,43 @@ impl Preparer {
                         .push(format!("`gate.{repo}` of [release.prepare] is not set."));
                     run.proofs.clone()
                 }
+            };
+            // Rejudge previously passing rows even under a `proof` waiver so a replaced build/run
+            // or a commit status turning to failure updates the card and invalidates any old yes.
+            let needs_status = rows
+                .iter()
+                .any(|p| p.status.is_some() && p.state == ProofState::Passed);
+            let statuses = if !needs_status {
+                None
+            } else if figures.status_by.is_empty() {
+                proof_waiver_missing.push("`status_by` of [release.prepare] is not set.".into());
+                None
+            } else {
+                match ask::statuses(hub, repo, cut, figures.ask_wait).await {
+                    Ok(found) => Some(found),
+                    Err(e) => {
+                        let Refused(why) = e.downcast()?;
+                        proof_waiver_missing.push(format!(
+                            "The commit statuses of the cut are not known: {}",
+                            line(&why)
+                        ));
+                        None
+                    }
+                }
+            };
+            for row in &mut rows {
+                if row.state != ProofState::Passed {
+                    continue;
+                }
+                if row.status.is_none() {
+                    let _ = proof::judge(hub, &self.records, repo, cut, row).await?;
+                } else if let Some(statuses) = &statuses {
+                    let _ = proof::by_status(row, statuses, &figures.status_by, false);
+                } else {
+                    row.state = ProofState::NotRun;
+                }
             }
+            rows
         };
 
         for gh_step in on_github(r) {
@@ -983,6 +1025,7 @@ impl Preparer {
                     reason: "a blocker appeared after the proofs".into(),
                 });
             }
+            let mut history = waits::issues_of(hub, repo).await?;
             let mut notes = Vec::new();
             let blockers = self.blockers(repo, figures, &mut notes).await?;
             let Some(open) = blockers else {
@@ -996,7 +1039,6 @@ impl Preparer {
                 || !open.p1_title.is_empty()
                 || !open.other.is_empty()
             {
-                let mut history = waits::issues_of(hub, repo).await?;
                 remember_blockers(&mut history.history, &open);
                 history.save(hub).await?;
             }
