@@ -347,7 +347,11 @@ pub async fn rules(control: &mut Control<'_>) -> Result<Value> {
     let bridge = bridge.context("this turn has no bridge")?;
     let asked = json!({"doc":"doc.rules"});
     let read = relay::own(&bridge, "read", &asked);
-    let line = control.step(read).await.map_err(anyhow::Error::msg)?;
+    document(control.step(read).await.map_err(anyhow::Error::msg)?)
+}
+
+/// The rules in the bridge's answer to a read.
+pub fn document(line: Option<Vec<u8>>) -> Result<Value> {
     let line = line.context("the bridge gave no rules")?;
     let reply: Value = serde_json::from_slice(&line).context("bad rules")?;
     if let Some(why) = reply["error"].as_str() {
