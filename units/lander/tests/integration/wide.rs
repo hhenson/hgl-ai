@@ -211,7 +211,7 @@ async fn a_wide_gate_that_has_begun_finishes_after_wide_hours_end() -> Result<()
             .iter()
             .any(|m| row(m, 5).1.contains("wait until")),
         "{:?}",
-        told(&run.hub, 34)[before..]
+        &told(&run.hub, 34)[before..]
     );
     finish_unit(&run, 34, "kit").await?;
     run.until(|hub| landings(hub) == [34]).await?;
