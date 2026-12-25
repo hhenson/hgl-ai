@@ -820,13 +820,30 @@ test("each way of working has whom it is for, its thread and its earlier version
   const most = Object.fromEntries(Array.from({ length: model.MOST_WAYS }, (_, i) => [`w${i}`, first]));
   assert.equal(model.ways({ "doc.rules.rules": { ways: most } }).full, true);
   assert.deepEqual(model.ways({}), { lines: [], gone: [], full: false });
-  // Masked way ids are marked explicitly on both live and taken-out cards.
-  const masked = model.ways(
-    { "doc.rules.rules": { ways: { "[redacted]": second, short: first } } },
-    { "[redacted]": past.short, "[redacted]#2": past.old, old: past.old },
-  );
-  assert.deepEqual(masked.lines.map((l) => [l.id, l.masked]), [["[redacted]", true], ["short", false]]);
-  assert.deepEqual(masked.gone.map((g) => [g.id, g.masked]), [["[redacted]#2", true], ["old", false]]);
+  // Masked way ids stay aligned between live and archive regardless of which id is removed.
+  const [idA, idB] = ["[redacted]#111111111111", "[redacted]#222222222222"];
+  const [firstA, firstB] = [line("A."), line("Other.")];
+  for (const keepFirst of [true, false]) {
+    const [keptId, keptInit, goneId, goneInit] = keepFirst
+      ? [idA, firstA, idB, firstB]
+      : [idB, firstB, idA, firstA];
+    const joined = model.ways(
+      { "doc.rules.rules": { ways: { [keptId]: second, short: first } } },
+      {
+        [keptId]: [{ at: "20261221T100000Z", line: keptInit }, { at: "20261222T100000Z", line: second }],
+        [goneId]: [{ at: "20261221T100000Z", line: goneInit }, { at: "20261222T100000Z", line: null }],
+        old: past.old,
+      },
+    );
+    assert.deepEqual(
+      joined.lines.map((l) => [l.id, l.masked, l.earlier.map((v) => v.text)]),
+      [[keptId, true, [keptInit.text]], ["short", false, []]],
+    );
+    assert.deepEqual(
+      joined.gone.map((g) => [g.id, g.masked, g.earlier.map((v) => v.text)]),
+      [[goneId, true, [goneInit.text]], ["old", false, ["No tables."]]],
+    );
+  }
 });
 
 test("a line is one line, for somebody, and keeps the thread where it began", () => {

@@ -227,27 +227,35 @@ async fn the_page_has_schedules_screen_rules_and_limits_masked() {
         assert_eq!(shown["start_labels"], json!({ "demo": ["unit:console"] }));
         assert_eq!(shown["triage"]["new_issues"], json!(5));
         assert_eq!(shown["stall_limits"]["min_free_gb"], json!(200));
+        let sched_a = feed::mask_key(&sched_secret);
+        let sched_b = feed::mask_key(&sched_secret_2);
+        let rule_key = feed::mask_key(&rule_secret);
+        let repo_key = feed::mask_key(&repo_secret);
+        assert_ne!(sched_a, sched_b);
+        for key in [&sched_a, &sched_b, &rule_key, &repo_key] {
+            assert!(key.starts_with("[redacted]#"), "{key}");
+        }
         let scheds = &shown["schedules"];
         assert_eq!(scheds["watch"], fleet["schedules"]["watch"]);
         assert_eq!(scheds["nightly"], fleet["schedules"]["nightly"]);
-        assert_eq!(scheds["[redacted]"]["name"], json!("[redacted]"));
-        assert_eq!(scheds["[redacted]#2"]["name"], json!("[redacted]"));
+        assert_eq!(scheds[&sched_a]["name"], json!("[redacted]"));
+        assert_eq!(scheds[&sched_b]["name"], json!("[redacted]"));
         assert_eq!(scheds.as_object().unwrap().len(), 4);
         let rules_map = &shown["screen_rules"];
         assert_eq!(
             rules_map["r1"]["does"],
             json!("Uses [redacted] and [redacted] now")
         );
-        assert_eq!(rules_map["[redacted]"]["id"], json!("[redacted]"));
+        assert_eq!(rules_map[&rule_key]["id"], json!("[redacted]"));
         assert_eq!(rules_map.as_object().unwrap().len(), 2);
         assert_eq!(
             shown["freezes"]["demo"]["reason"],
             json!("check [redacted] in [redacted]")
         );
-        assert_eq!(
-            shown["fleet"]["open_prs"],
-            json!({ "demo": 4, "[redacted]": 2 })
-        );
+        let prs = &shown["fleet"]["open_prs"];
+        assert_eq!(prs["demo"], json!(4));
+        assert_eq!(prs[&repo_key], json!(2));
+        assert_eq!(prs.as_object().unwrap().len(), 2);
         assert!(shown["fleet"].get("owner_only").is_none());
     })
     .await;

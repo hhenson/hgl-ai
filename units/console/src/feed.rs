@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use futures::StreamExt;
@@ -12,7 +12,10 @@ use hgl_ai_kit::{
     clock::{parse_stamp, utc_stamp},
     redact::{redact, single_line},
 };
+use hmac::{Hmac, Mac};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use tokio::sync::watch;
 
 use crate::{
@@ -266,6 +269,30 @@ pub(crate) fn leave_out(v: &mut Value, names: &[&str]) {
     }
 }
 
+/// Process-local key for stable masked map keys: the same original key maps to the same
+/// `[redacted]#<tag>` across `/api/live` and `/api/ways` without exposing an offline hash oracle.
+static KEY_SALT: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    let rng = SystemRandom::new();
+    rng.fill(&mut key).expect("system randomness");
+    key
+});
+
+/// Stable masked form of an object key. Keys untouched by `redact` stay as they are; a key that
+/// `redact` changes gets a keyed digest suffix so distinct redacted keys keep stable identities
+/// across responses regardless of which other keys are present.
+pub fn mask_key(key: &str) -> String {
+    let masked = redact(key);
+    if masked == key {
+        return masked;
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(KEY_SALT.as_slice())
+        .expect("HMAC takes any key length");
+    mac.update(key.as_bytes());
+    let tag = hex::encode(&mac.finalize().into_bytes()[..6]);
+    format!("{masked}#{tag}")
+}
+
 pub(crate) fn mask(v: &mut Value) {
     match v {
         Value::Object(m) => {
@@ -274,7 +301,7 @@ pub(crate) fn mask(v: &mut Value) {
                 let mut masked_keys = Vec::new();
                 for (k, mut v) in old {
                     mask(&mut v);
-                    let masked = redact(&k);
+                    let masked = mask_key(&k);
                     if masked == k {
                         m.insert(k, v);
                     } else {
