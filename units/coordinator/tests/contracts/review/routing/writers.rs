@@ -406,6 +406,7 @@ fn replayed_writer(case: &str) -> Vec<Message> {
         "start-sender" | "end-takeover" | "done-takeover" => {
             copy.env.sender = "bridge.host-b".into()
         }
+        "end-v3" | "done-v3" => copy.env.v = 3,
         "end-duration" => copy.body["duration_ms"] = json!(1234),
         "end-envelope" => copy.env.about.as_mut().unwrap().step = Some("changed".into()),
         "end-account" => copy.body["account"] = json!("claude-b"),
@@ -434,6 +435,8 @@ async fn replay_compares_the_full_writer_event_and_one_completion_per_owing_end(
         ("done-extra", false),
         ("done-exact", true),
         ("done-takeover", true),
+        ("end-v3", true),
+        ("done-v3", true),
     ] {
         for reverse in [false, true] {
             let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
@@ -461,6 +464,8 @@ async fn an_indexed_decided_end_can_change_publisher_but_not_content() {
     for (case, valid) in [
         ("end-takeover", true),
         ("done-takeover", true),
+        ("end-v3", true),
+        ("done-v3", true),
         ("end-duration", false),
         ("end-envelope", false),
     ] {
