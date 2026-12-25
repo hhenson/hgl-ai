@@ -913,8 +913,7 @@ async fn comparison_limits_reload_from_host_file_and_refusal_names_count_and_lim
     );
 
     // Invalid values keep the last good limits in force and warn in health.
-    let expected =
-        "max_boundary 2, max_pages 1000, max_page_bytes 8388608, max_bytes 67108864, as last read: ";
+    let expected = "max_boundary 2, max_pages 1000, max_page_bytes 8388608, max_bytes 67108864, as last read: ";
     for bad in [
         "max_boundary = 0",
         "max_pages = 0",
