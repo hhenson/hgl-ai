@@ -573,7 +573,8 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   `tree` that the build states.
 - **No input of a unit** are `design/`, `docs/` and `units/<other>/`, but not
   `units/checks/` and not a unit that this one reads: `install` reads `rules`, `release`, `deploy`
-  and `seat-agy` (`reads` in `src/past.rs`; a new read of another unit needs its row there).
+  and `seat-agy`, and `tester` reads `builder` (`reads` in `src/past.rs`; a new read of another
+  unit needs its row there).
   Any other path, such as `kit/`, `contracts/`, the root's files, `.cargo/` or `ci/`,
   can be one, so the gate no longer counts.
   So can `units/builder/plans/<repo>/<unit>/`, the plan that the builder holds a first unit to.
