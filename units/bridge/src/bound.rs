@@ -1265,7 +1265,10 @@ impl Bound {
         }
         let journal = dispatch::journal(bus, &seat::document(&self.name), &self.seen).await?;
         let owing = bindings::owing(&self.seen, host).last();
-        let barred = state.barred(&cfg, &seat::task(&self.seat), now).is_some();
+        let (barred, account) = match state.admit(&cfg, &seat::task(&self.seat), now) {
+            Ok(account) => (false, account),
+            Err(_) => (true, state.logins.account(&cfg)),
+        };
         let mut i = 0;
         // An `assign` is not known to end the waits yet: the later ones wait behind it.
         let mut unproven = false;
@@ -1314,6 +1317,7 @@ impl Bound {
                 self.known.because(&id, why);
                 return Ok(());
             };
+            job.with_account(account.as_deref());
             job.delivered = held || (barred && !last && !ready);
             job.ready = ready;
             // Decided with the waits' records held: a topic's ask written
