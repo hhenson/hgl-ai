@@ -175,7 +175,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note|ask|roles|issue|record) exec roles "$@" ;;
+note|ask|act|roles|issue|record) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {

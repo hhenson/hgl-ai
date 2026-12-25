@@ -817,33 +817,25 @@ fn parse_paused_host(v: &Value) -> HostDoc {
     if let Some(state) = v["power"]["state"].as_str().filter(|s| *s != "awake") {
         reasons.push(redact::single_line(state, 64));
     }
-    let draining = v["bridge"]["draining_since"].as_str();
-    match (v["drain"].as_object(), draining) {
-        (Some(drain), _) => {
-            let drain_boot = drain.get("boot").and_then(Value::as_str);
-            let same_boot = match (v["boot"].as_str(), drain_boot) {
-                (Some(boot), Some(drain_boot)) => boot == drain_boot,
-                _ => true,
-            };
-            let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
-            if same_boot && stopped {
-                if let Some(since) = draining {
-                    let since = redact::single_line(since, 32);
-                    reasons.push(format!("draining since {since}"));
-                }
-                let hold = drain
-                    .get("hold")
-                    .and_then(Value::as_u64)
-                    .map(|id| format!(" (hold #{id})"))
-                    .unwrap_or_default();
-                reasons.push(format!("drained{hold}"));
+    if let Some(drain) = v["drain"].as_object() {
+        let drain_boot = drain.get("boot").and_then(Value::as_str);
+        let same_boot = match (v["boot"].as_str(), drain_boot) {
+            (Some(boot), Some(drain_boot)) => boot == drain_boot,
+            _ => true,
+        };
+        let stopped = drain.get("outcome").and_then(Value::as_str) == Some("stopped");
+        if same_boot && stopped {
+            if let Some(since) = v["bridge"]["draining_since"].as_str() {
+                let since = redact::single_line(since, 32);
+                reasons.push(format!("draining since {since}"));
             }
+            let hold = drain
+                .get("hold")
+                .and_then(Value::as_u64)
+                .map(|id| format!(" (hold #{id})"))
+                .unwrap_or_default();
+            reasons.push(format!("drained{hold}"));
         }
-        (None, Some(since)) => {
-            let since = redact::single_line(since, 32);
-            reasons.push(format!("draining since {since}"));
-        }
-        (None, None) => {}
     }
     if let Some(seats) = v["seats"].as_array() {
         for s in seats {

@@ -489,11 +489,24 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
         "drain": { "hold": 5, "boot": "20261218T040000Z", "outcome": "not-stopped" },
         "folded": { "place": 204, "id": "evt-6b" }
     });
+    let rebooted = json!({
+        "host": "rebooted",
+        "boot": "20261218T090000Z",
+        "power": { "state": "awake" },
+        "bridge": {
+            "id": "b4",
+            "pid": 999,
+            "upgrading": false,
+            "draining_since": "20261218T050000Z"
+        },
+        "folded": { "place": 205, "id": "evt-6c" }
+    });
     fleet.state("doc.state.host.host-a", awake).await;
     fleet.state("doc.state.host.host-b", sleeping).await;
     fleet.state("doc.state.host.build-1", draining).await;
     fleet.state("doc.state.host.old-boot", stale_drain).await;
     fleet.state("doc.state.host.resumed", cancelled).await;
+    fleet.state("doc.state.host.rebooted", rebooted).await;
     fleet.state("doc.state.host.gone", gone).await;
 
     let long_repo = "r".repeat(100);
@@ -628,6 +641,7 @@ async fn report_list_appends_tasks_paused_hosts_holds_and_yesterdays_landings() 
     assert!(!text.contains("host host-a"), "{text}");
     assert!(!text.contains("old-boot"), "{text}");
     assert!(!text.contains("resumed"), "{text}");
+    assert!(!text.contains("rebooted"), "{text}");
     assert!(!text.contains("gone"), "{text}");
     let hold6 = "hold #6 (every seat on build-1 (restart, including controller and deputy)): \
                  kernel update (by deploy)\n";
