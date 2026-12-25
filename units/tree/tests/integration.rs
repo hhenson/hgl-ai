@@ -2372,6 +2372,9 @@ fn health_rejects_malformed_request_before_decoding_and_reports_ok_on_binary() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("usage: tree health [--json]"), "{args:?}: {err}");
+        assert!(
+            err.contains("usage: tree health [--json]"),
+            "{args:?}: {err}"
+        );
     }
 }
