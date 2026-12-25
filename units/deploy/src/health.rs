@@ -80,7 +80,10 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 }
 
 fn checks_for(options: &Options, explicit: &ExplicitPaths) -> Vec<Check> {
-    let mut out = vec![check_settings(options), check_credential(&options.credential)];
+    let mut out = vec![
+        check_settings(options),
+        check_credential(&options.credential),
+    ];
     if let Some(signer) = options.signer.as_deref() {
         out.push(check_signer(signer, &options.keys));
     }
@@ -473,7 +476,10 @@ mod tests {
         assert_eq!((jc1, jerr1.as_str()), (EXIT_OK, ""));
         assert_eq!((jc2, jout2, jerr2), (jc1, jout1.clone(), jerr1));
         let report = assert_health_v1(&jout1);
-        assert_eq!(check_names(&report), vec!["settings", "credential", "paths"]);
+        assert_eq!(
+            check_names(&report),
+            vec!["settings", "credential", "paths"]
+        );
         let checks = report["checks"].as_array().unwrap();
         assert!(checks.iter().all(|c| c["level"] == "ok"), "{report}");
 
@@ -533,7 +539,10 @@ mod tests {
         let want = vec!["settings", "credential", "signer", "paths"];
         assert_eq!(check_names(&full_report), want);
         let full_checks = full_report["checks"].as_array().unwrap();
-        assert!(full_checks.iter().all(|c| c["level"] == "ok"), "{full_report}");
+        assert!(
+            full_checks.iter().all(|c| c["level"] == "ok"),
+            "{full_report}"
+        );
         // Read-only check: lazily created `taken` and `lock` must not be created.
         assert!(!taken.exists());
         assert!(!lock.exists());
@@ -543,7 +552,10 @@ mod tests {
     fn bad_or_missing_deploy_settings() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
-        for prefix in [&["health", "--json"][..], &["deploy", "health", "--json"][..]] {
+        for prefix in [
+            &["health", "--json"][..],
+            &["deploy", "health", "--json"][..],
+        ] {
             let (code, out, err) = invoke_host(prefix, &missing);
             assert_eq!(code, EXIT_FAIL, "{prefix:?}");
             assert!(err.contains("a check failed"), "{err}");
@@ -595,7 +607,10 @@ mod tests {
             }
         });
         let host = write_host(dir.path(), &cfg);
-        for prefix in [&["health", "--json"][..], &["deploy", "health", "--json"][..]] {
+        for prefix in [
+            &["health", "--json"][..],
+            &["deploy", "health", "--json"][..],
+        ] {
             let (code, out, _) = invoke_host(prefix, &host);
             assert_eq!(code, EXIT_FAIL, "{prefix:?}");
             let report = assert_health_v1(&out);
@@ -620,7 +635,12 @@ mod tests {
         let report = assert_health_v1(&out);
         let cred_check = check_by_name(&report, "credential");
         assert_eq!(cred_check["level"], "fail");
-        assert!(cred_check["detail"].as_str().unwrap().contains("not a regular file"));
+        assert!(
+            cred_check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+        );
     }
 
     #[test]
