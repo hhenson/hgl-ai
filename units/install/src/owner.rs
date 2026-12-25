@@ -30,6 +30,7 @@ mod console;
 mod pairs;
 mod release;
 mod sudo;
+mod window;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.
@@ -1519,6 +1520,10 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, this) = self.begin(&mut made)?;
+        let withheld = match undo {
+            true => Vec::new(),
+            false => self.withheld(&plan.receiver.repositories)?,
+        };
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
         let home = self.home(account)?;
@@ -1839,7 +1844,15 @@ impl Owner<'_> {
             request.program = installed.clone();
             report!("forge:");
             self.install(git(), &["receiver"], ask(&request)?, limit)?;
-            access(&forge.access, Step::Allow)?;
+            let mut given = forge.access.clone();
+            given.lander.repositories.retain(|r| !withheld.contains(r));
+            access(&given, Step::Allow)?;
+            for repo in &withheld {
+                report!(
+                    "  v3 has not the landing window of {repo}, so its lander gets no right to \
+                     push there. install window FILE --to v3 gives it"
+                );
+            }
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
@@ -2251,6 +2264,33 @@ mod tests {
             self.ran.borrow_mut().push((words.unwrap_or(line), input));
             Ok(out)
         }
+    }
+
+    /// hgl-ai#2674: another run of this command is no way round the landing window.
+    #[test]
+    fn a_second_run_gives_v3_no_right_in_the_window_of_v2() {
+        let host = Host::new();
+        let allowed = || {
+            host.run().unwrap();
+            let ran = host.ran.borrow();
+            let mut asked = ran.iter().filter(|(words, _)| words == "access");
+            asked
+                .find_map(|(_, input)| {
+                    let r: access::Request = serde_json::from_str(input).unwrap();
+                    (r.step == Step::Allow).then_some(r.lander.repositories)
+                })
+                .unwrap()
+        };
+        let repos = allowed();
+        assert_eq!(repos.len(), 1);
+        let mut record = crate::window::Record::new(&repos[0]);
+        record.intent = Some(crate::window::Holder::V2);
+        let file = host.file(&format!("base{STATE}/{}", window::record_name(&repos[0])));
+        fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(allowed().is_empty());
+        fs::remove_file(&file).unwrap();
+        assert_eq!(allowed(), repos);
     }
 
     /// hgl-ai#4411: a child that another thread starts holds a copy of each descriptor of

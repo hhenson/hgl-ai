@@ -18,6 +18,7 @@ use std::{
 };
 
 pub mod release;
+pub mod window;
 
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
@@ -457,7 +458,7 @@ fn names(rule: &Value) -> Vec<String> {
     listed(rule, "push_whitelist_usernames")
 }
 
-fn listed(rule: &Value, key: &str) -> Vec<String> {
+pub(crate) fn listed(rule: &Value, key: &str) -> Vec<String> {
     let all = rule[key].as_array();
     let all = all.into_iter().flatten().filter_map(Value::as_str);
     all.map(str::to_owned).collect()
@@ -511,7 +512,7 @@ pub fn site(api: &str) -> Result<&str> {
     api.strip_suffix("/api/v1").context("unknown api_base")
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 

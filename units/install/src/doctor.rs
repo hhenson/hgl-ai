@@ -350,6 +350,16 @@ fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The hub of this host, as its operator.
+pub(crate) async fn operator(host: &Host, s: &Settings) -> Result<NatsHub> {
+    let layout = hub::contracts()?;
+    let (keys, _, _) = host.audit(s)?;
+    let mut users = keys.users.iter();
+    let key = users.find(|k| k.identity == layout.operator);
+    let key = key.context("missing operator")?;
+    Ok(NatsHub::connect_with(&s.endpoint, key, Arc::new(UtcClock)).await?)
+}
+
 async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Check>> {
     let layout = hub::contracts()?;
     let (keys, hosts, expected) = host.audit(s)?;

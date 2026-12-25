@@ -1249,6 +1249,91 @@ the names of the readers: correct the cause and run the same command again. Unti
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
 
+## The shared landing window
+
+`install window FILE [--to v2|v3|none]`, run as root, is for a `main` that v2 and v3 share
+(#2674, #2413). One stack at a time may land there. Without `--to` it only says who can land
+and what is not in order. It makes and deletes one temporary administrator on the forge, as
+`install landing` does.
+
+With `--to` it changes one thing: the protection of `main`. It stops and starts nothing, and
+moves no mark. What an operator has to do first is a `DO:` line, and what it could not find
+out a `NOT KNOWN:` line. Do these, then run the same command again.
+
+**No write is made unless both stacks are stopped for the repository.** First the right goes
+from the stack that has it, then the other one gets it. So a run can end anywhere: at each
+moment at most one can land, and mostly none.
+
+| Stopped | Means |
+| --- | --- |
+| v2 | Each copy in `settings` lists the repository and has `lander_serves`, `train` and `coordinator_lands` off. Each of `runners` is down, or started after those files last changed, so it can go on for other repositories. Each of `stopped` is down and disabled. No file of `scripts` is executable or runs. v2's own `doctor --landing-released` says that no lease is held and nothing is left to recover. |
+| v3 | `followed = true` for the repository in the landing rules in force, no open ask, and before that its lander was seen with nothing left to settle, at the mark that is still there. |
+
+From v3 to v2:
+
+1. Stop new asks for v3, and let the open ones end or drop them.
+2. Switch the repository off in v2, but leave it listed. Stop its repair of the protection.
+3. Run `install window FILE --to v2`. It notes that v3's lander has nothing left.
+4. Set `followed = true` by `install landing FILE --policy`.
+5. Run the command of step 3 again. It gives v2 the window.
+6. Switch v2 on by its own checks.
+
+Back to v3: switch v2 off as in step 2, run `--to v3`, then take `followed` out by `--policy`.
+
+- **An uncertain push of v3.** If an ask is under way, its mark is noted. Only another mark
+  ends that: v3's lander moves it before it reads `main`, and the forge then refuses the late
+  push. An empty queue at the same mark is not enough.
+- **`main` or the mark moved** after both were stopped: the run stops once and names both
+  commits. See whose push it was, then run it again. It goes on from the new `main`.
+- **The rule.** It sends only v2's landing fields, and the statuses that FILE names. Approvals,
+  signing, file patterns and other statuses have to be the same afterwards. A name, team or
+  deploy key that FILE does not know is named and stops the run. A user of `keep` gets no
+  right that it has not.
+- **A stale answer.** Right before the write it reads the rule, `main` and the mark again, and
+  writes nothing if one has changed. After it, also without an answer, only what the forge has
+  then counts.
+- **The record**, `/etc/hgl-v3/window-OWNER~NAME.json`, keeps the last write asked for, the
+  marks, `main` and the last 50 windows, and no credential. If it cannot be read, no command
+  gives v3 the right.
+- **One at a time.** It takes the lock of `install landing`. While v3 has not the
+  window, that command gives v3's lander no right to push there, and does all else.
+- **A move of `main` by v2** is named as one of its window. v3 records it as `followed`. Both
+  webhooks stay.
+
+```toml
+landing = "/reviewed/first-landing.toml" # the file of `install landing`
+repository = "owner/name"
+keep = ["owner"]                    # who else may stay on the lists of main, default none
+
+[v2]
+principal = "v2-lander"             # its lander's user on the forge
+user = "example-lander"             # the login of its check
+check = ["/usr/bin/hgl-ai", "--config", "/etc/example/landing.toml"]
+settings = ["/etc/example/landing.toml"] # every copy from which something lands
+runners = [{ unit = "example-lander.service" }]
+stopped = [{ unit = "example-train@name.timer", user = "controller" }]
+                                    # also what repairs the protection by a schedule
+scripts = ["/opt/example/land.sh"]
+statuses = ["gate"]                 # required in its window alone, default none
+status_writer = "v2-gate"
+
+[v3]                                # statuses and status_writer, default none
+```
+
+**Limits.** It knows of v2 only what FILE names, and on this host alone. v3's lander states no
+result of its recovery: this reads `doc.lander.queue.v1`, its health check `landing` and the
+mark. An override whose push hangs is only in that check. If it is missed there, the push
+finds no right once the window is closed.
+
+From v2, as the tree has it at this change (#2674 names `564092ab`). No crate is linked:
+
+| v2 | Here |
+| --- | --- |
+| `doctor/lander.rs` `released`, `landing_handoff`, `recovery_pending` | Not copied: they read v2's hub. v2's own command runs them, and both of its rows have to be there. That it is listed with all modes off is checked here as well. |
+| `provision.rs` `landing_fields`, `configured_fields`, `protection_differences` | `window.rs` `fields`, `holds`. The tests of the fields, of what is not owned and of the order of names are in `window/tests.rs`. |
+| `doctor/forge.rs` `protection_problems` | `window.rs` `problems`, with its cases. |
+| The lander's heartbeat, mirror and candidate checks | Omitted: they are v2's own before it is switched on. |
+
 ## A change of a running hub
 
 A newer installer can bring other rights, a new unit or a new service (#4080). Until the
