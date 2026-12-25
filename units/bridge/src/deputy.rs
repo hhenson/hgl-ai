@@ -10,6 +10,24 @@ pub(super) const ROLE: &str = "deputy";
 /// Which account the coordinator gives work, and why not and until when.
 const ACCOUNTS: &str = "doc.coordinator.accounts";
 
+/// The notifier's note that an event wants the deputy (`wakes` in the rules).
+pub(super) const WAKE: &str = "note.wake";
+
+/// Whether the seat takes a note of this kind from its sender. A wake is the notifier's, to
+/// the deputy alone.
+pub(super) fn takes(cfg: &SeatConfig, msg: &Message) -> bool {
+    msg.env.kind != WAKE || (is(cfg) && msg.env.sender == "notifier")
+}
+
+/// The same by the rules alone, for a note to the seat `to` that nobody here need serve.
+pub(super) fn woken(rules: &Value, msg: &Message, to: &kit::hub::Seat) -> bool {
+    let deputy = |to: &kit::hub::Seat| match to {
+        kit::hub::Seat::Control { name } => name_in(rules) == Some(name.as_str()),
+        _ => false,
+    };
+    msg.env.kind != WAKE || (deputy(to) && msg.env.sender == "notifier")
+}
+
 pub(super) fn is(cfg: &SeatConfig) -> bool {
     cfg.role == ROLE
 }
@@ -790,7 +808,7 @@ impl Forget {
 
     /// For a seat that this host serves no more. The lock keeps it from being served here
     /// meanwhile. Another host that serves it has the document to itself.
-    async fn retired(self, name: String, _lock: FileLock) -> Result<()> {
+    async fn retired(self, name: String, _lock: Serving) -> Result<()> {
         let (gone, left) = self.ask().await;
         while !gone.is_empty() {
             let mut doc = Record::unknown(&name);
@@ -859,8 +877,8 @@ impl Bridge {
             if self.seats.contains_key(&name) {
                 continue;
             }
-            let path = self.opts.data_dir.join("seats");
-            let Some(lock) = FileLock::try_exclusive(&path.join(format!("{name}.lock")))? else {
+            let locks = &self.bus.bound.locks;
+            let Some(lock) = locks.serve(&self.opts.data_dir, &name)? else {
                 self.state.left_behind.insert(key);
                 continue;
             };

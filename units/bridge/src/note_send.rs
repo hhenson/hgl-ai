@@ -2659,7 +2659,8 @@ mod relay_tests {
             known: Default::default(),
             desk: Default::default(),
             cfg: handler.cfg.clone(),
-            _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+            _lock: lock::SeatLocks::default()
+                .serve(dir.path(), "desk")
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
@@ -2775,7 +2776,8 @@ mod relay_tests {
             known: Default::default(),
             desk: Default::default(),
             cfg: handler.cfg.clone(),
-            _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+            _lock: lock::SeatLocks::default()
+                .serve(dir.path(), "desk")
                 .unwrap()
                 .unwrap(),
             activity: Activity::default(),
@@ -2984,7 +2986,8 @@ mod relay_tests {
                     known: Default::default(),
                     desk: Default::default(),
                     cfg: handler.cfg.clone(),
-                    _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+                    _lock: lock::SeatLocks::default()
+                        .serve(dir.path(), "desk")
                         .unwrap()
                         .unwrap(),
                     activity: Activity::default(),

@@ -22,6 +22,7 @@ mod load;
 mod lock;
 mod note_send;
 mod outage;
+mod owner_ways;
 mod passed;
 mod prepared;
 mod program;
@@ -49,7 +50,7 @@ use hgl_ai_kit::{
     self as kit, Delivery, Doc, Draft, Hub, Message, Reply, Revision, Time, clock::utc_stamp,
     hub::new_id, redact, testing::player::Contracts,
 };
-use lock::FileLock;
+use lock::{FileLock, SeatLock, Serving};
 pub use program::Program;
 use replies::Senders;
 use role_service::{Job, TurnOut};
@@ -312,6 +313,21 @@ impl Record {
         Ok(())
     }
 
+    /// The live document of a worker or a topic, for a bridge without the seat's lock: it
+    /// writes nothing. The record follows it, but for an unresolved write's.
+    async fn observe(&mut self, bus: &Bus) -> Result<Option<Doc>> {
+        let live = bus.hub.doc_get(&self.name).await;
+        let live = live.map_err(|e| seat::Unread::undecoded(&self.name, e))?;
+        if let Some(live) = &live
+            && self.writing.is_none()
+            && Some(live.revision) > self.revision
+        {
+            self.revision = Some(live.revision);
+            self.value = live.value.clone();
+        }
+        Ok(live)
+    }
+
     /// The live value of a worker's or a topic's document, whoever holds it.
     async fn reload(&mut self, bus: &Bus) -> Result<()> {
         loop {
@@ -397,7 +413,7 @@ struct RunningTurn {
 
 struct SeatRt {
     cfg: SeatConfig,
-    _lock: FileLock,
+    _lock: Serving,
     activity: Activity,
     doc: Document,
     topics: BTreeMap<String, Document>,
@@ -560,6 +576,7 @@ impl Bridge {
             late = start => late?,
         };
         let mut beat = clock.now() + chrono::Duration::seconds(30);
+        let mut workers = None;
         // Each call of a control seat below waits a short outage out, up to
         // `expiry`. A worker's fail alone, and are made again at a beat.
         let bus = self.bus.waiting();
@@ -588,6 +605,7 @@ impl Bridge {
                         );
                         self.beat_seats(&bus).await?;
                         self.beat_bound().await;
+                        self.discover(&mut workers).await;
                         self.tell_unreported().await;
                         self.retry_binds().await;
                         self.claims.again(&self.bus);
@@ -638,7 +656,7 @@ impl Bridge {
                         if r.msg.env.kind == "req.bridge.bind" {
                             match self.bind(&r.msg).await {
                                 Ok(reply) => {
-                                    let _ = r.reply.send(reply);
+                                    let _ = r.reply.send(Some(reply));
                                 }
                                 Err(error) => {
                                     tracing::warn!("bind {} is asked again: {error:#}", r.msg.env.id);
@@ -646,7 +664,7 @@ impl Bridge {
                                 }
                             }
                         } else {
-                            let reply = self.answer_run(&r.msg).await;
+                            let reply = self.answer_run(&r.msg, r.seat.as_deref()).await;
                             let _ = r.reply.send(reply);
                         }
                     }
@@ -655,7 +673,8 @@ impl Bridge {
                     }
                     d = late.next() => {
                         let d = d.context("late inbox ended")??;
-                        if let Err(error) = bound::late(&self.bus, d, self.state.tuning.late_note()).await {
+                        let (data, again) = (&self.opts.data_dir, self.state.tuning.late_note());
+                        if let Err(error) = bound::late(&self.bus, data, d, again).await {
                             tracing::warn!("a late note waits: {error:#}");
                             self.track_unread(&error).await;
                         }
@@ -744,7 +763,7 @@ impl Bridge {
         for r in std::mem::take(&mut self.binds) {
             match self.bind(&r.msg).await {
                 Ok(reply) => {
-                    let _ = r.reply.send(reply);
+                    let _ = r.reply.send(Some(reply));
                 }
                 Err(error) if r.msg.env.until.is_none_or(|t| t <= now) => {
                     let why = seat::Unread::of(&error).map_or(String::new(), |u| format!(": {u}"));
@@ -755,7 +774,7 @@ impl Bridge {
                             r.msg.body["step"]
                         )),
                     };
-                    let _ = r.reply.send(reply);
+                    let _ = r.reply.send(Some(reply));
                 }
                 Err(error) => {
                     tracing::warn!("bind {} is asked again: {error:#}", r.msg.env.id);

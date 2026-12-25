@@ -14,11 +14,15 @@ use serde_json::{Value, json};
 use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
-    sync::Arc,
+    process::Stdio,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, net::unix::pipe, process::Child};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::unix::pipe,
+    process::{Child, Command},
+};
 
 #[path = "landing/forge.rs"]
 mod forge;
@@ -42,10 +46,18 @@ const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\nt
 const READY: &str = "[[forge.ready]]\nrepo = \"demo\"\nwriter_id = 3\n\
     [[forge.ready.scope]]\nlabel = \"unit:{unit}\"\npaths = [\"units/{unit}/\"]\n";
 
-fn ok(cmd: &mut Command) -> String {
-    let out = cmd.output().unwrap();
+/// What a program prints, which must succeed. It has no input.
+async fn ok(cmd: &mut Command) -> String {
+    output(cmd.stdin(Stdio::null())).await
+}
+
+/// The same, with the input that the command has. The wait never holds the thread, so
+/// the guard can stop a program that hangs.
+async fn output(cmd: &mut Command) -> String {
+    let out = cmd.kill_on_drop(true).output().await.unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{:?}: {error}", cmd.get_program());
+    let program = cmd.as_std().get_program();
+    assert!(out.status.success(), "{program:?}: {error}");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
@@ -99,7 +111,7 @@ impl Drop for Logs {
 /// Run one of the two programs with its part of the host file.
 fn start(root: &Path, name: &str, path: &Path, args: &[&str]) -> Child {
     let log = std::fs::File::create(root.join(format!("{name}.log"))).unwrap();
-    tokio::process::Command::new(path)
+    Command::new(path)
         .args(args)
         .env("HGL_AI_HOST_FILE", root.join(format!("{name}.toml")))
         .env("HOME", root)
@@ -162,8 +174,8 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
 
 /// Install the receiver as the forge's README has it, with a barrier before it.
 /// The barrier holds the next push of `main` until the test opens it, and then no
-/// other while `once` is there.
-fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
+/// other while `once` is there. It returns the end that opens it.
+async fn install(root: &Path, forge: &Forge, hub: &LaidOut) -> pipe::Sender {
     let dir = root.display();
     let state = root.join("state");
     std::fs::create_dir(&state).unwrap();
@@ -183,7 +195,7 @@ fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
     init.arg("--state")
         .arg(&state)
         .args(["--push", "1", "init", "1"]);
-    ok(&mut init);
+    ok(&mut init).await;
     let hooks = forge.bare().join("hooks");
     for name in ["reference-transaction", "pre-receive.d/receiver"] {
         let (_, after) = HOOKS
@@ -199,13 +211,41 @@ fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
     }
     ok(Command::new("mkfifo")
         .arg(root.join("held"))
-        .arg(root.join("open")));
+        .arg(root.join("open")))
+    .await;
     let [once, held, open] = ["once", "held", "open"].map(|name| quoted(&root.join(name)));
     let barrier = format!(
         "#!/bin/sh\ncase $(cat) in *{MAIN}*) ;; *) exit 0 ;; esac\n\
          mkdir {once} 2>/dev/null || exit 0\necho held > {held}\nread x < {open}\n"
     );
     put(&hooks.join("pre-receive.d/barrier"), &barrier, 0o755);
+    // Open for reading too, and held to the end: neither the open nor a write waits for
+    // the hook, which can end before it reads.
+    let mut open = pipe::OpenOptions::new();
+    open.read_write(true)
+        .open_sender(root.join("open"))
+        .unwrap()
+}
+
+/// The lander's second host: a bare repository. It returns where that says each commit
+/// that its `main` moves to.
+async fn second_host(root: &Path, forge: &Forge) -> pipe::Receiver {
+    let bare = forge.second();
+    ok(Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .arg(&bare))
+    .await;
+    let moved = root.join("moved");
+    ok(Command::new("mkfifo").arg(&moved)).await;
+    let hook = format!(
+        "#!/bin/sh\nwhile read old new ref; do\n\
+         [ \"$ref\" != {MAIN} ] || echo \"$new\" > {}\ndone\n",
+        quoted(&moved)
+    );
+    put(&bare.join("hooks/post-receive"), &hook, 0o755);
+    // Open for writing too, so that the hook never waits for the test.
+    let mut open = pipe::OpenOptions::new();
+    open.read_write(true).open_receiver(moved).unwrap()
 }
 
 /// What a program says of itself. It logs little: its health has its troubles.
@@ -222,11 +262,38 @@ async fn health(operator: &NatsHub, unit: &str) {
 #[tokio::test]
 async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
     if pack().is_none() {
-        return release::run();
+        return release::run().await;
     }
+    let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut logs = Logs(root.into(), false);
+    let (operator, forge) = (OnceLock::new(), OnceLock::new());
+    let mut landing = Box::pin(land(root, &operator, &forge));
+    // Only a hang guard, over the start of the servers too: nothing depends on a time.
+    // The programs live in `landing`, so they still answer here.
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(guard)) => {
+            match operator.get() {
+                Some(operator) => {
+                    health(operator, "lander").await;
+                    health(operator, "forge").await;
+                }
+                None => eprintln!("--- the hub is not up"),
+            }
+            match forge.get() {
+                Some(forge) => eprintln!("--- the mark is at {:?}", forge_ref(forge, MARK).await),
+                None => eprintln!("--- Forgejo is not ready"),
+            }
+            panic!("no landing in {guard} s");
+        }
+        () = &mut landing => logs.1 = true,
+    }
+}
+
+/// Start the servers and the programs, and land both tasks. The caller has the operator
+/// and the forge as soon as they are there, for what it prints of a hung run.
+async fn land(root: &Path, operator: &OnceLock<NatsHub>, forge: &OnceLock<Forge>) {
     std::fs::create_dir(root.join("bin")).unwrap();
     let on_path = root.join("bin/hgl-ai-forge");
     std::os::unix::fs::symlink(program("hgl-ai-forge"), on_path).unwrap();
@@ -265,7 +332,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
     }
     let connect = async |who: &str| hub.connect(who, Arc::new(UtcClock)).await.unwrap();
     let (state, bridge) = (connect("state").await, connect(BRIDGE).await);
-    let operator = connect("operator").await;
+    assert!(operator.set(connect("operator").await).is_ok());
     let rules = connect("rules").await;
     rules
         .doc_create("doc.rules.rules", peers::rules())
@@ -277,7 +344,8 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
     );
 
     // The repository: a protected main with two units, and the labels.
-    let (forge, mut server) = Forge::start(root).await;
+    let (started, mut server) = Forge::start(root).await;
+    let forge = forge.get_or_init(|| started);
     forge
         .api("owner", "POST", "user/repos", json!({"name": "demo"}))
         .await;
@@ -292,9 +360,9 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         (format!("units/{unit}/tests.toml"), recipe)
     });
     let files = recipes.each_ref().map(|(path, text)| (&**path, &**text));
-    let main = forge.commit("owner", None, &files);
-    forge.push("owner", &main, MAIN);
-    forge.recorded();
+    let main = forge.commit("owner", None, &files).await;
+    forge.push("owner", &main, MAIN).await;
+    forge.recorded().await;
     let rule = json!({"rule_name": "main", "enable_push": true,
         "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
     forge
@@ -311,11 +379,11 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
 
     // Both programs read the same landing settings, as on one host.
     private(&root.join("landing.toml"), LANDING);
-    install(root, &forge, &hub);
+    let mut open = install(root, forge, &hub).await;
 
     // The forge's adaptor, with its webhook.
     let hook = format!("http://{}/hook", forge::address(2));
-    let secret = ok(Command::new("forgejo").args(["generate", "secret", "SECRET_KEY"]));
+    let secret = ok(Command::new("forgejo").args(["generate", "secret", "SECRET_KEY"])).await;
     private(&root.join("hook.secret"), &secret);
     let subscribed = [
         "issues",
@@ -347,10 +415,8 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         .await;
     let mut adaptor = start(root, "adaptor", &program("hgl-ai-forge"), &[]);
 
-    // The lander. Its second host is a bare repository.
-    ok(Command::new("git")
-        .args(["init", "-q", "--bare"])
-        .arg(forge.second()));
+    // The lander, with its second host.
+    let second = second_host(root, forge).await;
     private(
         &root.join("lander.toml"),
         &format!(
@@ -364,9 +430,10 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         ),
     );
     let mut lander = start(root, "lander", &program("hgl-ai-lander"), &["serve"]);
-    let gate = peers::gate(connect(&builder).await, connect(&tester).await, &forge);
+    let gate = peers::gate(connect(&builder).await, connect(&tester).await, forge);
     let mut farm = Farm {
-        forge: &forge,
+        forge,
+        second,
         events,
         state,
         bridge,
@@ -383,7 +450,9 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
 
         // The lander has read everything and pushes. An event comes first.
         pushes(root, &mut farm.events).await;
-        let fence = forge_ref(&forge, MARK).expect("the lander's fence passed the receiver");
+        let fence = forge_ref(forge, MARK)
+            .await
+            .expect("the lander's fence passed the receiver");
         let other = About {
             repo: Some("other".into()),
             issue: Some(9),
@@ -396,8 +465,8 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
             .await
             .unwrap()
             .place;
-        assert_eq!(forge_ref(&forge, MAIN).as_ref(), Some(&first.main));
-        std::fs::write(root.join("open"), "go\n").unwrap();
+        assert_eq!(forge_ref(forge, MAIN).await.as_ref(), Some(&first.main));
+        open.write_all(b"go\n").await.unwrap();
 
         let merge = farm.landed(&first).await;
         farm.closed(&first, &merge).await;
@@ -420,7 +489,8 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         let marks = ok(Command::new("git")
             .arg("--git-dir")
             .arg(forge.bare())
-            .args(["log", "--format=%B", &format!("{fence}..{MARK}")]));
+            .args(["log", "--format=%B", &format!("{fence}..{MARK}")]))
+        .await;
         let nonce = |n: &Value| n["nonce"].as_str().unwrap().to_owned();
         let stated: Vec<Value> = marks
             .lines()
@@ -443,7 +513,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         farm.ask(&second).await;
         pushes(root, &mut farm.events).await;
         adaptor.kill().await.unwrap();
-        std::fs::write(root.join("open"), "go\n").unwrap();
+        open.write_all(b"go\n").await.unwrap();
         let merge = farm.landed(&second).await;
         std::fs::copy(root.join("adaptor.toml"), root.join("adaptor-again.toml")).unwrap();
         adaptor = start(root, "adaptor-again", &program("hgl-ai-forge"), &[]);
@@ -455,19 +525,11 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         farm.events.until("the adaptor serves again", up).await;
         assert!(adaptor.try_wait().unwrap().is_none(), "the adaptor ended");
     };
-    // Only a hang guard: nothing above depends on a time.
-    let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
     tokio::select! {
-        () = tokio::time::sleep(Duration::from_secs(guard)) => {
-            health(&operator, "lander").await;
-            health(&operator, "forge").await;
-            eprintln!("--- the mark is at {:?}", forge_ref(&forge, MARK));
-            panic!("no landing in {guard} s");
-        }
         ended = lander.wait() => panic!("the lander ended: {ended:?}"),
         ended = server.wait() => panic!("Forgejo ended: {ended:?}"),
         () = gate => panic!("the played builder ended"),
-        () = landing => logs.1 = true,
+        () = landing => {}
     }
 }
 
@@ -483,12 +545,14 @@ async fn pushes(root: &Path, events: &mut Events) {
 }
 
 /// Where a ref of the forge's repository is.
-fn forge_ref(forge: &Forge, name: &str) -> Option<String> {
+async fn forge_ref(forge: &Forge, name: &str) -> Option<String> {
     let mut git = Command::new("git");
     git.arg("--git-dir").arg(forge.bare());
     let out = git
         .args(["rev-parse", "--verify", "-q", name])
+        .kill_on_drop(true)
         .output()
+        .await
         .unwrap();
     let at = String::from_utf8(out.stdout).unwrap().trim().to_owned();
     out.status.success().then_some(at)

@@ -56,6 +56,17 @@ impl Bridge {
         {
             return;
         }
+        // Another bridge of this host may act for the seat. The lock stays until the
+        // chore is done.
+        match bound.hold(&self.bus, &self.opts) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                tracing::warn!("{name} is still to be released or cleared: {error:#}");
+                bound.chore = Chore::Failed;
+                return;
+            }
+        }
         bound.chore = Chore::Runs;
         let chore = Task {
             bus: self.bus.clone(),
@@ -105,6 +116,7 @@ impl Bridge {
                 Chore::Failed
             }
         };
+        bound.loosen();
     }
 }
 
