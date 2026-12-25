@@ -66,6 +66,27 @@ fn first() -> Value {
     v
 }
 
+/// The turn that brings the result of a test run.
+fn tested() -> Value {
+    let mut v = first();
+    v["turn_id"] = json!("20261218T181000Z-host-b-test-demo-12-1-2");
+    let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
+    service::sent(&mut note);
+    note["env"]["about"] = json!({"repo":"demo","issue":12});
+    note["body"]["purpose"] = json!("custom");
+    note["body"]["kind"] = json!("custom");
+    v["notes"][0]["note"] = note;
+    v
+}
+
+/// Have the agent run `new` in place of all that it ran from `from` on.
+fn instead(f: &Fixture, from: &str, new: &str) {
+    let path = f.root.join("bin/seat-claude");
+    let agent = fs::read_to_string(&path).unwrap();
+    let (before, _) = agent.split_once(from).unwrap();
+    script(&path, &format!("{before}\n{new}\nexec run/program \"$@\""));
+}
+
 /// Run a bound turn. The played bridge gives the rules, the build's record and its leave.
 /// Returns the result and what the role prepared.
 fn bound(f: &Fixture, req: &Value) -> (Value, Option<Value>) {
@@ -128,7 +149,8 @@ if hgl-ai ask --title T --priority p2 --question Q >no-ask 2>&1; then exit 1; fi
 if hgl-ai roles merge-again >no-merge 2>&1; then exit 1; fi
 if hgl-ai note send --kind report --ask evt-other --body no >no-other 2>&1; then exit 1; fi
 hgl-ai roles run-tests --steps drain --json >ack
-if hgl-ai note send --kind report --body early >no-second 2>&1; then exit 1; fi"#,
+if hgl-ai note send --kind report --body early >no-second 2>&1; then exit 1; fi
+if hgl-ai note send --kind blocked --body stuck >no-blocked 2>&1; then exit 1; fi"#,
     );
     let task = f.head();
     let req = first();
@@ -164,7 +186,10 @@ if hgl-ai note send --kind report --body early >no-second 2>&1; then exit 1; fi"
     }
     assert!(said("no-ask").contains("asks the owner nothing"));
     assert!(said("no-other").contains(ASK));
-    assert!(said("no-second").contains("already"));
+    for name in ["no-second", "no-blocked"] {
+        assert!(said(name).contains("has its answer already"), "{name}");
+    }
+    assert!(find(&r, "evt.roles.blocked").is_none(), "{r}");
     let ack = read(f.root.join("ack"));
     assert_eq!((&ack["deferred"], &ack["times"]), (&json!(true), &json!(5)));
 
@@ -194,23 +219,10 @@ if hgl-ai note send --kind report --body early >no-second 2>&1; then exit 1; fi"
     }
 
     // The result of that run starts the next turn, which reports.
-    let agent = said("bin/seat-claude");
-    let (before, _) = agent.split_once("for kind in").unwrap();
-    script(
-        &f.root.join("bin/seat-claude"),
-        &format!(
-            "{before}\nhgl-ai note send --kind report --body 'One fails.' --json >ack\nexec run/program \"$@\""
-        ),
-    );
-    let mut next = first();
-    next["turn_id"] = json!("20261218T181000Z-host-b-test-demo-12-1-2");
+    let report = "hgl-ai note send --kind report --body 'One fails.' --json >ack";
+    instead(&f, "for kind in", report);
+    let mut next = tested();
     next["binding"]["session"] = json!("continued");
-    let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
-    service::sent(&mut note);
-    note["env"]["about"] = json!({"repo":"demo","issue":12});
-    note["body"]["purpose"] = json!("custom");
-    note["body"]["kind"] = json!("custom");
-    next["notes"][0]["note"] = note;
     let (r, _) = bound(&f, &next);
     assert_eq!(r["outcome"], "clean", "{r}");
     assert_eq!(asked_of_tree(&f, "copy")["at"], head);
@@ -244,6 +256,20 @@ fn a_turn_that_says_nothing_fails_and_a_refused_push_sends_no_report() {
     assert_eq!(r["round_end"]["pushed"], false);
     assert!(find(&r, "note.report").is_none() && find(&r, "evt.roles.done").is_none());
     let left = r["record"]["end_head"].clone();
+    let ack = fs::read_to_string(f.root.join("ack")).unwrap();
+    assert!(
+        ack.contains("Report deferred") && !ack.contains("Ready"),
+        "{ack}"
+    );
+
+    // Still refused: the operator's way names the whole place, as its commands take it.
+    let mut still = first();
+    still["turn_id"] = json!("20261218T173000Z-host-b-test-demo-12-1-2");
+    still["owed"] = json!({"turn":"evt-owed"});
+    let (r, prepared) = bound(&f, &still);
+    assert!(prepared.is_none());
+    let way = "tree remove host-b=demo=12 --reason TEXT";
+    names(&r, "not on the forge", &[way]);
 
     // The next turn pays that round end first, and then does the ask that came again.
     f.open();
@@ -260,4 +286,58 @@ fn a_turn_that_says_nothing_fails_and_a_refused_push_sends_no_report() {
     assert_eq!(owed["head"], left);
     assert_eq!(asked_of_tree(&f, "copy")["at"], left);
     assert!(find(&r, "note.report").is_some());
+}
+
+/// What the size limit refuses is refused at each try, so the round end drops it.
+#[test]
+fn an_oversized_file_does_not_hold_up_the_next_turn() {
+    let report = "hgl-ai note send --kind report --body found >ack";
+    let f = fixture(&format!("head -c 5000001 /dev/zero >\"$9/big\"\n{report}"));
+    let big = copy_dir(&f).join("src/big");
+    let (r, _) = bound(&f, &first());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert!(big.exists() && find(&r, "note.report").is_none(), "{r}");
+
+    instead(&f, "head -c", report);
+    let mut again = first();
+    again["turn_id"] = json!("20261218T181000Z-host-b-test-demo-12-1-2");
+    again["owed"] = json!({"turn":"evt-owed"});
+    let (r, _) = bound(&f, &again);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(r["owed_end"]["pushed"], true);
+    assert!(!big.exists() && find(&r, "note.report").is_some());
+    let tests = fs::read_to_string(copy_dir(&f).join("src/drain-test")).unwrap();
+    assert_eq!(tests, "check\ncheck\n");
+    // No branch of the ask stays in the clone that the trees share.
+    let left = f.git.run(&f.src, ["branch", "--list", "probe/*"]);
+    assert_eq!(left.unwrap(), "");
+}
+
+/// Another host has nothing of the ask but the request's history and handoff.
+#[test]
+fn a_worker_that_moved_goes_on_with_its_ask() {
+    let f = fixture("hgl-ai roles run-tests --steps drain >ack");
+    let (r, _) = bound(&f, &first());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    let head = r["round_end"]["head"].clone();
+    let state = f.root.join("state/hgl-ai/roles");
+    fs::remove_file(state.join(format!("{KEY}.ask.json"))).unwrap();
+
+    instead(
+        &f,
+        "hgl-ai roles run-tests",
+        "hgl-ai note send --kind report --body found >ack",
+    );
+    let mut next = tested();
+    next["binding"]["number"] = json!(2);
+    next["history"] = json!([first()["notes"][0]["note"]]);
+    next["handoff"] = json!({"revision":1,"record":r["handoff"]});
+    let (r, _) = bound(&f, &next);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(asked_of_tree(&f, "copy")["at"], head);
+    let report = &find(&r, "note.report").unwrap()["body"];
+    assert_eq!(
+        (&report["ask"], &report["build"]),
+        (&json!(ASK), &json!(BUILD))
+    );
 }

@@ -24,7 +24,8 @@ pub const NOTES: &str = "a test writer sends a report, or a blocked note where i
      work. It makes no Ready and no review receipt, and asks for no helper";
 pub const NO_QUESTION: &str = "a test writer asks the owner nothing: its question goes in the \
      report, to the seat that asked for the tests";
-const ONE_END: &str = "this turn has its report or its test run already, and it has one of them";
+const ONE_END: &str = "this turn has its answer already: a turn has one test run, one report or one \
+     blocked note";
 
 /// What a `note.write-tests.v1` asks for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +86,14 @@ impl Ask {
             build,
             times,
         })
+    }
+
+    /// The newest ask among the notes of the worker's earlier turns. A worker that was bound
+    /// to another host has it from there alone.
+    pub fn earlier(j: &Job) -> Option<Self> {
+        let mut notes = j.history.iter().flatten().rev();
+        let note = notes.find(|n| n["env"]["kind"] == KIND)?;
+        Self::parse(j, note).ok()
     }
 }
 
@@ -168,6 +177,8 @@ pub struct Open {
     pub owes: Option<String>,
     /// The custom build that the last test run was asked for with.
     pub run: Option<String>,
+    /// The number of the worker's binding that last worked on it here.
+    pub binding: u64,
 }
 
 impl Open {
@@ -179,6 +190,7 @@ impl Open {
             dir: None,
             owes: None,
             run: None,
+            binding: 0,
         }
     }
 
@@ -312,7 +324,7 @@ impl TurnHandler<'_> {
             .context("only a test writer's turn runs tests of its own")?;
         check_steps(&steps)?;
         let mut out = self.out.borrow_mut();
-        ensure!(out.tests.is_none(), ONE_END);
+        ensure!(out.tests.is_none() && out.messages.is_empty(), ONE_END);
         out.tests = Some(End::Run(steps.clone()));
         Ok(json!({"deferred":true,"build":open.ask.build,"steps":steps,"times":open.ask.times}))
     }
@@ -335,8 +347,8 @@ impl TurnHandler<'_> {
         let head = self.trees.head()?;
         let (text, mut about) = (redact(d.text()), j.task());
         let mut out = self.out.borrow_mut();
+        ensure!(out.tests.is_none() && out.messages.is_empty(), ONE_END);
         let (kind, body) = if report {
-            ensure!(out.tests.is_none(), ONE_END);
             out.tests = Some(End::Report(text.clone()));
             about["ask"] = json!(open.ask.ask);
             let body = json!({"text":text,"of":"tests","ask":open.ask.ask,"build":open.ask.build,
@@ -444,6 +456,21 @@ mod tests {
         assert!(Job::parse(&parts).is_ok());
         parts["notes"][0]["note"]["env"]["to_parts"]["issue"] = json!(13);
         assert!(Job::parse(&parts).is_err());
+    }
+
+    #[test]
+    fn the_newest_ask_of_the_earlier_notes_is_the_open_one() {
+        let mut v = request();
+        assert_eq!(Ask::earlier(&Job::parse(&v).unwrap()), None);
+        let first = v["notes"][0]["note"].clone();
+        let mut second = first.clone();
+        second["body"]["ask"] = json!("evt-second");
+        second["env"]["about"]["ask"] = json!("evt-second");
+        let mut result = first.clone();
+        result["env"]["kind"] = json!("note.test");
+        v["history"] = json!([first, second, result]);
+        let ask = Ask::earlier(&Job::parse(&v).unwrap()).unwrap();
+        assert_eq!((ask.ask.as_str(), ask.times), ("evt-second", 5));
     }
 
     #[test]

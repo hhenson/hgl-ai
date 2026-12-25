@@ -318,7 +318,7 @@ A `note.write-tests.v1` starts a turn of the worker `test` with the role `test-w
 | `hgl-ai roles run-tests --steps A,B` | after the push, a `custom` `req.builder.run` for the build under test, in the test tree, with the `times` of the ask |
 | `note send --kind report` | after the push, a `note.report` to the asker with branch and head, then `evt.roles.done` with the ask |
 
-A turn has one of the last two, or a `blocked` note, and fails without any. Where the
+A turn has exactly one of the last two or a `blocked` note, and fails without any. Where the
 push is refused or the run fails, neither goes out. A `note.build` or `note.test`
 starts the next turn of the ask. Every other kind of `note send` is refused, and so is
 `hgl-ai ask`. A new ask takes the place of the one before it.
@@ -326,7 +326,9 @@ starts the next turn of the ask. Every other kind of `note send` is refused, and
 The open ask is kept in `<tree>.ask.json` in the role's state directory, since `tree
 copy` needs the commit before it names the place. It also says where a run began whose
 work is not pushed. The next turn commits and pushes that first. Files that the commit's
-check refuses are dropped then: `tree copy` moves no tree that has them.
+check refuses are dropped then: `tree copy` moves no tree that has them. After a new
+binding, perhaps on another host, the ask comes from the request's `history` and the
+head of its tests from the handoff.
 
 No unit sends the note yet, and an implementor's `--kind write-tests` stays refused.
 

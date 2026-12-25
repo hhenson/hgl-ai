@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     distil::document,
-    test_writer::{Open, Tested},
+    test_writer::{Ask, Open, Tested},
 };
 use std::io::ErrorKind;
 
@@ -77,7 +77,10 @@ impl Checkout {
     /// `tree copy` moves only a clean tree, and the ask comes again to a new run.
     async fn settle(&self, start: &str) -> (Value, bool) {
         let (end, committed) = self.probe_end(start, Until::Push).await;
-        if !matches!(*self.unmade.borrow(), Some(Unmade::Refused(_))) {
+        if !matches!(
+            *self.unmade.borrow(),
+            Some(Unmade::Refused(_) | Unmade::Oversized)
+        ) {
             return (end, committed);
         }
         let (kept, saved) = self.probe_end(start, Until::BeforeRepair).await;
@@ -93,6 +96,19 @@ impl Checkout {
         }
         tracing::warn!("files of a test writer are dropped: {}", end["refusal"]);
         self.probe_end(start, Until::Push).await
+    }
+}
+
+impl Checkout {
+    /// Leave the probe branch, once the forge has it. The clone that the trees share keeps no
+    /// branch for each ask.
+    fn leave(&self, branch: &str) {
+        let left = self
+            .quiet_git(&["switch", "--quiet", "--detach"])
+            .and_then(|()| self.quiet_git(&["branch", "--quiet", "-D", branch]));
+        if let Err(e) = left {
+            tracing::warn!("the probe branch stays in the clone: {e}");
+        }
     }
 }
 
@@ -122,21 +138,12 @@ pub(super) async fn turn(
     let runs = RunLock::new(env, &key)?;
     let idle = runs.settle().await?;
     let mut kept = Kept::read(env, &key)?;
+    let owes = kept.open.as_ref().is_some_and(|o| o.owes.is_some());
     let mut result = json!({"outcome":"clean","messages":[]});
     if !recover(j, &mut kept, &mut result, control).await? {
         return Ok(result);
     }
-    if let Some(ask) = &j.tests {
-        // The same ask again goes on from the tests that it has.
-        if kept.open.as_ref().is_none_or(|o| o.ask != *ask) {
-            let bridge = control.bridge.clone();
-            let bridge = bridge.context("the build under test is read through the bridge")?;
-            let name = format!("doc.builder.build.{}", ask.build);
-            let record = control.step(document(&bridge, &name)).await?;
-            let tested = Tested::read(j, &ask.build, &record)?;
-            kept.open = Some(Open::new(ask.clone(), tested));
-        }
-    }
+    admit(j, &mut kept, owes, control).await?;
     let copy = kept.open()?.copy(j);
     let made = tree(env, "copy", &copy, control).await;
     let held = match made {
@@ -149,7 +156,8 @@ pub(super) async fn turn(
         Err(e) => {
             let way = match e.downcast_ref::<launch::Refusal>().map(|r| r.code.as_str()) {
                 Some("removed") => way::removed(j),
-                Some("not-clean") => way::renew(&key),
+                // The operator's commands take the whole place, and no tree of it alone.
+                Some("not-clean") => way::renew(&j.key()),
                 _ => return Err(e),
             };
             anyhow::bail!(way::with(&e.to_string(), &way));
@@ -196,6 +204,42 @@ pub(super) async fn turn(
     Ok(result)
 }
 
+/// Settle which ask the turn is for, and where its tests stand. A worker that was bound anew,
+/// perhaps on another host, has the ask in its earlier notes and the head in its handoff.
+/// `settled`: this turn took up a round end here, which the handoff in the request is before.
+async fn admit(j: &Job, kept: &mut Kept, settled: bool, control: &mut Control<'_>) -> Result<()> {
+    let number = j.binding.number;
+    let moved = kept.open.as_ref().is_none_or(|o| o.binding != number);
+    let before = Ask::earlier(j);
+    let ask = match &j.tests {
+        Some(ask) => Some(ask),
+        None if moved => before.as_ref(),
+        None => None,
+    };
+    let mut again = j.tests.is_none() || (ask.is_some() && ask == before.as_ref());
+    if let Some(ask) = ask {
+        // The same ask again goes on from the tests that it has.
+        if kept.open.as_ref().is_some_and(|o| o.ask == *ask) {
+            again = true;
+        } else {
+            let bridge = control.bridge.clone();
+            let bridge = bridge.context("the build under test is read through the bridge")?;
+            let name = format!("doc.builder.build.{}", ask.build);
+            let record = control.step(document(&bridge, &name)).await?;
+            let tested = Tested::read(j, &ask.build, &record)?;
+            kept.open = Some(Open::new(ask.clone(), tested));
+        }
+    }
+    let open = kept.open()?;
+    if moved && again && !settled {
+        let head = j.handoff.as_ref();
+        let head = head.and_then(|h| h["record"]["role"]["head"].as_str());
+        open.head = head.map(str::to_owned).or(open.head.take());
+    }
+    open.binding = number;
+    Ok(())
+}
+
 /// Pay what an earlier turn owes, before `tree copy` would refuse its files. No other user can
 /// want the tree then: a build of it is asked for only once its commit is on the forge. Gives
 /// whether the turn goes on to its note.
@@ -223,6 +267,9 @@ async fn recover(
         let (end, committed) = control.step(ck.settle(&start)).await;
         paid(kept.open()?, &end);
         kept.save()?;
+        if end["pushed"] == true {
+            ck.leave(&kept.open()?.branch(j.issue()));
+        }
         let handoff = ck.handoff(j, &end, json!(j.asked()));
         (start, end, committed, handoff)
     } else {
@@ -255,12 +302,7 @@ async fn recover(
         fail(j, result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
         let why = format!("the tests of an earlier turn are not on the forge: {why}");
-        fail(
-            j,
-            result,
-            &way::with(&why, &way::renew(&j.tree_key())),
-            None,
-        );
+        fail(j, result, &way::with(&why, &way::renew(&j.key())), None);
     }
     draft.round_end(&end, committed);
     result["handoff"] = handoff;
@@ -288,10 +330,25 @@ async fn held(
     let dir = launch::task_dir(made)?;
     let ck = checkout(j, kept.open()?, dir.clone(), &file.start, control)?;
     let start = ck.trees.head()?;
-    kept.open()?.dir = Some(dir);
+    let open = kept.open()?;
+    open.dir = Some(dir);
+    // A handoff can be of an earlier ask, whose tests are of another commit.
+    let at = &ck.trees.checkout;
+    let foreign =
+        open.head.is_some() && matches!(ck.trees.holds(at, &start, &open.tested.head), Ok(false));
+    if foreign {
+        open.head = None;
+    }
     kept.save()?;
+    ensure!(
+        !foreign,
+        "the tests so far do not stand on the commit of the build: the next turn begins there"
+    );
     let mut draft = record::Draft::new(j);
     let base = base::start(env, j, control).await;
+    if control.ended().is_some() {
+        return Ok(ck.held_back(j, result, draft, &start, "", control));
+    }
     let prepared = prepared::request(
         (&j.turn_id, j.binding.number),
         false,
@@ -367,13 +424,7 @@ async fn held(
     paid(open, &end);
     kept.save()?;
     if end["pushed"] == true {
-        // The forge has it. The clone that the trees share keeps no branch for each ask.
-        let left = ck
-            .quiet_git(&["switch", "--quiet", "--detach"])
-            .and_then(|()| ck.quiet_git(&["branch", "--quiet", "-D", &branch]));
-        if let Err(e) = left {
-            tracing::warn!("the probe branch stays in the clone: {e}");
-        }
+        ck.leave(&branch);
     }
     if let Some(proof) = run.proof.take() {
         result["run"] = proof;

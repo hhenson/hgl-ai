@@ -99,7 +99,10 @@ pub async fn send_in_turn(
     let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
     let sent = turn.submit("draft", &draft).await?;
-    let text = if sent["deferred"] == true {
+    let text = if sent["note"]["env"]["kind"] == "note.report" {
+        "Report deferred to the round end: it goes to the seat that asked, after the push."
+            .to_owned()
+    } else if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
             "Ready build of {} ({}, {}) deferred to the round end, after the push. This is no result.",

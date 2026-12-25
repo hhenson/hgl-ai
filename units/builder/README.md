@@ -609,10 +609,14 @@ The work key has the recipe, as ever, and the tree id of the plan's directory: a
 change to `tests.toml` or a script alone is other work. The key of a Ready pass
 has the main that it was built against.
 
-Two plans for a first unit are registered: `scheduler` (hgl-ai#5242) and `slack`
-(hgl-ai#5317). The unit's author copies the four files unchanged. The test programs that
-its `tests.toml` names are the library's (`hgl_ai_scheduler`, `hgl_ai_slack`),
-`contracts` and `integration`.
+Registered plans for first units (each unit's author copies the four files unchanged):
+
+- `scheduler` (hgl-ai#5242): `tests.toml` names the library's (`hgl_ai_scheduler`),
+  `contracts` and `integration`.
+- `slack` (hgl-ai#5317): `tests.toml` names the library's (`hgl_ai_slack`),
+  `contracts` and `integration`.
+- `seat-kimi` (hgl-ai#5346): `tests.toml` names the library's (`hgl_ai_seat_kimi`)
+  and `seat`.
 
 The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
 prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main

@@ -91,6 +91,8 @@ enum Unmade {
     Busy,
     /// The checkout or its journal is not as a round end needs it, and no turn has Git.
     Blocked,
+    /// A file is over the size limit. The same tree is refused again.
+    Oversized,
 }
 
 impl Checkout {
@@ -314,6 +316,7 @@ impl Checkout {
             Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
             Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
             Ok(Err(Refused::Blocked(_))) => Some(Unmade::Blocked),
+            Ok(Err(Refused::Size(_))) => Some(Unmade::Oversized),
             _ => None,
         });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
@@ -560,7 +563,7 @@ fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
         Some(Unmade::Blocked) => {
             return fail(j, result, &way::with(why, &way::renew(&j.key())), None);
         }
-        None => return fail(j, result, why, None),
+        Some(Unmade::Oversized) | None => return fail(j, result, why, None),
     };
     result["outcome"] = outcome.into();
     result["why"] = json!(single_line(why, 512));

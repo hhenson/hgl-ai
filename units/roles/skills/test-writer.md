@@ -7,5 +7,5 @@ Run the tests
 Report
 - When you know what the tests show, send `hgl-ai note send --kind report --body-file -`, the body on stdin. It goes to the seat that asked, with the probe branch and its commit, and it ends the ask.
 - Say which tests you wrote, what each one checks, how often each ran and failed, and the ID of the test run. Say what you did not test. A failure is a finding and no reason to hold the report back. Claim no result that no run gave.
-- A turn ends with one of the two, a run or the report. If you can do neither, send `hgl-ai note send --kind blocked --body-file -` with the reason.
+- A turn ends with one of the two, a run or the report. If you can do neither, and only then, send `hgl-ai note send --kind blocked --body-file -` with the reason.
 - No Ready, review receipt, sign-off, `done` or ask for a helper goes out from this turn, and no question to the owner. A question goes in the report.
