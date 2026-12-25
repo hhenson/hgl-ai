@@ -821,14 +821,15 @@ async fn retained(bus: &Bus, value: &Value) -> Result<Option<Value>> {
     let id = turn["id"].as_str().context("missing turn id")?;
     let event = bus.hub.fetch(id).await?.filter(|event| {
         let from = event.env.sender.strip_prefix("bridge.");
+        let schema = format!("evt.bridge.turn.v{}", event.env.v);
         from.is_some_and(kit::hub::is_host)
             && event.env.kind == "evt.bridge.turn"
-            && event.env.v == 2
+            && matches!(event.env.v, 2 | 3)
             && event.body["phase"] == "started"
             && event.body["id"] == id
             && event.body["seat"] == value["seat"]
             && event.body["binding"] == turn["binding"]
-            && bus.check("evt.bridge.turn.v2", &event.body).is_ok()
+            && bus.check(&schema, &event.body).is_ok()
     });
     Ok(event.map(|e| e.body))
 }
@@ -866,7 +867,7 @@ async fn snapshot(bus: &Bus, value: &Value, rules: &Value) -> Result<Value> {
         start["target"] = json!({"kind":"tree","repo":start["task"]["repo"],
             "issue":start["task"]["issue"]});
     }
-    bus.check("evt.bridge.turn.v2", &start)?;
+    bus.check("evt.bridge.turn.v3", &start)?;
     Ok(start)
 }
 
@@ -1649,7 +1650,7 @@ fn begun(value: &Value, end: &Value, began: &Value) -> bool {
 /// [`publish_ends`] and [`recover`] would refuse. A turn that prepared nothing states
 /// its start with its end, so its start is read too.
 pub(super) fn readable(bus: &Bus, value: &Value) -> bool {
-    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v2", body).is_ok();
+    let stated = |body: &Value| own(value, body) && bus.check("evt.bridge.turn.v3", body).is_ok();
     let ends = |turn: &Value| {
         completion::dated(turn)
             && match turn.get("start") {
@@ -1698,7 +1699,7 @@ pub(super) async fn publish_ends(bus: &Bus, doc: &mut Record) -> Result<()> {
         for part in unstated(turn) {
             ensure!(own(&doc.value, &part["body"]), "foreign turn");
             let id = part["id"].as_str().context("no end id")?;
-            bus.publish_once("evt.bridge.turn", 2, id, &part["body"])
+            bus.publish_once("evt.bridge.turn", 3, id, &part["body"])
                 .await?;
             stated.push(part["id"].clone());
         }
