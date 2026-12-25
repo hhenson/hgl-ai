@@ -945,10 +945,6 @@ fn host_drain(h: &Value) -> Option<&'static str> {
                 Some("not-stopped") => return Some("not-stopped"),
                 _ => {}
             }
-        } else if h["bridge"]["upgrading"] == true {
-            return Some("upgrading");
-        } else {
-            return None;
         }
     }
     if let Some(since) = h["bridge"]["draining_since"].as_str()
@@ -1105,6 +1101,7 @@ fn seat_turn_text(seat: &Value) -> String {
 fn seat_wait_text(seat: &Value) -> String {
     let mut parts = Vec::new();
     let mut wait_is_hold = false;
+    let held_reason = seat["held"]["reason"].as_str().filter(|s| !s.is_empty());
     if let Some(waits) = seat.get("waits").filter(|v| v.is_object()) {
         let on = text(&waits["on"]);
         wait_is_hold = on == "hold";
@@ -1116,15 +1113,15 @@ fn seat_wait_text(seat: &Value) -> String {
         let extra = waits["reason"]
             .as_str()
             .or_else(|| waits["detail"].as_str())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| held_reason.filter(|_| wait_is_hold));
         if let Some(msg) = extra {
             let _ = write!(out, " ({})", single_line(msg, 128));
         }
         parts.push(out);
     }
-    if let Some(held) = seat.get("held").filter(|v| !wait_is_hold && v.is_object()) {
-        let reason = held["reason"].as_str().filter(|s| !s.is_empty());
-        let shown = match reason {
+    if !wait_is_hold && seat["held"].is_object() {
+        let shown = match held_reason {
             Some(msg) => format!("hold ({})", single_line(msg, 128)),
             None => "hold".into(),
         };
@@ -1629,8 +1626,14 @@ mod tests {
             "bridge": {"draining_since": "20261218T050000Z"}
         });
         let upgrading = json!({"bridge": {"upgrading": true}});
+        let mut stale_redraining = stale_drain.clone();
+        stale_redraining["bridge"]["draining_since"] = json!("20261218T090000Z");
+        let mut stale_upgrading = stale_redraining.clone();
+        stale_upgrading["bridge"]["upgrading"] = json!(true);
         assert_eq!(host_drain(&stopped), Some("stopped"));
         assert_eq!(host_drain(&stale_drain), None);
+        assert_eq!(host_drain(&stale_redraining), Some("draining"));
+        assert_eq!(host_drain(&stale_upgrading), Some("draining"));
         assert_eq!(host_drain(&rebooted), None);
         assert_eq!(host_drain(&draining), Some("draining"));
         assert_eq!(host_drain(&upgrading), Some("upgrading"));
@@ -1674,6 +1677,11 @@ mod tests {
             "held": {"reason": "cutover"}
         });
         assert_eq!(seat_wait_text(&same_hold), "hold (cutover)");
+        let hold_no_detail = json!({
+            "waits": {"on": "hold", "since": "20261218T100000Z"},
+            "held": {"reason": "kernel update", "queued": 1}
+        });
+        assert_eq!(seat_wait_text(&hold_no_detail), "hold (kernel update)");
         let retry_and_hold = json!({
             "waits": {"on": "build", "result": "not-run", "reason": "no builder"},
             "held": {"reason": "kernel update"}
