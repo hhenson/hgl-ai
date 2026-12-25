@@ -1,6 +1,7 @@
 //! `doc.notifier.report`, and the gate-speed report with its page, on the played clock.
 
 use super::*;
+use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_notifier::{gate_speed, report, schema};
 
 const SPEED: &str = "doc.notifier.gate-speed";
@@ -186,7 +187,10 @@ async fn a_gate_that_never_ends_holds_its_hour_for_some_hours_only() {
     // An earlier tick, given again, asks for nothing.
     gate_speed::ask(&hub, "20261218T090000Z").await.unwrap();
     assert_eq!(gate_speed::round(&hub, &repos).await, Ok(true));
-    fleet.after(6 * 3600);
+    // Six hours after it was asked, and not after the hour's end.
+    fleet.after((5 * 60 + 8) * 60);
+    assert_eq!(gate_speed::round(&hub, &repos).await, Ok(true));
+    fleet.after(60);
     assert_eq!(gate_speed::round(&hub, &repos).await, Ok(false));
     let state = gate_speed::state(&hub).await.unwrap().unwrap();
     let body = &state.reports[0].body;
@@ -194,6 +198,34 @@ async fn a_gate_that_never_ends_holds_its_hour_for_some_hours_only() {
     // The hour is fast by what is known, and that is not enough.
     assert_eq!(state.lift, None);
     assert_eq!(state.reports.len(), 1);
+
+    // It holds no later hour: that one is reported at once, whole, and can end the freeze.
+    fleet.build("1510", "linux", "fail", "1540", 5).await;
+    fleet.build("1520", "macos", "fail", "1540", 5).await;
+    fleet.after(51 * 60);
+    gate_speed::ask(&hub, "20261218T160000Z").await.unwrap();
+    assert_eq!(gate_speed::round(&hub, &repos).await, Ok(false));
+    let state = gate_speed::state(&hub).await.unwrap().unwrap();
+    let partial = |h: &gate_speed::Hour| h.body.contains("Coverage partial.");
+    let partial: Vec<_> = state.reports.iter().map(partial).collect();
+    // The hours to 15:00 were in its time, and the one to 16:00 was not.
+    assert_eq!(partial, [true, true, true, true, true, true, false]);
+    let lift = state.lift.unwrap().end;
+    assert_eq!(utc_stamp(lift), "20261218T160000Z");
+}
+
+/// The scheduler's clock can be ahead of the notifier's.
+#[tokio::test]
+async fn an_hour_is_not_reported_before_it_is_over_here() {
+    let fleet = Fleet::timed(10 * 60 - 1).await;
+    let hub = fleet.notifier();
+    let repos = ["demo".to_owned()];
+    gate_speed::ask(&hub, "20261218T100000Z").await.unwrap();
+    assert_eq!(gate_speed::round(&hub, &repos).await, Ok(true));
+    let state = gate_speed::state(&hub).await.unwrap().unwrap();
+    assert!(state.reports.is_empty());
+    fleet.after(60);
+    assert_eq!(gate_speed::round(&hub, &repos).await, Ok(false));
 }
 
 #[tokio::test]

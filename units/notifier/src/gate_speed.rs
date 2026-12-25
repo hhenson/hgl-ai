@@ -136,8 +136,12 @@ pub async fn round(hub: &dyn Hub, repos: &[String]) -> hub::Result<bool> {
     };
     for end in pending_hours(state.through, state.asked) {
         let now = hub.clock().now();
+        if now < end {
+            // The scheduler's clock is ahead of this one: the hour is not over here.
+            return Ok(true);
+        }
         let report = build_speed::read(hub, Windows::hour(end), now, repos).await?;
-        if report.awaiting(now) {
+        if report.awaiting() {
             return Ok(true);
         }
         let body = format!("Hourly gate speed\n\n{}", report.markdown());

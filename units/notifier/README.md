@@ -197,8 +197,9 @@ hour before it. `hgl-ai report list --gate-speed` shows the last 24 hours' repor
   it that passed or failed. Its time is the `wall_ms` of both, without the waits between, and it
   counts in the hour in which the last one ended. v2 had both in one run. Reused work and a build
   with a step left out do not count.
-- **An hour waits** while a gate that was asked by its end has no result, at most 6 hours. Then it
-  is reported as partial. It is tried each minute, and no urgent event waits for it. Hours that were
+- **An hour waits** while a gate that was asked by its end has no result, up to 6 hours after the
+  gate was asked. Then the hours that ended in that time are reported as partial, and no later
+  hour counts that gate as open. It is tried each minute, and no urgent event waits for it. Hours that were
   missed are reported in their order at the next tick.
 - **The page.** The first hour in which the first repository has a median under 15 minutes on both
   platforms, and whose records are complete, sends the owner one urgent item,

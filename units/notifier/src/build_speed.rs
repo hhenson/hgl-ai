@@ -19,8 +19,8 @@ const PLATFORMS: [&str; 2] = ["linux", "macos"];
 const TARGET_MS: u64 = 15 * 60 * 1_000;
 /// A gate asked longer than this before both hours is not looked for.
 const LOOKBACK: Duration = Duration::days(1);
-/// How long an hour waits for the records of its gates. A builder or a tester that is gone
-/// does not hold the later hours for ever.
+/// How long after it was asked a gate without a result is waited for. One that a builder or
+/// a tester left behind holds no hour that ends later than that.
 const PATIENCE: Duration = Duration::hours(6);
 
 /// The hour that ends at `end` and the one before it. Each includes its end and not its start.
@@ -139,7 +139,8 @@ fn gate(build: &Record, tests: &[Record]) -> Gate {
                 .min_by_key(|t| (t.ended_at, t.id.clone()));
             match first {
                 Some(run) => {
-                    let both = build.wall_ms.zip(run.wall_ms).map(|(a, b)| a + b);
+                    let both = build.wall_ms.zip(run.wall_ms);
+                    let both = both.and_then(|(a, b)| a.checked_add(b));
                     sample(run, both)
                 }
                 None if tests.is_empty() || tests.iter().any(|t| t.status.active()) => {
@@ -155,14 +156,17 @@ fn gate(build: &Record, tests: &[Record]) -> Gate {
 #[derive(Debug, Default)]
 struct Coverage {
     unreadable: usize,
+    /// Gates that can still get their result.
     pending: usize,
+    /// Gates that got none in their time, which this hour was part of.
+    lost: usize,
     /// An unreadable record can be one of these repositories' gates.
     doubt: bool,
 }
 
 impl Coverage {
     fn complete(&self) -> bool {
-        !self.doubt && self.pending == 0
+        !self.doubt && self.pending + self.lost == 0
     }
 }
 
@@ -267,7 +271,14 @@ pub async fn read(
         let tests = tests.get(&build.id).map_or(&[][..], Vec::as_slice);
         match gate(build, tests) {
             Gate::Took(sample) => samples.push(sample),
-            Gate::Pending => coverage.pending += 1,
+            Gate::Pending => {
+                let until = asked_at(&build.id).map(|at| at + PATIENCE);
+                if until.is_some_and(|until| now < until) {
+                    coverage.pending += 1;
+                } else if until.is_some_and(|until| windows.end < until) {
+                    coverage.lost += 1;
+                }
+            }
             Gate::None => {}
             Gate::Unreadable => {
                 coverage.unreadable += 1;
@@ -323,9 +334,9 @@ fn aggregate(windows: Windows, repos: &[String], samples: &[Sample], coverage: C
 }
 
 impl Report {
-    /// Whether to read the hour again later: a gate that was asked in it has no result yet.
-    pub fn awaiting(&self, now: Time) -> bool {
-        self.coverage.pending > 0 && now < self.windows.end + PATIENCE
+    /// Whether to read the hour again later: a gate can still get its result.
+    pub fn awaiting(&self) -> bool {
+        self.coverage.pending > 0
     }
 
     pub fn freeze_lift(&self) -> bool {
@@ -387,7 +398,7 @@ impl Report {
                     false => "partial",
                 },
                 c.unreadable,
-                c.pending
+                c.pending + c.lost
             )
             .expect("writing to a String");
         }
@@ -516,6 +527,9 @@ mod tests {
         };
         assert_eq!(sample.wall_ms, 17 * 60_000);
         assert_eq!(sample.ended, at("20261215T072000Z"));
+        let mut corrupt = tests("pass", "20261215T072000Z", 1);
+        corrupt.wall_ms = Some(u64::MAX);
+        assert_eq!(gate(&build, &[corrupt]), Gate::Unreadable);
         let stopped = tests("stopped", "20261215T072000Z", 1);
         assert_eq!(gate(&build, &[stopped]), Gate::None);
         let mut partial = build.clone();

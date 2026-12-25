@@ -1,5 +1,6 @@
 use hgl_ai_kit::command::{Command, Ctx, Done};
 use hgl_ai_tree::command::Tree;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 struct ExampleHost(PathBuf);
@@ -21,8 +22,7 @@ impl Command for ExampleHost {
     }
 }
 
-#[test]
-fn command_examples() {
+fn unpack_contracts() -> (tempfile::TempDir, PathBuf, PathBuf) {
     // What the player reads is embedded (build.rs): a tester has no checkout.
     let data = tempfile::tempdir().unwrap();
     let contracts = data.path().join("contracts");
@@ -34,6 +34,12 @@ fn command_examples() {
     }
     let unit_toml = data.path().join("unit.toml");
     std::fs::write(&unit_toml, include_bytes!("../unit.toml")).unwrap();
+    (data, contracts, unit_toml)
+}
+
+#[test]
+fn command_examples() {
+    let (_data, contracts, unit_toml) = unpack_contracts();
     // Never run the examples against the operator's configured work root.
     // Leave Git unavailable here. The integration tier uses a real remote.
     let root = tempfile::tempdir().unwrap();
@@ -67,6 +73,93 @@ fn command_examples() {
                 .iter()
                 .any(|p| p.contains(&format!("cmd.tree.{cmd}.examples/ok/")))
         );
+    }
+}
+
+#[test]
+fn free_in_use_matches_the_contract() {
+    let (_data, contracts, _) = unpack_contracts();
+    let roots = [contracts];
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.toml");
+    std::fs::write(
+        &host,
+        format!(
+            "[tree]\nhost='host-a'\nwork_root='{}'\nclone_url='{{repo}}'\n",
+            root.path().display()
+        ),
+    )
+    .unwrap();
+    let repo = format!("AKIA{}", "0".repeat(16));
+    let secret_dir = root.path().join(format!(".tasks/{repo}#12/{repo}#12"));
+    let turn_holder = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": repo,
+            "issue": 12
+        },
+        "turn": format!("20261219T090000Z-host-a-impl-{repo}-12-1-1")
+    });
+    let build_holder = json!({"kind": "build", "build": "20261219-085000-4c2a19"});
+    let run_holder = json!({"kind": "run", "run": "20261219-085100-c0ffee"});
+    let caller_build = json!({"kind": "build", "build": "20261219-090500-ab12cd"});
+    let caller_turn = json!({
+        "kind": "turn",
+        "seat": {
+            "kind": "worker",
+            "role": "impl",
+            "repo": "demo",
+            "issue": 12
+        },
+        "turn": "20261219T090000Z-host-a-impl-demo-12-1-1"
+    });
+    let cases = [
+        (
+            secret_dir,
+            format!("host-a={repo}=12"),
+            turn_holder,
+            caller_build,
+        ),
+        (
+            root.path().join(".tasks/demo#12/demo#12"),
+            "host-a=demo=12".to_owned(),
+            build_holder,
+            caller_turn.clone(),
+        ),
+        (
+            root.path().join(".tasks/demo#12/demo#12-test"),
+            "host-a=demo=12=test".to_owned(),
+            run_holder,
+            caller_turn,
+        ),
+    ];
+    let argv = ["tree", "free", "--request", "-", "--json"].map(str::to_owned);
+    for (dir, key, holder, user) in cases {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("user.json"), holder.to_string()).unwrap();
+        let request = json!({"key": key, "user": user});
+        let input = request.to_string();
+        let mut out = Vec::new();
+        let code = hgl_ai_kit::command::run(
+            &ExampleHost(host.clone()),
+            &argv,
+            &mut input.as_bytes(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        let result: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((code, &result["code"]), (1, &json!("in-use")), "{result}");
+        assert_eq!(result["holder"], holder, "{result}");
+        let record = json!({
+            "args": ["--request", "-", "--json"],
+            "request": request,
+            "exit": code,
+            "result": result,
+        });
+        let errors = hgl_ai_kit::testing::contract::check(&roots, "cmd.tree.free.v1", &record);
+        assert!(errors.is_empty(), "{key}: {errors:?}\n{record}");
     }
 }
 
