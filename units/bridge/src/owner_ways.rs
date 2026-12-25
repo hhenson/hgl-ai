@@ -2,6 +2,19 @@
 //! rows of `ways` in the rules, as a turn's request gives them. [`ways`] is the unit's ways out.
 use super::*;
 use bindings::list;
+use sha2::{Digest, Sha256};
+
+/// The id of a line in a request. The rules can still hold a row from before they checked
+/// the ids (units/rules/src/ways.rs), which `cmd.roles.turn` refuses. Its text counts all
+/// the same, so it goes under a stand-in that is the same each time.
+fn line_id(id: &str) -> String {
+    let fits = |c: char| c.is_ascii_alphanumeric() || "_.=-".contains(c);
+    if (1..=100).contains(&id.len()) && !id.starts_with(['.', '=']) && id.chars().all(fits) {
+        return id.into();
+    }
+    let digest = hex::encode(Sha256::digest(id));
+    format!("way-{}", &digest[..16])
+}
 
 /// The lines of `ways` that are for `role`, and those for all.
 fn lines(ways: &Value, role: &str) -> Vec<Value> {
@@ -11,13 +24,12 @@ fn lines(ways: &Value, role: &str) -> Vec<Value> {
     };
     let rows = ways.as_object().into_iter().flatten();
     rows.filter(|(_, row)| ours(row))
-        .map(|(id, row)| json!({"id":id,"text":row["text"]}))
+        .map(|(id, row)| json!({"id":line_id(id),"text":row["text"]}))
         .collect()
 }
 
 /// What a turn of `role` is given of `ways`, the section of the rules at `revision`: its
-/// lines whole. `binding` is the one that the turn runs under, where the seat has one. If its
-/// session goes on, `since` says what changed after what that session was given last. With
+/// lines whole. `binding` is the one whose session the turn goes on with, if any. Then `since` says what changed after what that session was given last. With
 /// every line taken back there are none, and `since` alone says so. None: there is nothing
 /// to say.
 pub(super) fn given(
@@ -75,6 +87,32 @@ mod tests {
         for none in [&one, &json!({}), &Value::Null] {
             assert_eq!(given(none, 4, "reviewer", None), None);
         }
+    }
+
+    #[test]
+    fn an_id_that_the_request_cannot_have_gets_a_stand_in() {
+        let long = "x".repeat(101);
+        for id in ["a b", "", ".a", "=a", "é", &long] {
+            let fit = line_id(id);
+            assert!(fit.starts_with("way-") && fit.len() == 20, "{id}: {fit}");
+            assert_eq!(line_id(&fit), fit);
+        }
+        assert_ne!(line_id("a b"), line_id("a  b"));
+        for id in ["short-first", "_a.b=c", &long[..100]] {
+            assert_eq!(line_id(id), id);
+        }
+        // The request's contract takes the line.
+        let p = kit::testing::player::Player::new(&["../../contracts".into()]).unwrap();
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let mut turn = examples
+            .into_iter()
+            .map(|e| e.value)
+            .find(|v| v["request"].get("ways").is_some())
+            .unwrap();
+        let ways = json!({"a b":{"text":"Short.","roles":["all"]}});
+        turn["request"]["ways"] = given(&ways, 4, "deputy", None).unwrap();
+        let faults = p.contracts.check_value("cmd.roles.turn.v2", &turn);
+        assert!(faults.is_empty(), "{faults:?}");
     }
 
     #[test]

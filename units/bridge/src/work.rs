@@ -298,6 +298,13 @@ async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
 }
 
 impl Order<'_> {
+    /// Whether it is a reviewer's first round, or that again: roles starts a new session for
+    /// it beside a saved one (`Job::resume`). A note that names no round is of the first.
+    fn first_review(&self) -> bool {
+        let round = |msg: &Message| msg.body["review"]["round"].as_u64().unwrap_or(1);
+        self.cfg.role == "reviewer" && self.note.is_some_and(|(msg, _)| round(msg) == 1)
+    }
+
     /// None while a required input is not there yet: the task's text for a
     /// new session, or the handoff record that the document names.
     pub async fn job(&self, bus: &Bus) -> Result<Option<Job>> {
@@ -436,7 +443,7 @@ impl Order<'_> {
             }
         }
         if models {
-            let binding = bindings::in_force(value);
+            let binding = bindings::in_force(value).filter(|_| !self.first_review());
             let given = owner_ways::given(self.ways, self.rules, &cfg.role, binding);
             if let Some(ways) = given {
                 turn["ways"] = owner_ways::kept(&ways);
@@ -1477,8 +1484,15 @@ pub(super) fn ended(
         if let Some(session) = result["run"].get("session") {
             bound["session"] = session.clone();
             // A turn that ran no model gave its session nothing: the next one says it again.
-            if let Some(ways) = turn.get("ways") {
-                bound["ways"] = ways.clone();
+            // A new session that was given none knows nothing of the one before.
+            match (turn.get("ways"), bound.as_object_mut()) {
+                (Some(ways), Some(bound)) => {
+                    bound.insert("ways".into(), ways.clone());
+                }
+                (None, Some(bound)) => {
+                    bound.remove("ways");
+                }
+                _ => {}
             }
         }
         if let Some(layers) = result.get("layers") {

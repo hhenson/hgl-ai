@@ -25,13 +25,23 @@ contracts in the program"), so an old and a new bridge on one host each read the
 own. It reads no contracts directory. The key `contracts`, which install still
 writes for an older bridge, is accepted and not read.
 
-One bridge serves from a data directory: it holds `bridge.lock` there, and a
-second one ends at once. The boot that it states is the machine's, so a restart
-of the program is not a new boot, and a stopped drain stays stopped, also where the
-clock was set in between: a boot is known by its id, and by its time only where the
-host or the stored answer has no id.
+One bridge serves from a data directory: it holds `bridge.lock` there. One that
+starts while another has the lock is a standby (`src/standby.rs`, hgl-ai#4952): it
+sends its `up`, tells the service manager that it is ready and answers `health`, whose
+`standby` check says so. It takes no seat, note or bind, writes no report and no drain
+record, and gives any other request back, which comes again after `return_after_s`.
+Once the other has ended, however it ended, the standby takes the lock and starts as
+any bridge does, with an `up` of its own again. A signal ends a standby at once with
+exit 0, also while it answers `health` or takes over, and a start that then fails ends
+it with the error. It does not wait for its last pull, as a kill does not: a request
+that the hub gives to that pull comes again only after the hub's acknowledgement wait.
 
-SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+The boot that a bridge states is the machine's, so a restart of the program is not a
+new boot, and a stopped drain stays stopped, also where the clock was set in between:
+a boot is known by its id, and by its time only where the host or the stored answer
+has no id.
+
+SIGTERM or SIGINT ends a bridge with exit 0. Running turns are cut short, as by a
 crash, and the next start recovers them. It ends with an error, for its service
 manager to start it again, when the seat loop or the request service stops or
 the hub cannot be reached (exit 10).
@@ -454,6 +464,9 @@ for all. With none there is no `ways`.
 - The binding keeps `ways`, the revision and the lines given last, beside its session. They
   are written with the end of a turn that names its session, so a change is given again after
   a turn that ran no model or was cut short.
+- A reviewer's first round, or that again, has a new session beside a saved one: no `since`.
+- A row whose id `cmd.roles.turn` refuses, from before the rules checked them, goes under a
+  stand-in id, `way-` and a digest of its own.
 - A control seat's own turn has a new session each time, the deputy's too: it gets no `since`.
 
 ### The deputy
@@ -470,8 +483,9 @@ and writes no handoff.
   passes. That document's other causes are of a worker's place, or are looked at here (holds,
   the age of a reading). Without the document the bridge's own readings decide.
 - **A `note.wake` of the notifier** starts a turn as the owner's words do. It names no model,
-  so it takes the default. One to another seat, or from another sender, is terminated with a
-  warning, and `move` refuses one.
+  so it takes the default. One to another seat, or from another sender, is terminated. A
+  control seat states it as dropped, also where the note waited as the rules gave the
+  deputy's name to that seat. `move` refuses one.
 - **With no free account the note waits,** and the notes after it wait behind it, over all
   threads. The last later note of its own thread that names a model picks for it: where that
   row is free, the note goes on with it. An operator's `deliver` alone passes it. A note

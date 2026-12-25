@@ -105,3 +105,33 @@ async fn a_worker_whose_role_has_no_lines_gets_none_and_takes_no_wake() {
     running.stop().await.unwrap();
     w.check();
 }
+
+/// A first review again has a new session beside the saved one, and the round after it goes
+/// on with that. Neither is told of a line that only the session before them had.
+#[tokio::test(start_paused = true)]
+async fn a_first_review_again_is_not_told_of_a_line_taken_back() {
+    let mut w = W::new().await;
+    let one = w.ways(json!({"plain":way("Plain words.", "all")})).await;
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[review-demo#12]","result_ok":true}}));
+    for (id, round) in [("one", 1), ("again", 1), ("two", 2)] {
+        if id == "again" {
+            w.ways(json!({})).await;
+        }
+        let body = json!({"text":"look","review":{"round":round}});
+        let place = w.note("review", id, "note.review", body).await;
+        w.h.ack(&place).await;
+    }
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["one", "again", "two"]);
+    let first = json!({"revision":one,"lines":[line("plain", "Plain words.")]});
+    assert_eq!(runs[0]["ways"], first);
+    for run in &runs[1..] {
+        assert_eq!(run["binding"]["session"], "model-a-[review-demo#12]");
+        assert!(run.get("ways").is_none());
+    }
+    running.stop().await.unwrap();
+    w.check();
+}

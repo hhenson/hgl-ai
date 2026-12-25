@@ -443,6 +443,18 @@ pub(super) fn releases(by: &Senders, value: &Value, msg: &Message) -> bool {
         .any(|a| waiting(a) && settles(by, value, a, msg))
 }
 
+/// Give up a wake that the seat of `cfg` does not take, and state that: it can have been
+/// stated as taken, while the seat was the deputy's.
+async fn turn_away(bus: &Bus, cfg: &SeatConfig, d: Delivery) -> Result<()> {
+    let msg = d.message.as_ref().ok().context("no message")?;
+    let (id, from, name) = (&msg.env.id, &msg.env.sender, &cfg.name);
+    let why = "a wake is the notifier's, to the deputy alone";
+    tracing::warn!("{name} takes no wake {id} from {from}: {why}");
+    let of = format!("{name}\0{id}");
+    completion::given_up(bus, (id, Some(msg)), &cfg.seat(), &of, why).await?;
+    Ok(d.term().await?)
+}
+
 impl SeatRt {
     pub async fn take_seat(opts: &Options, bus: &Bus, cfg: SeatConfig) -> Result<Option<Self>> {
         let path = opts
@@ -602,11 +614,7 @@ impl SeatRt {
             return Ok(d.term().await?);
         }
         if !deputy::takes(&self.cfg, msg) {
-            let (id, from, name) = (&msg.env.id, &msg.env.sender, &self.cfg.name);
-            tracing::warn!(
-                "{name} takes no wake {id} from {from}: it is the notifier's to the deputy"
-            );
-            return Ok(d.term().await?);
+            return turn_away(bus, &self.cfg, d).await;
         }
         match passed::arrived(bus, &self.cfg.name, &self.known, d).await? {
             Some((d, moved)) => self.take_in(bus, d, moved).await,
@@ -753,6 +761,16 @@ impl SeatRt {
         }
         if self.retiring || self.running.is_some() || self.desk.forgetting {
             return Ok(());
+        }
+        // The rules can have given the deputy's name to another seat since a wake came.
+        let astray = |d: &Delivery| {
+            let msg = d.message.as_ref();
+            msg.is_ok_and(|msg| !deputy::takes(&self.cfg, msg))
+        };
+        while let Some(i) = self.pending.iter().position(astray) {
+            // Where that fails the hub gives it again, and it is turned away as it comes.
+            let d = self.pending.remove(i).context("no note")?;
+            turn_away(bus, &self.cfg, d).await?;
         }
         if self.close_again(bus, state, opts, turns).await? {
             return Ok(());

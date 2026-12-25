@@ -264,6 +264,47 @@ async fn a_wake_starts_a_turn_of_the_deputy_alone() {
     w.check();
 }
 
+/// A wake waits at the deputy, and the rules give the deputy another name and its old one to
+/// a designer. The designer has no turn on it.
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_waits_is_given_up_where_the_seat_is_the_deputys_no_more() {
+    let mut w = chat(chat_rules()).await;
+    let late = w.hours(5);
+    let both = [
+        ("login", "model-a", late.as_str()),
+        ("spare", "model-a", late.as_str()),
+    ];
+    w.accounts(spent(&both)).await;
+    let running = w.start().await;
+    let hub = w.h.p.connect("notifier");
+    let note = Draft::new("note.wake", wake()).id("wake");
+    let woken = hub.send_note("deputy", note).await.unwrap().place;
+    w.waits(&["wake"]).await;
+    let mut rules = chat_rules();
+    rules["deputy"]["name"] = json!("chat");
+    let row = json!({"name":"deputy","role":"designer","model":"model-a","account":"login"});
+    rules["seat"].as_array_mut().unwrap().push(row);
+    w.h.change(rules).await;
+    w.h.p
+        .hub
+        .until(|hub| hub.events(&woken).contains(&Ev::Term))
+        .await;
+    let hub = w.h.p.connect("coordinator");
+    let note = Draft::new("note.assign", json!({"text":"work"})).id("work");
+    let work = hub.send_note("deputy", note).await.unwrap().place;
+    w.h.ack(&work).await;
+    let runs = w.roles.runs();
+    assert_eq!(notes_of(&runs), ["work"]);
+    assert_eq!(runs[0]["role"], "designer");
+    let mut stated = w.h.events("evt.bridge.note");
+    stated.retain(|m| m.body["note"] == "wake");
+    let states: Vec<_> = stated.iter().map(|m| m.body["state"].clone()).collect();
+    assert_eq!(states, ["taken", "ended"]);
+    assert_eq!(stated[1].body["end"], "drop");
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// Points 3 and 4: the first account is spent and the second free, then none is.
 #[tokio::test(start_paused = true)]
 async fn a_note_takes_the_next_account_and_waits_where_none_is_free() {
