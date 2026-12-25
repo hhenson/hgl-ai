@@ -143,6 +143,7 @@ if [ -f "sends.$n" ]; then
   IFS= read -r reply <&3
   exec 3>&-
 fi
+if [ -p "gate.$n" ]; then read -r _ < "gate.$n"; fi
 if [ -f "hold.$n" ]; then read -r line || exit 1; fi
 out=$(fill "$answer")
 echo "$out"
@@ -213,6 +214,19 @@ impl Script {
     }
     fn hold(&self, run: usize) {
         std::fs::write(self.0.join(format!("hold.{run}")), "").unwrap();
+    }
+    /// Hold run N after preparation until [`Self::release`] opens its gate.
+    fn gate(&self, run: usize) {
+        let path = self.0.join(format!("gate.{run}"));
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    async fn release(&self, run: usize) {
+        let path = self.0.join(format!("gate.{run}"));
+        tokio::task::spawn_blocking(move || std::fs::write(path, "\n").unwrap())
+            .await
+            .unwrap();
     }
     /// Run N has the bridge send `message` while it runs.
     fn sends(&self, run: usize, message: Value) {
@@ -2305,6 +2319,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     assert_eq!(usage.body["binding"], 1);
     assert_eq!(usage.body["seat"], json!(worker("impl")));
     assert_eq!(usage.body["turn"], end["id"]);
+    assert_eq!(usage.body["account"], "7a3c9e1b2d44");
     assert_eq!(usage.env.from_seat(), Some(worker("impl")));
     assert_eq!(m.body["purpose"], "ready");
     running.stop().await.unwrap();

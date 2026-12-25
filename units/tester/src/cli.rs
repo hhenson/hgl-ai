@@ -1,7 +1,7 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{Platform, StepStatus, Summary, check_build_id, check_repo, new_build_id},
+    build::{Platform, StepStatus, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
     service::{Tester, Worker, records, resources::IN_FORCE, way_out},
@@ -17,7 +17,7 @@ use hgl_ai_kit::{
     testing::player::Contracts,
     way::{self, SKIP, UNSKIP},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -403,9 +403,13 @@ fn next_value<'a>(
     inline: Option<&'a str>,
     iter: &mut std::slice::Iter<'a, String>,
 ) -> Result<&'a str> {
-    inline
-        .or_else(|| iter.next().map(String::as_str))
-        .ok_or_else(|| usage(format!("{flag} needs a value")))
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    match iter.next().map(String::as_str) {
+        Some(value) if !value.starts_with('-') => Ok(value),
+        _ => Err(usage(format!("{flag} needs a value"))),
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -540,34 +544,59 @@ fn timing(times: &mut [u64]) -> StepStats {
     }
 }
 
-fn summarize(runs: &[Summary]) -> Stats {
-    let mut run_times: Vec<u64> = runs.iter().map(|r| r.wall_ms).collect();
-    let overall = timing(&mut run_times);
+#[derive(Deserialize)]
+struct SpeedStep {
+    name: String,
+    status: StepStatus,
+    #[serde(default)]
+    wall_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SpeedRun {
+    host: String,
+    #[serde(default)]
+    wall_ms: Option<u64>,
+    #[serde(default)]
+    steps: Vec<SpeedStep>,
+}
+
+fn summarize(runs: &[SpeedRun]) -> Option<Stats> {
+    let mut run_times = Vec::new();
     let mut by_step: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    let mut hosts = BTreeSet::new();
     for run in runs {
+        let mut measured = false;
+        if let Some(ms) = run.wall_ms {
+            run_times.push(ms);
+            measured = true;
+        }
         for step in &run.steps {
-            if step.status == StepStatus::Pass {
-                by_step.entry(&step.name).or_default().push(step.wall_ms);
+            if let (StepStatus::Pass, Some(ms)) = (step.status, step.wall_ms) {
+                by_step.entry(&step.name).or_default().push(ms);
+                measured = true;
             }
         }
+        if measured && hgl_ai_kit::hub::is_seat(&run.host) {
+            hosts.insert(run.host.clone());
+        }
     }
+    if run_times.is_empty() && by_step.is_empty() {
+        return None;
+    }
+    let overall = timing(&mut run_times);
     let mut steps = BTreeMap::new();
     for (name, mut times) in by_step {
         steps.insert(name.to_owned(), timing(&mut times));
     }
-    Stats {
+    Some(Stats {
         count: overall.count,
         median_ms: overall.median_ms,
         p90_ms: overall.p90_ms,
         max_ms: overall.max_ms,
-        hosts: runs
-            .iter()
-            .map(|r| &r.host)
-            .filter(|h| hgl_ai_kit::hub::is_seat(h))
-            .cloned()
-            .collect(),
+        hosts,
         steps,
-    }
+    })
 }
 
 fn speed_key(r: &Value) -> String {
@@ -582,7 +611,7 @@ fn speed_key(r: &Value) -> String {
 }
 
 fn speed_report(rows: &[Value], filter: &SpeedFilter<'_>) -> Result<Value> {
-    let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<SpeedRun>> = BTreeMap::new();
     for r in rows.iter().filter(|r| {
         r["status"] == "pass"
             && r["reused"].is_null()
@@ -591,12 +620,14 @@ fn speed_report(rows: &[Value], filter: &SpeedFilter<'_>) -> Result<Value> {
             && filter.unit.is_none_or(|u| r["unit"] == u)
             && filter.platform.is_none_or(|p| p.matches(r))
     }) {
-        let summary: Summary = serde_json::from_value(r.clone())?;
-        groups.entry(speed_key(r)).or_default().push(summary);
+        let run: SpeedRun = serde_json::from_value(r.clone())?;
+        groups.entry(speed_key(r)).or_default().push(run);
     }
     let mut report = BTreeMap::new();
     for (k, runs) in &groups {
-        report.insert(k.as_str(), summarize(runs));
+        if let Some(stats) = summarize(runs) {
+            report.insert(k.as_str(), stats);
+        }
     }
     Ok(serde_json::to_value(report)?)
 }
@@ -617,9 +648,8 @@ pub(crate) async fn client(
                     && filter.status.is_none_or(|s| r["status"] == s.as_str())
                     && filter.platform.is_none_or(|p| p.matches(r))
             });
-            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
-            if let Some(limit) = filter.limit {
-                rows.truncate(limit);
+            if let Some(drop) = filter.limit.and_then(|n| rows.len().checked_sub(n)) {
+                rows.drain(..drop);
             }
             display(rows.into())
         }
@@ -1229,20 +1259,20 @@ mod list_and_speed {
         assert_eq!(
             list(&[]).await,
             [
-                "20261218-100005-000005",
-                "20261218-100004-000004",
-                "20261218-100003-000003",
-                "20261218-100002-000002",
                 "20261218-100001-000001",
+                "20261218-100002-000002",
+                "20261218-100003-000003",
+                "20261218-100004-000004",
+                "20261218-100005-000005",
             ]
         );
         assert_eq!(
             list(&["builder"]).await,
             [
-                "20261218-100005-000005",
-                "20261218-100004-000004",
-                "20261218-100002-000002",
                 "20261218-100001-000001",
+                "20261218-100002-000002",
+                "20261218-100004-000004",
+                "20261218-100005-000005",
             ]
         );
         let got = list(&["--repo", "other"]).await;
@@ -1256,7 +1286,7 @@ mod list_and_speed {
         let got = list(&["--platform=macos-aarch64"]).await;
         assert_eq!(got, ["20261218-100003-000003"]);
         let got = list(&["--limit", "2"]).await;
-        let two = ["20261218-100005-000005", "20261218-100004-000004"];
+        let two = ["20261218-100004-000004", "20261218-100005-000005"];
         assert_eq!(got, two);
         let combined = [
             "--repo=hgl-ai",
@@ -1276,6 +1306,10 @@ mod list_and_speed {
             &["test", "list", "-x"],
             &["test", "list", "a", "b"],
             &["test", "list", "--repo"],
+            &["test", "list", "--repo", "--unknown"],
+            &["test", "list", "--repo", "--status"],
+            &["test", "list", "--repo", "--status", "pass"],
+            &["test", "list", "--repo", "-x"],
             &["test", "list", "--repo", ""],
             &["test", "list", "--repo", ".bad"],
             &["test", "list", "--repo", "a", "--repo", "b"],
@@ -1295,6 +1329,7 @@ mod list_and_speed {
             &["test", "speed", "--repo", "hgl-ai"],
             &["test", "speed", "a", "b"],
             &["test", "speed", "--platform"],
+            &["test", "speed", "--platform", "--unknown"],
             &["test", "speed", "--platform", "plan9"],
             &[
                 "test",
@@ -1513,5 +1548,115 @@ mod list_and_speed {
 
         let none = speed(&["builder", "--platform", "macos"]).await;
         assert_eq!(none, json!({}));
+    }
+
+    #[tokio::test]
+    async fn speed_ignores_missing_wall_ms_and_keeps_explicit_zero() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let speed = async |args: &[&str]| -> Value {
+            let w = words(args);
+            let done = client(&tester, "speed", &w, None).await.unwrap();
+            done.value
+        };
+
+        // Valid contract example with neither run wall_ms nor step wall_ms.
+        let unmeasured = include_str!(
+            "../../../contracts/tester/doc.tester.run.v2.examples/ok/ready-worker.json"
+        );
+        let unmeasured: Value = serde_json::from_str(unmeasured).unwrap();
+        let id = unmeasured["id"].as_str().unwrap();
+        let name = format!("doc.tester.run.{id}");
+        tester.doc_create(&name, unmeasured).await.unwrap();
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Same group: one run with measured wall_ms but stripped step wall_ms,
+        // and one run with measured run and step durations.
+        let stripped = run_row(
+            Fixture {
+                id: "20261220-020300-cd0001",
+                repo: "demo",
+                unit: "demo",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 4000,
+            },
+            json!([{"name": "unit", "status": "pass"}]),
+        );
+        let name = "doc.tester.run.20261220-020300-cd0001";
+        tester.doc_create(name, stripped).await.unwrap();
+
+        let measured = run_row(
+            Fixture {
+                id: "20261220-020400-cd0002",
+                repo: "demo",
+                unit: "demo",
+                host: "test-b",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 2000,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 1500}]),
+        );
+        let name = "doc.tester.run.20261220-020400-cd0002";
+        tester.doc_create(name, measured).await.unwrap();
+
+        // Explicit zero durations are measured and must be counted.
+        let zero = run_row(
+            Fixture {
+                id: "20261220-020500-cd0003",
+                repo: "zero",
+                unit: "fast",
+                host: "test-z",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 0,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 0}]),
+        );
+        let name = "doc.tester.run.20261220-020500-cd0003";
+        tester.doc_create(name, zero).await.unwrap();
+
+        let report = speed(&[]).await;
+        assert_eq!(
+            report["demo/demo/linux-x86_64"],
+            json!({
+                "count": 2,
+                "median_ms": 3000.0,
+                "p90_ms": 4000,
+                "max_ms": 4000,
+                "hosts": ["test-a", "test-b"],
+                "steps": {
+                    "unit": {
+                        "count": 1,
+                        "median_ms": 1500.0,
+                        "p90_ms": 1500,
+                        "max_ms": 1500
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            report["zero/fast/linux-x86_64"],
+            json!({
+                "count": 1,
+                "median_ms": 0.0,
+                "p90_ms": 0,
+                "max_ms": 0,
+                "hosts": ["test-z"],
+                "steps": {
+                    "unit": {
+                        "count": 1,
+                        "median_ms": 0.0,
+                        "p90_ms": 0,
+                        "max_ms": 0
+                    }
+                }
+            })
+        );
     }
 }
