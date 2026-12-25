@@ -282,6 +282,14 @@ impl Rig {
         assert_eq!(bound["state"], "done", "{bound}");
     }
 
+    /// The health of the program that came up as `id`, the only one that runs.
+    async fn health(&self, id: &Value) -> Value {
+        let health = self.ask(&self.operator, "req.bridge.health", json!({}));
+        let health = health.await["value"].take();
+        assert_eq!(health["id"], *id, "{health}");
+        health
+    }
+
     /// The events of `kind` that the hub holds now.
     async fn published(&self, kind: &str) -> Vec<Message> {
         let through = self.operator.events_tail().await.unwrap();
@@ -460,6 +468,11 @@ fn worker() -> Seat {
     }
 }
 
+fn is_standby(health: &Value) -> bool {
+    let checks = health["checks"].as_array().unwrap();
+    checks.iter().any(|c| c["name"] == "standby")
+}
+
 /// The next event that `wanted` takes.
 async fn next(events: &mut Deliveries, wanted: impl Fn(&Value) -> bool) -> Message {
     loop {
@@ -543,12 +556,6 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
             "task":{"repo":"demo","issue":12},"size_bytes":912,"build_bytes":null}]});
     assert_eq!(room.body, expected);
 
-    // One data directory has one bridge, and it does not wait for the place.
-    let second = rig.command().output().unwrap();
-    assert_eq!(second.status.code(), Some(1));
-    let why = String::from_utf8(second.stderr).unwrap();
-    assert!(why.contains("another bridge"), "{why}");
-
     rig.bind().await;
     rig.note("first", "note.assign").await;
     let ended = next(&mut turns, |b| b["phase"] == "ended").await;
@@ -587,6 +594,70 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let doc = bridge.doc_get(DOC).await.unwrap().unwrap();
     assert_eq!(doc.value["cleared"], true);
     assert!(running.stop().success());
+}
+
+/// A roll of the built program (hgl-ai#4952). The test holds the lock as the bridge
+/// before would, so health has one program to answer it.
+#[tokio::test]
+async fn a_second_program_stands_by_until_the_first_one_ends() {
+    let rig = Rig::new().await;
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    fs::create_dir_all(rig.dir.path().join("bridge")).unwrap();
+    let before = fs::File::create(rig.dir.path().join("bridge/bridge.lock")).unwrap();
+    before.try_lock().unwrap();
+    let first = Program::start(&rig);
+    let up = next(&mut ups, |_| true).await;
+    assert!(is_standby(&rig.health(&up.body["id"]).await));
+    drop(before);
+    let served = next(&mut ups, |_| true).await;
+    assert_eq!(served.body["pid"], up.body["pid"]);
+    assert!(!is_standby(&rig.health(&served.body["id"]).await));
+    rig.bind().await;
+
+    let second = Program::start(&rig);
+    let up = next(&mut ups, |_| true).await;
+    rig.note("beside", "note.assign").await;
+    assert_eq!(turns_of(&mut turns, 1).await, ["beside"]);
+    rig.bind().await;
+    assert!(first.stop().success());
+    // It served nothing before: it comes up again as it takes over.
+    let served = next(&mut ups, |_| true).await;
+    assert_eq!(served.body["pid"], up.body["pid"]);
+    assert!(!is_standby(&rig.health(&served.body["id"]).await));
+    rig.note("after", "note.assign").await;
+    assert_eq!(turns_of(&mut turns, 1).await, ["after"]);
+    rig.bind().await;
+    assert!(second.stop().success());
+}
+
+/// The first one loses nothing, not even its running turn. No request is made after the
+/// first standby ends: the hub can still give one to a pull that nobody reads.
+#[tokio::test]
+async fn a_standby_that_is_stopped_or_killed_costs_the_first_one_nothing() {
+    let rig = Rig::new().await;
+    let gate = rig.gate();
+    let at_gate = rig.at_gate();
+    let mut ups = rig.events("ups", "evt.bridge.up").await;
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let first = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    rig.bind().await;
+    rig.note("gated", "note.assign").await;
+    at_gate.await.unwrap();
+
+    let stopped = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    assert!(stopped.stop().success());
+    let killed = Program::start(&rig);
+    next(&mut ups, |_| true).await;
+    drop(killed);
+    fs::write(&gate, "go\n").unwrap();
+    assert_eq!(turns_of(&mut turns, 1).await, ["gated"]);
+    assert_eq!(rig.runs("gated"), 1);
+    rig.note("later", "note.assign").await;
+    assert_eq!(turns_of(&mut turns, 1).await, ["later"]);
+    assert!(first.stop().success());
 }
 
 /// The listing walks every tree of the host, and the seat loop does not wait for it.

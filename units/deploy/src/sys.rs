@@ -5,6 +5,32 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+/// When a command expires.
+#[derive(Clone)]
+pub enum Expiry {
+    At(Instant),
+    /// Once a test sets it. Until then nothing expires.
+    #[cfg(feature = "integration")]
+    Set(std::sync::Arc<std::sync::OnceLock<Instant>>),
+}
+impl Expiry {
+    fn passed(&self) -> bool {
+        match self {
+            Expiry::At(end) => Instant::now() >= *end,
+            #[cfg(feature = "integration")]
+            Expiry::Set(end) => end.get().is_some(),
+        }
+    }
+    /// The time of it. One that is still to be set is waited for.
+    fn time(&self) -> Instant {
+        match self {
+            Expiry::At(end) => *end,
+            #[cfg(feature = "integration")]
+            Expiry::Set(end) => *end.wait(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
     pub program: String,
@@ -87,15 +113,19 @@ impl Output {
 }
 /// Exercise the native recovery runner in a mapped deploy account.
 #[cfg(feature = "integration")]
-pub fn run_deadline_fixture(cmd: Cmd, deadline: Instant) -> io::Result<Output> {
-    run_command(&cmd.finish_by(deadline))
+pub fn run_deadline_fixture(cmd: Cmd, expiry: Expiry) -> io::Result<Output> {
+    run_cancellable(&cmd, expiry)
 }
 
 pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
     let deadline = cmd
         .deadline
         .ok_or_else(|| io::Error::other("missing command deadline"))?;
-    if Instant::now() >= deadline {
+    run_cancellable(cmd, Expiry::At(deadline))
+}
+
+fn run_cancellable(cmd: &Cmd, expiry: Expiry) -> io::Result<Output> {
+    if expiry.passed() {
         return Ok(Output::expired());
     }
     // For recovery the caller owns
@@ -112,7 +142,7 @@ pub(crate) fn run_command(cmd: &Cmd) -> io::Result<Output> {
     #[cfg(not(unix))]
     let input = None;
 
-    run_until(cmd, input, deadline)
+    run_until(cmd, input, expiry)
 }
 
 /// A tool of the system, which gets no input. It stays in the group of this process, so
@@ -123,7 +153,7 @@ pub(crate) fn run_alone(cmd: &Cmd) -> io::Result<Output> {
         .ok_or_else(|| io::Error::other("missing command deadline"))?;
     let mut cmd = cmd.clone();
     cmd.in_group = true;
-    run_until(&cmd, None, deadline)
+    run_until(&cmd, None, Expiry::At(deadline))
 }
 
 #[cfg(feature = "integration")]
@@ -135,18 +165,22 @@ pub(crate) fn run_reserved(cmd: &Cmd, reservation: std::fs::File) -> io::Result<
     let deadline = cmd
         .deadline
         .ok_or_else(|| io::Error::other("missing install deadline"))?;
+    run_holding(cmd, reservation, Expiry::At(deadline))
+}
+
+fn run_holding(cmd: &Cmd, reservation: std::fs::File, expiry: Expiry) -> io::Result<Output> {
     // An expired caller cannot infer that sudo or the root helper stopped.
     // The open file description stays locked in every surviving copy.
-    run_until(cmd, Some(reservation.into()), deadline)
+    run_until(cmd, Some(reservation.into()), expiry)
 }
 
 #[cfg(feature = "integration")]
 pub fn run_reserved_fixture(
     cmd: Cmd,
     reservation: std::fs::File,
-    deadline: Instant,
+    expiry: Expiry,
 ) -> io::Result<Output> {
-    run_reserved(&cmd.finish_by(deadline), reservation)
+    run_holding(&cmd, reservation, expiry)
 }
 
 /// With a file as its input, and nothing that outlives an expired caller: the whole
@@ -155,17 +189,18 @@ pub(crate) fn run_with_input(cmd: &Cmd, input: std::fs::File) -> io::Result<Outp
     let deadline = cmd
         .deadline
         .ok_or_else(|| io::Error::other("missing command deadline"))?;
-    run_until(cmd, Some(input.into()), deadline)
+    run_until(cmd, Some(input.into()), Expiry::At(deadline))
 }
 
-fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<Output> {
+fn run_until(cmd: &Cmd, input: Option<Stdio>, expiry: Expiry) -> io::Result<Output> {
     // Neither spawn nor reaping a killed child has a bounded OS wait.
     // Keep ownership with the worker even when the caller must return.
     let (tx, rx) = mpsc::channel();
-    let cmd = cmd.clone();
+    let (cmd, end) = (cmd.clone(), expiry.clone());
     std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(exec(&cmd, input, deadline));
+        let _ = tx.send(exec(&cmd, input, &end));
     })?;
+    let deadline = expiry.time();
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) if Instant::now() < deadline => result,
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -175,7 +210,7 @@ fn run_until(cmd: &Cmd, input: Option<Stdio>, deadline: Instant) -> io::Result<O
     }
 }
 
-fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
+fn exec(cmd: &Cmd, input: Option<Stdio>, expiry: &Expiry) -> io::Result<Output> {
     let mut c = std::process::Command::new(&cmd.program);
     c.args(&cmd.args)
         .stdin(input.unwrap_or_else(Stdio::null))
@@ -188,7 +223,7 @@ fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
         use std::os::unix::process::CommandExt as _;
         c.process_group(0);
     }
-    if Instant::now() >= end {
+    if expiry.passed() {
         return Ok(Output::expired());
     }
     let mut child = c.spawn()?;
@@ -231,6 +266,7 @@ fn exec(cmd: &Cmd, input: Option<Stdio>, end: Instant) -> io::Result<Output> {
         let _ = child.wait();
         Ok(Output::expired())
     };
+    let end = expiry.time();
     let read = |rx: &mpsc::Receiver<Vec<u8>>| {
         rx.recv_timeout(end.saturating_duration_since(Instant::now()))
     };

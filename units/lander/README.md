@@ -579,10 +579,19 @@ Several asks have their gates at once, and landings stay one at a time (#4751, `
   the `main` of each, saved before its request leaves, so a restart repeats none after
   `main` moved. Once that `main` no longer counts, the gate is asked for on the one of now,
   whatever the earlier one answers.
-- **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead). An ask whose gate is under way lands before each ask after it.
-  One of those with its pass waits, and line 1 names the pull request ahead. An ask that lacks
-  other evidence, or whose gate the builder does not take, holds up no other. A gate runs once
-  the builder has its record: a lost reply or a lower `gates_ahead` costs it no place.
+- **They land in queue order**, but for a [late one](#a-gate-on-top-of-those-ahead) and for an
+  independent one (#4843). While an ask waits for its gate, a later one with every verdict lands
+  if neither [depends on](#a-gate-on-top-of-those-ahead) the other. So `usage` passes
+  `install`, and `rules` and `checks` do not. `repository`, `kit`, `contracts` and
+  `release` pass nothing that waits, and nothing passes them.
+- **That holds for each ask ahead that waits**: for its gate, for a place, for those that its
+  gate is to stand on, or with its pass for one ahead of it. So a landing makes no gate ahead
+  void, and nobody is passed over without end. One that may not pass waits, and line 1 names the
+  first pull request that holds it up. A gate that is still to be asked for is asked for before
+  anything lands past it.
+- An ask that lacks other evidence, or whose gate cannot be planned or is not taken by the
+  builder, holds up no other, wherever it is in the queue. A gate runs once the builder has its
+  record: a lost reply or a lower `gates_ahead` costs it no place.
 - **Which asks:** those that lack only their gate, in queue order. One with its pass takes no
   place.
 
@@ -603,8 +612,8 @@ such a base, and the gate is not run.
 - **A gate is kept** while its base differs from the one of now in no input. So a pass counts once
   those under it have landed, also as other merges or with other units in between. If one
   leaves, only the gates on top of it are asked for again. A pass that counts on `main`
-  already lets the ask land. While the gate of an ask before it is under way it cannot land,
-  and is gated on top meanwhile.
+  already lets the ask land. While an ask before it [holds it up](#gates-ahead) it is gated on
+  top meanwhile.
 - **A result decides nothing before its base counts on `main`.** A failure can be the fault of one
   below: the ask waits, line 5 says so, and no later ask is stacked on it. It ends the ask once
   those below have landed. The same goes for "not run".
@@ -1047,10 +1056,10 @@ recipe, main moves, an inventory does not fit, the designer's read is late, and 
 merged a newer main than the forge first shows, by whoever moved it.
 
 `ahead.rs` has three asks whose gates overlap, a `main` that moves under a gate, also under
-one that then fails, a restart between the gates, the order of the landings, a gate that no
-builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
+one that then fails, a restart between the gates, the order of the landings, which
+units pass one that waits and which do not, a gate that no builder takes, two asks for one unit and the figure `gates_ahead`. `ahead/stack.rs` has the gates
 on top of others: over a restart, a failure, a conflict, one that leaves, one that is late, a
-landing in between, a change of the checks, the figure `stack_ahead`, a base that the forge
+landing past them, a change of the checks, the figure `stack_ahead`, a base that the forge
 lost or does not let go, a fence that another holder moved, and a drop in the middle of a look.
 
 The integration tier runs isolated NATS servers and bare Git repositories.

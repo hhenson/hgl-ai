@@ -899,7 +899,7 @@ enum CapReply {
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,
-        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+        CapReply::Error(message) if matches!(status, 1 | 2 | 125 | 126 | 127) => {
             r.launched = None;
             r.error = Some(crate::redact::single_line(&message, 240));
             return Ok(());
@@ -1628,6 +1628,29 @@ dd if=/dev/zero bs=1048576 count="$1" >&2
                 assert_eq!(run.limit, Some("memory"))
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_125_is_a_refusal_without_a_result_and_the_commands_own_with_one() {
+        let apply = |lines: &str| {
+            let mut run = StepRun {
+                launched: Some(tokio::time::Instant::now().into_std()),
+                ..Default::default()
+            };
+            let reply = cap_output(lines.as_bytes(), io::sink()).unwrap();
+            apply_reply(&mut run, 125, reply).unwrap();
+            run
+        };
+        let why = "hgl-ai cap: not admitted: no room on this host";
+        let refused = apply(&format!("{why}\n"));
+        assert!(refused.launched.is_none() && refused.exit.is_none());
+        assert_eq!(refused.error.as_deref(), Some(why));
+
+        let result = serde_json::json!({"cap":"result","status":125,"command_status":125,
+            "memory_limit":false,"time_limit":false,"stopped":false});
+        let own = apply(&format!("{result}\n"));
+        assert!(own.launched.is_some() && own.error.is_none());
+        assert_eq!(own.exit, Some(125));
     }
 
     #[test]

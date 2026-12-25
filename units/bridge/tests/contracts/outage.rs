@@ -28,7 +28,7 @@ pub(super) struct Away {
 }
 
 impl Away {
-    fn new(h: &H, done: bool) -> Self {
+    pub(super) fn new(h: &H, done: bool) -> Self {
         Self::over(h.p.connect(&h.p.identity("bridge")), done)
     }
     pub(super) fn over(hub: Arc<dyn Hub>, done: bool) -> Self {
@@ -66,7 +66,7 @@ impl Away {
         self.lists.send_modify(|(_, ends)| *ends = n);
     }
     /// Go away at the first call for which `at` holds.
-    fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
+    pub(super) fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
         *self.down.lock().unwrap() = Some(Box::new(at));
     }
     /// Go away at no later call.
