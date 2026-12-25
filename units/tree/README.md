@@ -217,9 +217,9 @@ may be the claim of a running build. Another claim than that stays. Only the cla
 unreadable one moves to `salvage/user-<tree>-*/`. The record in the place is written first,
 as `released/<n>.pending`, and is `<n>.json` once the claim has ended. The next command that
 asks for the claim settles one that a stop left pending: it is finished, or dropped where
-nothing shows that the claim ended. A pending record that cannot be read, or whose number a
-finished one has, stops each such command as `user-unknown`, with its path. The records go
-with the place.
+nothing shows that the claim ended. A pending record that is not whole, that does not fit the
+claim in the tree, or whose number a finished one has, stops each such command as
+`user-unknown`, with its path. The records go with the place.
 
 It is refused as `running` while a process has its working directory or an open file below
 the tree, and as `not-known` where tree cannot look: on Linux in a PID namespace of its own,

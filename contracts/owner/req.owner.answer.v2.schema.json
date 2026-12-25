@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.owner.answer, v2 (hgl-ai#3964): the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does; and (#3947) `decide`, `correct`, `strike`, `record` and `model`; and, in v2 (hgl-ai#3964), `accept`, `decline` and `act`, with `proposal`, `shown`, `request`, `session` and `touched_at`: `type` is a closed list, so its new values take the next major number. The rest is v1's, unchanged. v1 stays while a sender sends it. An accept and an act are taken from the console with a passkey session, or from the operator, relayed; never from slack. There is no `via`: the owner unit takes it from the sender that the hub proved. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
+  "description": "req.owner.answer, v2 (hgl-ai#3964): the owner's input to a thread, from a face (console, slack) or relayed by the operator's command line. Extracted from the console's `Answer`, `Message` and `Start` forms and its `answer`, `message`, `start` and `close` handlers (crates/console/src/threads.rs), which publish v2's owner `Body` with `validate_event` (crates/owner/src/event.rs); the body is that `Event` less the envelope's `v`, `sender` and `at`. `csrf` is the console's web check and is left out. Added: `relayed`, which the operator's command line sets and a face never does; and (#3947) `decide`, `correct`, `strike`, `record` and `model`; and, in v2 (hgl-ai#3964), `accept`, `decline` and `act`, with `proposal`, `shown`, `request`, `session` and `touched_at`: `type` is a closed list, so its new values take the next major number. Added (hgl-ai#5034), optional: `model_stays`. The rest is v1's, unchanged. v1 stays while a sender sends it. An accept and an act are taken from the console with a passkey session, or from the operator, relayed; never from slack. There is no `via`: the owner unit takes it from the sender that the hub proved. For `start` the owner unit makes the c- id (v2's `start_conversation`) and the reply carries it. The reply is accepted or refused with the reason (validate_event, fold).",
   "type": "object",
   "required": [
     "type"
@@ -73,9 +73,13 @@
       "type": "boolean"
     },
     "model": {
-      "description": "Added (#3947): owner_message, start: the owner's choice of a model, the name of a row in the rules' menu.",
+      "description": "Added (#3947): owner_message, start: the owner's choice of a model, the name of a row in the rules' menu. On an owner_message it is for that message alone, unless `model_stays` is true; on a start it is the thread's.",
       "type": "string",
       "minLength": 1
+    },
+    "model_stays": {
+      "description": "Added (hgl-ai#5034): owner_message, only beside `model`: true makes `model` the thread's own choice too (doc.owner.thread `model`), for this message and each later one that names none, from any face. The newest such message holds. Absent or false: the thread's choice stays as it is. Reader check: with true and no `model` the owner unit refuses the message; the schema does not say so, since a branch that is there may not grow stricter.",
+      "type": "boolean"
     },
     "line": {
       "description": "Added (#3947): decide, correct: the decision in one line.",

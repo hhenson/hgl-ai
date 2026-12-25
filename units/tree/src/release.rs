@@ -194,6 +194,29 @@ fn there(path: &Path) -> Result<bool> {
     }
 }
 
+/// The user in a record that has all that [`Trees::release`] writes, and `None` for a claim
+/// that could not be read. The error says what is wrong with the record.
+fn whole_record(record: &Value) -> std::result::Result<Option<User>, &'static str> {
+    let text = |name: &str| record[name].as_str().filter(|text| !text.is_empty());
+    let (Some("release"), Some(at), Some(_), Some(when)) =
+        (text("way"), text("at"), text("reason"), text("released_at"))
+    else {
+        return Err("it is not a whole record");
+    };
+    if parse_stamp(when).is_none() {
+        return Err("it has no time");
+    }
+    match (record.get("user"), text("kept")) {
+        (Some(user), None) if record.get("kept").is_none() => match User::read(user) {
+            Ok(user) if user.id() == at => Ok(Some(user)),
+            Ok(_) => Err("its user is not the one that it names"),
+            Err(_) => Err("its user cannot be read"),
+        },
+        (None, Some(_)) if at == UNREADABLE => Ok(None),
+        _ => Err("it names no claim"),
+    }
+}
+
 /// A record that stands in the way of each change of the claim, until a person has looked.
 fn unsettled(path: &Path, why: &str) -> TreeError {
     let path = path.display();
@@ -286,29 +309,20 @@ impl Place {
             let path = self.release_path(number, true);
             let text = read_record(&path).map_err(|e| unsettled(&path, &e.to_string()))?;
             let record: Value = serde_json::from_str(&text).unwrap_or_default();
-            let Some(key) = record["key"].as_str() else {
-                return Err(unsettled(&path, "it names no tree"));
-            };
-            if key != self.key {
-                // Of another tree of the place, which settles its own.
-                continue;
-            }
-            let ended = if record["user"].is_object() {
-                let released = User::read(&record["user"])
-                    .map_err(|_| unsettled(&path, "it names no user"))?;
-                self.has_ended(&released)?
-            } else {
-                let kept = record["kept"].as_str().map(Path::new);
-                let Some(kept) = kept.filter(|kept| self.is_claim_file(kept)) else {
-                    return Err(unsettled(&path, "it names no claim"));
-                };
-                // The move alone puts a file there.
-                let moved = there(kept)?;
-                if !moved {
-                    // Only an empty directory goes.
-                    let _ = std::fs::remove_dir(kept.parent().unwrap());
+            let released = whole_record(&record).map_err(|why| unsettled(&path, why))?;
+            if record["key"] != self.key {
+                if self.is_of_place(&record["key"]) {
+                    // Another tree of the place settles its own.
+                    continue;
                 }
-                moved
+                return Err(unsettled(&path, "it names no tree of this place"));
+            }
+            if there(&self.release_path(number, false))? {
+                return Err(unsettled(&path, "a finished record has its number"));
+            }
+            let ended = match &released {
+                Some(user) => self.has_ended(user, &path)?,
+                None => self.has_moved(&record["kept"], &path)?,
             };
             if ended {
                 self.complete_release(number)?;
@@ -319,14 +333,41 @@ impl Place {
         Ok(())
     }
 
-    /// Whether the claim of `released` is gone, or another one is there now.
-    fn has_ended(&self, released: &User) -> Result<bool> {
+    fn is_of_place(&self, key: &Value) -> bool {
+        let place = self.place_key();
+        let copies = ["=test", "=debug", "=gate"].map(|tail| format!("{place}{tail}"));
+        *key == place || self.task.is_some() && copies.iter().any(|copy| *key == *copy)
+    }
+
+    /// Whether the claim of `released` is gone. Each command settles the record at `path`
+    /// before it gives the tree out, so no other claim can have followed a release.
+    fn has_ended(&self, released: &User, path: &Path) -> Result<bool> {
         match user_at(&self.dir) {
-            Ok(now) => Ok(now.as_ref() != Some(released)),
+            Ok(None) => Ok(true),
+            Ok(Some(now)) if now == *released => Ok(false),
+            Ok(Some(_)) => Err(unsettled(path, "another user has the tree")),
             // A claim that was damaged since is not one that was released.
             Err(_) if there(&self.dir.join("user.json"))? => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether the claim that could not be read was moved to `kept`, as the record at `path`
+    /// says. The move alone puts a file there, and leaves none in the tree.
+    fn has_moved(&self, kept: &Value, path: &Path) -> Result<bool> {
+        let kept = kept.as_str().map(Path::new);
+        let Some(kept) = kept.filter(|kept| self.is_claim_file(kept)) else {
+            return Err(unsettled(path, "it names no file that keeps a claim"));
+        };
+        if !there(kept)? {
+            // Only an empty directory goes.
+            let _ = std::fs::remove_dir(kept.parent().unwrap());
+            return Ok(false);
+        }
+        if there(&self.dir.join("user.json"))? {
+            return Err(unsettled(path, "the claim is both kept and in the tree"));
+        }
+        Ok(true)
     }
 
     /// The start of the name of each directory that keeps an unreadable claim of this tree.
@@ -339,7 +380,9 @@ impl Place {
     fn is_claim_file(&self, path: &Path) -> bool {
         let dir = path.parent().unwrap_or(path);
         let named = dir.file_name().and_then(OsStr::to_str);
-        dir.parent() == Some(self.salvage.as_path())
+        // No link leads out of the work root.
+        real_dir(&self.salvage).is_ok()
+            && dir.parent() == Some(self.salvage.as_path())
             && named.is_some_and(|name| name.starts_with(&self.claim_prefix()))
             && path == dir.join("user.json")
             && real_dir(dir).is_ok()
@@ -420,6 +463,14 @@ mod integration {
     }
     fn build() -> Value {
         json!({"kind":"build","build":ID})
+    }
+    fn of_user(key: &str, at: &str, user: Value) -> Value {
+        json!({"way":"release","key":key,"at":at,"reason":"x",
+            "released_at":"20261219T110000Z","user":user})
+    }
+    fn of_file(kept: &Path) -> Value {
+        json!({"way":"release","key":KEY,"at":UNREADABLE,"reason":"x",
+            "released_at":"20261219T110000Z","kept":kept})
     }
     fn code(result: Result<Value>) -> (&'static str, String) {
         match result.unwrap_err() {
@@ -567,8 +618,7 @@ mod integration {
     fn a_release_that_stopped_before_its_end_is_no_release() {
         let f = Fixture::new();
         let tree = f.make(LOST);
-        let stopped = json!({"way":"release","key":KEY,"at":LOST,"reason":"x",
-            "released_at":"20261219T110000Z","user":turn(LOST)});
+        let stopped = of_user(KEY, LOST, turn(LOST));
         f.pend(&stopped);
         f.free(LOST);
         assert!(!f.record("1.pending").exists());
@@ -579,7 +629,7 @@ mod integration {
         std::fs::write(tree.join("user.json"), "{").unwrap();
         let empty = f.root.join("work/salvage/user-demo#12-x");
         std::fs::create_dir_all(&empty).unwrap();
-        f.pend(&json!({"key":KEY,"kept":empty.join("user.json")}));
+        f.pend(&of_file(&empty.join("user.json")));
         let done = f.release(KEY, UNREADABLE).unwrap();
         assert!(!empty.exists());
         assert_eq!(f.read("1.json"), done);
@@ -589,8 +639,7 @@ mod integration {
     fn a_release_that_stopped_after_its_end_is_told() {
         let f = Fixture::new();
         let tree = f.make(LOST);
-        let stopped = json!({"way":"release","key":KEY,"at":LOST,"reason":"x",
-            "released_at":"20261219T110000Z","user":turn(LOST)});
+        let stopped = of_user(KEY, LOST, turn(LOST));
         f.pend(&stopped);
         std::fs::remove_file(tree.join("user.json")).unwrap();
         // The same turn has the tree again: its new claim is not the one that ended.
@@ -611,15 +660,34 @@ mod integration {
         let salvage = f.root.join("work/salvage");
         let foreign = salvage.join("user-demo#13-x");
         std::fs::create_dir_all(&foreign).unwrap();
+        let earlier = salvage.join("user-demo#12-y");
+        std::fs::create_dir(&earlier).unwrap();
+        std::fs::write(earlier.join("user.json"), "{").unwrap();
+        let without = |name: &str| {
+            let mut record = of_user(KEY, LOST, turn(LOST));
+            record.as_object_mut().unwrap().remove(name);
+            record
+        };
         let asked = json!({"key":KEY,"user":turn(LOST)});
         for record in [
             Value::Null,
-            json!({"kept":other.join("user.json")}),
-            json!({"key":KEY}),
-            json!({"key":KEY,"user":{"kind":"turn"}}),
-            json!({"key":KEY,"kept":other.join("user.json")}),
-            json!({"key":KEY,"kept":foreign.join("user.json")}),
-            json!({"key":KEY,"kept":salvage.join("user-demo#12-x/../../../other/user.json")}),
+            json!({"key":KEY,"user":turn(LOST)}),
+            without("key"),
+            without("way"),
+            without("reason"),
+            without("released_at"),
+            without("user"),
+            // Its own words differ, or another user has the tree.
+            of_user(KEY, LOST, turn(NEXT)),
+            of_user(KEY, NEXT, turn(NEXT)),
+            of_user(KEY, LOST, json!({"kind":"turn"})),
+            of_user("host-a=demo=13", LOST, turn(LOST)),
+            of_user("host-a=demo", LOST, turn(LOST)),
+            of_file(&other.join("user.json")),
+            of_file(&foreign.join("user.json")),
+            of_file(&salvage.join("user-demo#12-x/../../../other/user.json")),
+            // One that an earlier release kept.
+            of_file(&earlier.join("user.json")),
         ] {
             f.pend(&record);
             for refused in [f.trees.free(&asked), f.release(KEY, LOST)] {
@@ -634,7 +702,7 @@ mod integration {
         assert_eq!(code(f.trees.free(&asked)).0, "user-unknown");
         std::fs::remove_dir(f.record("1.pending")).unwrap();
         // Another tree of the place settles its own.
-        f.pend(&json!({"key":format!("{KEY}=test"),"user":build()}));
+        f.pend(&of_user(&format!("{KEY}=test"), ID, build()));
         f.free(LOST);
         assert!(f.record("1.pending").is_file());
     }
@@ -645,7 +713,7 @@ mod integration {
         let tree = f.make(LOST);
         std::fs::remove_file(tree.join("user.json")).unwrap();
         let lost = f.root.join("work/salvage/user-demo#12-x/user.json");
-        f.pend(&json!({"key":KEY,"kept":lost}));
+        f.pend(&of_file(&lost));
         let (why, told) = code(f.release(KEY, UNREADABLE));
         assert!(why == "not-held" && !told.contains("released"), "{told}");
         assert!(!f.record("1.json").exists());
@@ -656,10 +724,34 @@ mod integration {
         let f = Fixture::new();
         let tree = f.make(LOST);
         let first = f.release(KEY, LOST).unwrap();
-        f.pend(&json!({"key":KEY,"user":turn(NEXT)}));
+        f.pend(&of_user(KEY, NEXT, turn(NEXT)));
         assert_eq!(code(f.release(KEY, LOST)).0, "user-unknown");
         assert_eq!(f.read("1.json"), first);
         assert!(f.record("1.pending").is_file() && tree.is_dir());
+
+        // Nor is the pending one dropped where its user still has the tree.
+        std::fs::remove_file(f.record("1.pending")).unwrap();
+        f.make(LOST);
+        f.pend(&of_user(KEY, LOST, turn(LOST)));
+        let freed = f.trees.free(&json!({"key":KEY,"user":turn(LOST)}));
+        assert_eq!(code(freed).0, "user-unknown");
+        assert!(f.record("1.pending").is_file() && tree.join("user.json").is_file());
+    }
+
+    #[test]
+    fn a_salvage_directory_that_is_a_link_is_not_followed() {
+        let f = Fixture::new();
+        let user = f.make(LOST).join("user.json");
+        let outside = f.root.join("outside");
+        let empty = outside.join("user-demo#12-x");
+        std::fs::create_dir_all(&empty).unwrap();
+        let salvage = f.root.join("work/salvage");
+        assert!(!salvage.exists());
+        std::os::unix::fs::symlink(&outside, &salvage).unwrap();
+        f.pend(&of_file(&salvage.join("user-demo#12-x/user.json")));
+        let freed = f.trees.free(&json!({"key":KEY,"user":turn(LOST)}));
+        assert_eq!(code(freed).0, "user-unknown");
+        assert!(empty.is_dir() && user.is_file());
     }
 
     #[test]
