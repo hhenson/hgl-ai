@@ -882,11 +882,10 @@ impl History {
         }
         let seats = head.seats()?;
         if head.made == at.made {
-            let ranges = if at.after > 0 {
-                vec![1..=at.after]
-            } else {
-                Vec::new()
-            };
+            let mut ranges = Vec::new();
+            if at.after > 0 {
+                ranges.push(1..=at.after);
+            }
             return Some(Lost {
                 ranges,
                 remade: head.before.map(|_| head.made),
