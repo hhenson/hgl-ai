@@ -3921,7 +3921,8 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     let confined_macos =
         cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
 
-    // Unsandboxed --dry-run --json works everywhere and never runs CMD.
+    // Unsandboxed --dry-run --json works everywhere (even with a missing TMPDIR) and never runs CMD.
+    let missing_tmp = root.join("no-such-tmpdir");
     let plain = cap(&[
         "1G",
         "--dry-run",
@@ -3933,6 +3934,7 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
         "sh",
         marker_s,
     ])
+    .env("TMPDIR", &missing_tmp)
     .output()
     .unwrap();
     assert!(plain.status.success(), "{}", err(&plain));
@@ -3991,12 +3993,26 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
         "--terminal",
         "--dry-run",
     ];
-    if cfg!(target_os = "linux") {
-        human_args.extend(["--sockets", sock_s]);
-    }
+    #[cfg(target_os = "linux")]
+    let mut sockets_active = true;
+    #[cfg(not(target_os = "linux"))]
+    let sockets_active = false;
+    #[cfg(target_os = "linux")]
+    human_args.extend(["--sockets", sock_s]);
     human_args.extend(["--", "sh", "-c", r#"touch "$1""#, "sh", marker_s]);
+    #[cfg(target_os = "linux")]
+    let mut human_out = cap(&human_args).output().unwrap();
+    #[cfg(not(target_os = "linux"))]
     let human_out = cap(&human_args).output().unwrap();
     assert!(!marker.exists(), "dry-run must never execute CMD");
+    #[cfg(target_os = "linux")]
+    if refused_by_an_old_kernel(&human_args, &human_out) {
+        sockets_active = false;
+        let idx = human_args.iter().position(|a| *a == "--sockets").unwrap();
+        human_args.drain(idx..idx + 2);
+        human_out = cap(&human_args).output().unwrap();
+        assert!(!marker.exists(), "dry-run must never execute CMD");
+    }
     if confined_macos {
         assert_eq!(human_out.status.code(), Some(1));
         assert!(human_out.stdout.is_empty());
@@ -4018,10 +4034,10 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
         human.contains("sandbox: profile=build role=builder-step"),
         "{human}"
     );
-    assert!(human.contains(work_s), "{human}");
-    assert!(human.contains(src_s), "{human}");
-    if cfg!(target_os = "linux") {
-        assert!(human.contains(sock_s), "{human}");
+    assert!(human.contains(&format!("{work_s:?}")), "{human}");
+    assert!(human.contains(&format!("{src_s:?}")), "{human}");
+    if sockets_active {
+        assert!(human.contains(&format!("{sock_s:?}")), "{human}");
     }
 
     // Structured --dry-run --json prints valid JSON and never runs CMD.
@@ -4051,7 +4067,7 @@ fn cap_dry_run_prints_plan_and_never_executes_command() {
     assert_eq!(val["sandbox"]["readable"], json!([src_s]));
     assert_eq!(val["sandbox"]["terminal_flag"], true);
     assert_eq!(val["sandbox"]["terminal"], true);
-    if cfg!(target_os = "linux") {
+    if sockets_active {
         assert_eq!(val["sandbox"]["sockets"], sock_s);
     } else {
         assert!(val["sandbox"]["sockets"].is_null());

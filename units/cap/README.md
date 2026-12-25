@@ -23,7 +23,7 @@ serves only as the `rlimit` fallback under `scope`), non-destructive admission
 mode, sandbox plan (reporting both `--terminal` and effective terminal access),
 and lossless command argv/paths without acquiring admission locks or spawning
 any child process, and prints a readable summary on stdout (or a JSON object
-with `--json`, encoding any non-UTF-8 bytes as `{"utf8_lossy", "bytes_hex"}`),
+with `--json`, encoding any non-UTF-8 bytes as `{"utf8_lossy": "...", "bytes_hex": "..."}`),
 exiting `0` on a valid plan and non-zero on invalid flags, a missing command, or
 refused sandbox combinations.
 

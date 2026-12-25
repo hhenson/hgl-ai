@@ -508,7 +508,7 @@ mod tests {
         assert!(human.contains("soft: memory=1G, time=1m"), "{human}");
         assert!(human.contains("sandbox: none"), "{human}");
         assert!(
-            human.contains(r#"command: /bin/sh ["sh", "-c", "true"]"#),
+            human.contains(r#"command: "/bin/sh" ["sh", "-c", "true"]"#),
             "{human}"
         );
 
@@ -568,7 +568,8 @@ mod tests {
         }
         let program = Path::new("/bin/sh");
 
-        // No sandbox flags -> unsandboxed.
+        // No sandbox flags -> unsandboxed, even if scratch_parent does not exist.
+        let missing = root.join("no-such-tmp");
         let none = sandbox::plan_with(
             None,
             &[],
@@ -577,7 +578,7 @@ mod tests {
             false,
             program,
             &[],
-            Some(&scratch_parent),
+            Some(&missing),
             false,
         )
         .unwrap();
@@ -847,6 +848,24 @@ mod tests {
         let human = plan.format_human();
         let expected = "terminal=true (profile default)";
         assert!(human.contains(expected), "{human}");
+    }
+
+    #[test]
+    fn format_path_distinguishes_newlines_backslashes_and_commas() {
+        let with_nl = UnixString::from_path(Path::new("/dir/a\nb"));
+        let with_lit = UnixString::from_path(Path::new(r"/dir/a\nb"));
+        assert_ne!(with_nl.format_path(), with_lit.format_path());
+        assert_eq!(with_nl.format_path(), r#""/dir/a\nb""#);
+        assert_eq!(with_lit.format_path(), r#""/dir/a\\nb""#);
+
+        let one = [UnixString::from_path(Path::new("/dir/a, /dir/b"))];
+        let two = [
+            UnixString::from_path(Path::new("/dir/a")),
+            UnixString::from_path(Path::new("/dir/b")),
+        ];
+        assert_ne!(format_paths(&one), format_paths(&two));
+        assert_eq!(format_paths(&one), r#""/dir/a, /dir/b""#);
+        assert_eq!(format_paths(&two), r#""/dir/a", "/dir/b""#);
     }
 
     #[test]

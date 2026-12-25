@@ -491,16 +491,13 @@ impl UnixString {
         Self::from_os_str(path.as_os_str())
     }
 
-    /// Format a resolved absolute path for human-readable output.
-    /// UTF-8 paths are sanitized; non-UTF-8 paths are rendered as `b"..."` byte literals.
+    /// Format a resolved path for human-readable output with unambiguous quoting and escaping.
+    /// UTF-8 paths render as `"..."`; non-UTF-8 paths render as `b"..."`.
     pub fn format_path(&self) -> String {
-        match self {
-            Self::Utf8(s) => crate::health::sanitize(s),
-            Self::NonUtf8 { bytes_hex, .. } => format_hex_bytes_literal(bytes_hex),
-        }
+        self.format_arg()
     }
 
-    /// Format an argv element for human-readable output.
+    /// Format an argv element for human-readable output with unambiguous quoting and escaping.
     /// UTF-8 strings render as `"..."`; non-UTF-8 strings render as `b"..."`.
     pub fn format_arg(&self) -> String {
         match self {
@@ -591,7 +588,6 @@ pub fn plan(
     program: &Path,
     args: &[OsString],
 ) -> io::Result<Option<SandboxPlan>> {
-    let temp_dir = std::env::temp_dir().canonicalize()?;
     plan_with(
         profile,
         writable,
@@ -600,7 +596,7 @@ pub fn plan(
         terminal,
         program,
         args,
-        Some(&temp_dir),
+        None,
         true,
     )
 }
@@ -643,9 +639,18 @@ pub(crate) fn plan_with(
         broker::supported()?;
     }
     opts.check_readable_with(None)?;
-    let parent_root = match scratch_parent {
-        Some(dir) if dir.parent().is_some() => Some(Root::open(dir)?),
-        _ => None,
+    let owned_temp;
+    let parent_path = match scratch_parent {
+        Some(dir) => dir,
+        None => {
+            owned_temp = std::env::temp_dir().canonicalize()?;
+            owned_temp.as_path()
+        }
+    };
+    let parent_root = if parent_path.parent().is_some() {
+        Some(Root::open(parent_path)?)
+    } else {
+        None
     };
     opts.check_scratch_parent(parent_root.as_ref())?;
     let network = if opts.role == Role::Source {
