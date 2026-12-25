@@ -405,10 +405,9 @@ impl Preparer {
             return Ok(());
         }
         let (ask_event, to_send) = match &w.waits.question {
-            Some(asked) if asked.id == q.id => (
-                asked.ask_event.clone(),
-                asked.body.clone().unwrap_or(body),
-            ),
+            Some(asked) if asked.id == q.id => {
+                (asked.ask_event.clone(), asked.body.clone().unwrap_or(body))
+            }
             _ => {
                 ensure!(
                     schema::accepts(QUESTION_CONTRACT, &body),
@@ -721,7 +720,9 @@ impl Preparer {
             for change in &run.changes {
                 let Some(landing) = main.iter().find(|l| l.commit == change.commit) else {
                     *step = RECHECK;
-                    return Ok(Recheck::Wrong("a landing is not on the forge's main".into()));
+                    return Ok(Recheck::Wrong(
+                        "a landing is not on the forge's main".into(),
+                    ));
                 };
                 let of = reviews::review(hub, repo, change.pr, landing, &revoked).await?;
                 if of.review == Review::Clean {
@@ -865,8 +866,7 @@ impl Preparer {
                         );
                     }
                 }
-                if proofs.is_empty()
-                    && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
+                if proofs.is_empty() && !missing.iter().any(|m| m.to_lowercase().contains("proof"))
                 {
                     add_missing(&mut missing, "Proofs were set aside by override.".into());
                 }
@@ -931,7 +931,11 @@ impl Preparer {
                     for i in issues {
                         add_missing(
                             &mut missing,
-                            format!("{OPEN_BLOCKER_PREFIX}{repo}#{} ({})", i.issue, line(&i.title)),
+                            format!(
+                                "{OPEN_BLOCKER_PREFIX}{repo}#{} ({})",
+                                i.issue,
+                                line(&i.title)
+                            ),
                         );
                     }
                 }

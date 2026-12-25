@@ -1423,7 +1423,11 @@ async fn removing_landing_row_while_asked_withdraws_and_reopens_reviews() {
 
     let key = "doc.release.landing.hgraph.3";
     let doc = case.bench.unit().doc_get(key).await.unwrap().unwrap();
-    case.bench.unit().doc_delete(key, doc.revision).await.unwrap();
+    case.bench
+        .unit()
+        .doc_delete(key, doc.revision)
+        .await
+        .unwrap();
 
     let run = case.look().await;
     assert_eq!(run["state"], "preparing");
@@ -1531,7 +1535,10 @@ async fn withdraw_followed_immediately_by_prepare_flushes_question_withdrawal() 
         reason: Some("hold off"),
         act: Act::Withdraw,
     };
-    assert_eq!(case.bench.preparer().act(&asked).await.unwrap(), Started::Yes);
+    assert_eq!(
+        case.bench.preparer().act(&asked).await.unwrap(),
+        Started::Yes
+    );
     assert_eq!(case.questions().len(), 1, "withdrawal was cut off in act");
 
     // `prepare` must flush the withdrawal BEFORE clearing waits and creating the new run.
@@ -1678,7 +1685,10 @@ async fn status_hides_ready_during_recheck_retry_describes_waivers_and_allows_pr
         reason: Some("released by hand"),
         act: Act::Withdraw,
     };
-    assert_eq!(case.bench.preparer().act(&asked).await.unwrap(), Started::Yes);
+    assert_eq!(
+        case.bench.preparer().act(&asked).await.unwrap(),
+        Started::Yes
+    );
     assert_eq!(case.bench.run("hgraph").await["state"], "withdrawn");
 
     // An override run that passed with waivers describes waived items, not "Every check held".
