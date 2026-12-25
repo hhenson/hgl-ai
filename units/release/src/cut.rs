@@ -9,7 +9,7 @@ use hgl_ai_kit::hub::is_head;
 use crate::{
     figures::Figures,
     list::{Cut, Entry, How, List, Names, Next, Scheme, Source},
-    prepare::Said,
+    prepare::Stands,
     redact::line,
     run::{Change, Need, Run, Since},
     sources::{Forge, Github, Landing, Pin, Seen, Tagged, wrong, wrong_by},
@@ -71,6 +71,15 @@ impl Unknown {
     }
 }
 
+/// How it is known which landing the last tag stands for.
+#[derive(Clone, Copy, Debug)]
+pub enum From<'a> {
+    /// By the tag itself, and only where that does not say it by the operator's word.
+    Tag(Option<&'a Stands>),
+    /// By the open run, which has it fixed.
+    Fixed(&'a Stands),
+}
+
 /// The two sides as they were read.
 struct Sides {
     /// The names of GitHub's tags.
@@ -88,15 +97,14 @@ struct Tag {
 }
 
 /// Read the repository. `since` is the tag that a run started from; without one the last
-/// tag is looked for, past the `abandoned` numbers: those were never released. `said`: what
-/// the operator said of tags, which counts only where the tag itself does not say it.
+/// tag is looked for, past the `abandoned` numbers: those were never released.
 pub async fn view(
     forge: &dyn Forge,
     github: &dyn Github,
     r: &Entry,
     since: Option<&str>,
     abandoned: &[String],
-    said: &[Said],
+    from: From<'_>,
 ) -> Result<View> {
     let sides = read(forge, github, r, since, abandoned).await?;
     let Sides {
@@ -108,17 +116,31 @@ pub async fn view(
     let last = match last {
         None => None,
         Some(Tag { version, tag, on }) => {
-            let base = match base(&line, &tag, &on) {
-                Ok(at) => at,
-                Err(why) => {
-                    let of = |s: &&Said| s.tag == tag && s.on == on.commit;
-                    let said = said.iter().rfind(of);
-                    let at = said.and_then(|s| line.iter().position(|l| l.commit == s.commit));
-                    at.ok_or_else(|| {
-                        let (repo, tag) = (r.repo.clone(), tag.clone());
-                        Unknown { repo, tag, why }.error()
-                    })?
+            let place = |commit: &str| line.iter().position(|l| l.commit == commit);
+            let base = match from {
+                From::Fixed(own) if own.on != on.commit => {
+                    return Err(wrong(format!(
+                        "GitHub's tag {tag} was on {} when the run started, and is on {} now",
+                        own.on, on.commit
+                    )));
                 }
+                From::Fixed(own) => place(&own.commit).ok_or_else(|| {
+                    wrong(format!(
+                        "the forge's main has no landing {} any more, which the run counts from",
+                        own.commit
+                    ))
+                })?,
+                From::Tag(said) => match base(&line, &tag, &on) {
+                    Ok(at) => at,
+                    Err(why) => {
+                        let said = said.filter(|s| s.tag == tag && s.on == on.commit);
+                        let at = said.and_then(|s| place(&s.commit));
+                        at.ok_or_else(|| {
+                            let (repo, tag) = (r.repo.clone(), tag.clone());
+                            Unknown { repo, tag, why }.error()
+                        })?
+                    }
+                },
             };
             Some(Last {
                 version,
@@ -259,6 +281,21 @@ impl View {
     /// The first landing after the last release.
     fn from(&self) -> usize {
         self.last.as_ref().map_or(0, |l| l.base + 1)
+    }
+
+    /// What the last tag stands for.
+    pub fn stands(&self) -> Option<Stands> {
+        let last = self.last.as_ref()?;
+        Some(Stands {
+            tag: last.since.tag.clone(),
+            on: last.since.commit.clone(),
+            commit: self.line[last.base].commit.clone(),
+        })
+    }
+
+    /// The first landing after the last release, where there is one.
+    pub fn next(&self) -> Option<&Landing> {
+        self.line.get(self.from())
     }
 
     /// The landings after the last release, up to `cut` and with it.

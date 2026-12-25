@@ -224,7 +224,7 @@ impl Unit for Release {
 
     async fn way_or_later(&self, _ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
         let refused = |why: &str| Some(WayOutcome::Refused(line(why)));
-        if ov.way != way::BASE || !way::accepts(&req.body) {
+        if ov.way != way::BASE || req.env.v != way::VERSION || !way::accepts(&req.body) {
             return refused("the override does not match its contract");
         }
         let word = |key: &str| req.body["item"][key].as_str().unwrap_or_default();
@@ -238,22 +238,13 @@ impl Unit for Release {
         match self.preparer.base(&said).await {
             Ok(Ok(())) => Some(WayOutcome::Done(Changed::default())),
             Ok(Err(why)) => refused(&why),
-            // A refusal would be the last word on it, and it may have been written.
-            Err(e) if passes(&e) => {
+            // A refusal would be the last word on it, and it may have been taken.
+            Err(e) => {
                 tracing::warn!(id = %req.env.id, why = %line(&format!("{e:#}")), "tried again");
                 None
             }
-            Err(e) => refused(&format!("{e:#}. Nothing was written: ask again")),
         }
     }
-}
-
-/// Whether the same write can go well later, with nothing of it done now.
-fn passes(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref(),
-        Some(HubError::Unreachable { .. } | HubError::Conflict { .. })
-    )
 }
 
 /// Start the service. Its open runs go on at once, and so does the sync.
@@ -289,7 +280,7 @@ pub async fn start(
             "evt.tester.not_run",
         ])
         .ways(&[way::BASE])
-        .override_versions(&[way::VERSION])
+        .override_versions(&way::READS)
         .start(unit)
         .await
 }

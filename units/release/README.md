@@ -28,6 +28,8 @@ service publishes and tags nothing yet, and asks the owner nothing. What it writ
 **Requests.** `req.release.run.v1` is served whole. `override.release.v3` is served in part:
 `publish` and `settle` come with hgl-ai#4357. Neither is in `provides` yet: a unit's contract
 test plays every example of what stands there, on a hub with no run and with no forge.
+`skip` and `unskip` are read by `override.release.v2` too: one that the version before left half
+done is finished under its own number.
 
 ## The list
 
@@ -117,15 +119,19 @@ tree and its second parent is none of them. The operator reads which landing was
 names it. In doubt an earlier one is safe: what counts as released is never reviewed.
 
 - **It is refused** where COMMIT is no landing of the forge's `main`, TAG is not GitHub's last tag
-  by then, the tag says itself what it stands for, or the repository has an open run: what that
-  one counts from was fixed as it started, so it is ended first.
-- **It counts for that tag alone,** and only while the tag is on the same commit. It moves no tag
-  and stands for no proof, no review and no yes.
-- **It is kept** in `doc.release.base.REPO`, each with its request. A request that comes twice
-  is taken once. A later one for the same tag is in force in the place of the earlier. If that
-  document cannot be read, nothing in it counts, and the same command says it anew.
+  by then, the tag says itself what it stands for, or the repository has an open run, which is
+  ended first.
+- **It counts for that tag alone,** and only while the tag is on the same commit. A later word
+  takes its place for good. It moves no tag and stands for no proof, no review and no yes.
+- **A run counts from one landing to its end,** whatever lands or is said later. It fixes it
+  before its first step. It stops with `withdraw` where that is not the one that it was started
+  from by then, `main` has it no more, or the tag was moved.
+- **It is kept** in `doc.release.base.REPO`: the word in force, what the open run counts from, and
+  what came of each request that the kit has not recorded yet, a refusal too. A run, a word and a
+  second delivery of a request compete for its revision, so also two processes in a roll do not
+  both have their way. If it cannot be read, no word counts, and the same command says it anew.
 - **The record,** `evt.release.override`, has the repository, the commit and the tag in `item`.
-- `status` shows the command from the first look that met the stall, by `prepare` or a tick, until
+- **`status`** shows the command from the first look that met the stall, by `prepare` or a tick, until
   one finds the landing. A restart forgets it until the next such look.
 
 ### Proofs, reviews and blockers

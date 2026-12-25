@@ -45,7 +45,7 @@ mod base;
 mod past;
 mod prove;
 
-pub use base::{Said, Word};
+pub use base::{Stands, Word};
 pub use past::{Act, Asked};
 pub use prove::waits_of;
 use prove::{Looked, STEPS};
@@ -240,7 +240,7 @@ impl Preparer {
             }
         }
         let forge = self.forge.as_ref();
-        let view = self.view(r, None, &abandoned).await?;
+        let view = self.view(r, &abandoned).await?;
         if !view.is_new(forge, r).await? {
             let tag = view.last.map_or_else(String::new, |l| l.since.tag);
             return no(format!("nothing is new in {repo} since {tag}"));
@@ -417,7 +417,7 @@ impl Preparer {
             .flat_map(|run| run.abandoned.iter().map(|a| a.version.clone()))
             .collect();
         let _busy = self.busy.lock().await;
-        let view = self.view(r, None, &abandoned).await?;
+        let view = self.view(r, &abandoned).await?;
         Ok(view.last.is_none_or(|last| now >= last.at + wait))
     }
 
@@ -549,6 +549,19 @@ impl Preparer {
             revision: doc.revision,
             run,
         };
+        if held.run.state == State::Preparing
+            && held.run.stop.is_none()
+            && let Err(e) = self.hold(r, &held.run).await
+        {
+            if e.is::<HubError>() {
+                return Err(e);
+            }
+            let steps = ["version", "needs"].into_iter().chain(STEPS);
+            let step = steps.into_iter().find(|step| !held.run.done(step));
+            return self
+                .failed(&mut held, step.unwrap_or("reviews"), &e, figures)
+                .await;
+        }
         let mut again = false;
         loop {
             if held.run.state != State::Preparing || held.run.stop.is_some() {
@@ -754,9 +767,8 @@ impl Preparer {
             .iter()
             .map(|a| a.version.clone())
             .collect();
-        let since = held.run.since.as_ref().map(|s| s.tag.as_str());
-        let mut view = self.view(r, since, &abandoned).await?;
-        if since.is_none() {
+        let mut view = self.view_of(r, &held.run).await?;
+        if held.run.since.is_none() {
             // Its first release, also where a tag has come since the run started.
             view.last = None;
         }

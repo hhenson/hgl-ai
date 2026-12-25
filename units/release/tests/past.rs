@@ -10,7 +10,7 @@ use hgl_ai_kit::{
     clock::utc_stamp,
     command::{Ctx, WithValue},
     hub::HubError,
-    way::Check,
+    way::{Check, State as Said},
 };
 use hgl_ai_release::{
     command::{self, Cmd},
@@ -753,7 +753,8 @@ async fn a_tag_that_says_no_landing_is_passed_by_the_operators_word() {
             let refused = say(&commit, tag).await.unwrap_err().to_string();
             assert!(refused.contains(why), "{refused}");
         }
-        assert!(bench.unit().doc_get(BASE).await.unwrap().is_none());
+        let doc = bench.unit().doc_get(BASE).await.unwrap().unwrap();
+        assert!(doc.value["said"].is_null());
         let done = say(&second, "0.9.41").await.unwrap();
         assert!(
             done.text.contains("release prepare hgraph"),
@@ -841,26 +842,37 @@ async fn the_operators_word_counts_for_that_tag_alone() {
     assert_eq!(landings(&run), [&second, &third]);
 }
 
-/// The tag was put on another commit: what was said of the first is not said of that.
+/// The tag was put on another commit: what was said of the first is not said of that, and it does
+/// not come back in the place of a later word when the tag does.
 #[tokio::test]
 async fn a_word_on_a_tag_that_was_moved_counts_no_more() {
-    let (bench, [first, second, _]) = unknown(false);
-    assert_eq!(
-        says(&bench, &word("say-1", 1, &second, "0.9.41")).await,
-        Ok(())
-    );
-    let doc = bench.unit().doc_get(BASE).await.unwrap().unwrap();
-    let mut value = doc.value;
-    assert_eq!(value["said"][0]["on"], "f".repeat(40));
-    value["said"][0]["on"] = json!("d".repeat(40));
-    spoil(&bench, BASE, value).await;
+    let (bench, [first, second, third]) = unknown(false);
+    let say = async |id, seq, commit: &str| {
+        let went = says(&bench, &word(id, seq, commit, "0.9.41")).await;
+        assert_eq!(went, Ok(()), "{id}");
+    };
+    say("say-1", 1, &second).await;
+    bench.world.move_tag("hgraph", "0.9.41", &"d".repeat(40));
     assert!(cannot_start(&bench).await.contains("never had"));
-    assert_eq!(
-        says(&bench, &word("say-2", 2, &first, "0.9.41")).await,
-        Ok(())
-    );
+    say("say-2", 2, &first).await;
+    bench.world.move_tag("hgraph", "0.9.41", &"f".repeat(40));
+    assert!(cannot_start(&bench).await.contains("never had"));
+    say("say-3", 3, &first).await;
     let run = bench.prepare("hgraph", "ask-1").await;
-    assert_eq!(landings(&run).len(), 2);
+    assert_eq!(landings(&run), [&second, &third]);
+    // Under an open run the tag is not to move at all.
+    bench.world.move_tag("hgraph", "0.9.41", &"d".repeat(40));
+    let set = |run: &mut Value| run["steps"][0]["state"] = json!("open");
+    bench.change("hgraph", set).await;
+    bench.preparer().advance_all().await;
+    let stop = bench.run("hgraph").await["stop"].take();
+    assert!(
+        stop["reason"]
+            .as_str()
+            .unwrap()
+            .contains("when the run started")
+    );
+    assert_eq!(stop["command"], "hgl-ai release withdraw hgraph");
 }
 
 /// A word can be put right before a run starts. An earlier request that comes again, done or
@@ -882,16 +894,172 @@ async fn the_last_word_on_a_tag_is_in_force() {
         says(&bench, &word("say-3", 3, &second, "0.9.41")).await,
         Ok(())
     );
-    let before = bench.unit().doc_get(BASE).await.unwrap().unwrap().value;
+    let said = async || bench.unit().doc_get(BASE).await.unwrap().unwrap().value["said"].take();
+    let before = said().await;
     assert_eq!(
         says(&bench, &word("say-2", 2, &third, "0.9.41")).await,
         Ok(())
     );
     let early = says(&bench, &word("say-1", 1, &first, "0.9.41")).await;
     assert!(early.unwrap_err().contains("a later request, say-3"));
-    let after = bench.unit().doc_get(BASE).await.unwrap().unwrap().value;
-    assert_eq!(after, before);
+    assert_eq!(said().await, before);
     assert_eq!(landings(&bench.prepare("hgraph", "ask-1").await), [&third]);
+}
+
+/// hgl-compiler, whose version is in a file: `A` is what its tag stands for by the operator's
+/// word, `B` came after it, and the run waits for the version. Then `C` lands with the very tree
+/// of the tag, and the version after it. The run counts from `A` all the same.
+#[tokio::test]
+async fn a_run_counts_from_the_same_landing_to_its_end() {
+    for held in [true, false] {
+        let bench = Bench::new();
+        let (world, repo) = (&bench.world, "hgl-compiler");
+        let cargo = |version: &str| format!("[workspace.package]\nversion = \"{version}\"\n");
+        let files = [
+            ("Cargo.toml", &*cargo("2026.12.3")),
+            ("HGRAPH_TAG", "0.9.41\n"),
+        ];
+        let a = world.land(repo, "A (#1)", &files);
+        let b = world.land(repo, "B (#2)", &[]);
+        let lost = world.land(repo, "Lost (#3)", &[]);
+        let at = bench.now() - Duration::days(1);
+        world.publish_sync(repo, "2026.12.3", &lost, at);
+        world.forget(repo, &lost);
+        world.land("hgraph", "Old (#2)", &[]);
+        world.forge_tag("hgraph", "0.9.41");
+        let _forge = bench.adaptor(None).await;
+        let said = Word {
+            repo,
+            ..word("say-1", 1, &a, "2026.12.3")
+        };
+        assert_eq!(says(&bench, &said).await, Ok(()));
+        let started = bench.preparer().start(repo, "ask-1", None).await;
+        assert_eq!(started.unwrap(), Started::Yes);
+        if held {
+            bench.preparer().advance_all().await;
+            assert_eq!(landings(&bench.run(repo).await), [&b]);
+        }
+        let c = world.land(repo, "C (#4)", &[]);
+        world.like_tag(repo, "2026.12.3");
+        let note = ("docs/releases/2026.12.4.md", "What is new.\n");
+        let d = world.land(
+            repo,
+            "D (#5)",
+            &[("Cargo.toml", &*cargo("2026.12.4")), note],
+        );
+        bench.preparer().advance_all().await;
+        let run = bench.run(repo).await;
+        if held {
+            assert_eq!(landings(&run), [&b, &c, &d]);
+            assert_eq!((&run["commit"], &run["stop"]), (&json!(d), &Value::Null));
+        } else {
+            // It was cut off before it fixed that. It does not go on from another one.
+            assert_eq!(landings(&run), [&b]);
+            let reason = run["stop"]["reason"].as_str().unwrap();
+            assert!(reason.contains(&b) && reason.contains(&c), "{reason}");
+            assert_eq!(
+                run["stop"]["command"],
+                format!("hgl-ai release withdraw {repo}")
+            );
+        }
+    }
+}
+
+/// Two processes, as in a roll: one takes a word that puts the last one right, and the other
+/// starts a run by the last one. The word is refused, or the run stops. Never do both go on.
+#[tokio::test]
+async fn a_word_and_a_start_beside_each_other_do_not_both_count() {
+    for run_is_held in [true, false] {
+        let (bench, [first, second, third]) = unknown(false);
+        let wrong = word("say-1", 1, &second, "0.9.41");
+        assert_eq!(says(&bench, &wrong).await, Ok(()));
+        // It has seen no run, and is about to write.
+        let gate = bench.bus.gate(&format!("put:{BASE}"));
+        let right = word("say-2", 2, &first, "0.9.41");
+        let other = async {
+            gate.reached().await;
+            let unit = bench.preparer();
+            let started = unit.start("hgraph", "ask-1", None).await.unwrap();
+            assert_eq!(started, Started::Yes);
+            if run_is_held {
+                unit.advance_all().await;
+            }
+            gate.open();
+        };
+        let (went, ()) = tokio::join!(says(&bench, &right), other);
+        bench.preparer().advance_all().await;
+        let run = bench.run("hgraph").await;
+        assert_eq!(landings(&run), [&third]);
+        if run_is_held {
+            assert!(went.unwrap_err().contains("has a run that is not over"));
+            assert!(run["stop"].is_null());
+        } else {
+            assert_eq!(went, Ok(()));
+            assert_eq!(run["stop"]["command"], "hgl-ai release withdraw hgraph");
+            does(&bench, "end-1", Act::Withdraw).await;
+            let next = bench.prepare("hgraph", "ask-2").await;
+            assert_eq!(landings(&next), [&second, &third]);
+        }
+    }
+}
+
+/// Two deliveries of one request at once, one of which cannot read GitHub: what is written first
+/// is the outcome of both, and the word counts only where it is taken.
+#[tokio::test]
+async fn two_deliveries_of_one_word_have_one_outcome() {
+    for refusal_first in [true, false] {
+        let (bench, [_, second, third]) = unknown(true);
+        let gate = bench.bus.gate(&format!("create:{BASE}"));
+        let word = word("say-1", 1, &second, "0.9.41");
+        bench.world.down((!refusal_first).then_some("no route"));
+        let other = async {
+            gate.reached().await;
+            bench.world.down(refusal_first.then_some("no route"));
+            let went = says(&bench, &word).await;
+            bench.world.down(None);
+            gate.open();
+            went
+        };
+        let (one, two) = tokio::join!(says(&bench, &word), other);
+        assert_eq!(one, two);
+        assert_eq!(one.is_err(), refusal_first, "{one:?}");
+        // Also once more, when it could be taken.
+        assert_eq!(says(&bench, &word).await, one);
+        if refusal_first {
+            assert!(cannot_start(&bench).await.contains("2 landings"));
+        } else {
+            assert_eq!(landings(&bench.prepare("hgraph", "ask-1").await), [&third]);
+        }
+    }
+}
+
+/// What the kit has recorded of a request leaves the document with the next one, so it does not
+/// grow. A delivery that is late even then goes by the record.
+#[tokio::test]
+async fn a_word_that_is_recorded_is_kept_there_alone() {
+    let (bench, [first, second, _]) = unknown(true);
+    let service = (bench.preparer(), bench.syncer(), bench.installed());
+    let hub = Arc::new(bench.unit());
+    let running = service::start(hub, service.0, service.1, service.2)
+        .await
+        .unwrap();
+    let operator = bench.bus.connect("operator");
+    for (n, commit) in [&"e".repeat(40), &first, &second].into_iter().enumerate() {
+        let words = format!("base hgraph {commit} 0.9.41 --reason why --id say-{n}");
+        let order = way::parse(&words.split(' ').collect::<Vec<_>>()).unwrap();
+        assert_eq!(way::send(&operator, &order).await.is_ok(), n > 0);
+    }
+    running.stop().await.unwrap();
+    let doc = async || bench.unit().doc_get(BASE).await.unwrap().unwrap().value;
+    let before = doc().await;
+    assert_eq!(before["decided"], json!([{ "request": "say-2" }]));
+    let late = says(&bench, &word("say-0", 99, &first, "0.9.41")).await;
+    assert!(late.unwrap_err().contains("no landing"));
+    assert_eq!(
+        says(&bench, &word("say-1", 99, &first, "0.9.41")).await,
+        Ok(())
+    );
+    assert_eq!(doc().await, before);
 }
 
 /// The document cannot be read: the tag stalls the start as before, and the way is the same.
@@ -957,7 +1125,7 @@ async fn a_word_that_is_cut_off_at_any_write_is_taken_once() {
             panic!("no answer: {name} {after}")
         };
         let (_, reply) = Reply::of(&m.body).unwrap();
-        assert_eq!(reply.state, hgl_ai_kit::way::State::Done, "{name} {after}");
+        assert_eq!(reply.state, Said::Done, "{name} {after}");
         assert_eq!(starts, if name == BASE { 1 } else { 2 }, "{name} {after}");
         let writes = bench.bus.writes();
         let of = |name: &str| writes.iter().filter(|w| w.name == name).count();
@@ -1198,6 +1366,65 @@ async fn is_set_aside_and_given_again(id: &str, word: &str) {
         done.text
     );
     assert_eq!(bench.run("hgraph").await["id"], id);
+}
+
+/// The version before this one set the message aside by v2, and was stopped before it recorded
+/// that. This one finishes it, and the message can be given again.
+#[tokio::test]
+async fn a_skip_that_the_last_version_left_half_done_is_finished() {
+    let bench = hgraph();
+    bench.world.down(Some("no route"));
+    std::fs::write(bench.file(), "[release.prepare]\nserves = [\"hgraph\"]\n").unwrap();
+    bench.clock.advance(Duration::days(30));
+    let start = async || {
+        let unit = (bench.preparer(), bench.syncer(), bench.installed());
+        let hub = Arc::new(bench.unit());
+        service::start(hub, unit.0, unit.1, unit.2).await.unwrap()
+    };
+    let mut running = start().await;
+    let body = json!({
+        "schedule": "release-prepare", "seq": 3, "due": utc_stamp(bench.now()),
+        "not_after": utc_stamp(bench.now() + Duration::hours(1)),
+    });
+    let tick = Draft::new("evt.scheduler.tick", body).id("tick-a");
+    bench.bus.connect("scheduler").publish(tick).await.unwrap();
+    running.wait(|s| s.stuck.is_some()).await;
+    bench.bus.cut("doc.release.override.skip-1", 0);
+    let operator = bench.bus.connect("operator");
+    let ask = |way: &str, item: Value, id: &str| {
+        let body = json!({ "way": way, "item": item, "reason": "by the test" });
+        let draft = Draft::new("req.release.override", body).v(2).id(id);
+        operator.request(draft, bench.now() + Duration::hours(1))
+    };
+    let state = |answer: Result<Answer, HubError>| {
+        let Answer::Reply(m) = answer.unwrap() else {
+            panic!("no answer")
+        };
+        Reply::of(&m.body).unwrap().1.state
+    };
+    let again = async {
+        // The cut ends the service, with the aside written and no record.
+        running.wait(|_| false).await;
+        assert!(
+            bench
+                .unit()
+                .doc_get("doc.release.aside.tick-a")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        start().await
+    };
+    let (skipped, _running) = tokio::join!(ask("skip", json!({ "id": "tick-a" }), "skip-1"), again);
+    assert_eq!(state(skipped), Said::Done);
+    bench.world.down(None);
+    let words = ["unskip", "tick-a", "--reason", "It can be read again."];
+    let done = way::send(&operator, &way::parse(&words).unwrap()).await;
+    assert!(done.unwrap().text.starts_with("unskip tick-a: done"));
+    assert_eq!(bench.run("hgraph").await["id"], "tick-a");
+    // `base` came with v3.
+    let item = json!({ "repo": "hgraph", "head": "a".repeat(40), "tag": "0.9.41" });
+    assert_eq!(state(ask("base", item, "base-1").await), Said::Refused);
 }
 
 #[test]

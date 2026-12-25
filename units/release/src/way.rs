@@ -17,8 +17,11 @@ use serde_json::{Value, json};
 
 use crate::{command::duration, schema};
 
-/// The major version of `override.release` that the unit reads.
+/// The major version of `override.release` that the command sends, and that has `base`.
 pub const VERSION: u32 = 3;
+/// Those that it reads. One of an earlier version of the unit can be cut off half done, and is
+/// finished only under its own number: `skip` and `unskip` are the same in both.
+pub const READS: [u32; 2] = [2, VERSION];
 /// Which landing GitHub's last tag stands for, where the unit does not guess.
 pub const BASE: &str = "base";
 const WAYS: [&str; 3] = [BASE, SKIP, UNSKIP];
@@ -27,6 +30,7 @@ const LATER: [&str; 2] = ["publish", "settle"];
 
 const TEXT: &str = "usage: hgl-ai release override <base REPO COMMIT TAG|skip MESSAGE\
 |unskip MESSAGE> --reason REASON [--thread ID] [--id ID] [--wait 5m]\n\
+Without --wait, base waits 15m for its answer, and skip and unskip 5m.\n\
 A message whose id begins with -- is written --message=ID.";
 
 /// Whether the body is one that the contract has.
@@ -176,7 +180,7 @@ pub async fn send(hub: &dyn Hub, order: &Order) -> Result<Done> {
     {
         writeln!(
             text,
-            "The next run counts from there: `hgl-ai release prepare {repo}`"
+            "The word was taken. With no run open, `hgl-ai release prepare {repo}` starts one"
         )
         .unwrap();
     }

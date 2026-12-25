@@ -893,8 +893,7 @@ impl Preparer {
             // The number of the old cut is behind that landing.
             let abandoned = held.run.abandoned.iter().map(|a| a.version.clone());
             let abandoned: Vec<_> = abandoned.collect();
-            let since = held.run.since.as_ref().map(|s| s.tag.as_str());
-            let view = self.view(r, since, &abandoned).await?;
+            let view = self.view_of(r, &held.run).await?;
             let on_main = view.held(self.forge.as_ref(), r).await?;
             let scheme = cut::scheme(r)?;
             let free = scheme.after(view.version(), &on_main) && !abandoned.contains(&on_main);

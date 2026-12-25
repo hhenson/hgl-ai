@@ -1,40 +1,84 @@
 //! `base REPO COMMIT TAG` of `override.release.v3` (hgl-ai#4985): the operator says which landing
-//! GitHub's last tag stands for, where the unit does not guess. It is kept in
-//! `doc.release.base.REPO`, each with its tag and with the commit that the tag was on, and counts
-//! for those alone. No other unit reads it.
+//! GitHub's last tag stands for, where the unit does not guess.
+//!
+//! `doc.release.base.REPO` has the word in force, the landing that the open run counts from, and
+//! what came of each request. A run, a word and each delivery of one compete for its revision,
+//! also those of two processes in a roll:
+//!
+//! - A word reads it before it reads the run. So it is refused beside an open run, or the run
+//!   finds it there.
+//! - A run writes the landing before its first step, and counts from that one to its end. It
+//!   stops where the word or the forge's `main` says another by then.
+//! - A request has one outcome here, a refusal too, before the kit records it.
+//!
+//! No other unit reads it.
 
 use std::sync::PoisonError;
 
 use anyhow::Result;
-use hgl_ai_kit::{Hub, clock::utc_stamp, hub::Revision, key_token};
+use hgl_ai_kit::{
+    Hub, HubError,
+    clock::utc_stamp,
+    hub::Revision,
+    key_token,
+    way::{Outcome, Record as Recorded},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::Preparer;
 use crate::{
-    cut::{self, Unknown, View},
+    cut::{self, From, Unknown, View},
     list::Entry,
-    run,
+    redact::line,
+    run::{self, Run},
+    sources::wrong,
 };
 
-/// What one request said.
+/// A tag of GitHub, the commit that it is on there, and the landing that it stands for.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Said {
+pub struct Stands {
     pub tag: String,
-    /// The commit that the tag was on, on GitHub.
     pub on: String,
-    /// The landing that it stands for.
     pub commit: String,
+}
+
+/// The operator's last word.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Said {
+    #[serde(flatten)]
+    stands: Stands,
     request: String,
     /// The request's place in the hub's order.
     seq: u64,
     at: String,
 }
 
-/// The last one of a tag is in force.
+/// What a run counts from, by its id and its start.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Pin {
+    #[serde(flatten)]
+    stands: Stands,
+    run: String,
+    started_at: String,
+}
+
+/// What came of a request that the kit has not recorded yet.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Decided {
+    request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Record {
-    said: Vec<Said>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<Said>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<Pin>,
+    #[serde(default)]
+    decided: Vec<Decided>,
 }
 
 /// The request, by its envelope and its item.
@@ -52,38 +96,85 @@ struct Held {
     revision: Option<Revision>,
 }
 
-async fn read(hub: &dyn Hub, repo: &str) -> Result<Held> {
-    let repo = key_token(repo).map_err(anyhow::Error::msg)?;
-    let key = format!("doc.release.base.{repo}");
-    let doc = hub.doc_get(&key).await?;
-    let revision = doc.as_ref().map(|doc| doc.revision);
-    // Without it the tag stalls the start as before, and the same way says it anew.
-    let record = doc.map(|doc| serde_json::from_value(doc.value).ok());
-    let record = record.map(|record| {
-        record.unwrap_or_else(|| {
-            tracing::warn!(%key, "it cannot be read, so nothing in it counts");
-            Record::default()
+impl Held {
+    async fn read(hub: &dyn Hub, repo: &str) -> Result<Self> {
+        let repo = key_token(repo).map_err(anyhow::Error::msg)?;
+        let key = format!("doc.release.base.{repo}");
+        let doc = hub.doc_get(&key).await?;
+        let revision = doc.as_ref().map(|doc| doc.revision);
+        // Without it the tag stalls the start as before, and the same way says it anew. An open
+        // run is held against its own landings.
+        let record = doc.map(|doc| serde_json::from_value(doc.value).ok());
+        let record = record.map(|record| {
+            record.unwrap_or_else(|| {
+                tracing::warn!(%key, "it cannot be read, so nothing in it counts");
+                Record::default()
+            })
+        });
+        Ok(Self {
+            key,
+            record: record.unwrap_or_default(),
+            revision,
         })
-    });
-    Ok(Held {
-        key,
-        record: record.unwrap_or_default(),
-        revision,
-    })
+    }
+
+    /// Write it over the revision that was read. `false`: another wrote it since.
+    async fn save(&self, hub: &dyn Hub) -> Result<bool> {
+        let value = json!(self.record);
+        let went = match self.revision {
+            Some(revision) => hub.doc_update(&self.key, value, revision).await,
+            None => hub.doc_create(&self.key, value).await,
+        };
+        match went {
+            Ok(_) => Ok(true),
+            Err(HubError::Conflict { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// What the kit recorded of a request. From then on it answers by that.
+async fn recorded(hub: &dyn Hub, id: &str) -> Result<Option<Result<(), String>>> {
+    let doc = hub.doc_get(&format!("doc.release.override.{id}")).await?;
+    let record = doc.and_then(|doc| serde_json::from_value::<Recorded>(doc.value).ok());
+    Ok(record.map(|record| match record.outcome {
+        Outcome::Done => Ok(()),
+        Outcome::Refused => Err(record.refusal.unwrap_or_default()),
+    }))
 }
 
 impl Preparer {
-    /// [`cut::view`] with what the operator said. Where it is not known which landing the tag
-    /// stands for, `health` says so until a look finds that it is.
-    pub(super) async fn view(
+    /// [`cut::view`] for a start, with what the operator said.
+    pub(super) async fn view(&self, r: &Entry, abandoned: &[String]) -> Result<View> {
+        let held = Held::read(self.hub.as_ref(), &r.repo).await?;
+        self.look(r, None, abandoned, &held.record).await
+    }
+
+    /// [`cut::view`] for an open run, from the landing that it counts from.
+    pub(super) async fn view_of(&self, r: &Entry, run: &Run) -> Result<View> {
+        let abandoned: Vec<_> = run.abandoned.iter().map(|a| a.version.clone()).collect();
+        match (&run.since, self.hold(r, run).await?) {
+            (Some(since), Some(stands)) => {
+                let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+                let from = From::Fixed(&stands);
+                cut::view(forge, github, r, Some(&since.tag), &abandoned, from).await
+            }
+            _ => self.view(r, &abandoned).await,
+        }
+    }
+
+    /// Where it is not known which landing the tag stands for, `health` says so until a look
+    /// finds that it is.
+    async fn look(
         &self,
         r: &Entry,
         since: Option<&str>,
         abandoned: &[String],
+        record: &Record,
     ) -> Result<View> {
         let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-        let said = read(self.hub.as_ref(), &r.repo).await?.record.said;
-        let went = cut::view(forge, github, r, since, abandoned, &said).await;
+        let from = From::Tag(record.said.as_ref().map(|said| &said.stands));
+        let went = cut::view(forge, github, r, since, abandoned, from).await;
         let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
         match &went {
             Ok(_) => {
@@ -98,68 +189,138 @@ impl Preparer {
         went
     }
 
-    /// Take the operator's word. The inner error says why not, and nothing was written then. The
-    /// outer one is of a read or of the hub.
+    /// Fix the landing that an open run counts from, once. `None`: it is a first release. A run
+    /// that lists other landings than those after it is wrong: a word came as it started, or
+    /// `main` got a landing that the tag could stand for as well.
+    pub(super) async fn hold(&self, r: &Entry, run: &Run) -> Result<Option<Stands>> {
+        let Some(since) = &run.since else {
+            return Ok(None);
+        };
+        let abandoned: Vec<_> = run.abandoned.iter().map(|a| a.version.clone()).collect();
+        loop {
+            let mut held = Held::read(self.hub.as_ref(), &r.repo).await?;
+            let own = held.record.run.as_ref().filter(|pin| {
+                pin.run == run.id && pin.started_at == run.started_at && pin.stands.tag == since.tag
+            });
+            if let Some(pin) = own {
+                return Ok(Some(pin.stands.clone()));
+            }
+            let tag = &since.tag;
+            let view = self.look(r, Some(tag), &abandoned, &held.record).await?;
+            let stands = view
+                .stands()
+                .ok_or_else(|| wrong("the run has no last release"))?;
+            let next = view.next().map(|landing| &landing.commit);
+            if let Some(first) = run.changes.first()
+                && next != Some(&first.commit)
+            {
+                return Err(wrong(format!(
+                    "the run lists what landed from {} on, and GitHub's tag {tag} stands for the \
+                     landing {} by now",
+                    first.commit, stands.commit
+                )));
+            }
+            held.record.run = Some(Pin {
+                stands: stands.clone(),
+                run: run.id.clone(),
+                started_at: run.started_at.clone(),
+            });
+            if held.save(self.hub.as_ref()).await? {
+                return Ok(Some(stands));
+            }
+        }
+    }
+
+    /// Take the operator's word, or say why not. Either is written down before it is said, so
+    /// each delivery of the request says the same. An error is the hub's, and the request is to
+    /// come again: what became of it is not known.
     pub async fn base(&self, word: &Word<'_>) -> Result<Result<(), String>> {
         let _busy = self.busy.lock().await;
         let (hub, repo) = (self.hub.as_ref(), word.repo);
+        loop {
+            // Before the run is read, and before what the kit recorded: a request leaves this
+            // document only after that.
+            let mut held = Held::read(hub, repo).await?;
+            let decided = held.record.decided.iter();
+            if let Some(row) = decided.rev().find(|row| row.request == word.id) {
+                return Ok(row.refused.clone().map_or(Ok(()), Err));
+            }
+            if let Some(outcome) = recorded(hub, word.id).await? {
+                return Ok(outcome);
+            }
+            let judged = match self.weigh(word, &held.record).await {
+                Err(e) if e.is::<HubError>() => return Err(e),
+                Err(e) => Err(format!("{e:#}. Nothing was changed: ask again")),
+                Ok(judged) => judged,
+            };
+            let judged = judged.map_err(|why| line(&why));
+            let mut open = Vec::new();
+            for row in std::mem::take(&mut held.record.decided) {
+                if recorded(hub, &row.request).await?.is_none() {
+                    open.push(row);
+                }
+            }
+            open.push(Decided {
+                request: word.id.to_owned(),
+                refused: judged.as_ref().err().cloned(),
+            });
+            held.record.decided = open;
+            if let Ok(on) = &judged {
+                held.record.said = Some(Said {
+                    stands: Stands {
+                        tag: word.tag.to_owned(),
+                        on: on.clone(),
+                        commit: word.commit.to_owned(),
+                    },
+                    request: word.id.to_owned(),
+                    seq: word.seq,
+                    at: utc_stamp(self.now()),
+                });
+            }
+            if !held.save(hub).await? {
+                continue;
+            }
+            if judged.is_ok() {
+                tracing::info!(%repo, id = %word.id, tag = %word.tag, commit = %word.commit,
+                    "what a tag stands for, by the operator");
+                // Both sides were read now, so what kept a run from starting before is past.
+                let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+                unknown.remove(repo);
+                let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+                trouble.remove(repo);
+            }
+            return Ok(judged.map(drop));
+        }
+    }
+
+    /// The commit that the tag is on, or why the word is not taken.
+    async fn weigh(&self, word: &Word<'_>, record: &Record) -> Result<Result<String, String>> {
+        let repo = word.repo;
         let r = match self.released(repo) {
             Ok(r) => r,
             Err(why) => return Ok(Err(why)),
         };
-        let mut held = read(hub, repo).await?;
-        let said = &held.record.said;
-        // Done before its answer was lost.
-        if !said.iter().any(|s| s.request == word.id) {
-            let later = |s: &&Said| s.tag == word.tag && s.seq > word.seq;
-            if let Some(later) = said.iter().rfind(later) {
-                return Ok(Err(format!(
-                    "a later request, {}, said what {} stands for",
-                    later.request, word.tag
-                )));
-            }
-            let mut abandoned = Vec::new();
-            if let Some(doc) = run::of(hub, repo).await? {
-                match &doc.run {
-                    Ok(run) if run.state.over() => {
-                        abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
-                    }
-                    // What it takes for released was fixed as it started.
-                    _ => {
-                        let way = run::way_past(repo, &doc.value);
-                        return Ok(Err(format!(
-                            "{repo} has a run that is not over: `{way}` ends it first"
-                        )));
-                    }
+        if let Some(said) = record.said.as_ref().filter(|said| said.seq > word.seq) {
+            return Ok(Err(format!(
+                "a later request, {}, said what {} stands for",
+                said.request, said.stands.tag
+            )));
+        }
+        let mut abandoned = Vec::new();
+        if let Some(doc) = run::of(self.hub.as_ref(), repo).await? {
+            match &doc.run {
+                Ok(run) if run.state.over() => {
+                    abandoned.extend(run.abandoned.iter().map(|a| a.version.clone()));
+                }
+                _ => {
+                    let way = run::way_past(repo, &doc.value);
+                    return Ok(Err(format!(
+                        "{repo} has a run that is not over: `{way}` ends it first"
+                    )));
                 }
             }
-            let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
-            let on = cut::on(forge, github, r, &abandoned, word.tag, word.commit).await?;
-            let on = match on {
-                Ok(on) => on,
-                Err(why) => return Ok(Err(why)),
-            };
-            held.record.said.push(Said {
-                tag: word.tag.to_owned(),
-                on,
-                commit: word.commit.to_owned(),
-                request: word.id.to_owned(),
-                seq: word.seq,
-                at: utc_stamp(self.now()),
-            });
-            let value = json!(held.record);
-            match held.revision {
-                Some(revision) => hub.doc_update(&held.key, value, revision).await?,
-                None => hub.doc_create(&held.key, value).await?,
-            };
-            tracing::info!(%repo, id = %word.id, tag = %word.tag, commit = %word.commit,
-                "what a tag stands for, by the operator");
         }
-        // Both reads went well, so what kept a run from starting before is past.
-        let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
-        unknown.remove(repo);
-        let mut trouble = self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
-        trouble.remove(repo);
-        Ok(Ok(()))
+        let (forge, github) = (self.forge.as_ref(), self.github.as_ref());
+        cut::on(forge, github, r, &abandoned, word.tag, word.commit).await
     }
 }
