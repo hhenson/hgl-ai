@@ -720,18 +720,19 @@ impl SpeedFilter {
             if !matches!(flag, "--repo" | "--unit" | "--platform" | "--limit") {
                 return Err(Usage(format!("unknown option {flag}; {SPEED}")));
             }
+            let reject = if flag == "--limit" { "--" } else { "-" };
             let value = match inline {
                 Some(value) => (!value.is_empty()).then_some(value),
                 None => args
                     .next()
                     .map(String::as_str)
-                    .filter(|v| !v.is_empty() && !v.starts_with("--")),
+                    .filter(|v| !v.is_empty() && !v.starts_with(reject)),
             }
             .ok_or_else(|| Usage(format!("{flag} needs a value; {SPEED}")))?;
             let bad = |want: &str| Usage(format!("{flag} {value}: expected {want}"));
             match flag {
                 "--repo" => {
-                    if value.starts_with('-') || check_repo(value).is_err() {
+                    if check_repo(value).is_err() {
                         return Err(bad("a repository name"));
                     }
                     once(&mut filter.repo, flag, value.to_owned())?;
@@ -1553,6 +1554,11 @@ mod tests {
         let empty = speed("--platform windows").await;
         assert_eq!(empty.value, json!({}));
         assert_eq!(empty.text, "no matching passed builds\n");
+
+        // Inline `--repo=-demo` is a valid repository name (leading hyphen allowed by schema).
+        let dash = SpeedFilter::parse(&["--repo=-demo".into()]).unwrap();
+        assert_eq!(dash.repo.as_deref(), Some("-demo"));
+        assert_eq!(speed("--repo=-demo").await.value, json!({}));
     }
 
     /// hgl-ai#5451
@@ -1569,14 +1575,15 @@ mod tests {
             (&["--repo", "--unit", "kit"], "--repo needs a value"),
             (&["--repo", ""], "--repo needs a value"),
             (&["--repo="], "--repo needs a value"),
-            (&["--repo", "-n"], "--repo -n: expected"),
-            (&["--repo=--bogus"], "--repo --bogus: expected"),
+            (&["--repo", "-n"], "--repo needs a value"),
             (&["--repo", "bad/name"], "--repo bad/name: expected"),
             (&["--repo=bad/name"], "--repo bad/name: expected"),
             (&["--repo", ".dot"], "--repo .dot: expected"),
+            (&["--repo=.dot"], "--repo .dot: expected"),
             (&["--unit", ""], "--unit needs a value"),
             (&["--unit="], "--unit needs a value"),
-            (&["--unit", "-n"], "--unit -n: expected"),
+            (&["--unit", "-n"], "--unit needs a value"),
+            (&["--unit=-n"], "--unit -n: expected"),
             (&["--unit=--bogus"], "--unit --bogus: expected"),
             (&["--unit", "bad/name"], "--unit bad/name: expected"),
             (&["bad/name"], "UNIT bad/name: expected"),
