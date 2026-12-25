@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 use hgl_ai_kit::clock::utc_stamp;
 use hgl_ai_kit::hub::{is_head, is_repo};
-use hgl_ai_kit::{About, Doc, Hub, HubError, Message, Seat, key_token};
+use hgl_ai_kit::{About, Doc, Hub, HubError, Message, Revision, Seat, key_token};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1877,6 +1877,23 @@ fn render_pr(pr_state: &PrState, task_states: &[TaskCostState]) -> Result<Option
     Ok(Some(body))
 }
 
+async fn inputs_unchanged(
+    hub: &dyn Hub,
+    pr_key: &str,
+    pr_rev: Option<Revision>,
+    task_revs: &[(String, Option<Revision>)],
+) -> Result<bool> {
+    if hub.doc_get(pr_key).await?.map(|d| d.revision) != pr_rev {
+        return Ok(false);
+    }
+    for (tkey, trev) in task_revs {
+        if hub.doc_get(tkey).await?.map(|d| d.revision) != *trev {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), String>> {
     let pr_key = pr_state_name(repo, pr)?;
     let out_key = cost_doc_name(repo, pr)?;
@@ -1884,7 +1901,9 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
         // Read output revision before private inputs so a concurrent update forces a retry
         // with a fresh snapshot rather than overwriting newer state.
         let held = hub.doc_get(&out_key).await?;
-        let (_, pr_state) = load::<PrState>(hub, &pr_key).await?;
+        let (pr_doc, pr_state) = load::<PrState>(hub, &pr_key).await?;
+        let pr_rev = pr_doc.as_ref().map(|d| d.revision);
+        let mut task_revs = Vec::new();
         let body = if pr_state.repo.is_empty() {
             None
         } else {
@@ -1892,7 +1911,8 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
             let mut task_states = Vec::with_capacity(active.len());
             for &issue in active.keys() {
                 let tkey = task_state_name(repo, issue)?;
-                let (_, tstate) = load::<TaskCostState>(hub, &tkey).await?;
+                let (tdoc, tstate) = load::<TaskCostState>(hub, &tkey).await?;
+                task_revs.push((tkey, tdoc.as_ref().map(|d| d.revision)));
                 task_states.push(tstate);
             }
             match render_pr(&pr_state, &task_states) {
@@ -1902,14 +1922,24 @@ async fn publish_pr(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Result<(), Str
         };
         match body {
             Some(body) => {
-                if put(hub, &out_key, held.as_ref(), body).await? {
+                let created = held.is_none();
+                if !put(hub, &out_key, held.as_ref(), body).await? {
+                    continue;
+                }
+                // Revalidate private inputs after a create: a concurrent delete can make an
+                // absent key appear reusable (ABA) for a stale snapshot.
+                if !created || inputs_unchanged(hub, &pr_key, pr_rev, &task_revs).await? {
                     return Ok(Ok(()));
                 }
             }
             None => match held {
                 None => return Ok(Ok(())),
                 Some(doc) => match hub.doc_delete(&out_key, doc.revision).await {
-                    Ok(()) => return Ok(Ok(())),
+                    Ok(()) => {
+                        if inputs_unchanged(hub, &pr_key, pr_rev, &task_revs).await? {
+                            return Ok(Ok(()));
+                        }
+                    }
                     Err(HubError::Conflict { .. }) => continue,
                     Err(e) => return Err(e.into()),
                 },

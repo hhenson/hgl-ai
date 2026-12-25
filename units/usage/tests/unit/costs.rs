@@ -1442,6 +1442,74 @@ async fn concurrent_displaced_run_reconciles_against_latest_task_revision() {
     assert!(p41["turns"].as_array().unwrap().is_empty());
 }
 
+/// Revalidating private inputs after `doc_create` prevents a delayed sibling publisher from
+/// resurrecting a deleted sole-run PR document (ABA across deletion).
+#[tokio::test]
+async fn stale_sibling_create_after_displaced_run_deletion_is_reconciled() {
+    let b = bench();
+    let at = "20261219T120000Z";
+    let t_id = "20261219T083000Z-host-a-impl-demo-12-1-1";
+    let opened = example("forge/evt.forge.pr.v1.examples/ok/opened.json");
+    let task12 = || about("demo", Some(12), None, None);
+    let task12_pr41 = || about("demo", Some(12), Some(41), None);
+
+    let a40 = about("demo", Some(12), Some(40), Some(HEAD_1));
+    let d_open40 = event("evt.forge.pr", 1, "open-40", a40, opened);
+    let m_open40 = b.give("forge", at, d_open40).await;
+
+    let body = worker_turn(t_id, "implementor", "impl", 12, None);
+    let d = event("evt.bridge.turn", 2, "ovf3-turn", task12(), body);
+    b.give("bridge.host-a", at, d).await;
+
+    let b1 = worker_run(t_id, "impl", 12, json!(u64::MAX), json!(0));
+    let d1 = event("evt.roles.run", 2, "ovf3-r1", task12(), b1);
+    let m1 = b.publish("bridge.host-a", at, d1).await;
+    let b2 = worker_run(t_id, "impl", 12, json!(1), json!(u64::MAX));
+    let d2 = event("evt.roles.run", 2, "ovf3-r2", task12_pr41(), b2);
+    let m2 = b.publish("bridge.host-a", at, d2).await;
+
+    // Two successive gates at create:doc.usage.cost.demo.41: first for r2, second for a
+    // concurrent replay of open-40 that observes 41 as an active sibling before deletion.
+    let g_r2 = b.bus.gate("create:doc.usage.cost.demo.41");
+    let g_replay = b.bus.gate("create:doc.usage.cost.demo.41");
+
+    let ctx_r2 = b.ctx.clone();
+    let slow_r2 = tokio::spawn(async move {
+        let svc = UsageService::default();
+        svc.handle(&ctx_r2, &m2).await
+    });
+    g_r2.reached().await;
+
+    let ctx_replay = b.ctx.clone();
+    let slow_replay = tokio::spawn(async move {
+        let svc = UsageService::default();
+        svc.handle(&ctx_replay, &m_open40).await
+    });
+    g_replay.reached().await;
+
+    // Release r2 so it creates PR 41 and finishes.
+    g_r2.open();
+    assert_eq!(slow_r2.await.unwrap(), Handled::Done);
+    assert!(b.cost("demo", 41).await.is_some());
+
+    // Deliver r1 through displacement and deletion of PR 41.
+    let svc3 = UsageService::default();
+    assert!(matches!(
+        svc3.handle(&b.ctx, &m1).await,
+        Handled::Refused(_)
+    ));
+    assert!(b.cost("demo", 41).await.is_none());
+
+    // Release the delayed replay: its stale create sees changed private revisions and deletes
+    // the resurrected document instead of leaving the displaced turn on PR 41.
+    g_replay.open();
+    assert_eq!(slow_replay.await.unwrap(), Handled::Done);
+    assert!(b.cost("demo", 41).await.is_none());
+    let p40 = b.cost("demo", 40).await.unwrap();
+    assert_eq!(p40["turns"][0]["input_tokens"], u64::MAX);
+    assert_eq!(p40["turns"][0]["output_tokens"], 0);
+}
+
 /// A stale inferred revocation from a paused writer must not remove a concurrently added
 /// explicit PR link or its heads from the task's active PR set.
 #[tokio::test]
