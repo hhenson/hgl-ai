@@ -2,7 +2,140 @@
 use super::super::{outage::Away, standby::Served};
 use super::*;
 use hgl_ai_kit::hub::memory::Gate;
+use std::{fs::OpenOptions, time::Duration};
 use tokio::sync::oneshot;
+
+/// Hang guard for event waits in handover tests (hgl-ai#5593).
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// An exclusive flock held by a test, unlocked on drop as `FileLock` is: closing the
+/// descriptor alone leaves the lock held while a sibling test's forked child has not
+/// yet called `exec` (hgl-ai#5593).
+struct HeldLock(std::fs::File);
+
+impl HeldLock {
+    fn lock(path: std::path::PathBuf) -> Self {
+        let file = std::fs::File::create(path).unwrap();
+        file.try_lock().unwrap();
+        Self(file)
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+async fn try_within<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
+    // test-sleeps: exception: hang guard around an event wait in handover tests (hgl-ai#5593)
+    tokio::time::timeout(WAIT_LIMIT, fut).await.ok()
+}
+
+fn probe_lock(path: &std::path::Path) -> String {
+    let mut open = OpenOptions::new();
+    let file = match open.read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "missing".into(),
+        Err(e) => return format!("open error: {e}"),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            "free".into()
+        }
+        Err(std::fs::TryLockError::WouldBlock) => "locked".into(),
+        Err(std::fs::TryLockError::Error(e)) => format!("lock error: {e}"),
+    }
+}
+
+struct HoldDiag {
+    hub: MemoryHub,
+    data_dir: std::path::PathBuf,
+    host: String,
+}
+
+impl HoldDiag {
+    fn of(h: &H) -> Self {
+        Self {
+            hub: h.p.hub.clone(),
+            data_dir: h.opts.data_dir.clone(),
+            host: h.opts.host.clone(),
+        }
+    }
+
+    async fn wait<T>(&self, what: &str, fut: impl std::future::Future<Output = T>) -> T {
+        let Some(value) = try_within(fut).await else {
+            panic!("{}", self.report(what, None));
+        };
+        value
+    }
+
+    async fn wait_with<T>(
+        &self,
+        what: &str,
+        running: &Running,
+        fut: impl std::future::Future<Output = T>,
+    ) -> T {
+        let Some(value) = try_within(fut).await else {
+            panic!("{}", self.report(what, Some(&running.status())));
+        };
+        value
+    }
+
+    fn report(&self, what: &str, status: Option<&kit::Status>) -> String {
+        let writes = self.hub.writes();
+        let latest = |name: &str| {
+            let found = writes.iter().rev().find(|w| w.name == name)?;
+            Some(json!({"revision": found.revision.0, "value": found.value}))
+        };
+        let bodies = |kind: &str| -> Vec<Value> {
+            let all = messages(&self.hub, kind);
+            all.into_iter().map(|m| m.body).collect()
+        };
+        let drains_key = format!("doc.bridge.drains.{}", self.host);
+        let alive_key = format!("doc.bridge.alive.{}", self.host);
+        let rules_doc = latest(RULES);
+        let drain_doc = latest(&drains_key);
+        let seat_doc = latest(SEAT);
+        let alive_doc = latest(&alive_key);
+        let up_events = bodies("evt.bridge.up");
+        let seat_events = bodies("evt.bridge.seat");
+        let drain_events = bodies("evt.bridge.drain");
+        let raw_replies = self.hub.replies();
+        let replies: Vec<Value> = raw_replies.into_iter().map(|(_, m)| m.body).collect();
+        let finishing_lock = probe_lock(&self.data_dir.join("bridge.finishing"));
+        let seat_lock = probe_lock(&self.data_dir.join("seats/desk.lock"));
+        let lines = [
+            format!("timed out after {WAIT_LIMIT:?} waiting for {what}"),
+            format!("finishing lock: {finishing_lock}; desk lock: {seat_lock}"),
+            format!("rules doc: {rules_doc:?}"),
+            format!("drain doc ({drains_key}): {drain_doc:?}"),
+            format!("seat doc ({SEAT}): {seat_doc:?}"),
+            format!("alive doc ({alive_key}): {alive_doc:?}"),
+            format!("evt.bridge.up ({}): {up_events:?}", up_events.len()),
+            format!("evt.bridge.seat ({}): {seat_events:?}", seat_events.len()),
+            format!(
+                "evt.bridge.drain ({}): {drain_events:?}",
+                drain_events.len()
+            ),
+            format!("replies ({}): {replies:?}", replies.len()),
+            format!("service status: {status:?}"),
+        ];
+        lines.join("\n")
+    }
+}
+
+async fn check_loop_guarded(h: &mut H, running: &mut Running, diag: &HoldDiag, what: &str) {
+    let body = json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"});
+    let id = h.p.ask("bridge", "run", body).unwrap();
+    let wait = format!("{what} (request {id})");
+    let answered = running.wait(|s| s.answered.contains(&id));
+    if try_within(answered).await.is_none() {
+        panic!("{}", diag.report(&wait, Some(&running.status())));
+    }
+    assert_eq!(h.p.reply(&id).unwrap().body["state"], "done");
+}
 
 /// Start a second bridge beside the one that runs. The first one's service is kept busy
 /// until the gate opens, so the second one is given each request. Its loop has looked at
@@ -18,19 +151,15 @@ async fn beside(h: &mut H) -> (Gate, Running) {
 }
 
 /// The lock file of a bridge that ends its last turns.
-fn finishing(h: &H) -> std::fs::File {
-    let file = std::fs::File::create(h.opts.data_dir.join("bridge.finishing")).unwrap();
-    file.try_lock().unwrap();
-    file
+fn finishing(h: &H) -> HeldLock {
+    HeldLock::lock(h.opts.data_dir.join("bridge.finishing"))
 }
 
 /// The lock of a seat, as another bridge of this host has it.
-fn has_seat(h: &H, name: &str) -> std::fs::File {
+fn has_seat(h: &H, name: &str) -> HeldLock {
     let seats = h.opts.data_dir.join("seats");
     std::fs::create_dir_all(&seats).unwrap();
-    let file = std::fs::File::create(seats.join(format!("{name}.lock"))).unwrap();
-    file.try_lock().unwrap();
-    file
+    HeldLock::lock(seats.join(format!("{name}.lock")))
 }
 
 /// A worker's turn that has prepared and waits for a word: its note and its document.
@@ -124,24 +253,46 @@ async fn a_wait_ends_at_the_bridge_that_has_the_seat() {
     h.check();
 }
 
+#[test]
+fn test_lock_releases_despite_a_cloned_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge.finishing");
+    let held = HeldLock::lock(path.clone());
+    // A sibling test's fork shares this open file description until exec.
+    let _copy = held.0.try_clone().unwrap();
+    drop(held);
+    let mut open = OpenOptions::new();
+    let probe = open.read(true).write(true).open(&path).unwrap();
+    probe.try_lock().unwrap();
+    let _ = probe.unlock();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restart_hold_gets_no_stopped_while_a_bridge_is_finishing() {
-    let mut h = H::new(json!([restart()])).await;
+    let Some(mut h) = try_within(H::new(json!([restart()]))).await else {
+        panic!("timed out after {WAIT_LIMIT:?} waiting for fixture setup");
+    };
     let held = finishing(&h);
-    let mut running = h.start().await;
-    h.state("held", None).await;
+    let diag = HoldDiag::of(&h);
+    let mut running = diag.wait("bridge start", h.start()).await;
+    let held_state = h.state("held", None);
+    let wait = "seat state held";
+    diag.wait_with(wait, &running, held_state).await;
     // Each request is a step of the loop, and each step looks at the drain.
-    for _ in 0..2 {
-        h.check_loop(&mut running).await;
+    for step in 1..=2 {
+        let what = format!("loop step {step} while finishing");
+        check_loop_guarded(&mut h, &mut running, &diag, &what).await;
     }
     assert!(h.events("evt.bridge.drain").is_empty());
     drop(held);
-    h.check_loop(&mut running).await;
-    h.p.hub
-        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
-        .await;
+    let after = "loop step after finishing lock released";
+    check_loop_guarded(&mut h, &mut running, &diag, after).await;
+    let has_drain = |hub: &MemoryHub| !messages(hub, "evt.bridge.drain").is_empty();
+    let drained = h.p.hub.until(has_drain);
+    let wait = "evt.bridge.drain after finishing lock released";
+    diag.wait_with(wait, &running, drained).await;
     assert_eq!(h.events("evt.bridge.drain")[0].body["outcome"], "stopped");
-    running.stop().await.unwrap();
+    diag.wait("bridge stop", running.stop()).await.unwrap();
     h.check();
 }
 
@@ -682,7 +833,11 @@ async fn a_bridge_told_to_stop_beside_a_finishing_one_keeps_its_lock() {
     }
     let free = |file: &str| {
         let file = std::fs::File::open(w.h.opts.data_dir.join(file)).unwrap();
-        file.try_lock().is_ok()
+        let free = file.try_lock().is_ok();
+        if free {
+            let _ = file.unlock();
+        }
+        free
     };
     assert!(!free("bridge.lock"));
     assert!(!free("seats/worker.impl.demo.12.lock"));

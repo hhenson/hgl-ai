@@ -1085,7 +1085,8 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     row["way_out_if_builder_gone"] = way.into();
                 }
             }
-            display(row)
+            let text = render::status(&row);
+            Ok(Done::new(row, text))
         }
         "run" | "again" | "log" | "artifact" | "override" => {
             let mut b = request.unwrap_or_else(|| json!({}));
@@ -2794,6 +2795,172 @@ mod tests {
         let resume = "hgl-ai build override resume host-a --reason TEXT";
         assert_eq!(shown.value["way_out"], resume);
         assert_eq!(shown.value["way_out_if_builder_gone"], on.as_str());
+    }
+
+    /// hgl-ai#5576: `build status` renders a human-readable summary without `--json` and
+    /// preserves the raw JSON record byte-for-byte under `--json`.
+    #[tokio::test]
+    async fn status_renders_human_summary_without_json_and_preserves_json_output() {
+        use hgl_ai_kit::command;
+
+        let (hub, _, relay) = turn().await;
+        let builder = hub.connect("builder");
+        let run = async |args: &[&str]| {
+            let env = relay.env();
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            tokio::task::spawn_blocking(move || {
+                let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+                ctx.host_file = Some("no-such-host-file.toml".into());
+                ctx.env = env;
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = command::run_parsed(
+                    &Build,
+                    &args,
+                    Ok(ctx),
+                    &mut std::io::empty(),
+                    &mut out,
+                    &mut err,
+                );
+                (
+                    code,
+                    String::from_utf8(out).unwrap(),
+                    String::from_utf8(err).unwrap(),
+                )
+            })
+            .await
+            .unwrap()
+        };
+
+        let cases = [
+            (
+                "20261218-160100-000001",
+                json!({
+                    "v": 1, "id": "20261218-160100-000001", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "artifact", "host": "host-a", "platform": "linux", "arch": "x86_64",
+                    "executor": "local", "status": "queued", "queue_position": 1,
+                    "head": "1".repeat(40), "base_sha": "2".repeat(40),
+                    "reason": "waiting for checkout", "started_at": "20261218T160100Z",
+                    "log_dir": "", "steps": []
+                }),
+                "QUEUED",
+                Some("hgl-ai build override end 20261218-160100-000001 --reason TEXT"),
+            ),
+            (
+                "20261218-160100-000002",
+                json!({
+                    "v": 1, "id": "20261218-160100-000002", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "gate", "host": "host-a", "platform": "macos", "arch": "aarch64",
+                    "executor": "local", "status": "running", "total_steps": 3,
+                    "head": "3".repeat(40), "base_sha": "4".repeat(40),
+                    "started_at": "20261218T160100Z", "log_dir": "",
+                    "steps": [
+                        {"name": "fmt", "status": "pass", "wall_ms": 500},
+                        {"name": "compile", "status": "running", "wall_ms": 15_000}
+                    ]
+                }),
+                "RUNNING",
+                Some("hgl-ai build override end 20261218-160100-000002 --reason TEXT"),
+            ),
+            (
+                "20261218-160100-000003",
+                json!({
+                    "v": 1, "id": "20261218-160100-000003", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "ready", "host": "host-a", "platform": "linux", "arch": "x86_64",
+                    "executor": "local", "status": "pass", "wall_ms": 12_000,
+                    "head": "5".repeat(40), "base_sha": "6".repeat(40),
+                    "started_at": "20261218T160100Z", "log_dir": "",
+                    "steps": [{"name": "compile", "status": "pass", "wall_ms": 12_000}],
+                    "files": {"units/builder/unit.toml": "name = \"builder\""}
+                }),
+                "PASS",
+                Some("hgl-ai build override fresh 20261218-160100-000003 --reason TEXT"),
+            ),
+            (
+                "20261218-160100-000004",
+                json!({
+                    "v": 1, "id": "20261218-160100-000004", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "iterate", "host": "host-a", "platform": "linux", "arch": "x86_64",
+                    "executor": "local", "status": "fail", "wall_ms": 8_000,
+                    "head": "7".repeat(40), "base_sha": "8".repeat(40),
+                    "started_at": "20261218T160100Z", "log_dir": "",
+                    "steps": [{"name": "clippy", "status": "fail", "exit": 101, "wall_ms": 8_000}]
+                }),
+                "FAIL",
+                Some("hgl-ai build override fresh 20261218-160100-000004 --reason TEXT"),
+            ),
+            (
+                "20261218-160100-000005",
+                json!({
+                    "v": 1, "id": "20261218-160100-000005", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "ready", "host": "host-a", "platform": "linux", "arch": "x86_64",
+                    "executor": "local", "status": "not-run", "not_run_cause": "invalid-request",
+                    "reason": "unknown step bogus", "head": "9".repeat(40),
+                    "started_at": "20261218T160100Z", "log_dir": "", "steps": []
+                }),
+                "NOT-RUN (invalid-request)",
+                None,
+            ),
+            (
+                "20261218-160100-000006",
+                json!({
+                    "v": 1, "id": "20261218-160100-000006", "repo": "hgl-ai", "unit": "builder",
+                    "purpose": "ready", "host": "host-a", "platform": "linux", "arch": "x86_64",
+                    "executor": "local", "status": "not-run",
+                    "reason": "builder offline", "head": "a".repeat(40),
+                    "started_at": "20261218T160100Z", "log_dir": "", "steps": []
+                }),
+                "NOT-RUN",
+                Some("hgl-ai build again 20261218-160100-000006"),
+            ),
+        ];
+
+        for (id, row, want_status, want_way) in cases {
+            builder
+                .doc_create(&format!("doc.builder.build.{id}"), row.clone())
+                .await
+                .unwrap();
+
+            let (code, text, err) = run(&["build", "status", id]).await;
+            assert_eq!(code, command::EXIT_OK, "{id}: {err}");
+            assert!(
+                serde_json::from_str::<Value>(&text).is_err(),
+                "{id}: {text}"
+            );
+            assert!(
+                text.starts_with(&format!("build {id}  {want_status}")),
+                "{text}"
+            );
+            assert!(text.contains("repo:     hgl-ai\n"), "{text}");
+            assert!(text.contains("unit:     builder\n"), "{text}");
+            assert!(text.contains("host:     host-a\n"), "{text}");
+            if let Some(head) = row["head"].as_str() {
+                assert!(text.contains(&format!("commit:   {head}\n")), "{text}");
+            }
+            if let Some(base) = row["base_sha"].as_str() {
+                assert!(text.contains(&format!("base:     {base}\n")), "{text}");
+            }
+            if want_status == "RUNNING" {
+                assert!(text.contains("1 passed, 1 running, 1 pending"), "{text}");
+                assert!(text.contains("  compile  running"), "{text}");
+            }
+            if want_status == "FAIL" {
+                assert!(text.contains("  clippy  fail"), "{text}");
+                assert!(text.contains("exit 101"), "{text}");
+            }
+            match want_way {
+                Some(way) => assert!(text.contains(&format!("way_out:  {way}\n")), "{text}"),
+                None => assert!(!text.contains("way_out:"), "{text}"),
+            }
+
+            let (code, raw, err) = run(&["build", "status", id, "--json"]).await;
+            assert_eq!(code, command::EXIT_OK, "{id}: {err}");
+            let mut expected = row;
+            if let Some(way) = want_way {
+                expected["way_out"] = json!(way);
+            }
+            assert_eq!(raw, format!("{expected}\n"), "{id}");
+        }
     }
 
     /// hgl-ai#4518: no builder takes the first request, so the kit has no claim of it.
