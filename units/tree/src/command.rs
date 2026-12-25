@@ -1103,7 +1103,7 @@ mod tests {
                 },
             );
             assert_eq!(row_keys(&rows), [expected_key]);
-            assert_eq!(measured, [expected_dir.clone()]);
+            assert_eq!(measured, std::slice::from_ref(expected_dir));
         }
 
         // --seat matches legacy seats and v3 turn holders (written name or seat key).
@@ -1141,7 +1141,7 @@ mod tests {
                 },
             );
             assert_eq!(row_keys(&rows), [expected_key], "{seat}");
-            assert_eq!(measured, [expected_dir.clone()], "{seat}");
+            assert_eq!(measured, std::slice::from_ref(expected_dir), "{seat}");
         }
 
         // Combined filters, including with --stale.
@@ -1156,7 +1156,7 @@ mod tests {
         );
         assert_eq!(row_keys(&rows), ["host-a.r1.alpha-11-review"]);
         assert_eq!(rows[0]["stale"], "old");
-        assert_eq!(measured, [legacy_review.clone()]);
+        assert_eq!(measured, std::slice::from_ref(&legacy_review));
 
         let (rows, measured) = query(
             one_hour,
@@ -1168,7 +1168,7 @@ mod tests {
         );
         assert_eq!(row_keys(&rows), ["host-a.w1.alpha-10"]);
         assert_eq!(rows[0]["stale"], "old");
-        assert_eq!(measured, [legacy_alpha.clone()]);
+        assert_eq!(measured, std::slice::from_ref(&legacy_alpha));
 
         let (rows, measured) = query(
             None,
