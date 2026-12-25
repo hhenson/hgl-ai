@@ -110,6 +110,8 @@ struct Forge {
     in_flight: Option<Value>,
     paged: bool,
     fail_page: bool,
+    /// The list of the pull requests lacks this one.
+    unlisted: Option<u64>,
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
@@ -176,6 +178,7 @@ impl Default for Forge {
             in_flight: None,
             paged: false,
             fail_page: false,
+            unlisted: None,
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
@@ -484,7 +487,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
                     return Ok(Reply::new(503, ""));
                 }
-                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                let listed = |p: &&Value| p["number"].as_u64() != f.unlisted;
+                let mut pulls = f.pulls.iter().filter(listed).collect::<Vec<_>>();
                 pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
                 let size = if f.paged { 1 } else { 50 };
                 let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();

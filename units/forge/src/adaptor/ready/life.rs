@@ -4,7 +4,7 @@
 use super::{BTreeMap, BTreeSet, Cause, Hub, Intent, Life, Past, Ready, Result, Revision};
 use super::{hub_away, new_id, refuse, retry, unread};
 use crate::MAX_JSON;
-use serde_json::json;
+use serde_json::{Value, json};
 
 impl Ready<'_> {
     /// A claim that has sent nothing yet, of the first life until it adopts another.
@@ -29,6 +29,7 @@ impl Ready<'_> {
             rejected: None,
             life: 0,
             begun: BTreeMap::new(),
+            passing: None,
             past,
         }
     }
@@ -36,7 +37,7 @@ impl Ready<'_> {
     /// The claim for `life`, from the saved one of a life before, and whether it is a
     /// new one, which only the create saves. An open pull request goes on in the later
     /// life: the forge takes no second one of its branch. The caller adopts the life for
-    /// that one, once the Ready has passed: a refused one must not bind it to this life.
+    /// that one, once the Ready is published: no other may bind it to this life.
     pub(super) async fn reopened(
         &self,
         hub: &dyn Hub,
@@ -49,7 +50,10 @@ impl Ready<'_> {
             Some(pr) => Some((pr, self.is_open(pr).await?)),
             // The number in the create's answer is no proof: only the marker is.
             None if !intent.unsent => {
-                let made = self.lost(&intent).await?;
+                let mut made = self.reported(&intent).await?;
+                if made.is_none() {
+                    made = self.lost(&intent).await?;
+                }
                 if made.is_none() && self.settling(hub, key, &mut intent, &mut revision).await? {
                     return Err(retry(
                         "the pull request of the task's ended life can still appear on the forge",
@@ -105,8 +109,25 @@ impl Ready<'_> {
         Ok(now - sent < chrono::Duration::seconds(self.settle_s.into()))
     }
 
+    /// The one that the create's answer named, if the marker proves it, and whether it is
+    /// open. The list can lack it for longer than a create takes.
+    async fn reported(&self, intent: &Intent) -> Result<Option<(u64, bool)>> {
+        let Some(pr) = intent.created else {
+            return Ok(None);
+        };
+        let pull = self.ended_pull(pr).await?;
+        let own = pull.filter(|(pull, _)| intent.matches_identity(pr, pull));
+        Ok(own.map(|(_, open)| (pr, open)))
+    }
+
     /// Of a verified one. Not if the forge has it no more.
     async fn is_open(&self, pr: u64) -> Result<bool> {
+        let pull = self.ended_pull(pr).await?;
+        Ok(pull.is_some_and(|(_, open)| open))
+    }
+
+    /// It, and whether it is open. None: the forge has none of this number.
+    async fn ended_pull(&self, pr: u64) -> Result<Option<(Value, bool)>> {
         let unusable = || unread("the pull request of the task's ended life");
         let path = format!("{}/pulls/{pr}", self.api()?);
         let pull = self
@@ -115,12 +136,13 @@ impl Ready<'_> {
             .await
             .map_err(|_| unusable())?;
         let Some(pull) = pull else {
-            return Ok(false);
+            return Ok(None);
         };
-        match pull["state"].as_str() {
-            Some("open") if pull["number"] == pr => Ok(true),
-            Some("closed") if pull["number"] == pr => Ok(false),
-            _ => Err(unusable()),
-        }
+        let open = match pull["state"].as_str() {
+            Some("open") if pull["number"] == pr => true,
+            Some("closed") if pull["number"] == pr => false,
+            _ => return Err(unusable()),
+        };
+        Ok(Some((pull, open)))
     }
 }

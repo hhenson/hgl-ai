@@ -177,11 +177,14 @@ and in health only:
 **A task that was opened again** starts its claim anew at the first create of the later
 life, on a new branch or the same one, with a new marker. The claim goes by the `life` of
 the bindings and, where the bind that began the life named none, by that binding's number.
+Then a Ready is of this life if it came after the coordinator's decision for that binding
+(`step`), and it waits while the hub does not have that decision. The claim keeps its place.
 It keeps the pull requests before in `past`, once the forge showed that they were the
 task's. They stay the task's, and a closed one of them does not count for the branch. A
 create without a known pull request can still arrive for `settle_s`, so the later life
-waits for that. If the last one is still open, the later life goes on with it from the
-first Ready that passes, and a Ready on another branch is refused until it is closed.
+waits for that. A number that the create's answer gave is also read by itself, since the
+list can lack it. If the last one is still open, the later life goes on with it from the
+first Ready that is published, and a Ready on another branch is refused until it is closed.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its

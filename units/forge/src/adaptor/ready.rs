@@ -29,7 +29,7 @@ pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
 pub use rows::Row;
 pub(super) use rows::{Rows, valid};
-use worker::Life;
+use worker::{Begun, Life};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
@@ -124,7 +124,11 @@ struct Intent {
     life: u64,
     /// By the worker's role, [`Life::begun`] of the life that it is of.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    begun: BTreeMap<String, u64>,
+    begun: BTreeMap<String, Begun>,
+    /// The Ready that takes an open pull request into a later life. It does so only if
+    /// it is published, which its receipt says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passing: Option<Passing>,
     /// The verified pull requests of the lives before, oldest first. Each was closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     past: Vec<Past>,
@@ -135,6 +139,15 @@ struct Rejected {
     /// The Ready's id.
     ready: String,
     refusal: Refusal,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Passing {
+    /// Its id.
+    ready: String,
+    /// The claim's, once it has passed.
+    life: u64,
+    begun: BTreeMap<String, Begun>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,17 +203,34 @@ impl Intent {
 
     /// Whether it is of a life before the one that this worker's record has.
     fn is_before(&self, life: &Life, worker: &str) -> bool {
-        let begun = self.begun.get(worker).copied().unwrap_or(0);
-        self.life < life.place || (self.life == life.place && begun < life.begun)
+        let number = |begun: Option<&Begun>| begun.map_or(0, |begun| begun.binding);
+        self.life < life.place
+            || (self.life == life.place
+                && number(self.begun.get(worker)) < number(life.begun.as_ref()))
     }
 
     fn adopt(&mut self, life: &Life, worker: &str) {
+        self.passing = Some(self.passing("", life, worker));
+        self.pass();
+    }
+
+    /// What this Ready of a later life makes of it, if it is published.
+    fn passing(&self, ready: &str, life: &Life, worker: &str) -> Passing {
+        let mut begun = self.begun.clone();
         if self.life < life.place {
-            self.begun.clear();
+            begun.clear();
         }
-        self.life = life.place;
-        if life.begun > 0 {
-            self.begun.insert(worker.to_owned(), life.begun);
+        begun.extend(life.begun.map(|b| (worker.to_owned(), b)));
+        Passing {
+            ready: ready.to_owned(),
+            life: life.place,
+            begun,
+        }
+    }
+
+    fn pass(&mut self) {
+        if let Some(passing) = self.passing.take() {
+            (self.life, self.begun) = (passing.life, passing.begun);
         }
     }
 
@@ -825,6 +855,17 @@ async fn is_published(
         return Ok(false);
     };
     let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+    is_passed(ingress, hub, repo, &intent, id).await
+}
+
+/// Whether this Ready is published for a pull request of the claim.
+async fn is_passed(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    repo: &str,
+    intent: &Intent,
+    id: &str,
+) -> Result<bool> {
     for pr in intent.prs() {
         let pending = record::key(repo, pr);
         let _guard = ingress.lock(&pending).await;
@@ -884,7 +925,7 @@ async fn publish(
         past: Vec::new(),
     };
     let full = repo.full(name);
-    let saved = match read_doc(hub, &key, attempt).await? {
+    let mut saved = match read_doc(hub, &key, attempt).await? {
         Some(doc) => {
             let mut intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
             let rejected = intent.rejected.as_mut().map(|r| &mut r.refusal);
@@ -903,10 +944,31 @@ async fn publish(
     // The original of a queued Ready has the place that an older slot lacks.
     let original = || held.as_deref().and_then(queue::Held::event);
     let place = work.place.or_else(original);
-    let life = worker::check(hub, work, place, attempt).await?;
+    let begun = saved
+        .as_ref()
+        .and_then(|(intent, _)| intent.begun.get(&work.worker));
+    let life = worker::check(hub, work, place, begun.copied(), attempt).await?;
+    if let Some((intent, revision)) = saved.as_mut()
+        && intent.is_before(&life, &work.worker)
+    {
+        // One that was published can have been stopped before the claim said so.
+        let passed = match &intent.passing {
+            Some(passing) => is_passed(ingress, hub, name, intent, &passing.ready).await?,
+            None => false,
+        };
+        if passed {
+            intent.pass();
+            let saved = hub.doc_update(&key, json!(intent), *revision).await;
+            *revision = saved.map_err(|_| hub_away())?;
+        }
+        // Nor does a repeat begin anything.
+        if is_passed(ingress, hub, name, intent, &work.id).await? {
+            return Ok(());
+        }
+    }
     // It is of a new life. Only its create saves it.
     let mut fresh = false;
-    // It goes on in a later life, which is saved once the Ready has passed.
+    // It goes on in a later life, if the Ready is published.
     let mut adopted = false;
     let saved = match saved {
         Some((intent, _)) if intent.life > life.place => {
@@ -1124,7 +1186,7 @@ async fn publish(
         .map_err(|e| publication_error(e, &work.branch))?;
 
     let existing = ready.branch_pr(tracking).await?;
-    let (number, revision) = match revision {
+    let (number, mut revision) = match revision {
         // No answer of the forge can prove non-creation. Only time does.
         Some(r) if !intent.unsent && !again => (
             existing.ok_or_else(|| retry("the forge does not show the pull request yet"))?,
@@ -1332,15 +1394,15 @@ async fn publish(
         .bind(hub, name, number, issue)
         .await
         .map_err(|_| hub_away())?;
-    if intent.pr.is_none() || adopted {
-        if adopted {
-            intent.adopt(&life, &work.worker);
-        }
+    let passing = adopted.then(|| intent.passing(&work.id, &life, &work.worker));
+    if intent.pr.is_none() || (adopted && intent.passing != passing) {
         intent.pr = Some(number);
         intent.tips.clear();
         intent.starts.clear();
         intent.rejected = None;
-        hub.doc_update(&key, json!(intent), revision)
+        intent.passing = passing;
+        revision = hub
+            .doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| hub_away())?;
     }
@@ -1388,16 +1450,21 @@ async fn publish(
     }
     let result = record::publish(hub, &ingress.docs, repo, events, &payload, Some(&request)).await;
     drop(guard);
-    if attempt == Attempt::Unskip
+    let finished = attempt == Attempt::Unskip
         && result == Err(StatusCode::SERVICE_UNAVAILABLE)
         && ingress
             .finish_request(hub, &pending, &request)
             .await
-            .map_err(unfinished)?
-    {
-        return Ok(());
+            .map_err(unfinished)?;
+    if !finished {
+        result.map_err(|e| publication_error(e, &work.branch))?;
     }
-    result.map_err(|e| publication_error(e, &work.branch))
+    if adopted {
+        intent.pass();
+        // If this is lost, the task's next Ready finds that this one was published.
+        let _ = hub.doc_update(&key, json!(intent), revision).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

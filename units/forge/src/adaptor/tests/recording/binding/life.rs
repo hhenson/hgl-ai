@@ -130,6 +130,128 @@ async fn a_pull_request_that_is_still_open_goes_on_in_the_later_life() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
+/// The coordinator's decision for this binding, by its id.
+async fn decide(bus: &MemoryHub, number: u64) -> String {
+    let step = format!("step-{number}");
+    let body = json!({"trigger":0,"rule":"assign","action":"assign","to":null,
+        "reason":"opened again","candidates":[],"state":"applied"});
+    let decision = Draft::new(tiers::SUBJECT, body).id(&step);
+    bus.connect("coordinator").publish(decision).await.unwrap();
+    step
+}
+
+/// The bind names no life, so only the place of its decision tells the Readies apart.
+#[tokio::test(start_paused = true)]
+async fn a_ready_from_before_a_bind_that_names_no_life_begins_nothing() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    close(&state);
+    next_pull(&state, BRANCH);
+    record(&bus, |doc| {
+        let bindings = doc["bindings"].as_array_mut().unwrap();
+        bindings.push(json!({"number":2,"host":"host-a","again":true,"step":"step-2"}));
+    })
+    .await;
+    // It is of the same head as the one that waited.
+    let late = ready(&ingress, "late", 12, BRANCH, "host-a");
+    let new = later(&ingress, "new", BRANCH, "host-a");
+    for msg in [&late, &new] {
+        let outcome = apply(&ingress, msg).await;
+        assert!(
+            matches!(&outcome, Handled::Stuck(why) if why.contains("coordinator's decision")),
+            "{outcome:?}"
+        );
+    }
+    decide(&bus, 2).await;
+    let why = refusal(apply(&ingress, &late).await);
+    assert!(why.contains("before demo#12 was opened again"), "{why}");
+    assert_eq!(apply(&ingress, &first).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(apply(&ingress, &new).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 2);
+    // The claim has the place from here on.
+    let place = claim(&ingress).await["begun"]["impl"]["place"].clone();
+    assert!(place.as_u64().unwrap() > first.place.seq);
+    let why = refusal(apply(&ingress, &late).await);
+    assert!(why.contains("before demo#12 was opened again"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_pull_request_that_the_list_lacks_is_found_by_its_number() {
+    let (bus, clock) = MemoryHub::scripted();
+    let answer = json!({"number":40}).to_string();
+    let state = Arc::new(StdMutex::new(Forge {
+        after_create: Some(Reply::new(201, answer)),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let first = ready(&ingress, "first", 12, BRANCH, "host-a");
+    assert!(matches!(apply(&ingress, &first).await, Handled::Stuck(_)));
+    let saved = claim(&ingress).await;
+    assert_eq!(
+        (&saved["created"], &saved["pr"]),
+        (&json!(40), &json!(null))
+    );
+    state.lock().unwrap().unlisted = Some(40);
+    clock.advance(super::claim::settle());
+    reopen(&bus, "host-b").await;
+    next_pull(&state, LATER);
+    let msg = later(&ingress, "second", LATER, "host-b");
+    let why = refusal(apply(&ingress, &msg).await);
+    assert!(
+        why.contains("#40 of branch tasks/demo-12 is still open"),
+        "{why}"
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(claim(&ingress).await["marker"], saved["marker"]);
+}
+
+/// It got as far as the binding, and was not published.
+#[tokio::test(start_paused = true)]
+async fn an_unpublished_ready_does_not_take_the_open_pull_request_into_the_later_life() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    reopen(&bus, "host-b").await;
+    state.lock().unwrap().timeline_unavailable = true;
+    let waits = later(&ingress, "waits", BRANCH, "host-b");
+    assert!(matches!(apply(&ingress, &waits).await, Handled::Stuck(_)));
+    let saved = claim(&ingress).await;
+    assert_eq!(saved["passing"]["ready"], "waits");
+    assert!(saved["life"].is_null());
+    // The operator skips it.
+    state.lock().unwrap().timeline_unavailable = false;
+    close(&state);
+    next_pull(&state, LATER);
+    let msg = later(&ingress, "right", LATER, "host-b");
+    assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(41), &json!(LIFE)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_published_ready_takes_it_into_the_later_life_also_if_the_claim_is_not_saved() {
+    let (bus, state, ingress) = super::transitions::opened().await;
+    reopen(&bus, "host-b").await;
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    // The one before the publication is saved, and the one after it is not.
+    bus.cut(&key, 1);
+    let same = later(&ingress, "same", BRANCH, "host-b");
+    assert_eq!(apply(&ingress, &same).await, Handled::Done);
+    assert!(claim(&ingress).await["life"].is_null());
+    close(&state);
+    next_pull(&state, LATER);
+    let ingress = start(&bus, &state);
+    let other = later(&ingress, "other", LATER, "host-b");
+    let why = refusal(apply(&ingress, &other).await);
+    assert!(why.contains("branch"), "{why}");
+    let saved = claim(&ingress).await;
+    assert_eq!((&saved["pr"], &saved["life"]), (&json!(40), &json!(LIFE)));
+    assert!(saved["passing"].is_null());
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
 /// The first life's pull request is #40. Each later one has the binding that began it.
 #[tokio::test(start_paused = true)]
 async fn a_life_that_no_bind_names_gets_its_own_pull_request_too() {
@@ -148,8 +270,9 @@ async fn a_life_that_no_bind_names_gets_its_own_pull_request_too() {
                     pr: 39 + number,
                 };
             }
+            let step = decide(&bus, number).await;
             record(&bus, |doc| {
-                let mut binding = json!({"number":number,"host":"host-b","again":true});
+                let mut binding = json!({"number":number,"host":"host-b","again":true,"step":step});
                 if named && number == 2 {
                     binding["life"] = json!(LIFE);
                 }
