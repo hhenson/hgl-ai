@@ -122,6 +122,10 @@ pub fn parse_args<'a>(args: &[&'a str]) -> Result<(Option<Duration>, Vec<&'a str
             i += 1;
         }
     }
+    ensure!(
+        wait.is_some() || !names.is_empty(),
+        "expected at least one service name, see help install"
+    );
     Ok((wait, names))
 }
 
@@ -423,12 +427,14 @@ mod tests {
     #[test]
     fn start_parses_default_flag_and_positional_wait_and_rejects_bad_args() {
         let sec = Duration::from_secs;
-        assert_eq!(parse_args(&[]).unwrap(), (None, vec![]));
+        assert!(parse_args(&[]).is_err());
         let got = parse_args(&["builder", "rules"]).unwrap();
         assert_eq!(got, (None, vec!["builder", "rules"]));
         let got = parse_args(&["60s", "lander", "forge"]).unwrap();
         assert_eq!(got, (Some(sec(60)), vec!["lander", "forge"]));
         let got = parse_args(&["60s"]).unwrap();
+        assert_eq!(got, (Some(sec(60)), vec![]));
+        let got = parse_args(&["--wait", "60s"]).unwrap();
         assert_eq!(got, (Some(sec(60)), vec![]));
         let got = parse_args(&["120", "builder"]).unwrap();
         assert_eq!(got, (Some(sec(120)), vec!["builder"]));
