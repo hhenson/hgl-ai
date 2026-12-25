@@ -531,19 +531,39 @@ fn is_fn_body_header(between: &str) -> bool {
     paren == 0 && bracket == 0 && angle == 0
 }
 
-fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Imports) -> bool {
+fn fn_header_paren_open(code: &str, block_open: usize) -> Option<usize> {
     let header = code[..block_open].trim_end();
-    let Some(fn_match) = re!(r"\bfn\s+[A-Za-z_]\w*").find_iter(header).last() else {
-        return false;
-    };
+    let fn_match = re!(r"\bfn\s+[A-Za-z_]\w*").find_iter(header).last()?;
     let after_fn = &code[fn_match.end()..block_open];
     if !is_fn_body_header(after_fn) {
-        return false;
+        return None;
     }
-    let Some(paren_rel) = after_fn.find('(') else {
+    Some(fn_match.end() + after_fn.find('(')?)
+}
+
+fn is_fn_body_block(code: &str, block_open: usize) -> bool {
+    fn_header_paren_open(code, block_open).is_some()
+}
+
+fn block_binds_closure_param(code: &str, block_open: usize, var: &str) -> bool {
+    let header = code[..block_open].trim_end();
+    let Some(before_bar) = header.strip_suffix('|') else {
         return false;
     };
-    let open = fn_match.end() + paren_rel;
+    let Some(open_bar) = before_bar.rfind('|') else {
+        return false;
+    };
+    let params = &before_bar[open_bar + 1..];
+    !params.contains([';', '{', '}'])
+        && re!(r"\b([A-Za-z_]\w*)\b")
+            .captures_iter(params)
+            .any(|cap| &cap[1] == var)
+}
+
+fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Imports) -> bool {
+    let Some(open) = fn_header_paren_open(code, block_open) else {
+        return false;
+    };
     let bytes = code.as_bytes();
     let mut depth = 0usize;
     let mut close = None;
@@ -574,6 +594,53 @@ fn is_hub_options_param(code: &str, block_open: usize, var: &str, imports: &Impo
         }
     }
     false
+}
+
+fn last_let_in_block(
+    code: &str,
+    block_idx: usize,
+    pos: usize,
+    var: &str,
+    imports: &Imports,
+) -> Option<(usize, usize, usize)> {
+    let block = &imports.blocks[block_idx];
+    let body = &code[block.open + 1..pos];
+    let mut found = None;
+    for cap in re!(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\b").captures_iter(body) {
+        if &cap[1] != var {
+            continue;
+        }
+        let whole = cap.get(0).unwrap();
+        let abs = block.open + 1 + whole.start();
+        let after = block.open + 1 + whole.end();
+        if imports.immediate_scope(abs) == Some(block_idx)
+            && let Some(semi) = statement_semi(code, after)
+            && semi < pos
+        {
+            found = Some((abs, after, semi));
+        }
+    }
+    found
+}
+
+fn binding_let_pos(code: &str, pos: usize, var: &str, imports: &Imports) -> Option<usize> {
+    for scope in imports.enclosing_scopes(pos) {
+        let block_idx = scope?;
+        let block = &imports.blocks[block_idx];
+        if block.is_mod {
+            return None;
+        }
+        if let Some((let_abs, _, _)) = last_let_in_block(code, block_idx, pos, var, imports) {
+            return Some(let_abs);
+        }
+        if block_binds_closure_param(code, block.open, var) {
+            return None;
+        }
+        if is_fn_body_block(code, block.open) {
+            return None;
+        }
+    }
+    None
 }
 
 fn rhs_is_hub_options(
@@ -608,8 +675,7 @@ fn is_hub_options_var(
     if depth >= 4 {
         return false;
     }
-    let scopes = imports.enclosing_scopes(var_pos);
-    for scope in scopes {
+    for scope in imports.enclosing_scopes(var_pos) {
         let Some(block_idx) = scope else {
             break;
         };
@@ -617,23 +683,9 @@ fn is_hub_options_var(
         if block.is_mod {
             break;
         }
-        let body = &code[block.open + 1..var_pos];
-        let mut last_let = None;
-        for cap in re!(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\b").captures_iter(body) {
-            if &cap[1] != var {
-                continue;
-            }
-            let whole = cap.get(0).unwrap();
-            let abs = block.open + 1 + whole.start();
-            let after = block.open + 1 + whole.end();
-            if imports.immediate_scope(abs) == Some(block_idx)
-                && let Some(semi) = statement_semi(code, after)
-                && semi < var_pos
-            {
-                last_let = Some((abs, after, semi));
-            }
-        }
-        if let Some((let_abs, after_name, semi)) = last_let {
+        if let Some((let_abs, after_name, semi)) =
+            last_let_in_block(code, block_idx, var_pos, var, imports)
+        {
             let rest = &code[after_name..semi];
             let (ann, rhs_rel) = match rest.find('=') {
                 Some(eq) => (&rest[..eq], Some(after_name + eq + 1)),
@@ -646,8 +698,12 @@ fn is_hub_options_var(
                     return true;
                 }
             }
+            if let Some(rhs_start) = rhs_rel
+                && rhs_is_hub_options(code, (rhs_start, semi), var, let_abs, imports, depth)
+            {
+                return true;
+            }
             let assign_slice = &code[semi + 1..var_pos];
-            let mut assigns = Vec::new();
             for cap in re!(r"\b([A-Za-z_]\w*)\s*=").captures_iter(assign_slice) {
                 if &cap[1] != var {
                     continue;
@@ -664,30 +720,30 @@ fn is_hub_options_var(
                 {
                     continue;
                 }
-                assigns.push((abs_var, eq_end));
-            }
-            for (abs_var, rhs_start) in assigns.into_iter().rev() {
-                let Some(assign_semi) = statement_semi(code, rhs_start) else {
+                if binding_let_pos(code, abs_var, var, imports) != Some(let_abs) {
+                    continue;
+                }
+                let Some(assign_semi) = statement_semi(code, eq_end) else {
                     continue;
                 };
                 if assign_semi >= var_pos {
                     continue;
                 }
-                let rhs = (rhs_start, assign_semi);
+                let rhs = (eq_end, assign_semi);
                 if rhs_is_hub_options(code, rhs, var, abs_var, imports, depth) {
                     return true;
                 }
-                if imports.immediate_scope(abs_var) == Some(block_idx) {
-                    return false;
-                }
             }
-            let Some(rhs_start) = rhs_rel else {
-                return false;
-            };
-            return rhs_is_hub_options(code, (rhs_start, semi), var, let_abs, imports, depth);
+            return false;
+        }
+        if block_binds_closure_param(code, block.open, var) {
+            return false;
         }
         if is_hub_options_param(code, block.open, var, imports) {
             return true;
+        }
+        if is_fn_body_block(code, block.open) {
+            return false;
         }
     }
     false
@@ -1154,6 +1210,22 @@ mod tests {
         options = HubOptions::flags();
         options.start();
     }
+    #[test]
+    fn reassigned_via_helper_keeps_initializer() {
+        let mut options = HubOptions::flags();
+        options = configure(options);
+        options.start();
+    }
+    #[test]
+    fn shadowed_nested_assignment_does_not_leak_to_outer_service() {
+        let s = Service::new();
+        {
+            let s;
+            s = HubOptions::flags();
+            drop(s);
+        }
+        s.start();
+    }
 }
 "#;
         assert_eq!(
@@ -1164,7 +1236,7 @@ mod tests {
                 ("units/assign/src/lib.rs", post_assign_and_sibling),
             ]),
             [
-                "hub units/assign/src/lib.rs 1",
+                "hub units/assign/src/lib.rs 2",
                 "hub units/delayed/tests/all.rs 1",
                 "process units/demo/src/lib.rs 4",
                 "hub units/demo/src/lib.rs 6",
