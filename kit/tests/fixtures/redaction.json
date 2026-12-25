@@ -61,6 +61,7 @@
     {"text": "Basic\\t    training", "masked": "Basic\\t    training"},
     {"text": "Basic\\t    synthetic-0123", "masked": "[redacted]", "secret": ["synthetic-0123"]},
     {"text": "\"Basic\\t'x\"'?TOKEN='a'\" two\" x", "masked": "\"[redacted] x", "secret": [" two"]},
+    {"text": "\"token='\" ''a\\'\\'''password='b'\" SECRET\" x", "masked": "\"[redacted] x", "secret": ["SECRET"]},
     {"text": "Basic\\ttraining", "masked": "Basic\\ttraining"},
     {"text": "Basic\\ttoken=ab", "masked": "Basic\\t[redacted]", "secret": ["ab"]},
     {"text": "Basic-token=ab", "masked": "[redacted]", "secret": ["ab"]},
