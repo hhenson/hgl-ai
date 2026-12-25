@@ -336,3 +336,75 @@ async fn a_refusal_that_is_owed_does_not_say_what_landed() -> Result<()> {
     running.stop().await?;
     Ok(())
 }
+
+/// A saved drop that is no JSON, or that names the ask of 34 and no more, or another override, is
+/// no drop of it. The renewal goes on and names the document, and 34 is told: at once, or once
+/// its attempt has missed.
+#[tokio::test]
+async fn a_saved_drop_that_does_not_read_is_no_drop_of_an_ask() -> Result<()> {
+    const OLD: &str = "doc.lander.dropped.demo.old";
+    for (n, stays) in [(0, true), (0, false), (1, true), (1, false), (2, false)] {
+        let (mut fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+        left_open(&fleet, &hub, false).await?;
+        let (at, raw) = edit(&fleet, |value| {
+            value["dropping"] = json!(7);
+            if !stays {
+                value["attempt"]["mark"] = json!(7);
+            }
+        })
+        .await?;
+        let own = fleet.hub("lander");
+        match n {
+            0 => garble(&mut fleet, OLD).await?,
+            1 => {
+                _ = own
+                    .doc_create(OLD, json!({"ask":{"request":"land-34"}}))
+                    .await?
+            }
+            _ => {
+                let drop = json!({"by":"another","ask":raw["asks"][0]});
+                own.doc_create(OLD, drop).await?;
+            }
+        }
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        assert!(set_aside(&hub).contains(OLD), "{n} {stays}");
+        let told = |hub: &MemoryHub| emptied(hub) && !refused(hub).is_empty();
+        retried(&fleet, &lander, &hub, &idle, told).await;
+        assert_eq!(refused(&hub), ["land-34"], "{n} {stays}");
+        assert_refusal_of_34(&fleet, &hub);
+        assert!(stated(&hub, LANDED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The attempt of 34 landed, and an operator set it aside. Only a miss that the saved words
+/// show keeps that landing from being stated.
+#[tokio::test]
+async fn an_outcome_that_does_not_read_hides_no_landing() -> Result<()> {
+    for (outcome, state, landings) in [
+        (json!(7), "Dispatched", 1),
+        (Value::Null, "Dispatched", 1),
+        (json!("landed"), "Dispatched", 1),
+        (json!("missed"), "Dispatched", 0),
+        (Value::Null, "Missed", 0),
+    ] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        left_open(&fleet, &hub, true).await?;
+        let (at, _) = edit(&fleet, |value| {
+            let nonce = value["attempt"]["nonce"].clone();
+            let aside = json!({"attempt":nonce,"state":state,"outcome":outcome});
+            let ask = value["asks"][0].clone();
+            value["drops"] = json!([{"by":"aside","ask":ask,"aside":aside}]);
+            value["attempt"]["mark"] = json!(7);
+        })
+        .await?;
+        let (_lander, running) = fleet.start(fleet.site()).await?;
+        done(renewal(&fleet, at).await?);
+        let said = stated(&hub, LANDED).len();
+        assert_eq!(said, landings, "{outcome} {state}");
+        running.stop().await?;
+    }
+    Ok(())
+}

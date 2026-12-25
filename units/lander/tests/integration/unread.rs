@@ -224,7 +224,7 @@ async fn an_unreadable_dispatch_document_is_named_with_its_part_and_revision() -
 /// taken all the same, and the document is rebuilt (hgl-ai#5258).
 #[tokio::test]
 async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Result<()> {
-    for of in ["newest", "fence", "spent", "place"] {
+    for of in ["newest", "fence", "spent", "place", "dropped"] {
         let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
         let (_lander, running) = fleet.start(fleet.site()).await?;
         fleet.ask("coordinator", fleet.landing()).await?;
@@ -237,15 +237,23 @@ async fn a_document_beside_the_queue_that_cannot_be_read_burns_no_ask() -> Resul
             "newest" => "doc.lander.newest.demo.34".to_owned(),
             "fence" => format!("doc.lander.fence.demo.34.12.{}", fleet.rig.staged.head),
             "spent" => "doc.lander.spent.demo.land-34".to_owned(),
+            "dropped" => "doc.lander.dropped.demo.drop-1".to_owned(),
             _ => format!("doc.lander.place.demo.{place}"),
         };
         let own = fleet.hub("lander");
-        own.doc_create(&name, json!("text")).await?;
+        let mut old = json!("text");
+        if of == "dropped" {
+            // It reads, and is of another override.
+            old = own.doc_get(KEY).await?.unwrap().value["drops"][0].clone();
+            assert_eq!(old["by"], "drop-1");
+            old["by"] = json!("drop-2");
+        }
+        own.doc_create(&name, old.clone()).await?;
         let mut ask = fleet.landing_of("land-35", 35, &head);
         ask.about.as_mut().unwrap().issue = Some(13);
         let reply = fleet.ask("coordinator", ask).await?;
         assert_eq!(reply.state, Said::Accepted, "{of}: {reply:?}");
-        rebuilt(&fleet, &name, &json!("text")).await?;
+        rebuilt(&fleet, &name, &old).await?;
         running.stop().await?;
     }
     Ok(())

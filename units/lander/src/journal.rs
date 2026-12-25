@@ -214,6 +214,18 @@ impl Dropped {
         Ok(format!("doc.lander.dropped.{}.{by}", queue::token(repo)?))
     }
 
+    /// Whether it is what the override `by` dropped, of a whole ask. One that is not says of no
+    /// ask that it was dropped.
+    fn is_of(&self, repo: &str, by: &str) -> bool {
+        let ask = &self.ask;
+        self.by == by
+            && hub::is_id(by)
+            && ask.repo == repo
+            && ask.pr > 0
+            && hub::is_id(&ask.request)
+            && crate::git::full_head(&ask.head)
+    }
+
     /// One that has left the dispatch document.
     async fn archived(hub: &dyn Hub, repo: &str, by: &str) -> Result<Option<Self>> {
         let key = Self::key(repo, by)?;
@@ -224,8 +236,8 @@ impl Dropped {
             Err(e) => return Err(e.into()),
         };
         match serde_json::from_value::<Self>(doc.value) {
-            Ok(done) if done.by == by => Ok(Some(done)),
-            Ok(_) => Err(UnreadDrop(format!("{key} names another override")).into()),
+            Ok(done) if done.is_of(repo, by) => Ok(Some(done)),
+            Ok(_) => Err(UnreadDrop(format!("{key} names no ask that {by} dropped")).into()),
             Err(e) => Err(UnreadDrop(format!("{key} cannot be read: {e}")).into()),
         }
     }
@@ -1322,8 +1334,13 @@ impl Journal {
     }
 
     /// [write_once] of what a save moves out of the dispatch document. One that is there and
-    /// does not read is written anew, as it would hold up every save.
-    async fn move_out<T: DeserializeOwned>(&self, key: &str, value: Value) -> Result<()> {
+    /// does not read, as `reads` says, is written anew: it would hold up every save.
+    async fn move_out(
+        &self,
+        key: &str,
+        value: Value,
+        reads: impl Fn(&Value) -> bool,
+    ) -> Result<()> {
         let hub = self.hub.as_ref();
         match hub.doc_create(key, value.clone()).await {
             Err(HubError::Conflict { .. }) => {}
@@ -1334,10 +1351,7 @@ impl Journal {
         if old.value == value {
             return Ok(());
         }
-        ensure!(
-            T::deserialize(&old.value).is_err(),
-            "conflicting document {key}"
-        );
+        ensure!(!reads(&old.value), "conflicting document {key}");
         self.mend(&old, Some(value), "written anew from the queue")
             .await
     }
@@ -1350,10 +1364,12 @@ impl Journal {
         let mut newest = BTreeMap::<u64, Newest>::new();
         for (id, a) in spent {
             let key = queue::spent_key(&self.repo, id)?;
-            self.move_out::<Spent>(&key, json!(a.spent(id))).await?;
+            let reads = |old: &Value| Spent::deserialize(old).is_ok();
+            self.move_out(&key, json!(a.spent(id)), reads).await?;
             let key = queue::place_key(&self.repo, a.seq())?;
             let place = json!({"request": id});
-            self.move_out::<SpentPlace>(&key, place).await?;
+            let reads = |old: &Value| SpentPlace::deserialize(old).is_ok();
+            self.move_out(&key, place, reads).await?;
             let pr = a.pr().context("missing PR")?;
             if newest.get(&pr).is_none_or(|n| n.seq < a.seq()) {
                 newest.insert(pr, a.newest(id));
@@ -1496,7 +1512,10 @@ impl Journal {
             .collect();
         for drop in &old {
             let key = Dropped::key(&self.repo, &drop.by)?;
-            self.move_out::<Dropped>(&key, json!(drop)).await?;
+            let reads = |old: &Value| {
+                Dropped::deserialize(old).is_ok_and(|old| old.is_of(&self.repo, &drop.by))
+            };
+            self.move_out(&key, json!(drop), reads).await?;
         }
         kept.drops.retain(|d| !old.contains(d));
         for id in self.kept.renewed.keys() {

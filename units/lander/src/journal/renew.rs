@@ -144,13 +144,8 @@ struct Known {
     owed_only: bool,
 }
 
-/// What has ended asks before, for those that the old queue does not show as open.
-struct Ends {
-    /// The requests whose ask an operator dropped.
-    dropped: BTreeSet<String>,
-    /// By each head that came onto `main`, the merges that joined it.
-    merges: BTreeMap<String, Vec<String>>,
-}
+/// By each head that came onto `main`, the merges that joined it.
+type Merges = BTreeMap<String, Vec<String>>;
 
 /// The lost attempt, which landed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -889,8 +884,18 @@ impl Sorter<'_> {
             sound.then_some(decided)
         });
         // An operator's drop is saved here in the same write as `dropping`.
-        let drops = self.drops(&kept).await?;
-        let recorded = |id: &str| drops.iter().any(|drop| drop["ask"]["request"] == id);
+        let drops = self.drops(&kept, &mut parts).await?;
+        // It is of the same change too, as far as that is known.
+        let recorded = |id: &str| {
+            let k = known.get(id);
+            let same = |ask: &LandAsk| {
+                let head = |k: &Known, own: &LandAsk| k.latest || own.head == ask.head;
+                let own = k.and_then(|k| Some((k, k.ask.as_ref()?)));
+                own.is_none_or(|(k, own)| own.pr == ask.pr && head(k, own))
+            };
+            let mut asks = drops.iter().map(|drop| &drop.ask);
+            asks.any(|ask| ask.request == id && same(ask))
+        };
         let undecided = |id: &str| {
             let names = |refusal: &Value| {
                 refusal["ask"]["request"] == id || refusal["body"]["request"] == id
@@ -992,7 +997,7 @@ impl Sorter<'_> {
         let (mut lost, mut untold) = (Vec::new(), Vec::new());
         let (mut gone, mut withdrawn) = (Vec::new(), Vec::new());
         let mut latest = Vec::new();
-        let mut ends = None;
+        let mut merges: Option<Merges> = None;
         for (id, k) in known {
             if asks.iter().any(|a| a.request == *id) {
                 continue;
@@ -1005,12 +1010,15 @@ impl Sorter<'_> {
                 withdrawn.push(id.as_str());
             } else if let Some(ask) = &k.ask {
                 if !k.open {
-                    let known = match ends.take() {
+                    if recorded(id) {
+                        continue;
+                    }
+                    let known = match merges.take() {
                         Some(known) => known,
-                        None => self.ends(&drops).await?,
+                        None => self.r.remotes.merges().await?,
                     };
                     let closed = self.is_closed(ask, read, &known).await?;
-                    ends = Some(known);
+                    merges = Some(known);
                     if closed {
                         continue;
                     }
@@ -1090,13 +1098,18 @@ impl Sorter<'_> {
         // Each names a document later on.
         let sound = |f: &Fence| f.pr > 0 && f.task > 0 && crate::git::full_head(&f.head);
         kept.fences = newest_of_each(rows(raw, "fences", sound, dropped), dropped);
-        kept.drops = rows(raw, "drops", |d: &Dropped| hub::is_id(&d.by), dropped);
+        kept.drops = rows(
+            raw,
+            "drops",
+            |d: &Dropped| d.is_of(self.repo, &d.by),
+            dropped,
+        );
         // Saved when only the last one was kept.
         if raw.get("drops").is_none()
             && let Some(last) = raw.get("dropped").filter(|last| !last.is_null())
         {
             match Dropped::deserialize(last) {
-                Ok(last) if hub::is_id(&last.by) => kept.drops.push(last),
+                Ok(last) if last.is_of(self.repo, &last.by) => kept.drops.push(last),
                 Ok(_) => dropped.push("dropped: it is not valid".into()),
                 Err(e) => dropped.push(format!("dropped: {e}")),
             }
@@ -1269,36 +1282,36 @@ impl Sorter<'_> {
         Ok(told.collect())
     }
 
-    /// What operators dropped or set aside, each as it was saved ([Dropped]).
-    async fn drops(&self, kept: &Kept) -> Result<Vec<Value>> {
-        let mut drops: Vec<_> = kept.drops.iter().map(|drop| json!(drop)).collect();
+    /// What operators dropped or set aside. A document that does not read shows no drop: it
+    /// stays, and `unread` names it.
+    async fn drops(&self, kept: &Kept, unread: &mut Vec<String>) -> Result<Vec<Dropped>> {
+        let mut drops = kept.drops.clone();
         let under = format!("doc.lander.dropped.{}.", queue::token(self.repo)?);
         for key in self.hub.doc_keys(&under).await? {
-            drops.extend(self.hub.doc_get(&key).await?.map(|doc| doc.value));
+            let by = key.strip_prefix(&under).unwrap_or_default();
+            match Dropped::archived(self.hub.as_ref(), self.repo, by).await {
+                Ok(drop) => drops.extend(drop),
+                Err(e) if !lost_hub(&e) => {
+                    let why = redact(&format!("{e:#}"));
+                    tracing::warn!(repo = self.repo, document = key, %why, "saved drop not read");
+                    unread.push(format!("{key}, which shows no drop: {why}"));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(drops)
     }
 
-    async fn ends(&self, drops: &[Value]) -> Result<Ends> {
-        let requests = drops.iter().filter_map(|d| d["ask"]["request"].as_str());
-        let dropped = requests.map(str::to_owned).collect();
-        let merges = self.r.remotes.merges().await?;
-        Ok(Ends { dropped, merges })
-    }
-
-    /// Whether an ask that the old queue does not show as open had ended before: by a drop, a
-    /// newer ask or a landing that its asker has heard of. That `main` holds its head does not
-    /// say so. A refusal is looked for before.
-    async fn is_closed(&self, ask: &LandAsk, read: &Readable, ends: &Ends) -> Result<bool> {
+    /// Whether an ask that the old queue does not show as open had ended before: by a newer
+    /// ask or a landing that its asker has heard of. That `main` holds its head does not say
+    /// so. A refusal and a drop are looked for before.
+    async fn is_closed(&self, ask: &LandAsk, read: &Readable, merges: &Merges) -> Result<bool> {
         let place = read.accepted.get(&ask.request).map(Accepted::seq);
         let newer = |a: &Accepted| {
             a.opened() && a.pr() == Some(ask.pr) && place.is_some_and(|place| a.seq() > place)
         };
         let other = |a: &LandAsk| a.pr == ask.pr && a.request != ask.request;
-        if ends.dropped.contains(&ask.request)
-            || read.asks.iter().any(other)
-            || read.accepted.values().any(newer)
-        {
+        if read.asks.iter().any(other) || read.accepted.values().any(newer) {
             return Ok(true);
         }
         // The same head can be asked for again after its landing. Both times are of whole
@@ -1307,7 +1320,7 @@ impl Sorter<'_> {
         if ask.asked_at == Time::UNIX_EPOCH {
             return Ok(false);
         }
-        for merge in ends.merges.get(&ask.head).into_iter().flatten() {
+        for merge in merges.get(&ask.head).into_iter().flatten() {
             let landed = self.hub.fetch(&landed_id(self.repo, ask.pr, merge)).await?;
             let landed = landed.filter(|m| m.place.stream == hub::EVENTS);
             if landed.is_some_and(|m| m.env.time.timestamp() > ask.asked_at.timestamp()) {
@@ -1343,7 +1356,7 @@ impl Sorter<'_> {
         &self,
         raw: &Value,
         known: &BTreeMap<String, Known>,
-        drops: &[Value],
+        drops: &[Dropped],
     ) -> Result<Option<Landed>> {
         let r = self.r;
         let Some((made, merge)) = r.remotes.last_landing().await? else {
@@ -1352,11 +1365,14 @@ impl Sorter<'_> {
         let Some(land) = made.land else {
             return Ok(None);
         };
-        // An operator set it aside, and its landing is not to be stated.
+        // An operator set it aside as missed, or it was known to have missed: its landing is not
+        // to be stated. An outcome that does not read says neither.
         let missed = |aside: &Value| {
-            aside["attempt"] == made.nonce && aside["outcome"] != Said::Landed.word()
+            aside["attempt"] == made.nonce
+                && (aside["outcome"] == Said::Missed.word()
+                    || aside["outcome"].is_null() && aside["state"] == json!(State::Missed))
         };
-        if drops.iter().any(|drop| missed(&drop["aside"])) {
+        if drops.iter().filter_map(|d| d.aside.as_ref()).any(missed) {
             return Ok(None);
         }
         let repo = self.repo;
