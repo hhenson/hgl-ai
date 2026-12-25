@@ -4,10 +4,11 @@ use crate::http::{Boxed, Request as Call, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-pub(in super::super) struct Stall {
+pub(in super::super::super) struct Stall {
     inner: Arc<dyn Transport>,
     /// The part of the URL that names the request to hold.
     path: &'static str,
+    /// Whether it is a POST, by either way of the transport.
     post: bool,
     pub on: AtomicBool,
     pub reached: Notify,
@@ -30,8 +31,9 @@ impl Stall {
         stall
     }
 
-    async fn hold(&self, url: &str) {
-        if self.on.load(Ordering::SeqCst) && url.contains(self.path) {
+    async fn hold(&self, request: &Call<'_>) {
+        let named = (request.method == Method::Post) == self.post;
+        if named && self.on.load(Ordering::SeqCst) && request.url.contains(self.path) {
             self.reached.notify_one();
             self.release.notified().await;
         }
@@ -41,18 +43,14 @@ impl Stall {
 impl Transport for Stall {
     fn send<'a>(&'a self, request: Call<'a>) -> Boxed<'a, crate::Result<Reply>> {
         Box::pin(async move {
-            if !self.post {
-                self.hold(request.url).await;
-            }
+            self.hold(&request).await;
             self.inner.send(request).await
         })
     }
 
     fn send_create<'a>(&'a self, request: Call<'a>) -> Boxed<'a, crate::Result<Reply>> {
         Box::pin(async move {
-            if self.post {
-                self.hold(request.url).await;
-            }
+            self.hold(&request).await;
             self.inner.send_create(request).await
         })
     }

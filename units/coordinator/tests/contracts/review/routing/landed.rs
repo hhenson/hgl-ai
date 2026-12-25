@@ -6,7 +6,7 @@ use crate::{
     room::assigned,
     step::{assign, over, refusal, request, set_aside, take},
 };
-use hgl_ai_kit::{State, hub::memory::Stored};
+use hgl_ai_kit::{Level, State, hub::memory::Stored};
 use sha2::{Digest, Sha256};
 
 pub(super) const U: u64 = 73;
@@ -252,6 +252,57 @@ async fn a_landed_head_gets_one_review_by_a_reviewer_that_did_not_write_it() {
     assert!(said.contains("EVT 999999: they cannot be read"), "{said}");
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// One long finding is cut at its own bound, so the later ones stay in the note.
+#[tokio::test]
+async fn a_long_finding_leaves_room_for_the_later_ones() {
+    let file = HostFile::new("landed-findings");
+    file.set("sendback_evidence_bytes = 64\nsendback_note_bytes = 4096");
+    let (p, unit, ctx) = setup_landed().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut places = Vec::new();
+    for (id, evidence) in [
+        ("long", "x".repeat(9000)),
+        ("short", "The lock is never released.".into()),
+    ] {
+        let mut found = event("roles/evt.roles.receipt.v2.examples/ok/findings", 0);
+        found.env.id = format!("findings-{id}");
+        found.body["evidence"] = json!(evidence);
+        inject(&p, &mut found);
+        places.push(found.place.seq);
+    }
+    let ask = wanted("rel-1", |e| e["body"]["findings"] = json!(places));
+    of_accepted(&file.start(service()).request(&ctx, &ask).await);
+    let note = asks(&p).remove(0);
+    let cut = format!("\n> {}\n> …", "x".repeat(64));
+    assert!(text(&note).contains(&cut), "{}", text(&note));
+    assert!(text(&note).contains("> The lock is never released."));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn the_landed_history_is_read_with_the_number_of_places_in_force() {
+    let start = writer(0).body["start_head"].as_str().unwrap().to_owned();
+    let mut heads = vec![MAIN.to_owned()];
+    heads.extend((1..7).map(|n| format!("{n:040x}")));
+    heads.push(start);
+    for most in [3, 5] {
+        let file = HostFile::new(&format!("landed-reads-{most}"));
+        file.set(&format!("history_reads = {most}"));
+        let turns = heads.windows(2).enumerate();
+        let turns = turns.map(|(n, h)| turn_between(&format!("turn-{n}"), &h[0], &h[1]));
+        let (p, unit, ctx) = setup_with(14, turns.collect()).await;
+        let answering = p.answer_requests(&unit).await;
+        let hub = Altered::new(&ctx);
+        let reads = hub.reads.clone();
+        let mut ctx = ctx.clone();
+        ctx.hub = Arc::new(hub);
+        let d = file.start(service());
+        of_accepted(&d.request(&ctx, &wanted("rel-1", |_| ())).await);
+        assert_eq!(*reads.lock().unwrap(), (0, most));
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -620,10 +671,11 @@ async fn a_cut_at_any_write_gives_one_review() {
     }
 }
 
-/// The bind can still win, so the task keeps the reviewer that it asked for.
+/// A bind with no answer is `NotYet`: nothing is sent, and the next request
+/// retires the unsent order before asking anew, reusing the bound reviewer.
 #[tokio::test]
 async fn a_bind_with_no_answer_is_not_yet_and_is_finished_later() {
-    let (p, _, ctx) = setup_landed().await;
+    let (mut p, unit, ctx) = setup_landed().await;
     let (d, m) = (service(), wanted("rel-1", |_| ()));
     let (first, request) = tokio::join!(d.request(&ctx, &m), async {
         let is_bind = |m: Message| m.env.kind == "req.bridge.bind";
@@ -638,9 +690,125 @@ async fn a_bind_with_no_answer_is_not_yet_and_is_finished_later() {
     assert!(asks(&p).is_empty());
     bridge_wrote(&p, &request).await;
     let id = accepted(&ctx, "rel-2").await;
-    assert_eq!(request.body["step"], *id);
+    assert_ne!(request.body["step"], *id);
+    let steps = decisions(&p, "review");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].env.id, request.body["step"]);
+    assert_eq!(steps[1].env.id, id);
     assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1));
+    assert_eq!(
+        asks(&p)[0].env.about.as_ref().unwrap().step.as_ref(),
+        Some(&id)
+    );
     assert_eq!(not_yet(&ctx, "rel-1").await, why);
+    assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Settling an unanswered bind after `NotYet` via `evt.bridge.seat` or
+/// `bind-again` retires the unsent order without sending `note.review`, so the
+/// next request ID owns the single review.
+#[tokio::test]
+async fn a_bind_answered_not_yet_sends_no_note_when_the_bridge_catches_up() {
+    for how in ["seat", "written", "voided"] {
+        let (mut p, unit, ctx) = setup_landed().await;
+        let m = wanted("rel-1", |_| ());
+        let (first, request) = unanswered(&p, reply(&ctx, &m)).await;
+        let why = of_refused(first, true);
+        assert!(why.contains("did not answer the bind"), "{how}: {why}");
+        assert!(asks(&p).is_empty(), "{how}");
+        assert_eq!(crate::open_binds(&ctx).await.0, Level::Warn, "{how}");
+
+        match how {
+            "seat" => {
+                bridge_wrote(&p, &request).await;
+                let mut bound = event("bridge/evt.bridge.seat.v1.examples/ok/bound", 0);
+                bound.env.id = "bound-73".into();
+                bound.body["seat"] = request.body["worker"].clone();
+                bound.body["role"] = json!("reviewer");
+                bound.body["runtime"] = json!("codex");
+                bound.body["family"] = json!("independent");
+                bound.body["model"] = json!(NEON);
+                bound.body["account"] = json!("codex-b");
+                bound.body["task"] = json!({"repo":"demo","issue":U});
+                bound.body["binding"] = json!({
+                    "host":"host-b","number":1,"model":NEON,"account":"codex-b","level":"full"
+                });
+                inject(&p, &mut bound);
+                for _ in 0..2 {
+                    play(&ctx, &bound).await;
+                }
+                assert!(asks(&p).is_empty(), "{how}");
+                assert_eq!(decisions(&p, "review").len(), 1, "{how}");
+                assert_eq!(decisions(&p, "review")[0].env.id, request.body["step"]);
+            }
+            "written" => {
+                bridge_wrote(&p, &request).await;
+                p.clock.advance(chrono::Duration::seconds(300));
+                let due = crate::binds_due(&p, &ctx, 1).await.remove(0);
+                for _ in 0..2 {
+                    play(&ctx, &due).await;
+                }
+                assert!(asks(&p).is_empty(), "{how}");
+                assert_eq!(decisions(&p, "review").len(), 1, "{how}");
+                assert_eq!(decisions(&p, "review")[0].env.id, request.body["step"]);
+            }
+            "voided" => {
+                p.clock.advance(chrono::Duration::seconds(300));
+                let due = crate::binds_due(&p, &ctx, 1).await.remove(0);
+                tokio::join!(play(&ctx, &due), async {
+                    p.hub.until(|_| binds(&p).len() == 2).await;
+                    let void = binds(&p).pop().unwrap();
+                    assert_eq!(void.body["void"], true);
+                    let key = format!("doc.bridge.seat.worker.review.demo.{U}");
+                    let bridge = p.connect("bridge.host-b");
+                    bridge
+                        .doc_create(
+                            &key,
+                            json!({
+                                "seat":request.body["worker"],"repo":"demo","issue":U,
+                                "bindings":[],"voided":[1]
+                            }),
+                        )
+                        .await
+                        .unwrap();
+                    bridge
+                        .answer(&void, Reply::done().body(&void.env.id))
+                        .await
+                        .unwrap();
+                });
+                assert!(asks(&p).is_empty(), "{how}");
+                assert!(decisions(&p, "review").is_empty(), "{how}");
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(crate::open_binds(&ctx).await.0, Level::Ok, "{how}");
+        assert_eq!(not_yet(&ctx, "rel-1").await, why, "{how}");
+        assert!(asks(&p).is_empty(), "{how}");
+
+        let answering = p.answer_requests(&unit).await;
+        let id = accepted(&ctx, "rel-2").await;
+        assert_ne!(request.body["step"], *id, "{how}");
+        let (notes, steps) = (asks(&p), decisions(&p, "review"));
+        assert_eq!(notes.len(), 1, "{how}");
+        assert_eq!(
+            notes[0].env.about.as_ref().unwrap().step.as_ref(),
+            Some(&id),
+            "{how}"
+        );
+        if how == "voided" {
+            assert_eq!(steps.len(), 1, "{how}");
+            assert_eq!(binds(&p).len(), 3, "{how}");
+            assert_eq!(binds(&p)[2].body["number"], 2, "{how}");
+        } else {
+            assert_eq!(steps.len(), 2, "{how}");
+            assert_eq!(binds(&p).len(), 1, "{how}");
+        }
+        assert_eq!(steps.last().unwrap().env.id, id, "{how}");
+        assert!(answering.findings().is_empty(), "{how}");
+        assert_eq!(p.check_published(&unit), Vec::<String>::new(), "{how}");
+    }
 }
 
 /// The turns that are left have no gap, and yet do not show every writer.
@@ -820,6 +988,7 @@ async fn a_pick_that_was_bound_and_given_up_gets_no_note_after_a_cut() {
         ("doc.coordinator.pool", 1),
         ("doc.coordinator.pool", 2),
         ("doc.coordinator.pool", 3),
+        ("doc.coordinator.pool", 4),
         ("evt.coordinator.decision", 0),
         ("evt.coordinator.decision", 1),
     ] {
@@ -838,7 +1007,7 @@ async fn a_pick_that_was_bound_and_given_up_gets_no_note_after_a_cut() {
         assert_eq!((steps.len(), notes.len()), (2, 1), "{at}");
         assert_eq!(steps[0].body["binding"]["model"], NEON, "{at}");
         assert_ne!(steps[1].body["binding"]["model"], NEON, "{at}");
-        assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{at}");
+        assert!(steps[1].body.get("supersedes").is_none(), "{at}");
         assert_eq!(steps[1].env.id, id, "{at}");
         let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
         assert_eq!(step, Some(&id), "{at}");
@@ -944,4 +1113,102 @@ async fn a_receipt_for_another_head_does_not_stop_a_repeat() {
     assert_ne!(accepted(&ctx, "rel-2").await, first);
     assert_eq!(asks(&p).len(), 2);
     assert!(answering.findings().is_empty());
+}
+
+/// The retry of a landed change's review was planned and cut before its
+/// decision. Its account then runs out, signs out or loses its place with no
+/// edit to the rules.
+#[tokio::test]
+async fn an_unsent_retry_is_planned_again_when_its_reviewer_is_lost_under_the_same_rules() {
+    for cause in ["spent", "signed-out", "taken"] {
+        for next in [false, true] {
+            let at = format!("{cause} {next}");
+            let (p, unit, ctx) = setup_landed().await;
+            if next {
+                quota::another_reviewer(&p, &ctx).await;
+            }
+            if cause == "taken" {
+                revise(&p, "rules", "doc.rules.rules", |r| {
+                    r["accounts"]["codex-b"]["workers"] = json!(1);
+                })
+                .await;
+            }
+            let answering = p.answer_requests(&unit).await;
+            accepted(&ctx, "rel-1").await;
+            bridge_wrote(&p, &binds(&p)[0]).await;
+            let first = asks(&p).remove(0);
+            let crash = turn_of(&p, "failed", "crash-1", &first);
+            p.hub.cut("evt.coordinator.decision", 0);
+            let cut = service().handle(&ctx, &crash).await;
+            assert!(matches!(cut, Handled::Stuck(_)), "{at} {cut:?}");
+            let pool = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
+            let order = &pool.unwrap().value["row"]["routing"]["review"];
+            assert_eq!(order["sent"], false, "{at}");
+            assert_eq!(order["intent"]["action"], "review", "{at}");
+            let before = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(order["revision"], json!(before.revision), "{at}");
+            assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{at}");
+
+            match cause {
+                "spent" => {
+                    let (key, _) = quota::reading(&ctx, "codex-b").await;
+                    revise(&p, "usage", &key, |r| r["limit_reached"] = json!("primary")).await;
+                }
+                "signed-out" => {
+                    let mut out = read_login(50, "host-b", "codex-b", false);
+                    inject(&p, &mut out);
+                    play(&ctx, &out).await;
+                }
+                "taken" => {
+                    let doc = json!({
+                        "seat": {"kind":"worker","role":"review","repo":"other","issue":88},
+                        "repo": "other",
+                        "issue": 88,
+                        "bindings": [{
+                            "number": 1,
+                            "host": "host-b",
+                            "account": "codex-b",
+                            "model": NEON
+                        }]
+                    });
+                    let key = "doc.bridge.seat.worker.review.other.88";
+                    let bridge = p.connect("bridge.host-b");
+                    bridge.doc_create(key, doc).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let after = ctx.hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+            assert_eq!(after.revision, before.revision, "{at}");
+
+            play(&ctx, &crash).await;
+            if next {
+                assert_eq!((asks(&p).len(), binds(&p).len()), (2, 2), "{cause}");
+                assert_eq!(binds(&p)[1].body["account"], "codex-c", "{cause}");
+                let steps = decisions(&p, "review");
+                assert_eq!(steps.len(), 2, "{cause}");
+                assert_eq!(steps[1].body["binding"]["account"], "codex-c", "{cause}");
+                assert_eq!(steps[1].body["supersedes"], steps[0].env.id, "{cause}");
+            } else {
+                assert_eq!((asks(&p).len(), binds(&p).len()), (1, 1), "{cause}");
+                // Other rules park too, but only a wait says what for.
+                let mut parked = decisions(&p, "park");
+                parked.retain(|m| m.body.get("for").is_some());
+                let words: Vec<_> = parked.iter().map(|m| &m.body["for"]).collect();
+                match cause {
+                    "spent" => assert_eq!(words, ["allowance"]),
+                    "taken" => assert_eq!(words, ["room"]),
+                    _ => {
+                        assert!(words.is_empty(), "{words:?}");
+                        let said = decisions(&p, "escalate");
+                        assert_eq!(said.len(), 1);
+                        let why = reason(&said[0]);
+                        assert!(why.contains("signed-out"), "{why}");
+                    }
+                }
+                let waits = usize::from(cause != "taken");
+                assert_eq!(quota::waiting(&ctx).await, waits, "{cause}");
+            }
+            assert!(answering.findings().is_empty(), "{at}");
+        }
+    }
 }

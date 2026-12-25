@@ -379,6 +379,8 @@ fn the_prompt_has_its_parts_in_order_and_says_what_it_may_not_do() {
     let alone = told(&v, Some(Err("not served".into())), false);
     assert!(alone.contains("is not at hand: not served"), "{alone}");
     assert!(alone.contains("No command reads anything") && !alone.contains("hgl-ai status"));
+    // Why it can open no record that its layers name.
+    assert!(s.contains("record_repos of [roles] names none") && alone.contains("names none"));
     v.as_object_mut().unwrap().remove("since");
     v.as_object_mut().unwrap().remove("owner_thread");
     let s = told(&v, None, true);

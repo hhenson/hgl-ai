@@ -27,6 +27,7 @@ mod links;
 mod merge_again;
 mod note_checks;
 mod note_send;
+mod open;
 mod pin;
 mod prepared;
 mod prompt;
@@ -95,6 +96,7 @@ impl Trees {
             git: git::TreeGit {
                 git,
                 stop: child::Stop::new(&Env::new()),
+                answer: Some(&limits::FORGE_ANSWER),
             },
         }
     }
@@ -347,13 +349,15 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             rt.block_on(act::send_in_turn(env, &args[1..], input))
         } else if args.starts_with(&["issue".into(), "new".into()]) {
             rt.block_on(issue::send_in_turn(env, &args[2..], input))
+        } else if args.first().is_some_and(|word| word == "record") {
+            rt.block_on(open::send_in_turn(env, &args[1..]))
         } else if let Some(at) = args.iter().take(2).position(|word| word == "merge-again")
             && args[..at].iter().all(|word| word == "roles")
         {
             rt.block_on(merge_again::send_in_turn(env, &args[at + 1..]))
         } else {
             anyhow::bail!(
-                "expected roles turn, roles merge-again, note send, ask, act or issue new"
+                "expected roles turn, roles merge-again, note send, ask, act, issue new or record"
             )
         }
     }

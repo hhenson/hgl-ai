@@ -146,6 +146,17 @@ async fn a_receipt_is_one_comment_with_its_whole_text() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_copy_of_the_issues_reads_the_comment_too() {
+    let rig = Rig::new().await;
+    rig.ingress.find.take_heard();
+    let m = example("evt-1", 5);
+    rig.hear(&m).await;
+    let about = m.env.about.unwrap();
+    let on = (about.repo.unwrap(), about.pr.unwrap());
+    assert_eq!(rig.ingress.find.take_heard(), [on]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_the_reviewer_wrote_is_masked_and_stays_in_its_block() {
     let rig = Rig::new().await;
     let mut m = example("evt-1", 5);

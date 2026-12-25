@@ -5,6 +5,7 @@ use crate::{
     ask::Words,
     merge_again::Again,
     note_send::{Draft, TurnHandler},
+    open::Wanted,
     prepared::Bridge,
     relay,
 };
@@ -27,6 +28,9 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// or for the rules that an act of the deputy would change.
 /// Once it is gone, no merge begins for it and no message is sent.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+/// For a command that waits for the forge. The role answers first, by `record_answer`: this is
+/// over the longest of it with the waits that end its Git.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(780);
 
 #[derive(Deserialize)]
 struct Request {
@@ -34,14 +38,15 @@ struct Request {
     #[serde(flatten)]
     asked: Map<String, Value>,
 }
-/// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s and `merge_again` is
-/// `roles merge-again`'s.
+/// `draft` is `note send`'s, `ask` is `ask`'s, `act` is `act`'s, `merge_again` is
+/// `roles merge-again`'s and `record` is `record`'s.
 /// The others are the bridge's.
-const OPERATIONS: [&str; 11] = [
+const OPERATIONS: [&str; 12] = [
     "draft",
     "ask",
     "act",
     "merge_again",
+    "record",
     "read",
     "list",
     "send",
@@ -182,6 +187,7 @@ impl Endpoint {
             "ask" => handler.ask(given::<Words>(value)?, gone).await?,
             "act" => handler.act(value, bridge, gone).await?,
             "merge_again" => handler.merge_again(given::<Again>(value)?, gone).await?,
+            "record" => handler.record(given::<Wanted>(value)?, gone).await?,
             "read" | "list" | "send" => {
                 let line = relay::pass(bridge, handler.job, &name, &value).await?;
                 if line.is_some() && handler.job.deputy() {
@@ -238,6 +244,7 @@ pub async fn submit(
     };
     let longest = match name {
         "merge_again" | "ask" | "act" => GIT_TIMEOUT,
+        "record" => RECORD_TIMEOUT,
         _ => EXCHANGE_TIMEOUT,
     };
     timeout(longest, exchange).await?

@@ -83,6 +83,9 @@ pub enum TreeError {
         files: Vec<String>,
         omitted_files: usize,
     },
+    /// Another user holds the tree. With that user, as `user.json` names it.
+    #[error("{0}")]
+    InUse(String, Box<serde_json::Value>),
     /// An earlier removal took the place. With the receipt of that removal, for the operator.
     #[error("{0}")]
     Gone(String, Box<serde_json::Value>),

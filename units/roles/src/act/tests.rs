@@ -377,7 +377,9 @@ async fn turn(v: &Value, acts: Vec<Value>) -> (Vec<Result<Value, String>>, Vec<V
     let dir = tempfile::tempdir().unwrap();
     let trees = Trees::new(dir.path().to_owned(), crate::Git::default());
     let kept = WorkRecord::default();
+    let env = crate::Env::new();
     let handler = TurnHandler {
+        env: &env,
         job: &j,
         trees: &trees,
         dir: dir.path(),
@@ -509,7 +511,9 @@ async fn one_that_replaces_another_of_the_turn_goes_out_alone() {
     let dir = tempfile::tempdir().unwrap();
     let trees = Trees::new(dir.path().to_owned(), crate::Git::default());
     let kept = WorkRecord::default();
+    let env = crate::Env::new();
     let handler = TurnHandler {
+        env: &env,
         job: &j,
         trees: &trees,
         dir: dir.path(),
@@ -556,7 +560,9 @@ async fn another_role_and_a_command_that_is_gone_propose_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let trees = Trees::new(dir.path().to_owned(), crate::Git::default());
     let kept = WorkRecord::default();
+    let env = crate::Env::new();
     let handler = TurnHandler {
+        env: &env,
         job: &j,
         trees: &trees,
         dir: dir.path(),

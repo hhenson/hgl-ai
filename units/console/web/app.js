@@ -99,7 +99,7 @@ const reading = () =>
 // ---- The views ------------------------------------------------------------------------
 
 const a = (url, ...text) => (url ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, ...text) : h("span", null, ...text));
-const MARKS = { work: "work", good: "good", bad: "bad" };
+const MARKS = { work: "work", good: "good", warn: "warn", bad: "bad" };
 const badge = (mark, text) => h("span", { class: `badge ${MARKS[mark] ?? ""}` }, text);
 const cell = (label, attributes, ...children) => h("td", { "data-label": label, ...attributes }, ...children);
 const table = (heads, rows, kind) =>
@@ -616,18 +616,32 @@ function deputyView() {
   ];
 }
 
-const allowance = (x) =>
-  h("li", { class: "card", "data-row": x.id },
+const WORK_MARKS = { good: "✓ ", warn: "▲ ", bad: "✕ " };
+
+const workersLine = (count, limit) =>
+  limit !== null && limit !== undefined ? `${count} of ${some(limit, "worker")}`
+    : count ? some(count, "worker") : "no worker";
+
+const allowance = (x) => {
+  const w = x.work;
+  const login = x.login || (w && w.name !== x.name ? w.name : "");
+  return h("li", { class: "card", "data-row": x.id },
     h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
+    login ? h("small", null, login) : null,
     x.main ? [
-      bar(x.main.used, x.pace, x.spent),
+      bar(x.main.used, x.pace, x.spent || w?.cause === "spent"),
       h("small", null, [x.main.name, x.pace !== null && `${x.pace}% would last`].filter(Boolean).join(", ")),
       h("small", null, x.main.resets ? `resets ${clock(x.main.resets)}` : "reset not stated"),
-    ] : h("small", null, "No window is stated."),
-    x.others.length ? h("small", null, x.others.map((w) => `${w.name} ${Math.round(w.used)}%`).join(", ")) : null,
-    x.spent ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
-      : x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
-    h("small", null, x.workers ? some(x.workers, "worker") : "no worker"));
+    ] : h("small", null, x.read ? "No window is stated." : "No usage reading."),
+    x.others.length ? h("small", null, x.others.map((o) => `${o.name} ${Math.round(o.used)}%`).join(", ")) : null,
+    w ? [
+      h("small", { class: w.mark || null }, `${WORK_MARKS[w.mark] ?? ""}${w.says}${w.until ? ` until ${clock(w.until)}` : ""}`),
+      w.reason ? h("small", { title: w.reason }, w.reason) : null,
+    ] : null,
+    x.spent && w?.cause !== "spent" ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
+      : !x.spent && x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
+    h("small", null, workersLine(x.workers, w?.limit)));
+};
 
 function allowancesView() {
   const all = model.allowances(state.docs, now());
@@ -924,15 +938,35 @@ const windowRow = (w) =>
     cell("resets", { class: "nowrap", title: clock(w.resets) }, w.resets ? model.when(w.resets, now()) : "not stated"),
     cell("forecast to be spent", { class: "nowrap", title: clock(w.spent) }, model.when(w.spent, now())));
 
+const modelRow = (m, hasStops) => {
+  const until = m.until && model.time(m.until) > now() ? m.until : null;
+  return h("tr", { "data-row": m.name },
+    cell("", null, m.name),
+    cell("work", null, badge(m.mark, m.says), until ? h("small", { title: clock(until) }, `until ${clock(until)}`) : null),
+    cell("reason", null, m.reason),
+    cell("workers", null, m.limit !== null ? `${m.workers} of ${m.limit}` : String(m.workers)),
+    hasStops ? cell("rules stop", null, m.stops.length ? m.stops.map((s) => `${s.name} ${s.stop}%`).join(", ") : "") : null);
+};
+
 function accountsView() {
   const accounts = model.accounts(state.docs);
   if (!accounts.length) return [h("p", { class: "empty card" }, "No account has been read.")];
-  return accounts.map((x) =>
-    h("section", { "data-part": x.id },
-      h("h2", null, x.name, " ", h("small", { class: "quiet" }, [x.runtime, x.login, x.plan, `on ${x.host}`, `read ${model.when(x.read, now())}`].filter(Boolean).join(", "))),
+  return accounts.map((x) => {
+    const w = x.work;
+    const until = w?.until && model.time(w.until) > now() ? w.until : null;
+    const hasStops = w?.models.some((m) => m.stops.length);
+    return h("section", { "data-part": x.id },
+      h("h2", null, x.name, " ", h("small", { class: "quiet" }, [x.runtime, x.login, x.plan, x.host && `on ${x.host}`, x.read ? `read ${model.when(x.read, now())}` : "not read yet"].filter(Boolean).join(", "))),
+      w ? h("p", { class: "eligibility", "data-part": "work" },
+        badge(w.mark, w.says),
+        until ? [" ", h("span", { title: clock(until) }, `until ${clock(until)}`)] : null,
+        w.reason ? [" — ", w.reason] : null,
+        " ", h("small", { class: "quiet" }, workersLine(w.workers, w.limit))) : null,
       x.limit ? h("p", null, badge("bad", `Limit reached: ${x.limit}`)) : null,
       x.windows.length ? table(["Window", "Used", "Resets", "Forecast to be spent"], x.windows.map(windowRow), "windows")
-        : h("p", { class: "empty card" }, "No window is stated.")));
+        : h("p", { class: "empty card" }, x.read ? "No window is stated." : "No usage reading yet."),
+      w?.models.length ? table(["Model", "Work", "Reason", "Workers", ...(hasStops ? ["Rules stop"] : [])], w.models.map((m) => modelRow(m, hasStops)), "models") : null);
+  });
 }
 
 // ---- The chat -------------------------------------------------------------------------

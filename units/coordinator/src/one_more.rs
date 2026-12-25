@@ -2,7 +2,7 @@
 //! gives a worker that stands still one more turn. It sends
 //! `req.coordinator.again`, by the relay of the seat's turn. The service
 //! decides it (dispatch/routing/one_more.rs).
-use crate::{Task, redact::single_line, review::scope};
+use crate::{Task, Tuning, redact::single_line, review::scope};
 use anyhow::{Context, Result};
 use hgl_ai_kit::{
     About, Answer, Draft, Hub, Reply, State,
@@ -12,8 +12,6 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 pub const USAGE: &str = "usage: hgl-ai coordinator again ESCALATION --reason TEXT";
-/// Seconds. The bridge gives up before.
-const WAIT: i64 = 70;
 const TASKS: &str = "doc.state.task.";
 
 /// A turn to ask for.
@@ -69,14 +67,15 @@ async fn task_of(hub: &dyn Hub, escalation: &str) -> Result<Task> {
 }
 
 /// Send the request and wait for its answer.
-pub async fn send(hub: &dyn Hub, asked: Asked) -> Result<Done> {
+pub async fn send(hub: &dyn Hub, asked: Asked, tuning: &Tuning) -> Result<Done> {
     let Task { repo, issue } = task_of(hub, &asked.escalation).await?;
     let request = Draft::new("req.coordinator.again", asked.body).about(About {
         repo: Some(repo.clone()),
         issue: Some(issue),
         ..About::default()
     });
-    let until = hub.clock().now() + chrono::Duration::seconds(WAIT);
+    let wait = chrono::Duration::seconds(tuning.again_request_seconds as i64);
+    let until = hub.clock().now() + wait;
     let reply = match hub.request(request, until).await? {
         Answer::Reply(m) => m.body,
         // Asked again, it is refused as answered before if it was taken.
