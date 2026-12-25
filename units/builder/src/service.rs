@@ -1844,17 +1844,28 @@ impl Worker {
                     "no result to replace; `hgl-ai build again {}` asks for one",
                     field(old, "id")?
                 );
-                if leader.value["replaced"].is_null() {
+                loop {
+                    if !leader.value["replaced"].is_null() {
+                        ensure!(
+                            leader.value["replaced"]["override"] == m.env.id,
+                            "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
+                            leader.value["replaced"]["by"].as_str().unwrap_or("another")
+                        );
+                        break;
+                    }
                     leader.value["replaced"] = json!({"by":id,"override":m.env.id});
                     leader.value["replacement"] = r.clone();
-                    h.doc_update(&leader.name, leader.value, leader.revision)
-                        .await?;
-                } else {
-                    ensure!(
-                        leader.value["replaced"]["override"] == m.env.id,
-                        "already replaced by {0}; name that build, and see `hgl-ai build status {0}`",
-                        leader.value["replaced"]["by"].as_str().unwrap_or("another")
-                    );
+                    let written = h
+                        .doc_update(&leader.name, leader.value, leader.revision)
+                        .await;
+                    match written {
+                        Ok(_) => break,
+                        // `validate_local` may have corrected `package_present` in this record.
+                        Err(HubError::Conflict { .. }) => {
+                            leader = get(h.as_ref(), work(old)).await?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
             "without" => {
