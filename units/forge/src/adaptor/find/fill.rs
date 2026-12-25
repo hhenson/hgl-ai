@@ -77,6 +77,15 @@ fn commented(row: &Value) -> Option<u64> {
         .find_map(|url| url.rsplit('/').next()?.parse().ok())
 }
 
+/// Whether the forge shows the repository to everybody. One of a `limited` or `private`
+/// owner is hidden, though the forge calls it neither private nor internal. What is not
+/// said counts as hidden.
+fn public(shown: &Value) -> bool {
+    shown["private"] == false
+        && shown["internal"] == false
+        && shown["owner"]["visibility"] == "public"
+}
+
 impl Texts {
     /// A delivery says that the repository is private. Only [`Self::look`] says that one is
     /// not.
@@ -175,10 +184,7 @@ impl Texts {
             let (private, trouble) = match shown {
                 // This answer can be older than what a delivery said meanwhile.
                 Ok(_) if seen.told != told => (Some(true), None),
-                Ok(shown) => {
-                    let public = shown["private"] == false && shown["internal"] != true;
-                    (Some(!public), None)
-                }
+                Ok(shown) => (Some(!public(&shown)), None),
                 Err(e) => (None, Some(e.to_string())),
             };
             if let Some(why) = &trouble

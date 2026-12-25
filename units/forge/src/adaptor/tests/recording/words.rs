@@ -1,9 +1,9 @@
 //! Each decision and each answer of the owner is on its issue (#3968).
-use super::*;
+use super::{binding::skip::stall::Stall, *};
 use crate::http::{Method, Reply};
 use hgl_ai_kit::{About, Answer, Clock, Draft, Handled, Level, Message, Place, Running};
 use std::collections::VecDeque;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, atomic::Ordering};
 use tokio::task::JoinHandle;
 
 const API: &str = "https://forge.example/api/v1";
@@ -602,6 +602,30 @@ async fn only_the_adaptors_own_comment_counts_as_written() {
     assert_eq!(rig.at(12).len(), 2);
 }
 
+/// `req.forge.write` posts such texts by the same account, with a last line of its own.
+#[tokio::test(start_paused = true)]
+async fn a_text_of_another_that_holds_the_marker_does_not_count_as_written() {
+    let mut rig = Rig::new();
+    let marker = format!("<!-- forge-owner-{} -->", crate::fact::digest(&"e-1"));
+    let texts = [
+        format!("It says {marker} there.\n\n<!-- hgl-ai-key:a -->\n"),
+        format!("The whole comment:\n\n{marker}\n\n<!-- hgl-ai-key:b -->\n"),
+        format!("> {marker}"),
+    ];
+    rig.forge(|f| {
+        f.comments = texts.map(|text| (12, WRITER, text)).into();
+        f.answers = [None].into();
+    });
+    rig.decide("e-1", with(decision("dec-1"), json!({"issue":"demo#12"})))
+        .await;
+    assert_eq!(rig.at(12).len(), 4);
+    has(&rig.at(12)[3], &["`dec-1`"]);
+    // The answer was lost, and its own comment is found.
+    assert!(rig.owed().is_some());
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.owed()), (4, None));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_secret_is_masked_and_a_long_message_is_cut_with_its_link() {
     let mut rig = Rig::new();
@@ -868,5 +892,110 @@ async fn an_unskip_after_a_correction_says_that_the_later_one_holds() {
     assert_eq!(names.len(), 1);
     let placed = hub.doc_get(&names[0]).await.unwrap().unwrap();
     assert_eq!(placed.value["on"], json!({"repo":"demo","issue":13}));
+    running.stop().await.unwrap();
+}
+
+/// The first of these events was skipped after a failed try, and the worker's next try of
+/// each is due. No worker runs, and the forge can hold a comment before it takes it.
+async fn skipped(events: Vec<(&str, Value)>) -> (Rig, Running, Arc<Stall>) {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let stall = Stall::over(&mut rig.ingress, "/comments", true);
+    rig.bus.only("req.forge.*", &["operator"]);
+    let mut running = serve(&rig.ingress).await;
+    let owner = rig.bus.connect("owner");
+    let count = events.len();
+    for (event, body) in events {
+        let event = draft(decisions::DECIDED, event, body, None);
+        owner.publish(event).await.unwrap();
+    }
+    running.wait(|s| s.handled.len() == count).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    rig.stop();
+    assert_eq!(rig.all(), 0);
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    let wait = DecidedFigures::default().retry_s.into();
+    rig.clock.advance(chrono::Duration::seconds(wait));
+    (rig, running, stall)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_worker_does_not_settle_what_an_unskip_is_writing() {
+    let body = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let (rig, running, stall) = skipped(vec![("blocked", body)]).await;
+    stall.on.store(true, Ordering::SeqCst);
+    let mut unskip = Box::pin(ask(&rig.bus, "unskip"));
+    tokio::select! {
+        biased;
+        state = &mut unskip => panic!("{state} before the forge answered"),
+        () = stall.reached.notified() => (),
+    }
+    // The worker comes to the same event meanwhile.
+    let mut work = Box::pin(decisions::work(rig.ingress.clone()));
+    assert!(futures::poll!(&mut work).is_pending());
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_waiters();
+    assert_eq!(unskip.await, "done");
+    tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        () = rig.idle() => (),
+    }
+    assert_eq!((rig.at(12).len(), rig.owed()), (1, None));
+    let name = format!("doc.forge.recorded.{}", crate::fact::digest(&"blocked"));
+    let doc = rig.ingress.hub.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(doc.value["settled"], true);
+    assert_eq!(doc.value["skipped"], false);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_sees_the_correction_that_the_worker_is_writing() {
+    let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    let moved = with(decision("dec-1"), moved);
+    let (rig, running, stall) = skipped(vec![("blocked", first), ("moved", moved)]).await;
+    stall.on.store(true, Ordering::SeqCst);
+    let mut work = Box::pin(decisions::work(rig.ingress.clone()));
+    tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        () = stall.reached.notified() => (),
+    }
+    // The kit gives the first one again while the forge holds the correction.
+    let leased = rig.bus.gate("wrote:doc.forge.aside.blocked");
+    let mut unskip = Box::pin(ask(&rig.bus, "unskip"));
+    tokio::select! {
+        biased;
+        state = &mut unskip => panic!("{state} before its lease"),
+        () = leased.reached() => (),
+    }
+    let hub = rig.ingress.hub.as_ref();
+    let first = hub.fetch("blocked").await.unwrap().unwrap();
+    let mut given = Box::pin(decisions::handle(&rig.ingress, hub, &first));
+    assert!(futures::poll!(&mut given).is_pending());
+    assert_eq!(rig.all(), 0);
+    stall.on.store(false, Ordering::SeqCst);
+    stall.release.notify_waiters();
+    let done = tokio::select! {
+        biased;
+        () = &mut work => unreachable!(),
+        done = &mut given => done,
+    };
+    assert_eq!(done, Handled::Done);
+    // The kit's own attempt finds it written.
+    leased.open();
+    assert_eq!(unskip.await, "done");
+    let texts = rig.at(12);
+    assert_eq!((texts.len(), rig.at(13).len()), (2, 1));
+    has(
+        &texts[0],
+        &["**Correction of the owner's decision `dec-1`**"],
+    );
+    let told = "not the newest word on this decision:** a later one is on demo#13";
+    has(&texts[1], &[told, "**Decision of the owner `dec-1`**"]);
     running.stop().await.unwrap();
 }

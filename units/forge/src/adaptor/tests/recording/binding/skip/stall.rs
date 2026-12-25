@@ -4,7 +4,7 @@ use crate::http::{Boxed, Request as Call, Transport};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
-pub(in super::super) struct Stall {
+pub(in super::super::super) struct Stall {
     inner: Arc<dyn Transport>,
     /// The part of the URL that names the request to hold.
     path: &'static str,

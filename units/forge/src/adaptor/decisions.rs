@@ -300,6 +300,10 @@ pub(super) struct Decisions {
     figures: Source<Figures>,
     due: Due,
     open: Mutex<BTreeMap<String, Open>>,
+    /// Held from the read of an event's document until its comments and that document are
+    /// written. The worker and an unskip write the same documents, and which word of a
+    /// decision is the newest must not change under either.
+    turn: tokio::sync::Mutex<()>,
     /// The documents that the start could not read.
     unread: Mutex<Vec<String>>,
     decisions: Missed,
@@ -313,6 +317,7 @@ impl Decisions {
             figures: Source::new(figures, file, |cfg| cfg.decided.clone().valid()),
             due: Due::new("the owner's word is not on its issue"),
             open: Mutex::default(),
+            turn: Default::default(),
             unread: Mutex::default(),
             decisions: Missed::new(DECIDED, DECISIONS, RISK),
             answers: Missed::new(ANSWER, ANSWERS, RISK),
@@ -549,6 +554,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let Some((name, failed)) = known else {
         return Ok(());
     };
+    let _turn = decisions.turn.lock().await;
     let away = |_| (name.clone(), HUB.to_owned());
     let Some(doc) = hub.doc_get(&name).await.map_err(away)? else {
         tracing::warn!(%name, "the document of a decision or an answer is gone: it is not written");
@@ -627,8 +633,9 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
 }
 
 /// The operator gives one again that a skip ended. The kit waits for the outcome, so it
-/// is written here, whatever else waits.
+/// is written here, whatever else waits. Only what the worker writes just now goes first.
 async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
+    let _turn = ingress.decisions.turn.lock().await;
     let away = || Handled::Stuck(HUB.into());
     let name = doc_name(&msg.env.id);
     let doc = match hub.doc_get(&name).await {
@@ -858,11 +865,12 @@ async fn lacking<'a>(
     let path = format!("{api}/issues/{}/comments", issue.issue);
     let rows = repo.list("issue comments", &path).await;
     let rows = rows.map_err(|_| format!("the comments of {issue} could not be read"))?;
-    // Only the adaptor's own: anyone can write the marker.
+    // Only the adaptor's own, and only as the last line: anyone can write the marker, and
+    // `req.forge.write` posts the texts of others by the same account. Those end with a
+    // marker of their own.
     let marker = entry.marker();
-    let told = |row: &Value| {
-        row["user"]["id"] == writer && row["body"].as_str().is_some_and(|b| b.contains(&marker))
-    };
+    let last = |body: &str| body.trim_end().lines().next_back() == Some(marker.as_str());
+    let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(last);
     let lacks = Lacks { issue, repo, path };
     Ok((!rows.iter().any(told)).then_some(lacks))
 }

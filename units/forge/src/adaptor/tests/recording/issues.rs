@@ -38,6 +38,8 @@ impl Clock for Leaping {
 #[derive(Default)]
 struct Forge {
     private: bool,
+    /// What it says of the repository, where that is not only `private`.
+    shown: Option<Value>,
     items: BTreeMap<u64, Value>,
     comments: BTreeMap<u64, Vec<Value>>,
     /// Someone deletes this comment once the first page of the edited ones is read.
@@ -82,8 +84,9 @@ impl Forge {
         let (_, path) = path.split_once('/').unwrap_or((path, ""));
         let rows: Vec<Value> = match path.split('/').collect::<Vec<_>>()[..] {
             [""] => {
-                let shown = json!({"private":self.private,"internal":false});
-                return Page::new(200, shown.to_string());
+                let shown = json!({"private":self.private,"internal":false,
+                    "owner":{"visibility":"public"}});
+                return Page::new(200, self.shown.as_ref().unwrap_or(&shown).to_string());
             }
             ["issues"] => self.items.values().rev().cloned().collect(),
             ["issues", "comments"] => {
@@ -581,6 +584,67 @@ async fn a_repository_that_is_made_private_is_hidden_without_an_event() {
     assert_eq!(state().await, State::Refused);
     // All that without another full read.
     assert_eq!(rig.asked("alpha/issues"), walks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_what_the_forge_shows_to_everybody_is_public() {
+    let of = |owner: Value| json!({"private":false,"internal":false,"owner":owner});
+    for (shown, state) in [
+        (of(json!({"visibility":"public"})), State::Done),
+        (of(json!({"visibility":"limited"})), State::Refused),
+        (of(json!({"visibility":"private"})), State::Refused),
+        // What the forge does not say is not known.
+        (of(json!({"visibility":null})), State::Refused),
+        (of(json!({})), State::Refused),
+        (of(Value::Null), State::Refused),
+        (
+            json!({"private":false,"owner":{"visibility":"public"}}),
+            State::Refused,
+        ),
+        (
+            json!({"private":false,"internal":null,"owner":{"visibility":"public"}}),
+            State::Refused,
+        ),
+    ] {
+        let rig = Rig::new();
+        rig.forge().shown = Some(shown.clone());
+        rig.once().await;
+        // A search in both versions, and one issue whole.
+        for (v, body) in [
+            (1, json!({"words":"passkey"})),
+            (2, json!({"words":"passkey"})),
+            (2, json!({"issue":{"repo":"alpha","number":12}})),
+        ] {
+            let who = "bridge.host-a";
+            let reply = answered_in(v, &rig.texts, &rig.clock, who, body.clone()).await;
+            assert_eq!(reply.state, state, "{shown} {body}");
+            let reply = answered_in(v, &rig.texts, &rig.clock, "operator", body).await;
+            assert_eq!(reply.state, State::Done, "{shown}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivery_of_a_hidden_owner_hides_the_repository_at_once() {
+    for (owner, state) in [
+        (json!({"visibility":"public"}), State::Done),
+        (json!({"login":"Owner"}), State::Done),
+        (json!({"visibility":"limited"}), State::Refused),
+        (json!({"visibility":"private"}), State::Refused),
+    ] {
+        let mut rig = Rig::filled().await;
+        let (bus, _) = MemoryHub::scripted();
+        let live = provider(Arc::new(Scripted::new(API)));
+        let mut ingress = fixture(Arc::new(bus.connect(ROLE)), live);
+        let service = Arc::get_mut(&mut ingress).unwrap();
+        std::mem::swap(&mut service.find, &mut rig.texts);
+        let push = json!({"repository":{"full_name":"Owner/alpha","private":false,
+            "internal":false,"owner":owner}});
+        delivery(&ingress, signed("push", push)).await.unwrap();
+        let body = json!({"words":"passkey"});
+        let reply = answered(&ingress.find, &rig.clock, "bridge.host-a", body).await;
+        assert_eq!(reply.state, state, "{owner}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

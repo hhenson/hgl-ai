@@ -526,7 +526,8 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   paths are masked first (the kit's `redact`), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
-  repeat finds the comment by its marker and the author. The issues are fixed right
+  repeat finds the comment by the author and its marker, which is the last line: the same
+  account also posts the texts of others, and they can quote one. The issues are fixed right
   before the first comment, so a change of the rules in between makes no second one.
   Until the issue of the rules can be written, nothing of the event is.
 - For each issue the comments are in the hub's order. An event that has several issues is
@@ -542,7 +543,8 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
 What is not written yet is owed: without an issue and the rule, without a row, or while
 the forge or the hub is away. The health check `decided` names the first with the event's
 ID and the reason, and it is tried again. `hgl-ai forge override skip` for that ID ends it, once a
-try has failed and the hub has settled the delivery. `unskip` writes it then and there.
+try has failed and the hub has settled the delivery. `unskip` writes it then and there,
+after the one that the worker is writing just then.
 If a later event of the same decision is written already, the comment says that that one
 holds, and where it is.
 
@@ -1096,11 +1098,13 @@ The bridge must let the role send `req.forge.find` for that.
 - **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
   1970, since the copy is complete to no time yet.
 - **Private repositories:** no rule says yet which role may read which repository. So the text
-  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  of one that is private, internal or not known to be public goes to `operator` only. So does
+  that of one whose owner, an organisation or an account, is not `public`: the forge calls such
+  a repository neither private nor internal, and hides it all the same. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
   nothing else is left. The forge is asked for this at a start, before any full read, and every
   `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
-  at most. A webhook that says "private" counts at once.
+  at most. A webhook that says so counts at once.
 - **Bounds:** a hit has at most 1000 characters.
 - **Not searched:** the text of reviews and their inline comments.
 
