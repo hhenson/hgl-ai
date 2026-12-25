@@ -47,7 +47,7 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 use super::Config;
 use super::auth::{self, FILE};
-use super::usage::{Skipped, Sources, USAGE, run_claude};
+use super::usage::{Skipped, Sources, USAGE, home, run_claude};
 
 /// How long before its end the CLI of a worker renews a sign-in by itself (2.1.354).
 pub const CLI_RENEWS: Duration = Duration::from_secs(5 * 60);
@@ -635,35 +635,43 @@ fn sources<'a>(cfg: &'a Config, dir: &'a Path) -> Sources<'a> {
 const SCOPES: &str = "user:profile user:inference user:sessions:claude_code";
 /// What the CLI says on stderr, in the directory of the renewal.
 const SAID: &str = "said";
+/// The longest token or list of scopes that goes into the CLI's environment, in bytes.
+const MOST: usize = 8 * 1024;
+
+/// Whether `value` can be a token or a scope: one word that an environment can hold.
+fn plain(value: &str) -> bool {
+    (1..=MOST).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+}
 
 /// Have the CLI sign in in `dir` with the refresh token of `sign_in` and no browser: the
 /// vendor's documented use of these two variables. `Ok(true)`: the vendor refused it, which
-/// the CLI (2.1.354) says as the status of the answer.
+/// the CLI (2.1.354) says as the status of the answer. A worker can have written the token
+/// and the scopes: a token that no vendor gave is refused here, or it would stay an offer.
 async fn exchange(cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Result<bool, Skipped>> {
     use super::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
+    let Some(token) = sign_in.token("refreshToken").filter(|t| plain(t)) else {
+        return Ok(Ok(true));
+    };
     let scopes: Vec<&str> = sign_in.value["claudeAiOauth"]["scopes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .filter(|scope| plain(scope))
         .collect();
     let scopes = match scopes.join(" ") {
-        none if none.is_empty() => SCOPES.to_owned(),
+        odd if odd.is_empty() || odd.len() > MOST => SCOPES.to_owned(),
         scopes => scopes,
     };
     let said = dir.join(SAID);
     write_new(&said, b"")?;
-    let mut cmd = super::keychain::command(&cfg.program, &cfg.env)?;
+    let mut cmd = super::keychain::command(&cfg.program, &cfg.env, home(&cfg.env))?;
     cmd.env(super::VARIABLE, dir)
-        .env(
-            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-            sign_in.token("refreshToken").unwrap_or_default(),
-        )
+        .env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", token)
         .env("CLAUDE_CODE_OAUTH_SCOPES", scopes)
         .args(["auth", "login"])
-        .stderr(OpenOptions::new().append(true).open(&said)?)
-        .current_dir(dir);
+        .stderr(OpenOptions::new().append(true).open(&said)?);
     let ran = output(cmd, LIMIT, cfg.usage_timeout).await;
     // Never relayed: it can hold a credential.
     let mut text = auth::read_with(&said, libc::O_NOFOLLOW).unwrap_or_default();

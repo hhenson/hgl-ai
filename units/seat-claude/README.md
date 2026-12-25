@@ -142,7 +142,9 @@ There the CLI prefers the user's keychain, which on a single-user Mac is the per
   CLI then keeps the sign-in in `.credentials.json`, as the vendor documents for a keychain
   that rejects the write. If it does not, `login` fails and nobody is signed in.
 - In a sandbox already the CLI starts as it is, since profiles do not nest. `cap`'s denies
-  the keychains. Do not run `seat-claude login` in one that allows them.
+  the keychains. In one that allows them no CLI starts, and the command says so.
+- `cap` hides the login's `.credentials.json` from a run there, so the run goes by its
+  binding's copy. That the login was signed out since is then seen by `usage`, not by `run`.
 - The CLI's own renewal wants to write the keychain (2.1.354: "can't save to the Keychain").
   So `where`, `usage` and `forget` renew by `claude auth login` with the refresh token in
   `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, which asks no person. An answer 400 or 401 is a refusal.

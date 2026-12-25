@@ -801,3 +801,26 @@ async fn a_renewal_by_the_refresh_token_tells_a_refusal_from_no_answer() {
     }
     assert_eq!(vendor(&h), ["renewed", "refused"]);
 }
+
+/// A worker can write anything as its sign-in: a token that no environment can hold is
+/// refused and holds up no `forget`, and scopes that are none are not asked for.
+#[tokio::test]
+async fn an_odd_offer_is_refused_or_put_right_before_the_exchange() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-w");
+    let real = copy(&login);
+    let one = h.where_("claude-a", 1);
+    for odd in ["x\0y".to_owned(), "x y".to_owned(), "x".repeat(200_000)] {
+        write(&one, &sign_in("access-x", &odd, FAR + 5));
+        settle_by_exchange(&h, &login).await;
+        assert_eq!(copy(&one), real);
+    }
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    let mut offer = sign_in("access-w", "refresh-w", FAR + 1);
+    offer["claudeAiOauth"]["scopes"] = json!(["   ", "a\0b", ""]);
+    write(&one, &offer);
+    settle_by_exchange(&h, &login).await;
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    assert_eq!(vendor(&h), ["renewed"]);
+}

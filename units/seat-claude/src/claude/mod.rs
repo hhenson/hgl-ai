@@ -47,6 +47,7 @@ const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
         "CLAUDE_CODE_OAUTH_TOKEN",
         // With it `claude auth login` asks no person.
         "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_SCOPES",
         "CODEX_HOME",
         "OPENAI_API_KEY",
         "CODEX_API_KEY",
@@ -350,7 +351,7 @@ const MAX_VERSION_OUTPUT: usize = 4096;
 /// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use child::Failure;
-    let mut cmd = keychain::command(&cfg.program, &cfg.env)
+    let mut cmd = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
     let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout)
@@ -415,7 +416,11 @@ mod tests {
             status,
             "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth status"
         );
-        for key in OVERRIDING_CREDENTIALS {
+        let exchange = [
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+            "CLAUDE_CODE_OAUTH_SCOPES",
+        ];
+        for key in OVERRIDING_CREDENTIALS.iter().chain(&exchange) {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
         }
     }

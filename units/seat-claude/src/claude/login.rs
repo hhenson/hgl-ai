@@ -103,7 +103,7 @@ pub async fn login(
         .map_err(|e| local(e.to_string()))?;
     let staged =
         Staged::new(&dir).map_err(|e| local(format!("the directory of the sign-in: {e}")))?;
-    let base = keychain::command(&cfg.program, &cfg.env)
+    let base = keychain::command(&cfg.program, &cfg.env, None)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     cmd.env(VARIABLE, staged.dir())

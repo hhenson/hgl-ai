@@ -26,6 +26,8 @@ struct Host {
     root: PathBuf,
     host_file: PathBuf,
     cwd: PathBuf,
+    /// The Seatbelt profile around the program, where a test of macOS sets one.
+    within: Option<String>,
 }
 
 /// What one call of the program gave.
@@ -65,6 +67,7 @@ impl Host {
             root,
             host_file,
             cwd,
+            within: None,
         }
     }
 
@@ -92,7 +95,15 @@ impl Host {
 
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
-        let mut child = Command::new(support::binary())
+        let mut program = match &self.within {
+            None => Command::new(support::binary()),
+            Some(profile) => {
+                let mut outer = Command::new("/usr/bin/sandbox-exec");
+                outer.args(["-p", profile]).arg(support::binary());
+                outer
+            }
+        };
+        let mut child = program
             .args(args)
             .arg("--host-file")
             .arg(&self.host_file)
@@ -1028,6 +1039,40 @@ echo "2.1.0 (Claude Code)"
     let reached = std::fs::read_to_string(h.root.join("reached")).unwrap();
     assert_eq!(reached, "no no\n");
     assert!(!keychains.join("new").exists());
+}
+
+/// No profile goes into another: in a sandbox that allows the keychains no CLI starts, and in
+/// one like cap's, which hides the login's own files too, a run has its binding's copy.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sandbox_around_the_adaptor_must_deny_the_keychains() {
+    if hgl_ai_seat_claude::claude::keychain::confined() {
+        eprintln!("skipped: already in a sandbox");
+        return;
+    }
+    let mut h = Host::new();
+    let login = h.signed_in("claude-a");
+    h.where_("claude-a", 1);
+    h.within = Some("(version 1)(allow default)".into());
+    let why = "allows the user's keychains";
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.stdout.contains(why), "{}", out.stdout);
+    let out = h.run("claude-a", 1, OPUS, None, "do the task");
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(out.stdout.contains(why), "{}", out.stdout);
+
+    let hidden = |name: &str| format!("(literal \"{}\")", login.join(name).display());
+    h.within = Some(format!(
+        "(version 1)(allow default)\
+         (deny mach-lookup (global-name \"com.apple.securityd.xpc\")\
+           (global-name \"com.apple.secd\"))\
+         (deny file-read* file-write* (regex #\"/Keychains(/|$)\") {} {})",
+        hidden(".credentials.json"),
+        hidden(".renewal.lock"),
+    ));
+    let out = h.run("claude-a", 1, OPUS, None, "do the task");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 #[test]

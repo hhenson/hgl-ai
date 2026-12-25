@@ -142,10 +142,8 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
         Err(e) => return Err(format!("the login of {account}: {e}")),
     };
-    // In a run's sandbox only the binding's own copy can be read.
-    let signed_in = login.join(auth::FILE).exists()
-        && (auth::present(&login) || auth::present(&binding_dir(&login, &binding)));
-    if !signed_in {
+    let file = std::fs::metadata(login.join(auth::FILE)).map(drop);
+    if !signed_in(file, &login, &binding_dir(&login, &binding)) {
         return Err(format!("the login of {account} is not signed in"));
     }
     Ok(Ready {
@@ -158,6 +156,16 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         writable: a.writable.clone(),
         capture: a.capture,
     })
+}
+
+/// Whether a run in the binding's directory `dir` has a sign-in, where `file` is what the
+/// system says of the login's. In a run's sandbox only the binding's own copy can be read,
+/// and on macOS the login's cannot even be seen: `where` gave the copy before the run.
+fn signed_in(file: std::io::Result<()>, login: &Path, dir: &Path) -> bool {
+    match file {
+        Ok(()) => auth::present(login) || auth::present(dir),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied && auth::present(dir),
+    }
 }
 
 /// The binding of `--binding FILE`, as `where` and `forget` take it.
@@ -238,7 +246,9 @@ async fn turn(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
-    super::keychain::keep_out(&mut spec);
+    if let Err(e) = super::keychain::keep_out(&mut spec) {
+        return (false, cannot_start(&e.to_string()));
+    }
     let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
 
@@ -675,6 +685,23 @@ mod tests {
         std::fs::remove_file(cfg.logins.dir("claude-a").join(".credentials.json")).unwrap();
         let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap()).unwrap_err();
         assert!(err.contains("not signed in"), "{err}");
+    }
+
+    /// cap on macOS hides the login's file from a run, which is no sign-out (hgl-ai#5426).
+    #[test]
+    fn a_login_that_cannot_be_seen_runs_on_the_bindings_copy() {
+        use std::io::{Error, ErrorKind};
+        let d = tempfile::tempdir().unwrap();
+        let (login, dir) = (d.path().join("login"), d.path().join("binding"));
+        std::fs::create_dir(&dir).unwrap();
+        let hidden = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert!(!signed_in(hidden(), &login, &dir));
+        let text = r#"{"claudeAiOauth":{"accessToken":"a-token-for-tests"}}"#;
+        std::fs::write(dir.join(auth::FILE), text).unwrap();
+        assert!(signed_in(hidden(), &login, &dir));
+        assert!(signed_in(Ok(()), &login, &dir));
+        // Signed out by hand: the copy does not count.
+        assert!(!signed_in(Err(ErrorKind::NotFound.into()), &login, &dir));
     }
 
     /// A refusal is a result line of its own, the contract's `cannot-start`.

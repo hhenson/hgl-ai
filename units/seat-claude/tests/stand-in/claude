@@ -82,7 +82,10 @@ renew() {
 
 # With a refresh token in the environment: no browser, and a refusal is only said.
 exchange() {
-  [ -n "${CLAUDE_CODE_OAUTH_SCOPES:-}" ] || die "CLAUDE_CODE_OAUTH_SCOPES is required"
+  case " ${CLAUDE_CODE_OAUTH_SCOPES:-} " in
+    *" user:inference "*) ;;
+    *) die "CLAUDE_CODE_OAUTH_SCOPES is required" ;;
+  esac
   if [ -p "$home/vendor/renewing" ]; then
     echo started >"$home/vendor/renewing"
     read -r _ <"$home/vendor/go"
