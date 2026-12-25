@@ -639,6 +639,7 @@ with v2 of it) once the write was read back, or `refused`. There is no `accepted
 - The operator closes an issue, and a bridge where the role that it stamped is `triage`.
 - Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
   set or taken off.
+- Integration has one: a new issue with no labels.
 - What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
   `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
   a thread, so there it is refused. The adaptor checks that a thread is named, and not by
