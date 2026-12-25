@@ -936,6 +936,8 @@ fn the_markers_of_a_merge_are_known_by_their_labels_and_the_sizes_it_used() {
         let mark = |c: &str, label: &str| labels.mark(&line(c, label));
         assert!(mark("<", "HEAD") && mark("<", "HEAD:old name") && mark("<", "HEAD\r"));
         assert!(mark(">", &main) && mark(">", &format!("{main}:new")));
+        assert!(mark("=", &main) && mark("=", &format!("{main}\r")));
+        assert!(!mark("=", "HEAD") && !mark("=", "") && !labels.mark(&"=".repeat(n)));
         assert!(mark("|", short) && mark("|", &format!("{short}:old")));
         assert!(mark("|", "merged common ancestors") && mark("|", "empty tree"));
         assert!(!mark("<", "HEADER") && !mark(">", "HEAD") && !mark(">", &base));
@@ -990,6 +992,66 @@ fn the_sizes_of_a_merge_are_those_of_its_whole_conflicts() {
         format!("{}\n>>>>>>>{main}\n", open(7)),
     ] {
         assert!(sizes(none.as_bytes()).is_empty(), "{none}");
+    }
+}
+
+/// hgl-ai#5056: which `===` line is Git's, where a side's text has one of the same length.
+#[test]
+fn the_separator_of_a_conflict_is_labeled_and_a_side_s_own_line_is_not() {
+    let (main, base) = ("a1".repeat(20), "b2".repeat(20));
+    let labels = Labels {
+        heads: vec![main.clone()],
+        bases: vec![base.clone()],
+        sizes: None,
+    };
+    let conflict = |n: usize, [ours, common, theirs]: [&str; 3], separator: &str| {
+        let line = |c: &str| c.repeat(n);
+        format!(
+            "{} HEAD\n{ours}{} {}\n{common}{separator}\n{theirs}{} {main}\n",
+            line("<"),
+            line("|"),
+            &base[..7],
+            line(">"),
+        )
+    };
+    let title = |t: &str| format!("{t}\n=======\n");
+    let (ours, old, new) = (title("Ours"), title("Old"), title("New"));
+    let quote = format!("<<<<<<< HEAD\n{new}");
+    let (ours, old, new, quote) = (&ours[..], &old[..], &new[..], &quote[..]);
+    for (n, sides) in [
+        (7, ["o\n", "b\n", "t\n"]),
+        (1, ["o\n", "b\n", "t\n"]),
+        (4096, ["o\n", "b\n", "t\n"]),
+        (7, [ours, "", ""]),
+        (7, [ours, old, "t\n"]),
+        (7, [ours, "b\n", new]),
+        (7, [ours, old, new]),
+        (7, ["o\n", "", new]),
+        (7, ["o\n", "b\n", quote]),
+    ] {
+        let bare = "=".repeat(n);
+        let label = format!("{bare} {main}");
+        let around = |separator: &str| {
+            let conflict = conflict(n, sides, separator);
+            format!("Top\n{bare}\n{conflict}End\n{bare}\n{conflict}")
+        };
+        let known = Some((sides[1].as_bytes(), sides[2].as_bytes()));
+        let labeled = |text: &str| {
+            let out = labels.separated(text.as_bytes(), &[n].into(), &main, known);
+            out.map(|text| String::from_utf8(text).unwrap())
+        };
+        assert_eq!(labeled(&around(&bare)), Some(around(&label)), "{sides:?}");
+        let crlf = |text: String| text.replace('\n', "\r\n");
+        assert_eq!(labeled(&crlf(around(&bare))), Some(crlf(around(&label))));
+        assert_eq!(labeled(&title("Top")), None);
+    }
+
+    // Where the sides are not known or do not tell, no line that can be Git's is left out.
+    let text = conflict(7, ["o\n", old, new], "=======");
+    for unknown in [None, Some((&b"x\n"[..], &b"y\n"[..]))] {
+        let out = labels.separated(text.as_bytes(), &[7].into(), &main, unknown);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert_eq!(out.matches(&format!("======= {main}\n")).count(), 3);
     }
 }
 

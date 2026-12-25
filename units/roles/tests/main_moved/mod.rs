@@ -197,7 +197,7 @@ fn a_turn_that_takes_main_starts_with_the_conflict_and_settles_it() {
         for part in [
             "<<<<<<< ",
             "\ntask\n||||||| ",
-            "\nbase\n=======\nmain\n>>>>>>> ",
+            &format!("\nbase\n======= {main}\nmain\n>>>>>>> "),
         ] {
             assert!(seen.contains(part), "{part}: {seen}");
         }
@@ -285,6 +285,49 @@ fn a_mark_left_beside_a_fix_loses_neither_the_fix_nor_the_merge() {
         assert_eq!(f.rev("HEAD^1^"), Some(before));
         assert_eq!(f.at(&["show", "HEAD:both"]), "settled\n");
         assert_eq!(f.at(&["show", "HEAD:own"]), "fix\n");
+    }
+}
+
+/// hgl-ai#5056: the role labels Git's separator, and not the heading in main's own text.
+#[test]
+fn a_conflict_settled_down_to_its_separator_is_refused_and_a_heading_is_not() {
+    let text = "task\nbase\nTitle\n=======\nmain\n";
+    for (attributes, name) in [
+        ("", "both"),
+        ("", "moved"),
+        ("both -diff\nmoved -diff\n", "both"),
+        ("both -diff\nmoved -diff\n", "moved"),
+        ("both conflict-marker-size=10\n", "moved"),
+    ] {
+        let f = Fixture::new();
+        f.shared(&[(".gitattributes", attributes), ("both", "base\n")]);
+        f.commit_files(&[("both", "task\n")]);
+        f.at(&["push", "-q", "origin", "q12-fix"]);
+        let main = f.land(&[("both", "Title\n=======\nmain\n")]);
+        let before = f.head();
+        f.model(&format!(
+            "sed '/^[<|>]/d' both >new; rm both; mv new {name}; {READY}"
+        ));
+        let mut j = findings();
+        let r = f.turn(&j);
+        let refusal = r["round_end"]["refusal"].as_str().unwrap();
+        let line = |n: u32| refusal.contains(&format!("{name}:{n}"));
+        assert!(refusal.contains("unresolved conflict: "), "{refusal}");
+        assert!(line(3) && !line(5), "{refusal}");
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!((f.head(), f.merges()), (before, 0));
+
+        f.model(&format!(
+            "sed '/^==* /d' {name} >new; mv new {name}; printf 'Heading\\n=======\\n' >notes"
+        ));
+        j["owed"] = json!({"turn":"evt-first","refusal":refusal});
+        j["turn_id"] = LATER.into();
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+        assert_eq!(f.at(&["show", &format!("HEAD:{name}")]), text);
+        assert_eq!(f.at(&["show", "HEAD:notes"]), "Heading\n=======\n");
     }
 }
 
