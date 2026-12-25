@@ -182,7 +182,7 @@ impl Rig {
 async fn the_copy_of_the_issues_reads_what_a_ready_and_a_landing_wrote_on() {
     let rig = Rig::bound().await;
     let [task, pull] = [12, 40].map(|n| ("demo".to_owned(), n));
-    assert_eq!(rig.ingress.find.take_heard(), [pull.clone()]);
+    assert_eq!(rig.ingress.find.take_heard(), std::slice::from_ref(&pull));
     assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
     assert_eq!(rig.ingress.find.take_heard(), [task, pull]);
 }
