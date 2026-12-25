@@ -241,3 +241,53 @@ async fn without_an_installer_only_an_override_rolls() {
     assert!(f.tick().await.flight.unwrap().force.is_some());
     running.stop().await.unwrap();
 }
+
+/// The fleet wants OLD, which has no artifact, and a signed order names MAIN. The command
+/// is for MAIN, also while an override of another unit has its turn, and it is accepted.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_signed_order_names_the_way_to_its_own_version() {
+    for unit in ["builder", "deploy"] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = cancelled::against_the_target_by(&key, false, false).await;
+        running.stop().await.unwrap();
+        let running = Deploy::new(f.opts(), key.keypair())
+            .unwrap()
+            .start(
+                f.clients["deploy"].clone(),
+                parse_stamp(BOOT).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none());
+        assert_eq!(p.wanted["builder"], OLD);
+        let why = &p.stalled["builder"];
+        assert!(why.contains("no `installer`"), "{why}");
+        assert_eq!(p.ways.get("builder"), Some(&past()));
+
+        let item = format!("{unit}@{MAIN}");
+        let words = [
+            "deploy",
+            "override",
+            "roll",
+            &item,
+            "--reason",
+            "no installer",
+        ];
+        hgl_ai_deploy::command(f.hub("operator"), &words.map(String::from))
+            .await
+            .unwrap();
+        let p = f.tick().await;
+        let flight = p.flight.as_ref().unwrap();
+        assert!(flight.force.is_some());
+        assert_eq!(
+            (flight.op().unit.as_str(), flight.op().version.as_str()),
+            (unit, MAIN)
+        );
+        if unit == "deploy" {
+            assert_eq!(p.ways.get("builder"), Some(&past()));
+        }
+        running.stop().await.unwrap();
+    }
+}

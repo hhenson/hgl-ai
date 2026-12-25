@@ -211,13 +211,9 @@ impl Remote {
         })
     }
 
-    /// Run a step that waits for ever. `then` gets its nonce and pid, and the cancel.
-    fn step(
-        &self,
-        exec: &dyn Executor,
-        then: impl FnOnce(&str, u32, &Cancel),
-    ) -> (String, StepRun) {
-        let step = StepSpec {
+    /// A step that waits for ever.
+    fn waiting_step(&self) -> StepSpec {
+        StepSpec {
             name: "wait".into(),
             script: self.blocked(),
             cwd: ".".into(),
@@ -233,7 +229,16 @@ impl Remote {
             cxx_seed: None,
             limit_slice: false,
             slice: None,
-        };
+        }
+    }
+
+    /// Run a step that waits for ever. `then` gets its nonce and pid, and the cancel.
+    fn step(
+        &self,
+        exec: &dyn Executor,
+        then: impl FnOnce(&str, u32, &Cancel),
+    ) -> (String, StepRun) {
+        let step = self.waiting_step();
         let cancel = Cancel::default();
         let log = self.root.join("step.log");
         self.during(
@@ -389,6 +394,39 @@ fn git(src: &Path, args: &[&str]) -> String {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+/// hgl-ai#3146: the first command after a new connection copies the helper.
+#[test]
+fn a_stop_or_the_time_limit_ends_the_setup_of_a_step() {
+    let remote = Remote::new();
+    let ssh = remote.unowned();
+    ssh.set_owner(1, 1).unwrap();
+    remote.set("upload-hangs", "");
+    let (what, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
+    assert_eq!(what, "upload-hangs");
+    assert!(run.stopped && !run.unreachable, "{run:?}");
+    assert!(run.launched.is_none() && run.exit.is_none() && run.error.is_none());
+
+    // Its time has run out: no copy starts, which would wait for ever.
+    let step = StepSpec {
+        time: Duration::ZERO,
+        ..remote.waiting_step()
+    };
+    let log = remote.root.join("step.log");
+    let run = ssh.run_step(&remote.workspace(), &step, &log, &Cancel::default());
+    assert_eq!((run.limit, run.stopped), (Some("time"), false), "{run:?}");
+    assert!(run.launched.is_none() && run.error.is_none());
+
+    // The connection still serves.
+    remote.unset("upload-hangs");
+    ssh.take_over(&Cancel::default()).unwrap();
+    // The helper is there now, so the setup asks nothing: the step does not start either.
+    let run = ssh.run_step(&remote.workspace(), &step, &log, &Cancel::default());
+    assert_eq!((run.limit, run.stopped), (Some("time"), false), "{run:?}");
+    assert!(run.launched.is_none() && run.error.is_none());
+    let (nonce, run) = remote.step(&ssh, |_, _, cancel| cancel.cancel());
+    assert!(run.stopped && run.launched.is_some() && !runs(&nonce));
 }
 
 #[test]
