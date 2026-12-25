@@ -1252,6 +1252,32 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
     assert_eq!(usage().result()["code"], "not-installed");
 }
 
+/// #2816: usage attribution reads only auth lines written by `/usage`, never
+/// prior logs or the preceding `models` probe.
+#[test]
+fn usage_does_not_attribute_from_probe_or_prior_logs() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let log_dir = native.join("log");
+    fs::rename(
+        log_dir.join("cli-20261127_214126.log"),
+        log_dir.join("models-auth.log"),
+    )
+    .unwrap();
+    fs::write(
+        log_dir.join("cli-prior.log"),
+        "applyAuthResult: email=prior@a.example, authMethod=consumer\n",
+    )
+    .unwrap();
+    let out = h.call(&["usage", "--account=agy-a", "--json"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(log_dir.join("cli-models.log").is_file());
+    assert_eq!(
+        out.result()["error"],
+        "agy's newest logs name no signed-in account"
+    );
+}
+
 /// #3031: a good login is not signed out because the models could not be read, and
 /// the turn may be tried again.
 #[test]

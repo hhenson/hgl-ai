@@ -205,8 +205,8 @@ fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
     }
 }
 
-/// Snapshot existing `cli-*.log` sizes by `(dev, ino)` before invoking the CLI so
-/// usage attribution only reads account lines written by the current probe/usage run.
+/// Snapshot existing `cli-*.log` sizes by `(dev, ino)` right before `/usage` so
+/// usage attribution only reads account lines written by the current `/usage` call.
 fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u64>, String> {
     use std::os::unix::fs::MetadataExt as _;
     let dir = home.join("log");
@@ -230,10 +230,13 @@ fn snapshot_logs(home: &Path) -> Result<std::collections::HashMap<(u64, u64), u6
         if !ok {
             continue;
         }
-        if let Ok(meta) = std::fs::symlink_metadata(entry.path())
-            && meta.is_file()
-        {
-            sizes.insert((meta.dev(), meta.ino()), meta.len());
+        match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_file() => {
+                sizes.insert((meta.dev(), meta.ino()), meta.len());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("agy's logs at {}: {e}", dir.display())),
         }
     }
     Ok(sizes)
@@ -283,9 +286,9 @@ fn read_new_tail(
     }
     let len = meta.len();
     let start = match before.get(&(meta.dev(), meta.ino())).copied() {
-        Some(prev) if len == prev => return Ok(None),
-        Some(prev) if len > prev => prev,
-        _ => 0,
+        Some(prev) if len <= prev => return Ok(None),
+        Some(prev) => prev,
+        None => 0,
     };
     let available = len - start;
     if available == 0 {
@@ -394,7 +397,6 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         return Err(Skipped::new("not signed in"));
     }
     let dir = cfg.home.join(super::auth::NATIVE);
-    let before = snapshot_logs(&dir).map_err(|why| Skipped::new(&why))?;
     let src = &Sources {
         agy: &cfg.program,
         env: &cfg.env,
@@ -403,6 +405,7 @@ pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Sk
         cleanup: cfg.cleanup(),
     };
     probe(src).await?;
+    let before = snapshot_logs(src.dir).map_err(|why| Skipped::new(&why))?;
     let usage = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
     let result: serde_json::Value = serde_json::from_slice(&usage.stdout)
         .map_err(|_| Skipped::new("agy returned an invalid usage result"))?;
@@ -569,16 +572,24 @@ mod tests {
             f.set_modified(at(secs)).unwrap();
         };
 
-        // Account A wrote an auth line at t10.
-        write_at(
-            "cli-old.log",
-            "applyAuthResult: email=prior@a.example, authMethod=consumer\n",
-            10,
-        );
-        // Snapshot before the current usage probe (after account B replaced the token).
+        // Account A wrote an auth line at t10, and another log has A's auth line
+        // followed by trailing diagnostics.
+        let prior = "applyAuthResult: email=prior@a.example, authMethod=consumer\n";
+        let shrink_body = format!("{prior}trailing diagnostic\n");
+        write_at("cli-old.log", prior, 10);
+        write_at("cli-shrink.log", &shrink_body, 15);
+        // Snapshot right before `/usage` (after any prior login or `models` probe).
         let before = snapshot_logs(d.path()).unwrap();
-        // Even if a diagnostic is appended to A's log at t30 (updating its mtime),
-        // A's earlier auth line must not be attributed to the current login.
+        // A metadata error while snapshotting fails closed instead of omitting an existing log.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o400)).unwrap();
+            let snap = snapshot_logs(d.path());
+            fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(snap.is_err());
+        }
+        // Appending a diagnostic to A's log, or truncating only the diagnostics from
+        // an existing inode, must never attribute usage to A's earlier auth line.
         {
             let mut f = fs::OpenOptions::new()
                 .append(true)
@@ -587,6 +598,14 @@ mod tests {
             f.write_all(b"I1225 diagnostic line without auth\n")
                 .unwrap();
             f.set_modified(at(30)).unwrap();
+        }
+        {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(log_dir.join("cli-shrink.log"))
+                .unwrap();
+            f.set_len(prior.len() as u64).unwrap();
+            f.set_modified(at(32)).unwrap();
         }
         assert!(agy_login_with(d.path(), &before, 256).is_err());
 

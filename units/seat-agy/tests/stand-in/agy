@@ -66,7 +66,11 @@ if test "$1" = models; then
 fi
 test "$(cat "$token")" = disposable
 case "$1" in
-  models) echo fixture-model; exit 0 ;;
+  models)
+    if test -f "$dir/log/models-auth.log"; then
+        cat "$dir/log/models-auth.log" >> "$dir/log/cli-models.log"
+    fi
+    echo fixture-model; exit 0 ;;
   -p)
     test "$*" = '-p /usage --output-format json'
     if test -f "$dir/log/cli-20261127_214126.log"; then
