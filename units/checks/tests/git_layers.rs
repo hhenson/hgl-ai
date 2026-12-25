@@ -244,3 +244,36 @@ fn rev_exists_checks_committed_files_and_dirs_without_git_metadata() {
     assert!(!rev.exists("docs/missing.md").unwrap());
     assert!(!rev.exists(".git/HEAD").unwrap());
 }
+
+#[test]
+fn overlong_bracketed_component_is_treated_as_absent_path() {
+    let repo = Fixture::new();
+    repo.init();
+    let long = "a".repeat(256);
+
+    // In a glossary definition, an overlong bracketed literal is absent, not an I/O error.
+    let glossary = format!(
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n\
+         # Core\n\n\
+         ## Glossary\n\n\
+         - Term: literal [{long}]\n"
+    );
+    repo.write("context/core.md", &glossary);
+    assert_output(
+        repo.check(COMMAND, &["context/core.md"]),
+        0,
+        &["layers: pass"],
+    );
+
+    // In an ordinary item, an overlong nonexistent path fails layer-record (exit 3), not exit 1.
+    let item = format!(
+        "<!-- hgl-ai:layer core; cap 6000; keeper architect -->\n\
+         - Rule. [{long}]\n"
+    );
+    repo.write("context/item.md", &item);
+    assert_output(
+        repo.check(COMMAND, &["context/item.md"]),
+        3,
+        &["layer-record"],
+    );
+}

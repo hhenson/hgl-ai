@@ -49,6 +49,31 @@ fn has_git_metadata(path: &str) -> bool {
     path.split('/').any(|p| p.eq_ignore_ascii_case(".git"))
 }
 
+/// Whether a metadata lookup error means no such path can exist on this host (absent,
+/// not a directory, invalid path bytes, or an overlong component/path), as opposed to a
+/// genuine I/O or permission error.
+fn absent_path_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    const ENAMETOOLONG: i32 = 36;
+    #[cfg(target_os = "macos")]
+    const ENAMETOOLONG: i32 = 63;
+    #[cfg(windows)]
+    const ENAMETOOLONG: i32 = 206;
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if err.raw_os_error() == Some(ENAMETOOLONG) {
+        return true;
+    }
+    false
+}
+
 fn unit_of(path: &str) -> Option<String> {
     owner(path).strip_prefix("units/").map(str::to_owned)
 }
@@ -200,7 +225,7 @@ impl Source for Checkout {
             here.push(part);
             let meta = match fs::symlink_metadata(&here) {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if absent_path_error(&e) => return Ok(None),
                 Err(e) => return Err(e).with_context(|| format!("read {path}")),
             };
             let last = i + 1 == parts.len();
@@ -226,7 +251,7 @@ impl Source for Checkout {
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) || has_git_metadata(path) {
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
             return Ok(false);
         }
         let mut here = self.0.clone();
@@ -235,7 +260,7 @@ impl Source for Checkout {
             here.push(part);
             let meta = match fs::symlink_metadata(&here) {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) if absent_path_error(&e) => return Ok(false),
                 Err(e) => return Err(e).with_context(|| format!("stat {path}")),
             };
             if meta.file_type().is_symlink() {
@@ -303,7 +328,7 @@ impl Source for Rev {
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) || has_git_metadata(path) {
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
             return Ok(false);
         }
         let listed = git(
@@ -390,7 +415,7 @@ impl Source for Mem {
     fn exists(&self, path: &str) -> Result<bool> {
         let want_dir = path.ends_with('/');
         let path = path.strip_suffix('/').unwrap_or(path);
-        if !usable(path) || has_git_metadata(path) {
+        if !usable(path) || has_git_metadata(path) || path.contains('\0') {
             return Ok(false);
         }
         if !want_dir && self.0.contains_key(path) {
@@ -462,5 +487,26 @@ impl Input {
             bail!("there is no base to compare with");
         };
         diff::between(self.head.as_ref(), base.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn absent_path_error_excludes_genuine_io_errors() {
+        assert!(absent_path_error(&Error::from(ErrorKind::NotFound)));
+        assert!(absent_path_error(&Error::from(ErrorKind::NotADirectory)));
+        assert!(absent_path_error(&Error::from(ErrorKind::InvalidInput)));
+        #[cfg(target_os = "linux")]
+        assert!(absent_path_error(&Error::from_raw_os_error(36)));
+        #[cfg(target_os = "macos")]
+        assert!(absent_path_error(&Error::from_raw_os_error(63)));
+        assert!(!absent_path_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!absent_path_error(&Error::other("io failure")));
     }
 }
