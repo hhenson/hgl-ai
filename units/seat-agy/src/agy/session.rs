@@ -684,10 +684,11 @@ fn conversation_as(dir: &Path, id: &str, form: &str) -> io::Result<PathBuf> {
 /// The file of `id`: the database if there is one.
 fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
     let db = conversation_as(dir, id, DB)?;
-    if db.symlink_metadata().is_ok() {
-        return Ok(db);
+    match db.symlink_metadata() {
+        Ok(_) => Ok(db),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => conversation_as(dir, id, PB),
+        Err(e) => Err(e),
     }
-    conversation_as(dir, id, PB)
 }
 
 /// The form that a conversation with these bytes has.
@@ -834,19 +835,30 @@ pub struct Exported {
     pub sha256: String,
 }
 
+/// Refuse a database whose log has what it does not have yet.
+fn written_back(conversation: &Path) -> io::Result<()> {
+    if conversation.extension().is_none_or(|form| form != DB) {
+        return Ok(());
+    }
+    match conversation.with_extension(LOG).symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(m) if m.is_file() && m.len() == 0 => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "the conversation is not written back to its file",
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// Prefix the opaque vendor file with its id to restore its name on import.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let (dir, tag) = hold_session(login, b, session)?;
-    let log = conversation_as(&dir, &tag.id, LOG).map_err(|e| Refusal::io("session", e))?;
-    if log.symlink_metadata().is_ok_and(|m| m.len() > 0) {
-        return Err(Refusal::new(
-            "no-session",
-            "the conversation is not written back to its file",
-        ));
-    }
     let mut bytes = format!("{}\n", tag.id).into_bytes();
     let content = conversation(&dir, &tag.id)
-        .and_then(|p| read(&p, MAX_BUNDLE - bytes.len() as u64))
+        .and_then(|p| {
+            written_back(&p)?;
+            read(&p, MAX_BUNDLE - bytes.len() as u64)
+        })
         .map_err(|e| Refusal::io("reading conversation", e))?;
     if content.is_empty() {
         return Err(Refusal::new("no-session", "empty conversation"));
@@ -1440,14 +1452,15 @@ mod tests {
         fs::write(file.with_extension(PB), "earlier").unwrap();
         assert_eq!(conversation(&dir, "C1").unwrap(), file);
         assert_eq!(resume(login, &b, "C1", "model").ok().unwrap().1, "C1");
-        // A message file of the same id is no session beside it, and replaces nothing.
-        assert!(import_as(login, b"C1\nsecond").is_err());
-        assert_eq!(fs::read(&file).unwrap(), bundle[3..]);
-
         let out = login.join("bundle");
         export(login, &b, "C1", &out).ok().unwrap();
         assert_eq!(fs::read(&out).unwrap(), bundle);
-        fs::write(file.with_extension(LOG), "not written back").unwrap();
+        let log = file.with_extension(LOG);
+        fs::write(&log, "").unwrap();
+        export(login, &b, "C1", &login.join("empty log"))
+            .ok()
+            .unwrap();
+        fs::write(&log, "not written back").unwrap();
         let refused = export(login, &b, "C1", &login.join("later")).err().unwrap();
         assert!(refused.error.contains("not written back"));
 
@@ -1462,21 +1475,61 @@ mod tests {
         assert_eq!(kept, ["C1.db", "C1.db-wal", "C1.pb"]);
     }
 
+    /// Whatever a turn left under a name of the conversation, an import replaces it: a
+    /// database would hide a message file, and an old log would change a new database.
+    #[test]
+    fn an_import_replaces_every_file_of_its_conversation() {
+        let leave: [fn(&Path); 3] = [
+            |p| fs::write(p, "left").unwrap(),
+            |p| std::os::unix::fs::symlink("/", p).unwrap(),
+            |p| {
+                fs::create_dir_all(p.join("in")).unwrap();
+                fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+        ];
+        for bundle in [&b"C1\nSQLite format 3\0new"[..], b"C1\nnew"] {
+            for leave in leave {
+                let root = tempfile::tempdir().unwrap();
+                let login = root.path();
+                let b = worker();
+                import_as(login, b"C1\nfirst").unwrap();
+                let dir = directory(login, &b).unwrap();
+                let conversations = dir.join(CONVERSATIONS);
+                for form in [PB, DB, LOG, "db-shm"] {
+                    let file = conversations.join(format!("C1.{form}"));
+                    transaction::remove(&file).unwrap();
+                    leave(&file);
+                }
+                import_as(login, bundle).unwrap();
+                assert_eq!(conversations.read_dir().unwrap().count(), 1);
+                let out = login.join("bundle");
+                export(login, &b, "C1", &out).ok().unwrap();
+                assert_eq!(fs::read(&out).unwrap(), bundle);
+            }
+        }
+    }
+
     #[test]
     fn a_failed_import_restores_the_prior_database() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
-        let data = conversation_as(dir, "C1", DB).unwrap();
-        private_dir(data.parent().unwrap()).unwrap();
-        fs::write(&data, "original").unwrap();
-        let new = b"SQLite format 3\0new";
-        let result = transaction::install(dir, "C1", new, b"new tag", b"", |_| {
-            assert_eq!(fs::read(&data)?, new);
-            Err(io::Error::other("mark installation failed"))
-        });
-        assert!(result.is_err());
-        assert_eq!(fs::read(data).unwrap(), b"original");
-        assert!(!dir.join(TAG).exists());
+        // The longest id that there is.
+        let id = "C".repeat(128);
+        let file = |form| conversation_as(dir, &id, form).unwrap();
+        private_dir(file(DB).parent().unwrap()).unwrap();
+        fs::write(file(DB), "original").unwrap();
+        fs::write(file(LOG), "its log").unwrap();
+        for new in [&b"SQLite format 3\0new"[..], b"new"] {
+            let result = transaction::install(dir, &id, new, b"new tag", b"", |_| {
+                assert_eq!(fs::read(file(form_of(new)))?, new);
+                assert!(!file(LOG).exists());
+                Err(io::Error::other("mark installation failed"))
+            });
+            assert_eq!(result.unwrap_err().to_string(), "mark installation failed");
+            assert_eq!(fs::read(file(DB)).unwrap(), b"original");
+            assert_eq!(fs::read(file(LOG)).unwrap(), b"its log");
+            assert!(!file(PB).exists() && !dir.join(TAG).exists());
+        }
     }
 
     #[test]
