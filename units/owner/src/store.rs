@@ -859,27 +859,36 @@ pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Optio
     })
 }
 
-/// Whether the message `m` of `t`, by the id that the decision `d` rests on, cannot be what it was made
-/// with, as the record was damaged: it was said after the decision, its place or the decision's own
-/// message is in doubt, or the decision was first told with another.
-async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> Result<bool> {
+/// How many bytes of the message `m` of `t`, by the id that the decision `d` rests on, it can be told
+/// with again. `None` where that cannot be what it was made with, as the record was damaged: it was
+/// said after the decision, its place or the decision's own message is in doubt, or the decision was
+/// first told with another.
+async fn sure(
+    hub: &dyn Hub,
+    t: &Thread,
+    m: &model::Message,
+    d: &Decision,
+) -> Result<Option<usize>> {
     if m.at > d.at {
-        return Ok(true);
+        return Ok(None);
     }
+    let all = m.body.len();
     let id = m.id.as_deref().unwrap_or_default();
     // Of one second, the places tell.
     let said = places(hub, t, &|other| other == id, &|_| true).await?;
     let decided = places(hub, t, &|other| d.came_by(other), &|m| d.is_said_in(m)).await?;
     let request = match (said.as_deref(), decided.as_deref()) {
         // An import makes it of the answer, and names the message of that time.
-        (Some([_]), Some([])) if d.id == answer_decision(&t.id) => return Ok(m.at != d.at),
+        (Some([_]), Some([])) if d.id == answer_decision(&t.id) => {
+            return Ok((m.at == d.at).then_some(all));
+        }
         // The deputy's came by no message. Any other has lost its own.
         (Some([_]), Some([])) => match gate::act_of(hub, &t.id, d).await? {
             Some(act) => act,
-            None => return Ok(true),
+            None => return Ok(None),
         },
         (Some([(said, _)]), Some([(decided, own)])) if said <= decided => own.clone(),
-        _ => return Ok(true),
+        _ => return Ok(None),
     };
     let told = match hub.fetch(&derived("event", &request)).await {
         Ok(told) => told.filter(|told| told.env.kind == DECIDED),
@@ -887,15 +896,41 @@ async fn unfit(hub: &dyn Hub, t: &Thread, m: &model::Message, d: &Decision) -> R
         Err(_) => None,
     };
     // The hub drops an event in time. An imported decision has none, nor has an answer's.
-    Ok(told.is_some_and(|told| {
-        let first = &told.body["message"];
-        let text = first["text"].as_str().unwrap_or_default();
-        let same = match text.strip_suffix(model::CLIPPED) {
-            Some(start) => m.body.starts_with(start),
-            None => m.body == text,
-        };
-        first["id"] != *id || first["at"] != *m.at || !same
-    }))
+    Ok(told.map_or(Some(all), |told| told_with(&told.body, m)))
+}
+
+/// How many bytes of the words of `m` the event `told` of a decision has; `None` where it was told with
+/// another message, or with other words.
+fn told_with(told: &Value, m: &model::Message) -> Option<usize> {
+    let first = &told["message"];
+    if first["id"] != json!(m.id) || first["at"] != json!(m.at) {
+        return None;
+    }
+    // The words say nothing of whether they were cut: the same event is made of these.
+    let mut again = told.clone();
+    again["message"]["text"] = json!(m.body);
+    let cut = clip(&mut again, m.body.len());
+    let text = first["text"].as_str().unwrap_or_default();
+    let same = again["message"]["text"] == *text;
+    let marker = if cut { model::CLIPPED.len() } else { 0 };
+    same.then(|| text.len().saturating_sub(marker))
+}
+
+/// Cut the text of the message in the event `b` to its first `sure` bytes, and to what the hub's largest
+/// message holds. Whether any was cut.
+fn clip(b: &mut Value, sure: usize) -> bool {
+    // Each byte cut is one byte or more of the encoded text.
+    let over = (b.to_string().len() + 2 * ENVELOPE_ROOM).saturating_sub(MAX_MESSAGE_BYTES);
+    let mut text = b["message"]["text"].as_str().unwrap_or_default().to_owned();
+    let mut max = text.len().saturating_sub(over);
+    if sure < text.len() {
+        max = max.min(sure + model::CLIPPED.len());
+    }
+    let cut = model::shorten_with(&mut text, max, model::CLIPPED);
+    if cut {
+        b["message"]["text"] = json!(text);
+    }
+    cut
 }
 
 /// The numbers in `t` of the messages whose id `is` the one, each with that id: in the record, and
@@ -986,29 +1021,21 @@ pub(crate) async fn decided(
         return Ok(Some(b));
     };
     let there = self::message(hub, base, message).await?;
-    let fits = match &there {
-        Some(m) if what != "decided" => !unfit(hub, base, m, d).await?,
-        _ => true,
+    let sure = match &there {
+        Some(m) if what != "decided" => sure(hub, base, m, d).await?,
+        there => there.as_ref().map(|m| m.body.len()),
     };
-    match there {
-        Some(m) if m.sender == OWNER && fits => {
+    match (there, sure) {
+        (Some(m), Some(sure)) if m.sender == OWNER => {
             b["message"] = json!({ "id": message, "text": m.body, "at": m.at });
             if let Some(handle) = &m.handle {
                 b["message"]["handle"] = json!(handle);
             }
-            // As much of it as the hub's largest message holds. Each byte cut is one byte
-            // or more of the encoded text.
-            let over = (b.to_string().len() + 2 * ENVELOPE_ROOM).saturating_sub(MAX_MESSAGE_BYTES);
-            if over > 0 {
-                let mut text = m.body;
-                let max = text.len().saturating_sub(over);
-                model::shorten_with(&mut text, max, model::CLIPPED);
-                b["message"]["text"] = json!(text);
-            }
+            clip(&mut b, sure);
         }
         _ if what != "decided" => {}
-        Some(_) => return Err(refuse(format!("message {message} is not the owner's")).into()),
-        None => return Err(refuse(format!("no message {message} in {}", after.id)).into()),
+        (Some(_), _) => return Err(refuse(format!("message {message} is not the owner's")).into()),
+        (None, _) => return Err(refuse(format!("no message {message} in {}", after.id)).into()),
     }
     Ok(Some(b))
 }
@@ -2279,6 +2306,33 @@ pub fn line(t: &Thread) -> String {
 mod tests {
     use super::*;
     use crate::model::ThreadKind;
+
+    /// A quote that was cut goes on to be told with what was told of it, and with no words after that.
+    #[test]
+    fn a_cut_quote_is_told_with_the_same_words() {
+        let message = |body: String| -> model::Message {
+            let m = json!({ "id": "r-1", "sender": "owner", "at": "20261224T100000Z",
+                "body": body });
+            serde_json::from_value(m).unwrap()
+        };
+        let long = "w".repeat(MAX_MESSAGE_BYTES);
+        let m = message(long.clone());
+        let event = |line: &str| {
+            json!({ "id": "d-1", "line": line,
+                "message": { "id": "r-1", "text": long, "at": "20261224T100000Z" } })
+        };
+        let mut told = event("A line that takes some room.");
+        assert!(clip(&mut told, long.len()));
+        let sure = told_with(&told, &m).unwrap();
+        assert!(sure < long.len());
+        // There is more room now.
+        let mut again = event("x");
+        assert!(clip(&mut again, sure));
+        assert_eq!(again["message"], told["message"]);
+        // Other words at the start, and too few of them.
+        assert!(told_with(&told, &message(format!("x{}", &long[1..]))).is_none());
+        assert!(told_with(&told, &message(long[..sure].to_owned())).is_none());
+    }
 
     #[test]
     fn urgency_order() {

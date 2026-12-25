@@ -1240,7 +1240,7 @@ pub(super) fn remote_reply(r: &mut StepRun, status: i32, bytes: &[u8]) -> io::Re
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,
-        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+        CapReply::Error(message) if matches!(status, 1 | 2 | 125..=127) => {
             r.launched = None;
             r.error = Some(crate::redact::single_line(&message, 240));
             return Ok(());
@@ -1578,6 +1578,30 @@ mod tests {
                 assert_eq!(run.limit, Some("memory"))
             }
         }
+    }
+
+    /// cmd.cap.run.v2: 125 with an error is cap's own, with a result the command's.
+    #[tokio::test(start_paused = true)]
+    async fn a_cap_that_was_not_admitted_did_not_launch_the_step() {
+        let reply = |bytes: &[u8]| {
+            let mut run = StepRun {
+                launched: Some(tokio::time::Instant::now().into_std()),
+                ..StepRun::default()
+            };
+            let reply = cap_output(bytes, Box::new(io::sink())).unwrap();
+            apply_reply(&mut run, 125, reply).unwrap();
+            run
+        };
+        let why = "hgl-ai cap: a cap of 500G never fits this host; the command did not run";
+        let run = reply(format!("{why}\n").as_bytes());
+        assert!(run.launched.is_none() && run.exit.is_none(), "{run:?}");
+        assert_eq!(run.error.as_deref(), Some(why));
+
+        let own = br#"{"cap":"result","status":125,"command_status":125,"method":"scope","memory_limit":false,"time_limit":false,"stopped":false}
+"#;
+        let run = reply(own);
+        assert!(run.launched.is_some() && run.error.is_none(), "{run:?}");
+        assert_eq!(run.exit, Some(125));
     }
 
     #[test]

@@ -1212,11 +1212,15 @@ async fn a_decision_is_not_told_with_later_words() {
 /// neither with those of another message from before it, nor with changed ones.
 #[tokio::test]
 async fn a_decision_is_told_again_with_the_same_words() {
-    for case in ["whole", "another message", "other words"] {
+    // The owner's own words can end as those that were cut.
+    let marked = format!("First.{}", hgl_ai_owner::model::CLIPPED);
+    let cases = ["whole", "another message", "other words"];
+    let cases = cases.map(|case| [(case, "First."), (case, marked.as_str())]);
+    for (case, words) in cases.into_iter().flatten() {
         let fleet = Fleet::new().await;
         let mut up = fleet.start().await;
         fleet.question(&mut up).await;
-        fleet.said("r-1", say(Q, "First.")).await;
+        fleet.said("r-1", say(Q, words)).await;
         fleet.said("r-3", say(Q, "Other.")).await;
         let mut rests = decide(Q, "Do it.");
         rests["message"] = json!("r-1");
@@ -1224,7 +1228,7 @@ async fn a_decision_is_told_again_with_the_same_words() {
         let mut t = fleet.thread(Q).await;
         match case {
             "another message" => t["decisions"][0]["message"] = json!("r-3"),
-            "other words" => t["messages"][0]["body"] = json!("Never."),
+            "other words" => t["messages"][0]["body"] = json!("First. Never."),
             _ => {}
         }
         fleet.breaks(&format!("doc.owner.thread.{Q}"), t).await;
@@ -1232,7 +1236,7 @@ async fn a_decision_is_told_again_with_the_same_words() {
         let told = fleet.decided().pop().unwrap().1;
         assert_eq!(told["what"], "struck");
         match case {
-            "whole" => assert_eq!(told["message"]["text"], "First."),
+            "whole" => assert_eq!(told["message"]["text"], words),
             _ => assert!(told["message"].is_null(), "{case}: {told}"),
         }
     }
