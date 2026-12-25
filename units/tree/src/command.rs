@@ -275,8 +275,7 @@ impl Command for Tree {
         env!("CARGO_PKG_VERSION")
     }
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        let git = |p| probe_git(&Git::default(), p);
-        self.checks_with(ctx, git, &probe_git_lock)
+        self.checks_with(ctx, probe_default_git, &probe_git_lock)
     }
     fn words(&self, id: &str) -> Vec<String> {
         id.split('.').skip(1).take(2).map(str::to_owned).collect()
@@ -356,8 +355,7 @@ impl Tree {
             return Err(usage().into());
         };
         if *cmd == "health" {
-            let git = |p| probe_git(&Git::default(), p);
-            return self.run_health_with(ctx, args, git, &probe_git_lock);
+            return self.run_health_with(ctx, args, probe_default_git, &probe_git_lock);
         }
         let legacy_remove = |args: &[&str]| {
             matches!(
@@ -740,6 +738,10 @@ fn check_work_root(work_root: &Path) -> (Check, bool) {
             true,
         ),
     }
+}
+
+fn probe_default_git(path: Option<&OsStr>) -> std::result::Result<String, String> {
+    probe_git(&Git::default(), path)
 }
 
 fn probe_git(git: &Git, env_path: Option<&OsStr>) -> std::result::Result<String, String> {
