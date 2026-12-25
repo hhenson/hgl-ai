@@ -132,7 +132,11 @@ async fn risk_that_changes_after_the_question_refuses_the_landing() {
             }
         }
         r.open("before");
-        assert!(!r.wait_output("push wait_with_output", push).status.success());
+        assert!(
+            !r.wait_output("push wait_with_output", push)
+                .status
+                .success()
+        );
         r.assert_unmoved(change);
         let why = r.refusals();
         assert!(why.contains("changed on the forge"), "{change}: {why}");

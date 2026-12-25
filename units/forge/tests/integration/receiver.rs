@@ -1582,7 +1582,11 @@ async fn a_refused_holder_leaves_no_file() {
     assert!(kept.contains(&r.base), "{kept}");
     std::fs::write(&file, kept.replace(&r.base, &r.head)).unwrap();
     r.open("before");
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.assert_unmoved("another record");
     let said = r.refusals();
     assert!(said.contains("not where this receiver left it"), "{said}");
@@ -1827,7 +1831,11 @@ async fn forge_facts_that_change_first_refuse_rules_and_not_an_override() {
                 .await;
         }
         r.open("before");
-        assert!(!r.wait_output("push wait_with_output", push).status.success());
+        assert!(
+            !r.wait_output("push wait_with_output", push)
+                .status
+                .success()
+        );
         r.assert_unmoved(change);
         assert!(
             r.refusals().contains("changed on the forge"),
@@ -1941,7 +1949,11 @@ async fn a_fence_refuses_a_late_push_and_keeps_an_accepted_one() {
     ok(r.push("lander", "owner", &format!("{fence}:{MARK}")));
     r.mark = fence;
     r.open("late");
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.assert_unmoved("fenced");
 
     let mark = r.mark_after(&r.mark, Some(r.land().await));
@@ -1996,7 +2008,11 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     let holder = pidfd(lockers(server)[0]).unwrap();
     end(server, libc::SIGTERM);
     r.open("held");
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.assert_unmoved("killed");
     ended_for(&holder, "holder exit", &r.stall());
     let said = r.reports();
@@ -2111,7 +2127,11 @@ async fn a_check_that_waits_for_a_file_lock_moves_nothing() {
         // Changed settings need the first lock.
         r.settings("check_limit = \"1s\"\nschema = [305, 306]\n");
         r.open("before");
-        assert!(!r.wait_output("push wait_with_output", push).status.success());
+        assert!(
+            !r.wait_output("push wait_with_output", push)
+                .status
+                .success()
+        );
         r.assert_unmoved(&name);
         assert!(r.refusals().contains("took too long"), "{}", r.refusals());
         std::fs::remove_file(r.state().join("refusals")).unwrap();
@@ -2466,7 +2486,11 @@ async fn a_holder_killed_before_its_answer_moves_nothing() {
     r.arm("database");
     r.open("before");
     end(r.reached("database", &mut push), libc::SIGKILL);
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.open("database");
     r.assert_unmoved("early");
     assert!(
@@ -2639,7 +2663,11 @@ async fn a_landing_renewed_before_its_locks_moves_nothing() {
     r.reached("database", &mut push);
     ok(&mut r.receive("renew"));
     r.open("database");
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.assert_unmoved("renewed");
     let said = r.refusals();
     assert!(said.contains("names another receiver"), "{said}");
@@ -2664,7 +2692,11 @@ async fn a_fence_that_waits_for_a_renewal_moves_nothing() {
     assert!(seen, "{}", r.refusals());
     write(&r.seed(), &hgl_ai_kit::hub::new_id(), 0o600);
     drop(lock);
-    assert!(!r.wait_output("push wait_with_output", push).status.success());
+    assert!(
+        !r.wait_output("push wait_with_output", push)
+            .status
+            .success()
+    );
     r.assert_unmoved("renewed");
     let said = r.refusals();
     assert!(said.contains("names another receiver"), "{said}");
