@@ -34,6 +34,7 @@ mod relay;
 mod review;
 mod said;
 mod stalled;
+mod test_writer;
 mod triage;
 
 #[path = "support/inputs.rs"]

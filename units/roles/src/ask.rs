@@ -1051,6 +1051,7 @@ impl TurnHandler<'_> {
             anyhow::bail!(why);
         }
         ensure!(j.triage.is_none(), crate::triage::COUNT_ALONE);
+        ensure!(!j.test_writer(), crate::test_writer::NO_QUESTION);
         ensure!(
             j.review.is_none() || j.control(),
             "a review cannot ask the owner: its turn never gets the answer. Say it in your \
@@ -1221,6 +1222,7 @@ mod tests {
             trees: &trees,
             dir: dir.path(),
             scope: None,
+            tests: None,
             kept: &kept,
             out: Default::default(),
         };
@@ -1614,6 +1616,7 @@ Still inside a 4-backtick fence: #53
             dir: dir.path(),
             scope: None,
             kept: &kept,
+            tests: None,
             out: Default::default(),
         };
         let long = words(&[

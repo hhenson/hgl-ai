@@ -46,11 +46,6 @@ pub struct Asked {
     pub asker: Value,
 }
 
-/// The key of the task's debug tree.
-pub fn tree(j: &Job) -> String {
-    format!("{}=debug", j.key())
-}
-
 /// The one ask of the turn, or none where it only settles what a dead turn left.
 /// [`Job::parse`] has checked the seat, its tree and the binding.
 pub fn parse(j: &Job) -> Result<Option<Asked>> {
@@ -383,7 +378,7 @@ pub async fn turn(
     out: &mut dyn Write,
     control: &mut Control<'_>,
 ) -> Result<Value> {
-    let key = tree(j);
+    let key = j.tree_key();
     // Of this tree alone: the author can have a turn in the task's own meanwhile.
     let _claim = claim_lock(env, &key)?;
     let runs = RunLock::new(env, &key)?;
@@ -594,6 +589,7 @@ async fn run_in(
         dir: &root,
         scope: None,
         kept: &kept,
+        tests: None,
         out: Default::default(),
     };
     let build = output(&root, &trees.checkout);
@@ -665,7 +661,7 @@ mod tests {
             assert_eq!((asked.field, asked.work.as_str()), (field, work));
             assert_eq!(asked.ask, "evt-0034-7c1e");
             assert_eq!(asked.asker, v["notes"][0]["note"]["body"]["asker"]);
-            assert_eq!(tree(&j), "host-b=demo=12=debug");
+            assert_eq!(j.tree_key(), "host-b=demo=12=debug");
             // It edits its own tree, and is no writer of the task's.
             assert!(j.edits() && !j.writes() && !j.apart() && j.review.is_none());
         }

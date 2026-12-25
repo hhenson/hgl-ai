@@ -1,6 +1,6 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor or reviewer turn, or an
+`roles turn --request FILE --json` runs one implementor, reviewer or test writer turn, or an
 architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
@@ -308,6 +308,34 @@ can be corrected, and at the pushed commit, which decides.
 choice is of a build. It names no host, and the lander's gates stay as
 they are.
 
+## Tests by a test writer
+
+A `note.write-tests.v1` starts a turn of the worker `test` with the role `test-writer`
+(#5372, workflow 9). `times` is 1 where the note has none.
+
+| Step | What the role does |
+| --- | --- |
+| The commit | reads `doc.builder.build.<build>` through the bridge |
+| The tree | `tree copy` with purpose `test`, at that commit, or at the merge that a gate built; for an ask that has pushed tests, at those |
+| Leave to run | `prepared` with `writes` false: a probe branch is not the task's |
+| The round end | one commit, pushed to `probe/q<issue>-tests-<digest of the ask>` |
+| `hgl-ai roles run-tests --steps A,B` | after the push, a `custom` `req.builder.run` for the build under test, in the test tree, with the `times` of the ask |
+| `note send --kind report` | after the push, a `note.report` to the asker with branch and head, then `evt.roles.done` with the ask |
+
+A turn has exactly one of the last two or a `blocked` note, and fails without any. Where the
+push is refused or the run fails, neither goes out. A `note.build` or `note.test`
+starts the next turn of the ask. Every other kind of `note send` is refused, and so is
+`hgl-ai ask`. A new ask takes the place of the one before it.
+
+The open ask is kept in `<tree>.ask.json` in the role's state directory, since `tree
+copy` needs the commit before it names the place. It also says where a run began whose
+work is not pushed. The next turn commits and pushes that first. Files that the commit's
+check refuses are dropped then: `tree copy` moves no tree that has them. After a new
+binding, perhaps on another host, the ask comes from the request's `history` and the
+head of its tests from the handoff.
+
+No unit sends the note yet, and an implementor's `--kind write-tests` stays refused.
+
 ## Asking the owner
 
 Inside a turn of an implementor (#3860), or of an architect, a designer or a
@@ -371,7 +399,8 @@ contract read a question is no answer to the request: the turn still needs one,
 and fails without it. The question goes out all the same.
 
 A reviewer is refused, and so are a triage pass, a turn for a layer's lines and a
-control seat's last turn on a task. Their turns never get the answer.
+control seat's last turn on a task. Their turns never get the answer. A test writer is
+refused too: its question goes in its report.
 
 ## Reaching the hub from a turn
 
