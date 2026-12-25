@@ -172,6 +172,7 @@ impl<'a> Event<'a> {
                     self.field("task"),
                     self.field("notify_parts"),
                     self.field("seat"),
+                    self.field("parts"),
                     self.field("worker"),
                     self.field("reviewer"),
                     &self.field("binding")["worker"],
