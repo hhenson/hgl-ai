@@ -1487,7 +1487,7 @@ mod tests {
                             senders: senders.clone(),
                             link: None,
                         },
-                        tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+                        tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
                         shown: Default::default(),
                     })
                 })
@@ -2016,7 +2016,7 @@ mod tests {
                 senders: Default::default(),
                 link: None,
             },
-            tree: Box::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
+            tree: Arc::new(ScriptedTree(Arc::new(|_| (0, Value::Null)))),
             shown: Default::default(),
         };
         let body = json!({"way":READY,"reason":"it stands still",

@@ -1,6 +1,7 @@
-//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]`, `sync REPO` and
-//! `github-proof REPO`. The first two only read; the next two ask the service; the last runs
-//! in the unit's login, which has the App's key ([`crate::github::proof`]).
+//! `hgl-ai release status`, `plan REPO`, `prepare REPO [VERSION]`, `sync REPO`, `again REPO`,
+//! `withdraw REPO`, `abandon REPO VERSION`, `override` ([`crate::way`]) and `github-proof REPO`.
+//! The first two only read; the last runs in the unit's login, which has the App's
+//! key ([`crate::github::proof`]). The others ask the service.
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Duration;
@@ -14,10 +15,17 @@ use hgl_ai_kit::{
 };
 use serde_json::json;
 
-use crate::{list::List, plan, status};
+use crate::{
+    list::List,
+    plan, run, status,
+    way::{self, Order},
+};
 
 const TEXT: &str = "usage: hgl-ai release <serve|status [--wait 10s]|plan REPO\
-     |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|github-proof SCRATCH_REPO>";
+     |prepare REPO [VERSION] [--wait 15m]|sync REPO [--wait 15m]|again REPO [--wait 15m]\
+     |withdraw REPO [--reason REASON] [--wait 15m]\
+     |abandon REPO VERSION [--reason REASON] [--wait 15m]|override [WAY MESSAGE ...]\
+     |github-proof SCRATCH_REPO>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
@@ -38,8 +46,24 @@ pub enum Cmd {
         /// How long the service has to answer: a request before it can take its time.
         wait: Duration,
     },
+    Act(Act),
+    /// The ways of `override`.
+    Ways,
+    Override(Order),
     /// Try the App's rights on a scratch repository.
     GithubProof(String),
+}
+
+/// `again`, `withdraw` or `abandon`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Act {
+    pub action: &'static str,
+    pub repo: String,
+    /// Of `abandon`.
+    pub version: Option<String>,
+    pub reason: Option<String>,
+    /// How long the service has to answer: a look at a run before it can take its time.
+    pub wait: Duration,
 }
 
 /// Read the arguments. The front passes its group word on, and that word alone is a usage
@@ -68,6 +92,11 @@ pub fn parse(ctx: &Ctx) -> Result<Cmd> {
             }
             _ => Err(usage("sync needs one repository".into())),
         },
+        ["again", rest @ ..] => act_words("again", rest).map_err(usage),
+        ["withdraw", rest @ ..] => act_words("withdraw", rest).map_err(usage),
+        ["abandon", rest @ ..] => act_words("abandon", rest).map_err(usage),
+        ["override"] => Ok(Cmd::Ways),
+        ["override", rest @ ..] => way::parse(rest).map(Cmd::Override),
         ["github-proof", repo] if is_repo(repo) => Ok(Cmd::GithubProof((*repo).to_owned())),
         ["github-proof", ..] => Err(usage("github-proof needs a scratch repository".into())),
         [] => Err(usage("release needs a command".into())),
@@ -82,11 +111,7 @@ fn words<'a>(words: &[&'a str], wait: Duration) -> Result<(Vec<&'a str>, Duratio
     let mut words = words.iter();
     while let Some(word) = words.next() {
         if *word == "--wait" {
-            let given = words.next().and_then(|w| parse_duration(w));
-            wait = given
-                .and_then(|d| Duration::from_std(d).ok())
-                .filter(|d| (Duration::seconds(1)..=Duration::days(1)).contains(d))
-                .ok_or("--wait needs a duration from 1s to 1d")?;
+            wait = duration(words.next().copied().unwrap_or_default())?;
         } else if word.starts_with('-') {
             return Err("unknown option".into());
         } else {
@@ -94,6 +119,43 @@ fn words<'a>(words: &[&'a str], wait: Duration) -> Result<(Vec<&'a str>, Duratio
         }
     }
     Ok((names, wait))
+}
+
+/// What `--wait` takes.
+pub(crate) fn duration(word: &str) -> Result<Duration, String> {
+    parse_duration(word)
+        .and_then(|d| Duration::from_std(d).ok())
+        .filter(|d| (Duration::seconds(1)..=Duration::days(1)).contains(d))
+        .ok_or_else(|| "--wait needs a duration from 1s to 1d".into())
+}
+
+fn act_words(action: &'static str, rest: &[&str]) -> Result<Cmd, String> {
+    let (mut rest, mut reason) = (rest.to_vec(), None);
+    if let Some(at) = rest.iter().position(|word| *word == "--reason") {
+        if action == "again" {
+            return Err("again takes no --reason".into());
+        }
+        let given = rest.get(at + 1).filter(|r| !r.trim().is_empty());
+        reason = Some((*given.ok_or("--reason needs a text")?).to_owned());
+        rest.drain(at..at + 2);
+    }
+    let (names, wait) = words(&rest, Duration::minutes(15))?;
+    let (repo, version) = match (action, &names[..]) {
+        ("abandon", [repo, version]) => (*repo, Some((*version).to_owned())),
+        ("abandon", _) => return Err("abandon needs a repository and its version".into()),
+        (_, [repo]) => (*repo, None),
+        _ => return Err(format!("{action} needs one repository")),
+    };
+    if !is_repo(repo) {
+        return Err("REPO is not a repository name".into());
+    }
+    Ok(Cmd::Act(Act {
+        action,
+        repo: repo.to_owned(),
+        version,
+        reason,
+        wait,
+    }))
 }
 
 fn prepare_words(rest: &[&str]) -> Result<Cmd, String> {
@@ -132,6 +194,31 @@ pub async fn prepare(
 pub async fn sync(hub: &dyn Hub, repo: &str, wait: Duration) -> Result<Done> {
     let body = json!({ "action": "sync", "repo": repo });
     ask(hub, body, wait, "the sync has started").await
+}
+
+/// Ask the service to take the open run past its stop, or to end it. It names the run that is
+/// there now and its version, so that a request which comes late acts on no other.
+pub async fn act(hub: &dyn Hub, act: &Act) -> Result<Done> {
+    let repo = &act.repo;
+    let Some(doc) = run::of(hub, repo).await? else {
+        bail!("{repo} has no run");
+    };
+    let own = run::version_of(&doc.value);
+    let mut body = json!({ "action": act.action, "repo": repo, "run": run::handle(&doc) });
+    for (key, word) in [
+        ("version", act.version.as_deref().or(own)),
+        ("reason", act.reason.as_deref()),
+    ] {
+        if let Some(word) = word {
+            body[key] = json!(word);
+        }
+    }
+    let means = match &act.version {
+        Some(version) => format!("the run is over, and {version} is never used again"),
+        None if act.action == "again" => "the run goes on".into(),
+        None => "the run is withdrawn".into(),
+    };
+    ask(hub, body, act.wait, &means).await
 }
 
 /// One `req.release.run`, with what its `accepted` means.
