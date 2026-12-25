@@ -349,8 +349,17 @@ A later debugger or test-writer ask reserves its current binding by ask ID.
 Opening the ask transfers the slot to the task row in one pool revision.
 Completion or cancellation releases only the matching ask. The task row
 keeps ended IDs per helper until closure so replay cannot take the slot
-again. Tests exercise the reservation methods directly until ask routing
-is wired.
+again. If the mix has no row with an account for the helper's role, or none for
+the task's class, the reservation fails with `NotInMix` before any limit is looked at
+(#4333), since no wait ends with that ask served. Tests exercise the
+reservation methods directly until ask routing is wired.
+
+The coordinator reads each `evt.roles.asked`. If the mix lacks the role in that
+sense, it publishes one decision, rule `helper-not-in-mix`, and sends the asker
+one `note.report.v3` with the reason. That ends the wait and starts the asker's
+turn, with no time limit. An ask that the mix can serve is not routed yet: the
+bridge ends its wait after `helper_report_s`. An ask in a repository that is only
+followed is left alone.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory with kit seat parts for worker messages. The integration tier runs
