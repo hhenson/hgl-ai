@@ -1581,11 +1581,11 @@ mod tests {
     }
 
     /// cmd.cap.run.v2: 125 with an error is cap's own, with a result the command's.
-    #[test]
-    fn a_cap_that_was_not_admitted_did_not_launch_the_step() {
+    #[tokio::test(start_paused = true)]
+    async fn a_cap_that_was_not_admitted_did_not_launch_the_step() {
         let reply = |bytes: &[u8]| {
             let mut run = StepRun {
-                launched: Some(Instant::now()),
+                launched: Some(tokio::time::Instant::now().into_std()),
                 ..StepRun::default()
             };
             let reply = cap_output(bytes, Box::new(io::sink())).unwrap();
