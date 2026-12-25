@@ -1342,9 +1342,12 @@ moment at most one can land, and mostly none.
 - **What v3's lander has stated** is read from the hub's events, in a step of its own that
   ends at three quarters of `step_wait`. The record keeps how far it came. On a hub with many events the first time
   takes more runs, as each says. A stream that was made again is read from its beginning.
-- **A person** who adds somebody to the two lists in the moment of a write is not held off, and
-  that name is gone. Nobody gets a right back that was just taken. Let nobody change the rule
-  while this runs.
+- **A person** must not change the protection while this runs. The forge takes the two lists
+  whole and with no condition, so who is added to them in the moment of a write is lost. Nobody
+  gets a right back that was just taken. The record has both lists as they were at the last read
+  before each write, and at the first read after it, for the last 50 writes. A name that was
+  added in between is in neither: whoever added it makes the edit again. This rest is accepted
+  (#2674, the operator's ruling on the two lists).
 - **`receiver.shared`** in the file of `install landing` has to name the repository. That
   command then never gives v3's lander the right to push there, and does all else. It does the
   same for a repository with a record of this command.

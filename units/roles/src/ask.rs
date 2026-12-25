@@ -57,8 +57,10 @@ pub async fn send_in_turn(
     Ok(Done::new(json!({"id":id}), text))
 }
 
-/// The flags that take no value.
+/// The flags of a reply that take no value.
 const SWITCHES: [&str; 4] = ["--outcome", "--unknown", "--asks-back", "--thread-only"];
+/// Those of `hgl-ai act` ([`crate::act`]).
+const ACT_SWITCHES: [&str; 2] = ["--off", "--remove"];
 
 /// The value of each flag, and the text of the one that may come from a file.
 pub struct Flags<'a, 'i> {
@@ -85,23 +87,30 @@ impl<'a, 'i> Flags<'a, 'i> {
                 many.contains(&name) || pairs.iter().all(|(n, _)| *n != name),
                 "{name} is given twice"
             );
-            let value = match (name, value) {
-                (switch, None) if SWITCHES.contains(&switch) => String::new(),
-                (switch, Some(_)) if SWITCHES.contains(&switch) => {
-                    bail!("{switch} takes no value")
-                }
+            let switch = SWITCHES.contains(&name) || ACT_SWITCHES.contains(&name);
+            let value = match (switch, value) {
+                (true, None) => String::new(),
+                (true, Some(_)) => bail!("{name} takes no value"),
                 (_, Some(value)) => value,
-                _ => it
-                    .next()
-                    .with_context(|| format!("{name} needs a value"))?
-                    .clone(),
+                _ => {
+                    let next = it.next();
+                    let next = next.with_context(|| format!("{name} needs a value"))?;
+                    // A forgotten value would take the flag after it for the text.
+                    let flag = next.split_once('=').map_or(next.as_str(), |(flag, _)| flag);
+                    ensure!(
+                        !known.contains(&flag),
+                        "{name} needs a value, and {flag} is the next flag. A text that begins \
+                         so is given as {name}=TEXT"
+                    );
+                    next.clone()
+                }
             };
             pairs.push((name, value));
         }
         Ok(Self { pairs, input })
     }
 
-    fn all(&self, name: &str) -> impl Iterator<Item = &str> {
+    pub fn all(&self, name: &str) -> impl Iterator<Item = &str> {
         self.pairs
             .iter()
             .filter(move |(n, _)| *n == name)
@@ -886,18 +895,26 @@ fn check_reply(body: &Value) -> Result<()> {
     check_bare_refs(&texts)
 }
 
-/// Every text of `body`, masked.
-fn masked(body: &mut Value) {
+/// Every text of `body`, masked, and every name in it.
+pub fn masked(body: &mut Value) {
     match body {
         Value::String(s) => *s = redact(s),
         Value::Array(a) => a.iter_mut().for_each(masked),
-        Value::Object(m) => m.values_mut().for_each(masked),
+        Value::Object(m) => {
+            let all = std::mem::take(m).into_iter();
+            *m = all
+                .map(|(name, mut value)| {
+                    masked(&mut value);
+                    (redact(&name), value)
+                })
+                .collect();
+        }
         _ => {}
     }
 }
 
 /// The bridge refuses an event that is over the limit with its envelope.
-fn check_size(message: &Value) -> Result<()> {
+pub fn check_size(message: &Value) -> Result<()> {
     const MOST: usize = MAX_REQUEST_BYTES - ENVELOPE;
     let bytes = message.to_string().len();
     ensure!(
@@ -1316,6 +1333,10 @@ mod tests {
             (&["--context-file", "-", "--example-file", "-"], "only one"),
             (&["--from", "seat-b"], "unexpected argument"),
             (&["--suggest"], "needs a value"),
+            (
+                &["--context", "--reason", "why"],
+                "--reason is the next flag",
+            ),
         ] {
             let e = asked(&[&two, more].concat()).unwrap_err().to_string();
             assert!(e.contains(why), "{more:?}: {e}");

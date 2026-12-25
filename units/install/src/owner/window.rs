@@ -567,14 +567,20 @@ impl Owner<'_> {
                     let unsent = first.strip_prefix("unsent: ");
                     // Nothing of it can come later if it had an answer or was never sent. Else
                     // the next run says when it can no longer be sent.
-                    if unsent.is_some() || first == "answered" {
+                    if unsent.is_some() {
+                        record.unsent();
+                    } else if first == "answered" {
                         record.late = None;
+                    }
+                    let written = said.and_then(seen);
+                    if let Ok(after) = &written {
+                        record.read_back(&after.rule);
                     }
                     self.note(&record_name(repo), &serde_json::to_string_pretty(&record)?)?;
                     if let Some(why) = unsent {
                         bail!("{why}. Run the same command again");
                     }
-                    let written = said.and_then(seen).with_context(|| {
+                    let written = written.with_context(|| {
                         format!(
                             "the change of the rule of main in {repo} did not end well. Both \
                              stacks are stopped there and have to stay so. Run the same command \
@@ -1496,6 +1502,19 @@ mod tests {
         let said = w.go(v2, Some(C1)).unwrap_err();
         assert!(said.contains("did not end well"), "{said}");
         assert_eq!(*w.writes.borrow(), [Vec::<String>::new()]);
+        // Nobody read the rule after that write, so the record has only what was before it.
+        let writes = || {
+            let path = w
+                .host
+                .file(&format!("base{STATE}/{}", record_name(&w.repo)));
+            let kept: Record = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            let push = |l: &crate::window::Lists| l.push.join(" ");
+            let all = kept.writes.iter();
+            all.map(|w| (push(&w.before), w.after.as_ref().map(push)))
+                .collect::<Vec<_>>()
+        };
+        let one = ("v3-lander".to_owned(), None);
+        assert_eq!(writes().last(), Some(&one));
         // The next run finds the first write done. It needs v2 to know this main.
         let said = w.go(v2, None).unwrap_err();
         assert!(said.contains("--reconciled c1c1"), "{said}");
@@ -1503,6 +1522,12 @@ mod tests {
         assert!(said.contains("v2 has the landing window"), "{said}");
         assert!(said.contains("v2 is still stopped there"), "{said}");
         assert_eq!(w.writes.take(), [vec![], vec!["v2-bot".to_owned()]]);
+        let all = writes();
+        let two = [
+            ("v3-lander".to_owned(), Some(String::new())),
+            (String::new(), Some("v2-bot".to_owned())),
+        ];
+        assert_eq!(all[all.len() - 2..], two);
         assert_eq!(w.seen.borrow().rule["required_approvals"], 1);
         // A second run, and a look, write nothing.
         w.go(v2, None).unwrap();

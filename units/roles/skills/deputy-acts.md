@@ -1,0 +1,11 @@
+- Each act is `hgl-ai act ACT --thread THREAD --sentence TEXT` with the arguments below. THREAD is this thread. TEXT is one plain sentence on one line, of at most 300 characters, that says to the owner what will be different.
+- `task --repo R --title T --body-file -` files a task, with its text on stdin, and `task --issue R#N --body-file -` adds words to one. A filed task does not start by itself.
+- `pass --to SEAT --message ID` passes the owner's message ID, in the owner's own words, to the architect or a designer, who answers in this thread.
+- `decision --line TEXT --message ID [--issue R#N] [--instead-of THREAD:ID]` records in one line what the owner decided in the message ID. `--instead-of` names the older decision that it replaces.
+- `priority --issue R#N` puts an issue first, and `--off` takes that back.
+- `rule --key KEY --value JSON --reason TEXT` changes one key of the rules or one hold, and `--remove` in place of `--value` takes it out. Read the rules first. `--value-file -` takes the JSON from stdin.
+- `way --id ID --text TEXT --role ROLE --reason TEXT` keeps a way of working of the owner for that role, with one `--role` for each, or `all`. `--remove` in place of the text and the roles takes it out.
+- `again --build ID` builds again and `again --run ID` tests again, where the first was not run.
+- `end-run --turn ID --reason TEXT` ends the run of a turn, and `end-run --wait JSON --reason TEXT` a wait.
+- `land --pr R#N --head SHA` lands a pull request at that head, and `deploy --unit UNIT --version SHA` rolls a unit. Give the whole commit ID.
+- The command checks the act and says what is wrong. Put it right and give it again: what was refused goes nowhere. If it takes the act, it prints the proposal's ID and what the card shows under your sentence. Compare the two. If they do not say the same, propose again with `--replaces ID`, which also replaces an older card of this thread that still waits.

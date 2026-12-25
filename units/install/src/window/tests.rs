@@ -1095,3 +1095,41 @@ async fn the_read_ends_with_time_left_for_the_way_back() {
         assert!(left.unwrap() >= Duration::from_millis(within_ms / 5));
     }
 }
+
+#[test]
+fn the_record_has_both_lists_before_and_after_each_write() {
+    let lists = |push: &[&str], merge: &[&str]| Lists {
+        push: push.iter().map(|n| n.to_string()).collect(),
+        merge: merge.iter().map(|n| n.to_string()).collect(),
+    };
+    let mut w = World::stopped();
+    assert_eq!(w.judge(V2).next, Next::Write(Holder::None));
+    let first = lists(&["owner", "v3-lander"], &["owner"]);
+    let mut wrote = Written {
+        at: 7,
+        to: Holder::None,
+        before: first,
+        after: None,
+    };
+    // It is there before the write, for a run that ends in it.
+    assert_eq!(w.record.writes, [wrote.clone()]);
+    // One that was never sent is none.
+    let mut unsent = w.record.clone();
+    unsent.unsent();
+    assert!(unsent.writes.is_empty() && unsent.late.is_none());
+    w.store(Holder::None);
+    // Somebody adds a name right after the write. The next read is the one that counts.
+    w.seen.rule[PUSH] = json!(["owner"]);
+    assert_eq!(w.judge(V2).next, Next::Write(V2));
+    wrote.after = Some(lists(&["owner"], &[]));
+    assert_eq!(w.record.writes[0], wrote);
+    assert_eq!(w.record.writes[1].before, lists(&["owner"], &[]));
+    w.store(V2);
+    w.record.read_back(&w.seen.rule);
+    let after = lists(&["v2-bot"], &["v2-bot"]);
+    assert_eq!(w.record.writes[1].after, Some(after));
+    // What was read first stays, whatever the rule has later.
+    w.seen.rule[PUSH] = json!([]);
+    w.record.read_back(&w.seen.rule);
+    assert_ne!(w.record.writes[1].after, Some(lists(&[], &["v2-bot"])));
+}

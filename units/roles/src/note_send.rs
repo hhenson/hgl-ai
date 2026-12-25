@@ -303,6 +303,8 @@ pub struct Said {
 #[derive(Default)]
 pub struct Outbox {
     pub messages: Vec<Value>,
+    /// Each command of `hgl-ai act` that was taken.
+    pub acts: Vec<crate::act::Taken>,
     /// The build to ask for, and what the author says with it.
     pub ready: Option<(Choice, Said)>,
     /// How a test writer's turn ends.

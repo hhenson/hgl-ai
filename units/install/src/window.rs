@@ -230,6 +230,37 @@ pub struct Window {
     pub main: String,
 }
 
+/// Who may push and who may merge, as the rule of `main` has it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lists {
+    pub push: Vec<String>,
+    pub merge: Vec<String>,
+}
+
+impl Lists {
+    fn of(rule: &Value) -> Self {
+        Self {
+            push: listed(rule, PUSH),
+            merge: listed(rule, MERGE),
+        }
+    }
+}
+
+/// A write of the two lists. The forge takes no condition with it, so an edit that a person
+/// made in that moment is lost. By this it can be found and made again.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Written {
+    /// Seconds since 1970.
+    pub at: i64,
+    pub to: Holder,
+    /// At the last read before it.
+    pub before: Lists,
+    /// At the first read after it, which can be the next run's.
+    pub after: Option<Lists>,
+}
+
 /// What a later run needs. It has names and commits, and no credential.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +300,7 @@ pub struct Record {
     pub windows: Vec<Window>,
     /// Each time that the operator went on without a result of v3's lander.
     pub despite: Vec<Despite>,
+    pub writes: Vec<Written>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -448,6 +480,7 @@ impl Record {
             read: Checkpoint::default(),
             windows: Vec::new(),
             despite: Vec::new(),
+            writes: Vec::new(),
         }
     }
 
@@ -456,6 +489,19 @@ impl Record {
         if self.late.is_some() && self.fenced.is_none() {
             self.fenced = Some(now);
         }
+    }
+
+    /// The rule was read after the last write.
+    pub fn read_back(&mut self, rule: &Value) {
+        if let Some(last) = self.writes.last_mut() {
+            last.after.get_or_insert_with(|| Lists::of(rule));
+        }
+    }
+
+    /// The write that was asked for last was never sent.
+    pub fn unsent(&mut self) {
+        self.late = None;
+        self.writes.pop();
     }
 
     /// From where on the statements of v3's lander are to be read, where they are needed.
@@ -574,6 +620,8 @@ impl Record {
         let seen = look.forge;
         let rule = &seen.rule;
         let mark = seen.mark.as_ref();
+        // Of a write whose run did not come to it.
+        self.read_back(rule);
         let has = [V2, V3].map(|stack| rules.may(stack, rule));
         let (bare, kept) = rules.bare(rule);
         let there = holds(&bare, &rules.fields(to));
@@ -827,6 +875,15 @@ impl Record {
                 kept.join(", ")
             ));
         }
+        // The write is refused if the rule is another one by then, so these are its lists.
+        self.writes.push(Written {
+            at: now,
+            to: write,
+            before: Lists::of(rule),
+            after: None,
+        });
+        let over = self.writes.len().saturating_sub(WINDOWS);
+        self.writes.drain(..over);
         (self.late, self.fenced) = (Some(look.sender.clone()), None);
         self.closed = Some(at);
         self.intent = Some(write);
