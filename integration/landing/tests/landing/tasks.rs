@@ -7,7 +7,8 @@ use crate::{
 };
 use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, State, hub::nats::NatsHub};
 use serde_json::{Value, json};
-use std::{process::Command, time::Duration};
+use std::time::Duration;
+use tokio::process::Command;
 
 pub const REPO: &str = "repos/owner/demo";
 /// How the adaptor's comment with a review's receipt begins.
@@ -63,17 +64,19 @@ impl Farm<'_> {
         };
         self.events.until("the adaptor has the issue", seen).await;
 
-        let main = forge_ref(self.forge, MAIN).unwrap();
-        self.forge.fetch("writer", MAIN);
+        let main = forge_ref(self.forge, MAIN).await.unwrap();
+        self.forge.fetch("writer", MAIN).await;
         let path = format!("units/{unit}/{file}");
         let head = self
             .forge
-            .commit("writer", Some(&main), &[(&path, "new\n")]);
-        let tree = self.forge.tree(&head);
+            .commit("writer", Some(&main), &[(&path, "new\n")])
+            .await;
+        let tree = self.forge.tree(&head).await;
         let branch = format!("tasks/demo-{number}");
         self.forge
-            .push("writer", &head, &format!("refs/heads/{branch}"));
-        self.forge.recorded();
+            .push("writer", &head, &format!("refs/heads/{branch}"))
+            .await;
+        self.forge.recorded().await;
 
         let mut about = About {
             repo: Some("demo".into()),
@@ -98,7 +101,8 @@ impl Farm<'_> {
         let pull = self.forge.api("owner", "GET", &pull, Value::Null).await;
         assert_eq!(pull["head"]["ref"], *branch);
 
-        // The tier, as the coordinator labels it. The webhook tells the adaptor.
+        // The tier. The adaptor sets it on the coordinator's decision (hgl-ai#3382); no
+        // coordinator runs here, so the test does. The webhook tells the adaptor.
         let tier = json!({"labels": [label(self.forge, "tier-2").await]});
         let path = format!("{REPO}/issues/{pr}/labels");
         self.forge.api("owner", "POST", &path, tier).await;
@@ -164,15 +168,15 @@ impl Farm<'_> {
 
         let merge = landed.body["merge"]["merge_commit"].as_str().unwrap();
         assert_eq!(landed.body["merge"]["previous_main"], *task.main);
-        assert_eq!(forge_ref(self.forge, MAIN).as_deref(), Some(merge));
-        let git = |bare, args: &[&str]| {
+        assert_eq!(forge_ref(self.forge, MAIN).await.as_deref(), Some(merge));
+        let git = async |bare, args: &[&str]| {
             let mut git = Command::new("git");
-            ok(git.arg("--git-dir").arg(bare).args(args))
+            ok(git.arg("--git-dir").arg(bare).args(args)).await
         };
         let show = ["show", "--no-patch", "--format=%P %T", merge];
         let judged = format!("{} {} {}", task.main, task.head, task.tree);
-        assert_eq!(git(self.forge.bare(), &show), judged);
-        assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]), merge);
+        assert_eq!(git(self.forge.bare(), &show).await, judged);
+        assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]).await, merge);
         merge.to_owned()
     }
 

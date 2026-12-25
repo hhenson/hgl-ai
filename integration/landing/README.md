@@ -18,7 +18,8 @@ launcher starts it (hgl-ai#3591). The hub's side of the tester and the confineme
 Forgejo's repository, installed as `units/forge/README.md` says, Forgejo with
 its webhook and a protected `main`, the hub with the rights of `contracts/`.
 
-**Played:** the coordinator's tier label and ask, the bridge's record of each worker
+**Played:** the coordinator's ask, the pull request's tier label (`tier-2`, which the
+adaptor sets on the coordinator's decision, hgl-ai#3382), the bridge's record of each worker
 (`doc.bridge.seat`, which a bind by the coordinator causes), its Ready, turn and
 review, the builder, the tester and the rules. The second host is a bare repository.
 Nothing between the lander and the receiver is played.
@@ -41,6 +42,7 @@ The settings have one `[[forge.ready]]` row for the repository and a gate row fo
 unit. They are written before the programs start. No other program starts again. One
 that ends fails the test; the adaptor's end is seen as a hang.
 
-It waits on events. `LANDING_GUARD` (default 600) is the number of seconds
-after which a hung run is stopped. A failed run prints the programs' logs, and a
-hung one their health and the mark.
+It waits on events. `LANDING_GUARD` (default 600) is the number of seconds, from
+before the servers start, after which a hung run is stopped. A failed run prints the
+programs' logs. A hung one prints also their health and the mark, or which server is
+not up yet.
