@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedMutexGuard;
 use url::Url;
 
 mod text;
@@ -291,10 +292,6 @@ struct Open {
     to: BTreeSet<Issue>,
     /// Those that have it.
     has: BTreeSet<Issue>,
-    /// Those that an earlier one of its decision was about to be written on. It can go there
-    /// too until its own issues are fixed. Apart from `to`, which a try can set from an old
-    /// read of the place.
-    reserved: BTreeSet<Issue>,
     /// It states no issue, and the rules' one is not fixed yet.
     unstated: bool,
     /// Where its decision has its last comment is not read yet: that issue gets one too.
@@ -311,6 +308,9 @@ struct Open {
 pub(super) struct Decisions {
     figures: Source<Figures>,
     due: Due,
+    /// A try and an unskip of one decision take turns, by its key, so that neither goes by a
+    /// place that the other is about to change.
+    turns: ready::Turns,
     open: Mutex<BTreeMap<String, Open>>,
     /// The documents that the start could not read.
     unread: Mutex<Vec<String>>,
@@ -324,6 +324,7 @@ impl Decisions {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.decided.clone().valid()),
             due: Due::new("the owner's word is not on its issue"),
+            turns: ready::Turns::default(),
             open: Mutex::default(),
             unread: Mutex::default(),
             decisions: Missed::new(DECIDED, DECISIONS, RISK),
@@ -349,7 +350,6 @@ impl Decisions {
             doc: doc_name(&entry.id),
             to,
             has: BTreeSet::new(),
-            reserved: BTreeSet::new(),
             unstated: entry.stated.is_none() && item.to.is_empty(),
             unplaced: entry.decision.is_some() && item.to.is_empty(),
             decision: entry.decision.clone(),
@@ -358,6 +358,14 @@ impl Decisions {
         });
         drop(open);
         self.due.add(key, now);
+    }
+
+    /// None: no other event is of the same decision.
+    async fn turn(&self, decision: Option<&str>) -> Option<OwnedMutexGuard<()>> {
+        match decision {
+            Some(decision) => Some(self.turns.of(decision).await),
+            None => None,
+        }
     }
 
     fn change(&self, key: &str, change: impl FnOnce(&mut Open)) {
@@ -377,10 +385,7 @@ impl Decisions {
     /// no issue. One that is not known to go elsewhere only can go to any.
     fn behind(&self, key: &str, issue: &Issue, rule: Option<&Issue>) -> bool {
         self.after(key, |open| {
-            open.unplaced
-                || open.to.contains(issue)
-                || open.reserved.contains(issue)
-                || open.unstated && rule == Some(issue)
+            open.unplaced || open.to.contains(issue) || open.unstated && rule == Some(issue)
         })
     }
 
@@ -394,13 +399,14 @@ impl Decisions {
     }
 
     /// The last comment of this decision may be on this issue from now on. Its events after
-    /// `key` can go there too, and no other may pass them there before their issues are fixed.
+    /// `key` can go there too, and no other may pass them there before their next try, which
+    /// reads the place anew.
     fn moved(&self, key: &str, decision: &str, on: &Issue) {
         let mut open = self.open.lock().unwrap();
         let later = open.iter_mut().filter(|(other, _)| other.as_str() > key);
         for (_, open) in later.filter(|(_, open)| open.decision.as_deref() == Some(decision)) {
             if !open.has.contains(on) {
-                open.reserved.insert(on.clone());
+                open.to.insert(on.clone());
             }
         }
     }
@@ -581,18 +587,19 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let known = {
         let open = decisions.open.lock().unwrap();
         open.get(key).map(|open| {
-            let unplaced = open.decision.clone().filter(|_| open.unplaced);
-            (open.doc.clone(), open.failed, unplaced)
+            let decision = open.decision.clone();
+            (open.doc.clone(), open.failed, decision, open.unplaced)
         })
     };
-    let Some((name, failed, unplaced)) = known else {
+    let Some((name, failed, decision, unplaced)) = known else {
         return Ok(());
     };
+    let _turn = decisions.turn(decision.as_deref()).await;
     let away = |_| (name.clone(), HUB.to_owned());
     // First, as until this is known it holds back every later one. Where it cannot be read
     // the try fails below, so that a skip can end it.
     let mut unread = false;
-    if let Some(decision) = unplaced {
+    if let Some(decision) = decision.filter(|_| unplaced) {
         match last(hub, &decision).await {
             Ok(last) => {
                 let on = last.and_then(|(_, placed)| Some(placed?.on));
@@ -694,15 +701,24 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
         }
         Err(_) => return away(),
     };
+    let unreadable = || Handled::Stuck("its document is not readable".into());
+    let Ok(item) = serde_json::from_value::<Item>(doc.value) else {
+        return unreadable();
+    };
+    let Some(entry) = Entry::read(&msg.to_json(), item.made.as_deref()) else {
+        return Handled::Refused("invalid decision or answer of the owner".into());
+    };
+    let _turn = ingress.decisions.turn(entry.decision.as_deref()).await;
+    // The try that had the turn can have changed it.
+    let Ok(Some(doc)) = hub.doc_get(&name).await else {
+        return away();
+    };
     let Ok(mut item) = serde_json::from_value::<Item>(doc.value.clone()) else {
-        return Handled::Stuck("its document is not readable".into());
+        return unreadable();
     };
     if item.settled && !item.skipped {
         return Handled::Done;
     }
-    let Some(entry) = Entry::read(&msg.to_json(), item.made.as_deref()) else {
-        return Handled::Refused("invalid decision or answer of the owner".into());
-    };
     match record(ingress, hub, &mut item, &entry, None, None, doc).await {
         Ok(()) => Handled::Done,
         Err(why) => Handled::Stuck(why),
@@ -733,9 +749,12 @@ async fn record(
     // An unskip can write one after a later one of its decision.
     let later = placed.as_ref().filter(|p| p.at > item.at());
     let fixed = !item.to.is_empty();
+    let before = placed.as_ref().filter(|_| later.is_none()).map(|p| &p.on);
     if !fixed {
-        let before = placed.as_ref().filter(|_| later.is_none());
-        item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
+        item.to = targets(entry, rule.as_ref(), before)?;
+    } else if let Some(on) = before.filter(|on| !item.to.contains(*on)) {
+        // An unskip has written an earlier one there since.
+        item.to.push(on.clone());
     }
     // Where v3 only follows, nothing is written and nothing is owed.
     let followed = ingress.rows.followed();
@@ -746,9 +765,6 @@ async fn record(
         decisions.change(key, |open| {
             let left = to.iter().filter(|issue| !open.has.contains(*issue));
             open.to = left.cloned().collect();
-            if fixed {
-                open.reserved.clear();
-            }
         });
         let same = |open: &Open| open.decision.is_some() && open.decision == entry.decision;
         if decisions.after(key, same) {
@@ -785,11 +801,7 @@ async fn record(
         doc.value = value;
     }
     if let Some(key) = key {
-        // Its issues are fixed now, so it goes to no other.
-        decisions.change(key, |open| {
-            open.unstated = false;
-            open.reserved.clear();
-        });
+        decisions.change(key, |open| open.unstated = false);
     }
     let thread = if entry.is_decision() {
         &entry.body["thread"]
@@ -814,8 +826,7 @@ async fn record(
     let own = item.key(&entry.id);
     for (issue, lacks) in free {
         // Before the first write: a newer one must not pass while its answer is awaited, or
-        // after it is lost. No event is saved while an unskip runs, and one that is saved
-        // while the worker writes is not tried before the worker is done.
+        // after it is lost. No later one of the decision is tried meanwhile: see `turns`.
         if !noted && let Some(decision) = &entry.decision {
             decisions.moved(&own, decision, issue);
         }

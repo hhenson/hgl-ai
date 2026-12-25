@@ -540,6 +540,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   of those issues and of its decision. So the correction of a decision whose own issue can
   never be written waits until that decision is skipped. While the hub does not say where
   the last comment of its decision is, an event holds every later one, until it is skipped.
+  An `unskip` and a try of the same decision wait for each other.
 - At the start it reads the events that EVT got since the last one that it saved or the
   last start (`doc.forge.decisions`, `doc.forge.answers`), as for a landing. The first
   start reads all of EVT, so it also writes the answers of the last days that a seat has

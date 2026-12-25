@@ -27,8 +27,8 @@ pub(in super::super::super) struct FailReads {
     pub answers: Mutex<VecDeque<(String, bool)>>,
     /// The documents whose next creation is done, and its answer lost.
     pub creations: Mutex<VecDeque<String>>,
-    /// The document whose next read is late.
-    pub late: Mutex<Option<(String, Arc<Late>)>>,
+    /// The documents whose next read is late.
+    pub late: Mutex<Vec<(String, Arc<Late>)>>,
     pub failed: Notify,
 }
 
@@ -135,7 +135,8 @@ impl Hub for FailReads {
         let doc = self.hub.doc_get(name).await;
         let late = {
             let mut late = self.late.lock().unwrap();
-            late.take_if(|(next, _)| next.as_str() == name)
+            let at = late.iter().position(|(next, _)| next == name);
+            at.map(|at| late.remove(at))
         };
         if let Some((_, late)) = late {
             late.read.notify_one();
