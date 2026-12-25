@@ -462,7 +462,14 @@ fn render_scratch_disk(path: &str, name: &str, sectors: u64, bytes: u64) -> Stri
             exit 0
         fi
     fi
-    before_disks=$(diskutil list 2>/dev/null | awk '/^\/dev\/disk[0-9]+[[:space:]]/ {{ printf " %s", $1 }}') || before_disks=
+    before_ok=0
+    before_disks=
+    if before_raw=$(diskutil list 2>/dev/null); then
+        before_disks=$(printf '%s\n' "$before_raw" | awk '/^\/dev\/disk[0-9]+[[:space:]]/ {{ printf " %s", $1 }}')
+        if [ -n "$before_disks" ]; then
+            before_ok=1
+        fi
+    fi
     if ! raw=$(hdiutil attach -nomount ram://{sectors}); then
         warn 'hdiutil attach failed'
         exit 0
@@ -480,38 +487,36 @@ fn render_scratch_disk(path: &str, name: &str, sectors: u64, bytes: u64) -> Stri
         END {{ if (lines == 1 && !bad) print ok }}
     ')
     if [ -z "$dev" ]; then
-        found_any=0
-        for cand in $(printf '%s\n' "$raw" | awk '
+        cand=$(printf '%s\n' "$raw" | awk '
             {{
                 for (i = 1; i <= NF; i++) {{
                     if ($i ~ /^\/dev\/r?disk[0-9]+(s[0-9]+)?$/) {{
                         d = $i
                         sub(/^\/dev\/r?disk/, "/dev/disk", d)
                         sub(/s[0-9]+$/, "", d)
-                        if (!seen[d]++) print d
+                        if (!seen[d]++) {{
+                            count++
+                            only = d
+                        }}
                     }}
                 }}
             }}
-        '); do
-            found_any=1
-            detach "$cand"
-        done
-        if [ "$found_any" = 0 ]; then
-            after_disks=$(diskutil list 2>/dev/null | awk '/^\/dev\/disk[0-9]+[[:space:]]/ {{ printf " %s", $1 }}') || after_disks=
-            for cand in $after_disks; do
-                case "$before_disks " in
-                    *" $cand "*) continue ;;
-                esac
-                cinfo=$(diskutil info "$cand" 2>/dev/null) || continue
-                if printf '%s\n' "$cinfo" | awk -v bytes={bytes} '
-                    /^[[:space:]]*Protocol:[[:space:]]*Disk Image[[:space:]]*$/ {{ proto = 1 }}
-                    /^[[:space:]]*Disk Size:/ && index($0, "(" bytes " Bytes)") > 0 {{ size = 1 }}
-                    /^[[:space:]]*Mounted:[[:space:]]*Yes[[:space:]]*$/ {{ mounted = 1 }}
-                    END {{ exit !(proto && size && !mounted) }}
-                '; then
-                    detach "$cand"
-                fi
-            done
+            END {{ if (count == 1) print only }}
+        ')
+        if [ -n "$cand" ] && [ "$before_ok" = 1 ]; then
+            case "$before_disks " in
+                *" $cand "*) ;;
+                *)
+                    if cinfo=$(diskutil info "$cand" 2>/dev/null) && printf '%s\n' "$cinfo" | awk -v bytes={bytes} '
+                        /^[[:space:]]*Whole:[[:space:]]*Yes[[:space:]]*$/ {{ whole = 1 }}
+                        /^[[:space:]]*Protocol:[[:space:]]*Disk Image[[:space:]]*$/ {{ proto = 1 }}
+                        /^[[:space:]]*Disk Size:/ && index($0, "(" bytes " Bytes)") > 0 {{ size = 1 }}
+                        /^[[:space:]]*Mounted:[[:space:]]*(No|Not applicable( \([^)]*\))?)[[:space:]]*$/ {{ unmounted = 1 }}
+                        END {{ exit !(whole && proto && size && unmounted) }}
+                    '; then
+                        hdiutil detach "$cand" >/dev/null 2>&1 || :
+                    fi ;;
+            esac
         fi
         warn 'unexpected hdiutil output'
         exit 0
@@ -2058,7 +2063,6 @@ attach)
     if [ -e "$state/hdiutil_fail" ]; then exit 1; fi
     if [ -e "$state/attach_orphan" ]; then
         printf '/dev/disk9 (disk image)\n' > "$state/extra_disk"
-        printf '/dev/disk8 (external)\n' > "$state/unrelated_disk"
     fi
     if [ -f "$state/hdiutil_out" ]; then
         cat "$state/hdiutil_out"
@@ -2080,12 +2084,13 @@ state=${0%/bin/*}/state
 vols=${0%/bin/*}/Volumes
 case "$1" in
 list)
+    if [ -e "$state/diskutil_list_fail" ]; then exit 1; fi
     printf '/dev/disk0 (internal, physical):\n'
+    if [ -f "$state/preexisting_disk" ]; then
+        cat "$state/preexisting_disk"
+    fi
     if [ -f "$state/extra_disk" ]; then
         cat "$state/extra_disk"
-    fi
-    if [ -f "$state/unrelated_disk" ]; then
-        cat "$state/unrelated_disk"
     fi ;;
 info)
     case "$2" in
@@ -2104,12 +2109,16 @@ info)
         printf '   APFS Physical Store:       disk0s2\n' ;;
     /dev/disk9)
         printf '   Device Identifier:         disk9\n'
+        printf '   Whole:                     Yes\n'
         printf '   Protocol:                  Disk Image\n'
         printf '   Disk Size:                 34.4 GB (34359738368 Bytes)\n'
-        printf '   Mounted:                   No\n' ;;
-    /dev/disk8)
-        printf '   Device Identifier:         disk8\n'
-        printf '   Protocol:                  USB\n'
+        if [ ! -e "$state/omit_mounted" ]; then
+            printf '   Mounted:                   Not applicable (no file system)\n'
+        fi ;;
+    /dev/disk7|/dev/disk8)
+        printf '   Device Identifier:         %s\n' "${2#/dev/}"
+        printf '   Whole:                     Yes\n'
+        printf '   Protocol:                  Disk Image\n'
         printf '   Disk Size:                 34.4 GB (34359738368 Bytes)\n'
         printf '   Mounted:                   No\n' ;;
     *) exit 1 ;;
@@ -2321,8 +2330,9 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
         assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
         fs::remove_file(state.join("hdiutil_fail"))?;
 
-        // 9. Unexpected hdiutil output naming a partition: detaches its whole disk, warns.
+        // 9. Unexpected hdiutil output naming one newly attached disk: non-forced detach only.
         fs::write(state.join("hdiutil_out"), "notice\n/dev/disk9s1\n")?;
+        fs::write(state.join("detach_first_fail"), "")?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
         assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
@@ -2333,27 +2343,55 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
                 "hdiutil detach /dev/disk9",
             ]
         );
-        fs::remove_file(state.join("hdiutil_out"))?;
+        fs::remove_file(state.join("detach_first_fail"))?;
 
-        // 10. Unexpected hdiutil output with no device path: detaches newly attached RAM disk
-        //     and leaves an unrelated new USB disk alone.
+        // 10. Ambiguous output naming two disks: detaches neither.
+        let both = "notice /dev/disk8\n/dev/disk9s1\n";
+        fs::write(state.join("hdiutil_out"), both)?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+
+        // 11. Unexpected output naming a pre-existing same-size disk image: detaches nothing.
+        let old = "/dev/disk7 (disk image)\n";
+        fs::write(state.join("preexisting_disk"), old)?;
+        fs::write(state.join("hdiutil_out"), "notice /dev/disk7\n")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("preexisting_disk"))?;
+
+        // 12. Failed baseline diskutil list: refuses to guess or detach on unexpected output.
+        fs::write(state.join("diskutil_list_fail"), "")?;
+        fs::write(state.join("hdiutil_out"), "notice\n/dev/disk9s1\n")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("diskutil_list_fail"))?;
+
+        // 13. Missing Mounted field in diskutil info: refuses to detach on unexpected output.
+        fs::write(state.join("omit_mounted"), "")?;
+        let (stdout, stderr, calls) = run()?;
+        assert_eq!(stdout, "started\n");
+        assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
+        fs::remove_file(state.join("omit_mounted"))?;
+
+        // 14. Unrecognized stdout with no device token: never detaches concurrent disk images.
         fs::write(state.join("hdiutil_out"), "not-a-device\n")?;
         fs::write(state.join("attach_orphan"), "")?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
         assert!(stderr.contains("unexpected hdiutil output"), "{stderr}");
-        assert_eq!(
-            calls,
-            [
-                "hdiutil attach -nomount ram://67108864",
-                "hdiutil detach /dev/disk9",
-            ]
-        );
+        assert_eq!(calls, ["hdiutil attach -nomount ram://67108864"]);
         fs::remove_file(state.join("hdiutil_out"))?;
         fs::remove_file(state.join("attach_orphan"))?;
-        fs::remove_file(state.join("unrelated_disk"))?;
+        let _ = fs::remove_file(state.join("extra_disk"));
 
-        // 11. diskutil erasevolume fails: detaches (with -force fallback), warns, starts tester.
+        // 15. diskutil erasevolume fails: detaches (with -force fallback), warns, starts tester.
         fs::write(state.join("diskutil_fail"), "")?;
         fs::write(state.join("detach_first_fail"), "")?;
         let (stdout, stderr, calls) = run()?;
@@ -2371,7 +2409,7 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
         fs::remove_file(state.join("diskutil_fail"))?;
         fs::remove_file(state.join("detach_first_fail"))?;
 
-        // 12. Volume did not mount at scratch: detaches, warns, starts the tester.
+        // 16. Volume did not mount at scratch: detaches, warns, starts the tester.
         fs::write(state.join("diskutil_nomount"), "")?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
@@ -2386,7 +2424,7 @@ chmod 755 bin/df bin/hdiutil bin/diskutil bin/chmod bin/rmdir
         );
         fs::remove_file(state.join("diskutil_nomount"))?;
 
-        // 13. chmod 700 fails: detaches, warns, starts the tester.
+        // 17. chmod 700 fails: detaches, warns, starts the tester.
         fs::write(state.join("chmod_fail"), "")?;
         let (stdout, stderr, calls) = run()?;
         assert_eq!(stdout, "started\n");
