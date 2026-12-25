@@ -809,7 +809,8 @@ mod tests {
             ("gate", ListKind::Gate),
             ("main", ListKind::Main),
         ] {
-            let parsed = ListAsk::read(&[&format!("--kind={arg}")]).unwrap();
+            let flag = format!("--kind={arg}");
+            let parsed = ListAsk::read(&[flag.as_str()]).unwrap();
             assert_eq!(parsed.filter.kind, Some(kind), "{arg}");
         }
         for seat in [
