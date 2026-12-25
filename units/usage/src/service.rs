@@ -3,7 +3,8 @@
 //! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
 //! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]). Keeps
 //! `doc.usage.seat.control.<name>` from those runs and `evt.bridge.turn`, v2 and v3
-//! ([`crate::seat`]).
+//! ([`crate::seat`]). Folds `doc.usage.cost.<repo>.<pr>` per pull request from turns,
+//! runs, receipts, escaped defects, landings, and forge PR events ([`crate::cost`]).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::cost;
 use crate::fold::{
     AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
     parse_override_item,
@@ -75,7 +77,8 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
         task::count_history(hub.as_ref()).await?;
-        seat::count_history(hub.as_ref(), seat_days).await
+        seat::count_history(hub.as_ref(), seat_days).await?;
+        cost::count_history(hub.as_ref()).await
     };
     if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {
@@ -90,6 +93,10 @@ pub async fn start_with(hub: Arc<dyn Hub>, seat_days: NonZeroUsize) -> hub::Resu
             task::RUN,
             task::SEAT,
             seat::TURN,
+            cost::RECEIPT,
+            cost::ESCAPED,
+            cost::LANDED,
+            cost::PR,
         ])
         .ways(&[REWRITE_WAY])
         .start(svc)
@@ -259,6 +266,20 @@ impl UsageService {
             Ok(Ok(())) => Handled::Done,
             Ok(Err(why)) => Handled::Refused(why),
             Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+
+    async fn handle_cost(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let change = match cost::read(msg) {
+            Ok(Some(change)) => change,
+            Ok(None) => return Handled::Done,
+            Err(why) => return Handled::Refused(why),
+        };
+        let _guard = self.write_lock.lock().await;
+        match cost::count(hub, &change).await {
+            Ok(Ok(())) => Handled::Done,
+            Ok(Err(why)) => Handled::Refused(why),
+            Err(e) => Handled::Stuck(format!("{e:#}")),
         }
     }
 
@@ -676,10 +697,19 @@ impl Unit for UsageService {
             task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
             // A run is of a task or of a control seat, never of both.
             task::RUN => match self.handle_task(ctx.hub.as_ref(), msg).await {
-                Handled::Done => self.handle_seat(ctx.hub.as_ref(), msg).await,
+                Handled::Done => match self.handle_seat(ctx.hub.as_ref(), msg).await {
+                    Handled::Done => self.handle_cost(ctx.hub.as_ref(), msg).await,
+                    other => other,
+                },
                 other => other,
             },
-            seat::TURN => self.handle_seat(ctx.hub.as_ref(), msg).await,
+            seat::TURN => match self.handle_seat(ctx.hub.as_ref(), msg).await {
+                Handled::Done => self.handle_cost(ctx.hub.as_ref(), msg).await,
+                other => other,
+            },
+            cost::RECEIPT | cost::ESCAPED | cost::LANDED | cost::PR => {
+                self.handle_cost(ctx.hub.as_ref(), msg).await
+            }
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }

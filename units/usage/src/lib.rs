@@ -1,6 +1,8 @@
-//! The v3 usage unit (hgl-ai#2398): account availability (#2636) and what each task has
-//! cost so far (#2979), and the turns of each control seat by day (#3991).
+//! The v3 usage unit (hgl-ai#2398): account availability (#2636), what each task has
+//! cost so far (#2979), the turns of each control seat by day (#3991), and what each pull
+//! request cost (#2398, #2449).
 pub mod command;
+pub mod cost;
 pub mod display;
 pub mod fold;
 pub mod record;
