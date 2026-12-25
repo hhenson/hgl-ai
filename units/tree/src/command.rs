@@ -834,10 +834,8 @@ fn parse_turn_lock_companion(name: &str) -> Option<(String, bool)> {
     let lower = name.to_ascii_lowercase();
     let (rest, is_lock) = if let Some(rest) = lower.strip_suffix(".lock") {
         (rest, true)
-    } else if let Some(rest) = lower.strip_suffix(".owner") {
-        (rest, false)
     } else {
-        return None;
+        (lower.strip_suffix(".owner")?, false)
     };
     let hash = rest.strip_prefix("turn-")?;
     if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
