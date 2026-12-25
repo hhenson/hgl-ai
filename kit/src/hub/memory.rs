@@ -43,7 +43,6 @@ use crate::hub::{
     control_inbox_filters, covers, event_step, first_after, gap_before, is_host, is_token, matches,
     reply_kind, stream_and_subject, unit_of,
 };
-use crate::testing::layout::{StreamRow, Target};
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
@@ -478,6 +477,8 @@ impl MemoryHub {
     /// the operator's, each `request` row, and each `access` row that writes a subject or
     /// reads: a read is added to the unit's limit, where it has one ([`Self::reads`]).
     pub fn rights(&self, hub_toml: &Value) {
+        use crate::testing::layout::{StreamRow, Target};
+
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
             self.unit(unit, identity, hub_toml["per_host"] == true);
@@ -1736,66 +1737,6 @@ mod tests {
         hub_suite::run(&hub_suite::Memory::default()).await;
     }
 
-    /// The suite's units with a `unit.toml` each, as a layout with units holds them.
-    #[tokio::test]
-    async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
-        let (hub, _clock) = MemoryHub::scripted();
-        let (hub_tomls, unit_tomls) = hub_suite::units_that_fetch();
-        for (_, text) in &hub_tomls {
-            hub.rights(&toml::from_str(text).unwrap());
-        }
-        for (_, text) in &unit_tomls {
-            let unit: UnitToml = toml::from_str(text).unwrap();
-            hub.reads(&unit.name, &reads_of(&unit));
-        }
-        let connect = async |id: &str| {
-            let hub: Arc<dyn Hub> = Arc::new(hub.connect(id));
-            hub
-        };
-        hub_suite::fetches_by_the_reads_of_its_unit(connect).await;
-        // Each refusal is found by the player, that of an id with no message too.
-        let refused = |who: &str, what: &str| (who.to_owned(), what.to_owned());
-        assert_eq!(
-            hub.refused_reads(),
-            [
-                refused("sender", "note.>"),
-                refused("reader", "evt.teller.other")
-            ]
-        );
-    }
-
-    /// Each `access` row that reads is added to the unit's limit, as `Layout::reads_of` adds
-    /// it; it limits no unit that has no other limit, and one of a write adds no read.
-    #[tokio::test]
-    async fn a_row_adds_its_read_to_a_limit() {
-        let (hub, _clock) = MemoryHub::scripted();
-        hub.rights(&json!({ "unit": "keeper", "identity": "keeper" }));
-        let keeper = hub.connect("keeper");
-        for name in ["a.x", "b.x"] {
-            let name = format!("doc.keeper.{name}");
-            keeper.doc_create(&name, json!(1)).await.unwrap();
-        }
-        let event = Draft::new("evt.keeper.x", json!({})).id("x");
-        keeper.publish(event).await.unwrap();
-        let row = |target: Value, access: &str| json!({ "target": target, "access": access });
-        hub.rights(&json!({ "unit": "reader", "identity": "reader", "access": [
-            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "a.>" }), "r"),
-            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "b.>" }), "w"),
-            row(json!({ "kind": "by-sequence", "stream": "EVT" }), "r"),
-        ]}));
-        let reader = hub.connect("reader");
-        assert!(reader.doc_get("doc.keeper.b.x").await.is_ok());
-        hub.reads("reader", &[]);
-        assert!(reader.doc_get("doc.keeper.a.x").await.unwrap().is_some());
-        assert!(denied(&reader.doc_get("doc.keeper.b.x").await));
-        assert!(reader.fetch("x").await.unwrap().is_some());
-        // The rows are the unit's own.
-        hub.reads("other", &[]);
-        assert!(denied(
-            &hub.connect("other").doc_get("doc.keeper.a.x").await
-        ));
-    }
-
     /// Held back or cut off, a held set gives nothing old, and then all.
     #[tokio::test]
     async fn a_held_set_waits_or_fails_and_never_gives_what_it_had() {
@@ -2391,6 +2332,66 @@ mod tests {
                 "evt.keeper.y"
             ]
         );
+    }
+
+    /// The suite's units with a `unit.toml` each, as a layout with units holds them.
+    #[tokio::test]
+    async fn a_fetch_goes_by_the_reads_of_a_layout_with_units() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let (hub_tomls, unit_tomls) = hub_suite::units_that_fetch();
+        for (_, text) in &hub_tomls {
+            hub.rights(&toml::from_str(text).unwrap());
+        }
+        for (_, text) in &unit_tomls {
+            let unit: UnitToml = toml::from_str(text).unwrap();
+            hub.reads(&unit.name, &reads_of(&unit));
+        }
+        let connect = async |id: &str| {
+            let hub: Arc<dyn Hub> = Arc::new(hub.connect(id));
+            hub
+        };
+        hub_suite::fetches_by_the_reads_of_its_unit(connect).await;
+        // Each refusal is found by the player, that of an id with no message too.
+        let refused = |who: &str, what: &str| (who.to_owned(), what.to_owned());
+        assert_eq!(
+            hub.refused_reads(),
+            [
+                refused("sender", "note.>"),
+                refused("reader", "evt.teller.other")
+            ]
+        );
+    }
+
+    /// Each `access` row that reads is added to the unit's limit, as `Layout::reads_of` adds
+    /// it; it limits no unit that has no other limit, and one of a write adds no read.
+    #[tokio::test]
+    async fn a_row_adds_its_read_to_a_limit() {
+        let (hub, _clock) = MemoryHub::scripted();
+        hub.rights(&json!({ "unit": "keeper", "identity": "keeper" }));
+        let keeper = hub.connect("keeper");
+        for name in ["a.x", "b.x"] {
+            let name = format!("doc.keeper.{name}");
+            keeper.doc_create(&name, json!(1)).await.unwrap();
+        }
+        let event = Draft::new("evt.keeper.x", json!({})).id("x");
+        keeper.publish(event).await.unwrap();
+        let row = |target: Value, access: &str| json!({ "target": target, "access": access });
+        hub.rights(&json!({ "unit": "reader", "identity": "reader", "access": [
+            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "a.>" }), "r"),
+            row(json!({ "kind": "keys", "bucket": "doc_keeper", "keys": "b.>" }), "w"),
+            row(json!({ "kind": "by-sequence", "stream": "EVT" }), "r"),
+        ]}));
+        let reader = hub.connect("reader");
+        assert!(reader.doc_get("doc.keeper.b.x").await.is_ok());
+        hub.reads("reader", &[]);
+        assert!(reader.doc_get("doc.keeper.a.x").await.unwrap().is_some());
+        assert!(denied(&reader.doc_get("doc.keeper.b.x").await));
+        assert!(reader.fetch("x").await.unwrap().is_some());
+        // The rows are the unit's own.
+        hub.reads("other", &[]);
+        assert!(denied(
+            &hub.connect("other").doc_get("doc.keeper.a.x").await
+        ));
     }
 
     /// A prefix that ends inside a token reaches its siblings: an exact name read does not
