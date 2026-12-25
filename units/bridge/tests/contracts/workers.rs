@@ -5351,15 +5351,13 @@ async fn review_turns_stamp_admitted_about_pr_across_restart_for_shared_head_prs
     let hub = w.h.p.connect("coordinator");
     let review_note = |id: &str, pr: u64| {
         let body = json!({"text":format!("Review PR {pr}."),"review":{"round":1}});
-        Draft::new("note.review", body)
-            .id(id)
-            .about(kit::About {
-                repo: Some("demo".into()),
-                issue: Some(12),
-                pr: Some(pr),
-                head: Some(H1.into()),
-                ..Default::default()
-            })
+        Draft::new("note.review", body).id(id).about(kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(pr),
+            head: Some(H1.into()),
+            ..Default::default()
+        })
     };
     let first = hub
         .send_note_to(&worker("review"), review_note("look-40", 40))
