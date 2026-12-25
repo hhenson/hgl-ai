@@ -45,9 +45,11 @@ pub async fn run(
         tokio::time::sleep(auth.retry()).await;
         restored = restore(&auth, hub.as_ref()).await;
     };
+    let auth_write = auth.clone();
     let write = move |p| {
+        let auth = auth_write.clone();
         let hub = hub.clone();
-        async move { write(hub.as_ref(), p).await }
+        async move { write(auth.as_ref(), hub.as_ref(), p).await }
     };
     let retry = auth.clone();
     persist_loop(changes, key, write, move || retry.retry()).await;
@@ -59,15 +61,34 @@ fn key(p: &Persist) -> String {
     }
 }
 
-async fn write(hub: &dyn Hub, p: Persist) -> Result<(), HubError> {
+pub(super) async fn write(auth: &Auth, hub: &dyn Hub, p: Persist) -> Result<(), HubError> {
+    let p = match p {
+        Persist::Put(k, s) => match auth.holds(&k, &s) {
+            Ok(true) => Persist::Put(k, s),
+            Ok(false) => Persist::Del(k),
+            Err(e) => return Err(HubError::Invalid(e.to_string())),
+        },
+        Persist::Del(k) => Persist::Del(k),
+    };
     let now = hub.doc_get(&key(&p)).await?;
     match (p, now) {
         (Persist::Put(k, s), now) => {
             let value = serde_json::to_value(&s).map_err(|e| HubError::Invalid(e.to_string()))?;
-            match now {
-                Some(doc) if doc.value == value => {}
-                Some(doc) => drop(hub.doc_update(&k, value, doc.revision).await?),
-                None => drop(hub.doc_create(&k, value).await?),
+            let rev = match now {
+                Some(doc) if doc.value == value => doc.revision,
+                Some(doc) => hub.doc_update(&k, value, doc.revision).await?,
+                None => hub.doc_create(&k, value).await?,
+            };
+            // Re-check after writing: if a concurrent sign-out or bulk cutoff landed while the
+            // put was in flight, delete only the revision we wrote (a conflict means it was
+            // already deleted or replaced by a newer write).
+            match auth.holds(&k, &s) {
+                Ok(true) => {}
+                Ok(false) => match hub.doc_delete(&k, rev).await {
+                    Ok(()) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                },
+                Err(e) => return Err(HubError::Invalid(e.to_string())),
             }
         }
         (Persist::Del(k), Some(doc)) => hub.doc_delete(&k, doc.revision).await?,

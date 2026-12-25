@@ -10,12 +10,12 @@ hgl-ai rules show [ways|schedules|screen|mix|repos|limits|deputy|holds] [--revis
 hgl-ai rules diff FROM [TO]
 hgl-ai rules set KEY JSON --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules set --request FILE
-hgl-ai rules log [--limit N] [--key KEY] [--from REV] [--to REV]
+hgl-ai rules log [--limit N] [--key KEY] [--by ACTOR] [--from REV] [--to REV]
 hgl-ai rules revert N --reason TEXT [--by NAME] [--thread ID] [--if-revision N]
 hgl-ai rules health [--json]
 hgl-ai hold set (--host HOST | --seat SEAT ... | --all | --covers JSON) --reason TEXT [--by NAME] [--until STAMP]
 hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [--reason TEXT]
-hgl-ai hold list [--host HOST] [--seat SEAT] [--role ROLE] [--active]
+hgl-ai hold list [--host HOST] [--seat SEAT] [--role ROLE] [--active] [--count]
 ```
 
 `rules show` without a section prints the whole document at the live revision
@@ -35,11 +35,13 @@ under `--json`, and fails on unknown revision numbers.
 each: `rREV STAMP by NAME [KEYS]: REASON`, bounded and redacted, with at most
 eight keys named. `--key` keeps the changes of that key or of one below it:
 `ways` also matches `ways.short`, and `ways.short` does not match a change of
-the whole `ways`. `--from` and `--to` are inclusive revision bounds. `--limit`
-keeps the newest N of what the other flags leave. With no change left it prints
-`no rules changes` (`no matching rules changes` when filtered). `--json` gives
-the same selection as an array of the whole events, as they are stored. A
-limit of 0, or a `--from` after `--to`, is a usage error.
+the whole `ways`. `--by` keeps only changes whose `by` field matches that actor
+exactly (events without `by` do not match). `--from` and `--to` are inclusive
+revision bounds. `--limit` keeps the newest N of what the other flags leave.
+With no change left it prints `no rules changes` (`no matching rules changes`
+when filtered). `--json` gives the same selection as an array of the whole
+events, as they are stored. A limit of 0, an empty `--key` or `--by`, or a
+`--from` after `--to`, is a usage error.
 
 `rules health [--json]` (and bare `health [--json]`) runs offline without
 connecting to the hub and reports `health.v1` JSON under `--json` or concise
@@ -61,7 +63,8 @@ match. `--host` matches holds scoped to or covering that host (including
 host-unrestricted legacy holds and fleet-wide holds), `--seat` matches holds
 naming that control seat or written worker/topic seat name, `--role` matches
 holds whose `covers` scope targets that role, and `--active` excludes holds
-whose `until` timestamp is at or before the hub clock.
+whose `until` timestamp is at or before the hub clock. `--count` prints only
+the number of matching holds in plain text, or `{"count": N}` under `--json`.
 
 A hold with `covers` holds all that this scope names, the controller too. One
 without it goes by `host` and `seats`, and holds the controller only by name

@@ -492,7 +492,7 @@ in the thread is kept as a plain message. Only the seat that asked withdraws a q
 
 ```
 hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
-                   [--repo REPO] [--issue REPO#N] [--decided] [--limit N]
+                   [--repo REPO] [--issue REPO#N] [--seat SEAT] [--decided] [--limit N | --count]
 hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
 hgl-ai thread show ID [--tail N | --decisions-only]
 hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
@@ -521,9 +521,12 @@ ask again with the `--id` that the command prints.
 
 `list` gives the threads that match all of its flags, the most urgent first. `--repo` and `--issue`
 go by the issue that the thread is linked to, in upper or lower case; `find --project` also finds a
-repository that only a message or a change names. `--decided` keeps a thread whose record has a
-decision that is neither struck nor replaced. `--limit`, 1 or more, keeps the first N of what is
-left. `unreadable` names every record that cannot be read, whatever the flags.
+repository that only a message or a change names. `--seat` keeps threads whose asking or owning seat
+matches `SEAT` (a control seat name or a written worker or topic seat). `--decided` keeps a thread
+whose record has a decision that is neither struck nor replaced. `--limit`, 1 or more, keeps the
+first N of what is left. `--count` prints only how many match (with `--json`, `count` and
+`unreadable`) and does not go with `--limit`. `unreadable` names every record that cannot be read,
+whatever the flags.
 
 `show --tail N`, 1 or more, leaves out all messages but the newest N and says how many it left out;
 the rest of the thread stays. With `--json`, `older` counts them too, so `import` refuses such a

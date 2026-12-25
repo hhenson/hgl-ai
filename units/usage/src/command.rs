@@ -23,8 +23,9 @@ const SEAT_PREFIX: &str = "doc.usage.seat.";
 const SEAT_CONTROL_PREFIX: &str = "doc.usage.seat.control.";
 const COST_PREFIX: &str = "doc.usage.cost.";
 const USAGE_TEXT: &str = "usage: hgl-ai usage <serve|health [--json]|show [--all] \
-[--runtime RUNTIME] [--host HOST]|seats [SEAT]|task REPO#N|pr REPO#PR|\
-costs [--repo REPO] [--limit N]|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
+[--runtime RUNTIME] [--host HOST]|seats [SEAT|--runtime RUNTIME]|task REPO#N|pr REPO#PR|\
+costs [--repo REPO] [--limit N]|label ACCOUNT LABEL|forget ACCOUNT|override ...>
+  seats --runtime RUNTIME   match seats by the runtime of their last turn";
 
 fn usage_err(why: impl std::fmt::Display) -> anyhow::Error {
     Usage(format!("{why}\n{USAGE_TEXT}")).into()
@@ -60,7 +61,7 @@ pub struct Parsed(Action);
 #[derive(Debug)]
 enum Action {
     Show(ShowFilter),
-    Seats(Option<String>),
+    Seats(SeatsQuery),
     Task(Task),
     Pr(PrTarget),
     Costs(CostsFilter),
@@ -76,7 +77,7 @@ pub fn parse(args: &[String]) -> Result<Parsed> {
     let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
     let action = match args {
         ["show", rest @ ..] => Action::Show(parse_show_filter(rest)?),
-        ["seats", rest @ ..] => Action::Seats(parse_seat_arg(rest)?.map(str::to_owned)),
+        ["seats", rest @ ..] => Action::Seats(parse_seat_arg(rest)?),
         ["task", rest @ ..] => Action::Task(parse_task_arg(rest)?),
         ["pr", rest @ ..] => Action::Pr(parse_pr_arg(rest)?),
         ["costs", rest @ ..] => Action::Costs(parse_costs_filter(rest)?),
@@ -93,7 +94,7 @@ impl Parsed {
     pub async fn run(self, hub: &dyn Hub) -> Result<Done> {
         match self.0 {
             Action::Show(filter) => show(hub, filter).await,
-            Action::Seats(named) => seats(hub, named.as_deref()).await,
+            Action::Seats(query) => seats(hub, query).await,
             Action::Task(t) => task(hub, t).await,
             Action::Pr(target) => pr(hub, target).await,
             Action::Costs(filter) => costs(hub, filter).await,
@@ -171,12 +172,49 @@ fn parse_show_filter(args: &[&str]) -> Result<ShowFilter> {
     Ok(filter)
 }
 
-fn parse_seat_arg<'a>(args: &[&'a str]) -> Result<Option<&'a str>> {
-    match args {
-        [] => Ok(None),
-        [seat] if is_seat(seat) => Ok(Some(*seat)),
-        [seat] => Err(usage_err(format!("invalid seat {seat:?}"))),
-        _ => Err(usage_err("seats takes at most one SEAT")),
+#[derive(Debug, PartialEq, Eq)]
+enum SeatsQuery {
+    One(String),
+    List(Option<Runtime>),
+}
+
+fn parse_seat_arg(args: &[&str]) -> Result<SeatsQuery> {
+    let mut seat: Option<&str> = None;
+    let mut runtime: Option<Runtime> = None;
+    let mut rest = args;
+    while let [arg, tail @ ..] = rest {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (*arg, None),
+        };
+        match flag {
+            "--runtime" => {
+                let (value, next) = take_option_value(flag, inline, tail)?;
+                if runtime.is_some() {
+                    return Err(usage_err("--runtime is given twice"));
+                }
+                runtime = Some(value.parse::<Runtime>().map_err(usage_err)?);
+                rest = next;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(usage_err(format!("unexpected argument {arg:?}")));
+            }
+            _ => {
+                if seat.is_some() {
+                    return Err(usage_err("seats takes at most one SEAT"));
+                }
+                if !is_seat(arg) {
+                    return Err(usage_err(format!("invalid seat {arg:?}")));
+                }
+                seat = Some(*arg);
+                rest = tail;
+            }
+        }
+    }
+    match (seat, runtime) {
+        (Some(_), Some(_)) => Err(usage_err("SEAT cannot be combined with --runtime")),
+        (Some(seat), None) => Ok(SeatsQuery::One(seat.to_owned())),
+        (None, runtime) => Ok(SeatsQuery::List(runtime)),
     }
 }
 
@@ -356,38 +394,49 @@ fn parse_seat_doc(name: &str, value: Value) -> Result<(SeatSummary, Value)> {
     Ok((summary, value))
 }
 
-async fn seats(hub: &dyn Hub, named: Option<&str>) -> Result<Done> {
+fn seat_last_runtime(raw: &Value) -> Option<Runtime> {
+    let runtime = raw.get("last")?.get("runtime")?.as_str()?;
+    runtime.parse::<Runtime>().ok()
+}
+
+async fn seat_detail(hub: &dyn Hub, seat: &str) -> Result<Done> {
     let now = hub.clock().now();
-    if let Some(seat) = named {
-        let parts = Seat::Control {
-            name: seat.to_owned(),
-        };
-        let control_key = parts.key().map_err(|e| bad_seat(seat, e))?;
-        let primary = format!("{SEAT_PREFIX}{control_key}");
-        let doc = match hub.doc_get(&primary).await? {
-            Some(doc) => Some((primary, doc)),
-            None => {
-                let token = key_token(seat).map_err(|e| bad_seat(seat, e))?;
-                let fallback = format!("{SEAT_PREFIX}{token}");
-                hub.doc_get(&fallback).await?.map(|doc| (fallback, doc))
-            }
-        };
-        let Some((name, doc)) = doc else {
-            let why = format!("no seat usage record for {seat}");
-            let text = format!("{why}\n");
-            let value = json!({ "seat": seat });
-            return Err(fail_with(why, value, text));
-        };
-        let Ok((summary, raw)) = parse_seat_doc(&name, doc.value) else {
-            let key = name.strip_prefix(SEAT_PREFIX).unwrap_or(&name);
-            let why = format!("{name} cannot be read");
-            let text = format!("{key}: its record cannot be read\n");
-            let value = json!({ "seat": seat, "unreadable": [key] });
-            return Err(fail_with(why, value, text));
-        };
-        let text = display::seats_table(std::slice::from_ref(&summary), now, true);
-        return Ok(Done::new(json!({ "seats": [raw] }), text));
-    }
+    let parts = Seat::Control {
+        name: seat.to_owned(),
+    };
+    let control_key = parts.key().map_err(|e| bad_seat(seat, e))?;
+    let primary = format!("{SEAT_PREFIX}{control_key}");
+    let doc = match hub.doc_get(&primary).await? {
+        Some(doc) => Some((primary, doc)),
+        None => {
+            let token = key_token(seat).map_err(|e| bad_seat(seat, e))?;
+            let fallback = format!("{SEAT_PREFIX}{token}");
+            hub.doc_get(&fallback).await?.map(|doc| (fallback, doc))
+        }
+    };
+    let Some((name, doc)) = doc else {
+        let why = format!("no seat usage record for {seat}");
+        let text = format!("{why}\n");
+        let value = json!({ "seat": seat });
+        return Err(fail_with(why, value, text));
+    };
+    let Ok((summary, raw)) = parse_seat_doc(&name, doc.value) else {
+        let key = name.strip_prefix(SEAT_PREFIX).unwrap_or(&name);
+        let why = format!("{name} cannot be read");
+        let text = format!("{key}: its record cannot be read\n");
+        let value = json!({ "seat": seat, "unreadable": [key] });
+        return Err(fail_with(why, value, text));
+    };
+    let text = display::seats_table(std::slice::from_ref(&summary), now, true);
+    Ok(Done::new(json!({ "seats": [raw] }), text))
+}
+
+async fn seats(hub: &dyn Hub, query: SeatsQuery) -> Result<Done> {
+    let runtime = match query {
+        SeatsQuery::One(seat) => return seat_detail(hub, &seat).await,
+        SeatsQuery::List(runtime) => runtime,
+    };
+    let now = hub.clock().now();
 
     let mut by_seat: BTreeMap<String, (bool, SeatSummary, Value)> = BTreeMap::new();
     let mut broken_control: BTreeSet<String> = BTreeSet::new();
@@ -420,13 +469,36 @@ async fn seats(hub: &dyn Hub, named: Option<&str>) -> Result<Done> {
     }
     unreadable.sort();
 
+    let mut without_runtime = 0usize;
+    if let Some(want) = runtime {
+        by_seat.retain(|_, (_, _, raw)| match seat_last_runtime(raw) {
+            Some(rt) => rt == want,
+            None => {
+                without_runtime += 1;
+                false
+            }
+        });
+    }
+
     let summaries: Vec<SeatSummary> = by_seat.values().map(|(_, s, _)| s.clone()).collect();
     let items: Vec<Value> = by_seat.into_values().map(|(_, _, raw)| raw).collect();
     let mut text = if summaries.is_empty() {
-        "no seat usage records\n".to_owned()
+        if runtime.is_some() {
+            "no matching seat usage records\n".to_owned()
+        } else {
+            "no seat usage records\n".to_owned()
+        }
     } else {
         display::seats_table(&summaries, now, false)
     };
+    match without_runtime {
+        0 => {}
+        1 => text.push_str("1 seat summary had no last.runtime and was left out\n"),
+        n => {
+            let line = format!("{n} seat summaries had no last.runtime and were left out\n");
+            text.push_str(&line);
+        }
+    }
     for key in &unreadable {
         text.push_str(&format!("{key}: its record cannot be read\n"));
     }
@@ -682,4 +754,232 @@ async fn forget(hub: &dyn Hub, account: &str) -> Result<Done> {
         json!({ "account": account, "forgotten": gone }),
         text,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Arc;
+
+    use hgl_ai_kit::clock::parse_stamp;
+    use hgl_ai_kit::command::{self as kit_cmd, EXIT_USAGE, exit_code_for};
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::{Hub, ScriptedClock};
+    use serde_json::{Value, json};
+
+    use crate::Runtime;
+
+    use super::{SeatsQuery, USAGE_TEXT, parse_seat_arg, run, serves};
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn seat_doc(seat: &str, runtime: Option<&str>, with_last: bool, place: u64) -> Value {
+        let mut doc = json!({
+            "seat": seat,
+            "turns": 2,
+            "outcomes": { "clean": 2 },
+            "input_tokens": 1_000,
+            "output_tokens": 200,
+            "folded": { "place": place, "id": format!("evt-{seat}-{place}") }
+        });
+        if with_last {
+            let mut last = json!({
+                "id": format!("20261223T163000Z-host-a-{seat}-1-1"),
+                "seat": seat,
+                "outcome": "clean",
+                "ended_at": "20261223T164500Z"
+            });
+            if let Some(rt) = runtime {
+                last["runtime"] = json!(rt);
+            }
+            doc["last"] = last;
+        }
+        doc
+    }
+
+    struct TestCmd {
+        hub: Arc<dyn Hub>,
+    }
+
+    impl kit_cmd::Command for TestCmd {
+        fn unit(&self) -> &str {
+            "usage"
+        }
+
+        fn version(&self) -> &str {
+            "test"
+        }
+
+        fn run(&self, ctx: &kit_cmd::Ctx) -> anyhow::Result<kit_cmd::Done> {
+            let _ = serves(&ctx.args)?;
+            tokio::runtime::Builder::new_current_thread()
+                .build()?
+                .block_on(run(self.hub.as_ref(), &ctx.args))
+        }
+    }
+
+    async fn invoke_cli(hub: Arc<dyn Hub>, line: &str) -> (i32, String, String) {
+        let args = words(line);
+        tokio::task::spawn_blocking(move || {
+            let cmd = TestCmd { hub };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = kit_cmd::run(&cmd, &args, &mut io::empty(), &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn seats_parse_accepts_runtime_and_rejects_invalid_args() {
+        assert!(USAGE_TEXT.contains("seats [SEAT|--runtime RUNTIME]"));
+        assert!(USAGE_TEXT.contains("runtime of their last turn"));
+
+        assert_eq!(parse_seat_arg(&[]).unwrap(), SeatsQuery::List(None));
+        let one = parse_seat_arg(&["deputy"]).unwrap();
+        assert_eq!(one, SeatsQuery::One("deputy".into()));
+
+        let ok_cases: &[(&[&str], Runtime)] = &[
+            (&["--runtime", "claude"], Runtime::Claude),
+            (&["--runtime=codex"], Runtime::Codex),
+            (&["--runtime", "agy"], Runtime::Agy),
+            (&["--runtime=kimi"], Runtime::Kimi),
+        ];
+        for &(args, want) in ok_cases {
+            let got = parse_seat_arg(args).unwrap();
+            assert_eq!(got, SeatsQuery::List(Some(want)));
+        }
+
+        let bad_cases: &[&[&str]] = &[
+            &["--runtime"],
+            &["--runtime="],
+            &["--runtime", "bogus"],
+            &["--runtime", "claude", "--runtime", "codex"],
+            &["--runtime=claude", "--runtime=claude"],
+            &["deputy", "--runtime", "claude"],
+            &["--runtime", "claude", "deputy"],
+            &["--host", "host-1"],
+            &["--host=host-1"],
+            &["--unknown"],
+            &["deputy", "--unknown"],
+            &["deputy", "extra"],
+            &["BAD!"],
+        ];
+        for bad in bad_cases {
+            let err = parse_seat_arg(bad).unwrap_err();
+            assert_eq!(exit_code_for(&err), EXIT_USAGE, "{bad:?}: {err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seats_runtime_filter_and_omitted_count() {
+        let now = parse_stamp("20261223T170000Z").unwrap();
+        let bus = MemoryHub::new(Arc::new(ScriptedClock::new(now)));
+        let hub = bus.connect("usage");
+        let run_cmd = async |line: &str| run(&hub, &words(line)).await;
+
+        let deputy = seat_doc("deputy", Some("claude"), true, 10);
+        let deputy_fallback = seat_doc("deputy", None, false, 1);
+        let designer = seat_doc("designer", Some("codex"), true, 11);
+        let triage = seat_doc("triage", None, true, 12);
+        let sparse = seat_doc("sparse", None, false, 13);
+
+        for (key, doc) in [
+            ("doc.usage.seat.control.deputy", deputy.clone()),
+            // Shadowed fallback without last.runtime must not count as omitted.
+            ("doc.usage.seat.deputy", deputy_fallback),
+            ("doc.usage.seat.control.designer", designer.clone()),
+            ("doc.usage.seat.control.triage", triage),
+            ("doc.usage.seat.control.sparse", sparse),
+            ("doc.usage.seat.control.broken", json!("junk")),
+        ] {
+            hub.doc_create(key, doc).await.unwrap();
+        }
+
+        // Unfiltered output is unchanged and prints no omitted-runtime note.
+        let all = run_cmd("seats").await.unwrap();
+        assert_eq!(all.value["seats"].as_array().unwrap().len(), 4);
+        assert_eq!(all.value["unreadable"], json!(["control.broken"]));
+        assert!(!all.text.contains("left out"), "{}", all.text);
+
+        // Matching runtime returns only matching seats and counts summaries lacking last.runtime.
+        let claude = run_cmd("seats --runtime claude").await.unwrap();
+        assert_eq!(claude.value["seats"], json!([deputy]));
+        assert_eq!(claude.value["unreadable"], json!(["control.broken"]));
+        assert!(claude.text.contains("deputy"), "{}", claude.text);
+        assert!(!claude.text.contains("designer"), "{}", claude.text);
+        assert!(!claude.text.contains("triage"), "{}", claude.text);
+        assert!(!claude.text.contains("sparse"), "{}", claude.text);
+        let omitted = "2 seat summaries had no last.runtime and were left out\n";
+        assert!(claude.text.contains(omitted), "{}", claude.text);
+        let unreadable = "control.broken: its record cannot be read\n";
+        assert!(claude.text.contains(unreadable), "{}", claude.text);
+
+        // Inline --runtime=RUNTIME form matches codex.
+        let codex = run_cmd("usage seats --runtime=codex").await.unwrap();
+        assert_eq!(codex.value["seats"], json!([designer]));
+        assert!(codex.text.contains("designer"), "{}", codex.text);
+        assert!(codex.text.contains(omitted), "{}", codex.text);
+
+        // No match prints empty message plus omitted-runtime and unreadable notes.
+        let none = run_cmd("seats --runtime agy").await.unwrap();
+        assert_eq!(none.value["seats"], json!([]));
+        assert_eq!(none.value["unreadable"], json!(["control.broken"]));
+        let expected_empty = format!("no matching seat usage records\n{omitted}{unreadable}");
+        assert_eq!(none.text, expected_empty);
+    }
+
+    #[tokio::test]
+    async fn seats_runtime_filter_singular_zero_omitted_and_json() {
+        let now = parse_stamp("20261223T170000Z").unwrap();
+        let bus = MemoryHub::new(Arc::new(ScriptedClock::new(now)));
+        let hub: Arc<dyn Hub> = Arc::new(bus.connect("usage"));
+        let run_cmd = async |line: &str| run(hub.as_ref(), &words(line)).await;
+
+        let deputy = seat_doc("deputy", Some("claude"), true, 20);
+        hub.doc_create("doc.usage.seat.control.deputy", deputy.clone())
+            .await
+            .unwrap();
+
+        // Zero summaries without last.runtime: no omitted-runtime note.
+        let known = run_cmd("seats --runtime claude").await.unwrap();
+        assert_eq!(known.value, json!({ "seats": [deputy] }));
+        assert!(!known.text.contains("left out"), "{}", known.text);
+
+        let empty = run_cmd("seats --runtime kimi").await.unwrap();
+        assert_eq!(empty.value, json!({ "seats": [] }));
+        assert_eq!(empty.text, "no matching seat usage records\n");
+
+        // Exactly one summary without last.runtime uses singular phrasing.
+        let sparse = seat_doc("sparse", None, false, 21);
+        hub.doc_create("doc.usage.seat.control.sparse", sparse)
+            .await
+            .unwrap();
+        let one = run_cmd("seats --runtime claude").await.unwrap();
+        let singular = "1 seat summary had no last.runtime and was left out\n";
+        assert!(one.text.contains(singular), "{}", one.text);
+
+        // --json output through kit::command::run returns filtered JSON without text notes.
+        let cmd = "usage seats --runtime claude --json";
+        let (code, out, err) = invoke_cli(hub.clone(), cmd).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({ "seats": [deputy] }));
+
+        let cmd = "usage seats --runtime kimi --json";
+        let (code, out, err) = invoke_cli(hub.clone(), cmd).await;
+        assert_eq!((code, err.as_str()), (0, ""));
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed, json!({ "seats": [] }));
+
+        // Unsupported --host flag exits with EXIT_USAGE and prints updated usage text.
+        let cmd = "usage seats --host host-1 --json";
+        let (code, out, err) = invoke_cli(hub, cmd).await;
+        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+        assert!(err.starts_with("usage: "), "{err}");
+        assert!(err.contains("runtime of their last turn"), "{err}");
+    }
 }
