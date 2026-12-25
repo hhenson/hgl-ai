@@ -738,7 +738,9 @@ pub fn ending_at(login: BorrowedFd<'_>, uid: u32) -> io::Result<Ending> {
         Err(e) => return Err(e.into()),
     };
     if fstat(&sessions)?.st_uid != uid {
-        return Err(io::Error::other("sessions directory is not owned by this user"));
+        return Err(io::Error::other(
+            "sessions directory is not owned by this user",
+        ));
     }
     let ending = match open_dir(&sessions, ENDING) {
         Ok(fd) => fd,
@@ -746,7 +748,9 @@ pub fn ending_at(login: BorrowedFd<'_>, uid: u32) -> io::Result<Ending> {
         Err(e) => return Err(e.into()),
     };
     if fstat(&ending)?.st_uid != uid {
-        return Err(io::Error::other("sessions/.ending is not owned by this user"));
+        return Err(io::Error::other(
+            "sessions/.ending is not owned by this user",
+        ));
     }
     match retry_on_intr(|| flock(&ending, FlockOperation::NonBlockingLockShared)) {
         Ok(()) => {}
