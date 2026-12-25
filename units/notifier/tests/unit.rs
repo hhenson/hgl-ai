@@ -27,6 +27,8 @@ use inputs::CONTRACTS;
 
 #[path = "support/instead.rs"]
 mod instead;
+#[path = "support/reports.rs"]
+mod reports;
 #[path = "support/stalls.rs"]
 mod stalls;
 #[path = "support/wakes.rs"]

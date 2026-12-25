@@ -19,8 +19,9 @@ use hgl_ai_kit::{
 use serde_json::{Value, json, to_value};
 
 use crate::{
+    gate_speed::{self, Speed},
     item::{Asked, Item, ItemState, PREFIX, QUESTION, Row, Said, Source, rows},
-    release, schema,
+    release, report, schema,
     sender::{Channels, Queue, Sender},
     settings::{Live, Tuning},
     stall,
@@ -34,9 +35,10 @@ const FAULT: &str = "evt.builder.fault";
 const RELEASE: &str = release::KIND;
 const STOPPED: &str = "evt.release.stopped";
 const STALL: &str = stall::KIND;
+pub(crate) const OVERRIDES: &str = "evt.*.override";
 const TICK: &str = stall::TICK;
-const OVERRIDES: &str = "evt.*.override";
-const READ: [&str; 10] = [
+pub(crate) const ANSWER: &str = "evt.owner.answer";
+const READ: [&str; 9] = [
     DECISION,
     QUESTION,
     ROLLED_BACK,
@@ -45,9 +47,11 @@ const READ: [&str; 10] = [
     RELEASE,
     STOPPED,
     STALL,
-    TICK,
     OVERRIDES,
 ];
+/// What the unit takes beside those: no row can make one urgent or a wake. An answer is
+/// read by its place, when a report is made (`report.rs`).
+const BESIDE: [&str; 2] = [TICK, ANSWER];
 
 const RULES: &str = "doc.rules.rules";
 /// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
@@ -57,15 +61,15 @@ fn reads(kind: &str) -> bool {
     READ.contains(&kind) || is_override(kind)
 }
 
-fn is_override(kind: &str) -> bool {
+pub(crate) fn is_override(kind: &str) -> bool {
     kind.starts_with("evt.") && kind.ends_with(".override")
 }
 
 /// The contract and major version of an event that the unit reads.
-fn contract(kind: &str) -> Option<(String, u32)> {
+pub(crate) fn contract(kind: &str) -> Option<(String, u32)> {
     match kind {
         DECISION | STALL => Some((format!("{kind}.v2"), 2)),
-        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK => {
+        QUESTION | ROLLED_BACK | REPORT | FAULT | RELEASE | STOPPED | TICK | ANSWER => {
             Some((format!("{kind}.v1"), 1))
         }
         kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
@@ -78,6 +82,8 @@ struct Notify {
     queue: Arc<Queue>,
     from: Time,
     waker: Arc<Waker>,
+    /// Tells the task of `gate_speed.rs` of a tick.
+    ticked: Arc<tokio::sync::Notify>,
 }
 
 /// Start the service on `hub`. The [`Sender`] is run beside it: without it nothing is
@@ -90,6 +96,7 @@ pub async fn start(
     let queue = Arc::new(Queue::default());
     let tuning = live.refresh().tuning;
     let from = begun(hub.as_ref(), &tuning).await?;
+    report::begin(hub.as_ref()).await?;
     restore(hub.as_ref(), &queue, &tuning).await?;
     let waker = Arc::new(Waker {
         hub: hub.clone(),
@@ -101,9 +108,16 @@ pub async fn start(
         queue: queue.clone(),
         from,
         waker: waker.clone(),
+        ticked: Arc::default(),
+    };
+    let speed = Speed {
+        hub: hub.clone(),
+        live: live.clone(),
+        queue: queue.clone(),
+        stir: unit.ticked.clone(),
     };
     let running = Service::new("notifier", env!("CARGO_PKG_VERSION"), hub.clone())
-        .consume(&READ)
+        .consume(&[&READ[..], &BESIDE[..]].concat())
         .start(unit)
         .await?;
     let sender = Sender {
@@ -112,6 +126,7 @@ pub async fn start(
         queue,
         channels,
         waker,
+        speed,
     };
     Ok((running, sender))
 }
@@ -314,10 +329,7 @@ impl Notify {
     /// On a `watch` tick, verify active urgent stalls against current `doc.state.*`, drop
     /// unsent reminders for stalls that resolved, and re-push state-confirmed stalls whose
     /// repeat wait elapsed and whose previous item is no longer held for the deputy.
-    async fn on_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
-        if msg.body["schedule"].as_str() != Some(stall::WATCH_SCHEDULE) {
-            return Handled::Done;
-        }
+    async fn on_watch_tick(&self, hub: &dyn Hub, msg: &Message) -> Handled {
         let now = hub.clock().now();
         let until = msg.body["not_after"].as_str().and_then(parse_stamp);
         if until.is_none_or(|until| now > until) {
@@ -399,6 +411,26 @@ impl Notify {
         }
     }
 
+    /// Only writes down the hour that a tick asks for: its gates can still run, and no
+    /// urgent event waits for them.
+    async fn tick_gate_speed(&self, hub: &dyn Hub, body: &Value) -> Handled {
+        if self.live.refresh().gate_speed.is_empty() {
+            return Handled::Done;
+        }
+        let due = body["due"].as_str().unwrap_or_default();
+        match gate_speed::ask(hub, due).await {
+            Ok(()) => {
+                self.ticked.notify_one();
+                Handled::Done
+            }
+            // The unit's own record is not readable. Health says so, and no other event waits.
+            Err(HubError::Invalid(why)) => {
+                tracing::error!("a gate-speed tick is passed over: {why}");
+                Handled::Done
+            }
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
     /// Send what waits for the deputy's answer, where `msg` is one: with its text above the
     /// event's own title and link. Any other message changes nothing, and what is not sent
     /// here goes at its time.
@@ -508,6 +540,7 @@ impl Unit for Notify {
         checks.push(self.queue.check(ctx.hub.clock().now()));
         checks.push(self.waker.check(reads).await);
         checks.push(stall::check(ctx.hub.as_ref()).await);
+        checks.extend(gate_speed::check(ctx.hub.as_ref(), &self.live.refresh()).await);
         checks
     }
 
@@ -530,8 +563,15 @@ impl Unit for Notify {
         if msg.accepted_at().is_some_and(|at| at < self.from) {
             return Handled::Done;
         }
+        if kind == ANSWER {
+            return Handled::Done;
+        }
         if kind == TICK {
-            return self.on_tick(hub, msg).await;
+            return match msg.body["schedule"].as_str() {
+                Some(gate_speed::SCHEDULE) => self.tick_gate_speed(hub, &msg.body).await,
+                Some(stall::WATCH_SCHEDULE) => self.on_watch_tick(hub, msg).await,
+                _ => Handled::Done,
+            };
         }
         // The owner is told of every release (hgl-ai#4341), whatever the rows are.
         let release = kind == RELEASE;

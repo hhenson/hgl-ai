@@ -104,7 +104,7 @@ impl Fleet {
         watcher.publish(draft).await.unwrap();
     }
 
-    async fn tick(&self, id: &str, schedule: &str, seq: u64, not_after_secs: i64) {
+    async fn stall_tick(&self, id: &str, schedule: &str, seq: u64, not_after_secs: i64) {
         let now = self.clock.now();
         let body = json!({
             "schedule": schedule,
@@ -315,16 +315,16 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
 
     // t = 5m: watch tick within 1h repeat wait -> quiet; unrelated tick -> ignored.
     fleet.after(300);
-    fleet.tick("tick-watch-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-watch-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-1").await, Handled::Done);
     fleet.after(1500);
-    fleet.tick("tick-nightly-1", "nightly", 1, 300).await;
+    fleet.stall_tick("tick-nightly-1", "nightly", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-nightly-1").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
     // t = 1h (3600s): watch tick confirms active wait in `doc.state.pr` -> re-push #1.
     fleet.after(1800);
-    fleet.tick("tick-watch-2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-watch-2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
@@ -350,7 +350,7 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
 
     // t = 2h (only 1h since re-push #1, wait doubled to 2h) -> quiet.
     fleet.after(3600);
-    fleet.tick("tick-watch-3", "watch", 3, 300).await;
+    fleet.stall_tick("tick-watch-3", "watch", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-3").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
@@ -363,7 +363,7 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
 
     // t = 3h: due tick clears the obsolete `203000Z` alert without inheriting it for `230000Z`!
     fleet.after(1800);
-    fleet.tick("tick-watch-4", "watch", 4, 300).await;
+    fleet.stall_tick("tick-watch-4", "watch", 4, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-4").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
@@ -387,7 +387,7 @@ async fn state_backed_stall_renotifies_and_clears_without_extra_push_on_resoluti
         .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, None))
         .await;
     fleet.after(3600);
-    fleet.tick("tick-watch-5", "watch", 5, 300).await;
+    fleet.stall_tick("tick-watch-5", "watch", 5, 300).await;
     assert_eq!(handled(&mut up, "tick-watch-5").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
@@ -420,6 +420,7 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
             {
                 "platform": "linux-x86_64",
                 "id": "20261218-172240-4b5c6d",
+                "build": "20261127-083000-3fa9c1",
                 "reason": "no tester",
                 "work": "test"
             }
@@ -445,7 +446,7 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
 
     // Quiet ticks do not clear a single-report gate stall while `doc.state.pr` holds it.
     fleet.after(300);
-    fleet.tick("tick-g1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-g1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-g1").await, Handled::Done);
     assert_eq!(
         fleet.check("stalls").await,
@@ -496,7 +497,7 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
 
     // After repeat wait with NO further watcher event, tick re-pushes reconciled live detail!
     fleet.after(3600);
-    fleet.tick("tick-g2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-g2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
@@ -523,7 +524,7 @@ async fn not_run_wait_gate_and_seat_keys_match_v2_contract() {
         .set_state_doc(pr_key, pr_doc("hgl-ai", 2420, head, Some(unrelated_wait)))
         .await;
     fleet.after(7200);
-    fleet.tick("tick-g3", "watch", 3, 300).await;
+    fleet.stall_tick("tick-g3", "watch", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-g3").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
@@ -570,7 +571,7 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
     assert_eq!(handled(&mut up, "watch-1").await, Handled::Done);
 
     fleet.after(3600);
-    fleet.tick("tick-seat-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-seat-1", "watch", 1, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     let want = "stall still open: impl-hgl-ai#2448";
     assert!(repush.title.starts_with(want));
@@ -581,7 +582,7 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
         .set_state_doc(seat_key, seat_doc(2448, "cleared", 2, vec![]))
         .await;
     fleet.after(7200);
-    fleet.tick("tick-seat-2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-seat-2", "watch", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-seat-2").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
@@ -606,7 +607,7 @@ async fn seat_clearing_and_handover_transitions_resolve_without_false_repeats() 
             .await;
         fleet.after(3600);
         let tick_id = format!("tick-handover-{idx}");
-        fleet.tick(&tick_id, "watch", (idx + 3) as u64, 300).await;
+        fleet.stall_tick(&tick_id, "watch", (idx + 3) as u64, 300).await;
         assert_eq!(handled(&mut up, &tick_id).await, Handled::Done);
         assert!(fleet.attempts.try_recv().is_err());
         assert_eq!(
@@ -724,7 +725,7 @@ async fn disk_level_reboot_drain_and_landed_task_clear_obsolete_stalls() {
 
     // Due tick at 1h: `low`, `reboot_pending`, and `unbound_work` ALL clear; ONLY `critical` repeats!
     fleet.after(3600);
-    fleet.tick("tick-obsolete-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-obsolete-1", "watch", 1, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
@@ -767,7 +768,7 @@ async fn failed_repeat_is_dropped_on_resolution_before_channel_recovery() {
 
     // t = 1h: due tick creates reminder, channel fails -> stays unsent.
     fleet.after(3600);
-    fleet.tick("tick-fail-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-fail-1", "watch", 1, 300).await;
     fleet.attempts.recv().await.unwrap();
     assert_eq!(handled(&mut up, "tick-fail-1").await, Handled::Done);
     let rem_id = stall::reminder_id("tick-fail-1", &stall::key(&landing["body"]));
@@ -778,7 +779,7 @@ async fn failed_repeat_is_dropped_on_resolution_before_channel_recovery() {
         .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, None))
         .await;
     fleet.after(10);
-    fleet.tick("tick-clear-2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-clear-2", "watch", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-clear-2").await, Handled::Done);
     assert_eq!(fleet.item(&rem_id).await.unwrap()["state"], "dropped");
 
@@ -879,7 +880,7 @@ async fn uncommitted_failed_reminder_is_dropped_after_crash_and_resolution() {
         .set_state_doc(pr_key, pr_doc("hgl-ai", 2410, head, None))
         .await;
     fleet.after(10);
-    fleet.tick("tick-after-crash", "watch", 9, 300).await;
+    fleet.stall_tick("tick-after-crash", "watch", 9, 300).await;
     assert_eq!(handled(&mut up, "tick-after-crash").await, Handled::Done);
     assert_eq!(fleet.item(&rem_b).await.unwrap()["state"], "dropped");
     up.stop().await;
@@ -929,13 +930,13 @@ async fn disk_stall_respects_rules_bounds_overflow_and_keeps_active_state_on_lar
 
     // At 9m: too early for 10m cadence.
     fleet.after(540);
-    fleet.tick("tick-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-1").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
     // At 10m: re-pushed per `disk_alert_every`.
     fleet.after(60);
-    fleet.tick("tick-2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
@@ -948,7 +949,7 @@ async fn disk_stall_respects_rules_bounds_overflow_and_keeps_active_state_on_lar
         .set_state_doc("doc.state.host.host-a", host_doc("host-a", 250, 200))
         .await;
     fleet.after(1800);
-    fleet.tick("tick-3", "watch", 3, 300).await;
+    fleet.stall_tick("tick-3", "watch", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-3").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
     assert_eq!(
@@ -1032,7 +1033,7 @@ async fn many_extra_scalars_do_not_crowd_out_rule_fields_or_clear_stall() {
 
     // Tick at 5m does NOT falsely clear it; tick at 1h re-pushes.
     fleet.after(300);
-    fleet.tick("tick-ex-1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-ex-1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-ex-1").await, Handled::Done);
     assert_eq!(
         fleet.check("stalls").await,
@@ -1043,7 +1044,7 @@ async fn many_extra_scalars_do_not_crowd_out_rule_fields_or_clear_stall() {
     );
 
     fleet.after(3300);
-    fleet.tick("tick-ex-2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-ex-2", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
@@ -1074,7 +1075,7 @@ async fn non_state_backed_stall_waits_for_fresh_watcher_report_and_clears_when_q
 
     // At 1h: tick arrives before watcher runs -> does NOT prematurely push from stale report.
     fleet.after(3600);
-    fleet.tick("tick-q1", "watch", 1, 300).await;
+    fleet.stall_tick("tick-q1", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-q1").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
@@ -1089,10 +1090,10 @@ async fn non_state_backed_stall_waits_for_fresh_watcher_report_and_clears_when_q
 
     // Quiet watch cycle clears it.
     fleet.after(300);
-    fleet.tick("tick-q2", "watch", 2, 300).await;
+    fleet.stall_tick("tick-q2", "watch", 2, 300).await;
     assert_eq!(handled(&mut up, "tick-q2").await, Handled::Done);
     fleet.after(300);
-    fleet.tick("tick-q3", "watch", 3, 300).await;
+    fleet.stall_tick("tick-q3", "watch", 3, 300).await;
     assert_eq!(handled(&mut up, "tick-q3").await, Handled::Done);
     assert_eq!(
         fleet.check("stalls").await,
@@ -1227,7 +1228,7 @@ async fn an_instead_hold_blocks_tick_reminders_until_the_hold_ends() {
     fleet.after(900);
     let notes = fleet.noted(1).await;
     assert!(schema::accepts("note.wake.v1", &notes[0].body));
-    fleet.tick("tick-during-hold", "watch", 1, 300).await;
+    fleet.stall_tick("tick-during-hold", "watch", 1, 300).await;
     assert_eq!(handled(&mut up, "tick-during-hold").await, Handled::Done);
     assert!(fleet.attempts.try_recv().is_err());
 
@@ -1244,7 +1245,7 @@ async fn an_instead_hold_blocks_tick_reminders_until_the_hold_ends() {
 
     // t = 70m (10m after hold end): tick now sends the reminder.
     fleet.after(600);
-    fleet.tick("tick-after-hold", "watch", 2, 300).await;
+    fleet.stall_tick("tick-after-hold", "watch", 2, 300).await;
     let repush = fleet.attempts.recv().await.unwrap();
     assert_eq!(
         repush.title,
