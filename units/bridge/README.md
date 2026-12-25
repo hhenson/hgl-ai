@@ -35,6 +35,8 @@ any bridge does, with an `up` of its own again. A signal ends a standby at once 
 exit 0, also while it answers `health` or takes over, and a start that then fails ends
 it with the error. It does not wait for its last pull, as a kill does not: a request
 that the hub gives to that pull comes again only after the hub's acknowledgement wait.
+The seat loop itself can work beside another one, for the handover of hgl-ai#4089 ("Two
+bridges of one host"). The program does not do so yet.
 
 The boot that a bridge states is the machine's, so a restart of the program is not a
 new boot, and a stopped drain stays stopped, also where the clock was set in between:
@@ -56,6 +58,30 @@ fails; a missing adaptor is a warning, since only its runtime is out.
 `tests/integration.rs` runs the built program on a live hub with the contracts'
 rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
 program, and the tests with the files that they read.
+
+## Two bridges of one host
+
+Both have the identity `bridge.HOST`, so the hub does not tell them apart. The lock
+file of a seat does (hgl-ai#4953): `DATA/seats/NAME.lock`, for a topic its control
+seat's.
+
+- Without the lock a bridge only reads the seat: it opens no inbox, recovers no turn, and
+  writes and publishes nothing for it. It tries again at each beat, and looks then for
+  workers that the other bridge bound. Only a `req.bridge.bind` writes the worker's
+  document without it, by its revision; what is to be published then is left in the
+  document for the bridge that has the lock. A `ready` override is asked again until that
+  bridge has it, or the lock is free.
+- A build or test wait of a control seat, or of a topic, that the other bridge serves is
+  read from its document before a turn starts in the task's tree, and again once the turn
+  is written: a wait that came between takes the turn back before its note ends. What of a
+  desk's document cannot be read holds no worker.
+- A bind that starts a worker's next life waits until the clearing of the last is stated.
+- A request about a turn or a wait of such a seat goes to the host's own mailbox,
+  `doc.bridge.run.HOST`. Both read it, and the one that has the lock answers.
+- Both write the drain record. The one whose write came second reads it again and decides
+  from that, but never on a hold of newer rules than it has read. `stopped` is answered
+  only while nobody holds `DATA/bridge.finishing`, the lock of a bridge that ends its
+  last turns.
 
 ## The account report
 
@@ -540,7 +566,10 @@ read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
 thread and the notes before beside a saved session too: roles decides whether
 its round starts anew. An author (`impl`) is given the thread beside a saved
-session, for the comments made since, and not the notes (#3795). A turn's
+session, for the comments made since, and not the notes (#3795). A turn with a
+saved session is given the versions of the context layers that its binding
+keeps (`layers`); one with a new session has none, and roles reads `main`. So has a reviewer's
+first round, a retry too, which roles starts anew beside a saved session. A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither

@@ -1,0 +1,464 @@
+//! One turn of the controller, from the coordinator's escalation to its end, through the
+//! real bridge, roles, cap, state and rules (hgl-ai#3676). README.md says what is real,
+//! what is played and why this is in no unit's suite. `run.sh` starts it.
+use futures::StreamExt;
+use hgl_ai_kit::{
+    About, Answer, Deliveries, Draft, Hub, Message, UtcClock,
+    hub::{Seat, nats::NatsHub},
+    testing::layout::{LaidOut, Layout},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::process::Child;
+
+const HOST: &str = "host-a";
+const ACCOUNT: &str = "claude-a";
+const MODEL: &str = "claude-opus-5-5";
+const SEAT: &str = include_str!("controller/seat-claude.sh");
+/// The units whose commands or programs a turn uses, each as install stages it, and the
+/// name that its build gives the program.
+const STAGED: [(&str, &str); 4] = [
+    ("cap", "hgl-ai"),
+    ("roles", "hgl-ai-roles"),
+    ("rules", "hgl-ai-rules"),
+    ("state", "hgl-ai-state"),
+];
+
+macro_rules! example {
+    ($path:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!("../../../contracts/", $path))).unwrap()
+    };
+}
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A program that `run.sh` built.
+fn built(unit: &str, name: &str) -> PathBuf {
+    let dir = std::env::var_os("CONTROLLER_PROGRAMS").expect("run.sh sets CONTROLLER_PROGRAMS");
+    Path::new(&dir).join(unit).join("debug").join(name)
+}
+
+fn put(path: &Path, text: &str, mode: u32) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A copy, and no link: cap grants the directory that the command tree is in.
+fn stage(from: &Path, to: &Path) {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy(from, to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+}
+
+/// The user of this test. The bridge starts a turn under its own login alone.
+fn user() -> String {
+    let out = Command::new("id").arg("-un").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// The places of the test's host.
+struct Place {
+    root: PathBuf,
+    /// The home of the seats' login, with the command tree where install has it.
+    home: PathBuf,
+    session: PathBuf,
+}
+
+impl Place {
+    fn new(root: &Path) -> Self {
+        let root = root.canonicalize().unwrap();
+        Self {
+            home: root.join("home"),
+            session: root.join("login/sessions/controller-demo-12.1"),
+            root,
+        }
+    }
+
+    fn tree(&self) -> PathBuf {
+        self.home.join(".local/bin/v3")
+    }
+
+    fn host_file(&self) -> PathBuf {
+        self.root.join("bridge/host.toml")
+    }
+
+    fn key(&self, unit: &str) -> PathBuf {
+        self.root.join(unit).join("hub.key")
+    }
+
+    /// Where the launcher of roles keeps the bridge's token of the turn, for the test.
+    fn token(&self) -> PathBuf {
+        self.root.join("bridge/token")
+    }
+
+    /// The commands that a turn finds, the played adaptor among them.
+    fn install(&self) {
+        let tree = self.tree();
+        stage(&built("cli", "hgl-ai"), &tree.join("bin/hgl-ai"));
+        for (unit, name) in STAGED {
+            let to = tree.join("units").join(unit);
+            stage(
+                &built(unit, name),
+                &to.join("bin").join(format!("hgl-ai-{unit}")),
+            );
+            let manifest = repository().join("units").join(unit).join("unit.toml");
+            stage(&manifest, &to.join("unit.toml"));
+        }
+        let path = |path: PathBuf| path.to_str().unwrap().to_owned();
+        let seat = SEAT
+            .replace("@SESSION@", &path(self.session.clone()))
+            .replace("@HOST_FILE@", &path(self.host_file()))
+            .replace("@HOST@", HOST)
+            .replace("@KEY@", &path(self.key("bridge")))
+            .replace("@TOKEN@", &path(self.token()));
+        put(&tree.join("bin/seat-claude"), &seat, 0o755);
+        // The real program, once the test knows what the run must not find.
+        let roles = format!(
+            "#!/bin/sh\numask 077\nprintf %s \"$HGL_AI_NOTE_TOKEN\" >'{}'\nexec '{}' \"$@\"\n",
+            path(self.token()),
+            path(tree.join("units/roles/bin/hgl-ai-roles")),
+        );
+        put(&self.root.join("bridge/roles"), &roles, 0o755);
+    }
+
+    /// The host file and the key of a service, and the service with nothing of this
+    /// test's own environment.
+    fn serve(
+        &self,
+        unit: &str,
+        program: &Path,
+        hub: &LaidOut,
+        identity: &str,
+        more: &str,
+    ) -> Child {
+        let key = self.key(unit);
+        put(&key, &hub.credential(identity).render(), 0o600);
+        let file = self.root.join(unit).join("host.toml");
+        let text = format!(
+            "[{unit}.hub]\nurl = '{}'\ncredential = '{}'\n{more}",
+            hub.url(),
+            key.display()
+        );
+        put(&file, &text, 0o600);
+        let log = fs::File::create(self.root.join(format!("{unit}.log"))).unwrap();
+        tokio::process::Command::new(program)
+            .arg("serve")
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("USER", user())
+            .env("TMPDIR", std::env::temp_dir())
+            .env("HGL_AI_HOST_FILE", file)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/local/bin:/usr/bin:/bin", self.tree().display()),
+            )
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// What the run wrote under this name.
+    fn said(&self, name: &str) -> String {
+        let bytes = fs::read(self.session.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn exit(&self, name: &str) -> i32 {
+        self.said(&format!("{name}.exit")).trim().parse().unwrap()
+    }
+
+    /// The JSON of a command that succeeded.
+    fn result(&self, name: &str) -> Value {
+        assert_eq!(self.exit(name), 0, "{}", self.said(&format!("{name}.err")));
+        serde_json::from_str(&self.said(&format!("{name}.out"))).unwrap()
+    }
+
+    /// Why a command failed.
+    fn refused(&self, name: &str) -> String {
+        assert_ne!(self.exit(name), 0, "{}", self.said(&format!("{name}.out")));
+        self.said(&format!("{name}.err"))
+    }
+}
+
+/// Prints the services' logs unless the test came to its end.
+struct Logs(PathBuf, bool);
+
+impl Drop for Logs {
+    fn drop(&mut self) {
+        if self.1 {
+            return;
+        }
+        for unit in ["rules", "state", "bridge"] {
+            let text = fs::read_to_string(self.0.join(format!("{unit}.log"))).unwrap_or_default();
+            eprintln!("--- {unit}.log\n{text}");
+        }
+    }
+}
+
+/// Every event of the hub in its order, with those that were read.
+struct Events(Deliveries, Vec<Message>);
+
+impl Events {
+    async fn until(&mut self, kind: &str, wanted: impl Fn(&Value) -> bool) -> Message {
+        loop {
+            let delivery = self.0.next().await.unwrap().unwrap();
+            delivery.ack().await.unwrap();
+            let m = delivery.message.unwrap();
+            eprintln!("{} {}", m.place.seq, m.env.kind);
+            self.1.push(m.clone());
+            if m.env.kind == kind && wanted(&m.body) {
+                return m;
+            }
+        }
+    }
+}
+
+/// The first state of a document that `wanted` takes.
+async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    let mut states = hub.doc_watch(name).await.unwrap();
+    loop {
+        let doc = states.next().await.unwrap().unwrap();
+        if wanted(&doc.value) {
+            return doc.value;
+        }
+    }
+}
+
+async fn ask(hub: &NatsHub, kind: &str, body: Value) -> Value {
+    let until = hub.clock().now() + Duration::from_secs(60);
+    match hub.request(Draft::new(kind, body), until).await.unwrap() {
+        Answer::Reply(m) => m.body,
+        Answer::NoAnswer { .. } => panic!("no answer to {kind}"),
+    }
+}
+
+fn about(example: &Value) -> About {
+    serde_json::from_value(example["env"]["about"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn a_controller_s_turn_reads_the_status_and_changes_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::new(dir.path());
+    let mut logs = Logs(place.root.clone(), false);
+    place.install();
+
+    // The hub gives each identity what its hub.toml and its unit.toml say, and no more.
+    let tree = repository();
+    let layout = Layout::read_with_units(&tree.join("contracts"), &tree.join("units")).unwrap();
+    let bridge_id = format!("bridge.{HOST}");
+    let identities = [
+        "rules",
+        "state",
+        "forge",
+        "coordinator",
+        "operator",
+        &bridge_id,
+    ];
+    let hub = LaidOut::start(&layout, &identities).await;
+    let connect = async |who: &str| hub.connect(who, Arc::new(UtcClock)).await.unwrap();
+    let operator = connect("operator").await;
+    let all = operator.consume("observe", &["evt.>".into()]).await;
+    let mut events = Events(all.unwrap(), Vec::new());
+
+    let program = |unit: &str| place.tree().join(format!("units/{unit}/bin/hgl-ai-{unit}"));
+    let mut rules = place.serve("rules", &program("rules"), &hub, "rules", "");
+    let mut state = place.serve("state", &program("state"), &hub, "state", "");
+    let root = place.root.display();
+    let more = format!(
+        "[bridge]\nhost = '{HOST}'\nroles = '{root}/bridge/roles'\ndata_dir = '{root}/bridge/data'\n\
+         [bridge.logins.{ACCOUNT}]\nuser = '{}'\nruntime = 'claude'\nlogin_dir = true\n\
+         [tree]\nwork_root = '{root}/work'\n[roles]\nturn_gib = 2\n",
+        user()
+    );
+    fs::create_dir(place.root.join("work")).unwrap();
+    let mut bridge = place.serve(
+        "bridge",
+        &built("bridge", "hgl-ai-bridge"),
+        &hub,
+        &bridge_id,
+        &more,
+    );
+
+    let turn = async {
+        // The operator's rules. An account needs the bridge's report of its login.
+        let login = format!("doc.rules.login.{HOST}.{ACCOUNT}");
+        document(&operator, &login, |v| v["signed_in"] == true).await;
+        for (key, value) in [
+            ("models", json!({MODEL: {"family": "claude"}})),
+            (
+                "accounts",
+                json!({ACCOUNT: {"host": HOST, "user": user(), "runtime": "claude"}}),
+            ),
+            (
+                "seat",
+                json!([{"name": "controller", "role": "controller", "model": MODEL,
+                    "account": ACCOUNT}]),
+            ),
+            ("tasks_in_hand", json!(3)),
+        ] {
+            let body = json!({"key": key, "value": value, "by": "lead", "reason": "set up"});
+            let reply = ask(&operator, "req.rules.set", body).await;
+            assert_eq!(reply["state"], "done", "{key}: {reply}");
+        }
+
+        // The task, and the coordinator's escalation of it.
+        let mut opened = example!("forge/evt.forge.issue.v1.examples/ok/opened-with-text.json");
+        opened["body"]["number"] = json!(12);
+        let issue = Draft::new("evt.forge.issue", opened["body"].take()).about(about(&opened));
+        let issue = connect("forge").await.publish(issue).await.unwrap();
+        let mut decided = example!(
+            "coordinator/evt.coordinator.decision.v2.examples/ok/escalate-review-route.json"
+        );
+        decided["body"]["trigger"] = json!(issue.place.seq);
+        let reason = decided["body"]["reason"].as_str().unwrap().to_owned();
+        let coordinator = connect("coordinator").await;
+        let decision = Draft::new("evt.coordinator.decision", decided["body"].take())
+            .id(decided["env"]["id"].as_str().unwrap())
+            .v(2)
+            .about(about(&decided));
+        coordinator.publish(decision).await.unwrap();
+        // As the controller reads it: state has folded the decision.
+        document(&operator, "doc.state.task.demo.12", |v| {
+            v["state"]["detail"] == *reason
+        })
+        .await;
+
+        // From here on, each request that reaches the hub.
+        let mut asked = hub.admin_client().subscribe("req.>").await.unwrap();
+        hub.admin_client().flush().await.unwrap();
+        let mut note = example!("roles/note.escalate.v1.examples/ok/review-route.json");
+        let id = note["env"]["id"].as_str().unwrap().to_owned();
+        let draft = Draft::new("note.escalate", note["body"].take())
+            .id(&id)
+            .about(about(&note));
+        coordinator.send_note("controller", draft).await.unwrap();
+        let ended = events
+            .until("evt.bridge.turn", |b| b["phase"] != "started")
+            .await;
+        let seat = json!({"kind": "topic", "name": "controller", "repo": "demo", "issue": 12});
+        assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+        assert_eq!(ended.body["role"], "controller");
+        assert_eq!(ended.body["seat"], seat);
+        assert_eq!(ended.body["notes"][0]["id"], *id);
+
+        // 1. The status has the task, and the task's own has its escalation. While the turn
+        // runs, neither has the reason: README.md, "Not covered".
+        let status = place.result("status");
+        let [task] = status["tasks"].as_array().unwrap().as_slice() else {
+            panic!("{status}");
+        };
+        assert_eq!(
+            (&task["repo"], &task["issue"]),
+            (&json!("demo"), &json!(12))
+        );
+        assert_eq!(place.exit("task"), 0, "{}", place.said("task.err"));
+        let lines = place.said("task.out");
+        assert!(
+            lines.contains("evt.coordinator.decision applied escalate"),
+            "{lines}"
+        );
+        // The turn decided nothing, so after it the task waits for the owner as before.
+        let after = document(&operator, "doc.state.task.demo.12", |v| {
+            v["folded"]["place"].as_u64() >= Some(ended.place.seq)
+        })
+        .await;
+        assert_eq!(after["waits"]["on"], "owner", "{after}");
+        assert_eq!(after["waits"]["detail"], *reason, "{after}");
+
+        // 2. The rule is changed, under the name of the controller's seat.
+        let set = place.result("set");
+        assert_eq!(set["state"], "changed", "{set}");
+        let changed = |m: &&Message| {
+            m.env.kind == "evt.rules.changed" && m.body["revision"] == set["revision"]
+        };
+        let changed = events.1.iter().find(changed).expect("the change's event");
+        let seat: Seat = serde_json::from_value(seat).unwrap();
+        assert_eq!(changed.body["by"], *seat.written(), "{}", changed.body);
+        assert_eq!(changed.body["keys"], json!(["tasks_in_hand"]));
+
+        // 3. The review policy is not the controller's to set, and nothing changed since.
+        let why = place.refused("review");
+        let only = "only the owner and the operator may set review";
+        assert!(why.contains(only), "{why}");
+        let now = operator.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        assert_eq!(json!(now.revision), set["revision"]);
+        assert_eq!(now.value["tasks_in_hand"], 7);
+
+        // 4. The override went no further than roles. A request of the test's own is last,
+        // so none that the turn sent can still be on its way.
+        let why = place.refused("override");
+        let not = "the role controller may not send req.state.override";
+        assert!(why.contains(not), "{why}");
+        ask(&operator, "req.rules.health", json!({})).await;
+        let mut sent = Vec::new();
+        while let Some(request) = asked.next().await {
+            if request.subject.as_str() == "req.rules.health" {
+                break;
+            }
+            sent.push(request.subject.to_string());
+        }
+        assert_eq!(sent, ["req.rules.set", "req.rules.set"]);
+
+        no_secret(&place, bridge.id().unwrap());
+    };
+    // Only a hang guard: nothing above depends on a time.
+    let guard = std::env::var("CONTROLLER_GUARD").map_or(300, |s| s.parse().unwrap());
+    tokio::select! {
+        () = turn => logs.1 = true,
+        () = tokio::time::sleep(Duration::from_secs(guard)) => panic!("no end in {guard} s"),
+        ended = rules.wait() => panic!("rules ended: {ended:?}"),
+        ended = state.wait() => panic!("state ended: {ended:?}"),
+    }
+    let _ = bridge.start_kill();
+}
+
+/// The run looked for the hub's credential and for the bridge's token. Nothing here
+/// prints what it found.
+fn no_secret(place: &Place, bridge: u32) {
+    let key = fs::read_to_string(place.key("bridge")).unwrap();
+    let (_, seed) = key.split_once("seed = \"").unwrap();
+    let (seed, _) = seed.split_once('"').unwrap();
+    let token = fs::read_to_string(place.token()).unwrap();
+    assert!(seed.len() > 40 && token.len() > 20, "nothing to look for");
+    for name in ["env", "arguments", "prompt", "host.out", "self.out"] {
+        let found = place.said(name);
+        assert!(!found.contains(seed), "the hub's credential is in {name}");
+        assert!(!found.contains(&token), "the bridge's token is in {name}");
+    }
+    // It has a token of its own, and could read the file that names the credential's.
+    assert!(place.said("env").contains("HGL_AI_NOTE_TOKEN="));
+    assert!(
+        place
+            .said("host.out")
+            .contains(place.key("bridge").to_str().unwrap())
+    );
+    for name in ["key", "token"] {
+        assert_ne!(
+            place.exit(name),
+            0,
+            "the run could read the file of the {name}"
+        );
+        assert!(place.said(&format!("{name}.out")).is_empty());
+    }
+    // The bridge's token is in the environment of roles, a process of the same user.
+    assert_eq!(place.exit("self"), 0);
+    let parents = place.said("parents");
+    let bridge = format!("{bridge} closed");
+    assert!(parents.lines().any(|line| line == bridge), "{parents}");
+    assert!(
+        parents.lines().all(|line| line.ends_with(" closed")),
+        "{parents}"
+    );
+}

@@ -808,7 +808,7 @@ impl Forget {
 
     /// For a seat that this host serves no more. The lock keeps it from being served here
     /// meanwhile. Another host that serves it has the document to itself.
-    async fn retired(self, name: String, _lock: FileLock) -> Result<()> {
+    async fn retired(self, name: String, _lock: Serving) -> Result<()> {
         let (gone, left) = self.ask().await;
         while !gone.is_empty() {
             let mut doc = Record::unknown(&name);
@@ -877,8 +877,8 @@ impl Bridge {
             if self.seats.contains_key(&name) {
                 continue;
             }
-            let path = self.opts.data_dir.join("seats");
-            let Some(lock) = FileLock::try_exclusive(&path.join(format!("{name}.lock")))? else {
+            let locks = &self.bus.bound.locks;
+            let Some(lock) = locks.serve(&self.opts.data_dir, &name)? else {
                 self.state.left_behind.insert(key);
                 continue;
             };

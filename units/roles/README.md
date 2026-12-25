@@ -704,7 +704,30 @@ so. The bridge refuses `req.owner.find` until #3960, so until then that list is 
 
 **It only answers.** `ask reply` is taken for its own thread alone and without `--outcome`.
 `ask`, `ask withdraw` and `note send` are refused, and so is every write through the relay.
-That a statement has its link is asked for in the instructions, and checked with #3962.
+
+**A message has a link, or says why it has none** (#3962, `src/links.rs`). `ask reply` is
+refused without a `--link`, `--unknown` or `--asks-back`. A link need not be of something
+that was read: the table says what each one shows. Each link is checked before the message is queued.
+The refusal names each bad one, and the run can send the message again in the same turn. A
+text that was refused goes nowhere.
+
+| The link | Passes where |
+| --- | --- |
+| `repo#n`, or its address on the forge | the turn read the issue, a document of `doc.state` or `doc.forge` about it, or a search gave it; or it stands in the thread |
+| a document's name, or the ID of a thread, a build or a test run | the turn read that document, or the log of that build or run, or a search gave it; or it stands in the thread. A build is not read by its test run's record, nor a run by its build's |
+| a whole commit ID | a document that the turn read has it, but for another thread's; or it stands in the thread |
+| an address under `clone_url` of a repository, or in it `commit/ID`, `src/branch/main/PATH` or `src/commit/ID/PATH` | the forge has it. Without `clone_url` it is refused |
+| another address, also of a page of the forge that is none of these, such as a wiki's | it stands in the thread. One with a `.` or `..` part, a backslash or a user name is refused, and so is a path to an issue, a commit or a file in another form |
+
+The links are checked as they go out, with their masks. An address is checked
+without its `%XX`, and the case of its host's name and the usual port make no
+difference. The scheme has to be that of `clone_url`, and the path of `clone_url`
+has to be written in the case in which it is set. Read is what the run got through
+its endpoint, once it has the answer, and what the role found of the time since
+the seat's last turn. A list of names is no read. In the thread stand its issue, changes
+and decisions, the links of its messages, and what the text of the others names. The
+deputy's own text does not count. A document of the day names what landed, and is no read
+of it.
 
 **One answer for all that is new.** The turn answers its note's message and each later one of
 the owner that has no answer. The role puts a link to `doc.owner.thread.THREAD/MESSAGE` for

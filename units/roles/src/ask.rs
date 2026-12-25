@@ -419,7 +419,27 @@ pub fn refusal(ids: &[String]) -> String {
 }
 
 impl TurnHandler<'_> {
-    pub fn ask(&self, words: Words) -> Result<Value, String> {
+    /// `gone` ends when the command that asked does: what it no longer waits for is not sent.
+    pub async fn ask(
+        &self,
+        mut words: Words,
+        gone: impl Future<Output = ()>,
+    ) -> Result<Value, String> {
+        let j = self.job;
+        // First of all: a mask can be longer than what it hides, and the checks are of what
+        // goes out (hgl-ai#3574).
+        masked(&mut words.body);
+        if j.deputy() {
+            if let Some(why) = crate::deputy::refusal(j, words.thread.as_deref(), &words.body) {
+                return Err(why);
+            }
+            tokio::select! {
+                // A check with nothing to fetch is over at once, and must not win from it.
+                biased;
+                () = gone => return Err("the command that asked is gone".into()),
+                checked = crate::links::check(j, &self.trees.git.stop, &words.body) => checked?,
+            }
+        }
         self.to_owner(words).map_err(|e| e.to_string())
     }
 
@@ -435,14 +455,6 @@ impl TurnHandler<'_> {
              verdict"
         );
         let Words { thread, mut body } = words;
-        if j.deputy()
-            && let Some(why) = crate::deputy::refusal(j, thread.as_deref(), &body)
-        {
-            bail!(why);
-        }
-        // First of all: a mask can be longer than what it hides, and the checks are of what
-        // goes out (hgl-ai#3574).
-        masked(&mut body);
         if j.deputy() {
             crate::deputy::stamp(j, &mut body);
         }
@@ -574,6 +586,48 @@ mod tests {
             let e = reply(more).unwrap_err().to_string();
             assert!(e.contains(why), "{more:?}: {e}");
         }
+    }
+
+    /// A message of the deputy that the endpoint got, in a thread that has `link`.
+    async fn said(link: &str, gone: impl Future<Output = ()>) -> (Result<Value, String>, usize) {
+        let mut v = crate::job::example("deputy-answers");
+        v["owner_thread"]["record"]["messages"][0]["links"] = json!([{"to":link}]);
+        let j = Job::parse(&v).unwrap();
+        j.reads.begin(&j);
+        let dir = tempfile::tempdir().unwrap();
+        let trees = crate::Trees::new(dir.path().to_owned(), crate::Git::default());
+        let kept = WorkRecord::default();
+        let handler = TurnHandler {
+            job: &j,
+            trees: &trees,
+            dir: dir.path(),
+            scope: None,
+            kept: &kept,
+            out: Default::default(),
+        };
+        let words = Words {
+            thread: Some("c-39470001".into()),
+            body: json!({"type":"message","text":"Yes.","links":[{"to":link}]}),
+        };
+        let sent = handler.ask(words, gone).await;
+        (sent, handler.out.into_inner().messages.len())
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_command_is_gone_is_not_sent() {
+        let (sent, queued) = said("demo#12", std::future::pending()).await;
+        assert!(sent.is_ok() && queued == 1, "{sent:?}");
+        // The check is ready at once too.
+        let (sent, queued) = said("demo#12", std::future::ready(())).await;
+        assert!(sent.unwrap_err().contains("is gone") && queued == 0);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_checked_as_it_goes_out() {
+        let link = ["https://other.invalid/", "home", "/a/page"].concat();
+        let (sent, queued) = said(&link, std::future::pending()).await;
+        let why = sent.unwrap_err();
+        assert!(why.contains("[redacted]") && queued == 0, "{why}");
     }
 
     /// The mask is longer than the short value that it hides (hgl-ai#3574).
