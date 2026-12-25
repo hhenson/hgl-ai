@@ -291,6 +291,10 @@ struct Fence {
     /// When the hub made the EVT of that place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     made: Option<Time>,
+    /// The revision of the dispatch document that the drop was saved over. EVT can stand
+    /// still from one drop to the next. 0: saved before this field.
+    #[serde(default)]
+    over: u64,
     /// A landing ended it. The document stays: see [Journal::end_fences].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ended: bool,
@@ -318,12 +322,17 @@ impl Fence {
         Ok(format!("{under}{}.{}", self.task, self.head))
     }
 
-    /// The places of two EVTs do not compare. The one made later is newer.
-    fn at(&self) -> (Option<Time>, u64) {
-        (self.made, self.after)
+    /// Which of two fences of a head is newer. The places of two EVTs do not compare: the one
+    /// made later is newer. The end of a drop is newer than that drop, and older than the next.
+    fn at(&self) -> (Option<Time>, u64, u64, bool) {
+        (self.made, self.after, self.over, self.ended)
     }
 
-    fn over(&self) -> Self {
+    fn same(&self, other: &Self) -> bool {
+        (self.pr, self.task, &self.head) == (other.pr, other.task, &other.head)
+    }
+
+    fn end(&self) -> Self {
         Self {
             ended: true,
             ..self.clone()
@@ -435,17 +444,18 @@ pub enum Saved {
 impl Kept {
     /// Only an earlier drop of the same head is replaced: this one can be
     /// a stale head, and the branch still at another dropped one (#3468).
-    fn fence(&mut self, ask: &LandAsk, tail: &hub::StreamState) {
+    /// `over`: the revision that this is saved over.
+    fn fence(&mut self, ask: &LandAsk, tail: &hub::StreamState, over: Revision) {
         let fence = Fence {
             pr: ask.pr,
             task: ask.task(),
             head: ask.head.clone(),
             after: tail.last,
             made: Some(tail.created),
+            over: over.0,
             ended: false,
         };
-        let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
-        self.fences.retain(|f| !same(f));
+        self.fences.retain(|f| !f.same(&fence));
         self.fences.push(fence);
     }
 }
@@ -548,9 +558,32 @@ fn part<T: DeserializeOwned>(value: &Value, name: &str) -> Result<Option<T>> {
     in_part(name, read.map_err(Into::into))
 }
 
+/// [lock_acquire], also where this holder still has the lease: it could not let go of it, or
+/// the answer to its write was lost. The new lease fences what is still on its way. A holder is
+/// one run of the lander, which has one journal of a repository at a time, so no other use of
+/// that lease is left (hgl-ai#5255).
+async fn take_lease(
+    hub: Arc<dyn Hub>,
+    name: &str,
+    holder: &str,
+    ttl: chrono::Duration,
+) -> Result<Lease> {
+    let held = match lock_acquire(hub.clone(), name, holder, ttl).await {
+        Err(e @ LeaseError::Held { .. }) => e,
+        done => return Ok(done?),
+    };
+    match lock_get(hub.as_ref(), name).await? {
+        Some(own) if own.holder == holder => {
+            Ok(lock_take_over(hub, name, holder, ttl, &own).await?)
+        }
+        _ => Err(held.into()),
+    }
+}
+
 impl Journal {
-    /// Take the lease. A document that cannot be read is left as it is, at its revision
-    /// (hgl-ai#4371): the error names both, and the part at fault.
+    /// Take the lease. `holder` has no other journal of `repo` in use. A document that cannot
+    /// be read is left as it is, at its revision (hgl-ai#4371): the error names both, and the
+    /// part at fault.
     pub async fn acquire(
         hub: Arc<dyn Hub>,
         repo: &str,
@@ -559,7 +592,7 @@ impl Journal {
     ) -> Result<Self> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
         Self::readable(hub.as_ref(), &name, repo).await?;
-        let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
+        let lease = take_lease(hub.clone(), &name, holder, ttl).await?;
         let kept = match Self::restore(repo, lease.value()) {
             Ok(kept) => kept,
             // Written since it was read.
@@ -1016,8 +1049,8 @@ impl Journal {
             match Fence::deserialize(&doc.value) {
                 Ok(fence) if fence.ended => {}
                 Ok(fence) => {
-                    let over = json!(fence.over());
-                    self.hub.doc_update(&doc.name, over, doc.revision).await?;
+                    let end = json!(fence.end());
+                    self.hub.doc_update(&doc.name, end, doc.revision).await?;
                 }
                 Err(_) => self.mend(&doc, None, "a landing ended the fence").await?,
             }
@@ -1198,7 +1231,7 @@ impl Journal {
             ask: ask.clone(),
             aside: None,
         });
-        kept.fence(&ask, tail);
+        kept.fence(&ask, tail, self.revision());
         self.save_if(kept, allowed).await?;
         Ok(Some((ask, action)))
     }
@@ -1300,7 +1333,7 @@ impl Journal {
                 );
                 if queued {
                     kept.queue.withdraw(item)?;
-                    kept.fence(&ask, tail);
+                    kept.fence(&ask, tail, self.revision());
                 }
                 kept.counted.add(&record.nonce, Fate::Landed, first);
                 // What is left is to state it, as after any landing.
@@ -1312,7 +1345,7 @@ impl Journal {
                 if queued {
                     kept.queue.withdraw(item)?;
                     kept.queue.settle(&ask, false)?;
-                    kept.fence(&ask, tail);
+                    kept.fence(&ask, tail, self.revision());
                 }
                 if let Some(fate) = self.missed() {
                     kept.counted.add(&record.nonce, fate, first);
@@ -1324,7 +1357,7 @@ impl Journal {
                 let mut left = asks.filter(|a| self.refusing() != Some(*a));
                 if let Some(left) = left.find(|a| a.request == ask.request) {
                     kept.queue.refuse(left)?;
-                    kept.fence(&ask, tail);
+                    kept.fence(&ask, tail, self.revision());
                 }
             }
         }
@@ -1350,10 +1383,11 @@ impl Journal {
             Some(of) if of != made => 0,
             _ => f.after,
         };
-        let mut fences = self.kept.fences.iter();
-        let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
-        if let Some(fence) = fence {
-            return Ok(Some(after(fence)));
+        let fences = self.kept.fences.iter();
+        let fences = fences.filter(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
+        // More than one can be saved, where the document was edited.
+        if let Some(fence) = fences.max_by_key(|f| f.at()) {
+            return Ok((!fence.ended).then(|| after(fence)));
         }
         let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
         let Some(doc) = self.hub.doc_get(&key).await? else {
@@ -1370,6 +1404,7 @@ impl Journal {
             head: head.into(),
             after: evt.last,
             made: Some(evt.created),
+            over: self.revision().0,
             ended: false,
         };
         let how = "the head counts as dropped now";

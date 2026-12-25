@@ -2986,3 +2986,34 @@ async fn a_drop_that_did_nothing_makes_no_queue_of_a_repository_followed_since()
     running.stop().await?;
     Ok(())
 }
+
+/// hgl-ai#5255: the save of an ask fails, and so does letting go of the lease. That is this
+/// lander's own lease, so the ask does not wait for its end.
+#[tokio::test]
+async fn an_ask_takes_back_the_lease_that_its_own_lander_could_not_let_go() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let writes = || hub.writes().into_iter().filter(|w| w.name == KEY);
+    let token = |w: hgl_ai_kit::Doc| w.value["_lease"]["token"].clone();
+    let before = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    let known = writes().count();
+    // The save, then the release.
+    hub.cut(KEY, 0);
+    hub.cut(KEY, 0);
+    let next = fleet.landing().id("land-34-2");
+    // The clock stands still.
+    let reply = tokio::select! {
+        biased;
+        reply = fleet.ask("coordinator", next) => reply?,
+        () = idle.notified() => panic!("the ask waits for its own lease"),
+    };
+    assert_eq!(reply.state, Said::Accepted, "{reply:?}");
+    let after = fleet.hub("lander").doc_get(KEY).await?.map(token);
+    assert_ne!(after, before);
+    // No write let the lease go.
+    assert!(writes().skip(known).all(|w| w.value["_lease"].is_object()));
+    running.stop().await?;
+    Ok(())
+}

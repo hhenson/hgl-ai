@@ -981,3 +981,40 @@ async fn a_late_finish_of_a_former_holder_ends_no_later_drop() -> Result<()> {
     assert_eq!(after.await?, Some(evt.last));
     Ok(())
 }
+
+/// hgl-ai#5255: EVT has not moved between the drop that a landing ended and the next drop.
+#[tokio::test]
+async fn a_drop_after_a_landing_holds_though_evt_stands_still() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (mut msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let evt = h.stream_state("evt.>").await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let a = journal.queue().asks()[0].clone();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let dropped = journal.drop_ask("drop-1", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    push_over(&mut journal, &r, &a).await?;
+    journal.finish(&r.remote).await?;
+    let ended = journal.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(ended.await?, None);
+
+    msg.env.id = "land-again".into();
+    msg.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let b = journal.queue().asks()[0].clone();
+    let item = json!({"repo":b.repo,"pr":b.pr,"head":b.head,"id":b.request,"at":b.revision});
+    let dropped = journal.drop_ask("drop-2", &item, &evt, &|| Ok(())).await?;
+    assert!(dropped.is_some());
+    // The next save moves the fence to its document.
+    msg.env.id = "land-more".into();
+    msg.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let key = format!("doc.lander.fence.demo.{}.{}.{}", a.pr, a.task(), a.head);
+    assert_eq!(h.doc_get(&key).await?.unwrap().value.get("ended"), None);
+    let after = journal.dropped_at(a.pr, a.task(), &a.head, evt.created);
+    assert_eq!(after.await?, Some(evt.last));
+    Ok(())
+}

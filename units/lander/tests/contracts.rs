@@ -1492,3 +1492,41 @@ async fn a_lease_goes_though_the_answer_of_its_last_save_was_lost() -> anyhow::R
     assert_eq!(next.taken(&new).await?.as_deref(), Some("ask-1"));
     Ok(())
 }
+
+/// hgl-ai#5255: an edited document can have two fences of one head, or one that is over. The
+/// newest one counts, in the dispatch document and in the fence's own.
+#[tokio::test]
+async fn the_newest_of_doubled_fences_counts() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let made = h.stream_state("evt.>").await?.created;
+    let head = |n: u64| format!("{n:040x}");
+    let row = |n, after, ended| json!({"pr":50,"task":50,"head":head(n),"after":after,"made":made,"ended":ended});
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    journal.enqueue(&ask(1, "ask-1", 51, "a"), intake()).await?;
+    assert!(journal.release().await?);
+    let doc = h.doc_get(DISPATCH).await?.unwrap();
+    let mut value = doc.value;
+    value["fences"] = json!([
+        row(1, 3, false),
+        row(1, 7, false),
+        row(2, 7, true),
+        row(2, 3, false),
+        row(3, 5, false),
+        row(3, 5, true),
+    ]);
+    h.doc_update(DISPATCH, value, doc.revision).await?;
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "last", ttl).await?;
+    for archived in [false, true] {
+        for (n, after) in [(1, Some(7)), (2, None), (3, None)] {
+            let known = journal.dropped_at(50, 50, &head(n), made).await?;
+            assert_eq!(known, after, "{archived} {n}");
+        }
+        // It moves them to their documents.
+        journal.enqueue(&ask(2, "ask-2", 52, "a"), intake()).await?;
+    }
+    let left = h.doc_get(DISPATCH).await?.unwrap().value;
+    assert_eq!(left.get("fences"), None);
+    Ok(())
+}

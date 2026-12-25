@@ -185,7 +185,7 @@ struct Plan {
 struct Sorted {
     kept: Kept,
     landed: Option<Landed>,
-    /// The old document's fences that the landing ends.
+    /// The old document's fences that the landing ends, and those that were over.
     ended: Vec<Fence>,
     lost: Vec<LandAsk>,
     /// The fault, the attempt and the asks.
@@ -362,6 +362,24 @@ fn last_of_each(gates: Vec<AskedOn>, dropped: &mut Vec<String>) -> Vec<AskedOn> 
             dropped.push(format!("gates {request} {unit} {platform}: {why}"));
         }
         kept.push(gate);
+    }
+    kept
+}
+
+/// One fence of each head, the newest one.
+fn newest_of_each(fences: Vec<Fence>, dropped: &mut Vec<String>) -> Vec<Fence> {
+    let mut kept = Vec::<Fence>::new();
+    for fence in fences {
+        let Some(i) = kept.iter().position(|old| old.same(&fence)) else {
+            kept.push(fence);
+            continue;
+        };
+        let Fence { pr, task, head, .. } = &fence;
+        let why = "a newer row is of the same head";
+        dropped.push(format!("fences {pr} {task} {head}: {why}"));
+        if kept[i].at() < fence.at() {
+            kept[i] = fence;
+        }
     }
     kept
 }
@@ -757,8 +775,8 @@ impl Sorter<'_> {
             let done = match Fence::deserialize(&doc.value) {
                 Ok(fence) if fence.ended => continue,
                 Ok(fence) => {
-                    let over = json!(fence.over());
-                    let done = hub.doc_update(key, over, *revision).await;
+                    let end = json!(fence.end());
+                    let done = hub.doc_update(key, end, *revision).await;
                     done.map(drop).map_err(Into::into)
                 }
                 Err(_) => {
@@ -786,17 +804,17 @@ impl Sorter<'_> {
     /// later drop stays. After a conflict the kit asks again.
     async fn end_fence(&self, fence: &Fence) -> Result<()> {
         let hub = self.hub.as_ref();
-        let (key, over) = (fence.key(self.repo)?, json!(fence.over()));
+        let (key, end) = (fence.key(self.repo)?, fence.end());
         let Some(doc) = hub.doc_get(&key).await? else {
-            hub.doc_create(&key, over).await?;
+            hub.doc_create(&key, json!(end)).await?;
             return Ok(());
         };
         let Ok(known) = Fence::deserialize(&doc.value) else {
             let how = "a landing ended the fence";
-            return unread::mend(hub, self.r.mended, &doc, Some(over), how).await;
+            return unread::mend(hub, self.r.mended, &doc, Some(json!(end)), how).await;
         };
-        if known.at() < fence.at() || known.at() == fence.at() && !known.ended {
-            hub.doc_update(&key, over, doc.revision).await?;
+        if known.at() < end.at() {
+            hub.doc_update(&key, json!(end), doc.revision).await?;
         }
         Ok(())
     }
@@ -882,7 +900,8 @@ impl Sorter<'_> {
             _ if is_over(raw) => Some("the attempt was over, and its record is dropped".into()),
             _ => Some("the attempt did not land, and its record is dropped".into()),
         });
-        let mut ended = Vec::new();
+        // One that is over only has its document left to write.
+        let mut ended: Vec<_> = kept.fences.extract_if(.., |f| f.ended).collect();
         if let Some(landed) = &landed {
             kept.counted.add(&landed.nonce, Fate::Landed, first);
             let of = |f: &mut Fence| f.pr == landed.settled.ask.pr;
@@ -1029,7 +1048,7 @@ impl Sorter<'_> {
         let mut kept = Kept::empty(self.repo)?;
         // Each names a document later on.
         let sound = |f: &Fence| f.pr > 0 && f.task > 0 && crate::git::full_head(&f.head);
-        kept.fences = rows(raw, "fences", sound, dropped);
+        kept.fences = newest_of_each(rows(raw, "fences", sound, dropped), dropped);
         kept.drops = rows(raw, "drops", |d: &Dropped| hub::is_id(&d.by), dropped);
         // Saved when only the last one was kept.
         if raw.get("drops").is_none()
@@ -1362,6 +1381,31 @@ impl Sorter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_fence_of_each_head_stays() {
+        let row = |head: &str, after, over, ended| Fence {
+            pr: 34,
+            task: 12,
+            head: head.into(),
+            after,
+            made: None,
+            over,
+            ended,
+        };
+        let newer = row("a", 5, 9, false);
+        let other = row("b", 1, 0, false);
+        let rows = vec![
+            row("a", 5, 2, true),
+            newer.clone(),
+            other.clone(),
+            row("a", 5, 2, false),
+        ];
+        let mut dropped = Vec::new();
+        assert_eq!(newest_of_each(rows, &mut dropped), [newer, other]);
+        let line = "fences 34 12 a: a newer row is of the same head";
+        assert_eq!(dropped, [line, line]);
+    }
 
     #[test]
     fn what_was_set_aside_keeps_to_the_bounds_of_the_record() {
