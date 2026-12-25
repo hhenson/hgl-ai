@@ -2023,8 +2023,9 @@ mod tests {
         assert!(seat_names(&by_topic, "one").is_empty());
         assert_eq!(note_ids(&by_topic), ["t1"]);
         assert!(by_topic.text.contains("a-4"), "{}", by_topic.text);
+        assert!(by_topic.text.contains("note t1"), "{}", by_topic.text);
         assert!(!by_topic.text.contains("a-1"), "{}", by_topic.text);
-        assert!(!by_topic.text.contains("a-2"), "{}", by_topic.text);
+        assert!(!by_topic.text.contains("\ndesk waits"), "{}", by_topic.text);
 
         let unbound = rig.look_args(&["--seat", "worker.impl.demo.99"]).await;
         assert!(host_names(&unbound).is_empty());
