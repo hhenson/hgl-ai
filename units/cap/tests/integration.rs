@@ -1465,6 +1465,82 @@ printf '%s' "$head_log"
     ] {
         assert!(!path.exists(), "{path:?}");
     }
+
+    // A writable grant overlapping the protected Git store or worktree metadata is refused.
+    let confined_macos =
+        cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap();
+    let expected_overlap_error = if confined_macos {
+        "hgl-ai cap: cannot apply a nested Seatbelt profile"
+    } else {
+        "hgl-ai cap: a writable directory overlaps the reviewer Git store"
+    };
+    for overlap in [
+        common.clone(),
+        common.join("objects"),
+        gitdir.clone(),
+        locks.clone(),
+    ] {
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--readable",
+            src.to_str().unwrap(),
+            "--writable",
+            overlap.to_str().unwrap(),
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(&root).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{overlap:?}: {record}");
+        assert_eq!(record["error"], expected_overlap_error, "{overlap:?}");
+        assert!(out.stdout.is_empty(), "{overlap:?}");
+    }
+
+    // A shared config carrying credentials or http.extraHeader fails closed:
+    // neither the config nor the Git store is granted.
+    let saved_config = fs::read_to_string(common.join("config")).unwrap();
+    let probe = r#"set -eu
+export HOME="$SESSION"
+if cat "$COMMON/config" >/dev/null 2>&1; then exit 21; fi
+if git -C "$SRC" log -1 >/dev/null 2>&1; then exit 22; fi
+echo closed
+"#;
+    let cred_url = "[remote \"leak\"]\n\turl = https://user:secret@forge.invalid/demo.git\n";
+    let extra_hdr = "[http]\n\textraHeader = Authorization: Bearer secret\n";
+    for extra in [cred_url, extra_hdr] {
+        fs::write(common.join("config"), format!("{saved_config}{extra}")).unwrap();
+        let args = [
+            "1G",
+            "--profile",
+            "reviewer",
+            "--writable",
+            session.to_str().unwrap(),
+            "--readable",
+            src.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            probe,
+        ];
+        let out = cap(&args)
+            .current_dir(&root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("SESSION", &session)
+            .env("SRC", &src)
+            .env("COMMON", &common)
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            assert_eq!(out.stdout, b"closed\n");
+        }
+    }
+    fs::write(common.join("config"), saved_config).unwrap();
 }
 
 #[test]

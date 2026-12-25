@@ -185,6 +185,15 @@ impl LaunchOptions {
                 }
             }
         }
+        for git in &self.git {
+            for write in self.writable.iter().chain([scratch]) {
+                if git.overlaps(write) {
+                    return Err(io::Error::other(
+                        "a writable directory overlaps the reviewer Git store",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -193,7 +202,7 @@ impl LaunchOptions {
         !matches!(self.role, Role::Fetch | Role::Source)
     }
 
-    fn add_reviewer_git(&mut self, dir: &Path) {
+    fn add_reviewer_git(&mut self, dir: &Root) {
         if let Some(git) = git::resolve(dir) {
             let dir = git.worktree_dir();
             if !self.git.iter().any(|g| g.worktree_dir() == dir) {
@@ -208,9 +217,13 @@ impl LaunchOptions {
             .map(|dir| Root::open(dir))
             .collect::<io::Result<_>>()?;
         if self.reviewer {
-            let paths: Vec<_> = self.readable.iter().map(|r| r.path.clone()).collect();
-            for path in paths {
-                self.add_reviewer_git(&path);
+            for root in &self.readable {
+                if let Some(git) = git::resolve(root) {
+                    let dir = git.worktree_dir();
+                    if !self.git.iter().any(|g| g.worktree_dir() == dir) {
+                        self.git.push(git);
+                    }
+                }
             }
         }
         Ok(self)
@@ -377,7 +390,9 @@ impl LaunchOptions {
         };
         if opts.reviewer {
             for cwd in &cwds {
-                opts.add_reviewer_git(cwd);
+                if let Ok(root) = Root::open(cwd) {
+                    opts.add_reviewer_git(&root);
+                }
             }
         }
         Ok(opts)
