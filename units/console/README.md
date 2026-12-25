@@ -82,6 +82,11 @@ a search of the threads, which changes nothing.
   shows none of its figures of then as those of now. Of the hub's machine the last state of
   the hub's store stays, with its time and marked as old: a hub that is full refuses the
   record that would say so. A machine that states no `hub_store` has none shown.
+- **Rules**, `#rules`: read-only tables of the configured `schedules`, `screen_rules`
+  (active, shadow, expired and retired), repository limits (`repos`, `queue_priority`,
+  `fleet.open_prs`, `fleet.nightly_repos`, `triage.repos`, `start_labels`, `freezes`), and
+  fleet/stall limits (`tasks_in_hand`, `fleet` intake/cadence/drains, `triage` settings,
+  `stall_limits`) from `doc.rules.rules`.
 - **How you work**, `#ways`: the owner's ways of working (below).
 - **The deputy**, `#deputy`: what it may do and what it costs (below).
 - **Accounts**, `#accounts`: for each account (including one in `doc.coordinator.accounts`
