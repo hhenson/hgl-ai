@@ -25,13 +25,13 @@ use hgl_ai_release::{
     revoked::Rules,
     run, schema,
     sources::{
-        Answered, At, Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged, WorkflowRun,
-        wrong_by,
+        Answered, At, Extra, Foreign, Forge, Github, Landing, Pin, Seen, Tagged, Unanswered,
+        WorkflowRun, wrong_by,
     },
     sync::Syncer,
 };
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use super::inputs::CONTRACTS;
 
@@ -68,7 +68,28 @@ struct Repo {
     whole: bool,
     /// GitHub does not show what its `main` has, while this holds.
     lags: bool,
+    /// The copy is new, and has nothing until the forge is looked at.
+    bare: bool,
+    gate: Option<Arc<Gate>>,
     rehearsals: Rehearsals,
+}
+
+/// Holds each push of a sync until it is let on.
+pub struct Gate {
+    came: Semaphore,
+    open: Semaphore,
+}
+
+impl Gate {
+    /// Wait until a push has come, which is then held.
+    pub async fn came(&self) {
+        self.came.acquire().await.unwrap().forget();
+    }
+
+    /// Let one push on.
+    pub fn open(&self) {
+        self.open.add_permits(1);
+    }
 }
 
 /// What GitHub has of the workflows of one repository.
@@ -82,7 +103,8 @@ pub struct Rehearsals {
     pub runs: Vec<(String, String, String, Option<&'static str>)>,
     /// Every commit that a branch was at, in order.
     pub branches: Vec<(String, String)>,
-    /// GitHub refuses each start with this status, while there is one.
+    /// GitHub refuses each start with this status, while there is one; 429 is the limit of
+    /// requests.
     pub refuses: Option<u16>,
     /// The answer to a start is lost, while this holds.
     pub loses: bool,
@@ -307,6 +329,21 @@ impl World {
         self.lock().repos.get_mut(repo).unwrap().lags = lags;
     }
 
+    /// The copy of the repository is made anew.
+    pub fn bare(&self, repo: &str) {
+        self.lock().repos.get_mut(repo).unwrap().bare = true;
+    }
+
+    /// Hold each push of a sync of this repository from now on.
+    pub fn gate(&self, repo: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            came: Semaphore::new(0),
+            open: Semaphore::new(0),
+        });
+        self.lock().repos.get_mut(repo).unwrap().gate = Some(gate.clone());
+        gate
+    }
+
     /// Wait until a workflow of the repository was started.
     pub async fn until_rehearsed(&self, repo: &str) {
         let moved = self.lock().moved.clone();
@@ -347,6 +384,13 @@ impl World {
         last.landing.commit.clone()
     }
 
+    fn copied(&self, repo: &str) -> anyhow::Result<()> {
+        match self.of(repo, |r| r.bare)? {
+            true => anyhow::bail!("the copy of {repo} has no such commit"),
+            false => Ok(()),
+        }
+    }
+
     fn up(&self, repo: &str) -> anyhow::Result<()> {
         match self.of(repo, |r| r.down.clone())? {
             Some(why) => anyhow::bail!("{why}"),
@@ -372,12 +416,15 @@ impl World {
 #[async_trait]
 impl Forge for World {
     async fn look(&self, repo: &str) -> anyhow::Result<Seen> {
-        self.of(repo, |r| Seen {
+        let seen = self.of(repo, |r| Seen {
             main: r.line.last().unwrap().landing.commit.clone(),
             tags: r.tags.clone(),
-        })
+        })?;
+        self.lock().repos.get_mut(repo).unwrap().bare = false;
+        Ok(seen)
     }
     async fn line(&self, repo: &str, upto: &str) -> anyhow::Result<Vec<Landing>> {
+        self.copied(repo)?;
         self.of(repo, |r| {
             let at = r.line.iter().position(|c| c.landing.commit == upto);
             let line = r.line[..=at.unwrap()].iter();
@@ -454,6 +501,10 @@ impl Github for World {
     }
     async fn bring_up(&self, repo: &str, main: &str, _: &str) -> anyhow::Result<String> {
         self.up(repo)?;
+        if let Some(gate) = self.of(repo, |r| r.gate.clone())? {
+            gate.came.add_permits(1);
+            gate.open.acquire().await?.forget();
+        }
         let mut state = self.lock();
         let of = state.repos.get_mut(repo).unwrap();
         if let Some(commit) = of.own.clone() {
@@ -479,7 +530,7 @@ impl Github for World {
     }
     async fn branch(&self, repo: &str, branch: &str, commit: &str) -> anyhow::Result<()> {
         self.can(repo, "branch")?;
-        self.of(repo, |_| ())?;
+        self.copied(repo)?;
         self.rehearsals(repo, |r| {
             let at = (branch.to_owned(), commit.to_owned());
             if r.branches.iter().rfind(|(name, _)| name == branch) != Some(&at) {
@@ -520,7 +571,11 @@ impl Github for World {
             r.asked += 1;
             if let Some(status) = r.refuses {
                 let why = format!("GitHub answered {status}");
-                return Err(Answered { status, why }.into());
+                // As the client has it: the limit of requests is no `Answered`.
+                return Err(match status {
+                    429 => anyhow::anyhow!(why),
+                    _ => Answered { status, why }.into(),
+                });
             }
             if r.drops {
                 return Ok(());
@@ -530,7 +585,7 @@ impl Github for World {
             r.runs
                 .push((workflow.into(), branch.into(), commit, r.ends));
             match r.loses {
-                true => anyhow::bail!("GitHub's answer broke off"),
+                true => Err(anyhow::anyhow!("it broke off").context(Unanswered)),
                 false => Ok(()),
             }
         })?;

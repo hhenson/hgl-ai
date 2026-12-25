@@ -49,6 +49,17 @@ impl std::fmt::Display for Answered {
 
 impl std::error::Error for Answered {}
 
+/// A write was sent and its answer was not read, so it may have been done: the context of its
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub's answer was not read")
+    }
+}
+
 /// Where in an act on GitHub's `main` it failed, for what of that act went well before: the
 /// context of its error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,7 +233,7 @@ pub trait Github: Send + Sync {
     ) -> Result<Option<WorkflowRun>>;
 
     /// Start the workflow with this name on the branch, also where it ran there before.
-    /// [`Answered`]: GitHub refused it, so none was started.
+    /// [`Unanswered`]: it may have been started. With any other error it was not.
     async fn rehearse(&self, repo: &str, workflow: &str, branch: &str) -> Result<()>;
 
     /// For `health`: whether it can be asked, without asking it.

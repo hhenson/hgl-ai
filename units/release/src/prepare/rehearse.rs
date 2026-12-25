@@ -21,7 +21,7 @@ use crate::{
     list::{Entry, Rehearsal as Kind},
     redact::line,
     run::StepState,
-    sources::{Answered, wrong},
+    sources::{Seen, Unanswered, wrong},
     sync::Since,
     waits::{self, Flow, Rehearsal, Stage},
 };
@@ -73,7 +73,7 @@ impl Preparer {
         let mut w = waits::of(hub, &held.run).await?;
         let is_there = self.github.on_main(repo, &cut).await;
         let is_there = is_there.context("GitHub's main cannot be read")?;
-        let was = self.asked_at(repo, &cut);
+        let was = self.asked_sync(repo, &cut);
         if is_there {
             w.waits.notes.retain(|n| n.step != SYNC);
             w.save(hub).await?;
@@ -86,7 +86,7 @@ impl Preparer {
             return Ok(Looked::On);
         }
         let stands = match (&self.syncer, was) {
-            (Some(syncer), Some(at)) => syncer.since(repo, at),
+            (Some(syncer), Some(asked)) => syncer.since(repo, asked),
             _ => Since::Unasked,
         };
         let asked = match (stands, &self.syncer) {
@@ -96,15 +96,13 @@ impl Preparer {
             }
             (Since::Open | Since::Stopped, _) => Ok(()),
             (Since::Unasked, None) => Err("this service has no sync".to_owned()),
-            (Since::Unasked, Some(syncer)) => {
-                // Before it is asked: it can be over at once.
-                self.ask_sync(repo, Some(&cut));
-                syncer.ask(repo)
-            }
+            (Since::Unasked, Some(syncer)) => syncer
+                .ask(repo)
+                .map(|asked| self.set_sync(repo, Some((cut.clone(), asked)))),
         };
         w.waits.notes.retain(|n| n.step != SYNC);
         if let Err(why) = asked {
-            self.ask_sync(repo, None);
+            self.set_sync(repo, None);
             let reason = format!("GitHub's main does not hold the cut, and {why}.");
             let stop = Some(("setting", "release.sync.serves"));
             w.waits.notes.push(note(SYNC, reason, stop));
@@ -134,6 +132,7 @@ impl Preparer {
         let branch = format!("release/{version}");
         let mut w = waits::of(hub, &held.run).await?;
         if let Some(after) = w.waits.after.as_ref().filter(|after| **after != cut) {
+            self.fetched(repo).await?;
             let line = forge.line(repo, &cut).await?;
             if !line.iter().any(|l| l.commit == *after) {
                 // It was stopped between the two writes of a new cut.
@@ -198,7 +197,14 @@ impl Preparer {
         let now = self.now();
         let is_open = |flow: &Flow| flow.state == Stage::Open;
         let any = of.flows.iter().any(is_open);
-        let since = of.since.as_deref().and_then(parse_stamp).unwrap_or(now);
+        // A step that `again` opened has neither, and its limit counts from there.
+        let again = held
+            .run
+            .step(REHEARSAL)
+            .filter(|s| s.state == StepState::Open && s.tries.is_none() && s.until.is_none());
+        let again = again.and_then(|s| parse_stamp(s.at.as_deref()?));
+        let since = of.since.as_deref().and_then(parse_stamp);
+        let since = since.map_or(now, |since| again.map_or(since, |again| since.max(again)));
         of.since = any.then(|| utc_stamp(since));
         let limit = whole_second_up(since + figures.limit(r)?);
 
@@ -234,10 +240,6 @@ impl Preparer {
                 "the workflow {name} on {branch} is not over after {limit}: {page}"
             ))
         });
-        if late.is_some() {
-            // `again` gives a new one.
-            of.since = None;
-        }
         w.waits.rehearsal = Some(of.clone());
         w.save(hub).await?;
         let mut step = REHEARSAL;
@@ -259,6 +261,8 @@ impl Preparer {
                 earlier(&mut next, shown);
                 continue;
             }
+            // The push is from the copy, which can be a new one.
+            self.fetched(repo).await?;
             let made = github.branch(repo, &branch, &cut).await;
             made.with_context(|| format!("the branch {branch} is not at the cut on GitHub"))?;
             // Before it is started: its answer can be lost, and the run is there all the same.
@@ -267,7 +271,7 @@ impl Preparer {
             w.save(hub).await?;
             let workflow = of.flows[at].workflow.clone();
             if let Err(e) = github.rehearse(repo, &workflow, &branch).await {
-                if e.is::<Answered>() {
+                if !e.is::<Unanswered>() {
                     of.flows[at].asked = None;
                     w.waits.rehearsal = Some(of.clone());
                     w.save(hub).await?;
@@ -292,6 +296,12 @@ impl Preparer {
         })
     }
 
+    /// Read the forge anew, which brings the copy up to it.
+    async fn fetched(&self, repo: &str) -> Result<Seen> {
+        let seen = self.forge.look(repo).await;
+        seen.context("the forge cannot be read")
+    }
+
     /// Look into each issue of a failed workflow that has ended. The landing after the cut that
     /// may be its mend, or else the workflow is to be started again.
     async fn closed(
@@ -308,8 +318,7 @@ impl Preparer {
             return Ok(None);
         }
         let forge = self.forge.as_ref();
-        let seen = forge.look(repo).await;
-        let seen = seen.context("the forge cannot be read")?;
+        let seen = self.fetched(repo).await?;
         let main = forge.line(repo, &seen.main).await?;
         let at = main.iter().position(|l| l.commit == *cut);
         let at = at.ok_or_else(|| wrong("the cut is not on the forge's main"))?;

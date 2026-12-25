@@ -18,7 +18,7 @@ use hgl_ai_release::{
     List,
     figures::Live,
     github::{Client, Put, Step, http::Reply, proof::prove},
-    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Wrong},
+    sources::{Extra, Foreign, Forge, Github, Landing, Pin, Seen, Unanswered, Wrong},
     sync::Syncer,
 };
 use serde_json::{Value, json};
@@ -595,6 +595,22 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
     assert_eq!(w.hub.at("heads/release/1.0"), Some(next));
     assert!(w.client.branch(REPO, branch, &main).await.is_err());
 
+    // Only a start whose answer is lost may have been made; one that the limit of requests
+    // keeps off was not.
+    let unanswered = |e: anyhow::Error| e.is::<Unanswered>();
+    w.hub.state().lose = Some(0);
+    let e = error(w.client.rehearse(REPO, name, branch).await);
+    assert!(unanswered(e));
+    assert_eq!(w.hub.state().started.len(), 5);
+    for path in ["actions/workflows", "dispatches"] {
+        w.hub.state().limits = Some(path);
+        let e = error(w.client.rehearse(REPO, name, branch).await);
+        assert!(e.to_string().contains("limit of requests"), "{path}: {e}");
+        assert!(!unanswered(e), "{path}");
+    }
+    w.hub.state().limits = None;
+    assert_eq!(w.hub.state().started.len(), 5);
+
     // A name that GitHub does not know yet, or that is not one workflow's.
     w.hub.state().workflows = vec![("CI", "ci.yml", "active"), (name, FILE, "deleted")];
     let e = error(look().await);
@@ -605,7 +621,7 @@ async fn a_rehearsal_is_the_newest_run_of_its_workflow_on_its_branch() {
     w.hub.state().workflows = [workflows, vec![(name, "old.yml", "active")]].concat();
     let e = error(w.client.rehearse(REPO, name, branch).await).to_string();
     assert!(e.contains(&format!("several workflows `{name}`")), "{e}");
-    assert_eq!(w.hub.state().started.len(), 4);
+    assert_eq!(w.hub.state().started.len(), 5);
 }
 
 #[tokio::test]

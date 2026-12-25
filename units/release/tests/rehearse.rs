@@ -139,8 +139,9 @@ impl Case {
         self.look().await
     }
 
-    /// The unit stops and starts.
+    /// The unit stops, and starts with a new copy of the repository.
     fn restart(&mut self) {
+        self.bench.world.bare("hgraph");
         self.syncer = Arc::new(self.bench.syncer());
         self.unit = unit(&self.bench, &self.syncer);
     }
@@ -315,6 +316,37 @@ async fn a_sync_that_stops_holds_the_run_until_one_passes() {
     let run = case.look().await;
     assert_eq!(step(&run, "sync")["state"], "done");
     assert_eq!(case.made().0, 1);
+}
+
+/// A sync that began before the cut is over after the run has asked for its own, which is
+/// then under way. The earlier one is no answer.
+#[tokio::test]
+async fn an_earlier_sync_is_not_taken_for_the_one_that_was_asked_for() {
+    for stops in [false, true] {
+        let case = Case::new().await;
+        let (world, syncer) = (&case.bench.world, &case.syncer);
+        world.lags("hgraph", true);
+        let gate = world.gate("hgraph");
+        syncer.ask("hgraph").unwrap();
+        let asks = async {
+            gate.came().await;
+            assert_eq!(step(&case.look().await, "sync")["state"], "open");
+            world.fails("hgraph", stops.then_some("after"));
+            gate.open();
+        };
+        tokio::join!(syncer.pass(), asks);
+        world.fails("hgraph", None);
+        let looks = async {
+            gate.came().await;
+            let run = case.look().await;
+            assert_eq!(step(&run, "sync")["state"], "open");
+            assert!(step(&run, "sync").get("tries").is_none(), "{run}");
+            world.lags("hgraph", false);
+            gate.open();
+        };
+        tokio::join!(syncer.pass(), looks);
+        assert_eq!(step(&case.look().await, "sync")["state"], "done");
+    }
 }
 
 #[tokio::test]
@@ -511,27 +543,65 @@ async fn a_start_that_comes_to_nothing_is_made_again() {
     assert_eq!(case.github(|r| (r.asked, r.runs.len())), (2, 1));
 }
 
+/// Also where that is by the limit of requests.
 #[tokio::test]
 async fn a_start_that_github_refuses_stops_at_the_limit() {
-    let case = Case::new().await;
+    for status in [403, 429] {
+        let case = Case::new().await;
+        case.bench.world.push("hgraph", &case.cut);
+        case.github(|r| r.refuses = Some(status));
+        let run = case.look().await;
+        assert_eq!(step(&run, "rehearsal")["tries"], 1);
+        case.after(1).await;
+        assert_eq!(case.github(|r| r.asked), 2, "{status}");
+        let run = case.after(60).await;
+        assert_eq!(run["stop"]["step"], "rehearsal", "{status}");
+        let why = run["stop"]["reason"].as_str().unwrap();
+        let said = format!("GitHub answered {status}");
+        assert!(why.contains(FLOW) && why.contains(&said), "{why}");
+        assert_eq!(run["stop"]["command"], "hgl-ai release again hgraph");
+        case.github(|r| r.refuses = None);
+        case.again().await;
+        case.look().await;
+        assert_eq!(case.made().0, 1, "{status}");
+    }
+}
+
+/// The service came back with a new copy, and all that was before the start is done.
+#[tokio::test]
+async fn a_new_copy_is_brought_up_before_the_branch_is_pushed() {
+    let mut case = Case::new().await;
     case.bench.world.push("hgraph", &case.cut);
-    case.github(|r| r.refuses = Some(403));
+    case.bench.world.fails("hgraph", Some("branch"));
     let run = case.look().await;
-    assert_eq!(step(&run, "rehearsal")["tries"], 1);
+    assert_eq!(step(&run, "sync")["state"], "done");
+    case.bench.world.fails("hgraph", None);
+    case.restart();
     case.after(1).await;
-    assert_eq!(case.github(|r| r.asked), 2);
-    let run = case.after(60).await;
+    assert_eq!(case.made(), (1, vec![case.cut.clone()]));
+}
+
+/// The hub goes away before the stop is written: the limit is still over at the next look.
+/// `again` gives a whole new one.
+#[tokio::test]
+async fn a_limit_that_is_over_stays_over_until_the_stop_is_written() {
+    let mut case = Case::started(None).await;
+    case.bench
+        .settings(&format!("timeout.hgraph = \"20m\"\n{SYNCS}"));
+    case.after(1).await;
+    case.bench.bus.cut(RUN, 0);
+    assert!(case.after(19).await.get("stop").is_none());
+    case.restart();
+    let run = case.after(1).await;
     assert_eq!(run["stop"]["step"], "rehearsal");
-    let why = run["stop"]["reason"].as_str().unwrap();
-    assert!(
-        why.contains(FLOW) && why.contains("GitHub answered 403"),
-        "{why}"
-    );
-    assert_eq!(run["stop"]["command"], "hgl-ai release again hgraph");
-    case.github(|r| r.refuses = None);
+
+    case.bench.clock.advance(Duration::hours(3));
     case.again().await;
     case.look().await;
-    assert_eq!(case.made().0, 1);
+    case.restart();
+    assert!(case.after(19).await.get("stop").is_none());
+    let run = case.after(1).await;
+    assert_eq!(run["stop"]["step"], "rehearsal");
 }
 
 #[tokio::test]

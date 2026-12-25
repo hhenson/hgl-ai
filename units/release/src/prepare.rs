@@ -106,9 +106,9 @@ pub struct Preparer {
     /// The repositories with a run that waits for the settings to name them, each with what
     /// `health` says of it and the command that ends the run.
     idle: Mutex<BTreeMap<String, (String, String)>>,
-    /// The cut that each sync was asked for, and when. After a restart it is asked for anew,
-    /// which does no harm.
-    syncs: Mutex<BTreeMap<String, (String, Time)>>,
+    /// The cut that each sync was asked for, and the number of that wish. After a restart it is
+    /// asked for anew, which does no harm.
+    syncs: Mutex<BTreeMap<String, (String, u64)>>,
 }
 
 impl Preparer {
@@ -505,18 +505,18 @@ impl Preparer {
         }
     }
 
-    /// When the sync up to this cut was asked for.
-    fn asked_at(&self, repo: &str, cut: &str) -> Option<Time> {
+    /// The number of the wish for the sync up to this cut.
+    fn asked_sync(&self, repo: &str, cut: &str) -> Option<u64> {
         let syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = syncs.get(repo).filter(|(of, _)| of == cut);
-        asked.map(|(_, at)| *at)
+        asked.map(|(_, asked)| *asked)
     }
 
-    /// A sync is asked for now. `None`: the next look asks for one.
-    fn ask_sync(&self, repo: &str, cut: Option<&str>) {
+    /// The sync that was asked for. `None`: the next look asks for one.
+    fn set_sync(&self, repo: &str, asked: Option<(String, u64)>) {
         let mut syncs = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
-        match cut {
-            Some(cut) => syncs.insert(repo.to_owned(), (cut.to_owned(), self.now())),
+        match asked {
+            Some(asked) => syncs.insert(repo.to_owned(), asked),
             None => syncs.remove(repo),
         };
     }

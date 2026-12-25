@@ -36,7 +36,7 @@ use crate::{
     git::{Git, Remote},
     list::{From, List},
     redact::line,
-    sources::{Answered, Github, Tagged, WorkflowRun, wrong},
+    sources::{Answered, Github, Tagged, Unanswered, WorkflowRun, wrong},
 };
 
 /// What a token is for. The rights are those that GitHub's documentation names for the
@@ -850,8 +850,15 @@ impl Session<'_> {
     async fn dispatch(&self, file: &str, branch: &str) -> Result<()> {
         ref_parts(&format!("heads/{branch}"))?;
         let path = ["actions", "workflows", file, "dispatches"];
-        let body = json!({ "ref": branch });
-        self.write(Method::POST, &path, &body).await.map(drop)
+        let (url, body) = (self.url(&path, &[])?, json!({ "ref": branch }));
+        // Without a token nothing is sent.
+        self.with_token(|_| ()).await?;
+        let reply = self.send(Method::POST, &url, Some(&body)).await;
+        let reply = reply.context(Unanswered)?;
+        match reply.status {
+            200..300 => Ok(()),
+            _ => Err(self.refused(&reply, &path.join("/"))),
+        }
     }
 
     /// The file of the workflow with this name. GitHub knows a new one only some time after it

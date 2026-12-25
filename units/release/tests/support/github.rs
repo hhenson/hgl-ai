@@ -150,6 +150,8 @@ pub struct State<S> {
     pub annotated: BTreeMap<String, String>,
     /// The answer to this many writes from now is lost, though each is done.
     pub lose: Option<usize>,
+    /// The limit of requests is reached for each path that ends so.
+    pub limits: Option<&'static str>,
     /// An answer in place of the next one.
     pub next: Option<Reply>,
     /// How often a read of this path still answers 404 once there is something.
@@ -241,6 +243,7 @@ impl<S: Store> GitHub<S> {
             issues: Vec::new(),
             annotated: BTreeMap::new(),
             lose: None,
+            limits: None,
             next: None,
             unseen: BTreeMap::new(),
             workflows: vec![("Proof", "hgl-ai-proof.yml", "active")],
@@ -312,6 +315,10 @@ impl<S: Store> GitHub<S> {
             .push(format!("{method} {}", path[3..].join("/")));
         if let Some(reply) = self.state().next.take() {
             return Ok(reply);
+        }
+        let limits = self.state().limits;
+        if limits.is_some_and(|end| path.join("/").ends_with(end)) {
+            return Ok(refuse(429, "Too Many Requests"));
         }
         let ["repos", OWNER, repo, path @ ..] = &path[..] else {
             return Ok(refuse(404, "Not Found"));
