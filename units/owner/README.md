@@ -292,7 +292,8 @@ Each state in which the unit refuses, waits or stops, against the card in
   comes from `doc.owner.opened`, and no word of the owner is moved. Where two messages have one id,
   the owner's keeps it, as decisions go by it: of several the answer that its own decision names,
   then the one that is kept beside the record by it, then one from before the decisions that rest on
-  it, then the first. The other gets an id that nothing else has.
+  it, then the first. Decisions that the record has dropped count too. The other gets an id that
+  nothing else has.
 - **To mend what is beside a record** is to keep a message or a decision that can be read whole, and
   to remove anything else: a part of it could say something else. One that is not of its key, or
   that is not what the record has or shortened, is removed too, and no other write takes words from

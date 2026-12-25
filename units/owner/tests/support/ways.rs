@@ -1006,6 +1006,50 @@ async fn a_decision_keeps_the_words_that_it_rests_on() {
     }
 }
 
+/// The same for the answer, whose own decision the record has dropped. That one can be damaged too.
+#[tokio::test]
+async fn a_dropped_decision_keeps_the_answer_that_it_rests_on() {
+    for damaged in [false, true] {
+        let fleet = Fleet::new().await;
+        let one = Tuning {
+            decisions_kept: 1,
+            ..Tuning::default()
+        };
+        let started = service::start(fleet.owner(), Arc::new(Live::fixed(one))).await;
+        let mut up = started.unwrap();
+        fleet.question(&mut up).await;
+        fleet.said("r-1", accept(Q)).await;
+        let t = fleet.thread(Q).await;
+        let (answer, id) = (&t["messages"][0], &t["decisions"][0]["id"]);
+        let id = id.as_str().unwrap();
+        fleet.decides("r-2", decide(Q, "Another.")).await;
+        let kept = format!("doc.owner.decision.{Q}.{id}");
+        assert!(fleet.owner().doc_get(&kept).await.unwrap().is_some());
+        if damaged {
+            fleet.breaks(&kept, json!({ "of": "?" })).await;
+        }
+        let mut other = answer.clone();
+        other["at"] = json!("20200101T000000Z");
+        other["body"] = json!("Other.");
+        let mut all = fleet.thread(Q).await["messages"].clone();
+        all.as_array_mut().unwrap().insert(0, other);
+        let name = format!("doc.owner.thread.{Q}");
+        fleet.breaks(&name, json!({ "messages": all })).await;
+
+        assert_eq!(fleet.closes("o-1", Q).await.state, State::Done);
+        let t = fleet.thread(Q).await;
+        let all = t["messages"].as_array().unwrap();
+        let of_id: Vec<_> = all.iter().filter(|m| m["id"] == "r-1").collect();
+        assert_eq!(of_id, [answer], "{damaged}");
+        assert!(all.iter().any(|m| m["body"] == "Other."), "{damaged}");
+        fleet.decides("r-3", strike(Q, id)).await;
+        let told = fleet.decided().pop().unwrap().1;
+        assert_eq!((&told["id"], &told["what"]), (&json!(id), &json!("struck")));
+        assert_eq!(told["message"]["id"], "r-1", "{damaged}");
+        assert_eq!(told["message"]["text"], answer["body"], "{damaged}");
+    }
+}
+
 /// The hub goes away before the other message is kept under its new id, when nothing is kept by the
 /// old one any more, or right after that, when the owner's is. The same close still has all of its
 /// words.

@@ -90,6 +90,11 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
             twice.insert(id);
         }
     }
+    if twice.is_empty() {
+        return Ok(false);
+    }
+    let mut decisions = t.decisions.clone();
+    decisions.extend(dropped(hub, t).await?);
     for id in &twice {
         let name = format!("{WHOLE}{}.{id}", t.id);
         // As it was before this close, which can have mended it before it was stopped.
@@ -100,7 +105,7 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
             None => beside_as(hub, &name).await?.flatten(),
         };
         let kept = kept.map(|(kept, _)| kept);
-        let (others, again) = twins(t, id, kept.as_ref());
+        let (others, again) = twins(t, &decisions, id, kept.as_ref());
         let mut n = 0u64;
         for i in others {
             // Its whole words go with it, out of the document that the holder of the id gets.
@@ -136,7 +141,27 @@ pub(crate) async fn one_each(hub: &dyn Hub, t: &mut Thread, request: &str) -> Re
             t.messages.remove(i);
         }
     }
-    Ok(!twice.is_empty())
+    Ok(true)
+}
+
+/// The decisions that the record `t` has dropped, without those that cannot be read: the close
+/// removes them.
+async fn dropped(hub: &dyn Hub, t: &Thread) -> Result<Vec<Decision>> {
+    let mut all = Vec::new();
+    for name in hub.doc_keys(&format!("{DECISION}{}.", t.id)).await? {
+        let doc = match hub.doc_get(&name).await {
+            Err(HubError::Invalid(_)) => continue,
+            doc => doc?,
+        };
+        let Some(doc) = doc else {
+            continue;
+        };
+        let there = serde_json::from_value::<Decision>(doc.value["decision"].clone()).ok();
+        // One that the record has is newer there.
+        let own = |d: &Decision| key(&name) == Some(d.id.as_str()) && t.decision(&d.id).is_none();
+        all.extend(there.filter(own));
+    }
+    Ok(all)
 }
 
 /// The message that is kept as the document `name`, and its number there: `None` with no document,
@@ -152,20 +177,27 @@ async fn beside_as(hub: &dyn Hub, name: &str) -> Result<Option<Option<(Message, 
     }
 }
 
-/// The messages of `t` with this `id` that need another one, and those that are there again. The
-/// owner's keeps it before a seat's, as a decision, the answer's note and the owner's words that a
-/// note carries go by it. Of several it is the answer itself, where the answer's decision names it,
-/// as both have one time. Then the one that is `kept` whole by it, then one from before each
-/// decision that rests on it, and then the first.
-fn twins(t: &Thread, id: &str, kept: Option<&Message>) -> (Vec<usize>, Vec<usize>) {
+/// The messages of `t` with this `id` that need another one, and those that are there again.
+/// `decisions` are those of `t`, also the dropped ones. The owner's message keeps the id before a
+/// seat's, as a decision, the answer's note and the owner's words that a note carries go by it. Of
+/// several it is the answer itself, where the answer's decision names it, as both have one time. Then
+/// the one that is `kept` whole by it, then one from before each decision that rests on it, then the
+/// answer where no decision does, and then the first.
+fn twins(
+    t: &Thread,
+    decisions: &[Decision],
+    id: &str,
+    kept: Option<&Message>,
+) -> (Vec<usize>, Vec<usize>) {
     // Any other decision has its own time, and its message was said before.
     let answers = [decision_id(id), answer_decision(&t.id)];
-    let rests = t
-        .decisions
+    let rests = decisions
         .iter()
         .filter(|d| d.message.as_deref() == Some(id));
     let (of_answer, of_others): (Vec<&Decision>, Vec<&Decision>) =
         rests.partition(|d| answers.contains(&d.id));
+    let none = of_answer.is_empty() && of_others.is_empty();
+    let answer = t.answer.as_ref().filter(|_| none);
     let mut all: Vec<_> = t.messages.iter().enumerate().collect();
     all.retain(|(_, m)| m.id.as_deref() == Some(id));
     // The first of those with the least.
@@ -175,6 +207,7 @@ fn twins(t: &Thread, id: &str, kept: Option<&Message>) -> (Vec<usize>, Vec<usize
             !of_answer.iter().any(|d| d.at == m.at),
             !kept.is_some_and(|kept| m.is_of(kept)),
             of_others.iter().any(|d| m.at >= d.at),
+            answer.is_none_or(|a| a.at != m.at),
         )
     });
     let Some(&(own, holder)) = own else {
@@ -518,7 +551,11 @@ mod tests {
             let t = mended(ID, &raw, None, AT).unwrap();
             assert_eq!(t.messages.len(), all.len());
             let kept: Option<Message> = kept.map(|m| serde_json::from_value(m.clone()).unwrap());
-            assert_eq!(twins(&t, "m-1", kept.as_ref()), (others, again), "{raw}");
+            assert_eq!(
+                twins(&t, &t.decisions, "m-1", kept.as_ref()),
+                (others, again),
+                "{raw}"
+            );
         }
     }
 
