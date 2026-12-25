@@ -1,7 +1,7 @@
 //! Command front end. A run returns its accepted id. Results arrive on
 //! the hub, including the note that starts the next turn.
 use crate::{
-    build::{check_build_id, new_build_id},
+    build::{Platform, StepStatus, Summary, check_build_id, check_repo, new_build_id},
     lane::{Lane, Settings},
     lock::FileLock,
     service::{Tester, Worker, records, resources::IN_FORCE, way_out},
@@ -17,14 +17,21 @@ use hgl_ai_kit::{
     testing::player::Contracts,
     way::{self, SKIP, UNSKIP},
 };
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, task::Poll};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    task::Poll,
+};
 pub struct Test;
 /// What `--help` prints.
 const HELP: &str = "\
 hgl-ai test COMMAND [--json]
 status RUN                                  a run, and the command that gets past its state
-list [UNIT]                                 the runs
+list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]
+                                            the runs
+speed [UNIT] [--platform PLATFORM]          the times of the runs that passed
 flakes [UNIT]                               how often each test gives another result
 log RUN [--step STEP] [--bytes START-END]   the output of a step, at most 64 KiB, by default
                                             the end of the first step that did not pass.
@@ -96,6 +103,11 @@ impl Command for Test {
                 .into());
             }
             return display(value);
+        }
+        if cmd == "list" {
+            parse_list_args(args)?;
+        } else if cmd == "speed" {
+            parse_speed_args(args)?;
         }
         tokio::runtime::Runtime::new()?.block_on(async {
             if cmd != "serve" {
@@ -330,6 +342,265 @@ async fn override_host(h: &dyn Hub, body: &Value, again: Option<&str>) -> Result
     ensure!(hgl_ai_kit::hub::is_host(host), "run names no valid host");
     Ok(Some(host.to_owned()))
 }
+fn usage(why: impl Into<String>) -> anyhow::Error {
+    command::Usage(why.into()).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlatformFilter {
+    platform: Platform,
+    arch: Option<&'static str>,
+}
+
+impl PlatformFilter {
+    fn parse(value: &str) -> Result<Self> {
+        let (os, arch) = match value.split_once('-') {
+            Some((os, arch)) => (os, Some(arch)),
+            None => (value, None),
+        };
+        let bad = || {
+            usage(format!(
+                "invalid --platform {value:?}: expected linux, macos, windows, or <os>-<arch>"
+            ))
+        };
+        let Ok(platform) = os.parse::<Platform>() else {
+            return Err(bad());
+        };
+        let arch = match arch {
+            None => None,
+            Some("x86_64") => Some("x86_64"),
+            Some("aarch64" | "arm64") => Some("aarch64"),
+            Some(_) => return Err(bad()),
+        };
+        Ok(Self { platform, arch })
+    }
+
+    fn matches(self, row: &Value) -> bool {
+        row["platform"].as_str() == Some(self.platform.as_str())
+            && self.arch.is_none_or(|a| row["arch"].as_str() == Some(a))
+    }
+}
+
+fn parse_status(value: &str) -> Result<crate::build::BuildStatus> {
+    use crate::build::BuildStatus;
+    match value {
+        "queued" => Ok(BuildStatus::Queued),
+        "paused" => Ok(BuildStatus::Paused),
+        "running" => Ok(BuildStatus::Running),
+        "pass" => Ok(BuildStatus::Pass),
+        "fail" => Ok(BuildStatus::Fail),
+        "not-run" => Ok(BuildStatus::NotRun),
+        "stopped" => Ok(BuildStatus::Stopped),
+        _ => Err(usage(format!(
+            "invalid --status {value:?}: expected queued, paused, running, pass, fail, \
+             not-run, or stopped"
+        ))),
+    }
+}
+
+fn next_value<'a>(
+    flag: &str,
+    inline: Option<&'a str>,
+    iter: &mut std::slice::Iter<'a, String>,
+) -> Result<&'a str> {
+    inline
+        .or_else(|| iter.next().map(String::as_str))
+        .ok_or_else(|| usage(format!("{flag} needs a value")))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ListFilter<'a> {
+    unit: Option<&'a str>,
+    repo: Option<&'a str>,
+    status: Option<crate::build::BuildStatus>,
+    platform: Option<PlatformFilter>,
+    limit: Option<usize>,
+}
+
+fn parse_list_args(args: &[String]) -> Result<ListFilter<'_>> {
+    let mut filter = ListFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            filter.unit = Some(arg.as_str());
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--repo" => {
+                if filter.repo.is_some() {
+                    return Err(usage("duplicate --repo"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                if check_repo(value).is_err() {
+                    return Err(usage(format!("invalid --repo {value:?}")));
+                }
+                filter.repo = Some(value);
+            }
+            "--status" => {
+                if filter.status.is_some() {
+                    return Err(usage("duplicate --status"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.status = Some(parse_status(value)?);
+            }
+            "--platform" => {
+                if filter.platform.is_some() {
+                    return Err(usage("duplicate --platform"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            "--limit" => {
+                if filter.limit.is_some() {
+                    return Err(usage("duplicate --limit"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                let Ok(n) = value.parse::<usize>() else {
+                    return Err(usage(format!("invalid --limit {value:?}")));
+                };
+                if n == 0 {
+                    return Err(usage("--limit must be at least 1"));
+                }
+                filter.limit = Some(n);
+            }
+            _ => return Err(usage(format!("unknown option {flag:?}"))),
+        }
+    }
+    Ok(filter)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SpeedFilter<'a> {
+    unit: Option<&'a str>,
+    platform: Option<PlatformFilter>,
+}
+
+fn parse_speed_args(args: &[String]) -> Result<SpeedFilter<'_>> {
+    let mut filter = SpeedFilter::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if !arg.starts_with('-') {
+            if filter.unit.is_some() {
+                return Err(usage(format!("unexpected argument {arg:?}")));
+            }
+            filter.unit = Some(arg.as_str());
+            continue;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        match flag {
+            "--platform" => {
+                if filter.platform.is_some() {
+                    return Err(usage("duplicate --platform"));
+                }
+                let value = next_value(flag, inline, &mut iter)?;
+                filter.platform = Some(PlatformFilter::parse(value)?);
+            }
+            _ => return Err(usage(format!("unknown option {flag:?}"))),
+        }
+    }
+    Ok(filter)
+}
+
+#[derive(Debug, Default, Serialize)]
+struct StepStats {
+    count: usize,
+    median_ms: Option<f64>,
+    p90_ms: Option<u64>,
+    max_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Stats {
+    count: usize,
+    median_ms: Option<f64>,
+    p90_ms: Option<u64>,
+    max_ms: Option<u64>,
+    hosts: BTreeSet<String>,
+    steps: BTreeMap<String, StepStats>,
+}
+
+fn timing(times: &mut [u64]) -> StepStats {
+    times.sort_unstable();
+    let count = times.len();
+    StepStats {
+        count,
+        median_ms: (count > 0)
+            .then(|| (times[(count - 1) / 2] as f64 + times[count / 2] as f64) / 2.0),
+        // Nearest rank: ceil(0.9 * count), one-based.
+        p90_ms: (count > 0).then(|| times[count - count / 10 - 1]),
+        max_ms: times.last().copied(),
+    }
+}
+
+fn summarize(runs: &[Summary]) -> Stats {
+    let mut run_times: Vec<u64> = runs.iter().map(|r| r.wall_ms).collect();
+    let overall = timing(&mut run_times);
+    let mut by_step: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for run in runs {
+        for step in &run.steps {
+            if step.status == StepStatus::Pass {
+                by_step.entry(&step.name).or_default().push(step.wall_ms);
+            }
+        }
+    }
+    let mut steps = BTreeMap::new();
+    for (name, mut times) in by_step {
+        steps.insert(name.to_owned(), timing(&mut times));
+    }
+    Stats {
+        count: overall.count,
+        median_ms: overall.median_ms,
+        p90_ms: overall.p90_ms,
+        max_ms: overall.max_ms,
+        hosts: runs
+            .iter()
+            .map(|r| &r.host)
+            .filter(|h| hgl_ai_kit::hub::is_seat(h))
+            .cloned()
+            .collect(),
+        steps,
+    }
+}
+
+fn speed_key(r: &Value) -> String {
+    let repo = r["repo"].as_str().unwrap_or("unknown");
+    let unit = r["unit"].as_str().or_else(|| r["kind"].as_str());
+    let unit = unit.unwrap_or("unknown");
+    let platform = r["platform"].as_str().unwrap_or("unknown");
+    match r["arch"].as_str() {
+        Some(arch) => format!("{repo}/{unit}/{platform}-{arch}"),
+        None => format!("{repo}/{unit}/{platform}"),
+    }
+}
+
+fn speed_report(rows: &[Value], filter: &SpeedFilter<'_>) -> Result<Value> {
+    let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
+    for r in rows.iter().filter(|r| {
+        r["status"] == "pass"
+            && r["reused"].is_null()
+            && r["replaced"].is_null()
+            && r["without"].is_null()
+            && filter.unit.is_none_or(|u| r["unit"] == u)
+            && filter.platform.is_none_or(|p| p.matches(r))
+    }) {
+        let summary: Summary = serde_json::from_value(r.clone())?;
+        groups.entry(speed_key(r)).or_default().push(summary);
+    }
+    let mut report = BTreeMap::new();
+    for (k, runs) in &groups {
+        report.insert(k.as_str(), summarize(runs));
+    }
+    Ok(serde_json::to_value(report)?)
+}
+
 pub(crate) async fn client(
     h: &dyn Hub,
     cmd: &str,
@@ -337,15 +608,32 @@ pub(crate) async fn client(
     request: Option<Value>,
 ) -> Result<Done> {
     match cmd {
-        "list" | "flakes" => {
+        "list" => {
+            let filter = parse_list_args(args)?;
+            let mut rows = records(h).await?;
+            rows.retain(|r| {
+                filter.unit.is_none_or(|u| r["unit"].as_str() == Some(u))
+                    && filter.repo.is_none_or(|v| r["repo"].as_str() == Some(v))
+                    && filter.status.is_none_or(|s| r["status"] == s.as_str())
+                    && filter.platform.is_none_or(|p| p.matches(r))
+            });
+            rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+            if let Some(limit) = filter.limit {
+                rows.truncate(limit);
+            }
+            display(rows.into())
+        }
+        "speed" => {
+            let filter = parse_speed_args(args)?;
+            let rows = records(h).await?;
+            display(speed_report(&rows, &filter)?)
+        }
+        "flakes" => {
             let mut rows = records(h).await?;
             if let Some(unit) = args.first() {
                 rows.retain(|r| r["unit"] == unit.as_str())
             }
-            if cmd == "flakes" {
-                return display(crate::flakes::rates(rows, h.clock().now())?);
-            }
-            display(rows.into())
+            display(crate::flakes::rates(rows, h.clock().now())?)
         }
         // By host: each tester writes its own.
         "resources" => {
@@ -502,7 +790,13 @@ fn help_reads_no_host_file_and_no_relay() {
             ..Ctx::default()
         };
         let done = Test.run(&ctx).unwrap();
-        for command in ["status RUN", "log RUN [--step STEP]", "again RUN"] {
+        for command in [
+            "status RUN",
+            "list [UNIT] [--repo REPO] [--status STATUS] [--platform PLATFORM] [--limit N]",
+            "speed [UNIT] [--platform PLATFORM]",
+            "log RUN [--step STEP]",
+            "again RUN",
+        ] {
             assert!(done.text.contains(command), "{}", done.text);
         }
     }
@@ -576,16 +870,54 @@ mod in_a_turn {
             &["status", RUN][..],
             &["list"],
             &["list", "builder"],
+            &["list", "--status", "pass", "--platform", "linux"],
+            &["speed"],
+            &["speed", "builder", "--platform", "linux-x86_64"],
             &["log", RUN, "--step", "unit"],
             &["again", RUN],
         ] {
             let given: Vec<_> = args[1..].iter().map(|a| (*a).to_owned()).collect();
             let on_the_hub = client(&operator, args[0], &given, None).await.unwrap();
-            // An empty list is `[]`.
+            // An empty list is `[]` and an empty speed map is `{}`.
             assert!(on_the_hub.text.len() > 2, "{args:?}");
             let before = relay.exchanges().len();
             assert_eq!(run(&relay, args).await.unwrap(), on_the_hub, "{args:?}");
             assert!(relay.exchanges().len() > before, "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_output_works_for_list_and_speed() {
+        let (_hub, _clock, _tester, relay) = turn().await;
+        for args in [
+            &["test", "list", "--repo", "hgl-ai", "--limit", "1", "--json"][..],
+            &["test", "speed", "builder", "--platform", "linux", "--json"],
+        ] {
+            let env = relay.env();
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                let mut ctx = command::parse(&args, &mut std::io::empty()).unwrap();
+                ctx.host_file = Some("missing.toml".into());
+                ctx.env = env;
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let code = command::run_parsed(
+                    &Test,
+                    &args,
+                    Ok(ctx),
+                    &mut std::io::empty(),
+                    &mut out,
+                    &mut err,
+                );
+                let out = String::from_utf8(out).unwrap();
+                let err = String::from_utf8(err).unwrap();
+                (code, out, err)
+            })
+            .await
+            .unwrap();
+            assert_eq!(code, command::EXIT_OK, "{err}");
+            assert!(err.is_empty(), "{err}");
+            let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+            assert!(parsed.is_array() || parsed.is_object(), "{parsed}");
         }
     }
 
@@ -766,5 +1098,413 @@ async fn status_names_the_command_that_gets_past_the_state() {
             );
             assert!(shown.text.ends_with(&format!("\nway out: {said}\n")));
         }
+    }
+}
+
+#[cfg(test)]
+mod list_and_speed {
+    use super::*;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    struct Fixture<'a> {
+        id: &'a str,
+        repo: &'a str,
+        unit: &'a str,
+        host: &'a str,
+        platform: &'a str,
+        arch: &'a str,
+        status: &'a str,
+        wall_ms: u64,
+    }
+
+    fn run_row(f: Fixture<'_>, steps: Value) -> Value {
+        json!({
+            "v": 1,
+            "id": f.id,
+            "repo": f.repo,
+            "unit": f.unit,
+            "host": f.host,
+            "platform": f.platform,
+            "arch": f.arch,
+            "executor": "local",
+            "status": f.status,
+            "started_at": "20261218T172233Z",
+            "ended_at": "20261218T172419Z",
+            "wall_ms": f.wall_ms,
+            "log_dir": "",
+            "steps": steps,
+        })
+    }
+
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn list_filters_and_limit() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let rows = [
+            run_row(
+                Fixture {
+                    id: "20261218-100001-000001",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 1000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100002-000002",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "fail",
+                    wall_ms: 2000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100003-000003",
+                    repo: "hgl-ai",
+                    unit: "tester",
+                    host: "test-b",
+                    platform: "macos",
+                    arch: "aarch64",
+                    status: "pass",
+                    wall_ms: 3000,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100004-000004",
+                    repo: "other",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "windows",
+                    arch: "x86_64",
+                    status: "not-run",
+                    wall_ms: 0,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-100005-000005",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: 1500,
+                },
+                json!([]),
+            ),
+        ];
+        for row in rows {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        let list = async |args: &[&str]| -> Vec<String> {
+            let w = words(args);
+            let done = client(&tester, "list", &w, None).await.unwrap();
+            done.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            list(&[]).await,
+            [
+                "20261218-100005-000005",
+                "20261218-100004-000004",
+                "20261218-100003-000003",
+                "20261218-100002-000002",
+                "20261218-100001-000001",
+            ]
+        );
+        assert_eq!(
+            list(&["builder"]).await,
+            [
+                "20261218-100005-000005",
+                "20261218-100004-000004",
+                "20261218-100002-000002",
+                "20261218-100001-000001",
+            ]
+        );
+        let got = list(&["--repo", "other"]).await;
+        assert_eq!(got, ["20261218-100004-000004"]);
+        let got = list(&["--status", "fail"]).await;
+        assert_eq!(got, ["20261218-100002-000002"]);
+        let got = list(&["--platform", "macos"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--platform", "macos-arm64"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--platform=macos-aarch64"]).await;
+        assert_eq!(got, ["20261218-100003-000003"]);
+        let got = list(&["--limit", "2"]).await;
+        let two = ["20261218-100005-000005", "20261218-100004-000004"];
+        assert_eq!(got, two);
+        let combined = [
+            "--repo=hgl-ai",
+            "--status=pass",
+            "--platform=linux-x86_64",
+            "--limit=1",
+            "builder",
+        ];
+        let got = list(&combined).await;
+        assert_eq!(got, ["20261218-100005-000005"]);
+    }
+
+    #[test]
+    fn invalid_list_and_speed_flags_return_usage() {
+        let cases: &[&[&str]] = &[
+            &["test", "list", "--unknown"],
+            &["test", "list", "-x"],
+            &["test", "list", "a", "b"],
+            &["test", "list", "--repo"],
+            &["test", "list", "--repo", ""],
+            &["test", "list", "--repo", ".bad"],
+            &["test", "list", "--repo", "a", "--repo", "b"],
+            &["test", "list", "--status"],
+            &["test", "list", "--status", "bogus"],
+            &["test", "list", "--status", "pass", "--status", "fail"],
+            &["test", "list", "--platform"],
+            &["test", "list", "--platform", "bsd"],
+            &["test", "list", "--platform", "linux-ppc"],
+            &["test", "list", "--platform", "linux", "--platform", "macos"],
+            &["test", "list", "--limit"],
+            &["test", "list", "--limit", "0"],
+            &["test", "list", "--limit", "-1"],
+            &["test", "list", "--limit", "many"],
+            &["test", "list", "--limit", "1", "--limit", "2"],
+            &["test", "speed", "--unknown"],
+            &["test", "speed", "--repo", "hgl-ai"],
+            &["test", "speed", "a", "b"],
+            &["test", "speed", "--platform"],
+            &["test", "speed", "--platform", "plan9"],
+            &["test", "speed", "--platform", "linux", "--platform", "macos"],
+        ];
+        for case in cases {
+            let args = words(case);
+            let mut empty = std::io::empty();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command::run(&Test, &args, &mut empty, &mut out, &mut err);
+            let stderr = String::from_utf8_lossy(&err);
+            assert_eq!(code, command::EXIT_USAGE, "{case:?}: {stderr}");
+            assert!(out.is_empty(), "{case:?}");
+            assert!(!err.is_empty(), "{case:?}");
+        }
+        let err = parse_list_args(&words(&["--limit", "0"])).unwrap_err();
+        assert!(err.is::<command::Usage>(), "{err:?}");
+        let err = parse_speed_args(&words(&["--bad"])).unwrap_err();
+        assert!(err.is::<command::Usage>(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn speed_summarizes_passed_runs_excludes_non_passing_and_skips() {
+        let (hub, _) = MemoryHub::scripted();
+        let tester = hub.connect("tester");
+        let speed = async |args: &[&str]| -> Value {
+            let w = words(args);
+            let done = client(&tester, "speed", &w, None).await.unwrap();
+            done.value
+        };
+
+        // Empty hub produces an empty object.
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Failed, not-run, stopped, reused, and replaced runs are excluded.
+        let mut reused = run_row(
+            Fixture {
+                id: "20261218-090001-000001",
+                repo: "hgl-ai",
+                unit: "builder",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 99999,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 99999}]),
+        );
+        reused["reused"] = json!({
+            "from": "20261218-090000-000000",
+            "host": "test-a",
+            "how": "pass"
+        });
+        let mut replaced = run_row(
+            Fixture {
+                id: "20261218-090002-000002",
+                repo: "hgl-ai",
+                unit: "builder",
+                host: "test-a",
+                platform: "linux",
+                arch: "x86_64",
+                status: "pass",
+                wall_ms: 88888,
+            },
+            json!([{"name": "unit", "status": "pass", "wall_ms": 88888}]),
+        );
+        replaced["replaced"] = json!({"by": "20261218-100001-000001"});
+        let excluded = [
+            run_row(
+                Fixture {
+                    id: "20261218-090003-000003",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "fail",
+                    wall_ms: 77777,
+                },
+                json!([{"name": "unit", "status": "pass", "wall_ms": 77777}]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-090004-000004",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "not-run",
+                    wall_ms: 0,
+                },
+                json!([]),
+            ),
+            run_row(
+                Fixture {
+                    id: "20261218-090005-000005",
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host: "test-a",
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "stopped",
+                    wall_ms: 55555,
+                },
+                json!([{"name": "unit", "status": "stopped", "wall_ms": 55555}]),
+            ),
+            reused,
+            replaced,
+        ];
+        for row in excluded {
+            let name = format!("doc.tester.run.{}", row["id"].as_str().unwrap());
+            tester.doc_create(&name, row).await.unwrap();
+        }
+        assert_eq!(speed(&[]).await, json!({}));
+
+        // Ten passed runs on linux-x86_64 across two hosts, with skipped steps.
+        for i in 1u64..=10 {
+            let host = if i % 2 == 0 { "test-b" } else { "test-a" };
+            let integration = if i <= 5 {
+                json!({"name": "integration", "status": "pass", "wall_ms": i * 500})
+            } else {
+                json!({"name": "integration", "status": "skipped", "wall_ms": 0})
+            };
+            let steps = json!([
+                {"name": "unit", "status": "pass", "wall_ms": i * 100},
+                integration,
+                {"name": "nightly", "status": "skipped", "wall_ms": 0},
+            ]);
+            let id = format!("20261218-1000{i:02}-0000{i:02}");
+            let row = run_row(
+                Fixture {
+                    id: &id,
+                    repo: "hgl-ai",
+                    unit: "builder",
+                    host,
+                    platform: "linux",
+                    arch: "x86_64",
+                    status: "pass",
+                    wall_ms: i * 1000,
+                },
+                steps,
+            );
+            let name = format!("doc.tester.run.{id}");
+            tester.doc_create(&name, row).await.unwrap();
+        }
+
+        // A passed run whose only step was skipped (e.g., path-filtered plan).
+        let all_skipped = run_row(
+            Fixture {
+                id: "20261218-110001-000001",
+                repo: "hgl-ai",
+                unit: "tester",
+                host: "mac-a",
+                platform: "macos",
+                arch: "aarch64",
+                status: "pass",
+                wall_ms: 50,
+            },
+            json!([{"name": "only", "status": "skipped", "wall_ms": 0}]),
+        );
+        let name = "doc.tester.run.20261218-110001-000001";
+        tester.doc_create(name, all_skipped).await.unwrap();
+
+        let report = speed(&[]).await;
+        assert_eq!(
+            report["hgl-ai/builder/linux-x86_64"],
+            json!({
+                "count": 10,
+                "median_ms": 5500.0,
+                "p90_ms": 9000,
+                "max_ms": 10000,
+                "hosts": ["test-a", "test-b"],
+                "steps": {
+                    "integration": {
+                        "count": 5,
+                        "median_ms": 1500.0,
+                        "p90_ms": 2500,
+                        "max_ms": 2500
+                    },
+                    "unit": {
+                        "count": 10,
+                        "median_ms": 550.0,
+                        "p90_ms": 900,
+                        "max_ms": 1000
+                    }
+                }
+            })
+        );
+        let steps = &report["hgl-ai/builder/linux-x86_64"]["steps"];
+        assert!(steps.get("nightly").is_none());
+        assert_eq!(
+            report["hgl-ai/tester/macos-aarch64"],
+            json!({
+                "count": 1,
+                "median_ms": 50.0,
+                "p90_ms": 50,
+                "max_ms": 50,
+                "hosts": ["mac-a"],
+                "steps": {}
+            })
+        );
+
+        let by_unit = speed(&["builder"]).await;
+        assert_eq!(by_unit.as_object().unwrap().len(), 1);
+        assert!(by_unit.get("hgl-ai/builder/linux-x86_64").is_some());
+
+        let by_platform = speed(&["--platform", "macos-arm64"]).await;
+        assert_eq!(by_platform.as_object().unwrap().len(), 1);
+        assert!(by_platform.get("hgl-ai/tester/macos-aarch64").is_some());
+
+        let none = speed(&["builder", "--platform", "macos"]).await;
+        assert_eq!(none, json!({}));
     }
 }
