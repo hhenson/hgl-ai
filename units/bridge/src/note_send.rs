@@ -27,6 +27,10 @@ pub(super) struct Handler {
     pub turn: String,
     /// The command's turn, which its warnings name.
     pub job: String,
+    /// The command was told that its preparation is accepted, or is about to
+    /// be. One that is only saved is evidence for the recovery, and lets the
+    /// command do nothing. It is not kept: the command ends with this bridge.
+    pub confirmed: AtomicBool,
     /// What the answer is about, where the turn was given a contract read.
     pub read: Option<kit::About>,
     /// Its answer went out, or may have.
@@ -75,6 +79,16 @@ pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
         role,
         "implementor" | "reviewer" | "debugger" | "test-writer" | "pin-updater"
     );
+    // It writes in a thread and reads. What it wants done goes through unit owner's gate.
+    if role == deputy::ROLE {
+        return match kind {
+            "evt.roles.run" => Some(2),
+            "evt.roles.question" | "req.forge.find" | "req.builder.log" | "req.tester.log" => {
+                Some(1)
+            }
+            _ => None,
+        };
+    }
     match kind {
         "evt.roles.ready" if matches!(role, "implementor" | "pin-updater") => Some(1),
         "evt.roles.receipt" if role == "reviewer" => Some(2),
@@ -122,7 +136,7 @@ fn public(name: &str) -> bool {
 
 /// Whether `id` names a thread that a role's words of this type may go to: a
 /// question (`q-`), or for a message also a conversation (`c-`).
-fn is_thread(id: &str, words: &Value) -> bool {
+pub(super) fn is_thread(id: &str, words: &Value) -> bool {
     let token = id
         .strip_prefix("q-")
         .or_else(|| id.strip_prefix("c-").filter(|_| words == "message"));
@@ -190,6 +204,7 @@ impl Handler {
             doc,
             turn,
             job,
+            confirmed: Default::default(),
             read: None,
             answered: AtomicBool::new(false),
             warning,
@@ -202,9 +217,9 @@ impl Handler {
     }
 
     /// Nothing goes out for a turn that the document no longer shows, as
-    /// after a bind wrote it over, nor for one that has not prepared. A
-    /// control seat's lease is fenced by the revision of each of its own
-    /// writes.
+    /// after a bind wrote it over, nor for one whose preparation is not saved
+    /// and confirmed. A control seat's lease is fenced by the revision of each
+    /// of its own writes.
     async fn current(&self) -> Result<()> {
         if !seat::is_bound(&self.cfg.name) {
             return Ok(());
@@ -216,6 +231,10 @@ impl Handler {
     fn may_send(&self, turn: &Value) -> Result<()> {
         ensure!(turn["id"] == self.turn, "turn ended");
         ensure!(self.prepared_turn(turn), "the turn has not prepared");
+        ensure!(
+            self.confirmed.load(Ordering::Acquire),
+            "the turn's preparation is not confirmed"
+        );
         Ok(())
     }
 
@@ -454,6 +473,14 @@ impl Handler {
         Ok(())
     }
 
+    /// The note that started the turn.
+    async fn started_by(&self) -> Result<Value> {
+        let doc = self.bus.record(&self.doc).await?;
+        let turn = &doc.value["turn"];
+        ensure!(turn["id"] == self.turn, "turn ended");
+        Ok(turn["notes"][0].clone())
+    }
+
     pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
         let asks = next
             .as_object_mut()
@@ -555,6 +582,13 @@ impl Handler {
         if kind == "evt.roles.question" {
             let thread = about.ask.as_deref().context("missing thread")?;
             ensure!(is_thread(thread, &body["type"]), "invalid thread");
+            ensure!(
+                body.get("note").is_none(),
+                "only the bridge names the note that started the turn"
+            );
+            if deputy::is(&self.cfg) && body["type"] == "message" {
+                body["note"] = self.started_by().await?;
+            }
         }
         if kind == "evt.roles.run" {
             // Roles names the binding of a worker's or a topic's usage.
@@ -990,6 +1024,16 @@ mod relay_tests {
         }
         assert_eq!(version("triage", "req.forge.find"), Some(2));
         assert_eq!(version("triage", "req.forge.write"), Some(3));
+        for kind in [
+            "req.forge.write",
+            "req.builder.run",
+            "req.tester.run",
+            "evt.roles.asked",
+            "evt.roles.done",
+        ] {
+            assert_eq!(version(deputy::ROLE, kind), None, "{kind}");
+        }
+        assert_eq!(version(deputy::ROLE, "req.forge.find"), Some(1));
     }
 
     fn relay(role: &str) -> (Player, Handler) {
@@ -1070,7 +1114,7 @@ mod relay_tests {
         (p, handler)
     }
 
-    /// Save the preparation of [`bound_relay`]'s turn.
+    /// Save the preparation of [`bound_relay`]'s turn, and confirm it.
     async fn prepare(handler: &Handler) {
         let key = seat::document("worker.debug.demo.12");
         let hub = &handler.bus.hub;
@@ -1078,6 +1122,7 @@ mod relay_tests {
         let mut next = live.value;
         next["turn"]["prepared"] = json!({});
         hub.doc_update(&key, next, live.revision).await.unwrap();
+        handler.confirmed.store(true, Ordering::Release);
     }
 
     /// The contract's new issue, in the repository of [`bound_relay`]'s task.
@@ -1310,6 +1355,7 @@ mod relay_tests {
         next["turn"]["id"] = json!(turn);
         next["turn"]["binding"] = json!(1);
         next["turn"]["prepared"] = json!({});
+        handler.confirmed.store(true, Ordering::Release);
         let hub = &handler.bus.hub;
         hub.doc_update(&key, next, live.revision).await.unwrap();
         let builder = p.connect(&p.identity("builder"));
@@ -1377,6 +1423,7 @@ mod relay_tests {
         let key = seat::document(name);
         handler.cfg.name = name.into();
         handler.cfg.role = "designer".into();
+        handler.confirmed.store(true, Ordering::Release);
         let turn = "20261219T120000Z-one-desk-demo-12-1";
         (handler.turn, handler.job) = (turn.into(), turn.into());
         let host = kit::testing::player::PLAYED_HOST;
@@ -1483,6 +1530,7 @@ mod relay_tests {
         let (mut p, mut handler) = bound_relay().await;
         handler.cfg.name = "topic.architect.demo.12".into();
         handler.cfg.role = "architect".into();
+        handler.confirmed.store(true, Ordering::Release);
         // The turn's own login, which the seat's row may have left since.
         handler.cfg.binding["account"] = json!("login-a");
         let key = seat::document(&handler.cfg.name);
@@ -1532,6 +1580,14 @@ mod relay_tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// The body of an example of this type, as the role gives it: the bridge alone names the
+    /// note, so an event that has one is not a role's own words.
+    fn as_a_role_says<'a>(examples: &'a [kit::testing::player::Example], kind: &str) -> &'a Value {
+        let mut bodies = examples.iter().map(|e| &e.value["body"]);
+        let own = bodies.find(|body| body["type"] == kind && body.get("note").is_none());
+        own.unwrap()
+    }
+
     const READ_TOPIC: &str = "topic.designer.demo.12";
 
     /// A designer's topic whose turn took the coordinator's request for a contract read,
@@ -1543,6 +1599,7 @@ mod relay_tests {
         handler.cfg.name = READ_TOPIC.into();
         handler.cfg.role = "designer".into();
         handler.read = Some(serde_json::from_value(about.clone()).unwrap());
+        handler.confirmed.store(true, Ordering::Release);
         let key = seat::document(READ_TOPIC);
         let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
             "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
@@ -1724,11 +1781,7 @@ mod relay_tests {
         let (p, handler) = relay("designer");
         let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
         for kind in ["ask", "message", "withdraw"] {
-            let body = &examples
-                .iter()
-                .find(|e| e.value["body"]["type"] == kind)
-                .unwrap()
-                .value["body"];
+            let body = as_a_role_says(&examples, kind);
             let mut message = json!({"kind":"evt.roles.question","body":body});
             assert!(handler.send(&message).await.is_err());
             message["about"] = json!({"ask":"not-a-thread"});
@@ -1752,11 +1805,7 @@ mod relay_tests {
         let (mut p, handler) = relay("controller");
         let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
         for kind in ["ask", "message", "withdraw"] {
-            let body = &examples
-                .iter()
-                .find(|e| e.value["body"]["type"] == kind)
-                .unwrap()
-                .value["body"];
+            let body = as_a_role_says(&examples, kind);
             let message = |thread: &str| json!({"kind":"evt.roles.question","body":body,"about":{"ask":thread}});
             for bad in ["c-1234abc", "c-1234abcg", "c-1234abcd5", "d-1234abcd"] {
                 let refused = handler.send(&message(bad)).await.unwrap_err();
@@ -2104,6 +2153,102 @@ mod relay_tests {
         }
     }
 
+    /// The turn's mark is written with the draft and goes with it, and the bridge names the
+    /// note that a message answers.
+    #[tokio::test(start_paused = true)]
+    async fn the_deputy_has_spoken_only_where_its_event_goes_out() {
+        let (_, mut handler) = relay(deputy::ROLE);
+        let (hub, _) = MemoryHub::scripted();
+        hub.unit("bridge", "bridge", true);
+        handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+        handler.doc.lock().await.value["serving"] = json!("first");
+        let mut message = question();
+        message["body"] = json!({"type":"message","text":"Yes.","note":"another"});
+        assert!(handler.send(&message).await.is_err());
+        let value = handler.doc.lock().await.value.clone();
+        assert!(value["turn"].get("spoke").is_none());
+
+        message["body"].as_object_mut().unwrap().remove("note");
+        assert!(handler.send(&message).await.is_err());
+        let value = handler.doc.lock().await.value.clone();
+        assert_eq!(value["turn"]["spoke"], json!([]));
+
+        hub.grant("bridge", "evt.roles.>");
+        let sent = handler.send(&message).await.unwrap();
+        let value = handler.doc.lock().await.value.clone();
+        assert_eq!(value["turn"]["spoke"], json!([sent["id"]]));
+        assert_eq!(hub.stored()[0].decode().unwrap().body["note"], "one");
+    }
+
+    /// A stop came between the draft of the only message and its publication. What follows
+    /// the turn is decided once a replay has sent the draft, or the hub has refused it.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_decides_a_deputys_death_after_its_drafts_are_settled() {
+        for published in [false, true] {
+            let (_, mut handler) = relay(deputy::ROLE);
+            let (hub, _) = MemoryHub::scripted();
+            hub.unit("bridge", "bridge", true);
+            handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+            let (seat, id) = (handler.cfg.seat(), handler.turn.clone());
+            let key = {
+                let mut doc = handler.doc.lock().await;
+                doc.value["serving"] = json!("first");
+                let turn = &mut doc.value["turn"];
+                let at = turn["started_at"].clone();
+                turn["answers"] = json!([]);
+                turn["start"] = json!({"phase":"started","id":id,"host":"first","seat":seat,
+                    "role":deputy::ROLE,"family":"gpt","started_at":at,"can_write":false,
+                    "notes":[{"id":"one"}]});
+                turn["notice"] = json!({"note":"one","seat":seat,"kind":"note.said",
+                    "sender":"owner","state":"taken"});
+                doc.name.clone()
+            };
+            let end = json!({"kind":"turn","turn":id});
+            let note = json!({"note":"one","seat":seat,"end":end});
+            let writer = &handler.bus.hub;
+            writer
+                .doc_create("doc.bridge.note.one", note)
+                .await
+                .unwrap();
+            hub.cut(&key, 1); // The draft is written, and nothing after it.
+            let mut message = question();
+            message["body"] = json!({"type":"message","text":"Yes."});
+            let error = handler.send(&message).await.unwrap_err();
+            assert!(error.is::<requests::Unknown>());
+
+            let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+            let mut activity = Activity::default();
+            let done = completion::recover(&handler.bus, &mut doc, None, &mut activity, None).await;
+            assert!(done.unwrap());
+            assert!(doc.value.get("turn").is_none() && doc.value.get("again").is_none());
+            assert!(doc.value["turns"][0].get("died").is_none());
+            assert!(deputy::keeps(&doc.value, "one"));
+            let event = events::pending(&doc.value).unwrap().remove(0);
+            drop(doc);
+
+            if published {
+                hub.grant("bridge", "evt.roles.>");
+            }
+            let name = &handler.cfg.name;
+            let replay = event.replay(&handler.bus, &handler.doc, name).await;
+            let refused = matches!(replay.unwrap(), events::Replay::Refused);
+            assert_eq!(refused, !published);
+            let mut doc = handler.doc.lock().await;
+            let mut next = doc.value.clone();
+            let over = deputy::resolve(&mut next);
+            assert_eq!(over.len(), usize::from(published));
+            assert_eq!(deputy::owed(&next, "one").is_some(), !published);
+            doc.save(&handler.bus, next).await.unwrap();
+            completion::publish_owed(&handler.bus, &mut doc)
+                .await
+                .unwrap();
+            let told = hub.stored().into_iter().map(|s| s.decode().unwrap());
+            let told: Vec<_> = told.filter(|m| m.body.get("reason").is_some()).collect();
+            assert_eq!(told.len(), usize::from(published));
+            assert!(doc.value["turns"][0].get("untold").is_none());
+        }
+    }
+
     async fn interrupted_refusal() -> (MemoryHub, Handler, String, String) {
         let (_, mut handler) = relay("designer");
         let (hub, _) = MemoryHub::scripted();
@@ -2262,6 +2407,7 @@ mod relay_tests {
             renewed: false,
             done: None,
             known: Default::default(),
+            desk: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -2377,6 +2523,7 @@ mod relay_tests {
             renewed: false,
             done: None,
             known: Default::default(),
+            desk: Default::default(),
             cfg: handler.cfg.clone(),
             _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                 .unwrap()
@@ -2585,6 +2732,7 @@ mod relay_tests {
                     renewed: false,
                     done: None,
                     known: Default::default(),
+                    desk: Default::default(),
                     cfg: handler.cfg.clone(),
                     _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
                         .unwrap()

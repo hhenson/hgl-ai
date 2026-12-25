@@ -689,6 +689,21 @@ fn a_guards_stop_holds_and_an_owners_waiver_sets_aside_the_stop_alone() {
         .guard(|g| g["limits"][0]["window"] = json!("week"))
         .not("no figure of all week");
 
+    // The window at the stop says when it is over, as one that is spent does.
+    let resets = |pct: f64, stop: f64| {
+        let c = used(pct)
+            .found(|f| f["buckets"][0]["resets_at"] = json!("20261218T180000Z"))
+            .guard(|g| g["limits"][0]["stop_at_pct"] = json!(stop));
+        let now = parse_stamp(NOW).unwrap();
+        let state = &c.state;
+        state
+            .logins
+            .resets("main", &c.cfg.binding, &state.rules, now)
+    };
+    assert_eq!(resets(90.0, 85.0), parse_stamp("20261218T180000Z"));
+    assert_eq!(resets(100.0, 100.0), parse_stamp("20261218T180000Z"));
+    assert_eq!(resets(84.0, 85.0), None);
+
     let waiver = |issue: u64, account: &str| json!([{"task":{"repo":"Demo","issue":issue},"account":account,"owner_comment":1}]);
     let waived = |pct, w: Value| used(pct).guard(|g| g["waivers"] = w);
     waived(95.0, waiver(12, FIRST)).allows();

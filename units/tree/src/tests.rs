@@ -3081,13 +3081,20 @@ fn detached_recovery_verifies_the_verdict_and_rolls_back_ref_failures() {
         "update-ref",
     ] {
         std::fs::write(&marker, command).unwrap();
-        assert!(
-            matches!(
-                faulty.refresh_branch(&c.dir, &c.file).unwrap(),
-                Refresh::Blocked { .. }
-            ),
-            "{command}"
-        );
+        let refreshed = faulty.refresh_branch(&c.dir, &c.file);
+        // Only a move that Git refused says something of the checkout. A failed lookup
+        // stays an error (hgl-ai#3088).
+        if ["read-tree", "update-ref"].contains(&command) {
+            assert!(
+                matches!(refreshed, Ok(Refresh::Blocked { .. })),
+                "{command}: {refreshed:?}"
+            );
+        } else {
+            assert!(
+                matches!(refreshed, Err(TreeError::BranchBlocked(_))),
+                "{command}: {refreshed:?}"
+            );
+        }
         check_preserved();
     }
     // Git refuses the final attachment after the local branch and index moved.

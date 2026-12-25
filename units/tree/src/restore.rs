@@ -14,6 +14,15 @@ fn blocked(why: &str) -> TreeError {
     TreeError::BranchBlocked(format!("detached checkout: {why}"))
 }
 
+/// The checkout's own state is in the way, and it is as it was. [`blocked`] is every other
+/// failure, such as a lookup without an answer.
+fn stuck(why: &str) -> TreeError {
+    TreeError::RefreshBlocked {
+        why: format!("detached checkout: {why}"),
+        files: Vec::new(),
+    }
+}
+
 impl Trees {
     /// Only the origin's advertised branch heads count. Local tracking refs can outlive
     /// their branches, and refs under origin/pr can be review-only fetches.
@@ -78,7 +87,7 @@ impl Trees {
         let target = if branch.is_empty() {
             String::new()
         } else {
-            target.ok_or_else(|| blocked("registered branch is missing on origin"))?
+            target.ok_or_else(|| stuck("registered branch is missing on origin"))?
         };
         tips.sort_unstable();
         tips.dedup();
@@ -185,14 +194,16 @@ impl Trees {
             .map_err(|_| blocked("could not verify branch ownership"))?
             .is_some()
         {
-            return Err(blocked("another tree holds the local branch"));
+            return Err(stuck("another tree holds the local branch"));
         }
-        let head = self.head_and_state(&src).map_err(|why| blocked(&why))?;
+        let head = self.head_and_state(&src).map_err(|why| stuck(&why))?;
         let (target, tips) = self.pushed_heads(&src, &f.repo, branch)?;
         if expected.is_some_and(|oid| oid != target) {
             return Err(blocked("origin changed since the PR head was verified"));
         }
-        self.prove_pushed(&src, &head, &tips, "HEAD has unpushed work")?;
+        if !self.is_pushed(&src, &head, &tips)? {
+            return Err(stuck("HEAD has unpushed work"));
+        }
         let local_ref = format!("refs/heads/{local}");
         let old = if self
             .has_ref(&src, &local_ref)
@@ -204,18 +215,23 @@ impl Trees {
                 .code
                 != Some(1)
             {
-                return Err(blocked("local branch is not a direct ref"));
+                return Err(stuck("local branch is not a direct ref"));
             }
             let oid = self
                 .rev(&src, &local_ref)
                 .map_err(|_| blocked("cannot read the local branch tip"))?;
-            self.prove_pushed(&src, &oid, &tips, "local branch has unpushed work")?;
+            if !self.is_pushed(&src, &oid, &tips)? {
+                return Err(stuck("local branch has unpushed work"));
+            }
             Some(oid)
         } else {
             None
         };
         self.checkout_is_clean(&src, &head)
-            .map_err(|why| blocked(&crate::refresh_label(&why)))?;
+            .map_err(|why| TreeError::RefreshBlocked {
+                why: format!("detached checkout: {}", crate::refresh_label(&why)),
+                files: self.edits(&src),
+            })?;
         if self.git.output(&src, ["symbolic-ref", "-q", "HEAD"])?.code != Some(1) {
             return Err(blocked("HEAD is no longer detached"));
         }
@@ -241,7 +257,7 @@ impl Trees {
             )
         };
         self.vacating(src, &[target], Fill::Worker, || {
-            checkout(head, target).map_err(|_| blocked("could not check out the origin tip"))?;
+            checkout(head, target).map_err(|_| stuck("could not check out the origin tip"))?;
             if let Err(e) = self.attach_restored_branch(src, local_ref, old, target) {
                 checkout(target, head)
                     .map_err(|_| blocked("could not roll back checkout after ref update failed"))?;
@@ -250,7 +266,7 @@ impl Trees {
             Ok(())
         })
         .map_err(|e| match e {
-            e @ TreeError::BranchBlocked(_) => e,
+            e @ (TreeError::BranchBlocked(_) | TreeError::RefreshBlocked { .. }) => e,
             _ => blocked("could not clear the directories of replaced submodules"),
         })
     }
@@ -271,7 +287,7 @@ impl Trees {
             )
         };
         update(&[local_ref, target, old.unwrap_or("")])
-            .map_err(|_| blocked("could not update the verified local branch"))?;
+            .map_err(|_| stuck("could not update the verified local branch"))?;
         if self
             .git
             .run(
@@ -295,7 +311,7 @@ impl Trees {
         undo.map_err(|_| {
             blocked("could not roll back the local branch after HEAD refused attachment")
         })?;
-        Err(blocked("could not attach HEAD to the local branch"))
+        Err(stuck("could not attach HEAD to the local branch"))
     }
 }
 

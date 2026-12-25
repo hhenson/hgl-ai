@@ -617,6 +617,32 @@ impl Trees {
         self.check_changes(src, head, false).map(|_| ())
     }
 
+    /// A sample of the paths that keep the checkout from being clean, for display. Empty where
+    /// they cannot be read.
+    pub(super) fn edits(&self, src: &Path) -> Vec<String> {
+        let args = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ];
+        let Ok(status) = self.pinned(src, &args) else {
+            return Vec::new();
+        };
+        let modules = self.has_modules(src).unwrap_or(true);
+        status
+            .split_terminator('\0')
+            .filter_map(|entry| Some((entry.get(..2)?, entry.get(3..)?)))
+            .filter(|(state, path)| *state != "!!" || !is_build_output(src, path))
+            .filter(|(_, path)| !(modules && self.untouched(src, path.trim_end_matches('/'))))
+            .map(|(_, path)| crate::refresh_label(path))
+            .take(crate::MAX_FILES)
+            .collect()
+    }
+
     /// For override salvage, permit only changes the patch can capture. Keep
     /// checking later paths even after the first patchable edit.
     pub(super) fn check_changes(

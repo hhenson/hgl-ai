@@ -300,8 +300,7 @@ impl Trees {
                 }
                 let recovers = ask.recover.is_some() && reused && !p.file(task)?.review;
                 match self.worker(p, task, &ask, request, delivery) {
-                    Err(e) if recovers => {
-                        let (why, files) = self.blocked_refresh(p, e)?;
+                    Err(TreeError::RefreshBlocked { why, files }) if recovers => {
                         // Its submodules stay as they are too.
                         let _guard = self.lock_clone(&p.repo)?;
                         self.guard_place(p)?;
@@ -351,20 +350,6 @@ impl Trees {
         self.verify_checkout(&place.dir, &place.repo)?;
         let src = place.dir.join("src");
         self.guard_stash(&self.layout.clone_dir(&place.repo)?, &src)
-    }
-
-    /// Why the branch of a kept tree could not be refreshed, and the files in the way. Any
-    /// other error, such as a forge that does not answer, stays one.
-    fn blocked_refresh(&self, place: &Place, e: TreeError) -> Result<(String, Vec<String>)> {
-        match e {
-            TreeError::RefreshBlocked { why, files } => Ok((why, files)),
-            TreeError::BranchBlocked(why) => Ok((why, Vec::new())),
-            // Git itself refuses to move a checkout whose merge or rebase has not ended.
-            e => match self.head_and_state(&place.dir.join("src")) {
-                Err(why) => Ok((why, Vec::new())),
-                Ok(_) => Err(e),
-            },
-        }
     }
 
     /// Before anything moves the checkout: its paths are still those of the stopped fill.
@@ -590,10 +575,13 @@ impl Trees {
                 && f.branch.as_deref() != Some(&branch)
             {
                 if ask.recover.is_some() {
-                    return Err(TreeError::BranchBlocked(format!(
-                        "requested branch {} is not the tree's own",
-                        refresh_label(&branch)
-                    )));
+                    return Err(TreeError::RefreshBlocked {
+                        why: format!(
+                            "requested branch {} is not the tree's own",
+                            refresh_label(&branch)
+                        ),
+                        files: Vec::new(),
+                    });
                 }
                 return Err(TreeError::BranchBlocked(format!(
                     "requested branch differs from the working tree: where the checkout is \

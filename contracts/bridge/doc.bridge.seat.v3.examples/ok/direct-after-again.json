@@ -1,0 +1,23 @@
+{
+  "seat": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+  "repo": "demo",
+  "issue": 7,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[designer-demo#7]"
+    }
+  ],
+  "asks": [
+    {
+      "id": "ask-topic-test",
+      "kind": "test",
+      "ref": "20261220-111200-cd0012",
+      "turn": "20261220T110000Z-host-a-designer-demo-7-1-1"
+    }
+  ],
+  "handoff": {"revision": 1, "turn": "20261220T110000Z-host-a-designer-demo-7-1-1"}
+}

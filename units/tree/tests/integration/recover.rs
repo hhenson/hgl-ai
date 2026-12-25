@@ -57,9 +57,7 @@ fn blocked(f: &Fixture, tree: &Path, ask: Value) -> Value {
     let before = look();
     let mut same = without(ask.clone());
     same["user"] = turn("impl");
-    let (code, refused) = f.call(&["make"], same);
-    assert_eq!(code, 1, "{refused}");
-    assert!(refused.get("refresh").is_none(), "{refused}");
+    f.err(&["make"], same, "not-clean");
 
     // A retry gets the same answer.
     let mut answers = Vec::new();
@@ -212,15 +210,26 @@ fn another_requested_branch_comes_back_as_a_result() {
     assert_eq!(refresh, json!({"blocked":why,"files":[]}));
 }
 
-/// The owed turn stopped in a merge, and Git then refuses to move the checkout.
+/// The owed turn stopped in a merge.
+fn begin_merge(f: &Fixture, src: &Path) {
+    let mut merge = testing::IDENTITY.to_vec();
+    merge.extend(["merge", "--no-commit", "--no-ff", "origin/main"]);
+    f.git.run(src, merge).unwrap();
+}
+
+/// `ask` fails with `code`, and the tree is still the owed turn's.
+fn still_owed(f: &Fixture, ask: Value, code: &str) {
+    f.err(&["make"], ask, code);
+    assert_eq!(f.ok(&["list"], Value::Null)[0]["user"], turn("impl"));
+}
+
+/// Git refuses to move such a checkout.
 #[test]
 fn a_merge_that_has_not_ended_comes_back_as_a_result() {
     let f = Fixture::new();
     let tree = f.topic();
     let src = tree.join("src");
-    let mut merge = testing::IDENTITY.to_vec();
-    merge.extend(["merge", "--no-commit", "--no-ff", "origin/main"]);
-    f.git.run(&src, merge).unwrap();
+    begin_merge(&f, &src);
     advance(&f, "later");
     let refresh = blocked(&f, &tree, recovery());
     let why = "an operation is in progress (MERGE_HEAD)";
@@ -236,11 +245,80 @@ fn a_recovery_without_the_forge_is_an_error_that_changes_nothing() {
     let f = Fixture::new();
     f.topic();
     f.disconnect();
-    f.err(&["make"], recovery(), "tree");
-    assert_eq!(f.ok(&["list"], Value::Null)[0]["user"], turn("impl"));
+    still_owed(&f, recovery(), "tree");
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
     f.ok(&["make"], recovery());
     assert_eq!(f.ok(&["list"], Value::Null)[0]["user"], next());
+}
+
+/// A merge that has not ended hides neither a forge that is away nor a bad request.
+#[test]
+fn a_merge_does_not_turn_another_error_into_a_result() {
+    let f = Fixture::new();
+    let tree = f.topic();
+    begin_merge(&f, &tree.join("src"));
+    let mut empty = verdict(&f.head);
+    empty["create"]["verdict_heads"] = json!([]);
+    still_owed(&f, empty, "bad-request");
+    f.disconnect();
+    still_owed(&f, recovery(), "tree");
+}
+
+#[test]
+fn a_detached_checkout_without_the_forge_is_an_error() {
+    let f = Fixture::new();
+    let src = f.topic().join("src");
+    f.git.run(&src, ["checkout", "--detach"]).unwrap();
+    f.disconnect();
+    still_owed(&f, recovery(), "not-clean");
+}
+
+/// The verdict is of a head that a push replaced: the request is stale, not the checkout.
+#[test]
+fn a_stale_verdict_is_an_error() {
+    let f = Fixture::new();
+    f.topic();
+    f.rebase_topic();
+    still_owed(&f, verdict(&f.head), "not-clean");
+}
+
+#[test]
+fn a_push_of_another_root_comes_back_as_a_result() {
+    for pr in [false, true] {
+        let f = Fixture::new();
+        let tree = f.topic();
+        f.git
+            .run(&f.seed, ["checkout", "--orphan", "root"])
+            .unwrap();
+        f.git
+            .run(&f.seed, ["rm", "-r", "-f", "--quiet", "."])
+            .unwrap();
+        let pushed = commit(&f.git, &f.seed, "topic", "root", "root");
+        f.git
+            .run(&f.seed, ["push", "--force", "origin", "root:topic"])
+            .unwrap();
+        let ask = if pr { verdict(&pushed) } else { recovery() };
+        let refresh = blocked(&f, &tree, ask);
+        let why = refresh["blocked"].as_str().unwrap();
+        assert!(why.contains("has diverged from origin/topic"), "{why}");
+        let files = refresh["files"].as_array().unwrap();
+        assert!(files.contains(&json!("topic")), "{files:?}");
+    }
+}
+
+#[test]
+fn edits_in_a_detached_checkout_come_back_as_a_result() {
+    for pr in [false, true] {
+        let f = Fixture::new();
+        let tree = f.topic();
+        let src = tree.join("src");
+        f.git.run(&src, ["checkout", "--detach"]).unwrap();
+        fs::write(src.join("topic"), "edit").unwrap();
+        let ask = if pr { verdict(&f.head) } else { recovery() };
+        let refresh = blocked(&f, &tree, ask);
+        let why = "detached checkout: uncommitted changes";
+        assert_eq!(refresh, json!({"blocked":why,"files":["topic"]}));
+    }
 }
 
 #[test]

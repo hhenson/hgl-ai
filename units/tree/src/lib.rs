@@ -7,7 +7,6 @@ mod keep;
 mod lock;
 mod model;
 mod place;
-mod redact;
 mod reopen;
 mod retire;
 mod task_tree;
@@ -28,7 +27,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::redact::single_line;
+use hgl_ai_kit::redact::single_line;
 
 pub use git::Git;
 
@@ -73,8 +72,9 @@ pub enum TreeError {
     MissingCommit(String),
     #[error("{0}")]
     BranchBlocked(String),
-    /// A kept tree's branch could not be brought to the pushed one. `files` is a sample of
-    /// what stands in the way.
+    /// The state of a kept checkout, which stays as it was, keeps its branch from the pushed
+    /// one. `files` is a sample of what stands in the way. No failed lookup is one of these:
+    /// a turn that recovers gets the tree on this error alone.
     #[error("{why}")]
     RefreshBlocked { why: String, files: Vec<String> },
     /// An earlier removal took the place. With the receipt of that removal, for the operator.
@@ -564,9 +564,10 @@ impl Trees {
             return self.restore_detached(dir, file, Some(pushed));
         }
         let Some(local) = on.stdout.trim().strip_prefix("refs/heads/") else {
-            return Err(TreeError::BranchBlocked(
-                "HEAD is detached from the task branch".into(),
-            ));
+            return Err(TreeError::RefreshBlocked {
+                why: "HEAD is detached from the task branch".into(),
+                files: Vec::new(),
+            });
         };
         // An earlier manual recovery may already have checked out the PR branch here.
         // Keep that checkout only if it is the task's own.
@@ -577,9 +578,10 @@ impl Trees {
                     .map_err(failed)?
                     .is_some())
         {
-            return Err(TreeError::BranchBlocked(
-                "HEAD is on a different task branch".into(),
-            ));
+            return Err(TreeError::RefreshBlocked {
+                why: "HEAD is on a different task branch".into(),
+                files: Vec::new(),
+            });
         }
         let unchanged = file.branch.as_deref() == Some(branch) && file.local() == Some(local);
         if let Refresh::Blocked { why, files, .. } = self
@@ -1620,14 +1622,15 @@ impl Trees {
         let local = f.local().unwrap_or(branch);
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
         if on.code == Some(1) {
-            if let Err(e) = self.restore_detached(dir, f, None) {
-                return Ok(Refresh::Blocked {
-                    why: single_line(&e.to_string(), 512),
-                    files: Vec::new(),
+            return match self.restore_detached(dir, f, None) {
+                Ok(()) => Ok(Refresh::Current),
+                Err(TreeError::RefreshBlocked { why, files }) => Ok(Refresh::Blocked {
+                    why,
+                    files,
                     omitted_files: 0,
-                });
-            }
-            return Ok(Refresh::Current);
+                }),
+                Err(e) => Err(e),
+            };
         }
         let on = on.stdout.trim();
         if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
@@ -1689,12 +1692,19 @@ impl Trees {
         };
         let theirs = changed(&head, pushed)?;
         if !is_ancestor(&head, pushed)? {
-            let base = self
-                .git
-                .run(src, ["merge-base", &head, pushed])?
-                .trim()
-                .to_string();
-            let (ours, theirs) = (changed(&base, &head)?, changed(&base, pushed)?);
+            let found = self.git.output(src, ["merge-base", &head, pushed])?;
+            let (ours, theirs) = match (found.code, found.stdout.trim()) {
+                (Some(0), base) => (changed(base, &head)?, changed(base, pushed)?),
+                // No common ancestor, as after a push of another root: all that differs.
+                (Some(1), "") => (theirs.clone(), theirs),
+                (code, _) => {
+                    return Err(TreeError::Git {
+                        args: format!("merge-base {head} {pushed}"),
+                        code,
+                        stderr: found.stderr.trim().to_string(),
+                    });
+                }
+            };
             let (files, omitted_files) = colliding(ours.iter().map(Vec::as_slice), &theirs);
             return Ok(Refresh::Blocked {
                 why: format!(
@@ -1750,9 +1760,20 @@ impl Trees {
             "--quiet",
             pushed,
         ];
-        self.vacating(src, &[pushed], submodule::Fill::Worker, || {
+        let moved = self.vacating(src, &[pushed], submodule::Fill::Worker, || {
             self.git.run(src, args)
-        })?;
+        });
+        if let Err(e) = moved {
+            // Git moves no checkout whose merge or rebase has not ended.
+            return match self.head_and_state(src) {
+                Err(why) => Ok(Refresh::Blocked {
+                    why,
+                    files: Vec::new(),
+                    omitted_files: 0,
+                }),
+                Ok(_) => Err(e),
+            };
+        }
         Ok(Refresh::Forwarded(pushed.to_string()))
     }
 
@@ -1962,13 +1983,15 @@ fn collides(a: &[u8], b: &[u8]) -> bool {
     a == b || under(a, b) || under(b, a)
 }
 
+/// How many paths a sample of files names.
+const MAX_FILES: usize = 8;
+
 fn refresh_label(text: &str) -> String {
     single_line(text, 128)
 }
 
 /// A sample of distinct colliding paths in Git's order, and the number omitted.
 fn colliding<'a>(ours: impl Iterator<Item = &'a [u8]>, theirs: &[Vec<u8>]) -> (Vec<String>, usize) {
-    const MAX_FILES: usize = 8;
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for path in ours {

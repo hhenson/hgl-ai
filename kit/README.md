@@ -15,7 +15,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd; an orderly stop at SIGTERM. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -55,6 +55,38 @@ an error and never goes on in the new one: open another and read the document ag
 its consumer lost, a watch goes on after the last revision that it gave.
 `Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
 with one reader on the hub: the current value of each, then each write and deletion.
+
+`Hub::doc_hold("doc.state.task.")` holds a copy of those documents in memory, and
+`Held::newest()` is the only way to read it. **It returns only when the copy has everything
+that the hub held under the prefix when it was called.** So a unit that takes a wake finds
+what the wake was published for, where a plain watch can still be behind it.
+
+- A deleted document is not in it. Revisions that a later one replaced before they were read
+  hold nothing up.
+- It waits or gives an error, and never what it had before. After an error call it again: also
+  where the hub is written to faster than it is read.
+- With nothing written to the bucket it costs one question about its state. Else it costs five
+  calls, and two or three more where the bucket is written to meanwhile, and reads what was
+  written under the prefix since the call before.
+- It keeps the bucket's state for that one question only where the state was the same before and
+  after the read, in one life of the bucket: the same creation time, on the same connection.
+  The hub gives a bucket that it restores a new creation time, and must stop for files that are
+  put back in its store. Never swap those under a server that runs.
+- It reads all again where it cannot show that it goes on in the same life of the bucket: one
+  made again or restored, and each time that the connection was made again. So too after a key
+  was purged by hand, and where the last document that it was given is deleted, or written more
+  often between two calls than the bucket keeps revisions.
+- Not seen: one revision taken out by hand with an older one of its key kept, where something
+  else was written to the bucket during the call before or since. No unit may do it. The next
+  write of that document mends it.
+- The answer is a map by name that later calls do not change. The same `Arc` as in the last
+  answer is a document not written since, so `Arc::ptr_eq` shows what need not be parsed again.
+  After all was read again each is a new one.
+- One that the hub holds and that is not JSON is an error at each call, until it is mended.
+- Nothing is asked of a consumer that stands: the hub answers a write before it counts it as
+  pending for its consumers, and a reader of some keys has no right to a consumer's state.
+- In a test, `MemoryHub::gate("newest:doc.state.task.")` holds the next call back, and `cut`
+  with that name fails it. A hub of a unit's own around the kit's passes `doc_hold` on.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
@@ -250,6 +282,33 @@ pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
   around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
   background: keep the runtime for it.
 - A process that is killed gives nothing back.
+
+## Stopped by SIGTERM
+
+`Running::join` takes SIGTERM as `stop` (hgl-ai#4869): the running message or request is
+finished, no other starts, and `join` returns `Ok`. One that is not done within `stop_for`
+is ended where it is, and the hub has it back at once, so the next process gets it without
+`ACK_WAIT`.
+
+```toml
+[kit]
+stop_for = "60s"   # the default; from 1s to 3600s
+```
+
+- The table is read as the service starts, at each health and at the signal, so a change
+  needs no restart. A bad value keeps the last good one, and health has the warning
+  `stop_for` with the value in force. The stop logs it (`HGL_AI_LOG=info`).
+- After `stop_for` a stop still waits for its readers (above). Keep the sum under
+  `TimeoutStopSec`, 90 s by default: systemd kills what is left then.
+- What the program runs beside `join` goes on until `join` returns.
+- A program that stops its service by itself calls `stop` or `stop_unless`, which do not
+  listen. One that only awaits `Running::wait` is ended by the signal at once.
+- Where a former process still holds a message, as where it was killed, or the hub gave one
+  to its last pull after its end, the check `messages` of health warns: `waits for a message
+  that the former process holds, until TIME`. That is for what the service consumes, once a
+  pull waits behind it; a held request holds up no other. `TIME` counts from the delivery. If
+  the former process extended it, the message comes later, and health then gives a later
+  `TIME`.
 
 ## Tests from a pack
 

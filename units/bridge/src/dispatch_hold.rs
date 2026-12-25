@@ -103,6 +103,7 @@ pub(super) fn login_of<'a>(row: &'a Value, name: &'a str) -> &'a str {
 pub(super) struct Hold {
     pub id: u64,
     pub reason: String,
+    pub until: Option<String>,
     host: Option<String>,
     #[serde(default)]
     seats: Vec<String>,
@@ -122,7 +123,7 @@ impl Hold {
             && let Some(scope) = &self.covers
         {
             return match scope["kind"].as_str() {
-                Some("fleet") => true,
+                Some("fleet") => !deputy::is(seat),
                 Some("host") => scope["host"] == *host,
                 Some("account") => scope["account"] == seat.binding["account"],
                 // A worker's role in the rules is the one in its name.
@@ -146,7 +147,7 @@ impl Hold {
             return false;
         }
         if self.seats.is_empty() {
-            self.restart || seat.role != "controller"
+            self.restart || (seat.role != "controller" && !deputy::is(seat))
         } else {
             self.seats.contains(&seat.name)
         }
@@ -194,6 +195,7 @@ impl Bridge {
                 seats.push(cfg);
             }
         }
+        seats.extend(deputy::config(value, &self.opts.host));
         let holds = value["dispatch_hold"]
             .get("holds")
             .cloned()
@@ -285,6 +287,42 @@ mod tests {
         assert!(fleet.covers(&desk, &Value::Null));
         assert!(!fleet.covers(&controller, &Value::Null));
         assert!(hold(json!({"seats":["lead"]})).covers(&controller, &Value::Null));
+    }
+
+    /// The deputy answers the owner while the fleet is held, unless the hold names it. A
+    /// restart stops it with its host.
+    #[test]
+    fn a_hold_that_names_no_seat_leaves_the_deputy() {
+        let seat = SeatConfig {
+            name: "chat".into(),
+            role: deputy::ROLE.into(),
+            binding: json!({"host":"one","account":"login"}),
+            text: String::new(),
+        };
+        let parts = seat.seat();
+        for (extra, expected) in [
+            (json!({}), false),
+            (json!({"host":"one"}), false),
+            (json!({"covers":{"kind":"fleet"}}), false),
+            (json!({"seats":["desk"]}), false),
+            (json!({"seats":["chat"]}), true),
+            (json!({"covers":{"kind":"seat","seat":parts}}), true),
+            (json!({"covers":{"kind":"role","role":"deputy"}}), true),
+            (json!({"covers":{"kind":"host","host":"one"}}), true),
+            (json!({"covers":{"kind":"account","account":"login"}}), true),
+            (
+                json!({"covers":{"kind":"account","account":"other"}}),
+                false,
+            ),
+            (json!({"host":"one","restart":true}), true),
+            (json!({"host":"two","restart":true}), false),
+        ] {
+            let mut hold = extra.clone();
+            hold["id"] = json!(1);
+            hold["reason"] = json!("maintenance");
+            let hold = serde_json::from_value::<Hold>(hold).unwrap();
+            assert_eq!(hold.covers(&seat, &Value::Null), expected, "{extra}");
+        }
     }
 
     #[test]
