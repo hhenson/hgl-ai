@@ -377,22 +377,34 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
 }
 
 /// The facts of the copy that name this pull request, then each `evt.forge.pr` after them
-/// up to the EVT tail. The copy can be behind. A [Remade] if the copy is not of the EVT that
-/// was read, also where that was made again meanwhile.
+/// up to the EVT tail. The copy can be behind. A [Remade] if EVT is not, or no longer, the one
+/// of the copy, whatever else fails: a caller can go on without evidence that cannot be read.
 pub(crate) async fn pulls_now(
     hub: &dyn Hub,
     history: &Mutex<History>,
     repo: &str,
     pr: u64,
 ) -> Result<Vec<Message>> {
-    let (mut facts, through, made) = {
+    let made = history.lock().await.made();
+    let read = pulls_read(hub, history, repo, pr).await;
+    // Asked last: then all that was read is of that EVT.
+    let other = NotNow("the evidence is not known to be of this EVT");
+    same_evt(hub, made).await.context(other)?;
+    read
+}
+
+async fn pulls_read(
+    hub: &dyn Hub,
+    history: &Mutex<History>,
+    repo: &str,
+    pr: u64,
+) -> Result<Vec<Message>> {
+    let (mut facts, through) = {
         let mut history = history.lock().await;
         let facts = history.of_pull(repo, pr).await;
         let facts = facts.context(NotNow("the lander cannot read its evidence"))?;
-        (facts, history.through(), history.made())
+        (facts, history.through())
     };
-    let other = NotNow("the evidence is not known to be of this EVT");
-    same_evt(hub, made).await.context(other)?;
     let tail = hub.events_tail().await?;
     let pulls = ["evt.forge.pr".to_owned()];
     let mut at = Place::new(hub::EVENTS, through);
@@ -404,7 +416,6 @@ pub(crate) async fn pulls_now(
             facts.push(*m);
         }
     }
-    same_evt(hub, made).await.context(other)?;
     Ok(facts)
 }
 
