@@ -626,8 +626,7 @@ async fn status_usual(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
             Ok(Done::new(Value::Array(docs), lines))
         }
         [repo] => {
-            if repo.starts_with("--")
-                || !schema::field("doc.state.usual.v1", "repo", &json!(repo))
+            if repo.starts_with("--") || !schema::field("doc.state.usual.v1", "repo", &json!(repo))
             {
                 let msg = format!("{repo:?} is no repository name; {USAGE}");
                 return Err(Usage(msg).into());

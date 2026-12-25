@@ -9355,9 +9355,15 @@ async fn status_filters_by_wait_cause_and_caps_rows_after_priority_order() {
         (&["--state", "CODING", "--for", "owner"], &[]),
         (&["--limit", "2"], &["alpha#1", "beta#2"]),
         (&["--limit", "1"], &["alpha#1"]),
-        (&["--limit", "10"], &["alpha#1", "beta#2", "alpha#3", "beta#4"]),
+        (
+            &["--limit", "10"],
+            &["alpha#1", "beta#2", "alpha#3", "beta#4"],
+        ),
         (&["--for", "owner", "--limit", "1"], &["alpha#1"]),
-        (&["--repo", "beta", "--for", "owner", "--limit", "5"], &["beta#2"]),
+        (
+            &["--repo", "beta", "--for", "owner", "--limit", "5"],
+            &["beta#2"],
+        ),
     ];
     for (options, wanted) in cases {
         let shown = status(&c, options).await.unwrap();
