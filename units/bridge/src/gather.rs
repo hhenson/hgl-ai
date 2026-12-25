@@ -22,7 +22,7 @@ const MOST: usize = 50;
 /// In a turn on several notes: what each is about, by its id.
 pub(super) const ABOUTS: &str = "abouts";
 
-/// In a turn on workers' lines: who asked for its end.
+/// In a turn whose silent death runs its notes again: who asked for its end.
 pub(super) const ENDED_BY: &str = "ended_by";
 
 /// How many places of the note stream are read at once, and how often in one pass.
@@ -330,9 +330,10 @@ impl SeatRt {
         Ok(found)
     }
 
-    /// End the turn on workers' lines by a person's decision, which is kept first. The turn
-    /// cannot refuse it any more: what is accepted holds after a restart, and what is refused
-    /// is not kept. While neither is known the turn hears nothing, and a beat asks again.
+    /// End a turn whose silent death runs its notes again by a person's decision, which is kept
+    /// first. The turn cannot refuse it any more: what is accepted holds after a restart, and
+    /// what is refused is not kept. While neither is known the turn hears nothing, and a beat
+    /// asks again.
     pub(super) async fn keep_end(
         &mut self,
         bus: &Bus,
@@ -952,7 +953,7 @@ pub(super) fn died(turn: &Value, out: &TurnOut) -> Option<Value> {
 /// Whether the turn runs again on notes that keep the end by the first one. That was stated
 /// with the first turn, and they get no other.
 pub(super) fn ended_before(turn: &Value) -> bool {
-    turn["again"]["notes"].is_array()
+    turn["again"].is_object()
 }
 
 /// Whether a person's end is in the seat's document.
@@ -963,8 +964,8 @@ pub(super) enum Kept {
     Unknown(anyhow::Error),
 }
 
-/// Keep in the turn on workers' lines that `by` ended it, before that is answered: a restart
-/// that cuts it short then does not take it for one that died.
+/// Keep in a turn whose silent death runs its notes again that `by` ended it, before that is
+/// answered: a restart that cuts it short then does not take it for one that died.
 pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Kept {
     let mut doc = match bus.record(doc).await {
         Ok(doc) => doc,
@@ -979,7 +980,9 @@ pub(super) async fn ended(bus: &Bus, doc: &Document, turn: &str, by: &str) -> Ke
         }
     };
     let runs = &doc.value["turn"];
-    if runs["id"] != turn || !on_lines(runs) || runs.get(ENDED_BY).is_some() {
+    let keeps =
+        on_lines(runs) || (runs["start"]["role"] == deputy::ROLE && runs.get("binding").is_none());
+    if runs["id"] != turn || !keeps || runs.get(ENDED_BY).is_some() {
         return Kept::Yes;
     }
     let mut next = doc.value.clone();
@@ -1360,51 +1363,55 @@ mod tests {
     /// it. The turn hears of its end only once that is kept.
     #[tokio::test(start_paused = true)]
     async fn an_end_that_may_be_kept_waits_until_it_is() {
-        let id = "20261225T020000Z-first-architect-1";
-        let start = json!({"role":"architect","notes":[{"id":"one","kind":"distil"}]});
-        let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
-            "notes":["one"],"end_id":"end","start":start}}))
-        .await;
-        let (decision, mut lines) = mpsc::channel(4);
-        rig.seat.running = Some(RunningTurn {
-            id: id.into(),
-            job: id.into(),
-            delivery: None,
-            more: Vec::new(),
-            topic: None,
-            claims: None,
-            login: Value::Null,
-            decision,
-            warning: Default::default(),
-            ending: false,
-        });
-        let end = json!({"decision":{"action":"end"},"reason":"enough"});
-        let decide = |seat: &SeatRt| {
-            let run = seat.running.as_ref().unwrap();
-            run.decide(&end, "operator").map_err(|reply| reply.state)
-        };
-        let name = seat::document("architect");
-        // Also asked again it is not done, as nothing is kept yet.
-        for _ in 0..2 {
-            let decided = decide(&rig.seat).ok().unwrap();
-            for _ in 0..3 {
-                rig.hub.cut(&name, 0);
+        for start in [
+            json!({"role":"architect","notes":[{"id":"one","kind":"distil"}]}),
+            json!({"role":deputy::ROLE,"notes":[{"id":"one","kind":"said"}]}),
+        ] {
+            let id = "20261225T020000Z-first-architect-1";
+            let mut rig = Rig::new(json!({"turn":{"id":id,"started_at":"20261225T020000Z",
+                "notes":["one"],"end_id":"end","start":start}}))
+            .await;
+            let (decision, mut lines) = mpsc::channel(4);
+            rig.seat.running = Some(RunningTurn {
+                id: id.into(),
+                job: id.into(),
+                delivery: None,
+                more: Vec::new(),
+                topic: None,
+                claims: None,
+                login: Value::Null,
+                decision,
+                warning: Default::default(),
+                ending: false,
+            });
+            let end = json!({"decision":{"action":"end"},"reason":"enough"});
+            let decide = |seat: &SeatRt| {
+                let run = seat.running.as_ref().unwrap();
+                run.decide(&end, "operator").map_err(|reply| reply.state)
+            };
+            let name = seat::document("architect");
+            // Also asked again it is not done, as nothing is kept yet.
+            for _ in 0..2 {
+                let decided = decide(&rig.seat).ok().unwrap();
+                for _ in 0..3 {
+                    rig.hub.cut(&name, 0);
+                }
+                let reply = rig.seat.keep_end(&rig.bus, decided, "operator").await;
+                assert_eq!(reply.unwrap().state, kit::State::Refused);
+                assert!(rig.turn().await.get(ENDED_BY).is_none());
+                assert!(lines.try_recv().is_err());
             }
-            let reply = rig.seat.keep_end(&rig.bus, decided, "operator").await;
-            assert_eq!(reply.unwrap().state, kit::State::Refused);
-            assert!(rig.turn().await.get(ENDED_BY).is_none());
-            assert!(lines.try_recv().is_err());
+            assert!(decide(&rig.seat).is_ok());
+            // What is left of the outage passes with the beats.
+            for _ in 0..6 {
+                rig.seat.settle_end(&rig.bus).await;
+            }
+            let kept = rig.turn().await.get(ENDED_BY).is_some();
+            assert_eq!(lines.try_recv().is_ok(), kept);
+            let done = decide(&rig.seat).err();
+            assert_eq!(done, kept.then_some(kit::State::Done));
+            assert!(kept);
         }
-        assert!(decide(&rig.seat).is_ok());
-        // What is left of the outage passes with the beats.
-        for _ in 0..6 {
-            rig.seat.settle_end(&rig.bus).await;
-        }
-        let kept = rig.turn().await.get(ENDED_BY).is_some();
-        assert_eq!(lines.try_recv().is_ok(), kept);
-        let done = decide(&rig.seat).err();
-        assert_eq!(done, kept.then_some(kit::State::Done));
-        assert!(kept);
     }
 
     /// A note had no room, and has it since the ways are shorter. The ticks come faster than
@@ -1591,6 +1598,10 @@ mod tests {
         let mut other = turn.clone();
         other["start"]["notes"][0]["kind"] = json!("assign");
         assert!(died(&other, &failed).is_none());
+        assert!(!ended_before(&turn));
+        assert!(!ended_before(&json!({"again":"note"})));
+        assert!(ended_before(&json!({"again":{"notes":["a"],"turn":"s"}})));
+        assert!(ended_before(&json!({"again":{"note":"a","turn":"s"}})));
     }
 
     /// A turn takes 50 notes at most, and fewer where its request would pass the limit. The

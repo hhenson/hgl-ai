@@ -183,11 +183,11 @@ struct Handle {
     pidfd: OwnedFd,
 }
 
-/// An owned process or process group tracked from spawn via pidfd to avoid PID reuse.
+/// An owned process or process group tracked from spawn.
 struct Tracked {
     label: String,
     pid: u32,
-    pidfd: OwnedFd,
+    pidfd: Option<OwnedFd>,
     /// True for a direct child spawned with `process_group(0)` that has not been reaped yet.
     group: bool,
 }
@@ -208,13 +208,11 @@ impl Stall<'_> {
             let mut list = tracked
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !list.iter().any(|t| t.pid == pid)
-                && let Some(pfd) = pidfd(pid)
-            {
+            if !list.iter().any(|t| t.pid == pid) {
                 list.push(Tracked {
                     label: label.to_owned(),
                     pid,
-                    pidfd: pfd,
+                    pidfd: pidfd(pid),
                     group: true,
                 });
             }
@@ -328,7 +326,9 @@ impl Stall<'_> {
                 if item.group {
                     kill_group(item.pid);
                 }
-                kill_pidfd(&item.pidfd);
+                if let Some(fd) = &item.pidfd {
+                    kill_pidfd(fd);
+                }
             }
         }
         for (_, pid, pfd) in &self.extra {
@@ -848,6 +848,8 @@ fn wait_child(what: &str, mut child: Child, mut stall: Stall<'_>) -> Output {
             }
             _ => {
                 let report = stall.report(&format!("{what}: pidfd_open failed for pid {pid}"));
+                kill_group(pid);
+                let _ = child.kill();
                 stall.stop();
                 stall.untrack(pid);
                 let _ = child.try_wait();
@@ -1158,7 +1160,9 @@ impl Forge {
         for item in list.iter() {
             if item.group {
                 kill_group(item.pid);
-                kill_pidfd(&item.pidfd);
+                if let Some(fd) = &item.pidfd {
+                    kill_pidfd(fd);
+                }
             }
         }
     }
@@ -1168,13 +1172,11 @@ impl Forge {
             .tracked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !list.iter().any(|t| t.pid == pid)
-            && let Some(pfd) = pidfd(pid)
-        {
+        if !list.iter().any(|t| t.pid == pid) {
             list.push(Tracked {
                 label: label.to_owned(),
                 pid,
-                pidfd: pfd,
+                pidfd: pidfd(pid),
                 group: true,
             });
         }
@@ -1191,7 +1193,7 @@ impl Forge {
             list.push(Tracked {
                 label: label.to_owned(),
                 pid: handle.pid,
-                pidfd: pfd,
+                pidfd: Some(pfd),
                 group: false,
             });
         }
