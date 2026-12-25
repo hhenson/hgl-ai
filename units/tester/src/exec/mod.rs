@@ -209,6 +209,9 @@ pub struct StepRun {
     pub stopped: bool,
     /// The supervisor could not retain the complete parser input.
     pub output_incomplete: bool,
+    /// Bytes of child output written to the step log before any supervisor
+    /// stop/limit diagnostic was appended; `None` when the whole log is child output.
+    pub parsed_bytes: Option<u64>,
     /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.
