@@ -856,12 +856,16 @@ the task's newest Ready and the task is not over:
 
 Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
-out. Until it is out, a newer Ready or the task's end takes it back. A note
-that is out still gets its decision. If EVT no longer holds the Ready, the
-refusal counts if its head is that of the newest Ready in the row. If the
-worker already has a note of the same cause at the same head, the next such
-refusal goes to the controller, whatever other causes came in between. A refusal
-does not stop the review of a pull request that is open at the same head.
+out. Until it is out, a newer Ready or the task's end takes it back. A pending
+controller escalation whose decision is already out (as before #3677) is also
+dropped with no note if a later turn of the implementor has started or the
+rules no longer name that single controller seat; a worker send-back is not
+dropped by a turn start. A note that is out still gets its decision. If EVT no
+longer holds the Ready, the refusal counts if its head is that of the newest
+Ready in the row. If the worker already has a note of the same cause at the
+same head, the next such refusal goes to the controller, whatever other causes
+came in between. A refusal does not stop the review of a pull request that is
+open at the same head.
 
 ### A worker that stands still
 

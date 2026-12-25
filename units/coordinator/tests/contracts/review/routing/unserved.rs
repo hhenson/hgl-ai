@@ -285,8 +285,10 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
 
     for case in [
         "stands",
+        "same-turn-ended",
         "ready",
         "started-before",
+        "started-before-and-ended",
         "started-after",
         "ended-before",
         "ended-after",
@@ -297,6 +299,15 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         assert_eq!(pre_upgrade().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(handed(&p).len(), 1, "{case}");
         assert!(all(&p, "note.escalate").is_empty(), "{case}");
+        let saved_unserved = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["row"]["unserved"]
+            .clone();
+        assert_eq!(saved_unserved.as_array().unwrap().len(), 1, "{case}");
         let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
         closed.env.about.as_mut().unwrap().repo = Some("demo".into());
         closed.body["number"] = json!(12);
@@ -310,12 +321,20 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
         started.body["model"] = json!("model-a");
         started.body["start_head"] = json!(HEAD);
         match case {
-            "stands" => {
+            "stands" | "same-turn-ended" => {
+                if case == "same-turn-ended" {
+                    // The turn that sent Ready ended after the refusal; no new turn started.
+                    let mut ended = writer(0);
+                    ended.env.id = "ended-prior-1".into();
+                    ended.body["id"] = json!("20261220T090000Z-prior");
+                    inject(&p, &mut ended);
+                    assert_eq!(pre_upgrade().handle(&ctx, &ended).await, Handled::Done);
+                }
                 // First visit after upgrade sends once; second restart sends none.
                 play(&ctx, &m).await;
                 play(&ctx, &m).await;
                 let notes = all(&p, "note.escalate");
-                assert_eq!((handed(&p).len(), notes.len()), (1, 1));
+                assert_eq!((handed(&p).len(), notes.len()), (1, 1), "{case}");
                 assert_eq!(notes[0].env.id, format!("note-{}", handed(&p)[0].env.id));
                 let calls = p.hub.sent_calls();
                 assert_eq!(
@@ -334,11 +353,39 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
                 play(&ctx, &m).await;
                 assert!(all(&p, "note.escalate").is_empty());
             }
-            "started-before" => {
+            "started-before" | "started-before-and-ended" => {
                 inject(&p, &mut started);
                 assert_eq!(pre_upgrade().handle(&ctx, &started).await, Handled::Done);
+                if case == "started-before-and-ended" {
+                    let mut ended = writer(0);
+                    ended.env.id = "ended-1".into();
+                    ended.body["id"] = started.body["id"].clone();
+                    inject(&p, &mut ended);
+                    assert_eq!(pre_upgrade().handle(&ctx, &ended).await, Handled::Done);
+                }
+                // Simulate the persisted pre-#3677 row where the old service did
+                // not drop `unserved` or record `started_at` on the folded start.
+                revise(&p, "coordinator", "doc.coordinator.pool", |d| {
+                    d["row"]["unserved"] = saved_unserved.clone();
+                    if let Some(one_more) = d["row"]["one_more"].as_object_mut() {
+                        one_more.remove("started_at");
+                    }
+                })
+                .await;
                 play(&ctx, &m).await;
-                assert!(all(&p, "note.escalate").is_empty());
+                assert!(all(&p, "note.escalate").is_empty(), "{case}");
+                let left = ctx
+                    .hub
+                    .doc_get("doc.coordinator.pool")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value["row"]["unserved"]
+                    .clone();
+                assert!(
+                    left.as_array().is_none_or(Vec::is_empty),
+                    "{case}: {left:?}"
+                );
             }
             "started-after" => {
                 inject(&p, &mut started);

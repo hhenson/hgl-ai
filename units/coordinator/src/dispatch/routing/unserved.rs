@@ -8,7 +8,11 @@
 use super::sendback::{Item, fit};
 use super::*;
 use crate::{dispatch::step::noted, events::Unserved, redact::quoted};
-use hgl_ai_kit::{Place, hub::NOTES};
+use hgl_ai_kit::{
+    Place,
+    clock::parse_stamp,
+    hub::{EVENTS, NOTES},
+};
 
 const RULE: &str = "ready-refused";
 /// What `note.escalate.v1` allows for its text.
@@ -185,6 +189,52 @@ impl Row {
         self.unserved = keep;
         Ok(())
     }
+
+    /// Whether a later turn of the implementor started after `trigger`, across
+    /// both newly folded turns and persisted pre-#3677 rows.
+    async fn impl_started_after(&self, hub: &dyn Hub, trigger: u64) -> Result<bool> {
+        if self
+            .one_more
+            .impl_started_after(trigger, |id| self.review.writers.has_ended(id))
+        {
+            return Ok(true);
+        }
+        let worker = self.task.worker("impl");
+        let seat = json!(worker.seat());
+        if self
+            .review
+            .writers
+            .started_after(hub, &seat, trigger)
+            .await?
+        {
+            return Ok(true);
+        }
+        let (rows, _) = crate::timeline::events(hub, &self.task, "evt.bridge.turn").await?;
+        for (id, at) in rows {
+            if at > trigger
+                && let Some(m) = hub.fetch(&id).await?
+                && m.body["phase"] == "started"
+                && m.body["seat"] == seat
+            {
+                return Ok(true);
+            }
+        }
+        if let Some(refusal) = hub.read_at(&Place::new(EVENTS, trigger)).await?
+            && let Some(doc) = closing::worker_doc(hub, &worker).await?
+        {
+            let ended = doc["turns"].as_array().into_iter().flatten();
+            let mut all = ended.map(|t| &t["body"]).chain([&doc["turn"]]);
+            if all.any(|t| {
+                t["started_at"]
+                    .as_str()
+                    .and_then(parse_stamp)
+                    .is_some_and(|start| start > refusal.env.time)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Handling<'_> {
@@ -320,7 +370,8 @@ impl Handling<'_> {
             return Ok(Handed::Over(true));
         }
         let decision = back.decision(task, None);
-        if published(hub, &decision, None).await?.is_none() {
+        let decided = published(hub, &decision, None).await?.is_some();
+        if !decided {
             if !current {
                 return Ok(Handed::Over(false));
             }
@@ -332,6 +383,9 @@ impl Handling<'_> {
         let Some(to) = back.to.as_ref().filter(|_| current) else {
             return Ok(Handed::Over(false));
         };
+        if decided && j.row.impl_started_after(hub, back.trigger).await? {
+            return Ok(Handed::Over(false));
+        }
         if control(&rules(hub).await?, "controller").as_ref() != Some(to) {
             return Ok(Handed::Over(false));
         }
