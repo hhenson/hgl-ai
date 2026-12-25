@@ -14,23 +14,43 @@ const UNPLAIN: &str = r"\p{C}\p{M}\p{Z}";
 static ESCAPED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r#"[{UNPLAIN}\\'"&&[^ ]]"#)).expect("escaped class"));
 
+static UNPLAIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"[{UNPLAIN}&&[^ ]]")).expect("unplain class"));
+
+fn escape_char(c: char) -> String {
+    match c {
+        '\\' | '\'' | '"' => format!("\\{c}"),
+        '\t' => r"\t".to_owned(),
+        '\r' => r"\r".to_owned(),
+        '\n' => r"\n".to_owned(),
+        '\0' => r"\0".to_owned(),
+        c => format!("\\u{{{:x}}}", c as u32),
+    }
+}
+
 /// Escape `s` for one line: quote backslashes and quotes, and write each
 /// character is_plain rejects as `\t`, `\r`, `\n`, `\0` or `\u{hex}`.
 pub fn escape(s: &str) -> String {
     ESCAPED_RE
         .replace_all(s, |m: &regex::Captures<'_>| {
-            m[0].chars()
-                .map(|c| match c {
-                    '\\' | '\'' | '"' => format!("\\{c}"),
-                    '\t' => r"\t".to_owned(),
-                    '\r' => r"\r".to_owned(),
-                    '\n' => r"\n".to_owned(),
-                    '\0' => r"\0".to_owned(),
-                    c => format!("\\u{{{:x}}}", c as u32),
-                })
-                .collect::<String>()
+            m[0].chars().map(escape_char).collect::<String>()
         })
         .into_owned()
+}
+
+/// Escape control, format, combining, and non-space separator characters without
+/// quoting backslashes or quotes (for already-serialized JSON previews).
+pub fn escape_unplain(s: &str) -> String {
+    UNPLAIN_RE
+        .replace_all(s, |m: &regex::Captures<'_>| {
+            m[0].chars().map(escape_char).collect::<String>()
+        })
+        .into_owned()
+}
+
+/// Mask sensitive text in a single key segment.
+pub fn segment(s: &str) -> String {
+    redact(s)
 }
 
 /// Mask sensitive text, escape control characters and bound the rendered bytes.
@@ -48,31 +68,45 @@ pub fn single_line(s: &str, max_bytes: usize) -> String {
     escaped
 }
 
-/// Mask sensitive text and credential-named fields throughout a JSON value.
+/// Mask sensitive text and credential-named fields throughout a JSON value,
+/// including map keys that carry sensitive text.
 pub fn value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(redact(s)),
         Value::Array(items) => Value::Array(items.iter().map(value).collect()),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| {
-                    let v = if is_credential(k) && !v.is_null() {
-                        Value::String("[redacted]".into())
-                    } else {
-                        value(v)
-                    };
-                    (k.clone(), v)
-                })
-                .collect(),
-        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let v = if is_credential(k) && !v.is_null() {
+                    Value::String("[redacted]".into())
+                } else {
+                    value(v)
+                };
+                let base = redact(k);
+                let key = if !out.contains_key(&base) {
+                    base
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{base}#{n}");
+                        if !out.contains_key(&candidate) {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
+                };
+                out.insert(key, v);
+            }
+            Value::Object(out)
+        }
         other => other.clone(),
     }
 }
 
-/// Mask a value at a dotted key path, redacting the whole value when any key segment names a
+/// Mask a value at a key path, redacting the whole value when any path segment names a
 /// credential.
-pub fn field_value(path: &str, v: &Value) -> Value {
-    if !v.is_null() && path.split('.').any(is_credential) {
+pub fn field_value(path: &[&str], v: &Value) -> Value {
+    if !v.is_null() && path.iter().any(|segment| is_credential(segment)) {
         Value::String("[redacted]".into())
     } else {
         value(v)
@@ -98,6 +132,9 @@ mod tests {
             "api_key": "plain-secret",
             "password": null,
             "nested": [{"secret": "nested-secret", "ok": "keep"}],
+            "github_pat_1234567890abcdef": {"text": "keep"},
+            "token=alpha": 1,
+            "token=beta": 2,
             "count": 3,
         });
         assert_eq!(
@@ -107,16 +144,24 @@ mod tests {
                 "api_key": "[redacted]",
                 "password": null,
                 "nested": [{"secret": "[redacted]", "ok": "keep"}],
+                "[redacted]": {"text": "keep"},
+                "[redacted]#2": 1,
+                "[redacted]#3": 2,
                 "count": 3,
             })
         );
         assert_eq!(
-            field_value("extra.access_token", &serde_json::json!("raw-value")),
+            field_value(&["extra", "access_token"], &serde_json::json!("raw-value")),
             serde_json::json!("[redacted]")
         );
         assert_eq!(
-            field_value("ways.short.text", &serde_json::json!("token=abc")),
+            field_value(&["ways", "short", "text"], &serde_json::json!("token=abc")),
             serde_json::json!("[redacted]")
+        );
+        assert_eq!(segment("github_pat_1234567890abcdef"), "[redacted]");
+        assert_eq!(
+            escape_unplain("a\x1b[2J\u{9b}b\"c"),
+            r#"a\u{1b}[2J\u{9b}b"c"#
         );
     }
 }

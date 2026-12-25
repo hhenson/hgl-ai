@@ -25,7 +25,8 @@ hgl-ai hold list
 
 `rules diff FROM [TO]` compares archived revision `FROM` against `TO` (or the
 live `doc.rules.rules` revision when `TO` is omitted). It lists added, removed,
-and changed keys with sensitive values redacted, emits
+and changed keys with sensitive keys and values redacted (preserving path
+segments in JSON and escaping literal dots in text), emits
 `{"from": ..., "to": ..., "added": [...], "removed": [...], "changed": [...]}`
 under `--json`, and fails on unknown revision numbers.
 

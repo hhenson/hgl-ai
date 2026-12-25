@@ -92,7 +92,18 @@ async fn show_each_section_empty_populated_and_at_revision() {
         "by": "op",
         "at": "20261218T160000Z"
     });
-    let latest = rev(&ok(&ctx, &set("hold", "dispatch_hold.1", hold.clone())).await);
+    ok(&ctx, &set("hold", "dispatch_hold.1", hold.clone())).await;
+
+    let restart_hold = json!({
+        "id": 2,
+        "host": "host-a",
+        "reason": "kernel update",
+        "by": "deploy",
+        "at": "20261218T160500Z",
+        "restart": true
+    });
+    let set_restart = set("restart", "dispatch_hold.2", restart_hold.clone());
+    let latest = rev(&ok(&ctx, &set_restart).await);
 
     let ways_out = cmd(&ctx, &["rules", "show", "ways"]).await.unwrap();
     assert_eq!(ways_out.text, "short (deputy, all): Short. [c-1234abcd]");
@@ -159,11 +170,14 @@ async fn show_each_section_empty_populated_and_at_revision() {
     let holds_out = cmd(&ctx, &["rules", "show", "holds"]).await.unwrap();
     assert_eq!(
         holds_out.text,
-        "#1 every seat on host-a: maintenance (by op at 20261218T160000Z)"
+        concat!(
+            "#1 every seat on host-a (except controller): maintenance (by op at 20261218T160000Z)\n",
+            "#2 every seat on host-a (restart, including controller): kernel update (by deploy at 20261218T160500Z)"
+        )
     );
     assert_eq!(
         holds_out.value,
-        json!({"revision":latest,"dispatch_hold":{"next":2,"holds":[hold]}})
+        json!({"revision":latest,"dispatch_hold":{"next":3,"holds":[hold,restart_hold]}})
     );
     let alias = cmd(&ctx, &["rules", "show", "dispatch_hold"]).await;
     assert_eq!(alias.unwrap(), holds_out);
@@ -189,6 +203,38 @@ async fn show_each_section_empty_populated_and_at_revision() {
     );
     let usage = cmd(&ctx, &["rules", "show", "bogus"]).await.unwrap_err();
     assert!(usage.is::<Usage>(), "{usage:#}");
+}
+
+#[tokio::test]
+async fn show_views_escape_terminal_control_sequences() {
+    let ctx = with_model().await;
+    let mut rule = fleet()["screen_rules"]["r1"].clone();
+    rule["when"] = json!("clear \x1b[2J screen");
+    rule["shadow_reason"] = json!("reason \x1b[31mred");
+    ok(&ctx, &set("screen", "screen_rules.r1", rule)).await;
+
+    let deputy = json!({
+        "host": "host-a",
+        "models": {
+            "quick": {"model": "m", "accounts": ["a"]},
+            "bad\x1b[2J": {"model": "m", "accounts": ["a"]}
+        },
+        "default": "quick"
+    });
+    ok(&ctx, &set("deputy", "deputy", deputy)).await;
+
+    let screen = cmd(&ctx, &["rules", "show", "screen"]).await.unwrap();
+    assert!(!screen.text.contains('\x1b'), "{:?}", screen.text);
+    assert!(screen.text.contains(r"\u{1b}[2J"), "{}", screen.text);
+    assert!(screen.text.contains(r"\u{1b}[31mred"), "{}", screen.text);
+
+    let deputy_out = cmd(&ctx, &["rules", "show", "deputy"]).await.unwrap();
+    assert!(!deputy_out.text.contains('\x1b'), "{:?}", deputy_out.text);
+    assert!(
+        deputy_out.text.contains(r"bad\u{1b}[2J"),
+        "{}",
+        deputy_out.text
+    );
 }
 
 #[tokio::test]
@@ -218,12 +264,17 @@ async fn diff_revisions_default_live_identical_and_unknown() {
             "from": rev1,
             "to": rev4,
             "added": [
-                {"key": "repos", "value": ["hgl-ai", "hgl-compiler"]},
-                {"key": "tasks_in_hand", "value": 4}
+                {"key": "repos", "path": ["repos"], "value": ["hgl-ai", "hgl-compiler"]},
+                {"key": "tasks_in_hand", "path": ["tasks_in_hand"], "value": 4}
             ],
             "removed": [],
             "changed": [
-                {"key": "stall_limits.turn_timeout", "from": "2h", "to": "3h"}
+                {
+                    "key": "stall_limits.turn_timeout",
+                    "path": ["stall_limits", "turn_timeout"],
+                    "from": "2h",
+                    "to": "3h"
+                }
             ]
         })
     );
@@ -246,13 +297,18 @@ async fn diff_revisions_default_live_identical_and_unknown() {
             "from": rev2,
             "to": rev5,
             "added": [
-                {"key": "repos", "value": ["hgl-ai", "hgl-compiler"]}
+                {"key": "repos", "path": ["repos"], "value": ["hgl-ai", "hgl-compiler"]}
             ],
             "removed": [
-                {"key": "tasks_in_hand", "value": 4}
+                {"key": "tasks_in_hand", "path": ["tasks_in_hand"], "value": 4}
             ],
             "changed": [
-                {"key": "stall_limits.turn_timeout", "from": "2h", "to": "3h"}
+                {
+                    "key": "stall_limits.turn_timeout",
+                    "path": ["stall_limits", "turn_timeout"],
+                    "from": "2h",
+                    "to": "3h"
+                }
             ]
         })
     );
@@ -290,13 +346,60 @@ async fn diff_revisions_default_live_identical_and_unknown() {
 }
 
 #[tokio::test]
-async fn diff_redacts_sensitive_values_in_text_and_json() {
+async fn diff_preserves_path_segments_for_dotted_ids() {
+    let (_, ctx) = fixture();
+    let init = json!({
+        "a": {"text": "old", "roles": ["all"]},
+        "a.text": {"text": "dotted", "roles": ["all"]}
+    });
+    let rev1 = rev(&ok(&ctx, &set("w1", "ways", init)).await);
+    ok(
+        &ctx,
+        &set("w2", "ways.a", json!({"text": "new", "roles": ["all"]})),
+    )
+    .await;
+    let rev2 = rev(&ok(&ctx, &set("w3", "ways.a.text", Value::Null)).await);
+
+    let r1 = rev1.to_string();
+    let r2 = rev2.to_string();
+    let diff = cmd(&ctx, &["rules", "diff", &r1, &r2]).await.unwrap();
+    assert_eq!(
+        diff.value["changed"],
+        json!([{
+            "key": "ways.a.text",
+            "path": ["ways", "a", "text"],
+            "from": "old",
+            "to": "new"
+        }])
+    );
+    assert_eq!(
+        diff.value["removed"],
+        json!([{
+            "key": r"ways.a\.text",
+            "path": ["ways", "a.text"],
+            "value": {"text": "dotted", "roles": ["all"]}
+        }])
+    );
+    assert!(diff.text.contains(r"- ways.a\.text: "), "{}", diff.text);
+    assert!(
+        diff.text.contains("~ ways.a.text: \"old\" -> \"new\""),
+        "{}",
+        diff.text
+    );
+}
+
+#[tokio::test]
+async fn diff_redacts_sensitive_values_and_keys_in_text_and_json() {
     let (_, ctx) = fixture();
     let home = ["/", "home", "/alice/cred.pem"].concat();
+    let rev0 = rev(&ok(&ctx, &set("w0", "tasks_in_hand", json!(1))).await);
     let w1 = set(
         "w1",
-        "ways.a",
-        json!({"text": "use token=oldsecret123", "roles": ["all"]}),
+        "ways",
+        json!({
+            "a": {"text": "use token=oldsecret123", "roles": ["all"]},
+            "github_pat_1234567890abcdef": {"text": "keep", "roles": ["all"]}
+        }),
     );
     let rev1 = rev(&ok(&ctx, &w1).await);
     let w2 = set(
@@ -308,18 +411,51 @@ async fn diff_redacts_sensitive_values_in_text_and_json() {
     let w3 = set(
         "w3",
         "ways.b",
-        json!({"text": format!("github_pat_1234567890abcdef {home}"), "roles": ["deputy"]}),
+        json!({"text": format!("github_pat_9876543210fedcba {home}"), "roles": ["deputy"]}),
     );
-    let rev2 = rev(&ok(&ctx, &w3).await);
-    let rev3 = rev(&ok(&ctx, &set("w4", "ways.a", Value::Null)).await);
+    ok(&ctx, &w3).await;
+    let w4 = set(
+        "w4",
+        "ways.token=keysecret99",
+        json!({"text": "keep", "roles": ["all"]}),
+    );
+    let rev2 = rev(&ok(&ctx, &w4).await);
+    let rev3 = rev(&ok(&ctx, &set("w5", "ways.a", Value::Null)).await);
 
+    let r0 = rev0.to_string();
     let r1 = rev1.to_string();
     let r2 = rev2.to_string();
     let r3 = rev3.to_string();
 
+    // Adding the entire `ways` section redacts nested secret-bearing keys too.
+    let whole = cmd(&ctx, &["rules", "diff", &r0, &r1]).await.unwrap();
+    let whole_json = serde_json::to_string(&whole.value).unwrap();
+    for leak in ["oldsecret123", "github_pat_"] {
+        assert!(!whole.text.contains(leak), "text leaked {leak}");
+        assert!(!whole_json.contains(leak), "json leaked {leak}");
+    }
+    assert_eq!(
+        whole.value["added"],
+        json!([{
+            "key": "ways",
+            "path": ["ways"],
+            "value": {
+                "a": {"text": "use [redacted]", "roles": ["all"]},
+                "[redacted]": {"text": "keep", "roles": ["all"]}
+            }
+        }])
+    );
+
+    // Adding a secret-bearing key into an existing map redacts Entry.key and Entry.path.
     let step1 = cmd(&ctx, &["rules", "diff", &r1, &r2]).await.unwrap();
     let step1_json = serde_json::to_string(&step1.value).unwrap();
-    for leak in ["oldsecret123", "newsecret456", "github_pat_", "alice"] {
+    for leak in [
+        "oldsecret123",
+        "newsecret456",
+        "github_pat_",
+        "keysecret99",
+        "alice",
+    ] {
         assert!(
             !step1.text.contains(leak),
             "text leaked {leak}: {}",
@@ -332,11 +468,27 @@ async fn diff_redacts_sensitive_values_in_text_and_json() {
     }
     assert_eq!(
         step1.value["changed"],
-        json!([{"key": "ways.a.text", "from": "use [redacted]", "to": "use [redacted]"}])
+        json!([{
+            "key": "ways.a.text",
+            "path": ["ways", "a", "text"],
+            "from": "use [redacted]",
+            "to": "use [redacted]"
+        }])
     );
     assert_eq!(
         step1.value["added"],
-        json!([{"key": "ways.b", "value": {"text": "[redacted] [redacted]", "roles": ["deputy"]}}])
+        json!([
+            {
+                "key": "ways.b",
+                "path": ["ways", "b"],
+                "value": {"text": "[redacted] [redacted]", "roles": ["deputy"]}
+            },
+            {
+                "key": "ways.[redacted]",
+                "path": ["ways", "[redacted]"],
+                "value": {"text": "keep", "roles": ["all"]}
+            }
+        ])
     );
 
     let step2 = cmd(&ctx, &["rules", "diff", &r2, &r3]).await.unwrap();
@@ -345,6 +497,10 @@ async fn diff_redacts_sensitive_values_in_text_and_json() {
     assert!(!step2_json.contains("newsecret456"), "{step2_json}");
     assert_eq!(
         step2.value["removed"],
-        json!([{"key": "ways.a", "value": {"text": "use [redacted]", "roles": ["all"]}}])
+        json!([{
+            "key": "ways.a",
+            "path": ["ways", "a"],
+            "value": {"text": "use [redacted]", "roles": ["all"]}
+        }])
     );
 }

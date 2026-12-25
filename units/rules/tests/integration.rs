@@ -721,7 +721,7 @@ async fn show_sections_and_diff_revisions() {
     assert_eq!(old_repos.trim(), "no repositories");
     let holds_text = run_text(&["rules", "show", "holds"]);
     assert!(
-        holds_text.contains("every seat on host-a: check"),
+        holds_text.contains("every seat on host-a (except controller): check"),
         "{holds_text}"
     );
     assert_eq!(run_text(&["rules", "show", "deputy"]).trim(), "no deputy");
@@ -731,7 +731,12 @@ async fn show_sections_and_diff_revisions() {
     assert_eq!(diff_json["from"], initial["revision"]);
     assert_eq!(
         diff_json["changed"],
-        json!([{"key":"stall_limits.turn_timeout","from":"2h","to":"3h"}])
+        json!([{
+            "key": "stall_limits.turn_timeout",
+            "path": ["stall_limits", "turn_timeout"],
+            "from": "2h",
+            "to": "3h"
+        }])
     );
     let diff_json_str = diff_json.to_string();
     assert!(!diff_json_str.contains("cli12345"), "{diff_json_str}");

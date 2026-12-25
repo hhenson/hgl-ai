@@ -1,5 +1,6 @@
 //! Concise section views and redacted revision diffs for `hgl-ai rules`.
 use crate::{
+    Seat,
     dispatch_hold::Hold,
     edit, redact,
     validate::{map, rows, text},
@@ -12,10 +13,26 @@ use std::collections::BTreeSet;
 /// Longest compact JSON preview of one value in human-readable diff lines.
 const MAX_PREVIEW_BYTES: usize = 200;
 
+fn esc_text(v: &Value) -> String {
+    redact::escape(text(v))
+}
+
+fn esc_seat(seat: &Seat) -> String {
+    redact::escape(seat.as_str())
+}
+
+fn scalar_text(v: &Value) -> String {
+    match v.as_str() {
+        Some(s) => redact::escape(s),
+        None => compact_preview(v, MAX_PREVIEW_BYTES),
+    }
+}
+
 /// Format `schedules` as concise human-readable lines.
 pub fn schedules_lines(schedules: &Value) -> String {
     let lines: Vec<_> = map(schedules)
         .map(|(name, row)| {
+            let name = redact::escape(name);
             let spec = &row["spec"];
             let cadence = schedule_cadence(&spec["schedule"]);
             let mut parts = vec![cadence];
@@ -25,8 +42,8 @@ pub fn schedules_lines(schedules: &Value) -> String {
             if let Some(gr) = spec["grace"].as_i64() {
                 parts.push(format!("grace={gr}s"));
             }
-            let by = text(&row["by"]);
-            let at = text(&row["at"]);
+            let by = esc_text(&row["by"]);
+            let at = esc_text(&row["at"]);
             if !by.is_empty() || !at.is_empty() {
                 parts.push(format!("(by {by} at {at})"));
             }
@@ -54,8 +71,8 @@ fn schedule_cadence(schedule: &Value) -> String {
         };
     }
     if let Some(cron) = schedule.get("cron").and_then(Value::as_object) {
-        let expr = str_field(cron, "expr");
-        let tz = str_field(cron, "tz");
+        let expr = redact::escape(str_field(cron, "expr"));
+        let tz = redact::escape(str_field(cron, "tz"));
         return format!("cron \"{expr}\" ({tz})");
     }
     if let Some(at) = schedule.get("at").and_then(Value::as_object) {
@@ -63,7 +80,7 @@ fn schedule_cadence(schedule: &Value) -> String {
         return format!("at {ts}");
     }
     if let Some(window) = schedule.get("window").and_then(Value::as_object) {
-        let tz = str_field(window, "tz");
+        let tz = redact::escape(str_field(window, "tz"));
         let spans = window.get("spans").map_or(0, |v| rows(v).count());
         let span_word = if spans == 1 { "span" } else { "spans" };
         let except = window.get("except").map_or(0, |v| rows(v).count());
@@ -80,24 +97,25 @@ fn schedule_cadence(schedule: &Value) -> String {
 pub fn screen_lines(rules: &Value) -> String {
     let lines: Vec<_> = map(rules)
         .map(|(id, row)| {
+            let id = redact::escape(id);
             let status = if let Some(retired) = row["retired_at"].as_str() {
-                format!("retired {retired}")
+                format!("retired {}", redact::escape(retired))
             } else if row["mode"].as_str() == Some("act") {
                 match row["act_thread"].as_str() {
-                    Some(thread) => format!("act {thread}"),
+                    Some(thread) => format!("act {}", redact::escape(thread)),
                     None => "act".into(),
                 }
             } else {
                 match row["shadow_reason"].as_str() {
-                    Some(reason) => format!("shadow: {reason}"),
+                    Some(reason) => format!("shadow: {}", redact::escape(reason)),
                     None => "shadow".into(),
                 }
             };
-            let action = text(&row["action"]);
-            let kinds: Vec<_> = rows(&row["kinds"]).map(text).collect();
-            let roles: Vec<_> = rows(&row["roles"]).map(text).collect();
-            let expires = text(&row["expires"]);
-            let when = text(&row["when"]);
+            let action = esc_text(&row["action"]);
+            let kinds: Vec<_> = rows(&row["kinds"]).map(esc_text).collect();
+            let roles: Vec<_> = rows(&row["roles"]).map(esc_text).collect();
+            let expires = esc_text(&row["expires"]);
+            let when = esc_text(&row["when"]);
             format!(
                 "{id} [{status}] {action} ({}; {}) expires {expires}: {when}",
                 kinds.join(", "),
@@ -115,15 +133,18 @@ pub fn screen_lines(rules: &Value) -> String {
 pub fn mix_lines(mix: &Value) -> String {
     let lines: Vec<_> = rows(mix)
         .map(|row| {
-            let role = text(&row["role"]);
-            let class = text(&row["class"]);
+            let role = esc_text(&row["role"]);
+            let class = esc_text(&row["class"]);
             let offers: Vec<_> = rows(&row["models"])
                 .map(|offer| {
-                    let model = text(&offer["model"]);
-                    let accounts: Vec<_> = rows(&offer["accounts"]).map(text).collect();
+                    let model = esc_text(&offer["model"]);
+                    let accounts: Vec<_> = rows(&offer["accounts"]).map(esc_text).collect();
                     let accounts = accounts.join(", ");
                     match offer["effort"].as_str() {
-                        Some(effort) => format!("{model}@{effort} [{accounts}]"),
+                        Some(effort) => {
+                            let effort = redact::escape(effort);
+                            format!("{model}@{effort} [{accounts}]")
+                        }
                         None => format!("{model} [{accounts}]"),
                     }
                 })
@@ -140,7 +161,7 @@ pub fn mix_lines(mix: &Value) -> String {
 
 /// Format `repos` in configured order.
 pub fn repos_lines(repos: &Value) -> String {
-    let lines: Vec<_> = rows(repos).map(text).collect();
+    let lines: Vec<_> = rows(repos).map(esc_text).collect();
     if lines.is_empty() {
         return "no repositories".into();
     }
@@ -150,10 +171,7 @@ pub fn repos_lines(repos: &Value) -> String {
 /// Format `stall_limits` sorted by key.
 pub fn limits_lines(limits: &Value) -> String {
     let lines: Vec<_> = map(limits)
-        .map(|(name, value)| match value.as_str() {
-            Some(s) => format!("{name}: {s}"),
-            None => format!("{name}: {value}"),
-        })
+        .map(|(name, value)| format!("{}: {}", redact::escape(name), scalar_text(value)))
         .collect();
     if lines.is_empty() {
         return "no stall limits".into();
@@ -166,53 +184,99 @@ pub fn deputy_lines(deputy: &Value) -> String {
     if !deputy.is_object() {
         return "no deputy".into();
     }
-    let name = deputy["name"].as_str().unwrap_or("deputy");
-    let host = text(&deputy["host"]);
-    let default = text(&deputy["default"]);
+    let name = redact::escape(deputy["name"].as_str().unwrap_or("deputy"));
+    let host = esc_text(&deputy["host"]);
+    let default = esc_text(&deputy["default"]);
     let mut lines = vec![format!("{name} on {host} (default {default})")];
     for (label, offer) in map(&deputy["models"]) {
-        let model = text(&offer["model"]);
-        let accounts: Vec<_> = rows(&offer["accounts"]).map(text).collect();
+        let label = redact::escape(label);
+        let model = esc_text(&offer["model"]);
+        let accounts: Vec<_> = rows(&offer["accounts"]).map(esc_text).collect();
         let accounts = accounts.join(", ");
         let line = match offer["effort"].as_str() {
-            Some(effort) => format!("  {label}: {model}@{effort} [{accounts}]"),
+            Some(effort) => {
+                let effort = redact::escape(effort);
+                format!("  {label}: {model}@{effort} [{accounts}]")
+            }
             None => format!("  {label}: {model} [{accounts}]"),
         };
         lines.push(line);
     }
     let limits: Vec<_> = map(&deputy["limits"])
-        .map(|(act, count)| format!("{act}={count}"))
+        .map(|(act, count)| format!("{}={}", redact::escape(act), scalar_text(count)))
         .collect();
     if !limits.is_empty() {
         lines.push(format!("  limits: {}", limits.join(", ")));
     }
     if deputy["decisions_issue"].is_object() {
-        let repo = text(&deputy["decisions_issue"]["repo"]);
-        let issue = &deputy["decisions_issue"]["issue"];
+        let repo = esc_text(&deputy["decisions_issue"]["repo"]);
+        let issue = scalar_text(&deputy["decisions_issue"]["issue"]);
         lines.push(format!("  decisions_issue: {repo}#{issue}"));
     }
     lines.join("\n")
 }
 
-/// Format `dispatch_hold` holds using [`Hold::describe`].
+/// Format `dispatch_hold` holds, distinguishing restart holds (which include the controller)
+/// from ordinary host/fleet holds (which exempt the controller).
 pub fn holds_lines(document: &Value) -> Result<String> {
     let hs = edit::holds(document)?;
     if hs.holds.is_empty() {
         return Ok("no dispatch hold".into());
     }
-    let lines: Vec<_> = hs.holds.iter().map(Hold::describe).collect();
+    let lines: Vec<_> = hs.holds.iter().map(describe_hold).collect();
     Ok(lines.join("\n"))
+}
+
+fn describe_hold(hold: &Hold) -> String {
+    let restart = hold.restart == Some(true);
+    let mut s = format!("#{}", hold.id);
+    if !restart && let Some(covers) = &hold.covers {
+        s.push(' ');
+        s.push_str(&compact_preview(covers, MAX_PREVIEW_BYTES));
+    } else {
+        let host = hold.host.as_deref().map(redact::escape);
+        let scope = match (host.as_deref(), hold.seats.is_empty(), restart) {
+            (None, true, true) => "every seat (restart, including controller)".into(),
+            (Some(h), true, true) => format!("every seat on {h} (restart, including controller)"),
+            (None, true, false) => "every seat (except controller)".into(),
+            (Some(h), true, false) => format!("every seat on {h} (except controller)"),
+            (h, false, _) => {
+                let names: Vec<_> = hold.seats.iter().map(esc_seat).collect();
+                let mut scope = format!("seats {}", names.join(" "));
+                if let Some(h) = h {
+                    scope.push_str(&format!(" on {h}"));
+                }
+                if restart {
+                    scope.push_str(" (restart)");
+                }
+                scope
+            }
+        };
+        s.push(' ');
+        s.push_str(&scope);
+    }
+    if let Some(until) = &hold.until {
+        s.push_str(&format!(" until {}", redact::escape(until)));
+    }
+    format!(
+        "{s}: {} (by {} at {})",
+        redact::escape(&hold.reason),
+        redact::escape(&hold.by),
+        redact::escape(&hold.at)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
     pub key: String,
+    pub path: Vec<String>,
     pub value: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub key: String,
+    pub path: Vec<String>,
     pub from: Value,
     pub to: Value,
 }
@@ -226,9 +290,27 @@ pub struct Diff {
     pub changed: Vec<Change>,
 }
 
+fn redacted_path(segments: &[&str]) -> Vec<String> {
+    segments.iter().map(|s| redact::segment(s)).collect()
+}
+
+fn format_key(path: &[String]) -> String {
+    path.iter()
+        .map(|s| s.replace('\\', r"\\").replace('.', r"\."))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn render_key(path: &[String]) -> String {
+    path.iter()
+        .map(|s| redact::escape(s).replace('.', r"\."))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 impl Diff {
     /// Compute added, removed, and changed keys between two rule documents, with sensitive
-    /// values redacted in the resulting entries.
+    /// keys and values redacted in the resulting entries.
     pub fn between(from: u64, from_doc: &Value, to: u64, to_doc: &Value) -> Self {
         let mut diff = Self {
             from,
@@ -237,56 +319,68 @@ impl Diff {
             removed: Vec::new(),
             changed: Vec::new(),
         };
-        diff.collect("", from_doc, to_doc);
+        let mut prefix = Vec::new();
+        diff.collect(&mut prefix, from_doc, to_doc);
         diff
     }
 
-    fn collect(&mut self, prefix: &str, from: &Value, to: &Value) {
+    fn collect<'a>(&mut self, prefix: &mut Vec<&'a str>, from: &'a Value, to: &'a Value) {
         if from == to {
             return;
         }
         if let (Some(from_map), Some(to_map)) = (from.as_object(), to.as_object()) {
-            let keys: BTreeSet<&str> = from_map
+            let keys: BTreeSet<&'a str> = from_map
                 .keys()
                 .chain(to_map.keys())
                 .map(String::as_str)
                 .collect();
             for key in keys {
-                let path = if prefix.is_empty() {
-                    key.to_owned()
-                } else {
-                    format!("{prefix}.{key}")
-                };
+                prefix.push(key);
                 match (from_map.get(key), to_map.get(key)) {
                     (None, Some(v)) => {
-                        let key = path;
-                        let value = redact::field_value(&key, v);
-                        self.added.push(Entry { key, value });
+                        let path = redacted_path(prefix);
+                        let key = format_key(&path);
+                        let value = redact::field_value(prefix, v);
+                        self.added.push(Entry { key, path, value });
                     }
                     (Some(v), None) => {
-                        let key = path;
-                        let value = redact::field_value(&key, v);
-                        self.removed.push(Entry { key, value });
+                        let path = redacted_path(prefix);
+                        let key = format_key(&path);
+                        let value = redact::field_value(prefix, v);
+                        self.removed.push(Entry { key, path, value });
                     }
                     (Some(a), Some(b)) if a != b => {
                         if a.is_object() && b.is_object() {
-                            self.collect(&path, a, b);
+                            self.collect(prefix, a, b);
                         } else {
-                            let key = path;
-                            let from = redact::field_value(&key, a);
-                            let to = redact::field_value(&key, b);
-                            self.changed.push(Change { key, from, to });
+                            let path = redacted_path(prefix);
+                            let key = format_key(&path);
+                            let from = redact::field_value(prefix, a);
+                            let to = redact::field_value(prefix, b);
+                            self.changed.push(Change {
+                                key,
+                                path,
+                                from,
+                                to,
+                            });
                         }
                     }
                     _ => {}
                 }
+                prefix.pop();
             }
             return;
         }
-        let key = prefix.to_owned();
-        let from = redact::field_value(&key, from);
-        let to = redact::field_value(&key, to);
-        self.changed.push(Change { key, from, to });
+        let path = redacted_path(prefix);
+        let key = format_key(&path);
+        let from = redact::field_value(prefix, from);
+        let to = redact::field_value(prefix, to);
+        self.changed.push(Change {
+            key,
+            path,
+            from,
+            to,
+        });
     }
 
     /// Format the diff as concise human-readable lines.
@@ -299,27 +393,27 @@ impl Diff {
         }
         let mut lines = vec![format!("revision {} -> {}", self.from, self.to)];
         for entry in &self.added {
+            let key = render_key(&entry.path);
             let preview = compact_preview(&entry.value, MAX_PREVIEW_BYTES);
-            lines.push(format!("+ {}: {preview}", entry.key));
+            lines.push(format!("+ {key}: {preview}"));
         }
         for entry in &self.removed {
+            let key = render_key(&entry.path);
             let preview = compact_preview(&entry.value, MAX_PREVIEW_BYTES);
-            lines.push(format!("- {}: {preview}", entry.key));
+            lines.push(format!("- {key}: {preview}"));
         }
         for change in &self.changed {
+            let key = render_key(&change.path);
             let from = compact_preview(&change.from, MAX_PREVIEW_BYTES);
             let to = compact_preview(&change.to, MAX_PREVIEW_BYTES);
-            lines.push(format!("~ {}: {from} -> {to}", change.key));
+            lines.push(format!("~ {key}: {from} -> {to}"));
         }
         lines.join("\n")
     }
 }
 
 fn compact_preview(value: &Value, max_bytes: usize) -> String {
-    let mut s = serde_json::to_string(value)
-        .unwrap_or_default()
-        .replace('\u{2028}', r"\u2028")
-        .replace('\u{2029}', r"\u2029");
+    let mut s = redact::escape_unplain(&serde_json::to_string(value).unwrap_or_default());
     if s.len() > max_bytes {
         let suffix = if max_bytes >= 3 { "…" } else { "" };
         let mut end = max_bytes - suffix.len();
@@ -356,7 +450,8 @@ mod tests {
             "ways": {
                 "keep": {"text": "token=same1234", "roles": ["all"]},
                 "edit": {"text": "token=newsecret", "roles": ["all"]},
-                "new": {"text": "github_pat_1234567890abcdef", "roles": ["all"]}
+                "new": {"text": "github_pat_1234567890abcdef", "roles": ["all"]},
+                "github_pat_9876543210fedcba": {"text": "keep", "roles": ["all"]}
             },
             "extra": {"api_key": "second-secret"}
         });
@@ -366,10 +461,17 @@ mod tests {
             vec![
                 Entry {
                     key: "repos".into(),
+                    path: vec!["repos".into()],
                     value: json!(["hgl-ai"]),
                 },
                 Entry {
+                    key: "ways.[redacted]".into(),
+                    path: vec!["ways".into(), "[redacted]".into()],
+                    value: json!({"text": "keep", "roles": ["all"]}),
+                },
+                Entry {
                     key: "ways.new".into(),
+                    path: vec!["ways".into(), "new".into()],
                     value: json!({"text": "[redacted]", "roles": ["all"]}),
                 },
             ]
@@ -379,10 +481,12 @@ mod tests {
             vec![
                 Entry {
                     key: "tasks_in_hand".into(),
+                    path: vec!["tasks_in_hand".into()],
                     value: json!(2),
                 },
                 Entry {
                     key: "ways.old".into(),
+                    path: vec!["ways".into(), "old".into()],
                     value: json!({"text": "read [redacted]", "roles": ["deputy"]}),
                 },
             ]
@@ -392,32 +496,202 @@ mod tests {
             vec![
                 Change {
                     key: "extra.api_key".into(),
+                    path: vec!["extra".into(), "api_key".into()],
                     from: json!("[redacted]"),
                     to: json!("[redacted]"),
                 },
                 Change {
                     key: "stall_limits.turn_timeout".into(),
+                    path: vec!["stall_limits".into(), "turn_timeout".into()],
                     from: json!("2h"),
                     to: json!("3h"),
                 },
                 Change {
                     key: "ways.edit.text".into(),
+                    path: vec!["ways".into(), "edit".into(), "text".into()],
                     from: json!("[redacted]"),
                     to: json!("[redacted]"),
                 },
             ]
         );
         let rendered = diff.render();
-        assert!(!rendered.contains("oldsecret"), "{rendered}");
-        assert!(!rendered.contains("newsecret"), "{rendered}");
-        assert!(!rendered.contains("first-secret"), "{rendered}");
-        assert!(!rendered.contains("second-secret"), "{rendered}");
-        assert!(!rendered.contains("github_pat_"), "{rendered}");
-        assert!(!rendered.contains("alice"), "{rendered}");
+        for leak in [
+            "oldsecret",
+            "newsecret",
+            "first-secret",
+            "second-secret",
+            "github_pat_",
+            "alice",
+        ] {
+            assert!(!rendered.contains(leak), "leaked {leak}: {rendered}");
+        }
         assert!(rendered.starts_with("revision 1 -> 2\n"), "{rendered}");
         assert!(
             rendered.contains("~ stall_limits.turn_timeout: \"2h\" -> \"3h\""),
             "{rendered}"
+        );
+
+        // Adding a whole section also redacts nested sensitive map keys.
+        let added_whole = Diff::between(
+            1,
+            &json!({}),
+            2,
+            &json!({
+                "ways": {
+                    "github_pat_9876543210fedcba": {"text": "keep", "roles": ["all"]}
+                }
+            }),
+        );
+        assert_eq!(
+            added_whole.added,
+            vec![Entry {
+                key: "ways".into(),
+                path: vec!["ways".into()],
+                value: json!({"[redacted]": {"text": "keep", "roles": ["all"]}}),
+            }]
+        );
+        assert!(!added_whole.render().contains("github_pat_"));
+    }
+
+    #[test]
+    fn diff_preserves_segments_and_escapes_literal_dots() {
+        let a = json!({
+            "ways": {
+                "a": {"text": "old", "roles": ["all"]},
+                "a.text": {"text": "dotted", "roles": ["all"]}
+            }
+        });
+        let b = json!({
+            "ways": {
+                "a": {"text": "new", "roles": ["all"]}
+            }
+        });
+        let diff = Diff::between(1, &a, 2, &b);
+        assert_eq!(
+            diff.changed,
+            vec![Change {
+                key: "ways.a.text".into(),
+                path: vec!["ways".into(), "a".into(), "text".into()],
+                from: json!("old"),
+                to: json!("new"),
+            }]
+        );
+        assert_eq!(
+            diff.removed,
+            vec![Entry {
+                key: r"ways.a\.text".into(),
+                path: vec!["ways".into(), "a.text".into()],
+                value: json!({"text": "dotted", "roles": ["all"]}),
+            }]
+        );
+        let rendered = diff.render();
+        assert!(rendered.contains(r"- ways.a\.text: "), "{rendered}");
+        assert!(
+            rendered.contains("~ ways.a.text: \"old\" -> \"new\""),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn section_views_escape_terminal_control_sequences() {
+        let rules = json!({
+            "r1": {
+                "id": "r1",
+                "kinds": ["note"],
+                "roles": ["implementor"],
+                "when": "clear \x1b[2J screen",
+                "action": "close",
+                "cites": "hgl-ai#1",
+                "expires": "20300101T000000Z",
+                "shadow_reason": "why \x1b[31mred"
+            }
+        });
+        let rendered = screen_lines(&rules);
+        assert!(!rendered.contains('\x1b'), "{rendered:?}");
+        assert!(rendered.contains(r"\u{1b}[2J"), "{rendered}");
+        assert!(rendered.contains(r"\u{1b}[31mred"), "{rendered}");
+
+        let deputy = json!({
+            "host": "host-a",
+            "models": {
+                "bad\x1b[2J": {"model": "m", "accounts": ["a"]}
+            },
+            "default": "quick",
+            "limits": {"task\x1b[2J": 1}
+        });
+        let rendered = deputy_lines(&deputy);
+        assert!(!rendered.contains('\x1b'), "{rendered:?}");
+        assert!(rendered.contains(r"bad\u{1b}[2J"), "{rendered}");
+        assert!(rendered.contains(r"task\u{1b}[2J=1"), "{rendered}");
+
+        let diff = Diff::between(
+            1,
+            &json!({}),
+            2,
+            &json!({"deputy": {"models": {"bad\x1b[2J": "csi \u{9b}2J"}}}),
+        );
+        let rendered = diff.render();
+        assert!(!rendered.contains('\x1b'), "{rendered:?}");
+        assert!(!rendered.contains('\u{9b}'), "{rendered:?}");
+        assert!(rendered.contains(r"\u{9b}2J"), "{rendered}");
+    }
+
+    #[test]
+    fn holds_lines_distinguishes_ordinary_and_restart_holds() {
+        let doc = json!({
+            "dispatch_hold": {
+                "next": 6,
+                "holds": [
+                    {
+                        "id": 1,
+                        "host": "host-a",
+                        "reason": "maintenance",
+                        "by": "op",
+                        "at": "20261218T160000Z"
+                    },
+                    {
+                        "id": 2,
+                        "host": "host-a",
+                        "reason": "kernel update",
+                        "by": "deploy",
+                        "at": "20261218T160500Z",
+                        "restart": true
+                    },
+                    {
+                        "id": 3,
+                        "reason": "fleet pause",
+                        "by": "op",
+                        "at": "20261218T161000Z"
+                    },
+                    {
+                        "id": 4,
+                        "host": "host-a",
+                        "seats": ["impl-1"],
+                        "reason": "disk",
+                        "by": "op",
+                        "at": "20261218T161500Z"
+                    },
+                    {
+                        "id": 5,
+                        "covers": {"kind": "role", "role": "impl"},
+                        "reason": "typed",
+                        "by": "op",
+                        "at": "20261218T162000Z"
+                    }
+                ]
+            }
+        });
+        let rendered = holds_lines(&doc).unwrap();
+        let lines: Vec<_> = rendered.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "#1 every seat on host-a (except controller): maintenance (by op at 20261218T160000Z)",
+                "#2 every seat on host-a (restart, including controller): kernel update (by deploy at 20261218T160500Z)",
+                "#3 every seat (except controller): fleet pause (by op at 20261218T161000Z)",
+                "#4 seats impl-1 on host-a: disk (by op at 20261218T161500Z)",
+                "#5 {\"kind\":\"role\",\"role\":\"impl\"}: typed (by op at 20261218T162000Z)",
+            ]
         );
     }
 

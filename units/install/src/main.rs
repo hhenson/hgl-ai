@@ -69,6 +69,10 @@ struct Profile {
     monitor: u16,
     memory_mib: u32,
     file_mib: u32,
+    /// How many consumers a stream may have. The server's own default is 1000, and the
+    /// bridge keeps one on `NOTE` for each worker (hgl-ai#5403).
+    #[serde(default = "stream_consumers")]
+    stream_consumers: u32,
     /// How long the hub may take to read its configuration again.
     #[serde(default = "reload_seconds")]
     reload_seconds: u32,
@@ -92,6 +96,9 @@ struct Profile {
     remove_deploy_agents: Vec<String>,
 }
 
+fn stream_consumers() -> u32 {
+    10_000
+}
 fn reload_seconds() -> u32 {
     30
 }
@@ -183,6 +190,10 @@ impl Profile {
         ensure!(
             (64..=4096).contains(&self.memory_mib) && (64..=65536).contains(&self.file_mib),
             "JetStream limits outside pilot bounds"
+        );
+        ensure!(
+            (1000..=100_000).contains(&self.stream_consumers),
+            "stream_consumers must be 1000 to 100000"
         );
         ensure!(
             (1..=3600).contains(&self.reload_seconds),
