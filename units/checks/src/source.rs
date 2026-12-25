@@ -53,25 +53,22 @@ fn has_git_metadata(path: &str) -> bool {
 /// not a directory, invalid path bytes, or an overlong component/path), as opposed to a
 /// genuine I/O or permission error.
 fn absent_path_error(err: &std::io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::NotFound
-            | std::io::ErrorKind::NotADirectory
-            | std::io::ErrorKind::InvalidInput
-    ) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
-    const ENAMETOOLONG: i32 = 36;
+    let too_long = err.raw_os_error() == Some(36);
     #[cfg(target_os = "macos")]
-    const ENAMETOOLONG: i32 = 63;
+    let too_long = err.raw_os_error() == Some(63);
     #[cfg(windows)]
-    const ENAMETOOLONG: i32 = 206;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if err.raw_os_error() == Some(ENAMETOOLONG) {
-        return true;
-    }
-    false
+    let too_long = err.raw_os_error() == Some(206);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let too_long = false;
+
+    too_long
+        || matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+                | std::io::ErrorKind::InvalidInput
+        )
 }
 
 fn unit_of(path: &str) -> Option<String> {
