@@ -49,7 +49,7 @@ const WAITS: [&str; 13] = [
 ];
 const USAGE: &str = "status [--repo REPO] [--state STATE] [--for WAIT] [--limit N] | \
     status REPO#N | status day [YYYY-MM-DD] | status usual [REPO] | state get KEY | \
-    state list KIND [--prefix PREFIX] | \
+    state list KIND [--prefix PREFIX] [--limit N | --count] | \
     state override [WAY ITEM --reason REASON [--thread ID] [--id ID]]";
 
 pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<Value>> {
@@ -278,37 +278,84 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
     Ok(values)
 }
 
-/// The kind and the prefix that `state list` was given.
-fn list_request<'a>(args: &[&'a str]) -> Result<(&'a str, &'a str)> {
+/// What `state list` was asked for.
+struct ListRequest<'a> {
+    kind: &'a str,
+    prefix: Option<&'a str>,
+    limit: Option<usize>,
+    count: bool,
+}
+
+/// A count of one or more, in digits alone.
+fn positive(value: &str) -> Option<usize> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
+        .filter(|&n| n > 0)
+}
+
+fn list_request<'a>(args: &[&'a str]) -> Result<ListRequest<'a>, Usage> {
     let usage = |why: String| {
         let kinds = KINDS.join(", ");
         Usage(format!(
-            "{why}: state list KIND [--prefix PREFIX], where KIND is one of {kinds}"
+            "{why}: state list KIND [--prefix PREFIX] [--limit N | --count], \
+             where KIND is one of {kinds}"
         ))
     };
-    let [kind, options @ ..] = args else {
-        return Err(usage("no kind".into()).into());
+    let Some((&kind, options)) = args.split_first() else {
+        return Err(usage("no kind".into()));
     };
-    if !KINDS.contains(kind) {
-        return Err(usage(format!("unknown kind {kind:?}")).into());
+    if !KINDS.contains(&kind) {
+        return Err(usage(format!("unknown kind {kind:?}")));
     }
-    match options {
-        [] => Ok((*kind, "")),
-        ["--prefix"] => Err(usage("--prefix needs a value".into()).into()),
-        ["--prefix", prefix] if prefix.starts_with("--") => {
-            Err(usage("--prefix needs a value".into()).into())
-        }
-        ["--prefix", prefix] => Ok((*kind, *prefix)),
-        ["--prefix", _, other, ..] | [other, ..] => {
-            Err(usage(format!("unexpected argument {other:?}")).into())
+    let mut request = ListRequest {
+        kind,
+        prefix: None,
+        limit: None,
+        count: false,
+    };
+    let mut options = options.iter().copied();
+    while let Some(option) = options.next() {
+        match option {
+            "--prefix" if request.prefix.is_none() => {
+                let value = options.next().filter(|value| !value.starts_with("--"));
+                let Some(value) = value else {
+                    return Err(usage("--prefix needs a value".into()));
+                };
+                request.prefix = Some(value);
+            }
+            "--limit" if request.limit.is_none() => {
+                let Some(value) = options.next() else {
+                    return Err(usage("--limit needs a value".into()));
+                };
+                let Some(n) = positive(value) else {
+                    let shown = single_line(value, 128);
+                    return Err(usage(format!("\"{shown}\" is no positive integer")));
+                };
+                request.limit = Some(n);
+            }
+            "--count" if !request.count => request.count = true,
+            other => return Err(usage(format!("unexpected argument {other:?}"))),
         }
     }
+    if request.count && request.limit.is_some() {
+        return Err(usage("--count and --limit do not go together".into()));
+    }
+    Ok(request)
 }
 
 /// The documents of one kind that `state get` shows, one entry each: a later part
-/// is counted in the `parts` of its first.
+/// is counted in the `parts` of its first. With `--count` only how many there are.
 async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
-    let (kind, prefix) = list_request(args)?;
+    let ListRequest {
+        kind,
+        prefix,
+        limit,
+        count,
+    } = list_request(args)?;
+    let prefix = prefix.unwrap_or_default();
     let rules = if kind == "timeline" {
         rules(hub, "doc.rules.rules").await?
     } else {
@@ -317,7 +364,11 @@ async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
     let under = format!("doc.state.{kind}.");
     let mut listed = Vec::new();
     let mut lines = String::new();
+    let mut matching = 0_usize;
     for name in hub.doc_keys(&under).await? {
+        if limit.is_some_and(|limit| matching >= limit) {
+            break;
+        }
         let key = name.strip_prefix("doc.state.").unwrap_or(&name);
         if !name[under.len()..].starts_with(prefix) || is_later_part(key) {
             continue;
@@ -332,10 +383,19 @@ async fn list(hub: &dyn Hub, args: &[&str]) -> Result<Done> {
         {
             continue;
         }
+        matching += 1;
+        if count {
+            continue;
+        }
         writeln!(lines, "{}", single_line(key, 512))?;
         let mut entry = json!({"key":key,"revision":doc.revision,"value":doc.value});
         mask(&mut entry);
         listed.push(entry);
+    }
+    if count {
+        let mut value = json!({"kind":kind,"prefix":prefix,"count":matching});
+        mask(&mut value);
+        return Ok(Done::new(value, format!("{matching}\n")));
     }
     Ok(Done::new(Value::Array(listed), lines))
 }
@@ -487,13 +547,7 @@ impl Filter {
                     filter.wait = Some(name);
                 }
                 "--limit" if filter.limit.is_none() => {
-                    let n = value
-                        .bytes()
-                        .all(|b| b.is_ascii_digit())
-                        .then(|| value.parse::<usize>().ok())
-                        .flatten()
-                        .filter(|&n| n > 0);
-                    let Some(n) = n else {
+                    let Some(n) = positive(value) else {
                         let shown = single_line(value, 128);
                         let msg = format!("\"{shown}\" is no positive integer; {USAGE}");
                         return Err(Usage(msg));
