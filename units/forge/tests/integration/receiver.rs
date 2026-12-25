@@ -1891,7 +1891,10 @@ async fn an_accepted_landing_commits_before_a_competing_change() {
         };
         assert!(text(&dismiss()).contains("locked"));
         r.assert_unmoved("held, not committed");
-        let writer = r.spawn("writer", r.push("writer", &r.source, &format!("{next}:{TASK}")));
+        let writer = r.spawn(
+            "writer",
+            r.push("writer", &r.source, &format!("{next}:{TASK}")),
+        );
         r.open("held");
         let out = r.wait_output("landing wait_with_output", push);
         assert!(out.status.success(), "{}", text(&out));
