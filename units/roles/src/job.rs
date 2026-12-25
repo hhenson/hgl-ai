@@ -103,7 +103,7 @@ pub struct Job {
     pub hold: Option<String>,
     /// The controller's text rules. No other role is given them.
     pub rules: Option<TextRules>,
-    /// This and the next two are the deputy's.
+    /// This and the next two fields are the deputy's.
     pub owner_thread: Option<crate::deputy::Thread>,
     /// The deputy's messages, whole, that the turn read beside that record.
     #[serde(skip)]
@@ -113,7 +113,8 @@ pub struct Job {
     pub reads: crate::links::Reads,
     /// When the seat's last turn started.
     pub since: Option<String>,
-    pub ways: Option<crate::deputy::Ways>,
+    /// The owner's ways of working that are for the role.
+    pub ways: Option<crate::owner_ways::Ways>,
     pub mode: Option<String>,
 }
 
@@ -274,6 +275,9 @@ impl Job {
         }
         if let Some(h) = &j.handoff {
             check_handoff(h)?;
+        }
+        if let Some(ways) = &j.ways {
+            ways.check()?;
         }
         if let Some(t) = &j.thread {
             ensure!(
@@ -445,7 +449,8 @@ impl Job {
         self.seat["kind"] == "topic" || self.taskless()
     }
     /// Whether a control seat runs the turn without a topic, and so without a task: a triage
-    /// pass, lines for a layer, or the owner's words that name no task.
+    /// pass, lines for a layer, an event that woke the deputy, or the owner's words that name
+    /// no task.
     pub fn taskless(&self) -> bool {
         self.seat["kind"] == "control"
     }
@@ -464,13 +469,21 @@ impl Job {
             kind == "note.answer" || kind == "note.said"
         })
     }
-    /// Whether the deputy runs the turn, which answers the owner in one thread.
+    /// Whether the deputy runs the turn, which writes to the owner in one thread.
     pub fn deputy(&self) -> bool {
         self.role == crate::deputy::ROLE
     }
+    /// Whether an event woke the deputy, and not the owner's words (hgl-ai#3986).
+    pub fn woken(&self) -> bool {
+        self.deputy()
+            && self
+                .items()
+                .iter()
+                .any(|i| i.note["env"]["kind"] == crate::deputy::WAKE)
+    }
     /// Whether the architect runs the turn, for `note.distil` notes.
     pub fn has_lines(&self) -> bool {
-        self.taskless() && self.triage.is_none() && !self.owners_words()
+        self.taskless() && self.triage.is_none() && !self.owners_words() && !self.deputy()
     }
     /// Why the turn may send no note and no question, if it may send neither.
     pub fn silent(&self) -> Option<&'static str> {

@@ -116,9 +116,11 @@ fn asks(seat: &Value, j: &Job) -> bool {
 fn placed(j: &Job, build: &str, record: &Value) -> Result<Value> {
     let asked = &record["asked"]["request"];
     let about = &asked["env"]["about"];
+    // Of this turn's note alone: an earlier one says nothing of the build asked about now.
+    let note = &j.items().first().context("no ask")?.note["env"]["about"];
     let ours = match (&about["issue"], record["purpose"] == "gate") {
         // In a gate's request the body's `issue` is the pull request.
-        (Value::Null, true) => j.pr().is_some_and(|pr| about["pr"] == pr),
+        (Value::Null, true) => note["pr"].is_u64() && about["pr"] == note["pr"],
         (Value::Null, false) => asked["body"]["issue"] == j.issue(),
         (issue, _) => *issue == j.issue(),
     };
@@ -154,6 +156,8 @@ fn tested(j: &Job, run: &str, record: &Value) -> Result<String> {
     };
     ensure!(
         record["repo"] == j.repo()
+            // The run's own, which a run that an event started has alone.
+            && of_task(&record["about"])
             && of_task(&record["asked"]["request"]["env"]["about"])
             && of_task(&record["notify_parts"]),
         "run {run} is not of this task"
@@ -791,6 +795,12 @@ mod tests {
         assert!(placed(&j, BUILD, &by_pr(12)).is_err());
         assert!(placed(&j, BUILD, &build("gate", json!({"issue":12,"pr":40}), 40)).is_ok());
         assert!(placed(&j, BUILD, &build("gate", json!({"issue":13,"pr":40}), 40)).is_err());
+        // An earlier note of the seat is no evidence for this ask.
+        let mut later = v.clone();
+        later["history"] = json!([{"env":{"about":{"pr":40}},"body":{}}]);
+        let later = Job::parse(&later).unwrap();
+        assert_eq!(later.pr(), Some(40));
+        assert!(placed(&later, BUILD, &by_pr(40)).is_err());
         let event = json!({"repo":"demo","status":"pass","purpose":"artifact","head":head,
             "asked":{"event":{"kind":"evt.lander.landed"}}});
         assert!(placed(&j, BUILD, &event).is_err());
@@ -810,6 +820,14 @@ mod tests {
         assert_eq!(of(own.clone(), own.clone()).unwrap(), BUILD);
         assert_eq!(of(Value::Null, Value::Null).unwrap(), BUILD);
         assert!(of(other.clone(), Value::Null).is_err());
+        // A gate's run has no request and no asker, and names its task itself.
+        let started = |about: &Value| {
+            let run = json!({"repo":"demo","build":BUILD,"purpose":"gate","about":about,
+                "asked":{"event":{"kind":"evt.builder.built"}}});
+            tested(&j, RUN, &run)
+        };
+        assert_eq!(started(&own).unwrap(), BUILD);
+        assert!(started(&other).is_err());
         assert!(of(Value::Null, other).is_err());
         assert!(tested(&j, RUN, &json!({"repo":"other","build":BUILD})).is_err());
         assert!(tested(&j, RUN, &json!({"repo":"demo"})).is_err());

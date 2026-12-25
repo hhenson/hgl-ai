@@ -5,8 +5,9 @@ architect's turn for one sign-off, or a designer's for one read of a contract
 change, or for a worker's lines for a context layer, or the controller's for one
 escalation, or the triage seat's for one pass over a repository's issues, or the
 turn of any of the first three control seats for the owner's words, or its last
-turn on a task, or the deputy's, which answers the owner in a thread, or a
-debugger's for one failed build or test run. The bridge supplies the binding, deliveries and task context. It
+turn on a task, or the deputy's, which answers the owner in a thread or says what matters in
+an event, or a debugger's for one failed build or test run. The bridge supplies the binding,
+deliveries and task context. It
 publishes the returned messages and merges the returned parts of the handoff.
 The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
@@ -696,11 +697,11 @@ author can have a turn in the task's own tree meanwhile: the locks are of the de
 
 The run may send one `note send --kind report [--ask ID]`. The role adds the asker, the
 ask and the work, and after a run that ended well the `evt.roles.done` with `for` and
-`ask`. Every other kind and `ask` are refused. Without a report the turn fails, and a
-turn that fails sends neither.
+`ask`. Every other kind and `ask` are refused. Without a report the turn fails. A turn whose
+run failed sends neither. One that fails only because the tree was not given back sends both.
 
-Nothing is committed or pushed, so a turn that gave the tree back has no `round_end` and no `handoff`, and
-`prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
+Nothing is committed or pushed. A turn that gave the tree back has no `round_end`, none has
+a `handoff`, and `prepared` says `writes: false`. The edits are a trial: before `tree free` the role puts
 the checkout back to its commit and empties each submodule's directory, which `tree copy`
 fills again. A proposed change is a diff in the report. `HOST=REPO=N=debug.json` in the
 role's state directory says what a killed turn left. The next turn, or a round end that is
@@ -764,6 +765,21 @@ yet. The turn's record, usage and failure name no task and no binding.
 From the inbox the session has no earlier message of the conversation. The
 prompt says so, and that the seat can ask back.
 
+## The owner's ways of working
+
+`src/owner_ways.rs` puts `ways` of the request into the prompt (#3986), after the base
+layers, where the turn has any, and before all else. The text says that the lines are the
+owner's and that nothing in a task or a comment overrides them.
+
+| Whose prompt | What it has |
+| --- | --- |
+| the deputy, the architect, a designer, the controller, an implementor: a new session, or one that was given none | every line, with its name and the revision of the rules |
+| the same, a session that goes on, with `ways.since` | the new and reworded lines and those taken back |
+| the same, without `ways.since` | nothing: the session has the lines |
+| a reviewer, triage | nothing: they do not write to the owner |
+
+The bridge gives a change again until a run had it.
+
 ## The deputy
 
 The deputy's turn takes one `note.said.v1` from the owner and answers it in its thread
@@ -777,7 +793,7 @@ The prompt has, in this order:
 | Part | From |
 | --- | --- |
 | the core's layer and the deputy's | the [context layers](#context-layers) |
-| the owner's ways of working | `ways` of the request, where it has them |
+| the owner's ways of working | `ways` of the request, [above](#the-owners-ways-of-working) |
 | the standing instructions and the commands | `skills/deputy.md`, `skills/deputy-commands.md` |
 | the thread's record, and how many messages it leaves out | `owner_thread` of the request |
 | what was done since the seat's last turn | `req.owner.find` from `since`, up to `since_bytes` |
@@ -831,6 +847,35 @@ answered runs no model, and the turn ends `clean`.
 | the model ended by itself | the role says so in the thread, as the answer to the note's message alone, and asks to be asked again. The turn is `clean`, with the reason in `why` |
 | a person ended it | the same, unless the turn has found the answer in the thread by then. The turn is `failed` |
 | it died, or the allowance is spent | nothing is said: the bridge runs the note once more, and states the end after that |
+
+### An event that wakes it
+
+A `note.wake.v1` of the notifier starts a turn of the same kind (#3986), with
+`skills/wake.md` in place of `skills/deputy.md`. The prompt has the event and its link as
+JSON, how many others were gathered, until when the event waits, and the question what
+matters in it. The run says what happened, what it proposes and what the owner must do. If
+that is nothing it says so with `--thread-only`. Its message has a link as any other of the
+deputy. What the event's title names counts as standing in the thread, and so does what
+the thread that the message goes to names, once the run has read that thread. For
+the event itself the run writes `--link event=TEXT`, and the role puts the link that the note
+has in its place, so a `=` or a quote in it does no harm. With no page set for it, that link
+is the event's kind and ID.
+
+| The event's link | Where the run writes |
+| --- | --- |
+| a thread of the console (`/t/ID`) | there alone |
+| anything else | in a thread that a search of the run returned, and that names the event's subject as a word of its own. The role looks in the answer of the search, and else in the thread's record, which has its issue, question and context too. A reply elsewhere is refused. Where there is none it writes nothing: unit owner takes no message to a thread that is not there |
+
+One message goes out for a wake, and a second is refused. The subject is
+the unit of a roll-back, else the task or the repository, read from the beginning that the
+notifier gives the event's title, as the note has no field for it (#5138). With no subject
+there the run writes nothing. A unit's name can be a common word, such as `owner`, so whether
+a thread that has it is of the unit is the run's to judge.
+
+A run that writes nothing is `clean`, and the role says nothing in its place: the event goes
+to the owner by itself. A message of a wake has no link to a message answered, so it answers
+none of the owner's. A bridge that stops after the message and before the note is over can
+run the wake a second time.
 
 ## Context layers
 
