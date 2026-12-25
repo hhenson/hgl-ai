@@ -608,7 +608,8 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         ["install", "mac-pairs"] => {
             let host = client::Host::open()?;
-            report!("{}", mac_pairs::script(&host, &input()?)?.trim_end());
+            let script = mac_pairs::script(&host, &input()?)?;
+            report!("{}", script.trim_end());
             return Ok(());
         }
         [
