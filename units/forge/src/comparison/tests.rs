@@ -545,16 +545,17 @@ async fn configurable_comparison_limits_are_enforced_and_reject_zero() {
 
     // Tree listing exceeding max_bytes reports actual bytes and limit.
     let whole = tree(MAIN, 1, 1, &[("a.rs", "100644", "blob", HEAD)]);
+    let limit = whole.len() - 1;
     let fx = forgejo(comparison().ok(&tree_url(MAIN, 1, true), &whole));
     let small_tree = Figures {
-        max_bytes: 100,
+        max_bytes: limit,
         ..defaults
     };
     let err = fx.compare_with(MAIN, HEAD, small_tree).await.unwrap_err();
     let crate::Error::IncompleteComparison(why) = err else {
         panic!("expected incomplete comparison, got {err:?}");
     };
-    assert!(why.contains("max_bytes (100)"), "{why}");
+    assert!(why.contains(&format!("max_bytes ({limit})")), "{why}");
     assert!(why.contains(&whole.len().to_string()), "{why}");
 
     // Commit range exceeding max_bytes refuses as ResponseTooLarge.
