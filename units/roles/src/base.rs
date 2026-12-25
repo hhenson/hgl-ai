@@ -384,6 +384,34 @@ async fn read(url: &str, layers: &mut [&mut Layer], goes_on: bool, stop: Stop) -
     Ok(())
 }
 
+/// A repository of the turn's own with one commit of the forge's.
+pub struct Fetched {
+    scratch: Scratch,
+    pub commit: String,
+}
+
+impl Fetched {
+    /// Whether the commit has the file or the directory `path`.
+    pub fn has(&self, path: &str) -> Result<bool> {
+        let object = format!("{}:{path}", self.commit);
+        let (git, dir) = (&self.scratch.trees.git, self.scratch.dir.path());
+        Ok(git.output(dir, ["cat-file", "-e", &object])?.ok)
+    }
+}
+
+/// Fetch `version` of the repository at `url`, else the tip of its `main`.
+pub async fn fetch(url: &str, version: Option<&str>, stop: Stop) -> Result<Fetched> {
+    let scratch = Scratch::new(stop)?;
+    let commit = match version {
+        Some(version) => version.to_owned(),
+        None => scratch.tip(url).await?,
+    };
+    check_head(&commit)?;
+    let want = std::slice::from_ref(&commit);
+    scratch.fetch_all(url, want).await?;
+    Ok(Fetched { scratch, commit })
+}
+
 /// A repository that is deleted after the read.
 struct Scratch {
     dir: tempfile::TempDir,

@@ -664,3 +664,104 @@ async fn a_busy_turns_try_that_the_rules_take_back_is_told_and_not_sent() {
         }
     }
 }
+
+/// The bridge shows this turn of the implementor under way.
+async fn under_way(p: &Player, id: &str, notes: Value, ready: Option<&str>) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d["turn"] = json!({"id":format!("20261220T100000Z-host-a-{id}"),
+            "started_at":"20261220T100000Z","notes":notes,"end_id":format!("{id}-end"),
+            "binding":1});
+        if let Some(by) = ready {
+            d["turn"]["override"] = json!(by);
+        }
+    })
+    .await;
+}
+
+async fn none_under_way(p: &Player) {
+    revise(p, "bridge.host-a", IMPL, |d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+}
+
+/// #5096: the bridge starts the owed round end alone at once after the turn
+/// that another git held up, so often before that turn's end is judged.
+#[tokio::test]
+async fn a_round_end_that_runs_alone_only_delays_the_one_repeat() {
+    for ran_out in [false, true] {
+        let (mut p, unit, ctx) = quota::writing(&["claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = if ran_out {
+            quota::author_ran_out(&p)
+        } else {
+            crashed(&p, "crash-1")
+        };
+        under_way(&p, "alone", json!([]), None).await;
+        let started = turn(&p, "started", "alone", |m| m.body["notes"] = json!([]));
+        for m in [&end, &started, &end] {
+            play(&ctx, m).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (0, 0), "{ran_out}");
+        }
+
+        none_under_way(&p).await;
+        let alone = turn(&p, "no-model-round-end-alone", "alone-end", |m| {
+            m.body["id"] = json!("20261220T100000Z-host-a-alone");
+        });
+        for m in [&alone, &alone, &end, &started] {
+            play(&ctx, m).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (1, 0), "{ran_out}");
+        }
+        let steps = decisions(&p, "assign");
+        assert_eq!(steps.len(), 1, "{ran_out}");
+        // A bind to another account names the event that made it.
+        let (rule, by) = if ran_out {
+            ("allowance-spent", &alone)
+        } else {
+            ("failed-turn-again", &end)
+        };
+        assert_eq!(steps[0].body["rule"], rule);
+        assert_eq!(steps[0].body["trigger"], by.place.seq, "{ran_out}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// The worker went on: nothing is repeated, whether that turn is seen under way
+/// at the failed end or starts while the repeat is kept.
+#[tokio::test]
+async fn a_later_turn_for_a_note_or_a_ready_takes_the_place_of_the_repeat() {
+    for ready in [None, Some("ov-ready-1")] {
+        for kept in [false, true] {
+            let at = format!("{ready:?} {kept}");
+            let (p, _, ctx) = coding().await;
+            let end = crashed(&p, "crash-1");
+            if kept {
+                under_way(&p, "alone", json!([]), None).await;
+                play(&ctx, &end).await;
+            }
+            let taken = match ready {
+                None => json!(["note-later"]),
+                Some(_) => json!([]),
+            };
+            under_way(&p, "later", taken, ready).await;
+            if !kept {
+                play(&ctx, &end).await;
+            }
+            let started = turn(&p, "started", "later", |m| match ready {
+                None => m.body["notes"] = json!([{"id":"note-later","kind":"assign"}]),
+                Some(by) => {
+                    m.body["notes"] = json!([]);
+                    m.body["override"] = json!(by);
+                }
+            });
+            play(&ctx, &started).await;
+            none_under_way(&p).await;
+            for _ in 0..2 {
+                play(&ctx, &end).await;
+                assert!(notes(&p).is_empty(), "{at}");
+            }
+            assert!(decisions(&p, "assign").is_empty(), "{at}");
+        }
+    }
+}
