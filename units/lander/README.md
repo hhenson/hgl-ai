@@ -14,8 +14,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    An ask that names another task than Forge does is refused, or ended if
    Forge names the task later.
    A refusal with `"value": {"again": true}` is a fault of the lander: a lost
-   lease, a hub fault, unusable landing settings, or an earlier push or refusal
-   that is not settled. It says nothing of the change. Ask again later under a new
+   lease, one that another lander holds, a hub fault, unusable landing settings, an EVT
+   made again, or an earlier push or refusal that is not settled. It says nothing of the change. Ask again later under a new
    ID, as the hub keeps the answer to the old one (#3407). There is no answer while
    it is not known whether the ask was saved, as long as waiting can help. Where the
    queue cannot be read for want of a right or as it is damaged, this refusal names
@@ -93,7 +93,10 @@ moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry t
 it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
 `doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
 head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`, and what an override dropped or set
-aside to `doc.lander.dropped.<repo>.<override id>`. Each write moves at most
+aside to `doc.lander.dropped.<repo>.<override id>`. A landing marks the fences of its pull
+request as `ended` and deletes none: the late write of an earlier holder of the lease could bring
+one back. A fence also has the revision that its drop was saved over, so a drop after the landing
+is the newer one even if EVT has not moved. Each write moves at most
 `figures.dispatch_compact_batch` (default 32) of each, so the document of an earlier lander
 gets smaller step by step (#3776).
 
@@ -149,13 +152,15 @@ of another way, line 8 names none. `drop` stands for
 | The last attempt cannot be settled, or its mark is gone | line 1 of every ask, with the command; for an override its refusal or the health check `landing` | [`set-aside`](#an-attempt-that-holds-up-the-others) |
 | A merge by hand or by another lander cannot be recorded, and those after it wait | the health check `landing`, with the command | [`skip-merge`](#a-merge-event-that-holds-up-the-others) |
 | A message cannot be taken | the kit's health check `messages` | `skip`, then `unskip` |
-| A lease of a lander that stopped | none | it ends by itself |
+| A lease of a lander that stopped | none | it ends by itself. One that the running lander could not let go of is taken again at its next use |
 | The builder did not take a gate request | the health check `landing` | it is sent again by itself, or `merge` |
 | The forge gives no new mark | line 1, and the health check `landing` | the receiver's `renew` (`units/forge/README.md`) |
 | The forge, its receiver or the second host cannot be reached | the health check `landing` | none here: `merge` needs them too |
 | EVT was made again | the health check `evidence` | it starts again by itself |
 | `doc.lander.dispatch` cannot be read | the health check `landing`, with the part, the revision and the whole command. Nothing is written, so the revision stays | [`queue-renew`](#a-saved-queue-that-cannot-be-read) |
 | `doc.lander.evidence` or a page that it names, `doc.lander.visits`, `doc.lander.byhand` or `doc.lander.skipped` cannot be read | the health check `documents` | none needed: the lander [rebuilds it](#a-saved-document-that-cannot-be-read) and goes on. What no longer counts is supplied again, or `merge` |
+| `doc.lander.newest`, `place` or `fence` cannot be read, or `spent` or `dropped` while the dispatch document still has the same row | the health check `documents`, once the lander has met it | none needed: it is [rebuilt](#a-saved-document-that-cannot-be-read) |
+| `doc.lander.spent` or `dropped` cannot be read, and its row has left the dispatch document | only the refusal of the same ask or override when it is sent again: `invalid spent Land request`, `the lander cannot read its queue` or `invalid saved drop`. No health check names it | it is not rebuilt, and holds up nothing else. See `hgl-ai land pending` for what is still open, and ask for that under a new ID |
 | One of those, a page or `doc.lander.dispatch` too, is not JSON at all | the health check `landing`, or no start | **none yet**: the kit gives neither its bytes nor its revision, and the same error as for a failed read, after which nothing is rebuilt |
 | The landing file cannot be read, does not name the sender, or says `followed` | the refusal | none: it is the owner's alone |
 
@@ -442,7 +447,8 @@ is the document's, and `ID` the identity that the forge's receiver has now.
   One that only the public queue, an accepted request or the attempt names is passed over where
   its asker has heard: its landing is stated in a later second than the ask, it was dropped, or a newer ask took its place.
 - **The rest** is kept row by row. A gate whose base is no commit ID is dropped and asked for
-  again. If the rows do not fit together, the queue is empty and every ask is lost.
+  again. Of two rows for one gate the later one stays, and of two
+  for one dropped head the newer one. If the rows do not fit together, the queue is empty and every ask is lost.
 - **The record** (`evt.lander.override`, `override.lander.v3`) names in `set_aside` what was at
   fault, what became of the attempt, each lost ask and each dropped part, in at most 64 lines of
   256 characters. The last one says how many are left out and how many are cut, and the plan has
@@ -469,6 +475,10 @@ such copy.
 | `doc.lander.visits.<repo>` | rows that read stay. The others are noted anew: older evidence for those pull requests no longer counts, and the visit is not taken for their first |
 | `doc.lander.byhand.<repo>` | from the start of EVT. What is stated is found under its ID. The running lander forgets no `main` that it knew, also where EVT no longer has the merge, until it starts again. One goes if each merge event that told of it is set aside. That needs the events' IDs. A record from before #5259 has none, nor has one for a `main` with more than 2 KiB of them, or where they contradict each other: such a `main` stays known, and a head that holds it can wait, until the lander starts again on a rebuilt record |
 | `doc.lander.skipped.<repo>` | rows that read stay. For another one the health check `landing` names `skip-merge` again, once the lander stands at that event |
+| `doc.lander.spent` and `dropped` | from the dispatch document, when a save moves the same row there. Once the row has left, there is nothing to rebuild it from: it stays, and only a repeat under the same ID is refused |
+| `doc.lander.place` | from the dispatch document in the same way. An ask from the same place that meets it first deletes it |
+| `doc.lander.newest.<repo>.<pr>` | from the dispatch document in the same way. An ask for that pull request that meets it first deletes it: the forge's head still decides what lands |
+| `doc.lander.fence.<repo>.<pr>.<task>.<head>` | from the dispatch document in the same way. An ask of the coordinator that meets it first is refused, and the head counts as dropped at that time. A landing, also one that `queue-renew` states, ends it |
 
 The evidence head:
 
@@ -895,7 +905,7 @@ and names them, and the ask ends `blocked`. There is no setting, and v2's
 | `figures.evidence_missing_ranges` | 4096 | missing ranges kept when rebuilding `doc.lander.evidence` before merging the oldest, at least 1. With `evidence_head_pages` they fit in half a hub document |
 | `figures.dispatch_compact_batch` | 32 | spent requests, fences and drops, of each, moved out of `doc.lander.dispatch.<repo>` on each save, at least 1 |
 | `figures.renew_listed_bytes` | 262144 | bytes of dropped-part lines kept in a private `queue-renew` plan, at least 1 |
-| `figures.renew_listed_line_chars` | 1024 | characters kept of one line in a private `queue-renew` plan before cutting, at least 1 |
+| `figures.renew_listed_line_chars` | 1024 | characters kept of one line in a private `queue-renew` plan before cutting, at least 256 |
 | `figures.receiver_error_chars` | 100 | characters kept of a forge receiver error in a `queue-renew` diagnostic, at least 1 |
 
 A change acts on the running service. A bad value keeps the last good one. The

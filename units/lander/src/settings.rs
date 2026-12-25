@@ -241,11 +241,15 @@ impl Figures {
             ("evidence_missing_ranges", self.evidence_missing_ranges),
             ("dispatch_compact_batch", self.dispatch_compact_batch),
             ("renew_listed_bytes", self.renew_listed_bytes),
-            ("renew_listed_line_chars", self.renew_listed_line_chars),
             ("receiver_error_chars", self.receiver_error_chars),
         ] {
             ensure!(value > 0, "{name} is zero");
         }
+        // The private renewal plan keeps at least the 256 characters of `override-record.v1`.
+        ensure!(
+            self.renew_listed_line_chars >= 256,
+            "renew_listed_line_chars is below 256"
+        );
         ensure!(
             (2..=self.lease_seconds.max(2)).contains(&self.lease_refreshes),
             "lease_refreshes is below 2 or above lease_seconds"
@@ -576,7 +580,7 @@ mod tests {
             evidence_missing_ranges=128\n\
             dispatch_compact_batch=4\n\
             renew_listed_bytes=4096\n\
-            renew_listed_line_chars=64\n\
+            renew_listed_line_chars=256\n\
             receiver_error_chars=24\n";
         write(set)?;
         let f = live.current().figures;
@@ -588,7 +592,7 @@ mod tests {
         assert_eq!(f.evidence_missing_ranges, 128);
         assert_eq!(f.dispatch_compact_batch, 4);
         assert_eq!(f.renew_listed_bytes, 4096);
-        assert_eq!(f.renew_listed_line_chars, 64);
+        assert_eq!(f.renew_listed_line_chars, 256);
         assert_eq!(f.receiver_error_chars, 24);
         let (line, why) = live.shown();
         assert!(why.is_none(), "{why:?}");
@@ -601,7 +605,7 @@ mod tests {
             "evidence_missing_ranges 128",
             "dispatch_compact_batch 4",
             "renew_listed_bytes 4096",
-            "renew_listed_line_chars 64",
+            "renew_listed_line_chars 256",
             "receiver_error_chars 24",
         ] {
             assert!(line.contains(expected), "{line}");
@@ -625,6 +629,7 @@ mod tests {
             "dispatch_compact_batch=0",
             "renew_listed_bytes=0",
             "renew_listed_line_chars=0",
+            "renew_listed_line_chars=255",
             "receiver_error_chars=0",
         ] {
             write(&format!("[lander.figures]\n{bad}\n"))?;
