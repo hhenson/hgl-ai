@@ -11,7 +11,7 @@ hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
     [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
     [--readable DIR]... [--sockets DIR] [--terminal]
     [--dry-run [--json]] -- CMD...
-hgl-ai cap health [--json] [--host-file PATH]
+hgl-ai cap health [--json] [--host-file PATH] [--profile NAME]
 ```
 
 With `--dry-run`, `hgl-ai cap` validates all flags, limits, command lookup, and
@@ -34,8 +34,14 @@ unconfirmed `scope` or busy bus without a launch probe, or `rlimit`; macOS
 `rlimit`), and platform sandbox readiness (Linux Landlock ABI 6, seccomp kernel
 configuration and NULL `SYS_seccomp` prerequisite probe, and `--sockets` kernel
 `PIDFD_THREAD` vs enclosing context availability; macOS Seatbelt) without spawning
-external commands. With `--json` it prints a `health.v1` object on stdout; without
-it, human-readable check lines. It exits `0` when no check fails and `1` otherwise.
+external commands. When `--profile NAME` is passed, it also derives a `profile`
+check from the collected sandbox probe—reporting whether that profile (such as
+`seat`, `build`, `fetch`, or `source`) can run on the current host and failing
+when required prerequisites are missing (including Landlock ABI 6, seccomp, the
+metadata seccomp listener for `source` on Linux, or an already-confined macOS
+process where nested Seatbelt profiles are refused). With `--json` it prints a
+`health.v1` object on stdout; without it, human-readable check lines. It exits `0`
+when no check fails and `1` otherwise.
 
 `cmd.cap.run.v1` and `cmd.cap.run.v2` use stderr. Each soft threshold emits one JSON warning.
 A run ends with one JSON result including the command status, limit flags
